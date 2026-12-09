@@ -111,7 +111,27 @@ class Store:
                     self._db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_{operation.lower()} BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT, 'immutable record'); END")
             from .taskgraph import initialize
             initialize(self._db)
+        self._load_json_columns()
+
+    def _load_json_columns(self):
         self._json_columns = {table: {row['name'] for row in self._db.execute(f'PRAGMA table_info({table})') if row['type'] == 'JSON'} for table in TABLES}
+
+    @classmethod
+    def open_readonly(cls, home):
+        """Read one consistent snapshot of an existing Factory without opening its write/initialization path."""
+        result = cls.__new__(cls)
+        result.home = Path(home).expanduser().resolve()
+        result.fault = None
+        result._db = sqlite3.connect((result.home / 'factory.sqlite').as_uri() + '?mode=ro', uri=True)
+        try:
+            result._db.row_factory = sqlite3.Row
+            result._db.execute('PRAGMA query_only=ON')
+            result._db.execute('BEGIN')
+            result._load_json_columns()
+        except Exception:
+            result.close()
+            raise
+        return result
 
     def close(self):
         self._db.close()
@@ -141,7 +161,7 @@ class Store:
             try:
                 from .telemetry import record
                 for table, value in self._telemetry_pending:
-                    record(self.home, table, value)
+                    record(self.home, table, value, store=self)
             except Exception:
                 # Observability must never turn a committed mutation into a failure.
                 pass
@@ -328,6 +348,13 @@ class Store:
 
     def put_artifact(self, task_id, artifact_id, data, media_type, producer_attempt, *, expected=None):
         """Store bytes, a path or an open binary stream. An expected (SHA-256, size) pins the staged bytes."""
+        with self.stage_artifact(task_id, artifact_id, data, media_type, producer_attempt, expected=expected) as register:
+            with self._transaction():
+                return register()
+
+    @contextmanager
+    def stage_artifact(self, task_id, artifact_id, data, media_type, producer_attempt, *, expected=None):
+        """Stage bytes before the writer lock. Call register inside the caller's transaction."""
         artifact_id = identifier(artifact_id) if artifact_id is not None else uuid.uuid4().hex
         identifier(media_type)
         if producer_attempt is not None:
@@ -370,7 +397,10 @@ class Store:
                 raise ArtifactConflict('Artifact bytes differ from the pinned digest or size')
             # Short registration: install by rename and insert, under BEGIN IMMEDIATE so a
             # concurrent cleanup of an unreferenced blob cannot interleave.
-            with self._transaction():
+            def register():
+                nonlocal installed, temp
+                if not self._db.in_transaction:
+                    raise ValueError('Artifact registration requires a store transaction')
                 try:
                     existing = self._get('artifacts', task_id, artifact_id)
                 except NotFound:
@@ -398,7 +428,8 @@ class Store:
                     self._fsync_dir(destination.parent)
                     self._fault('artifact_dir_fsynced')
                     result = self._insert('artifacts', dict(artifact_id=artifact_id, task_id=task_id, sha256=sha256, size=size, media_type=media_type, producer_attempt=producer_attempt, location=location.as_posix(), complete=True, created=time.time()))
-            return result
+                return result
+            yield register
         except Exception as exc:
             # BEGIN IMMEDIATE prevents another writer from adopting an uncommitted blob.
             # Do not remove a blob if a later writer has already referenced it.

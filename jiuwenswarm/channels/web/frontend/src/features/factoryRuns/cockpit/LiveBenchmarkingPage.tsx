@@ -8,7 +8,9 @@ import type {
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
+  ROOFLINE_DERIVATIONS,
   computeBenchmarkChartGeometry,
+  formatRooflineSubstitution,
   rooflineYForPct,
   type CockpitArtifactKind,
 } from './cockpitModel';
@@ -36,6 +38,13 @@ export function LiveBenchmarkingPage({
     mem: false,
     quality: false,
     p99: true,
+  });
+  const [expandedRoofline, setExpandedRoofline] = useState<Record<BenchmarkDimensionKey, boolean>>({
+    decode: false,
+    ttft: false,
+    mem: false,
+    quality: false,
+    p99: false,
   });
   const [hovered, setHovered] = useState<{
     point: LiveBenchmarkPoint;
@@ -76,6 +85,10 @@ export function LiveBenchmarkingPage({
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const toggleRooflineCalc = (key: BenchmarkDimensionKey) => {
+    setExpandedRoofline((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const handleNodeHover = (evt: MouseEvent<SVGGElement>, point: LiveBenchmarkPoint) => {
     const wrap = evt.currentTarget.closest('.ck-chart-wrap');
     if (!wrap) return;
@@ -95,16 +108,24 @@ export function LiveBenchmarkingPage({
           const isFocus = focusDim === dimKey;
           const isMeasured = Boolean(dim?.measured && dim.pct !== null);
           const isFail = Boolean(dim?.guard_failed);
+          const isExp = Boolean(expandedRoofline[dimKey]);
           return (
-            <button
+            <div
               key={dimKey}
-              type="button"
+              role="button"
+              tabIndex={0}
               className="ck-kpi-card is-clickable"
               style={{
                 borderTop: `3px solid ${meta.color}`,
                 ...(isFocus ? { boxShadow: `0 0 0 2px ${meta.color}40`, background: '#fafcff' } : {}),
               }}
               onClick={() => onChangeFocusDim(isFocus ? 'all' : dimKey)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onChangeFocusDim(isFocus ? 'all' : dimKey);
+                }
+              }}
               data-testid={`scorecard-${dimKey}`}
             >
               <div className="ck-kpi-top">
@@ -114,16 +135,16 @@ export function LiveBenchmarkingPage({
                 <span
                   className="ck-mono"
                   style={{
-                    color: !isMeasured ? '#64748b' : isFail ? '#dc2626' : '#059669',
+                    color: !isMeasured ? '#d97706' : isFail ? '#dc2626' : '#059669',
                     fontWeight: 750,
                   }}
                 >
-                  {isMeasured ? (dim?.delta ?? 'measured') : 'unmeasured'}
+                  {isMeasured ? (dim?.delta ?? 'measured') : 'pending seam'}
                 </span>
               </div>
-              <div className="ck-kpi-val" style={{ fontSize: 20, color: meta.color }}>
+              <div className="ck-kpi-val" style={{ fontSize: 19.5, color: meta.color }}>
                 {isMeasured && dim && dim.pct !== null ? `${dim.pct.toFixed(0)}%` : '—'}{' '}
-                <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
+                <span style={{ fontSize: 11, fontWeight: 650, color: '#64748b' }}>
                   ({dim?.raw_display ?? 'N/A (unmeasured)'})
                 </span>
               </div>
@@ -136,13 +157,160 @@ export function LiveBenchmarkingPage({
                   }}
                 />
               </span>
-              <div className="ck-kpi-sub" style={{ marginTop: 3 }}>
-                {meta.ceilingHint}
+              <div className="ck-roof-foot">
+                <span className="ck-kpi-sub" style={{ fontSize: 10 }}>
+                  {meta.ceilingHint}
+                </span>
+                <button
+                  type="button"
+                  className={`ck-roof-toggle-btn ${isExp ? 'open' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleRooflineCalc(dimKey);
+                  }}
+                  data-testid={`roofline-derive-${dimKey}`}
+                >
+                  {isExp ? '▴ Hide' : '▾ Derive'}
+                </button>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
+
+      {/* Full-Width Expandable 3-Column Roofline Physical Derivation Panels */}
+      {DIMENSION_ORDER.filter((k) => expandedRoofline[k]).map((dimKey) => {
+        const spec = ROOFLINE_DERIVATIONS[dimKey];
+        const dim = activeScorecardPoint?.dimensions[dimKey] ?? scorecard?.dimensions[dimKey];
+        const sub = formatRooflineSubstitution(dimKey, dim, activeScorecardPoint);
+        return (
+          <div
+            key={`derive-${dimKey}`}
+            className="ck-roof-panel"
+            style={{ borderLeft: `4px solid ${spec.color}` }}
+            data-testid={`roofline-panel-${dimKey}`}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  className="ck-pill"
+                  style={{ background: spec.soft, color: spec.color, borderColor: spec.border }}
+                >
+                  {spec.label}
+                </span>
+                <strong style={{ fontSize: 13, color: '#0f172a' }}>{spec.shortTitle}</strong>
+                <span style={{ fontSize: 11, color: '#64748b' }}>· {spec.bound}</span>
+                {sub.isPendingSeam && (
+                  <span className="ck-pill ck-pill-amber" style={{ fontSize: 9.5 }}>
+                    Pending Backend Metric Seam
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="ck-src-btn"
+                  onClick={() => onOpenArtifact('intent_spec', activeScorecardPoint ?? undefined)}
+                >
+                  <FileText size={10} aria-hidden />
+                  <span>spark-target-spec.md</span>
+                </button>
+                <button
+                  type="button"
+                  className="ck-roof-toggle-btn open"
+                  onClick={() => toggleRooflineCalc(dimKey)}
+                >
+                  ✕ Collapse
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 6, fontSize: 11.5, color: '#475569' }}>
+              <strong>Physical Reason:</strong> {spec.whyLimit}
+            </div>
+
+            <div className="ck-roof-panel-grid">
+              {/* Column 1: Hardware & Workload Physical Inputs */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>1. Physical Inputs (Hardware + Workload)</span>
+                  <span className="ck-pill ck-pill-muted" style={{ fontSize: 9, padding: '1px 6px' }}>
+                    Spec + Contract
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {spec.inputs.map(([lbl, val]) => (
+                    <div
+                      key={lbl}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        fontSize: 10.8,
+                        borderBottom: '1px solid #e2e8f0',
+                        paddingBottom: 3,
+                      }}
+                    >
+                      <span style={{ color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>{lbl}</span>
+                      <span className="ck-mono" style={{ color: '#0f172a', fontWeight: 650, textAlign: 'right' }}>
+                        {val}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Column 2: Step-by-Step Roofline Arithmetic */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>2. Step-by-Step Roofline Arithmetic</span>
+                  <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '1px 6px' }}>
+                    100% Optimal Limit
+                  </span>
+                </div>
+                <div className="ck-roof-formula">{spec.formulaBlock}</div>
+              </div>
+
+              {/* Column 3: Live Substitution & Manager Q&A */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>
+                    3. Live Substitution ({activeScorecardPoint?.generation_label ?? 'Standby'}) &amp; Q&amp;A
+                  </span>
+                  <span
+                    className={`ck-pill ${sub.isPendingSeam ? 'ck-pill-amber' : 'ck-pill-l2'}`}
+                    style={{ fontSize: 9, padding: '1px 6px' }}
+                  >
+                    {sub.isPendingSeam ? 'Unmeasured Seam' : 'From report.json'}
+                  </span>
+                </div>
+                <div
+                  className="ck-mono"
+                  style={{
+                    background: sub.isPendingSeam ? '#fffbeb' : spec.soft,
+                    border: `1px solid ${sub.isPendingSeam ? '#fde68a' : spec.border}`,
+                    borderRadius: 7,
+                    padding: '7px 9px',
+                    fontSize: 10.5,
+                    fontWeight: 750,
+                    color: sub.isPendingSeam ? '#b45309' : spec.color,
+                  }}
+                >
+                  {sub.scoreRule}
+                </div>
+                <div style={{ marginTop: 6, fontSize: 10.8, color: '#334155' }}>
+                  <strong>Why not 100% yet?</strong> {sub.gapExplain}
+                </div>
+                <div className="ck-roof-qa">
+                  <strong>{spec.qaTitle}</strong>
+                  <br />
+                  {spec.qaAnswer}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
 
       {/* Full-Width Live Benchmarking vs. 100% Roofline Chart */}
       <div className="ck-card" style={{ padding: '14px 18px' }} data-testid="live-roofline-chart-card">
@@ -152,8 +320,15 @@ export function LiveBenchmarkingPage({
             <span className="ck-pill ck-pill-bench">
               {focusDim === 'all' ? 'All-Product Composite' : DIMENSION_META[focusDim].title}
             </span>
-            <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>
-              Source: Lab report.json
+            <span
+              className={`ck-pill ${bench?.source === 'lab_measurement_index' || hasMeasured ? 'ck-pill-l2' : 'ck-pill-amber'}`}
+              style={{ fontSize: 9.5 }}
+            >
+              {bench?.source === 'lab_measurement_index'
+                ? ':19220/v1/measurements (measured)'
+                : hasMeasured
+                  ? 'Source: Lab report.json'
+                  : 'Pending Lab Seam'}
             </span>
           </div>
 

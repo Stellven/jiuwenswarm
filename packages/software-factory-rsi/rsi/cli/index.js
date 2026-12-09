@@ -27,12 +27,13 @@ function argumentsOf(args) {
       options[key]=rest[i++];
     }
   }
-  if(!['init','status','refresh','run','observe','assess','reproduce','iterate','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, reproduce, iterate, ledger, memory, budget');
+  if(!['init','status','refresh','run','observe','assess','reproduce','iterate','cc-request','ledger','memory','budget'].includes(command))throw new Error('Commands: init, status, refresh, run, observe, assess, reproduce, iterate, cc-request, ledger, memory, budget');
   const allowed={init:['factory','workspace','profile'],status:['workspace'],refresh:['workspace'],run:['workspace'],
     observe:['workspace','home','origin-home','python','poll-ms','once'],
     assess:['workspace','observer-workspace','home','origin-home','python','review'],
     reproduce:['workspace','observer-workspace','home','origin-home','python','review','key','once','poll-ms'],
     iterate:['workspace','approve','session','python','once','stop'],
+    'cc-request':['workspace','home','task','node','proposal','patch','python','factory-checkout'],
     ledger:['workspace'],memory:['workspace'],budget:['workspace','set']}[command];
   for(const key of Object.keys(options))if(!allowed.includes(key))throw new Error(`Unsupported --${key} for ${command}`);
   if(!options.workspace)throw new Error('--workspace is required');
@@ -110,6 +111,16 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
     if(factoryPath&&config.factoryPath!==factoryPath)throw new Error('Workspace is bound to another factory');
     if(command==='init'&&options.profile&&canonicalJSON(loadProfile(options.profile))!==canonicalJSON(config.profile))throw new Error('Workspace already pins another profile; initialize a separate workspace for changed calibration');
     const controller=new Controller({store,profile:config.profile,factoryId:config.factoryId,now,boundary});
+    if(command==='cc-request') {
+      if (!options.home || !options.task || !options.node || !options.proposal)
+        throw Error('cc-request requires --home, --task, --node and --proposal; a direct repair also needs --patch');
+      const {submitCCRequest,readPatch}=await import('../../integrations/m2/cc-request.js');
+      const factoryPath=options['factory-checkout'] ? await realpath(options['factory-checkout']) : config.factoryPath;
+      write(await submitCCRequest(controller,{factoryPath,home:await realpath(options.home),
+        task_id:options.task,node_id:options.node,python:options.python},readConfig(options.proposal),
+        options.patch===undefined?undefined:await readPatch(options.patch),capabilities.submitCCRequest));
+      return;
+    }
     const latestMap=()=>store.events().filter(e=>e.type==='map_published').at(-1)?.payload.ref;
     if(command==='budget') {
       if(!options.set)throw new Error('budget requires --set <JSON-or-YAML-file>; this explicit CLI command is the human budget boundary');

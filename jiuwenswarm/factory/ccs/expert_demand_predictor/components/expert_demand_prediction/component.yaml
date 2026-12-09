@@ -15,7 +15,7 @@ change:
   # Optional replacement of an existing Fill prediction hook.
   - src/llama-expert-fill.h
 supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  host: {name: dgx-spark-gb10, arch: aarch64, cuda_arch: sm_121}
   models: Single-slot MoE prefill with completed router observations and host-backed mapped expert weights.
   dtype: any
 configuration:

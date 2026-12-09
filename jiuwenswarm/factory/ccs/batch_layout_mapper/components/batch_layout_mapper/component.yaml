@@ -10,7 +10,7 @@ change:
   touches: [src/llama-batch-layout.h, tools/server/server-context.cpp]
   kind: observability
 supported:
-  host: {name: jetson-orin, arch: aarch64, cuda_arch: sm_87}
+  host: {name: dgx-spark-gb10, arch: aarch64, cuda_arch: sm_121}
   models: Splittable causal text completion, one configured slot, stock compute buffers.
   dtype: any
 configuration:

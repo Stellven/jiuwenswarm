@@ -544,7 +544,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     _retain_file(contract_file, contract_bytes)
     _retain_file(handoff / 'plan.json', plan_bytes)
     _retain_file(handoff / 'graph.json', graph_bytes)
-    for aux_name in ('task_input.yaml', 'ir.json'):
+    for aux_name in ('task_input.yaml', 'ir.json', 'handoff.json'):
         aux_src = plan_dir / aux_name
         if aux_src.is_file():
             _retain_file(handoff / aux_name, aux_src.read_bytes())
@@ -589,8 +589,16 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         seeded_graph = plan_get(ctrl.store, seeded)
     finally:
         ctrl.store.close()
+    source_contract_digest = (
+        graph.get('contract_digest')
+        or labels.get('source_contract_digest')
+        or ((contract_doc.get('extensions') or {}).get('factory.intent-seam') or {}).get('contract_digest')
+    )
     meta = dict(schema=HANDOFF, created_at=time.time(), mode=mode, task_id=seeded, run_id=run_id,
-                source_plan_id=plan_id, source_intent_id=intent_id, tlc_provenance=provenance,
+                source_plan_id=plan_id, source_intent_id=intent_id, graph_id=graph.get('graph_id') or plan_id,
+                source_contract_digest=source_contract_digest,
+                delivery_mode=graph.get('delivery_mode') or labels.get('delivery_mode'),
+                tlc_provenance=provenance,
                 contract_sha256=contract_sha256, checkout=checkout_info,
                 worker_login={'prepared': bool(worker_login_info.get('prepared'))})
     meta['compiler_version'] = compiler_version
@@ -598,10 +606,43 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         meta['planner_handoff_receipt'] = receipt['obs_id']
     (handoff / 'metadata.json').write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return dict(run_id=run_id, task_id=seeded, factory_home=str(home), mode=mode, source_plan_id=plan_id,
-                source_intent_id=intent_id, next_work=work, graph=seeded_graph, tlc_provenance=provenance,
+                source_intent_id=intent_id, graph_id=meta['graph_id'],
+                source_contract_digest=source_contract_digest,
+                delivery_mode=meta['delivery_mode'],
+                next_work=work, graph=seeded_graph, tlc_provenance=provenance,
                 checkout=checkout_info,
                 worker_login={'prepared': bool(worker_login_info.get('prepared'))},
                 **({'planner_handoff_receipt': receipt['obs_id']} if receipt else {}))
+
+
+def post_admission_rejection_report(plan_dir: str | Path, error: str | Exception) -> dict[str, Any]:
+    """Build a structured Scheduler-routed rejection report when a valid admitted Plan IR fails post-admission handoff (#133)."""
+    pdir = Path(plan_dir).expanduser().resolve()
+    ir_path = pdir / 'ir.json'
+    handoff_path = pdir / 'handoff.json'
+    graph_path = pdir / 'graph.json'
+    ir_doc = json.loads(ir_path.read_text(encoding='utf-8')) if ir_path.is_file() else {}
+    handoff_doc = json.loads(handoff_path.read_text(encoding='utf-8')) if handoff_path.is_file() else {}
+    graph_doc = json.loads(graph_path.read_text(encoding='utf-8')) if graph_path.is_file() else {}
+    contract_info = ir_doc.get('contract') or handoff_doc.get('contract') or {}
+    return {
+        'format': 'factory.planner-refusal/1',
+        'state': 'blocked',
+        'component': 'scheduler',
+        'stage': 'scheduler_handoff',
+        'next_owner': 'scheduler',
+        'graph_id': graph_doc.get('graph_id') or ir_doc.get('graph_id') or pdir.name,
+        'plan_ir_schema': ir_doc.get('format') or 'factory.plan-ir/1',
+        'contract_digest': contract_info.get('digest') or graph_doc.get('contract_digest'),
+        'producer': ir_doc.get('producer') or handoff_doc.get('producer'),
+        'consumer': ir_doc.get('consumer') or handoff_doc.get('consumer'),
+        'reason': str(error),
+        'last_durable_evidence': {
+            'plan_dir': str(pdir),
+            'ir_file': str(ir_path) if ir_path.is_file() else None,
+            'ir_sha256': hashlib.sha256(ir_path.read_bytes()).hexdigest() if ir_path.is_file() else None,
+        },
+    }
 
 
 def preview_draft(brief: dict[str, Any]) -> dict[str, Any]:

@@ -201,10 +201,10 @@ def test_operator_notes_reach_the_node_they_target(home):
 
 
 @pytest.mark.parametrize('exclusive, peak', [(None, 1), ({'a': ['checkout'], 'b': ['checkout']}, 1),
-                                             ({'a': [], 'b': ['checkout']}, 2)])
+                                             ({'a': [], 'b': ['checkout']}, 1),
+                                             ({'a': ['resource:a'], 'b': ['resource:b']}, 1)])
 def test_nodes_that_write_one_shared_checkout_never_run_at_once(home, exclusive, peak):
-    """Without per-node worktrees the nodes share one checkout: a node holding it (the proof's exclusive map, or
-    every node when there is no map) waits for the other; a read-only node runs alongside."""
+    """Integration nodes share the checkout even when planner resource claims are disjoint."""
     from test_parallel_dag import finishing_facade, max_concurrent
     controller = Controller(home)
     base = _repo(home / 'agent-workspace' / 'src')

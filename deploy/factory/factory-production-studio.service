@@ -1,0 +1,13 @@
+[Unit]
+Description=Production Factory Studio
+
+[Service]
+EnvironmentFile=%h/.config/jiuwenswarm/production-studio.env
+Environment=XDG_RUNTIME_DIR=%t
+RuntimeDirectory=factory-production-studio
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/env ${STUDIO_PYTHON} -m uvicorn ${STUDIO_APP} --app-dir ${STUDIO_APP_DIR} --uds %t/factory-production-studio/studio.sock --no-access-log
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

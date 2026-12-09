@@ -120,10 +120,12 @@ def _operator_lines(value):
 
 
 async def auth(command, home):
-    from .controller import configure_legacy_codex_agent, scrub
-    configure_legacy_codex_agent({'task_id': 'auth', 'allowed_effects': []}, home=home)
-    from jiuwenswarm.server.runtime.codex_subscription.service import get_service
-    service = get_service()
+    from pathlib import Path
+
+    from .controller import scrub
+    from jiuwenswarm.server.runtime.codex_subscription.service import SubscriptionService
+
+    service = SubscriptionService(Path(home).expanduser() / 'agent-data' / 'subscription')
     try:
         if command == 'login':
             started = await service.login()
@@ -331,6 +333,10 @@ def main(argv=None):
     revise.add_argument('--contract-revision', help='activate a checked-in contract revision before changing the graph')
     revise.add_argument('--dry-run', action='store_true', help='print the planned changes and write nothing')
     revise.add_argument('--json', action='store_true')
+    boundary = sub.add_parser('scheduler-boundary', help='retain the scheduler view consuming a scoped capsule call')
+    boundary.add_argument('task_id')
+    boundary.add_argument('node_id')
+    boundary.add_argument('call_id')
     plan = sub.add_parser('plan', help='show revisable task graph and decision-linked history')
     plan.add_argument('task_id')
     plan.add_argument('--rev', type=int)
@@ -376,8 +382,8 @@ def main(argv=None):
     verify_plan.add_argument('--max-parallel', type=int, help='nodes the scheduler runs at once (default FACTORY_PLANNER_MAX_PARALLEL or 4)')
     verify_plan.add_argument('--attempts', type=int, help='attempts per non-build node (default FACTORY_PLANNER_ATTEMPTS or 2)')
     verify_plan.add_argument('--out', help='directory for the TLC model and output (default: a temporary directory)')
-    sub.add_parser('login', help='sign in under the factory data directory')
-    sub.add_parser('auth-status', help='show factory account status without tokens')
+    login = sub.add_parser('login', help='sign in under the factory data directory')
+    auth_status = sub.add_parser('auth-status', help='show factory account status without tokens')
     telemetry = sub.add_parser('telemetry', help='summarize capsule and controller telemetry')
     telemetry.add_argument('task_id', nargs='?')
     telemetry.add_argument('--json', action='store_true')
@@ -394,7 +400,7 @@ def main(argv=None):
     monitor = sub.add_parser('monitor', help='serve the read-only live factory monitor')
     monitor.add_argument('--port', type=int, default=8787)
     monitor.add_argument('--bind', default='127.0.0.1')
-    for command in (telemetry, monitor):
+    for command in (login, auth_status, telemetry, monitor):
         command.add_argument('--home', default=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.command == 'telemetry':
@@ -523,13 +529,26 @@ def main(argv=None):
             from pathlib import Path
             task_file = Path(args.task_file).expanduser()
             if args.planner_run or (task_file.name == 'task.json' and (task_file.parent / 'plan-record.json').is_file()):
-                from .scheduler_handoff import ingest_graph_for_scheduler
                 graph_file = task_file if args.planner_run else task_file.with_name('graph.json')
+                from jiuwenswarm import production_studio_client
+                policy = production_studio_client.settings()
+                if policy is not None:
+                    handoff = production_studio_client.request(policy['socket'], 'scheduler/init', {
+                        'plan_graph_path': str(graph_file.resolve(strict=True)), 'mode': 'live',
+                    })
+                    print(f"Studio run {handoff['run_id']} in {handoff['factory_home']}", file=sys.stderr)
+                    print(handoff['task_id'])
+                    return
+                from .scheduler_handoff import ingest_graph_for_scheduler
                 print(ingest_graph_for_scheduler(graph_file, home, mode='live')['task_id'])
                 return
         controller = Controller(home, grants=getattr(args, 'grant', []))
         if args.command == 'init':
             print(controller.init_task(args.task_file))
+        elif args.command == 'scheduler-boundary':
+            from .run_record import retain_component_boundary
+            print(json.dumps(retain_component_boundary(controller.store, args.task_id, node_id=args.node_id,
+                                                      call_id=args.call_id)))
         elif args.command == 'pause':
             print(json.dumps(scrub(controller.pause(args.task_id, args.reason, cancel_jobs=args.cancel_jobs)), indent=2))
         elif args.command == 'resume' and args.no_run:

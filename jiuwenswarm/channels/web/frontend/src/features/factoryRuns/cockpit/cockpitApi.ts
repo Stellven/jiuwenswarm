@@ -134,6 +134,139 @@ export interface CockpitSlot {
   implemented: boolean;
 }
 
+export interface LabGatewayCapabilities {
+  health: boolean;
+  requests: boolean;
+  queue: boolean;
+  targets: boolean;
+  measurements: boolean;
+  runs: boolean;
+  retries: boolean;
+}
+
+export interface LabTargetSummary {
+  target_id: string;
+  team_id?: string | null;
+  profile?: string | null;
+  hardware?: string | null;
+  enabled: boolean;
+  reachable: boolean;
+  ready: boolean;
+  advertised: boolean;
+  issues: string[];
+}
+
+export interface LabMeasurementIndexSummary {
+  available: boolean;
+  measured_row_count: number;
+}
+
+export interface BackendSeamDescriptor {
+  id: string;
+  loop: 'factory' | 'lab' | 'rsi';
+  title: string;
+  endpoint: string;
+  status: CapabilityStatus;
+  wired: boolean;
+  note: string;
+}
+
+export interface LabRequestSummary {
+  request_id: string;
+  task_id?: string | null;
+  run_id?: string | null;
+  node_id?: string | null;
+  candidate_id?: string | null;
+  source_plan_id?: string | null;
+  source_intent_id?: string | null;
+  package_id?: string | null;
+  release_digest?: string | null;
+  state: string;
+  outcome?: string | null;
+  report_valid?: boolean | null;
+  checks_summary?: string | null;
+  message_count?: number;
+  open_questions?: number;
+  invalid_count?: number;
+  ignored_count?: number;
+  accepted_by?: string | null;
+  target_id?: string | null;
+  hardware?: string | null;
+  accepted_profile?: string | null;
+  admission_ok?: boolean | null;
+  manager_verified?: boolean | null;
+  diagnosis_count?: number;
+  diagnosis_ids?: string[];
+  latest_diagnosis_question?: string | null;
+  verdict?: string | null;
+  valid?: boolean | null;
+  report_sha256?: string | null;
+  metrics?: Record<string, unknown>;
+  updated_at?: number | null;
+  updated_at_iso?: string | null;
+  source?: string;
+  custody_available?: boolean;
+}
+
+export interface LabRequestMessage {
+  id?: string;
+  sender?: string;
+  seq?: number;
+  type?: string;
+  at?: string;
+  timestamp?: string | number;
+  created?: string | number;
+  body?: Record<string, unknown> | null;
+}
+
+export interface LabRequestDetail extends LabRequestSummary {
+  status: CapabilityStatus;
+  admission?: Record<string, unknown> | null;
+  package?: {
+    package_id?: string | null;
+    origin?: Record<string, unknown> | null;
+    release_digest?: string | null;
+    contract?: { id?: string | null; sha256?: string | null } | null;
+    lab_task?: Record<string, unknown> | null;
+  } | null;
+  messages: LabRequestMessage[];
+  invalid_messages: unknown[];
+  diagnoses: Array<Record<string, unknown>>;
+  report?: Record<string, unknown> | null;
+  report_markdown?: string | null;
+}
+
+export interface CustodyExportResult {
+  export_id: string;
+  request_id: string;
+  task_id: string;
+  valid: boolean | null;
+  state: string | null;
+  report_sha256: string | null;
+  archive_sha256: string;
+  archive_bytes: number;
+  files: string[];
+  download_url: string;
+}
+
+export interface RsiRunEvidenceResponse {
+  status: CapabilityStatus;
+  source: string;
+  run_id: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface SlotInvokeResponse {
+  schema: string;
+  slot_id: string;
+  implemented: boolean;
+  status: CapabilityStatus;
+  contract_schema: string;
+  prerequisites?: string[];
+  message?: string;
+  result?: Record<string, unknown>;
+}
+
 export interface CockpitLineageTimelineEvent {
   loop: 'factory' | 'lab' | 'rsi';
   stage: string;
@@ -224,7 +357,14 @@ export interface CockpitSnapshot {
       degraded_reason: string | null;
       summary: Record<string, unknown>;
       health?: Record<string, unknown>;
-      requests: Record<string, unknown>[];
+      gateway_capabilities?: LabGatewayCapabilities;
+      targets?: LabTargetSummary[];
+      queue?: {
+        deliveries?: Array<Record<string, unknown>>;
+        unavailable_targets?: string[];
+      };
+      measurement_index?: LabMeasurementIndexSummary;
+      requests: LabRequestSummary[];
     };
     rsi: {
       status: CapabilityStatus;
@@ -238,6 +378,7 @@ export interface CockpitSnapshot {
     };
   };
   connections: CockpitConnection[];
+  backend_seams?: BackendSeamDescriptor[];
   deliveries: CockpitDelivery[];
   lineages: CockpitLineage[];
   slots: CockpitSlot[];
@@ -282,11 +423,60 @@ export const cockpitApi = {
     return fetchJson<{ schema: string; slots: CockpitSlot[] }>('/api/factory/cockpit/slots', { signal });
   },
 
+  getLabRequests(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['lab']> {
+    return fetchJson<CockpitSnapshot['loops']['lab']>('/api/factory/cockpit/lab/requests', { signal });
+  },
+
+  getLabRequestDetail(reqId: string, signal?: AbortSignal): Promise<LabRequestDetail> {
+    return fetchJson<LabRequestDetail>(`/api/factory/cockpit/lab/requests/${encodeURIComponent(reqId)}`, { signal });
+  },
+
+  exportLabCustody(reqId: string): Promise<CustodyExportResult> {
+    return fetchJson<CustodyExportResult>(
+      `/api/factory/cockpit/lab/requests/${encodeURIComponent(reqId)}/export-custody`,
+      { method: 'POST' },
+    );
+  },
+
+  custodyDownloadUrl(downloadUrl: string): string {
+    if (downloadUrl.startsWith('http://') || downloadUrl.startsWith('https://')) {
+      return downloadUrl;
+    }
+    return apiUrl(downloadUrl);
+  },
+
   postRsiOrchestration(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     return fetchJson<Record<string, unknown>>('/api/factory/cockpit/rsi/orchestration', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+  },
+
+  getRsiStatus(signal?: AbortSignal): Promise<CockpitSnapshot['loops']['rsi']> {
+    return fetchJson<CockpitSnapshot['loops']['rsi']>('/api/factory/cockpit/rsi/status', { signal });
+  },
+
+  getRsiRunEvidence(runId: string, signal?: AbortSignal): Promise<RsiRunEvidenceResponse> {
+    return fetchJson<RsiRunEvidenceResponse>(
+      `/api/factory/cockpit/rsi/run-evidence/${encodeURIComponent(runId)}`,
+      { signal },
+    );
+  },
+
+  async invokeSlot(slotId: string, payload: Record<string, unknown> = {}): Promise<SlotInvokeResponse> {
+    const resp = await fetch(apiUrl(`/api/factory/cockpit/slots/${encodeURIComponent(slotId)}/invoke`), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as SlotInvokeResponse & { detail?: string; error?: string };
+    if (resp.ok || resp.status === 501) {
+      return body;
+    }
+    throw new Error(body.detail || body.error || `HTTP ${resp.status}`);
   },
 };

@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.node_check
-version: 2.0.0
+version: 2.0.1
 materials:
   method:
     path: NODE-CHECK.md

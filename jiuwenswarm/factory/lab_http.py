@@ -159,9 +159,19 @@ class _Handler(BaseHTTPRequestHandler):
                     raise MailboxError('Invalid diagnosis message cursor')
                 return self._send(200, diagnosis_inbox(mailbox.thread(request_id), int(after)))
             if role == 'rsi':
+                if method == 'POST' and request_id is not None and what == 'messages' and sha is None:
+                    body = self._json_body()
+                    if (not isinstance(body, dict)
+                            or body.get('sender', 'rsi') != 'rsi'
+                            or body.get('type') != 'diagnosis_advisory'
+                            or body.get('files')):
+                        return self._error(403, 'RSI may only read diagnosis requests or post diagnosis_advisory messages')
+                    with self.server.post_lock:
+                        message = mailbox.post(request_id, 'rsi', 'diagnosis_advisory', body.get('body'), [])
+                    return self._send(201, message)
                 if method in {'POST', 'PUT'}:
                     self._drain()
-                return self._error(403, 'RSI may only read diagnosis requests')
+                return self._error(403, 'RSI may only read diagnosis requests or post diagnosis_advisory messages')
             if path == '/v1/health' and method == 'GET':
                 return self._send(200, dict(format=FORMAT, role=role))
             if path == '/v1/requests' and method == 'GET':

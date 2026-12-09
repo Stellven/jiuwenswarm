@@ -14,6 +14,7 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -525,6 +526,14 @@ class FactoryPlannerService:
         environment = self.environment()
         if not environment['tlc']:
             raise HTTPException(503, 'TLC is unavailable, so no graph can be proven: ' + environment['reason'])
+        from . import production_studio
+        policy = production_studio.settings()
+        pin = {}
+        if policy is not None:
+            try:
+                pin['compiler_version'] = production_studio.active_version(policy)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise HTTPException(503, 'Production planner registry is unavailable') from exc
         plan_id = ai_planner.new_plan_id()
         directory = self.root / plan_id
         directory.mkdir(parents=True, exist_ok=False)
@@ -543,6 +552,7 @@ class FactoryPlannerService:
                     invoke=chosen_invoke,
                     cc_root=cc_root,
                     intent_run_id=intent_run_id,
+                    **pin,
                 )
             except Exception as exc:  # never leave a run that claims to be running
                 ai_planner.PlanningRun.load(directory).update(
@@ -551,7 +561,7 @@ class FactoryPlannerService:
             finally:
                 self.active.pop(plan_id, None)
         self.active[plan_id] = asyncio.get_running_loop().create_task(go())
-        return dict(id=plan_id)
+        return dict(id=plan_id, **pin)
 
     def resume(self, plan_id, payload=None):
         directory = self._directory(plan_id)
@@ -592,6 +602,8 @@ class FactoryPlannerService:
 
 
 def attach_planner_routes(app: FastAPI, *, service=None):
+    from . import production_studio
+    production_studio.attach(app)
     service = service or FactoryPlannerService()
 
     async def call(method, *args):
