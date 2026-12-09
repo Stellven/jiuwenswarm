@@ -474,6 +474,24 @@
       "old_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
       "new_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
       "initial_canonical_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c"
+    },
+    {
+      "path": "cross_gpu_lamport_p2p/cc.yaml",
+      "old_release": "53a4450c3ba185ad659a61b49fc8408f88624ffe8ddcdb93e5b945527370b2de",
+      "new_release": "53a4450c3ba185ad659a61b49fc8408f88624ffe8ddcdb93e5b945527370b2de",
+      "initial_canonical_release": "53a4450c3ba185ad659a61b49fc8408f88624ffe8ddcdb93e5b945527370b2de"
+    },
+    {
+      "path": "pd_disaggregated_parallelism/cc.yaml",
+      "old_release": "275e0b1597f5ce4f8480d87ba347cd5424028a84d1817678abc159dcf64ef687",
+      "new_release": "275e0b1597f5ce4f8480d87ba347cd5424028a84d1817678abc159dcf64ef687",
+      "initial_canonical_release": "275e0b1597f5ce4f8480d87ba347cd5424028a84d1817678abc159dcf64ef687"
+    },
+    {
+      "path": "rust_custom_engine_workbench/cc.yaml",
+      "old_release": "5275c481b1532dd3b7390f3cccf446b6dc3c99951b7313919a8ee408f4a1399f",
+      "new_release": "5275c481b1532dd3b7390f3cccf446b6dc3c99951b7313919a8ee408f4a1399f",
+      "initial_canonical_release": "5275c481b1532dd3b7390f3cccf446b6dc3c99951b7313919a8ee408f4a1399f"
     }
   ],
   "new_packages": [
