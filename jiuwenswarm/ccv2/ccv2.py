@@ -661,12 +661,12 @@ class Host:
         grants = self.grant_list(grants)
         bound_resources = deepcopy(self.resources)
         request = {'release': release, 'capability': capability, 'inputs': inputs, 'grants': sorted(set(grants)), 'resources': bound_resources, 'timeout': timeout}
-        scope = self.consumer_scope(release)
-        if scope:
-            request['consumer_scope'] = scope
         verification = {'checks': checks, 'required': require_checks}
         if checks:
             request['verification'] = verification
+        scope = self.consumer_scope(release)
+        if scope:
+            request['consumer_scope'] = scope
         try:
             fingerprint = sha(encoded(request))
         except (TypeError, ValueError) as e:

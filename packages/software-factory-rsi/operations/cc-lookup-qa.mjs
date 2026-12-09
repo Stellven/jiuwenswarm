@@ -1,6 +1,6 @@
 import {createRecord,digest} from '../rsi/records/index.js';
 
-import {lookupProgress} from './repair-cases.mjs';
+import {forFinding,lookupProgress} from './repair-cases.mjs';
 
 const work=new WeakMap();
 const observed=new WeakMap();
@@ -33,6 +33,7 @@ function progress(c,task,status,message,extra={}) {
 
 export function notifyCCLookup(c,run_id,ref,intent) {
   const task={factory_id:c.factoryId,key:ref.sha256,run_id,ref,route_pin:intent.route_pin};
+  if (forFinding(c,ref)?.next==='stopped') return;
   const id='cc-lookup-request/'+task.key;
   if (event(c,id)) return;
   c.store.appendEvent('rsi_cc_lookup_requested',task,{id});
@@ -238,6 +239,7 @@ async function processOne(c,routes,services) {
   const rows=c.store.db.prepare("SELECT payload FROM events WHERE type='rsi_cc_lookup_requested' AND json_extract(payload,'$.factory_id')=? ORDER BY seq").all(c.factoryId);
   for (const row of rows) {
     const task=JSON.parse(row.payload);
+    if (forFinding(c,task.ref)?.next==='stopped') continue;
     const prior=last(c,'rsi_cc_lookup_state',task.key);
     if (prior?.status==='resolved' || prior?.next_at>c.now() || (observed.get(c)?.get(task.key)??0)>c.now()) continue;
     const route=routes.find(r=>r.run_id===task.run_id && digest(r)===task.route_pin);

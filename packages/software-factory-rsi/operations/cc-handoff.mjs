@@ -2,10 +2,9 @@ import {connect} from 'node:net';
 import {execFile} from 'node:child_process';
 import path from 'node:path';
 import {readFileSync} from 'node:fs';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {digest} from '../rsi/records/index.js';
-import {fileURLToPath} from 'node:url';
-import {attachSubmission,validateCriterion} from './repair-cases.mjs';
+import {attachSubmission,forFinding,validateCriterion} from './repair-cases.mjs';
 import {currentCCResolution,invalidateCCLookup} from './cc-lookup-qa.mjs';
 import {ccRequestSkill,factorySubmit,submitCCRequest} from '../integrations/m2/cc-request.js';
 
@@ -126,6 +125,7 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
   for (const row of pending.all(c.factoryId)) {
     if (!authorized()) return;
     const {factory_id,ref,run_id,resolution_ref}=JSON.parse(row.payload);
+    if (forFinding(c,ref)?.next==='stopped') continue;
     const done='cc-diagnosis-sent/'+ref.sha256;
     const route=routes.find(item=>item.run_id===run_id);
     const record=c.store.resolve(ref);

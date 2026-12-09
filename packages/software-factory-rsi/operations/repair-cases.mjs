@@ -22,10 +22,15 @@ function journal(c,field,value) {
 }
 
 export function repairCases(c) {
-  return [...new Map(journal(c).map(state=>[state.case_id,state])).values()];
+  return c.store.db.prepare(`SELECT payload, max(seq) FROM events WHERE type=?
+    AND json_extract(payload,'$.factory_id')=? GROUP BY json_extract(payload,'$.case_id') ORDER BY max(seq)`)
+    .all(eventType,c.factoryId).map(row=>JSON.parse(row.payload));
 }
 const latest=(c,id)=>journal(c,'case_id',id).at(-1);
-export const forFinding=(c,ref)=>journal(c,'finding_sha256',ref.sha256).at(-1);
+export function forFinding(c,ref) {
+  const state=journal(c,'finding_sha256',ref.sha256).at(-1);
+  return state && latest(c,state.case_id);
+}
 function record(c,state,update,key) {
   const id='repair/'+digest([state.case_id,key]);
   if (c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(id)) return latest(c,state.case_id);
@@ -34,16 +39,28 @@ function record(c,state,update,key) {
   return next;
 }
 
+export function stopRepair(c,{case_id,reason}) {
+  if (!named(reason)) throw Error('Stopping a repair requires a reason');
+  return c.store.transaction(()=>{
+    const state=latest(c,case_id);
+    if (!state) throw Error('Unknown repair case');
+    if (['closed','stopped'].includes(state.next)) return state;
+    return record(c,state,{next:'stopped',message:reason},'stop');
+  });
+}
+
 export function openRepair(c,route,ref,request={}) {
   const content=c.store.resolve(ref).payload.content??{};
   const original=request.case_id && latest(c,request.case_id);
   const case_id=original?.case_id??digest([c.factoryId,route.run_id,request.key??ref.sha256]);
   const existing=latest(c,case_id);
-  if (existing && !original) return existing;
+  if (existing && (!original || existing.next==='stopped')) return existing;
   if (route.success) validateCriterion(route.success);
   const action=content.cc_request;
   const state=original??{case_id,factory_id:c.factoryId,run_id:route.run_id,node_id:route.node_id,
     task_id:route.task_id,route_pin:digest(route),original_ref:ref,source_ref:request.source_ref??ref,
+    original_measurement:request.quantity?{quantity:request.quantity,measured:request.measured??null,
+      baseline:request.baseline??null,unit:request.unit??null}:null,
     criterion:route.success??null,claim:(request.question??action?.why??content.summary??'Investigate finding').slice(0,500)};
   return record(c,state,{finding_sha256:ref.sha256,finding_ref:ref,cc:action?.cc??route.direct?.cc??state.cc??null,
     hypothesis:(content.summary??action?.why??state.claim).slice(0,600),proposal_id:null,proposal_ref:null,
@@ -57,6 +74,32 @@ export function linkAction(c,route,original,ref) {
   return openRepair(c,route,ref,state?{case_id:state.case_id}:{});
 }
 
+// Recover already acknowledged handoffs when upgrading an existing controller journal.
+// The original route pin and immutable proposal both have to match the enrollment.
+export function recoverRepairs(c,routes) {
+  if (!routes.length) return;
+  const submissions=c.store.db.prepare(`SELECT payload FROM events e WHERE type='rsi_cc_submitted'
+    AND json_extract(payload,'$.factory_id')=? AND json_extract(payload,'$.route_pin') IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM events s WHERE s.type=? AND
+      json_extract(s.payload,'$.factory_id')=json_extract(e.payload,'$.factory_id') AND
+      json_extract(s.payload,'$.proposal_id')=json_extract(e.payload,'$.proposal_id'))`).all(c.factoryId,eventType);
+  for (const row of submissions) {
+    const result=JSON.parse(row.payload),route=routes.find(r=>digest(r)===result.route_pin);
+    if (!route || result.task_id!==route.task_id || result.node_id!==route.node_id) continue;
+    const packet=c.store.resolve(result.ref).payload.content.proposal;
+    if (packet.finding_id!==route.finding_id) continue;
+    c.store.transaction(()=>attachSubmission(c,route,packet.rsi_finding_ref,result,packet.rsi_resolution_ref));
+  }
+  for (const state of repairCases(c).filter(item=>item.next==='markdown')) {
+    const done=c.store.db.prepare('SELECT payload FROM events WHERE id=?').get('markdown-handoff/'+state.finding_sha256);
+    if (done) {
+      const receipt=JSON.parse(done.payload);
+      c.store.transaction(()=>record(c,state,{next:'evidence',message:receipt.reason??receipt.status,
+        action_ref:receipt.resultRef??null},['markdown',state.finding_sha256]));
+    }
+  }
+}
+
 export function lookupProgress(c,task,status,message,details) {
   const state=forFinding(c,task.ref);
   if (!state || !['qa','handoff'].includes(state.next)) return;
@@ -67,9 +110,10 @@ export function lookupProgress(c,task,status,message,details) {
 export function attachSubmission(c,route,ref,result,resolution) {
   const state=forFinding(c,ref)??openRepair(c,route,ref);
   const packet=c.store.resolve(result.ref).payload.content.proposal;
-  return record(c,state,{next:'scheduler',cc:packet.cc,proposal_id:result.proposal_id,proposal_ref:result.ref,
+  const stopped=state.next==='stopped';
+  return record(c,state,{next:stopped?'stopped':'scheduler',cc:packet.cc,proposal_id:result.proposal_id,proposal_ref:result.ref,
     parent_release:packet.parent_release??null,patch_sha256:packet.patch_sha256??null,
-    lookup_ref:resolution??null,message:'Awaiting Scheduler admission'},['submitted',result.proposal_id]);
+    lookup_ref:resolution??null,message:stopped?state.message:'Awaiting Scheduler admission'},['submitted',result.proposal_id]);
 }
 
 export function repairHistory(c,cc) {
@@ -145,6 +189,7 @@ export async function pollRepair(c,state,route,lookup) {
 const active=new WeakMap();
 export function startRepairPoll(c,routes,lookup) {
   if (!routes.length) return;
+  recoverRepairs(c,routes);
   if (!active.has(c)) active.set(c,new Map());
   const jobs=active.get(c);
   for (const state of repairCases(c)) {
@@ -160,10 +205,28 @@ export function startRepairPoll(c,routes,lookup) {
   }
 }
 
+export function addRepairEvidence(c,{case_id,ref,reason}) {
+  if (!named(reason)) throw Error('Describe what the new evidence changes');
+  return c.store.transaction(()=>{
+    const state=latest(c,case_id);
+    if (!state) throw Error('Unknown repair case');
+    const item=c.store.resolve(ref);
+    if (item.factory_id!==c.factoryId || item.visibility!=='development') throw Error('Expected visible evidence for this Factory');
+    if (c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get('repair/'+digest([case_id,['additional',ref]]))) return state;
+    if (state.next!=='evidence') throw Error('This case is not waiting for additional diagnosis evidence');
+    const evidence_ref=c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,refs:[ref,state.finding_ref],
+      producer:{role:'orchestrator',skills:[],models:[]},payload:{artifact_type:'rsi_repair_evidence',
+        content:{case_id,receipt:{kind:'additional',ref,reason},evidence_refs:[ref]}}}));
+    return record(c,state,{next:'diagnosis',message:reason,evidence_ref},['additional',ref]);
+  });
+}
+
 export function repairRequests(c) {
   return repairCases(c).filter(state=>state.next==='diagnosis').map(state=>({
     trigger:'repair',key:digest([state.case_id,state.evidence_ref]),case_id:state.case_id,run_id:state.run_id,
-    source_ref:state.evidence_ref,question:state.claim,cc:state.cc,route_pin:state.route_pin
+    source_ref:state.evidence_ref,question:state.claim,cc:state.cc,route_pin:state.route_pin,
+    criterion:state.criterion,original_ref:state.original_ref,hypothesis:state.hypothesis,
+    original_measurement:state.original_measurement
   }));
 }
 
