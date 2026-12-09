@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { FileText, Layers, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
+import { FileText, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CockpitKpiBar } from './CockpitKpiBar';
@@ -81,7 +81,6 @@ export function CockpitShell({
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
   const [resolvedTraceLineage, setResolvedTraceLineage] = useState<CockpitLineage | null>(null);
   const [lineageModalOpen, setLineageModalOpen] = useState<boolean>(false);
-  const [seamsPanelOpen, setSeamsPanelOpen] = useState<boolean>(false);
   const [replayActive, setReplayActive] = useState<boolean>(false);
   const [replaySpeed, setReplaySpeed] = useState<1 | 2>(1);
   const [selectedCycleIndex, setSelectedCycleIndex] = useState<number | null>(null);
@@ -312,8 +311,6 @@ export function CockpitShell({
   const stepLoopColor = activeStepObj.loop === 0 ? '#2563eb' : activeStepObj.loop === 1 ? '#059669' : '#7c3aed';
   const labBadge = capabilityBadgeMeta(snapshot?.kpi.lab.status ?? 'degraded_offline');
   const rsiBadge = capabilityBadgeMeta(snapshot?.kpi.rsi.status ?? 'degraded_offline');
-  const backendSeams = snapshot?.backend_seams ?? [];
-  const wiredSeamCount = backendSeams.filter((s) => s.wired).length;
 
   return (
     <div className="sf-cockpit" data-testid="unified-cockpit-shell" data-appearance="light">
@@ -417,18 +414,6 @@ export function CockpitShell({
                 <span>{replaySpeed}×</span>
               </button>
             )}
-            <button
-              type="button"
-              className="ck-sim-btn"
-              onClick={() => setSeamsPanelOpen((v) => !v)}
-              title="Inspect Backend Seam Wiring & Pending Contracts"
-              data-testid="cockpit-seams-toggle"
-            >
-              <Layers size={11} aria-hidden />
-              <span>
-                Seams {backendSeams.length > 0 ? `${wiredSeamCount}/${backendSeams.length}` : ''}
-              </span>
-            </button>
             <button
               type="button"
               className="ck-sim-btn"
@@ -642,21 +627,8 @@ export function CockpitShell({
       </div>
 
       {/* ==================== MAIN VIEWPORT ==================== */}
-      {tab === 'factory' && factorySub !== 'summary' && renderFactoryStage ? (
-        <FactoryOverviewPanel
-          snapshot={snapshot}
-          subTab={factorySub}
-          onChangeSubTab={(next) => {
-            setFactorySub(next);
-            navigate('factory', next);
-          }}
-          onNavigate={navigate}
-          onOpenArtifact={handleOpenArtifact}
-          renderStage={renderFactoryStage}
-        />
-      ) : (
-        <div className="ck-scroll">
-          <main className="ck-main">
+      <div className="ck-scroll">
+        <main className="ck-main">
             {error && (
               <div className="ck-banner-notice" role="alert">
                 <span>
@@ -665,56 +637,6 @@ export function CockpitShell({
                 <button type="button" className="ck-btn ck-btn-ghost" onClick={() => void refresh()}>
                   Retry
                 </button>
-              </div>
-            )}
-
-            {/* Collapsible Backend Seam & Pending Contract Matrix */}
-            {seamsPanelOpen && backendSeams.length > 0 && (
-              <div className="ck-card" data-testid="cockpit-backend-seams-panel">
-                <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
-                  <span>
-                    3-Loop Backend Seam Wiring &amp; Pending Contract Matrix ({wiredSeamCount}/{backendSeams.length} Connected)
-                  </span>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <span className="ck-pill ck-pill-muted">
-                      Zero invasive edits · Unwired seams left empty &amp; explicitly marked
-                    </span>
-                    <button
-                      type="button"
-                      className="ck-btn ck-btn-ghost"
-                      style={{ padding: '3px 9px', fontSize: 11 }}
-                      onClick={() => setSeamsPanelOpen(false)}
-                    >
-                      ✕ Hide
-                    </button>
-                  </div>
-                </div>
-                <div className="ck-seam-grid">
-                  {backendSeams.map((seam) => {
-                    const meta = capabilityBadgeMeta(seam.status);
-                    const loopTag =
-                      seam.loop === 'factory' ? 'LOOP 1 · FACTORY' : seam.loop === 'lab' ? 'LOOP 2 · LAB' : 'LOOP 3 · RSI';
-                    return (
-                      <div
-                        key={seam.id}
-                        className={`ck-seam-item ${seam.wired ? '' : 'is-pending'}`}
-                        data-testid={`backend-seam-${seam.id}`}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 9.5, fontWeight: 800, color: '#64748b' }}>{loopTag}</span>
-                          <span className={`ck-pill ${meta.pillClass}`} style={{ padding: '1px 7px', fontSize: 9.5 }}>
-                            {seam.wired ? meta.label : `PENDING · ${meta.label}`}
-                          </span>
-                        </div>
-                        <strong style={{ color: '#0f172a', fontSize: 12 }}>{seam.title}</strong>
-                        <code className="ck-mono" style={{ fontSize: 10, color: '#334155', wordBreak: 'break-all' }}>
-                          {seam.endpoint}
-                        </code>
-                        <span style={{ color: '#475569', lineHeight: 1.4 }}>{seam.note}</span>
-                      </div>
-                    );
-                  })}
-                </div>
               </div>
             )}
 
@@ -855,6 +777,8 @@ export function CockpitShell({
                 {tab === 'factory' && (
                   <FactoryOverviewPanel
                     snapshot={snapshot}
+                    selectedPoint={selectedPoint}
+                    selectedLineage={selectedLineage}
                     subTab={factorySub}
                     onChangeSubTab={(next) => {
                       setFactorySub(next);
@@ -899,7 +823,6 @@ export function CockpitShell({
             )}
           </main>
         </div>
-      )}
 
       <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
       <LineageInspectorModal
