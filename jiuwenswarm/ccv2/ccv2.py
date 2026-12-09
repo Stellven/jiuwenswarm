@@ -284,11 +284,14 @@ def tree_files(root):
     return rows
 
 
-def release_manifest_bytes(declaration, rows):
+def release_manifest_bytes(declaration, rows, *, native_runner=None):
     files = [{key: row[key] for key in ('path', 'sha256', 'size')} for row in rows]
     files.sort(key=lambda row: row['path'].encode('utf-8'))
+    manifest = {'format': 'cc-release/2', 'declaration': declaration, 'files': files}
+    if native_runner is not None:
+        manifest['native_runner'] = native_runner
     try:
-        return rfc8785.dumps({'format': 'cc-release/2', 'declaration': declaration, 'files': files})
+        return rfc8785.dumps(manifest)
     except rfc8785.CanonicalizationError as error:
         raise CCError('INVALID_DECLARATION', str(error)) from error
 
@@ -417,13 +420,25 @@ class Host:
 
     def seal(self, bundle, *, native_runner=None):
         bundle = Path(bundle).resolve()
+        source_release = None
+        if (bundle.name == 'bundle' and bundle.parent.parent.name == 'releases'
+                and re.fullmatch('[0-9a-f]{64}', bundle.parent.name)):
+            source_release = bundle.parent.name
+            stored = self.verified_manifest(bundle.parents[2], source_release).get('native_runner')
+            if stored is not None:
+                inherited = (stored['operation'], stored['image'])
+                require(native_runner in (None, inherited), 'RUNNER_CONFLICT',
+                        'Cannot change the execution policy of an installed release')
+                native_runner = inherited
         decl = load(bundle / 'cc.yaml', legacy=self.legacy)
+        rule = None
         if native_runner is not None:
             capability, image = native_runner
             cap = decl['capabilities'].get(capability, {})
             require(is_pinned_image(image) and capability not in service_entries(decl)
                     and decl['bindings'].get(cap.get('using'), {}).get('kind') == 'native',
                     'INVALID_BINDING', 'A native runner requires a callable native operation and pinned image')
+            rule = dict(operation=capability, image=image)
         rows = tree_files(bundle)
         included = {row['path'] for row in rows}
         def sealed_path(relative, missing='MISSING_MATERIAL'):
@@ -459,8 +474,10 @@ class Host:
                                else str(Path(executable).resolve())) if executable else None
             executables[name] = ({'path': executable_path, 'sha256': file_sha(executable)}
                                  if executable else {'unavailable': command})
-        canonical = release_manifest_bytes(decl, rows)
+        canonical = release_manifest_bytes(decl, rows, native_runner=rule)
         release = sha(canonical)
+        if source_release is not None:
+            require(release == source_release, 'DIGEST_MISMATCH', 'Installed release bytes or execution policy changed')
         destination = self.store / 'releases' / release
         if not destination.exists():
             destination.parent.mkdir(exist_ok=True)
@@ -472,9 +489,6 @@ class Host:
                     shutil.copy2(bundle / row['path'], out)
                     require(file_sha(out) == row['sha256'], 'SOURCE_CHANGED', row['path'])
                 (stage / 'manifest.json').write_bytes(canonical)
-                if native_runner is not None:
-                    # Publish the execution restriction with the bundle, before any caller can see the release.
-                    (stage / 'native-runner.json').write_bytes(encoded(dict(operation=capability, image=image)))
                 try:
                     stage.rename(destination)
                 except OSError as exc:
@@ -484,23 +498,18 @@ class Host:
             except Exception:
                 shutil.rmtree(stage, ignore_errors=True)
                 raise
-        if native_runner is not None:
-            require(self.native_runner_for(release, capability) == image, 'RUNNER_CONFLICT',
-                    'This release already exists under a different execution policy')
+        self.verified_manifest(self.store, release)
         local_binding = destination / ('binding-' + str(uuid.uuid4()) + '.tmp')
         local_binding.write_bytes(encoded({'executables': executables}))
         local_binding.replace(destination / 'binding.json')
         return release
 
     def native_runner_for(self, release, capability):
-        """Read the host-owned restriction outside the capsule's sealed source tree."""
-        require(isinstance(release, str) and re.fullmatch('[0-9a-f]{64}', release), 'INVALID_RELEASE', str(release))
-        try:
-            data = (self.store / 'releases' / release / 'native-runner.json').read_bytes()
-        except FileNotFoundError:
+        """Only the policy authenticated by the requested release ID can select a runner."""
+        rule = self.verified_manifest(self.store, release).get('native_runner')
+        if rule is None:
             return None
-        rule = json.loads(data, object_pairs_hook=unique_json)
-        require(isinstance(rule, dict) and rule.get('operation') == capability and is_pinned_image(rule.get('image')),
+        require(rule['operation'] == capability,
                 'DENIED', 'Release is restricted to its container-qualified operation and image')
         return rule['image']
 
@@ -508,18 +517,33 @@ class Host:
         return self.verified_release(self.store, release, legacy=self.legacy)
 
     @staticmethod
-    def verified_release(store, release, *, legacy=False):
+    def verified_manifest(store, release):
         require(isinstance(release, str) and re.fullmatch('[0-9a-f]{64}', release), 'INVALID_RELEASE', str(release))
         root = store / 'releases' / release
+        require(not os.path.lexists(root / 'native-runner.json'), 'INVALID_RELEASE',
+                'Unsealed native runner metadata requires requalification')
         require((root / 'manifest.json').is_file(), 'MISSING_RELEASE', release)
         data = (root / 'manifest.json').read_bytes()
-        manifest = json.loads(data, object_pairs_hook=unique_json)
         try:
+            manifest = json.loads(data, object_pairs_hook=unique_json)
             canonical = rfc8785.dumps(manifest)
             validate_schema('messages.schema.json', manifest, 'release')
-        except (ValidationError, rfc8785.CanonicalizationError) as error:
+        except (ValidationError, json.JSONDecodeError, UnicodeDecodeError, rfc8785.CanonicalizationError) as error:
             raise CCError('INVALID_RELEASE', str(error)) from error
         require(sha(canonical) == release, 'DIGEST_MISMATCH', 'Release index changed')
+        if 'native_runner' in manifest:
+            rule = manifest['native_runner']
+            declaration = manifest['declaration']
+            cap = declaration.get('capabilities', {}).get(rule['operation'], {})
+            require(is_pinned_image(rule['image']) and rule['operation'] not in service_entries(declaration)
+                    and declaration.get('bindings', {}).get(cap.get('using'), {}).get('kind') == 'native',
+                    'INVALID_RELEASE', 'Invalid native runner binding in release index')
+        return manifest
+
+    @staticmethod
+    def verified_release(store, release, *, legacy=False):
+        manifest = Host.verified_manifest(store, release)
+        root = store / 'releases' / release
         bundle = root / 'bundle'
         require(normalize(manifest['declaration'], legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'Index declaration is not normalized')
         require(load(bundle/'cc.yaml', legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'cc.yaml and indexed declaration differ')

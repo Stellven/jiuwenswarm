@@ -15,7 +15,7 @@ import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import api, cc_factory, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
-from jiuwenswarm.factory import cc_proposal_intake
+from jiuwenswarm.factory import cc_proposal_intake, rsi_cc_lookup
 from jiuwenswarm.factory.node_finalize import draft_final
 from jiuwenswarm.factory.node_worker import actor_catalog
 from jiuwenswarm.factory.store import Store
@@ -298,6 +298,11 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
                       release=child['release'], call=actual['key'], output=actual['outputs'])
         if native:
             before, after = host.release(parent)[0], host.release(child['release'])[0]
+            assert proof['release']['manifest']['native_runner'] == {'operation': operation, 'image': image}
+            with Store.open_readonly(home) as reader:
+                inventory = rsi_cc_lookup.lookup(reader, 'task', 'inspect', evidence['obs_id'], {'cc': cc})
+            pinned, = inventory['candidates']
+            assert pinned['source'] == 'node_final' and pinned['release'] == child['release']
             assert before['id'] == after['id'] == cc
             assert (before['version'], after['version']) == ('1.0.3', '1.0.4')
             assert before['bindings'] == after['bindings']

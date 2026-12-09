@@ -120,9 +120,11 @@ class Trace:
         manifest = json.loads(data)
         require(manifest['format'] == 'cc-release/2' and manifest['declaration']['id'] == cc,
                 f'CC release manifest identity mismatch: {release}')
-        return dict(release_digest=release, status='manifest_verified',
-                    manifest=dict(location=path.relative_to(self.home).as_posix(), sha256=release,
-                                  version=manifest['declaration']['version']))
+        summary = dict(location=path.relative_to(self.home).as_posix(), sha256=release,
+                       version=manifest['declaration']['version'])
+        if 'native_runner' in manifest:
+            summary['native_runner'] = manifest['native_runner']
+        return dict(release_digest=release, status='manifest_verified', manifest=summary)
 
     def planner_history(self, run_id):
         """Link the scheduler's account to the original graph and the actual graph mutation."""
@@ -421,6 +423,12 @@ class Trace:
                             and is_digest((qualification['values']['source'] or {}).get('sha256')),
                             f'Wrong CC qualification source: {ref}')
                     qualification['release'] = self.capsule_release(value['release'], value['cc'])
+                    if value.get('route') == 'ccv2-native-image':
+                        manifest = qualification['release']['manifest'] or {}
+                        require(isinstance(value.get('native_runner_image'), str)
+                                and manifest.get('native_runner') == {
+                                    'operation': value['operation'], 'image': value['native_runner_image']},
+                                f'Qualification runner differs from the sealed CC release: {ref}')
                     qualifications[ref] = qualification
                     if value.get('checks'):
                         findings.append(dict(qualification, values=fields(qualification['values'],

@@ -101,6 +101,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     from jiuwenswarm.ccv2.agent_mcp import Catalog
     from jiuwenswarm.ccv2.ccv2 import CCError, Host, port
     from .cc_roles import release_kit
+    from .cc_selection import require_selected_runner
     from .final_binding import frozen_binding, require_binding_current
     from .scheduler_actions import require_running, selected_capsules
     from .store import Store
@@ -118,6 +119,9 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         bound = {cc: pin['release'] for cc, pin in (pins or {}).get('releases', {}).items()}
         final = None
         selected = selected_capsules(store, task_id, node_id, bound_releases=bound) if node_id else {}
+        for pin in selected.values():
+            registration = store.read(task_id, pin['registration'])['values']
+            require_selected_runner(store.home / 'ccstore', pin, registration)
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']
@@ -134,8 +138,6 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                 release = host.prepare(path.parent)
                 releases[cc] = release
     kits, artifact_ports = {}, {}
-    native_runners = {pin['release']: pin['native_runner_image'] for pin in selected.values()
-                      if 'native_runner_image' in pin}
     for cc, release in releases.items():
         declaration, bundle = host.release(release)
         kit = release_kit(declaration, bundle, 'actor')
@@ -212,8 +214,6 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
 
         def call(self, release, capability, inputs, **options):
             self._admit(release, capability, inputs)
-            if release in native_runners:
-                options['native_runner_image'] = native_runners[release]
             return super().call(release, capability, inputs, **options)
 
         def start(self, release, capability, inputs=None, **options):
