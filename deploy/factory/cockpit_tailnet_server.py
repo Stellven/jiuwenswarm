@@ -88,6 +88,37 @@ def default_dist_dir() -> Path:
     return repo_root / 'jiuwenswarm' / 'channels' / 'web' / 'frontend' / 'dist'
 
 
+def _collect_extra_store_dirs(
+    explicit_stores: list[Path] | None,
+    rsi_ops_dir: Path | None,
+) -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | Path) -> None:
+        text = str(raw).strip()
+        if text and text not in seen:
+            seen.add(text)
+            roots.append(text)
+
+    for seg in (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').split(os.pathsep):
+        _add(seg)
+    for item in explicit_stores or []:
+        _add(item.expanduser())
+    if rsi_ops_dir is not None:
+        sources_file = rsi_ops_dir.expanduser() / 'view' / 'report-sources.json'
+        if sources_file.is_file():
+            try:
+                import json as _json
+                data = _json.loads(sources_file.read_text(encoding='utf-8'))
+                for src in (data.get('sources') or []) if isinstance(data, dict) else []:
+                    if isinstance(src, dict) and src.get('root'):
+                        _add(str(src['root']))
+            except (OSError, ValueError):
+                pass
+    return roots
+
+
 def create_cockpit_app(
     *,
     dist_dir: Path | None = None,
@@ -95,6 +126,7 @@ def create_cockpit_app(
     lab_url: str | None = None,
     rsi_url: str | None = None,
     rsi_ops_dir: Path | None = None,
+    extra_stores: list[Path] | None = None,
     read_only: bool = True,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
@@ -113,6 +145,10 @@ def create_cockpit_app(
                     content={'detail': 'This live Cockpit preview port is running in read-only mode.'},
                 )
             return await call_next(request)
+
+    extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
+    if extra_roots:
+        os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
 
     # Pure service instances read configured FACTORY_*_ROOT directories without invoking
     # production_studio.attach(app), so they never conflict with factory-production-studio.service.
@@ -227,6 +263,11 @@ def _parse_args() -> argparse.Namespace:
         help='Optional RSI operations directory for file fallback.',
     )
     parser.add_argument(
+        '--extra-stores',
+        default=os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES', ''),
+        help='Optional colon-separated directories of additional active CLI Factory stores to observe read-only.',
+    )
+    parser.add_argument(
         '--allow-writes',
         action='store_true',
         help='Disable the default read-only guard and allow POST/PUT/DELETE requests to /api/*.',
@@ -238,12 +279,14 @@ def main() -> None:
     import uvicorn
 
     args = _parse_args()
+    extra_store_list = [Path(p) for p in args.extra_stores.split(os.pathsep) if p.strip()] if args.extra_stores else []
     app = create_cockpit_app(
         dist_dir=Path(args.dist) if args.dist else None,
         studio_socket=Path(args.studio_socket) if args.studio_socket else None,
         lab_url=args.lab_url or None,
         rsi_url=args.rsi_url or None,
         rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
+        extra_stores=extra_store_list,
         read_only=not args.allow_writes,
     )
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)

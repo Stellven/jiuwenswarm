@@ -18,7 +18,9 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tarfile
+import time
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
@@ -319,11 +321,110 @@ class FactoryLoopAdapter:
         planner_service: Any = None,
         scheduler_service: Any = None,
         factory_service: Any = None,
+        extra_store_dirs: list[str | Path] | None = None,
     ):
         self.intent_service = intent_service
         self.planner_service = planner_service
         self.scheduler_service = scheduler_service
         self.factory_service = factory_service
+        self._explicit_extra_store_dirs = (
+            [Path(p).expanduser() for p in extra_store_dirs if p]
+            if extra_store_dirs is not None else None
+        )
+
+    def _resolved_extra_store_dirs(self) -> list[Path]:
+        raw_roots: list[Path] = []
+        if self._explicit_extra_store_dirs is not None:
+            raw_roots.extend(self._explicit_extra_store_dirs)
+        env_raw = (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').strip()
+        if env_raw:
+            for seg in env_raw.split(os.pathsep):
+                seg = seg.strip()
+                if seg:
+                    raw_roots.append(Path(seg).expanduser())
+
+        discovered: list[Path] = []
+        seen: set[Path] = set()
+        for root in raw_roots:
+            try:
+                if not root.is_dir():
+                    continue
+                if (root / 'factory.sqlite').is_file():
+                    resolved = root.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        discovered.append(resolved)
+                    continue
+                # Scan up to 2 levels deep for CLI factory.sqlite stores (e.g. ~/studio-runs/<campaign>/<store>)
+                for pattern in ('*/factory.sqlite', '*/*/factory.sqlite'):
+                    for db_path in sorted(root.glob(pattern)):
+                        parent = db_path.parent.resolve()
+                        if parent not in seen:
+                            seen.add(parent)
+                            discovered.append(parent)
+            except OSError:
+                continue
+        return discovered
+
+    def _scan_external_store(self, folder: Path) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Read-only inspection of an external CLI Factory store (never writes or creates locks)."""
+        db_file = folder / 'factory.sqlite'
+        if not db_file.is_file():
+            return [], 0, [], []
+        runs: list[dict[str, Any]] = []
+        active_count = 0
+        deliveries: list[dict[str, Any]] = []
+        stored_lab: list[dict[str, Any]] = []
+        now = time.time()
+        try:
+            mtime = db_file.stat().st_mtime
+            wal_file = folder / 'factory.sqlite-wal'
+            if wal_file.is_file():
+                mtime = max(mtime, wal_file.stat().st_mtime)
+            recently_active = (now - mtime) <= 180.0
+        except OSError:
+            recently_active = False
+
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            con.row_factory = sqlite3.Row
+            try:
+                rows = con.execute(
+                    'SELECT task_id, objective, target, revision, evidence_cursor, created, contract_id '
+                    'FROM tasks ORDER BY rowid DESC LIMIT 12'
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return [], 0, [], []
+
+        for idx, row in enumerate(rows):
+            tid = str(row['task_id'] or '').strip()
+            if not tid:
+                continue
+            run_id = f'{folder.name}:{tid}'
+            is_active = bool(recently_active and idx == 0)
+            if is_active:
+                active_count += 1
+            created_ts = parse_timestamp(row['created'])
+            runs.append({
+                'run_id': run_id,
+                'task_id': tid,
+                'state': 'running' if is_active else 'completed',
+                'created_at': created_ts,
+                'created_at_iso': iso_utc(created_ts),
+                'target': str(row['target'] or '').strip('"'),
+                'objective': str(row['objective'] or '')[:180],
+                'revision': row['revision'],
+                'evidence_cursor': row['evidence_cursor'],
+                'contract_id': row['contract_id'],
+                'store_name': folder.name,
+                'source': 'external_factory_store',
+            })
+            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {})
+            deliveries.extend(run_dels)
+            stored_lab.extend(run_lab)
+        return runs, active_count, deliveries, stored_lab
 
     def _iter_scheduler_homes(self) -> list[tuple[str, Path, str, dict[str, Any]]]:
         if self.scheduler_service is None or not hasattr(self.scheduler_service, '_homes'):
@@ -579,6 +680,7 @@ class FactoryLoopAdapter:
             except Exception:  # noqa: BLE001
                 plans = []
 
+        seen_folders: set[Path] = set()
         if self.scheduler_service is not None:
             try:
                 res = self.scheduler_service.listing()
@@ -588,9 +690,28 @@ class FactoryLoopAdapter:
                 scheduler_runs = []
 
             for run_id, folder, task_id, meta in self._iter_scheduler_homes():
+                try:
+                    seen_folders.add(folder.resolve())
+                except OSError:
+                    pass
                 run_deliveries, run_lab = self._inspect_store_run(run_id, folder, task_id, meta)
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
+
+        # Also read-only scan any active external CLI Factory stores (e.g., ~/studio-runs, ~/lab-loop-m2/factory-home)
+        for ext_folder in self._resolved_extra_store_dirs():
+            if ext_folder in seen_folders:
+                continue
+            seen_folders.add(ext_folder)
+            ext_runs, ext_active, ext_dels, ext_lab = self._scan_external_store(ext_folder)
+            if ext_runs:
+                has_any_service = True
+                scheduler_runs.extend(ext_runs)
+                active_schedulers += ext_active
+                deliveries.extend(ext_dels)
+                stored_lab_requests.extend(ext_lab)
+
+        scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
 
         finished_plans = [p for p in plans if p.get('state') in {'succeeded', 'failed', 'rejected', 'awaiting_cc'}]
         succeeded_plans = [p for p in finished_plans if p.get('state') == 'succeeded']
@@ -1904,9 +2025,90 @@ class RsiBridgeAdapter:
             merged['triage'] = triage
         return merged
 
+    def _read_handoff_items(self, ops_dir: Path | None) -> list[dict[str, Any]]:
+        """Read verified report handoff items read-only from orchestrator/report-handoff.sqlite."""
+        if ops_dir is None:
+            return []
+        db_file = ops_dir / 'orchestrator' / 'report-handoff.sqlite'
+        if not db_file.is_file():
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    'SELECT id, state, changed, details FROM items ORDER BY changed DESC LIMIT 100'
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return []
+
+        for row in rows:
+            item_id, state_val, changed_val, raw_details = row
+            details: dict[str, Any] = {}
+            if isinstance(raw_details, str) and raw_details.strip():
+                try:
+                    parsed = json.loads(raw_details)
+                    if isinstance(parsed, dict):
+                        details = parsed
+                except ValueError:
+                    pass
+            changed_ts: float | None = None
+            if isinstance(changed_val, (int, float)):
+                changed_ts = float(changed_val) / 1000.0 if float(changed_val) > 1e11 else float(changed_val)
+            else:
+                changed_ts = parse_timestamp(changed_val)
+            items.append({
+                'id': str(item_id),
+                'receipt_sha256': str(item_id).split('/', 1)[-1] if '/' in str(item_id) else str(item_id),
+                'state': str(state_val or 'observed'),
+                'decision': str(state_val or 'observed'),
+                'updated_at': changed_ts,
+                'updated_at_iso': iso_utc(changed_ts),
+                'request_id': details.get('request_id'),
+                'run_id': details.get('run_id'),
+                'task_id': details.get('task_id'),
+                'package_id': details.get('package_id'),
+                'release_digest': details.get('release_digest'),
+                'report_sha256': details.get('report_sha256'),
+            })
+        return items
+
+    @staticmethod
+    def _extract_diagnoses_from_status(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Extract public diagnosis & planner-admission timeline events from :19207 status.json."""
+        entries: list[dict[str, Any]] = []
+        for adm in payload.get('plannerAdmissions') or []:
+            if not isinstance(adm, dict):
+                continue
+            entries.append({
+                'diagnosis_key': f"planner-admission/{str(adm.get('version') or '')[:12]}",
+                'status': 'admitted',
+                'task_id': adm.get('workload'),
+                'summary': f"Admitted RSI planner gen {adm.get('generation', 1)} ({str(adm.get('version') or '')[:12]})",
+                'receipt_sha256': adm.get('receipt'),
+            })
+        orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
+        for idx, entry in enumerate(orch.get('logs') or []):
+            if not isinstance(entry, dict):
+                continue
+            msg = str(entry.get('message') or '')
+            if 'diagnos' not in msg.lower() and str(entry.get('stage') or '').lower() not in {'promote', 'change', 'critic'}:
+                continue
+            entries.append({
+                'diagnosis_key': str(entry.get('id') or f'rsi-log-{idx}'),
+                'status': str(entry.get('level') or entry.get('stage') or 'recorded').lower(),
+                'summary': msg,
+                'at': entry.get('at'),
+                'updated_at': parse_timestamp(entry.get('at')),
+            })
+        return entries
+
     def get_status(self) -> dict[str, Any]:
         url = self._resolved_url()
         token = self._resolved_token()
+        ops_dir = self._resolved_ops_dir()
         degraded_reason: str | None = None
 
         if url:
@@ -1915,15 +2117,20 @@ class RsiBridgeAdapter:
                 code, body = _http_json(url, 'GET', '/status.json', headers=headers, timeout=self.timeout)
                 if code == 200 and isinstance(body, dict):
                     summary = self._summarize_payload(body)
+                    handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
+                    diagnoses = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
+                    summary_meta = {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}}
+                    if handoffs and not summary_meta.get('handoff_count'):
+                        summary_meta['handoff_count'] = len(handoffs)
                     return public_cockpit_value(
                         {
                             'status': CapabilityStatus.LIVE.value,
                             'source': 'rsi_cockpit_http',
                             'degraded_reason': None,
                             'operator_configured': bool(token),
-                            'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
-                            'report_handoffs': summary['report_handoffs'],
-                            'diagnoses': summary['diagnoses'],
+                            'summary': summary_meta,
+                            'report_handoffs': handoffs,
+                            'diagnoses': diagnoses,
                             'raw_status': body,
                         },
                         extra_secrets=self.secrets(),
@@ -1932,11 +2139,12 @@ class RsiBridgeAdapter:
             except Exception as exc:  # noqa: BLE001
                 degraded_reason = f'RSI cockpit unreachable: {type(exc).__name__}'
 
-        ops_dir = self._resolved_ops_dir()
         if ops_dir is not None:
             fallback_data = self._read_ops_fallback(ops_dir)
             if fallback_data is not None:
                 summary = self._summarize_payload(fallback_data)
+                handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
+                diagnoses = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
                 return public_cockpit_value(
                     {
                         'status': CapabilityStatus.DEGRADED_FILE_FALLBACK.value,
@@ -1944,8 +2152,8 @@ class RsiBridgeAdapter:
                         'degraded_reason': degraded_reason or 'RSI HTTP offline; reading local view/*.json snapshots.',
                         'operator_configured': bool(token),
                         'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
-                        'report_handoffs': summary['report_handoffs'],
-                        'diagnoses': summary['diagnoses'],
+                        'report_handoffs': handoffs,
+                        'diagnoses': diagnoses,
                         'raw_status': fallback_data,
                     },
                     extra_secrets=self.secrets(),
