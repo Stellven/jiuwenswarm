@@ -167,10 +167,16 @@ def check_incremental(config, manifest, crate_read, read):
     require(re.search(r'\bint32_t\s+' + symbol + r'\s*\([^;{}]*\)\s*;', header),
             'Generated header must declare the same i32 status export')
     hook = read(config['dispatch'])
-    require(re.search(r'\b' + symbol + r'\s*\(', strip_comments(hook))
-            and re.search(r'\b(?:std::)?getenv\s*\(\s*"' + GATE + r'"\s*\)',
-                          strip_comments(hook, keep_strings=True)),
-            'ggml dispatch source must call the export and read the opt-out gate')
+    dispatch_code = strip_comments(hook)
+    dispatch_literals = strip_comments(hook, keep_strings=True)
+    gate_read = rf'\b(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*"{GATE}"\s*\)\s*;'
+    exact_opt_in = (
+        gate_read + r'[^{}]*?\b\1\s*(?:!=\s*(?:nullptr|NULL)\s*)?&&\s*'
+        r'(?:std::)?strcmp\s*\(\s*\1\s*,\s*"1"\s*\)\s*==\s*0\b'
+    )
+    require(re.search(r'\b' + symbol + r'\s*\(', dispatch_code)
+            and re.search(exact_opt_in, dispatch_literals),
+            'ggml dispatch source must call the export and enable it only for literal "1"')
 
 
 def check_greenfield(config, crate, manifest, read):

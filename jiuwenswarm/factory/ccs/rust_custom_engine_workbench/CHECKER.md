@@ -23,6 +23,13 @@ Use the CC v2 stdin packet `{"capability":"…","inputs":{…}}`. The runner rea
 - Greenfield config has `mode: "greenfield"`, `crate` in the root Cargo workspace, a Cargo binary `entrypoint`, `cuda` and `ptx` paths and a `kernel` symbol present in both sources. PTX targets `sm_121`. Use `std::env::var` or `std::env::var_os` in the engine entry point.
 - The gate contains `env: "AI4R_RUST_ENGINE"`, route `rust` for `"1"`, and the baseline route for `unset`, `"0"` and `invalid`. The baseline route is `stock` for incremental or `stock_adapter` for greenfield. Populate it from actual dispatch probes.
 
+For incremental dispatch preflight, use a null-safe comparison such as
+`if (gate && std::strcmp(gate, "1") == 0)` after reading
+`std::getenv("AI4R_RUST_ENGINE")` into `gate`. Trace that decision to the
+actual call, and verify status-based fallback with enabled, unset, zero and
+invalid inputs. Run the AArch64 C-link smoke against the same archive and
+generated header used by the engine.
+
 Inspect the compiled static archive with `nm`, compare the generated header to the linked C call site and exercise an injected panic and status recovery through the ABI. Verify effective build flags permit unwinding, including Cargo config and environment overrides. Source checks cover the documented wrapper pattern and integration-test entry points. Use compiled tests to check pointer validity, ABI layout, actual gate branches and harness correctness. For greenfield, retain a build and a kernel launch receipt identifying the loaded PTX.
 
 ## Numerical parity

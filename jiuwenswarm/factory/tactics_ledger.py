@@ -137,18 +137,23 @@ def list_tactics(
     pack_id: str | None = None,
     cc: str | None = None,
     category: str | None = None,
+    task_ids: list[str] | None = None,
     include_defaults: bool = True,
     limit: int = 20,
 ) -> list[dict]:
     """Return recorded tactics (newest first) followed by seeded GB10/uSmith negative lessons."""
     rows: list[dict] = []
-    if store is not None:
+    if store is not None and task_ids != []:
         host = getattr(store, '_store', store)
+        scope = ''
+        if task_ids:
+            slots = ','.join('?' for _ in task_ids)
+            scope = f' AND task_id IN ({slots})'
         try:
             for row in host._db.execute(
                 'SELECT task_id, obs_id, "values", created FROM observations '
-                'WHERE kind = ? ORDER BY created DESC, rowid DESC LIMIT ?',
-                (TACTIC_KIND, max(limit * 3, 40)),
+                f'WHERE kind = ?{scope} ORDER BY created DESC, rowid DESC LIMIT ?',
+                (TACTIC_KIND, *(task_ids or ()), max(limit * 3, 40)),
             ).fetchall():
                 vals = json.loads(row['values']) if row['values'] else {}
                 vals.setdefault('task_id', row['task_id'])

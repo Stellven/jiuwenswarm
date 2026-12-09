@@ -253,6 +253,57 @@ def snapshot_diff(checkout, *, base=None, read_only=True):
         return git("diff", "--binary", "--full-index", "--no-renames", base or "HEAD", tree, env=env)
 
 
+def added_c_source(patch: bytes) -> str:
+    """Return added C-family code with comments masked using each hunk's context."""
+    tokens = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*.*?(?:\*/|\Z)|//[^\n]*''', re.DOTALL)
+    source = False
+    hunk: list[str] = []
+    added: list[bool] = []
+    output: list[str] = []
+
+    def flush():
+        if hunk:
+            code = tokens.sub(
+                lambda match: re.sub(r"[^\n]", " ", match[0]) if match[0].startswith("/") else match[0],
+                "\n".join(hunk),
+            )
+            output.extend(line if is_added else "" for line, is_added in zip(code.split("\n"), added))
+            output.append("")
+            hunk.clear()
+            added.clear()
+
+    in_hunk = False
+    for line in patch.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("diff --git "):
+            flush()
+            source = in_hunk = False
+        elif not in_hunk and line.startswith("+++ "):
+            source = Path(line[4:].strip('"').split("\t", 1)[0]).suffix in C_LIKE_SUFFIXES
+        elif line.startswith("@@ "):
+            flush()
+            in_hunk = source
+        elif in_hunk and line[:1] in {"+", " "}:
+            hunk.append(line[1:])
+            added.append(line[0] == "+")
+    flush()
+    return "\n".join(output)
+
+
+def check_opt_in_source(added: str, env_gate: str, marker_prefix: str) -> list[dict]:
+    """Check for a literal opt-in comparison and an actual INFO call in source additions."""
+    read = rf'(?:std::)?getenv\s*\(\s*"{re.escape(env_gate)}"\s*\)'
+    comparison = r'\b(?:std::)?strcmp\s*\(\s*{value}\s*,\s*"1"\s*\)\s*==\s*0\b'
+    cached_comparison = comparison.replace("{value}", r"\1")
+    cached = rf'\b(\w+)\s*=\s*{read}\s*;[^{{}}]*?\b\1\s*(?:!=\s*nullptr\s*)?&&\s*{cached_comparison}'
+    marker = rf'\b(?:LLAMA_LOG_INFO|GGML_LOG_INFO|LOG_INF)\s*\(\s*"{re.escape(marker_prefix)}: active\b'
+    return [
+        dict(name="opt_in_env_gate", status="pass" if re.search(cached, added) else "fail",
+             detail=f'{env_gate} must be read and compared to literal "1"'),
+        dict(name="activation_marker_lv3", status="pass" if re.search(marker, added) else "fail",
+             detail=f"Required INFO marker: {marker_prefix}: active"),
+    ]
+
+
 def _strip_c_comments_and_strings(text: str) -> str:
     """Remove C/C++/CUDA comments, string literals, and char literals for brace balance."""
     out: list[str] = []

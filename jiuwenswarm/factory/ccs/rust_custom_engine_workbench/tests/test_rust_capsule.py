@@ -60,7 +60,8 @@ def workspace_inputs(root, mode):
         write(root, 'engine/cbindgen.toml', 'language = "C"\n')
         write(root, 'engine/kernel.h', 'int32_t ai4r_kernel(void);\n')
         write(root, 'ggml/dispatch.cpp',
-              'if (auto gate = std::getenv("AI4R_RUST_ENGINE")) { ai4r_kernel(); }\n')
+              'const char *gate = std::getenv("AI4R_RUST_ENGINE");\n'
+              'if (gate && std::strcmp(gate, "1") == 0) { ai4r_kernel(); }\n')
         config = dict(mode=mode, crate='engine', symbol='ai4r_kernel',
                       header='engine/kernel.h', dispatch='ggml/dispatch.cpp')
         baseline = 'stock'
@@ -93,6 +94,7 @@ def test_valid_workspaces_and_paired_parity(tmp_path, mode):
     ('engine/src/lib.rs', 'std::mem::forget(payload); -1', 'panic!("again")'),
     ('engine/kernel.h', 'ai4r_kernel', 'another_symbol'),
     ('ggml/dispatch.cpp', 'AI4R_RUST_ENGINE', 'WRONG_GATE'),
+    ('ggml/dispatch.cpp', 'gate && std::strcmp(gate, "1") == 0', 'gate'),
     ('engine/tests/parity.rs', 'fn greedy_token_parity', 'fn missing_token_check'),
 ])
 def test_rejects_broken_ffi_and_harness(tmp_path, name, before, after):

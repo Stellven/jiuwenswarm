@@ -289,7 +289,9 @@ def build_agent_context(host, task, node, final=None):
     - prior_lessons: recent cross-run lab outcomes & stable failures so agents never repeat dead ends
     - branch_role: explicit hypothesis/differentiation for multi-delivery concurrent branches
     """
+    from .controller import read_tasks
     from .scheduler import catalog
+    from .tactics_ledger import list_tactics
     known = catalog()
     callable_tools = {}
     for entry in (final or {}).get('ccs') or ():
@@ -300,19 +302,22 @@ def build_agent_context(host, task, node, final=None):
         if actor_caps:
             callable_tools[cc_id] = actor_caps
 
+    cur_tid = task.get('task_id')
+    try:
+        allowed_tasks = set(read_tasks(task))
+    except ValueError:
+        allowed_tasks = set()
+    if cur_tid:
+        allowed_tasks.add(cur_tid)
+    if hasattr(host, 'readable'):
+        scoped_allowed = set(host.readable)
+        if getattr(host, 'task_id', None):
+            scoped_allowed.add(host.task_id)
+        allowed_tasks &= scoped_allowed
+    ordered_allowed = sorted(allowed_tasks)
+
     prior_lessons = []
     try:
-        from .controller import read_tasks
-        cur_tid = task.get('task_id')
-        allowed_tasks = set(read_tasks(task))
-        if cur_tid:
-            allowed_tasks.add(cur_tid)
-        if hasattr(host, 'readable'):
-            scoped_allowed = set(host.readable)
-            if getattr(host, 'task_id', None):
-                scoped_allowed.add(host.task_id)
-            allowed_tasks &= scoped_allowed
-        ordered_allowed = sorted(allowed_tasks)
         db = getattr(host, '_store', host)._db
         rows = []
         if ordered_allowed:
@@ -337,6 +342,11 @@ def build_agent_context(host, task, node, final=None):
     context = dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
+        tactics_lessons=[
+            dict(tactic_id=row.get('tactic_id'), outcome=row.get('outcome'),
+                 lesson=(row.get('lesson') or row.get('hypothesis') or '')[:500], obs_id=row.get('obs_id'))
+            for row in list_tactics(host, task_ids=ordered_allowed, limit=5)
+        ],
         branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),
         branch_id=node.get('node_id'),
         branch_objective=node.get('objective') or node.get('title'),

@@ -16,11 +16,11 @@
   },
   "materials": {
     "method": {
-      "for": "actor",
+      "for": "both",
       "kind": "method"
     },
     "source_map": {
-      "for": "actor",
+      "for": "both",
       "kind": "reference"
     },
     "cuda_graph_pipeline": {

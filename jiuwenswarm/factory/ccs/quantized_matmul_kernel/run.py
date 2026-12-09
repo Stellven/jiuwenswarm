@@ -26,6 +26,10 @@ ALLOWED_PATHS = {
     "ggml/src/ggml-cuda/mmvq.cuh",
     "ggml/src/ggml-cuda/qmm-switch.cuh",
 }
+ARM64_CPU_PATHS = {
+    "ggml/src/ggml-cpu/arch/arm/quants.c",
+    "ggml/src/ggml-cpu/ggml-cpu.c",
+}
 # Paths the component must not edit even when a work order is broad.
 PROTECTED = re.compile(r"^(?:src/|include/|tools/|common/|ggml/include/|ggml/src/(?!ggml-cuda/)|ggml/src/ggml-cuda/(?:vecdotq|convert|common|fattn|mmid|mmvf|mmq-vec-dot|mmq-load-tiles|quantize)[^/]*$)")
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp"}
@@ -120,7 +124,7 @@ def source_additions(postimage, added):
 GATE_DECLARATION = (
     r'^[ \t]*(?:static[ \t]+)?(?:const[ \t]+char[ \t]*\*(?:[ \t]*const)?|auto[ \t]*\*?)[ \t]*(\w+)[ \t]*=[ \t]*'
     r'(?:std::)?getenv[ \t]*\([ \t]*"{gate}"[ \t]*\)[ \t]*;'
-    r'[ \t]*\n[ \t]*(?:static[ \t]+)?const[ \t]+bool[ \t]+\w+[ \t]*=[ \t]*\1[ \t]*!=[ \t]*nullptr[ \t]*&&[ \t]*'
+    r'[ \t]*\n[ \t]*(?:static[ \t]+)?const[ \t]+bool[ \t]+\w+[ \t]*=[ \t]*\1[ \t]*!=[ \t]*(?:nullptr|NULL)[ \t]*&&[ \t]*'
     r'(?:std::)?strcmp[ \t]*\([ \t]*\1[ \t]*,[ \t]*"1"[ \t]*\)[ \t]*==[ \t]*0[ \t]*;'
 )
 
@@ -128,12 +132,12 @@ GATE_DECLARATION = (
 def gate_matches(hunks, env_gate, policy):
     pattern = GATE_DECLARATION.replace("{gate}", re.escape(env_gate))
     if policy == "default_on":
-        pattern = (pattern.replace(r"!=[ \t]*nullptr[ \t]*&&", r"==[ \t]*nullptr[ \t]*\|\|")
+        pattern = (pattern.replace(r"!=[ \t]*(?:nullptr|NULL)[ \t]*&&", r"==[ \t]*(?:nullptr|NULL)[ \t]*\|\|")
                    .replace(r'"1"[ \t]*\)[ \t]*==', r'"0"[ \t]*\)[ \t]*!='))
     return any(re.search(pattern, hunk, re.MULTILINE) for hunk in hunks)
 
 
-def gate_reads(hunks, env_gate):
+def gate_reads(hunks, env_gate, *, hot_path=HOT_PATH):
     """Classify each added read of the gate as cached (static) or a plain local."""
     pattern = rf'^[ \t]*(static[ \t]+)?[^\n=;]*=[ \t]*(?:std::)?getenv[ \t]*\([ \t]*"{re.escape(env_gate)}"'
     reads = [match for hunk in hunks for match in re.finditer(pattern, hunk, re.MULTILINE)]
@@ -144,7 +148,7 @@ def gate_reads(hunks, env_gate):
         return "pass", f"{cached} read(s) of {env_gate} are static, evaluated once"
     detail = (f"{len(reads) - cached} read(s) of {env_gate} are plain locals. Confirm each runs once at "
               "construction and never on a per-operation path")
-    return ("fail" if HOT_PATH else "info"), detail
+    return ("fail" if hot_path else "info"), detail
 
 
 def added_marker(hunks, marker):
@@ -268,6 +272,9 @@ def verify(inputs):
         policy = inputs.get("activation_policy", "default_off")
         if policy not in ("default_off", "default_on"):
             raise ValueError("activation_policy must be default_off or default_on")
+        target = inputs.get("target", "cuda")
+        if target not in ("cuda", "arm64_cpu"):
+            raise ValueError("target must be cuda or arm64_cpu")
         requested = inputs.get("markers", [])
         if not isinstance(requested, list) or any(not isinstance(item, str) or not item for item in requested):
             raise ValueError("markers must be a list of nonempty strings")
@@ -281,8 +288,12 @@ def verify(inputs):
         return {"done": False, "checks": checks}
 
     record("high_churn_signatures", "info", signature_changes(patch))
-    forbidden = sorted(paths - ALLOWED_PATHS)
+    allowed = ARM64_CPU_PATHS if target == "arm64_cpu" else ALLOWED_PATHS
+    forbidden = sorted(paths - allowed)
     record("allowed_paths", "fail" if forbidden else "pass", forbidden or sorted(paths))
+    if target == "arm64_cpu":
+        kernel_path = "ggml/src/ggml-cpu/arch/arm/quants.c"
+        record("arm_kernel_path", "pass" if kernel_path in paths else "fail", kernel_path)
     protected = [path for path in forbidden if PROTECTED.search(path)]
     record("protected_paths", "fail" if protected else "pass", protected)
 
@@ -307,7 +318,7 @@ def verify(inputs):
     has_gate = gate_matches(hunks, env_gate, policy)
     record(f"env_gate_{policy}", "pass" if has_gate else "fail", env_gate)
     if has_gate:
-        record("gate_read_cached", *gate_reads(hunks, env_gate))
+        record("gate_read_cached", *gate_reads(hunks, env_gate, hot_path=target == "cuda"))
     missing = [marker for marker in markers if not added_marker(hunks, marker)]
     record("activation_markers", "fail" if missing else "pass", missing or list(markers))
     absent_fields = missing_stats_fields(hunks)
@@ -342,6 +353,9 @@ DOMAIN_HOOK_PATTERNS = (
     'mmq',
     'GGML_TYPE_IQ2_XXS', 'GGML_TYPE_IQ2_XS', 'GGML_TYPE_MXFP4', 'get_mmvq_mmid_max_batch',
     'GGML_TYPE_Q2_K',
+    'vec_dot_iq2_xs_q8_1', 'vec_dot_mxfp4_q8_1',
+    'ggml_vec_dot_iq2_xs_q8_K', 'ggml_vec_dot_mxfp4_q8_0',
+    'ggml_compute_forward_mul_mat_id_one_chunk',
     'sm_121',
     'LLAMA_QMM_SWITCH',
 )
