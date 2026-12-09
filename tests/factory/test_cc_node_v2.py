@@ -161,6 +161,11 @@ def test_separate_verdict_packets_and_closure(run_node, store):
     assert part['passed'], part['reason']
     assert part['session_id'] and part['release'] and part['kit_version']['validation'] and part['tool_rows']
     assert 'private planted fault' in str(judge.calls[0]) and 'contract' not in judge.calls[0][1]
+    assert judge.calls[0][1]['output_scope'] == {
+        'change': dict(criteria=['builds'], tools=[
+            dict(verifier='test.build_thing.verify', stage='native CC execution'),
+        ]),
+    }
     assert (repo / 'a.c').read_text() == 'int good;\n'
     with pytest.raises(ValueError, match='node verdict'):
         update(store, 'parts', node_id='build', state='done', evidence_ids=[part['obs_id']])

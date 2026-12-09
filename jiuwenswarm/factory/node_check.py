@@ -1383,6 +1383,11 @@ def _role_prompt(role, packet):
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if role == 'checker' and packet.get('lab_delivery') == 'custody':
+        instruction += (' Use output_scope to judge the admitted criteria and tool stages. For a source diff '
+                        'admitted for custody, judge each rule that can be checked at the admitted stage. '
+                        'Describe later Lab execution, parity and timing as pending in findings. Use '
+                        'cant_tell only when evidence required at the admitted stage is missing.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
         instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
@@ -2629,8 +2634,15 @@ class NodeChecks:
             except UnicodeDecodeError:
                 material['encoding'] = 'binary'
             content[name] = material
+        output_scope = {
+            out['name']: dict(criteria=out.get('criteria', []), tools=[
+                _trace_fields(entry, ('verifier', 'stage')) for entry in entries if entry['name'] == out['name']
+            ])
+            for out in context['check']['outputs'] if out['name'] in outputs
+        }
         return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
+                    output_scope=output_scope, lab_delivery=(task.get('constraints') or {}).get('lab_delivery'),
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
 
