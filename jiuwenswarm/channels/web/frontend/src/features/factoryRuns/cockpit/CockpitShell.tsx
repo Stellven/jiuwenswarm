@@ -454,6 +454,11 @@ export function CockpitShell({
             <span className="ck-mono">
               {replayActive ? 'REPLAY · ' : ''}
               {selectedPoint?.generation_label ?? 'Standby'} · {activeStep + 1}/8
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` (${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)})`
+                : ''}
             </span>
           </span>
         </div>
@@ -490,7 +495,15 @@ export function CockpitShell({
               )}
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              ● {activeStepObj.title}
+              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                : '● '}
+              {activeStepObj.title}
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                : ''}
             </span>
           </>
         )}

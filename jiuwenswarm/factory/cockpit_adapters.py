@@ -2064,6 +2064,7 @@ class RsiBridgeAdapter:
                 'receipt_sha256': str(item_id).split('/', 1)[-1] if '/' in str(item_id) else str(item_id),
                 'state': str(state_val or 'observed'),
                 'decision': str(state_val or 'observed'),
+                'reason': details.get('reason'),
                 'updated_at': changed_ts,
                 'updated_at_iso': iso_utc(changed_ts),
                 'request_id': details.get('request_id'),
@@ -2074,6 +2075,83 @@ class RsiBridgeAdapter:
                 'report_sha256': details.get('report_sha256'),
             })
         return items
+
+    def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Read diagnosis requests/results & planner admissions read-only from controller/journal.sqlite."""
+        if ops_dir is None:
+            return [], []
+        db_file = ops_dir / 'controller' / 'journal.sqlite'
+        if not db_file.is_file():
+            return [], []
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    "SELECT seq, type, payload FROM events "
+                    "WHERE type IN ('lab_diagnosis_requested', 'lab_diagnosis_handled', 'orchestration_result', 'planner_factory_activation') "
+                    "ORDER BY seq ASC"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return [], []
+
+        by_key: dict[str, dict[str, Any]] = {}
+        admissions: list[dict[str, Any]] = []
+        for _seq, ev_type, raw_payload in rows:
+            try:
+                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            if ev_type == 'lab_diagnosis_requested':
+                key = str(payload.get('key') or payload.get('request_id') or f'seq-{_seq}')
+                by_key[key] = {
+                    'diagnosis_key': key,
+                    'status': 'requested',
+                    'request_id': payload.get('request_id'),
+                    'run_id': payload.get('run_id'),
+                    'report_sha256': payload.get('report_sha256'),
+                    'task_id': payload.get('task_id'),
+                    'summary': str(payload.get('question') or 'Lab diagnosis requested')[:280],
+                    'at': payload.get('at'),
+                    'updated_at': parse_timestamp(payload.get('at')),
+                }
+            elif ev_type in {'lab_diagnosis_handled', 'orchestration_result'}:
+                key = str(payload.get('key') or '')
+                msg = str(payload.get('message') or payload.get('finding') or '')
+                if key and key in by_key:
+                    by_key[key]['status'] = 'completed'
+                    if msg:
+                        by_key[key]['summary'] = msg[:280]
+                    if payload.get('at'):
+                        by_key[key]['at'] = payload.get('at')
+                        by_key[key]['updated_at'] = parse_timestamp(payload.get('at'))
+                elif key:
+                    by_key[key] = {
+                        'diagnosis_key': key,
+                        'status': 'completed',
+                        'request_id': payload.get('request_id'),
+                        'run_id': payload.get('run_id'),
+                        'report_sha256': payload.get('report_sha256'),
+                        'task_id': payload.get('task_id'),
+                        'summary': (msg or 'RSI diagnosis completed')[:280],
+                        'at': payload.get('at'),
+                        'updated_at': parse_timestamp(payload.get('at')),
+                    }
+            elif ev_type == 'planner_factory_activation' and payload.get('action') == 'admit':
+                ev = payload.get('evidence') if isinstance(payload.get('evidence'), dict) else {}
+                admissions.append({
+                    'action': 'admit',
+                    'version': str(ev.get('candidate_sha256') or payload.get('version') or ''),
+                    'attempt_id': ev.get('attempt_id'),
+                    'workload': ev.get('workload') or payload.get('workload'),
+                })
+
+        diagnoses = list(reversed(list(by_key.values())))
+        return diagnoses, admissions
 
     @staticmethod
     def _extract_diagnoses_from_status(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2118,7 +2196,17 @@ class RsiBridgeAdapter:
                 if code == 200 and isinstance(body, dict):
                     summary = self._summarize_payload(body)
                     handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
-                    diagnoses = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
+                    journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                    status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
+                    seen_dkeys: set[str] = set()
+                    diagnoses: list[dict[str, Any]] = []
+                    for dg in (*journal_diags, *status_diags):
+                        dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
+                        if dkey and dkey in seen_dkeys:
+                            continue
+                        if dkey:
+                            seen_dkeys.add(dkey)
+                        diagnoses.append(dg)
                     summary_meta = {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}}
                     if handoffs and not summary_meta.get('handoff_count'):
                         summary_meta['handoff_count'] = len(handoffs)
@@ -2131,6 +2219,7 @@ class RsiBridgeAdapter:
                             'summary': summary_meta,
                             'report_handoffs': handoffs,
                             'diagnoses': diagnoses,
+                            'admissions': journal_admissions,
                             'raw_status': body,
                         },
                         extra_secrets=self.secrets(),
@@ -2144,7 +2233,17 @@ class RsiBridgeAdapter:
             if fallback_data is not None:
                 summary = self._summarize_payload(fallback_data)
                 handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
-                diagnoses = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
+                journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
+                seen_dkeys2: set[str] = set()
+                diagnoses = []
+                for dg in (*journal_diags, *status_diags):
+                    dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
+                    if dkey and dkey in seen_dkeys2:
+                        continue
+                    if dkey:
+                        seen_dkeys2.add(dkey)
+                    diagnoses.append(dg)
                 return public_cockpit_value(
                     {
                         'status': CapabilityStatus.DEGRADED_FILE_FALLBACK.value,
@@ -2154,6 +2253,7 @@ class RsiBridgeAdapter:
                         'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
                         'report_handoffs': handoffs,
                         'diagnoses': diagnoses,
+                        'admissions': journal_admissions,
                         'raw_status': fallback_data,
                     },
                     extra_secrets=self.secrets(),
