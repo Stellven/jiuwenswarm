@@ -359,17 +359,20 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
     if (bytes>budget.post_call.max_context_bytes) return {state:'Diagnosis context exceeds the authorized size.'};
     // The byte count covers the prompt. Reserve additional headroom for CLI instructions and the reply.
     let tokenEstimate = bytes+16_384;
+    let opportunityRef;
     if (!labRequested && request.trigger!=='repair') {
       const gate = c.openObservedOpportunity(evidence,evidence.opening?.reproduction?.evidence_ref,
         {diagnosisCost:budgetCost(tokenEstimate),sessionCost:budgetCost(0)});
       if (!gate.ref) return {state:'Waiting for evidence: '+gate.decision.reason};
+      opportunityRef=gate.ref;
     }
     const approval = approvalId(c,request,state,guide);
     const proposalId = 'orchestration-proposal/'+approval;
     const {quantity,measured,baseline,unit} = request;
     const message = request.case_id ? 'Resume repair '+request.case_id+' after '+evidence.receipt.kind+' evidence.' : labRequested ? `Lab Manager asks about ${request.request_id}: ${request.question}` :
       `Investigate ${candidate.symptom} on ${request.run_id} (${quantity} ${measured} vs baseline ${baseline} ${unit}).`;
-    if (!eventExists(c,proposalId)) log(c,'proposal',message,{key:request.key,approval},proposalId);
+    const caseId=request.case_id??digest([c.factoryId,request.run_id,request.key]);
+    if (!eventExists(c,proposalId)) log(c,'proposal',message,{key:request.key,approval,case_id:caseId,run_id:request.run_id,mode:state.mode},proposalId);
     if (state.mode==='Manual' && !eventExists(c,'orchestration-approve/'+approval)) {
       return {state:'Waiting for operator approval.',pending:{key:request.key,kind:'diagnosis',approval,message,
         runId:request.run_id,quantity,measured,baseline,unit,evidence:contextRefs,...(labRequested && {trigger:'lab_requested'})}};
@@ -396,11 +399,13 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
         payload:{artifact_type:'rsi_cc_original_diff',content:{sha256:patchEvidence.sha256,base64:originalPatch.toString('base64')}}}));
       contextRefs.push(patchRef);
     }
+    let memoryRef;
     if (history.length || memory?.length) {
       const refs=history.flatMap(item=>[item.proposal_ref,...(item.evidence_ref?[item.evidence_ref]:[])]);
-      contextRefs.push(c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,refs,
+      memoryRef=c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,refs,
         producer:{role:'orchestrator',skills:[],models:[]},
-        payload:{artifact_type:'rsi_diagnosis_memory',content:{history,memory:memory??[]}}})));
+        payload:{artifact_type:'rsi_diagnosis_memory',content:{history,memory:memory??[]}}}));
+      contextRefs.push(memoryRef);
     }
     // Drop lowest-ranked references first when the original evidence leaves little room.
     const pinned=c.buildContext('orchestrator',contextRefs);
@@ -425,7 +430,8 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
       break;
     }
     c.beginModelInvocation({key:callKey,model:modelName,contextRefs,skillRef,limits,tokenEstimate,deadline:new Date(now+limits.timeout_ms).toISOString()});
-    log(c,'dispatch','Started read-only diagnosis.',{key:request.key,approval,mode:state.mode,start:state.start,estimated_tokens:tokenEstimate});
+    log(c,'dispatch','Started read-only diagnosis.',{key:request.key,approval,mode:state.mode,start:state.start,estimated_tokens:tokenEstimate,
+      case_id:caseId,opportunity_ref:opportunityRef??null,memory_ref:memoryRef??null,corpus_ref:corpusRef??null});
     const targetKind=evidence.target_ref ? c.store.resolve(evidence.target_ref).payload.target_kind : null;
     return {input,timeout:limits.timeout_ms,maxBuffer:limits.max_output_bytes,tokenEstimate,ccRoute,patchRef,corpusRef,
       allowFix:!attribution || attribution.owner===targetKind};

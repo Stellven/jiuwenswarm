@@ -366,7 +366,8 @@ export class Controller {
       ensure(change.paths.length===1&&change.paths[0].replaceAll('\\','/')===`rsi/skills/${childSkill.name}.v${childSkill.version}.md`,'PROTECTED_PATH','Skill diff must identify exactly the candidate version file');
     }
     ensure(change.hypothesis && change.predictions && change.disproved_if?.length,'INCOMPLETE_CHANGE','Hypothesis, predictions and falsification required');
-    this._commit(()=>{const current=this._session(id);this.#memory.registerChange(current,change);current.change=clone(change);current.status='changed';current.attempts.push({change:clone(change),status:'changed'});this._ledger(current,'proposed','Change recorded');});
+    this._commit(()=>{const current=this._session(id);this.#memory.registerChange(current,change);current.change=clone(change);current.status='changed';current.attempts.push({change:clone(change),status:'changed'});this._ledger(current,'proposed','Change recorded');
+      this._investigationReport(current,'Change proposer',change.hypothesis,change.child_ref);});
   }
   reviseChange(id,change) {const s=this._session(id);ensure(s.status==='critic_rejected','WRONG_TRANSITION','Only critic rejection permits repair');ensure(s.attempts.length<=this.profile.critic.max_repairs,'REPAIR_LIMIT','Critic repair limit reached');this._commit(()=>{this._session(id).status='prepared';delete this._session(id).closedAt;this._session(id).critic=null;});return this.proposeChange(id,change);}
   retryCriticRevision(id,change) {return this.reviseChange(id,change);}
@@ -375,7 +376,13 @@ export class Controller {
     const s=this._session(id); ensure(s.status==='changed','WRONG_TRANSITION','Critic requires changed session');
     ensure(review?.producer?.role==='critic' && review.producer.id===s.profile.actor_identities.critic && review.producer.id!==s.change.proposer_id,'CRITIC_SEPARATION','Frozen independent critic identity required');
     const pass=review.deterministic_check==='pass'&&review.verdict==='pass';
-    this._commit(()=>{const current=this._session(id);current.critic=clone(review);current.status=pass?'critic_passed':'critic_rejected';if(!pass)current.closedAt=new Date(this.now()).toISOString();current.attempts.at(-1).status=current.status;if(!pass)this._ledger(current,'critic_rejected',review.reject_class??'unparseable_review');}); return pass;
+    this._commit(()=>{const current=this._session(id);current.critic=clone(review);current.status=pass?'critic_passed':'critic_rejected';if(!pass)current.closedAt=new Date(this.now()).toISOString();current.attempts.at(-1).status=current.status;if(!pass)this._ledger(current,'critic_rejected',review.reject_class??'unparseable_review');
+      this._investigationReport(current,'Critic',[current.status,review.reason??review.reject_class].filter(Boolean).join(' · '),current.change.child_ref);}); return pass;
+  }
+  _investigationReport(session,role,message,ref) {
+    if (session.opportunityRef || session.diagnosisRef) this.store.appendEvent('investigation_iteration_report',{
+      factory_id:this.factoryId,session_id:session.id,opportunity_ref:session.opportunityRef??null,
+      diagnosis_ref:session.diagnosisRef??null,role,message,ref,at:new Date(this.now()).toISOString()});
   }
   beginEvaluation(id,{livenessRef}={}) { const s=this._session(id); ensure(s.status==='critic_passed','WRONG_TRANSITION','Evaluation needs critic pass');ensure(livenessRef,'LIVENESS_REQUIRED','Independent liveness evidence required');const evidence=this.store.resolve(livenessRef);ensure(evidence.kind==='evidence_bundle'&&['lab','referee','custodian'].includes(evidence.producer.role)&&evidence.factory_id===this.factoryId&&same(evidence.payload.child_ref,s.change.child_ref)&&evidence.payload.liveness_passed===true,'LIVENESS_REQUIRED','Liveness evidence must independently identify exact child'); this._commit(()=>{const current=this._session(id);this.#memory.begin(current);current.status='evaluating';current.livenessRef=clone(livenessRef);}); }
   pinEvaluationEvidence(id,evidenceRef,stage='component') { const s=this._session(id);ensure(stage==='component'?s.status==='evaluating':s.standing==='rsi_sandbox','WRONG_TRANSITION','Evidence needs active evaluation');const evidence=this.store.resolve(evidenceRef);ensure(evidence.kind==='evidence_bundle' && ['lab','referee','custodian'].includes(evidence.producer.role),'EVIDENCE_PROVENANCE','Independent evidence bundle required');ensure(evidence.factory_id===this.factoryId,'FACTORY_MISMATCH','Evidence factory mismatch');this._commit(()=>{const current=this._session(id);current.evidencePins??={};ensure(!current.evidencePins[stage] || same(current.evidencePins[stage],evidenceRef),'FROZEN_EVIDENCE','Evaluation evidence already frozen');current.evidencePins[stage]=clone(evidenceRef);}); }

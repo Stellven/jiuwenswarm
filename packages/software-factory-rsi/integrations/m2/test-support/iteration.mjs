@@ -20,7 +20,7 @@ export const mutable = recipeDirectory + '/build-llama-server.sh';
 export const protectedFile = recipeDirectory + '/protocol.txt';
 export const declarationPath = recipeDirectory + '/rsi-change-scope.json';
 
-export async function fixture(t,{ceiling='A2',readOnly=false}={}) {
+export async function fixture(t,{ceiling='A2',readOnly=false,storeName='state'}={}) {
   const directory = mkdtempSync(join(tmpdir(),'m2-private-iteration-'));
   const factoryPath = join(directory,'factory');
   mkdirSync(join(factoryPath,recipeDirectory),{recursive:true});
@@ -45,7 +45,7 @@ export async function fixture(t,{ceiling='A2',readOnly=false}={}) {
     onboarding:{inspection_wall_minutes:1},ledger:{retirement_window_sessions:3,unmeasured_failures_shown:2}};
   const open = () => {
     store?.close();
-    store = new Store(join(directory,'state'));
+    store = new Store(join(directory,storeName));
     return new Controller({store,profile,factoryId:'factory',now:() => now});
   };
   const controller = open();

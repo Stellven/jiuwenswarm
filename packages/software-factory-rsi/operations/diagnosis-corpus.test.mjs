@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {backup} from 'node:sqlite';
+import {randomBytes} from 'node:crypto';
+import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {lookupSymptom} from '../integrations/diagnosis/index.js';
@@ -10,9 +13,24 @@ import {createRecord,digest} from '../rsi/records/index.js';
 import {control,tick} from './orchestrator.mjs';
 import {guidance,triage} from './observer_triage.mjs';
 import {openRepair,attachSubmission,pollRepair} from './repair-cases.mjs';
+import {createCockpitServer} from './cockpit/server.mjs';
 
 test('automatic decode diagnosis receives cited corpus leads alongside the previous attempt',async t=>{
-  const {controller:c}=await fixture(t);
+  let server;
+  t.after(()=>server?.listening && new Promise(resolve=>server.close(resolve)));
+  const {controller:c}=await fixture(t,{storeName:'controller'});
+  c.store.appendEvent('workspace_config',{factoryId:c.factoryId});
+  const operatorToken=randomBytes(32).toString('hex');
+  server=createCockpitServer({stateDir:path.dirname(c.store.directory),operatorToken});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const url='http://127.0.0.1:'+server.address().port+'/operator/investigations';
+  const get=async suffix=>{
+    const response=await fetch(url+suffix,{headers:{'X-RSI-Operator':operatorToken}});
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  assert.equal((await fetch(url)).status,403);
   const cc='spark-llama-cross-build';
   const route={run_id:'previous-run',task_id:'previous-task',node_id:'build',finding_id:'previous-finding'};
   const artifact=(type,content)=>c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',
@@ -32,8 +50,20 @@ test('automatic decode diagnosis receives cited corpus leads alongside the previ
   let sent,reply;
   // Explicit opt-in for a single metered real model call and its exact input/output.
   const proof=process.env.RSI_LIVE_CORPUS_PROOF_DIR;
+  const caseId=digest([c.factoryId,item.run_id,item.key]);
+  const snapshot=async name=>{
+    const thread=await get('/'+caseId);
+    if (proof) writeFileSync(path.join(proof,'thread-'+name+'.json'),JSON.stringify(thread,null,2));
+    return thread;
+  };
+  assert.equal((await snapshot('queued')).status,'Queued');
   const result=await tick(c,'3',{refresh:async()=>({stores:1}),model:async action=>{
     sent=JSON.parse(action.input);
+    const live=await snapshot('dispatch');
+    assert.equal(live.status,'Diagnosing');
+    const details=live.messages.at(-1).details;
+    for (const row of sent.corpus.findings) assert.ok(details.some(d=>d.label===row.id && d.body===row.finding && d.url===row.source.url));
+    assert.ok(details.some(d=>d.body.includes(hypothesis) && d.body.includes('never benchmarked')));
     if (!proof) return {text:JSON.stringify({finding:'Recorded the evidence',next_check:'Benchmark the pinned parent'}),
       usage:{input_tokens:12,cached_input_tokens:0,output_tokens:10}};
     const cwd=mkdtempSync(path.join(tmpdir(),'rsi-corpus-model-'));
@@ -45,6 +75,19 @@ test('automatic decode diagnosis receives cited corpus leads alongside the previ
     } finally {rmSync(cwd,{recursive:true,force:true});}
   }});
   assert.equal(result.state,'Diagnosis recorded.');
+  const done=await snapshot('result');
+  assert.equal(done.status,'Diagnosis recorded');
+  assert.ok(done.messages.some(row=>row.role==='Diagnosis'));
+  assert.deepEqual(await get('/'+caseId),done);
+  const earlier=await get('/'+state.case_id);
+  assert.equal(earlier.status,'Diagnosis requested');
+  assert.ok(earlier.messages.some(row=>row.role==='CC Factory' && row.body.includes('never benchmarked')));
+  if (proof) {
+    const dir=path.join(proof,'controller');
+    mkdirSync(dir);
+    await backup(c.store.db,path.join(dir,'journal.sqlite'));
+    cpSync(c.store.artifacts,path.join(dir,'artifacts'),{recursive:true});
+  }
   assert.equal(sent.corpus.status,'matched');
   assert.match(sent.corpus.query,/decode/);
   assert.equal(sent.corpus.findings.length,3);
