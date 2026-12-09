@@ -1,11 +1,17 @@
-# Software Factory High-Throughput Cleanup â€” Live Working Status
+# Software Factory source-delivery review status
 
-**Branch:** `feat/factory-dec7-source-delivery-cleanup` (Draft PR `#83`, merged cleanly with `origin/M2` + PR `#82` `be5b55ac1`)
-**Bluezone Worktree:** `/home/tcpuser01/worktrees/factory-dec7-cleanup` (port `19215` untouched)
-**Invariant:** `delivered` (Lab Manager custody receipt) stays strictly distinct from performance `accept` (`VE-01`/`VE-02`).
-**Untouched components (owned by teammates):** Planner (`#81`, Xiaoyang), Studio frontend, RSI packages.
+PR #83 retains the original review and implementation history. Independent M2 review paths are #129
+(observability), #130 (MiMo CCs), #131 (contract compatibility), #151 (shared checkout locks), and #152
+(ReAct tool receipts). The DeepAgent campaign has a separate pinned integration and acceptance issue
+(#136 and #138). The ReAct review slices can advance independently.
 
-## Completed & Verified Slices
+A Factory custody receipt identifies the source package. A Lab report supplies build and runtime outcomes.
+The six historical reports below passed envelope validation and recorded failed runs because the target
+service could not resolve its MiMo model. They do not establish performance acceptance. #102 tracks native
+target readiness, #135 tracks current source-to-report acceptance, and #145 tracks request identity recovery.
+The compiled-engine route is specified separately in #128, #149, and #150.
+
+## Historical implementation notes
 - [x] **Wave 1 â€” Foundation (`SC-07`, `ME-01`, `CT-01`, `SC-03` loop/contract seams, `CC-06` roster):**
   - Cross-run reuse engine (`reuse.py`, SQLite `reuse_index`, task-agnostic `compat_digest` in `final_binding.py`, cross-task `Builder` in-flight linking & `build_cache` fallback).
   - Throughput, reviewer-call, model-turn, failed-Lab-attempt, and operator-rescue KPIs (`telemetry.py`, `run_record.py`).
@@ -21,7 +27,7 @@
   - Stopped same-evidence `cant_tell` retries in `_role_decision` + 3-way `error_kind` classification (`transient_transport`, `missing_input`, `stable_defect`) + `scheduler_actions.py` zero-retry routing for `missing_input`/`stable_defect`.
   - Reviewer telemetry (`telemetry.emit_reviewer_call`) and `acceptance.validate_promotion` separating `delivered`/smoke from performance `accept` (`127/127` pytest passed).
 
-## Next Slices (In Order)
+## Historical Scheduler work
 - [x] **Wave C / Slice 2 â€” Scheduler Core (`SC-01`, `SC-03`â€“`05`, `SC-07` hook, `CC-06` roster/cache, `#76`):**
   - `node_finalize.deterministic_final` + `scheduler.auto_finalize_ready` (0 Scheduler LLM finalize turns for known typed plans).
   - In-process `scheduler.catalog()` cache + `cc_roster` pruning in `scheduler.py` & `scheduler_brief.py`.
@@ -30,13 +36,13 @@
 - [x] **Wave E / Slice 3 â€” Handoff Proofs & Walkthrough:**
   - Matched before/after trace (`test_throughput_before_after_trace.py`).
   - A1/A2/B1 collector pause/restart demo (`test_collector_pause_restart_demo.py`).
-  - Cut list tied to exact diff + final PR `#83` ready for review.
+  - Historical cut list for PR #83.
 
 - **Host-direct 0-LLM execution (`scheduler_direct.py`) & `agent_context` enrichment:** wired into `parallel_run.py` (`127/127` Wave C Scheduler tests passed).
 
-## Autonomous Dual-Run E2E Campaign (2026-12-07 â€” 12 Distinct CCs, 6 Engines Delivered)
+## Autonomous Dual-Run E2E Campaign (2026-12-07 â€” 12 Distinct CCs, 6 Source Deliveries)
 
-### Factory Throughput & Reliability Fixes Landed on PR #83
+### Factory Throughput & Reliability Changes in PR #83
 - `5ec526d02`: Fixed `scheduler.auto_finalize_ready` call signature (`preliminary_for(task, node, contracts)`).
 - `55c541f6f`: Fixed `scheduler_agent.turn` `NameError` (`tokens` dict initialization before telemetry emit).
 - `ae138773c` + `4217e2ead`: Enforced single total serialized character budget (`MAX_TOOL_RESULT_CHARS = 32_000`) across multipart MCP tool responses in `agent_runtime.py` (+ `10 Ã— 24K` regression test).
@@ -52,6 +58,6 @@
 | **Run 1** | `mimo-run1-moe-cuda-cache-20261207T234741Z` | **1,356.8s (22m 37s)** | `+247.9s, +280.7s, +289.0s` | **6 CCs:** `mimo.moe_specialist`, `backend.build_quantized_matmul_kernel`, `engine.build_expert_weight_cache`, `engine.build_expert_fill`, `factory.source_workbench`, `factory.lab_manager` | 3/3 (`labreq-ca9adbea...`, `labreq-d1e3c0c4...`, `labreq-98e7f3a2...`) | `src/llama-graph.cpp` (27L); `ggml/src/ggml-cuda/{ggml-cuda.cu,mmvq.cu,qmm-switch.cuh}` (301L); `src/llama-context.cpp` (48L) |
 | **Run 2** | `mimo-run2-repack-pred-kv-20261208T001302Z` | **1,681.6s (28m 02s)** | `+258.5s, +308.9s, +338.1s` | **8 CCs (6 new):** `backend.build_cpu_weight_repack`, `placement.build_weight_placement_planner`, `routing.build_expert_demand_predictor`, `engine.build_expert_residency_preloader`, `memory.build_prefix_state_cache`, `engine.build_batch_layout_mapper`, `factory.source_workbench`, `factory.lab_manager` | 3/3 (`labreq-340fb163...`, `labreq-f90fb6a8...`, `labreq-a548e529...`) | `ggml/src/ggml-cpu/{arch/arm/repack.cpp,repack.cpp}` (64L); `src/{llama-context.cpp,llama-moe-cache.h}` (27L); `src/llama-batch.cpp`, `tools/server/server-context.cpp` (112L) |
 
-- **Total Distinct CCs Exercised:** **12** across 2 runs (**6/6** inference engines delivered autonomously, **6/6** sealed Spark Lab reports validated with `valid=True, problems=[]`).
+- **Total Distinct CCs Exercised:** **12** across 2 runs (**6/6** source candidates delivered autonomously, **6/6** sealed Spark Lab reports validated with `valid=True, problems=[]`).
 - **Cross-Run Diff Disjointness:** **9 of 10** unique `llama.cpp` files touched across all 6 engines are completely disjoint (`src/llama-context.cpp` is the only shared file between Run 1C and Run 2B).
 - **Spark Host Prerequisite Noted:** `tpc-spark-001`'s `spark-agent.service` returned clean, valid sealed reports with `outcome=failed` because `FACTORY_LAB_MIMO_MODEL` is not yet configured in that systemd unit's environment.
