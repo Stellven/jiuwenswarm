@@ -205,6 +205,16 @@ class Builder:
             request['execution_binding_id'] = binding['binding_id']
         if node_id is not None:
             request['node_id'] = node_id
+            if request.get('target') == 'x86-64-cpu':
+                from .scheduler import attempt_generation
+                from .taskgraph import plan_get
+
+                host = getattr(self.store, '_store', self.store)
+                graph = plan_get(host, task_id)
+                node = next((item for item in graph['nodes'] if item['node_id'] == node_id), None)
+                if node and node.get('final_contract'):
+                    request['dispatch_generation'] = hashlib.sha256(
+                        encoded(attempt_generation(host, task_id, node, graph)).encode()).hexdigest()
         # Stable request path and argv keep attempt identity out of its fingerprint.
         digest = hashlib.sha256(encoded(request).encode()).hexdigest()
         root = self.store.home / 'requests'

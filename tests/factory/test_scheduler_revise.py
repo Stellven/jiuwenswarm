@@ -16,6 +16,7 @@ from jiuwenswarm.factory.final_binding import release_digest
 from jiuwenswarm.factory.store import ScopeDenied, Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
+from test_factory_agent_runtime import model_api, tool_message
 from test_node_contracts import write_contract
 from test_node_finalize import CC, good_final, preliminary_nodes
 from test_node_kit_fixtures import RoleReviewer, contract_capsules
@@ -374,3 +375,78 @@ def test_only_the_scheduler_with_a_turn_acts_through_the_api(failing, monkeypatc
     turn = scheduler.issue_turn(failing, 'rv', 'integrate', 1, deadline_s=600, mode='revise', check_id=check)
     monkeypatch.setenv('FACTORY_SCHEDULER_TURN', turn['token'])
     assert dispatch(failing.scoped('rv'), 'rv', 'scheduler.revise', packet)['result']['admitted']
+
+
+def test_deepagent_scheduler_revises_from_native_compiler_diagnostic(store, tmp_path, worker, model_api):
+    import platform
+    import shutil
+    import subprocess
+
+    from conftest import until
+    from jiuwenswarm.factory.builder import Builder
+
+    if platform.machine() != 'x86_64' or not all(shutil.which(t) for t in ('cmake', 'c++', 'readelf')):
+        pytest.skip('requires an x86-64 native C++ toolchain')
+    from jiuwenswarm.factory.node_finalize import draft_final
+    from jiuwenswarm.factory.taskgraph import _apply_patch, _node
+
+    failing = store
+    failing.create_task(dict(task_id='rv', objective='Repair native compile failure'))
+    with failing._transaction():
+        check = dict(outputs=[dict(name='result', kind='evidence', criteria=['Compile the source.'])],
+                     ccs=[dict(cc='factory.evidence', outputs=['result'], checker=dict(tools=[]))],
+                     verifier=dict(review=True))
+        _apply_patch(failing, 'rv', {'add': [_node(dict(node_id='integrate', kind='integrate',
+                                                       title='Compile', depends_on=[], check=check), 0)]},
+                     0, 0, seed=True, planner='test')
+    final = draft_final(scheduler.preliminary_for(failing.get_task('rv'), node(failing), None))
+    assert scheduler.finalize(failing, 'rv', 'integrate', final, 'Initial compile')['admitted']
+    failing.advance_decision('rv', 0, {'hypothesis': 'compile the candidate'})
+    revised = dict(final, briefing={'summary': 'Use the retained prefix count rather than the missing counter.'})
+    checkout = tmp_path / 'compile-failure'
+    checkout.mkdir()
+    (checkout / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.16)\nproject(proof LANGUAGES CXX)\n'
+        'add_executable(llama-server main.cpp)\n')
+    (checkout / 'main.cpp').write_text('int main() { return missing_prefix_counter; }\n')
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+
+    git('init', '-q')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'failure')
+    builder = Builder(failing)
+    request = dict(target='x86-64-cpu', build_target='llama-server', delivery='native',
+                   source=dict(path=str(checkout), commit=git('rev-parse', 'HEAD')), tag='factory/llamacpp:repair-fixture')
+    attempt = builder.submit('rv', request, 'broken', node_id='integrate')
+    worker()
+    aid = attempt['attempt_id']
+    assert until(builder.jobs, aid, timeout=30)['state'] == 'failed'
+    evidence = aid + ':build-result'
+    assert 'missing_prefix_counter' in failing.read('rv', evidence)['error']['detail']
+    assert scheduler_actions.latest_failure(failing, 'rv', node(failing))['obs_id'] == evidence
+
+    scripted, calls = model_api
+
+    def revise(request):
+        assert any(evidence in message.get('content', '') and 'missing_prefix_counter' in message.get('content', '')
+                   for message in request['messages'] if message['role'] == 'tool')
+        return tool_message('revise', 'factory.scheduler', 'revise', dict(
+            node_id='integrate', final=revised, rationale='Repair the failing prefix counter binding',
+            worker_brief=dict(what_failed='Compiler rejected missing_prefix_counter',
+                              what_to_change='Use the retained prefix count in the log',
+                              evidence_ids=[evidence])))
+
+    scripted.extend([
+        lambda _: tool_message('brief', 'factory.scheduler', 'brief', dict(node_id='integrate')),
+        revise,
+        lambda _: dict(role='assistant', content='Revised the failed node.'),
+    ])
+    controller = Controller(store=failing)
+    assert controller._revise_failed('rv', {}) == ['integrate']
+    assert calls
+    revision = scheduler_actions.revisions(failing, 'rv', 'integrate')[-1]
+    assert revision['failed_check'] == evidence
+    assert revision['worker_brief']['evidence_ids'] == [evidence]
+    assert scheduler_actions.latest_failure(failing, 'rv', node(failing)) is None

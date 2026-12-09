@@ -165,6 +165,32 @@ def latest_failure(host, task_id, node):
         for review in reviews.values():
             if review_inconclusive(review) or review.get('error_kind') == 'missing_input':
                 return dict(review, reason='Review was inconclusive: ' + review['reason'])
+    import hashlib
+
+    from .store import encoded
+    generation = attempt_generation(host, task_id, node)
+    binding = hashlib.sha256(encoded(generation).encode()).hexdigest()
+    task_build = host._db.execute(
+        '''SELECT * FROM attempts WHERE task_id=? AND kind='build'
+           AND json_extract(request,'$.node_id')=?
+           AND json_extract(request,'$.target')='x86-64-cpu'
+           AND json_extract(request,'$.dispatch_generation')=?
+           ORDER BY rowid DESC LIMIT 1''', (task_id, node['node_id'], binding),
+    ).fetchone()
+    if task_build and task_build['state'] == 'failed':
+        from .store import NotFound
+
+        try:
+            result = host.read(task_id, task_build['attempt_id'] + ':build-result')
+        except NotFound:
+            result = None
+        if result and result['values'].get('failure_stage') == 'compile':
+            diagnostic = result.get('error') or {}
+            error = diagnostic.get('summary') or next(
+                (line.strip() for line in diagnostic.get('detail', '').splitlines() if 'error:' in line), '')
+            reason = 'Native CPU compiler failed on the current candidate.'
+            return dict(result, output='compile', generation=generation,
+                        reason=reason + (f' {error[:440]}' if error else ' See retained compiler diagnostics.'))
     repair = fix_progress(host, task_id, node, final)
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
