@@ -25,11 +25,16 @@ import test_rsi_cc_flow as flow
 
 @contextmanager
 def handoff_socket(environ):
+    reads = []
+
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
+            packet = self.rfile.read()
             proc = subprocess.run(['node', 'operations/cc-handoff.mjs'], cwd=flow.PACKAGE,
-                                  input=self.rfile.read(), capture_output=True, env=environ, timeout=45)
+                                  input=packet, capture_output=True, env=environ, timeout=45)
             self.wfile.write(proc.stdout)
+            if 'repair_proposal' in json.loads(packet):
+                reads.append(json.loads(packet)['repair_proposal'])
 
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         path = str(Path(tmp) / 'cc.sock')
@@ -37,7 +42,7 @@ def handoff_socket(environ):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                yield dict(environ, RSI_CC_SOCKET=path)
+                yield dict(environ, RSI_CC_SOCKET=path), reads
             finally:
                 server.shutdown()
                 thread.join()
@@ -92,7 +97,7 @@ def test_precision_repair_case(tmp_path, monkeypatch, expected, terminal):
                                   output_path=['result', 'max_abs_error'], expected=expected))
         routes = tmp_path / 'routes.json'
         routes.write_text(json.dumps({'routes': [route]}))
-        with handoff_socket(dict(os.environ, RSI_OPERATIONS_DIR=str(tmp_path), RSI_CC_ROUTES=str(routes))) as env:
+        with handoff_socket(dict(os.environ, RSI_OPERATIONS_DIR=str(tmp_path), RSI_CC_ROUTES=str(routes))) as (env, reads):
             def node(*args):
                 return json.loads(subprocess.check_output(['node', *map(str, args)], cwd=flow.PACKAGE, env=env, text=True))
             # Only the diagnosis text and patch are supplied. Delivery uses the actual host receiver.
@@ -139,10 +144,26 @@ def test_precision_repair_case(tmp_path, monkeypatch, expected, terminal):
             def poll():
                 state, = node('operations/orchestrator.mjs', 'repair-poll')
                 return state
-            waiting = poll()
+            def daemon_read():
+                before = len(reads)
+                daemon = subprocess.Popen(['node', 'operations/orchestrator.mjs', 'daemon'], cwd=flow.PACKAGE, env=env)
+                try:
+                    until = time.monotonic() + 15
+                    while time.monotonic() < until:
+                        assert daemon.poll() is None, 'Disposable orchestrator exited before receipt intake'
+                        if len(reads) > before:
+                            states = node('operations/orchestrator.mjs', 'repair-cases')
+                            if states and states[0]['next'] == 'node':
+                                assert reads[-1] == sent['proposal_id']
+                                return states[0]
+                        time.sleep(0.1)
+                    pytest.fail('Disposable orchestrator did not recover its consumer wait')
+                finally:
+                    daemon.terminate()
+                    daemon.wait(timeout=5)
+            waiting = daemon_read()
             assert waiting['next'] == 'node' and waiting['release'] == child['release']
-            # A fresh orchestrator process reads the same journal and replays the same Factory receipts.
-            assert poll() == waiting
+            assert daemon_read() == waiting
             task = store.get_task('task')
             current = next(n for n in plan_get(store, 'task')['nodes'] if n['node_id'] == 'inspect')
             final = draft_final(scheduler.preliminary_for(task, current, node_contract.for_task(task)))

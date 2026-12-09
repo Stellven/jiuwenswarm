@@ -447,6 +447,8 @@ export async function tick(c,release,{directory,refresh,handoff,labInbox,config,
   model=ask,qaModel=model,authenticate=model===ask?checkAccount:null}={}) {
   try {
     c.refresh();
+    // Resume previously submitted repairs independently of a new model allowance or warmup.
+    startRepairPoll(c,ccRoutes,ccReceipt);
     const start = settings(c);
     if (!start.start) return {state:'Ready to start'};
     if (!warmed(c,start.start)) {
@@ -464,7 +466,6 @@ export async function tick(c,release,{directory,refresh,handoff,labInbox,config,
     // Receipt intake is deterministic and can catch up while Codex is out of allowance.
     if (handoff) await handoff.poll(c,config,state.start);
     if (labInbox) await labInbox.poll(c,handoff);
-    startRepairPoll(c,ccRoutes,ccReceipt);
     if (!available(c)) return {state:'Waiting for token allowance'};
     if (!refresh) verifiedStores(c,state,directory);
     const guide = await guidance(c,release);
