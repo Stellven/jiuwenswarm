@@ -489,7 +489,7 @@ def _operator_notes(host, task_id, limit):
             if not isinstance(value.get('note_id'), str) or not value['note_id'] or not isinstance(value.get('text'), str) \
                     or not value['text'].strip() or type(value.get('created')) not in (int, float):
                 raise ValueError('Expected a note ID, creation time and nonempty text')
-            notes.append(dict(note_id=value['note_id'], created=value['created'],
+            notes.append(dict(note_id=value['note_id'], created=value['created'], node_id=value.get('node_id'),
                               **_cut_text(value['text'], limit, 'The operator inbox holds the whole note.')))
         except (OSError, ValueError) as exc:
             notes.append(dict(file=path.name, error=str(exc)))
@@ -903,6 +903,12 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
                  budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
+    if model_packet:
+        notes = _operator_notes(host, task_id, 1200)
+        current_note = next((note for scope in (node_id, None) for note in reversed(notes)
+                             if note.get('text') and note.get('node_id') == scope), None)
+        if current_note:
+            fixed['latest_operator_note'] = current_note
     if performance:
         fixed['performance_context'] = performance
     if node.get('final_contract'):
@@ -976,7 +982,7 @@ PAGED_LISTS = (('history', 'operator', 'host_readings'), ('history', 'operator',
                ('failure', 'revisions'), ('failure', 'fix_notes'))
 # Kept whatever the budget: what the node is and the identities of what it takes.
 CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'draft_final', 'inputs', 'limits_left', 'budget_left',
-        'bounds', 'reading', 'rule')
+        'latest_operator_note', 'bounds', 'reading', 'rule')
 REVISE_CORE = ('failure', 'current_final', 'draft_final', 'briefing')
 
 

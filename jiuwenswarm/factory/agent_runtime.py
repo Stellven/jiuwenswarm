@@ -177,6 +177,7 @@ def _scheduler_model_brief(payload, receipt_id):
     capsules = {name: {key: entry[key] for key in ('release', 'version', 'checker_tools_by_output')
                        if key in entry} for name, entry in (brief.get('capsules') or {}).items()}
     sections = {
+        'latest_operator_note': brief.get('latest_operator_note'),
         'slots': preliminary.get('slots'),
         'bounds': preliminary.get('bounds'),
         'failure': {key: failure[key] for key in ('failed_check', 'reason', 'issues', 'capsule_findings')

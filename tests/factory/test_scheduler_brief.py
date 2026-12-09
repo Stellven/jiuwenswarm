@@ -120,6 +120,22 @@ def test_model_brief_preserves_contract_and_pages_capsule_detail(planned, monkey
     assert 'files' not in rows['fixture.unrelated']
 
 
+def test_compact_model_brief_keeps_latest_note_for_the_node(planned, monkeypatch):
+    from jiuwenswarm.factory.operator_notes import publish
+
+    publish(planned.home, 'pf', 'earlier node guidance', node_id='integrate')
+    current = publish(planned.home, 'pf', 'use the verified receipt', node_id='integrate')
+    publish(planned.home, 'pf', 'another node’s guidance', node_id='deliver')
+    publish(planned.home, 'pf', 'the run resumed')
+    monkeypatch.setattr(scheduler_brief, 'MODEL_BRIEF_BYTES', 9_000)
+
+    brief = scheduler_brief.finalize_brief(planned, 'pf', 'integrate', model_packet=True)
+
+    assert brief['bounds']['paged']
+    assert brief['latest_operator_note']['note_id'] == current['note_id']
+    assert brief['latest_operator_note']['text'] == 'use the verified receipt'
+
+
 def test_delivery_brief_excludes_lab_report_tool_and_shows_agent_only_form(store, tmp_path, contract_capsules):
     from jiuwenswarm.factory.contract import load_for_task
 
