@@ -1167,42 +1167,106 @@ class RsiBridgeAdapter:
         orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
         if not orch and isinstance(payload.get('worker'), dict):
             orch = payload['worker']
-        allowance = orch.get('allowance') if isinstance(orch.get('allowance'), dict) else {}
+        usage = payload.get('usage') if isinstance(payload.get('usage'), dict) else {}
+        controller = payload.get('controller') if isinstance(payload.get('controller'), dict) else {}
+        allowance = (
+            usage.get('allowance')
+            if isinstance(usage.get('allowance'), dict) else
+            orch.get('allowance')
+            if isinstance(orch.get('allowance'), dict) else
+            controller.get('allowance')
+            if isinstance(controller.get('allowance'), dict) else
+            {}
+        )
         budget = orch.get('budget') if isinstance(orch.get('budget'), dict) else {}
-        handoffs = payload.get('report_handoffs') or orch.get('report_handoffs') or []
+
+        op_handoff = payload.get('operatorReportHandoff') if isinstance(payload.get('operatorReportHandoff'), dict) else {}
+        pub_handoff = payload.get('reportHandoff') if isinstance(payload.get('reportHandoff'), dict) else {}
+        handoffs = (
+            payload.get('report_handoffs')
+            or orch.get('report_handoffs')
+            or op_handoff.get('items')
+            or (orch.get('reportHandoff') or {}).get('items')
+            or []
+        )
         if isinstance(handoffs, dict):
             handoffs = list(handoffs.values())
+
         diagnoses = payload.get('diagnoses') or orch.get('diagnoses') or payload.get('lab_diagnoses') or []
         if isinstance(diagnoses, dict):
             diagnoses = list(diagnoses.values())
+        lab_diag = payload.get('labDiagnosis') if isinstance(payload.get('labDiagnosis'), dict) else {}
+
         approvals = payload.get('pending_approvals') or orch.get('pending_approvals') or []
         if not approvals and isinstance(payload.get('proposals'), list):
             approvals = [p for p in payload['proposals'] if str(p.get('status') or '').lower() in {'pending', 'awaiting_approval'}]
+        pending_obj = orch.get('pending') if isinstance(orch.get('pending'), dict) else None
+        if not approvals and pending_obj is not None:
+            approvals = [pending_obj]
+
         devices = payload.get('devices') or payload.get('studio_devices') or []
         if isinstance(devices, dict):
             devices = list(devices.get('devices') or [])
 
         autonomy = (
             payload.get('autonomy_level')
+            or usage.get('level')
+            or controller.get('level')
             or orch.get('autonomy_level')
             or orch.get('level')
-            or ('A1' if orch.get('started') else 'A0')
+            or ('A1' if orch.get('started') or orch.get('start') else 'A0')
         )
         mode = payload.get('mode') or orch.get('mode') or 'Manual'
-        tokens_rem = (
-            allowance.get('remaining_tokens')
-            if 'remaining_tokens' in allowance else
-            budget.get('remaining_tokens', allowance.get('tokens'))
+
+        tokens_total = allowance.get('tokens')
+        tokens_used = allowance.get('used') if 'used' in allowance else usage.get('tokens')
+        if 'remaining_tokens' in allowance:
+            tokens_rem = allowance.get('remaining_tokens')
+        elif 'remaining_tokens' in budget:
+            tokens_rem = budget.get('remaining_tokens')
+        elif isinstance(tokens_total, (int, float)) and isinstance(tokens_used, (int, float)):
+            tokens_rem = max(0, int(tokens_total - tokens_used))
+        else:
+            tokens_rem = tokens_total
+
+        handoff_total = (
+            len(handoffs)
+            if isinstance(handoffs, list) and handoffs else
+            int(pub_handoff.get('total') or 0)
+            if isinstance(pub_handoff.get('total'), (int, float)) else
+            (len(handoffs) if isinstance(handoffs, list) else int(handoffs or 0))
         )
+        diag_total = max(
+            len(diagnoses) if isinstance(diagnoses, list) else int(diagnoses or 0),
+            int(lab_diag.get('requested') or 0) if isinstance(lab_diag.get('requested'), (int, float)) else 0,
+        )
+        workers_list = usage.get('workers') if isinstance(usage.get('workers'), list) else []
+        active_workers = sum(int(w.get('count') or 0) for w in workers_list if isinstance(w, dict))
+        sources = payload.get('sources') if isinstance(payload.get('sources'), dict) else {}
+        map_info = payload.get('map') if isinstance(payload.get('map'), dict) else {}
+        if not map_info and isinstance(payload.get('factory_map'), dict):
+            fm = payload['factory_map']
+            map_info = {'files': len(fm.get('files') or []) if isinstance(fm.get('files'), list) else fm.get('files')}
+
         return {
             'autonomy_level': str(autonomy),
             'mode': str(mode),
-            'started': bool(orch.get('started') or payload.get('started')),
+            'mode_version': orch.get('modeVersion') or orch.get('mode_version'),
+            'orchestration_state': orch.get('state'),
+            'started': bool(orch.get('started') or orch.get('start') or payload.get('started')),
             'pending_approvals': len(approvals) if isinstance(approvals, list) else int(approvals or 0),
             'codex_tokens_remaining': tokens_rem,
-            'handoff_count': len(handoffs) if isinstance(handoffs, list) else int(handoffs or 0),
-            'diagnosis_count': len(diagnoses) if isinstance(diagnoses, list) else int(diagnoses or 0),
+            'codex_tokens_total': tokens_total,
+            'codex_tokens_used': tokens_used,
+            'model_calls': usage.get('modelCalls'),
+            'active_workers': active_workers,
+            'handoff_count': handoff_total,
+            'diagnosis_count': diag_total,
             'online_devices': len(devices) if isinstance(devices, list) else 0,
+            'polling_observers': int(sources.get('polling') or 0),
+            'total_observers': int(sources.get('observers') or 0),
+            'monitored_runs': int(sources.get('monitoredRuns') or 0),
+            'map_files': map_info.get('files'),
             'report_handoffs': handoffs if isinstance(handoffs, list) else [],
             'diagnoses': diagnoses if isinstance(diagnoses, list) else [],
         }

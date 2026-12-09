@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Pause, Play, RefreshCw, Search, SkipForward } from 'lucide-react';
+import { Pause, Play, RefreshCw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CockpitKpiBar } from './CockpitKpiBar';
@@ -7,6 +7,7 @@ import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
 import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
+import { RsiControlDeckPanel } from './RsiControlDeckPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
 import {
   cockpitApi,
@@ -26,6 +27,7 @@ import {
   type CockpitArtifactPayload,
   type CockpitLoopTab,
   type LabSubTab,
+  type RsiSubTab,
 } from './cockpitModel';
 import { useCockpitSnapshot } from './useCockpitSnapshot';
 import './cockpit.css';
@@ -67,9 +69,12 @@ export function CockpitShell({
       : 'split',
   );
   const [selectedLabRequestId, setSelectedLabRequestId] = useState<string | null>(null);
-  const [rsiSub, setRsiSub] = useState<string>(
-    initialLoop === 'rsi' && initialSub && VALID_RSI_SUBS.has(initialSub) ? initialSub : 'deck',
+  const [rsiSub, setRsiSub] = useState<RsiSubTab>(
+    initialLoop === 'rsi' && initialSub && VALID_RSI_SUBS.has(initialSub)
+      ? (initialSub as RsiSubTab)
+      : 'deck',
   );
+  const [rsiSettingsOpen, setRsiSettingsOpen] = useState<boolean>(false);
 
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
   const [resolvedTraceLineage, setResolvedTraceLineage] = useState<CockpitLineage | null>(null);
@@ -96,7 +101,7 @@ export function CockpitShell({
       } else if (initialLoop === 'lab' && VALID_LAB_SUBS.has(initialSub)) {
         setLabSub(initialSub as LabSubTab);
       } else if (initialLoop === 'rsi' && VALID_RSI_SUBS.has(initialSub)) {
-        setRsiSub(initialSub);
+        setRsiSub(initialSub as RsiSubTab);
       }
     }
   }, [initialLoop, initialSub]);
@@ -118,7 +123,7 @@ export function CockpitShell({
         } else if (nextTab === 'lab' && VALID_LAB_SUBS.has(nextSub)) {
           setLabSub(nextSub as LabSubTab);
         } else if (nextTab === 'rsi' && VALID_RSI_SUBS.has(nextSub)) {
-          setRsiSub(nextSub);
+          setRsiSub(nextSub as RsiSubTab);
         }
       }
       const nextHash = cockpitHref(nextTab, {
@@ -484,9 +489,27 @@ export function CockpitShell({
                 </button>
               ))}
             </div>
-            <span className={`ck-pill ${rsiBadge.pillClass}`}>
-              RSI {snapshot?.kpi.rsi.autonomy_level ?? 'A0'} · {snapshot?.kpi.rsi.mode ?? 'Manual'}
-            </span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+              <span className={`ck-pill ${rsiBadge.pillClass}`}>
+                Mode: {snapshot?.kpi.rsi.mode ?? 'Manual'}
+              </span>
+              <span className="ck-mono" style={{ fontSize: 11, color: '#475569', whiteSpace: 'nowrap' }}>
+                Budget:{' '}
+                {typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number'
+                  ? `${snapshot.kpi.rsi.codex_tokens_remaining.toLocaleString()} tok`
+                  : 'N/A'}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => setRsiSettingsOpen(true)}
+                data-testid="cockpit-rsi-settings-btn"
+              >
+                <Settings size={11} aria-hidden />
+                <span>Settings</span>
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -601,63 +624,21 @@ export function CockpitShell({
                 )}
 
                 {tab === 'rsi' && (
-                  <div className="ck-card" style={{ borderTop: '3px solid #7c3aed' }} data-testid="cockpit-rsi-preview">
-                    <div className="ck-card-title">
-                      <span>Loop 3 · RSI (Observer · Orchestrator · Iterator Live Telemetry Summary)</span>
-                      <span className={`ck-pill ${rsiBadge.pillClass}`}>
-                        {snapshot?.kpi.rsi.autonomy_level ?? 'A0'} · {rsiBadge.label}
-                      </span>
-                    </div>
-                    <div className="ck-grid-3" style={{ marginBottom: 12 }}>
-                      <div className="ck-card">
-                        <div className="ck-card-title">
-                          <span>1. Observer</span>
-                          <span className="ck-pill ck-pill-l2">RO</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Source</span>
-                          <span className="ck-mono">{snapshot?.loops.rsi.source ?? 'none'}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Report Handoffs</span>
-                          <span className="ck-mono">{snapshot?.loops.rsi.report_handoffs?.length ?? 0}</span>
-                        </div>
-                      </div>
-                      <div className="ck-card">
-                        <div className="ck-card-title">
-                          <span>2. Orchestrator</span>
-                          <span className="ck-pill ck-pill-l3">{snapshot?.kpi.rsi.mode ?? 'Manual'}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Pending Approvals</span>
-                          <span className="ck-mono">{snapshot?.kpi.rsi.pending_approvals ?? 0}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Diagnoses Tracked</span>
-                          <span className="ck-mono">{snapshot?.kpi.rsi.diagnosis_count ?? 0}</span>
-                        </div>
-                      </div>
-                      <div className="ck-card is-dashed">
-                        <div className="ck-card-title">
-                          <span>3. Iterator (A2–A4)</span>
-                          <span className="ck-pill ck-pill-amber">Day 4 Control Deck</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Operator Configured</span>
-                          <span className="ck-mono">{snapshot?.loops.rsi.operator_configured ? 'Yes' : 'No'}</span>
-                        </div>
-                        <div className="ck-kv-row">
-                          <span>Registered Slots</span>
-                          <span className="ck-mono">
-                            {(snapshot?.slots ?? []).filter((s) => s.loop === 'rsi').length}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                    {snapshot?.loops.rsi.degraded_reason && (
-                      <div className="ck-banner-notice">{snapshot.loops.rsi.degraded_reason}</div>
-                    )}
-                  </div>
+                  <RsiControlDeckPanel
+                    snapshot={snapshot}
+                    subTab={rsiSub}
+                    settingsOpen={rsiSettingsOpen}
+                    onCloseSettings={() => setRsiSettingsOpen(false)}
+                    onOpenSettings={() => setRsiSettingsOpen(true)}
+                    onChangeSubTab={(next) => {
+                      setRsiSub(next);
+                      navigate('rsi', next);
+                    }}
+                    onOpenArtifact={handleOpenArtifact}
+                    onNavigate={navigate}
+                    onRefresh={refresh}
+                    onNotify={showToast}
+                  />
                 )}
               </>
             )}
