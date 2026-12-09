@@ -12,11 +12,16 @@ import tomllib
 from urllib.parse import urlsplit
 import uuid
 
+from .redact import sanitize
+
 
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
 MODEL = {'actor': 'FACTORY_ACTOR_MODEL', 'scheduler': 'FACTORY_SCHEDULER_MODEL', 'planner': 'FACTORY_PLANNER_MODEL'}
 REVIEW_PRIVATE_ENV = ('FACTORY_REVIEW_API_KEY', 'FACTORY_REVIEW_API_KEY_FILE', 'FACTORY_REVIEW_CMD')
-ACTOR_ITERATIONS = int(os.environ.get('FACTORY_ACTOR_ITERATIONS', '40'))
+try:
+    ACTOR_ITERATIONS = int(os.environ.get('FACTORY_ACTOR_ITERATIONS', '40'))
+except ValueError:
+    ACTOR_ITERATIONS = 40
 HANDOFF_ITERATIONS = 5
 ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
 
@@ -130,37 +135,72 @@ def _receipt_hint(meta, receipt_path=None, receipt_id=None):
         parts.append(f"call={meta['call']}")
     if meta.get('key'):
         parts.append(f"key={meta['key']}")
+    if receipt_id:
+        parts.append(f'receipt_id={receipt_id}')
     if receipt_path:
         parts.append(f'full receipt at {receipt_path}')
-    elif receipt_id:
-        parts.append(f'receipt_id={receipt_id}; full receipt in session log/ccstore')
-    else:
-        parts.append('full receipt in ccstore')
+    elif not receipt_id:
+        parts.append('tool receipt unavailable')
     return '; '.join(parts)
 
 
-def _persist_tool_receipt(receipt_dir, receipt_id, payload):
-    """Persist the exact untruncated tool payload so callers/operators can retrieve the full receipt."""
+def _sanitize_receipt(payload, *, extra_secrets=()):
+    result = payload.get('result') if isinstance(payload, dict) else None
+    content = result.get('content') if isinstance(result, dict) else None
+    if isinstance(content, list):
+        # FastMCP may duplicate structured data in text items. Scrub credential fields there too.
+        content = [
+            {**item, 'text': _sanitize_receipt_text(item['text'], extra_secrets)}
+            if isinstance(item, dict) and item.get('type') == 'text' and isinstance(item.get('text'), str)
+            else item
+            for item in content
+        ]
+        payload = {**payload, 'result': {**result, 'content': content}}
+    return sanitize(payload, extra_secrets=extra_secrets)
+
+
+def _sanitize_receipt_text(text, extra_secrets):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    clean = sanitize(value, extra_secrets=extra_secrets)
+    return json.dumps(clean, ensure_ascii=False) if clean != value else text
+
+
+def _persist_tool_receipt(receipt_dir, receipt_id, payload, *, extra_secrets=()):
+    """Persist the untruncated tool payload after scrubbing credentials."""
     if not receipt_dir or not receipt_id:
         return None
+    tmp = None
     try:
+        clean = _sanitize_receipt(payload, extra_secrets=extra_secrets)
         root = Path(receipt_dir)
         root.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r'[^A-Za-z0-9_.-]', '_', str(receipt_id))[:128] or uuid.uuid4().hex
         target = root / f'{safe_id}.json'
         tmp = root / f'.{safe_id}.{uuid.uuid4().hex}.tmp'
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding='utf-8')
+        tmp.write_text(json.dumps(clean, ensure_ascii=False, default=str), encoding='utf-8')
         os.replace(tmp, target)
         return str(target)
-    except OSError:
+    except (OSError, UnicodeError):
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return None
 
 
-def read_tool_receipt(receipt_path, *, offset=0, limit=MAX_TOOL_RESULT_CHARS):
-    """Read an exact slice of a persisted tool receipt (or full text when it fits within limit)."""
+def read_tool_receipt(receipt_path, *, offset=0, limit=MAX_TOOL_RESULT_CHARS, extra_secrets=()):
+    """Read a slice of a redacted receipt, including receipts written before redaction."""
     text = Path(receipt_path).read_text(encoding='utf-8')
-    start = max(int(offset), 0)
-    end = start + max(int(limit), 0)
+    payload = json.loads(text)
+    clean = _sanitize_receipt(payload, extra_secrets=extra_secrets)
+    if clean != payload:
+        text = json.dumps(clean, ensure_ascii=False)
+    start = max(offset, 0)
+    end = start + max(limit, 0)
     return dict(
         path=str(receipt_path),
         offset=start,
@@ -321,7 +361,7 @@ def _bound_tool_payload(payload, limit=MAX_TOOL_RESULT_CHARS, *, receipt_path=No
     return _fit_prefix(raw_all, lambda prefix, _omitted: prefix, limit) or ''
 
 
-def _tool(client, definition, events, timeout, agent_id, authorize=None, *, receipt_dir=None):
+def _tool(client, definition, events, timeout, agent_id, authorize=None, *, receipt_dir=None, extra_secrets=()):
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
     name = definition.name
@@ -357,8 +397,8 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
                                tool_name=f'cc.{name}', result=receipt))
         receipt_path = None
         if _serialized_len(payload) > MAX_TOOL_RESULT_CHARS:
-            receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt)
-        return _bound_tool_payload(payload, receipt_path=receipt_path, receipt_id=call_id)
+            receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets)
+        return _bound_tool_payload(payload, receipt_path=receipt_path, receipt_id=call_id if receipt_path else None)
 
     return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
                                  input_params=definition.inputSchema), call)
@@ -428,8 +468,8 @@ async def _has_working_diff(checkout):
     return process.returncode == 0 and bool(stdout.strip())
 
 
-def _receipt_reader_tool(receipt_dir, events, agent_id):
-    """Read-only tool allowing a live agent to paginate an exact persisted receipt after truncation."""
+def _receipt_reader_tool(receipt_dir, events, agent_id, *, extra_secrets=()):
+    """Read-only tool allowing a live agent to paginate a redacted receipt after truncation."""
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
     root = Path(receipt_dir).resolve()
@@ -437,8 +477,10 @@ def _receipt_reader_tool(receipt_dir, events, agent_id):
         'type': 'object',
         'properties': {
             'receipt_id': {'type': 'string', 'description': 'The receipt_id returned in a truncated tool response.'},
-            'offset': {'type': 'integer', 'description': 'Use next_offset from the previous page, or 0 to start.'},
-            'limit': {'type': 'integer', 'description': 'Maximum characters to return (capped at tool budget).'},
+            'offset': {'type': 'integer', 'default': 0,
+                       'description': 'Use next_offset from the previous page, or 0 to start.'},
+            'limit': {'type': 'integer', 'default': 16000,
+                      'description': 'Maximum characters to return (capped at tool budget).'},
         },
         'required': ['receipt_id'],
     }
@@ -450,14 +492,20 @@ def _receipt_reader_tool(receipt_dir, events, agent_id):
             name='cc.cc_read_receipt', tool_call_id=call_id, arguments=arguments)))
         if not isinstance(receipt_id, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', receipt_id):
             payload = {'error': 'Invalid receipt_id; must match [A-Za-z0-9_.-]{1,128}'}
+        elif type(offset) is not int or type(limit) is not int:
+            payload = {'error': 'Receipt offset and limit must be integers.'}
         else:
             candidate = (root / f'{receipt_id}.json').resolve()
             if candidate.parent != root or not candidate.is_file():
                 payload = {'error': f'Receipt not found: {receipt_id}'}
             else:
-                capped = min(max(int(limit), 1), MAX_TOOL_RESULT_CHARS)
-                payload = read_tool_receipt(candidate, offset=max(int(offset), 0), limit=capped)
+                capped = min(max(limit, 1), MAX_TOOL_RESULT_CHARS)
+                try:
+                    payload = read_tool_receipt(candidate, offset=offset, limit=capped, extra_secrets=extra_secrets)
+                except (OSError, ValueError):
+                    payload = {'error': f'Receipt could not be read: {receipt_id}'}
 
+            if 'content' in payload:
                 # JSON escaping can make a character slice exceed the serialized result budget.
                 content = payload.pop('content')
                 offset = payload['offset']
@@ -479,7 +527,7 @@ def _receipt_reader_tool(receipt_dir, events, agent_id):
         ToolCard(
             id=f'{agent_id}-cc_read_receipt',
             name='cc_read_receipt',
-            description='Read a paginated slice of an exact persisted tool receipt by receipt_id.',
+            description='Read a paginated slice of a redacted tool receipt by receipt_id.',
             input_params=schema,
         ),
         call,
@@ -491,6 +539,7 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
     from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
 
     api_key, base_url, model = settings
+    extra_secrets = (api_key,) if api_key != 'not-required' else ()
     if receipt_dir:
         import hashlib
 
@@ -505,12 +554,13 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
     registered = []
     try:
         for definition in definitions:
-            tool = _tool(client, definition, events, timeout, agent.card.id, authorize, receipt_dir=receipt_dir)
+            tool = _tool(client, definition, events, timeout, agent.card.id, authorize,
+                         receipt_dir=receipt_dir, extra_secrets=extra_secrets)
             if not agent.ability_manager.add_ability(tool.card, tool).added:
                 raise RuntimeError(f'Jiuwen could not register the Factory tool {definition.name}')
             registered.append(definition.name)
         if receipt_dir and authorize is None and 'cc_read_receipt' not in registered:
-            reader = _receipt_reader_tool(receipt_dir, events, agent.card.id)
+            reader = _receipt_reader_tool(receipt_dir, events, agent.card.id, extra_secrets=extra_secrets)
             if agent.ability_manager.add_ability(reader.card, reader).added:
                 registered.append('cc_read_receipt')
         return await agent.invoke({'query': query, 'conversation_id': session_id})
@@ -602,8 +652,6 @@ async def _run(request, mcp_path, role, events, settings):
 
 async def runtime_stream(request, mcp_path, *, role):
     """Adapt native Jiuwen execution events to the Factory's existing turn recorder."""
-    from .redact import sanitize
-
     try:
         settings = model_api_settings(role, request.params.get('model_name'))
     except ValueError as exc:
@@ -625,8 +673,9 @@ async def runtime_stream(request, mcp_path, *, role):
 
     turn = asyncio.create_task(run())
     try:
+        extra_secrets = (settings[0],) if settings[0] != 'not-required' else ()
         while (event := await events.get()) is not None:
-            yield sanitize(dict(event, **identity), extra_secrets=(settings[0],) if settings[0] != 'not-required' else ())
+            yield sanitize(dict(event, **identity), extra_secrets=extra_secrets, encoding_errors='backslashreplace')
     finally:
         if not turn.done():
             turn.cancel()

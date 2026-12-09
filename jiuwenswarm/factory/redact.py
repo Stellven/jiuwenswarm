@@ -58,12 +58,15 @@ def scrub_bytes(data):
     return _scrub_bytes(data, _environment_secrets())
 
 
-def sanitize(value, *, extra_secrets=()):
+def sanitize(value, *, extra_secrets=(), encoding_errors='strict'):
     secrets = _environment_secrets() + tuple(secret.encode() for secret in extra_secrets if secret)
 
     @lru_cache(maxsize=4096)
     def short_text(text):
-        return _scrub_bytes(text.encode(), secrets).decode()
+        return clean_text(text)
+
+    def clean_text(text):
+        return _scrub_bytes(text.encode(errors=encoding_errors), secrets).decode()
 
     def clean(item):
         if isinstance(item, dict):
@@ -72,8 +75,7 @@ def sanitize(value, *, extra_secrets=()):
         if isinstance(item, (list, tuple)):
             return [clean(v) for v in item]
         if isinstance(item, str):
-            return (short_text(item) if len(item) <= 1024 else
-                    _scrub_bytes(item.encode(), secrets).decode())
+            return short_text(item) if len(item) <= 1024 else clean_text(item)
         return item
 
     return clean(value)
