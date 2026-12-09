@@ -7,6 +7,7 @@ so planner modules share a single source of truth.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -61,6 +62,174 @@ def _is_source_only(document):
     return objective_info(document).get('kind') in ('change', 'deliver') and not document.get('measurement')
 
 
+def _canonical_json_bytes(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+
+
+def _normalize_digest(raw) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned.startswith('sha256:'):
+        cleaned = cleaned[7:].strip()
+    if re.fullmatch(r'[a-f0-9]{64}', cleaned):
+        return cleaned
+    return None
+
+
+def declared_contract_digest(document) -> str | None:
+    """Return an explicit SHA-256 contract digest carried inside ``document``, if any."""
+    if not isinstance(document, dict):
+        return None
+    contract = document.get('contract') if isinstance(document.get('contract'), dict) else {}
+    basis = document.get('basis') if isinstance(document.get('basis'), dict) else {}
+    for candidate in (
+        contract.get('digest'),
+        contract.get('sha256'),
+        basis.get('contract_digest'),
+        document.get('contract_digest'),
+    ):
+        norm = _normalize_digest(candidate)
+        if norm:
+            return norm
+    return None
+
+
+def contract_digest(document, *, raw_yaml: str | bytes | None = None) -> dict:
+    """Compute stable canonical and (optional) raw-YAML SHA-256 digests for an ``intent.contract/2`` artifact."""
+    canonical = hashlib.sha256(_canonical_json_bytes(document)).hexdigest()
+    raw_sha = None
+    if raw_yaml is not None:
+        raw_bytes = raw_yaml.encode('utf-8') if isinstance(raw_yaml, str) else bytes(raw_yaml)
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+    return {
+        'digest': raw_sha or canonical,
+        'canonical_sha256': canonical,
+        'raw_sha256': raw_sha,
+    }
+
+
+def _raw_delivery_block(document) -> tuple[dict | None, str]:
+    if not isinstance(document, dict):
+        return None, 'default'
+    if 'delivery' in document:
+        return document.get('delivery'), 'delivery'
+    obj = objective_info(document)
+    if 'delivery' in obj:
+        return obj.get('delivery'), 'objective.delivery'
+    return None, 'default'
+
+
+def _is_strict_int(value) -> bool:
+    return type(value) is int
+
+
+def delivery_problems(document) -> list[dict]:
+    """Structured typed validation findings for the optional ``delivery`` block (#115 / #133)."""
+    if not isinstance(document, dict):
+        return []
+    raw, src_field = _raw_delivery_block(document)
+    if raw is None and src_field == 'default':
+        return []
+    found: list[dict] = []
+
+    def _err(field: str, expected: str, observed, reason: str) -> None:
+        found.append({
+            'code': 'invalid_delivery_spec',
+            'field': field,
+            'component': 'planner',
+            'stage': 'contract_admission',
+            'expected': expected,
+            'observed': observed,
+            'reason': reason,
+            'next_owner': 'intent_compiler',
+            'issue_ref': '#134',
+        })
+
+    if not isinstance(raw, dict):
+        _err(src_field, 'non-empty mapping', type(raw).__name__, f'{src_field} must be a non-empty mapping')
+        return found
+    if not raw:
+        _err(src_field, 'at least one delivery key', {}, f'{src_field} must not be empty')
+        return found
+
+    min_d = raw.get('min_deliveries')
+    max_d = raw.get('max_deliveries')
+    if 'min_deliveries' in raw:
+        if not _is_strict_int(min_d) or not (1 <= min_d <= 16):
+            _err(f'{src_field}.min_deliveries', 'integer in 1..16', min_d,
+                 'min_deliveries must be a strict integer in 1..16 (whole floats and booleans are rejected)')
+    if 'max_deliveries' in raw:
+        if not _is_strict_int(max_d) or not (1 <= max_d <= 16):
+            _err(f'{src_field}.max_deliveries', 'integer in 1..16', max_d,
+                 'max_deliveries must be a strict integer in 1..16 (whole floats and booleans are rejected)')
+    if _is_strict_int(min_d) and _is_strict_int(max_d) and min_d > max_d:
+        _err(
+            f'{src_field}.min_deliveries',
+            f'<= max_deliveries ({max_d})',
+            min_d,
+            f'min_deliveries ({min_d}) cannot exceed max_deliveries ({max_d})',
+        )
+    if 'mode' in raw and raw.get('mode') not in {'source_only', 'built'}:
+        _err(f'{src_field}.mode', "'source_only' | 'built'", raw.get('mode'),
+             f"unsupported delivery mode {raw.get('mode')!r}; expected 'source_only' or 'built'")
+    if 'distinct' in raw and not isinstance(raw.get('distinct'), bool):
+        _err(f'{src_field}.distinct', 'boolean', raw.get('distinct'), 'delivery.distinct must be a boolean')
+    return found
+
+
+def delivery_info(document) -> dict:
+    """Normalized delivery policy from ``delivery`` (or compatible defaults with provenance audit)."""
+    raw, src_field = _raw_delivery_block(document)
+    defaults_applied: list[dict] = []
+    declared = isinstance(raw, dict) and bool(raw)
+    block = raw if isinstance(raw, dict) else {}
+
+    if block.get('mode') in {'source_only', 'built'}:
+        mode = str(block['mode'])
+        mode_source = f'{src_field}.mode'
+    elif _is_source_only(document):
+        mode = 'source_only'
+        mode_source = 'objective.kind_without_measurement'
+    else:
+        mode = 'built'
+        mode_source = 'default'
+        defaults_applied.append({'field': 'delivery.mode', 'value': 'built', 'source': 'planner_default'})
+
+    raw_min = block.get('min_deliveries')
+    raw_max = block.get('max_deliveries')
+    if _is_strict_int(raw_min) and raw_min >= 1:
+        min_d = raw_min
+    else:
+        min_d = 1
+        if declared and 'min_deliveries' not in block:
+            defaults_applied.append({'field': 'delivery.min_deliveries', 'value': 1, 'source': 'planner_default'})
+    if _is_strict_int(raw_max) and raw_max >= 1:
+        max_d = raw_max
+    else:
+        max_d = min_d
+        if declared and 'max_deliveries' not in block:
+            defaults_applied.append({'field': 'delivery.max_deliveries', 'value': max_d, 'source': 'planner_default'})
+
+    if isinstance(block.get('distinct'), bool):
+        distinct = block['distinct']
+    else:
+        distinct = max_d > 1
+        if declared and 'distinct' not in block:
+            defaults_applied.append({'field': 'delivery.distinct', 'value': distinct, 'source': 'planner_default'})
+
+    return {
+        'declared': declared,
+        'source': src_field if declared else mode_source,
+        'mode': mode,
+        'source_only': mode == 'source_only',
+        'min_deliveries': min_d,
+        'max_deliveries': max_d,
+        'distinct': distinct,
+        'defaults_applied': defaults_applied,
+    }
+
+
 def objective_terms(document):
     """Target sub-module change declarations from ``objective.in_target_terms.changes``."""
     terms = objective_info(document).get('in_target_terms')
@@ -83,8 +252,142 @@ def engine_info(document):
     }
 
 
+def _normalize_model_files(raw_files) -> list[dict]:
+    """Normalize real staged model/pack shard descriptors into portable ``{name, size, sha256}`` records."""
+    if not isinstance(raw_files, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw_files):
+        if isinstance(entry, str) and entry.strip():
+            base = entry.strip().replace('\\', '/').rsplit('/', 1)[-1]
+            if base and base not in seen:
+                seen.add(base)
+                out.append({'name': base, 'size': 0, 'sha256': None})
+            continue
+        if not isinstance(entry, dict):
+            continue
+        raw_name = str(entry.get('name') or entry.get('file') or entry.get('filename') or entry.get('path') or '').strip()
+        base = raw_name.replace('\\', '/').rsplit('/', 1)[-1] if raw_name else f'shard_{idx + 1}.gguf'
+        base = re.sub(r'[^A-Za-z0-9._-]+', '_', base).strip('_') or f'shard_{idx + 1}.gguf'
+        if base in seen:
+            continue
+        seen.add(base)
+        raw_size = entry.get('size') if entry.get('size') is not None else entry.get('size_bytes')
+        size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else 0
+        sha = _normalize_digest(entry.get('sha256') or entry.get('digest'))
+        out.append({'name': base, 'size': size, 'sha256': sha})
+    return out
+
+
+def _normalize_pack_entry(entry: dict, idx: int) -> dict:
+    pack_id = str(entry.get('pack_id') or entry.get('id') or entry.get('name') or f'pack_{idx + 1}').strip()
+    recipe = str(entry.get('recipe') or entry.get('quant') or entry.get('quantization') or '').strip()
+    label = str(entry.get('label') or entry.get('title') or pack_id).strip()
+    arm = str(entry.get('arm') or entry.get('arm_id') or '').strip()
+    role = str(entry.get('role') or '').strip().lower()
+    is_ref = bool(entry.get('is_reference')) or role in {'reference', 'cross_quant_reference', 'baseline', 'stock'}
+    manifest_sha = _normalize_digest(
+        entry.get('manifest_sha256') or entry.get('pack_manifest_sha256') or entry.get('sha256') or entry.get('digest')
+    )
+    files = _normalize_model_files(entry.get('files') or entry.get('shards'))
+    return {
+        'id': pack_id,
+        'pack_id': pack_id,
+        'label': label,
+        'recipe': recipe,
+        'quant': recipe,
+        'arm': arm,
+        'role': role or ('reference' if is_ref else 'candidate'),
+        'is_reference': is_ref,
+        'manifest_sha256': manifest_sha,
+        'files': files,
+        'staged_on': str(entry.get('staged_on') or entry.get('host') or entry.get('physical_target') or '').strip(),
+    }
+
+
+def pack_info(document) -> dict:
+    """Normalized model-pack identity, shard digests, and (for Run 3) multi-pack route list."""
+    subject = (document.get('subject') or {}) if isinstance(document, dict) else {}
+    model = subject.get('model') if isinstance(subject.get('model'), dict) else {}
+    ckpt_raw = model.get('checkpoint')
+    ckpt_dict = ckpt_raw if isinstance(ckpt_raw, dict) else {}
+    pack_raw = model.get('pack')
+    pack_dict = pack_raw if isinstance(pack_raw, dict) else {}
+    deliv_raw, _ = _raw_delivery_block(document)
+    deliv_dict = deliv_raw if isinstance(deliv_raw, dict) else {}
+
+    pack_id = str(
+        model.get('pack_id')
+        or pack_dict.get('id')
+        or pack_dict.get('pack_id')
+        or (pack_raw if isinstance(pack_raw, str) else '')
+        or ckpt_dict.get('pack_id')
+        or ''
+    ).strip()
+    quant = str(
+        model.get('quant')
+        or model.get('quantization')
+        or model.get('recipe')
+        or pack_dict.get('quant')
+        or pack_dict.get('quantization')
+        or pack_dict.get('recipe')
+        or ckpt_dict.get('quant')
+        or ckpt_dict.get('recipe')
+        or ''
+    ).strip()
+    manifest_sha = _normalize_digest(
+        model.get('pack_manifest_sha256')
+        or model.get('manifest_sha256')
+        or pack_dict.get('pack_manifest_sha256')
+        or pack_dict.get('manifest_sha256')
+        or pack_dict.get('sha256')
+        or ckpt_dict.get('pack_manifest_sha256')
+        or ckpt_dict.get('manifest_sha256')
+        or ckpt_dict.get('sha256')
+    )
+    files = _normalize_model_files(
+        model.get('files')
+        or model.get('shards')
+        or pack_dict.get('files')
+        or pack_dict.get('shards')
+        or ckpt_dict.get('files')
+        or ckpt_dict.get('shards')
+    )
+
+    raw_routes = (
+        model.get('packs')
+        or model.get('staged_packs')
+        or deliv_dict.get('pack_routes')
+        or deliv_dict.get('routes')
+        or []
+    )
+    all_routes = [
+        _normalize_pack_entry(item, idx)
+        for idx, item in enumerate(raw_routes)
+        if isinstance(item, dict)
+    ]
+    staged_packs = [r for r in all_routes if not r['is_reference']]
+    ref_pack_raw = model.get('reference_pack') or deliv_dict.get('reference_pack')
+    if isinstance(ref_pack_raw, dict):
+        reference_pack = _normalize_pack_entry({**ref_pack_raw, 'is_reference': True}, 0)
+    else:
+        reference_pack = next((r for r in all_routes if r['is_reference']), None)
+
+    return {
+        'name': str(model.get('name') or '').strip(),
+        'pack_id': pack_id,
+        'quant': quant,
+        'recipe': quant,
+        'manifest_sha256': manifest_sha,
+        'files': files,
+        'staged_packs': staged_packs,
+        'reference_pack': reference_pack,
+    }
+
+
 def model_info(document):
-    """Normalized model metadata ``{name, checkpoint, manifest, format, profile}``."""
+    """Normalized model metadata ``{name, checkpoint, manifest, format, profile, pack_id, quant, manifest_sha256, files, ...}``."""
     subject = (document.get('subject') or {}) if isinstance(document, dict) else {}
     model = subject.get('model') if isinstance(subject.get('model'), dict) else {}
     checkpoint_raw = model.get('checkpoint')
@@ -96,6 +399,7 @@ def model_info(document):
         manifest = str(model.get('manifest') or '')
     profile = model.get('profile') if isinstance(model.get('profile'), dict) else {}
     fmt = str(profile.get('checkpoint_format') or model.get('format') or '')
+    pinfo = pack_info(document)
     return {
         'name': str(model.get('name') or 'target model'),
         'description': str(model.get('description') or ''),
@@ -103,6 +407,13 @@ def model_info(document):
         'manifest': manifest,
         'format': fmt,
         'profile': dict(profile),
+        'pack_id': pinfo['pack_id'],
+        'quant': pinfo['quant'],
+        'recipe': pinfo['recipe'],
+        'manifest_sha256': pinfo['manifest_sha256'],
+        'files': pinfo['files'],
+        'staged_packs': pinfo['staged_packs'],
+        'reference_pack': pinfo['reference_pack'],
     }
 
 
@@ -149,10 +460,20 @@ def target_info(document):
         if isinstance(val, (int, float)):
             memory_gb = float(val)
 
+    physical_target = str(
+        machine.get('physical_target')
+        or machine.get('host')
+        or machine.get('node')
+        or machine.get('site')
+        or machine.get('location')
+        or ''
+    ).strip()
+
     return {
         'profile': profile,
         'name': name,
         'machine': f'{name} GB10' if ('gb10' in gpu.lower() and 'gb10' not in name.lower()) else name,
+        'physical_target': physical_target,
         'hardware': hardware,
         'environment': str(machine.get('environment') or ''),
         'arch': arch,
@@ -687,7 +1008,663 @@ def measurement_info(document):
         'held_equal': list(meas.get('held_equal') or []),
         'observed': dict(meas.get('observed') or {}) if isinstance(meas.get('observed'), dict) else {},
         'reference_evidence': meas.get('reference_evidence'),
+        'stock_report_ref': meas.get('stock_report_ref'),
+        'shared_stock_policy': meas.get('shared_stock_policy') or meas.get('baseline_policy'),
+        'comparison_policy': meas.get('comparison_policy'),
     }
+
+
+def _normalize_report_ref(raw) -> dict | None:
+    if isinstance(raw, str) and raw.strip():
+        txt = raw.strip()
+        if txt.lower().startswith('none'):
+            return None
+        return {'ref': txt}
+    if isinstance(raw, dict) and raw:
+        ref = str(raw.get('report_id') or raw.get('request_id') or raw.get('id') or raw.get('ref') or raw.get('run_ref') or '').strip()
+        digest = _normalize_digest(raw.get('digest') or raw.get('sha256') or raw.get('report_sha256'))
+        if ref or digest:
+            out = {k: v for k, v in raw.items() if v not in (None, '')}
+            if ref:
+                out.setdefault('ref', ref)
+            if digest:
+                out['digest'] = digest
+            return out
+    return None
+
+
+def _semantic_arm_role(arm: dict, idx: int, total: int) -> str:
+    explicit = str(arm.get('role') or '').strip().lower()
+    aid = str(arm.get('id') or '').strip().lower()
+    if explicit in {'stock', 'parent', 'cross_quant_reference', 'baseline', 'reference', 'yardstick', 'candidate', 'combined'}:
+        if explicit == 'baseline' and 'stock' in aid:
+            return 'stock'
+        return explicit
+    if 'parent' in aid or 'run1' in aid:
+        return 'parent'
+    if 'stock' in aid:
+        return 'stock'
+    if 'ref' in aid or 'reference' in aid:
+        return 'reference'
+    if aid in {'on', 'combined'}:
+        return 'combined'
+    if idx == 0 and total > 1:
+        return 'reference'
+    return 'candidate'
+
+
+def provenance_info(document) -> dict:
+    """Extract follow-up parent lineage (#160), Run 3 pinned engine (#161), and stock-reuse policy (#143)."""
+    if not isinstance(document, dict):
+        return {
+            'stock_revision': '',
+            'parent': None,
+            'stock_report_ref': None,
+            'parent_report_ref': None,
+            'shared_stock_policy': {},
+            'comparison_policy': {},
+            'physical_target': '',
+            'features': [],
+        }
+    subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+    engine_raw = subject.get('engine') if isinstance(subject.get('engine'), dict) else {}
+    eng = engine_info(document)
+    target = target_info(document)
+    meas = measurement_info(document)
+    prov_raw = document.get('provenance') if isinstance(document.get('provenance'), dict) else {}
+    run_inputs = document.get('run_inputs') if isinstance(document.get('run_inputs'), dict) else {}
+    comp_raw = (
+        document.get('comparison_policy')
+        or meas.get('comparison_policy')
+        or prov_raw.get('comparison_policy')
+        or {}
+    )
+    comp_dict = comp_raw if isinstance(comp_raw, dict) else {}
+
+    parent_raw = (
+        document.get('parent')
+        or prov_raw.get('parent')
+        or engine_raw.get('parent')
+        or run_inputs.get('parent')
+    )
+    parent: dict | None = None
+    if isinstance(parent_raw, dict) and parent_raw:
+        parent = {
+            'commit': str(parent_raw.get('commit') or parent_raw.get('source_commit') or parent_raw.get('revision') or '').strip(),
+            'tree': str(parent_raw.get('tree') or parent_raw.get('head_tree') or parent_raw.get('source_tree') or '').strip(),
+            'source_digest': str(parent_raw.get('source_digest') or parent_raw.get('digest') or '').strip(),
+            'run_id': str(parent_raw.get('run_id') or parent_raw.get('parent_run_id') or '').strip(),
+            'report_ref': _normalize_report_ref(parent_raw.get('report_ref') or parent_raw.get('report_digest') or parent_raw.get('report_id')),
+            'arm_id': str(parent_raw.get('arm_id') or parent_raw.get('arm') or '').strip(),
+            'engine_identity': str(parent_raw.get('engine_identity') or parent_raw.get('engine_id') or '').strip(),
+            'inherited_features': [str(x) for x in (parent_raw.get('inherited_features') or []) if str(x).strip()],
+            'inherited_opt_outs': [str(x) for x in (parent_raw.get('inherited_opt_outs') or []) if str(x).strip()],
+            'required': bool(parent_raw.get('required', True)),
+        }
+    elif engine_raw.get('parent_commit') or engine_raw.get('parent_tree'):
+        parent = {
+            'commit': str(engine_raw.get('parent_commit') or '').strip(),
+            'tree': str(engine_raw.get('parent_tree') or '').strip(),
+            'source_digest': str(engine_raw.get('parent_source_digest') or '').strip(),
+            'run_id': str(engine_raw.get('parent_run_id') or '').strip(),
+            'report_ref': _normalize_report_ref(engine_raw.get('parent_report_ref')),
+            'arm_id': str(engine_raw.get('parent_arm') or '').strip(),
+            'engine_identity': str(engine_raw.get('engine_identity') or '').strip(),
+            'inherited_features': [str(x) for x in (engine_raw.get('inherited_features') or []) if str(x).strip()],
+            'inherited_opt_outs': [str(x) for x in (engine_raw.get('inherited_opt_outs') or []) if str(x).strip()],
+            'required': True,
+        }
+
+    stock_revision = str(
+        engine_raw.get('stock_revision')
+        or prov_raw.get('stock_revision')
+        or (parent_raw.get('stock_revision') if isinstance(parent_raw, dict) else '')
+        or comp_dict.get('stock_revision')
+        or run_inputs.get('stock_revision')
+        or ''
+    ).strip()
+    if not stock_revision and not parent:
+        stock_revision = eng['revision']
+
+    stock_report_ref = None
+    for candidate in (
+        meas.get('stock_report_ref'),
+        comp_dict.get('stock_report_ref'),
+        prov_raw.get('stock_report_ref'),
+        run_inputs.get('stock_report_ref'),
+        document.get('stock_report_ref'),
+        meas.get('reference_evidence') if isinstance(meas.get('reference_evidence'), dict) else None,
+    ):
+        stock_report_ref = _normalize_report_ref(candidate)
+        if stock_report_ref:
+            break
+
+    parent_report_ref = (parent or {}).get('report_ref')
+    if parent_report_ref is None:
+        for candidate in (
+            comp_dict.get('parent_report_ref'),
+            prov_raw.get('parent_report_ref'),
+            run_inputs.get('parent_report_ref'),
+        ):
+            parent_report_ref = _normalize_report_ref(candidate)
+            if parent_report_ref:
+                break
+
+    arms_detail: list[dict] = []
+    stock_arm = ''
+    parent_arm = (parent or {}).get('arm_id') or ''
+    cross_quant_ref_arm = ''
+    candidate_arms: list[str] = []
+    for idx, arm in enumerate(meas['arms']):
+        aid = str(arm.get('id') or '').strip()
+        if not aid:
+            continue
+        sem_role = _semantic_arm_role(arm, idx, len(meas['arms']))
+        contract_role = _arm_role(arm, idx, len(meas['arms']))
+        entry = {
+            'id': aid,
+            'role': contract_role,
+            'semantic_role': sem_role,
+            'summary': str(arm.get('is') or arm.get('settings') or aid),
+        }
+        if arm.get('from'):
+            entry['from'] = str(arm['from'])
+        if arm.get('pack') or arm.get('pack_id'):
+            entry['pack'] = str(arm.get('pack') or arm.get('pack_id'))
+        arms_detail.append(entry)
+        if sem_role in {'stock', 'baseline'} and not stock_arm:
+            stock_arm = aid
+        elif sem_role == 'parent' and not parent_arm:
+            parent_arm = aid
+        elif sem_role == 'cross_quant_reference' and not cross_quant_ref_arm:
+            cross_quant_ref_arm = aid
+        elif sem_role == 'reference' and not stock_arm and not cross_quant_ref_arm:
+            stock_arm = aid
+        elif sem_role in {'candidate', 'combined'}:
+            candidate_arms.append(aid)
+
+    raw_ssp = (
+        meas.get('shared_stock_policy')
+        or comp_dict.get('shared_stock_policy')
+        or prov_raw.get('shared_stock_policy')
+        or document.get('shared_stock_policy')
+    )
+    if isinstance(raw_ssp, dict):
+        shared_stock_policy = dict(raw_ssp)
+    elif isinstance(raw_ssp, str) and raw_ssp.strip():
+        shared_stock_policy = {'mode': raw_ssp.strip()}
+    elif stock_report_ref or stock_arm:
+        shared_stock_policy = {'mode': 'reuse_compatible_or_measure_once'}
+    else:
+        shared_stock_policy = {}
+
+    if shared_stock_policy:
+        shared_stock_policy.setdefault('mode', 'reuse_compatible_or_measure_once')
+        shared_stock_policy.setdefault('reuse_compatible', True)
+        shared_stock_policy.setdefault('measure_once_on_miss', True)
+        shared_stock_policy.setdefault('owner', 'lab_manager')
+        if stock_arm:
+            shared_stock_policy.setdefault('stock_arm', stock_arm)
+        if stock_report_ref:
+            shared_stock_policy.setdefault('stock_report_ref', stock_report_ref)
+        if parent_arm:
+            shared_stock_policy.setdefault('parent_arm', parent_arm)
+        if parent_report_ref:
+            shared_stock_policy.setdefault('parent_report_ref', parent_report_ref)
+        if cross_quant_ref_arm:
+            shared_stock_policy.setdefault('cross_quant_reference_arm', cross_quant_ref_arm)
+
+    obj = objective_info(document)
+    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
+    raw_features = (
+        obj.get('features')
+        or scope.get('features')
+        or ((_raw_delivery_block(document)[0] or {}).get('features') if isinstance(_raw_delivery_block(document)[0], dict) else None)
+        or []
+    )
+    features = [dict(f) if isinstance(f, dict) else {'name': str(f)} for f in raw_features if f]
+
+    comparison_policy = {
+        **{k: v for k, v in comp_dict.items() if k not in {'shared_stock_policy'}},
+        'arms': arms_detail,
+        'stock_arm': stock_arm or None,
+        'parent_arm': parent_arm or None,
+        'cross_quant_reference_arm': cross_quant_ref_arm or None,
+        'candidate_arms': candidate_arms,
+        'stock_report_ref': stock_report_ref,
+        'parent_report_ref': parent_report_ref,
+        'shared_stock_policy': shared_stock_policy,
+    }
+    return {
+        'stock_revision': stock_revision,
+        'parent': parent,
+        'stock_report_ref': stock_report_ref,
+        'parent_report_ref': parent_report_ref,
+        'shared_stock_policy': shared_stock_policy,
+        'comparison_policy': comparison_policy,
+        'physical_target': target['physical_target'],
+        'features': features,
+    }
+
+
+_UNRESOLVED_STATES = frozenset({
+    'clarification', 'clarification_required', 'needs_clarification',
+    'unresolved', 'ambiguous', 'blocked', 'rejected', 'conflict', 'mismatch',
+})
+_GROUNDING_ABOUT_TOKENS = frozenset({
+    'model', 'checkpoint', 'pack', 'quant', 'quantization', 'recipe',
+    'machine', 'target', 'physical_target', 'spark', 'host', 'revision', 'parent',
+})
+_MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('mimo', re.compile(r'\bmimo(?:[-_\s]v?\d+(?:\.\d+)?)?\b', re.IGNORECASE)),
+    ('muse', re.compile(r'\bmuse(?:[-_\s]spark)?\b', re.IGNORECASE)),
+    ('qwen', re.compile(r'\bqwen(?:[-_\s]?\d+(?:\.\d+)?)?\b', re.IGNORECASE)),
+    ('deepseek', re.compile(r'\bdeepseek\b', re.IGNORECASE)),
+)
+_MIMO_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('flash', re.compile(r'\bflash(?:[-_\s]mopd)?\b', re.IGNORECASE)),
+    ('pro', re.compile(r'\bmimo[-_\s]v?\d*(?:\.\d+)?[-_\s]*pro\b|\bpro\b', re.IGNORECASE)),
+)
+_QUANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('iq2_xxs', re.compile(r'\b(?:ud[-_\s]?)?iq2[-_\s]?xxs\b', re.IGNORECASE)),
+    ('iq2_xs', re.compile(r'\b(?:uniform[-_\s]?)?iq2[-_\s]?xs\b', re.IGNORECASE)),
+    ('mxfp4', re.compile(r'\bmxfp4\b', re.IGNORECASE)),
+    ('nvfp4', re.compile(r'\bnvfp4\b', re.IGNORECASE)),
+    ('bpw25', re.compile(r'\bbpw[-_\s]?2\.?5\b|\bbpw25\b', re.IGNORECASE)),
+    ('down_iq3', re.compile(r'\bdown[-_\s]?iq3\b', re.IGNORECASE)),
+    ('q2_k', re.compile(r'\bq2[-_\s]?k\b', re.IGNORECASE)),
+    ('q4_k_m', re.compile(r'\bq4[-_\s]?k[-_\s]?m\b', re.IGNORECASE)),
+)
+
+
+def _detect_model_families(text: str) -> set[str]:
+    if not text:
+        return set()
+    return {name for name, pat in _MODEL_FAMILY_PATTERNS if pat.search(text)}
+
+
+def _detect_mimo_variants(text: str) -> set[str]:
+    if not text or not _MODEL_FAMILY_PATTERNS[0][1].search(text):
+        return set()
+    found = set()
+    if re.search(r'\bflash(?:[-_\s]mopd)?\b', text, re.IGNORECASE):
+        found.add('flash')
+    if re.search(r'\bmimo[-_\s]v?\d*(?:\.\d+)?[-_\s]*pro\b|\bmodel/mimo[-_\s\w.]*pro\b', text, re.IGNORECASE):
+        found.add('pro')
+    return found
+
+
+def _detect_quants(text: str) -> set[str]:
+    if not text:
+        return set()
+    return {name for name, pat in _QUANT_PATTERNS if pat.search(text)}
+
+
+def grounding_problems(
+    document,
+    *,
+    expected_digest: str | None = None,
+    raw_yaml: str | bytes | None = None,
+) -> list[dict]:
+    """Return structured typed refusals for grounding, binding, digest, delivery, or provenance conflicts (#133/#146/#138/#160/#161)."""
+    if not isinstance(document, dict):
+        return [{
+            'code': 'invalid_contract_document',
+            'field': '(top)',
+            'component': 'planner',
+            'stage': 'contract_admission',
+            'expected': 'intent.contract/2 mapping',
+            'observed': type(document).__name__,
+            'reason': 'Contract document must be a mapping.',
+            'next_owner': 'intent_compiler',
+            'issue_ref': '#134',
+        }]
+
+    found: list[dict] = []
+
+    def _refuse(code: str, field: str, expected, observed, reason: str, *, next_owner: str = 'intent_compiler', issue_ref: str = '#134') -> None:
+        found.append({
+            'code': code,
+            'field': field,
+            'component': 'planner',
+            'stage': 'contract_admission',
+            'expected': expected,
+            'observed': observed,
+            'reason': reason,
+            'next_owner': next_owner,
+            'issue_ref': issue_ref,
+        })
+
+    # 1. Digest check (expected_digest from handoff or declared inside contract)
+    digests = contract_digest(document, raw_yaml=raw_yaml)
+    valid_digests = {d for d in (digests['canonical_sha256'], digests['raw_sha256']) if d}
+    if expected_digest is not None:
+        norm_exp = _normalize_digest(expected_digest)
+        if not norm_exp or norm_exp not in valid_digests:
+            _refuse(
+                'digest_mismatch',
+                'contract.digest',
+                norm_exp or str(expected_digest),
+                digests['digest'],
+                f'Supplied contract digest {expected_digest!r} does not match admitted contract bytes/canonical digest {digests["digest"]!r}.',
+            )
+    inline_digest = declared_contract_digest(document)
+    if inline_digest and expected_digest is None and raw_yaml is not None:
+        # An inline digest refers to the contract without the self-referential digest field
+        stripped = json.loads(json.dumps(document))
+        if isinstance(stripped.get('contract'), dict):
+            stripped['contract'].pop('digest', None)
+            stripped['contract'].pop('sha256', None)
+        stripped.pop('contract_digest', None)
+        if isinstance(stripped.get('basis'), dict):
+            stripped['basis'].pop('contract_digest', None)
+        stripped_sha = hashlib.sha256(_canonical_json_bytes(stripped)).hexdigest()
+        if inline_digest not in (valid_digests | {stripped_sha}):
+            _refuse(
+                'digest_mismatch',
+                'contract.digest',
+                inline_digest,
+                digests['digest'],
+                f'Inline contract.digest {inline_digest!r} disagrees with computed contract digest {digests["digest"]!r}.',
+            )
+
+    # 2. Compiler disposition / state check
+    contract_meta = document.get('contract') if isinstance(document.get('contract'), dict) else {}
+    for key in ('disposition', 'state'):
+        val = str(contract_meta.get(key) or '').strip().lower()
+        if val in _UNRESOLVED_STATES:
+            _refuse(
+                'unresolved_disposition',
+                f'contract.{key}',
+                'resolved (or admitted draft/final)',
+                val,
+                f'Originating contract carries unresolved disposition contract.{key}={val!r}; Intent Compiler must resolve clarification before Planner admission.',
+            )
+
+    # 3. Unresolved model/pack/target grounding in open.undecided or subject.model/machine
+    op = open_info(document)
+    for item in op['undecided']:
+        uid = str(item.get('id') or 'undecided')
+        about = item.get('about')
+        about_items = [str(x).lower() for x in about] if isinstance(about, list) else ([str(about).lower()] if about else [])
+        about_blob = ' '.join([uid.lower(), *about_items, str(item.get('field') or '').lower()])
+        if any(re.search(rf'\b{re.escape(tok)}\b', about_blob) for tok in _GROUNDING_ABOUT_TOKENS):
+            _refuse(
+                'unresolved_grounding_binding',
+                f'open.undecided.{uid}',
+                'resolved model/pack/target/revision binding',
+                about_items or uid,
+                f'Unresolved grounding decision {uid!r} ({about_items or uid}) blocks Planner admission until resolved.',
+            )
+
+    subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+    model_raw = subject.get('model') if isinstance(subject.get('model'), dict) else {}
+    ckpt_raw = model_raw.get('checkpoint')
+    ckpt_dict = ckpt_raw if isinstance(ckpt_raw, dict) else {}
+    for field_path, val in (
+        ('subject.model.status', model_raw.get('status')),
+        ('subject.model.resolution', model_raw.get('resolution')),
+        ('subject.model.checkpoint.status', ckpt_dict.get('status')),
+        ('subject.model.checkpoint.resolution', ckpt_dict.get('resolution')),
+    ):
+        low_val = str(val or '').strip().lower()
+        if low_val in _UNRESOLVED_STATES:
+            _refuse(
+                'unresolved_model_binding',
+                field_path,
+                'resolved model/pack binding',
+                low_val,
+                f'Model grounding field {field_path} is {low_val!r}; Planner refuses unresolved model bindings.',
+            )
+
+    machine_raw = subject.get('machine') if isinstance(subject.get('machine'), dict) else {}
+    for field_path, val in (
+        ('subject.machine.status', machine_raw.get('status')),
+        ('subject.machine.resolution', machine_raw.get('resolution')),
+    ):
+        low_val = str(val or '').strip().lower()
+        if low_val in _UNRESOLVED_STATES:
+            _refuse(
+                'unresolved_target_binding',
+                field_path,
+                'resolved physical target binding',
+                low_val,
+                f'Target grounding field {field_path} is {low_val!r}; Planner refuses unresolved target bindings.',
+            )
+
+    # 4. Model family, variant (Flash vs Pro), and quantization conflict checks (#134/#146/#138)
+    req_text = objective_text(document)
+    model_name = str(model_raw.get('name') or '')
+    model_desc = str(model_raw.get('description') or '')
+    ckpt_str = str(ckpt_dict.get('value') or (ckpt_raw if isinstance(ckpt_raw, str) else ''))
+    pinfo = pack_info(document)
+    basis = document.get('basis') if isinstance(document.get('basis'), dict) else {}
+    basis_spec = str((basis.get('target') or {}).get('spec') or '') if isinstance(basis.get('target'), dict) else ''
+    is_conversion_request = bool(re.search(r'\b(?:convert|requantiz\w*|quantiz\w*\s+(?:from|to|into))\b', req_text, re.IGNORECASE))
+
+    req_families = _detect_model_families(req_text)
+    name_families = _detect_model_families(model_name)
+    expected_families = req_families or name_families
+    if expected_families:
+        pin_fields = [
+            ('subject.model.name', model_name),
+            ('subject.model.description', model_desc),
+            ('subject.model.checkpoint', ckpt_str),
+            ('subject.model.pack', pinfo['pack_id']),
+            ('subject.model.files', ' '.join(f['name'] for f in pinfo['files'])),
+        ]
+        model_positively_grounded = bool(
+            (_detect_model_families(model_name) | _detect_model_families(ckpt_str) | _detect_model_families(pinfo['pack_id']))
+            & expected_families
+        )
+        if not model_positively_grounded:
+            pin_fields.append(('basis.target.spec', basis_spec))
+        for field_path, field_val in pin_fields:
+            obs_fams = _detect_model_families(field_val)
+            if obs_fams and not (obs_fams & expected_families):
+                _refuse(
+                    'model_binding_conflict',
+                    field_path,
+                    sorted(expected_families),
+                    sorted(obs_fams),
+                    f'Explicit request/model targets {sorted(expected_families)} but {field_path} pins conflicting model family {sorted(obs_fams)} ({field_val!r}).',
+                )
+
+    req_mimo_vars = _detect_mimo_variants(req_text)
+    name_mimo_vars = _detect_mimo_variants(model_name)
+    expected_mimo_vars = req_mimo_vars or name_mimo_vars
+    if expected_mimo_vars:
+        for field_path, field_val in (
+            ('subject.model.name', model_name),
+            ('subject.model.description', model_desc),
+            ('subject.model.checkpoint', ckpt_str),
+            ('subject.model.pack', pinfo['pack_id']),
+            ('subject.model.files', ' '.join(f['name'] for f in pinfo['files'])),
+        ):
+            obs_vars = _detect_mimo_variants(field_val)
+            if obs_vars and not (obs_vars & expected_mimo_vars):
+                _refuse(
+                    'model_binding_conflict',
+                    field_path,
+                    sorted(expected_mimo_vars),
+                    sorted(obs_vars),
+                    f'Explicit MiMo variant {sorted(expected_mimo_vars)} conflicts with {field_path} ({field_val!r} -> {sorted(obs_vars)}).',
+                )
+
+    # Quantization / pack conflict check (skip conversion requests and Run 3 multi-pack comparisons)
+    if not is_conversion_request and not pinfo['staged_packs']:
+        req_quants = _detect_quants(req_text)
+        name_quants = _detect_quants(model_name)
+        expected_quants = req_quants or name_quants
+        if expected_quants:
+            for field_path, field_val in (
+                ('subject.model.name', model_name),
+                ('subject.model.description', model_desc),
+                ('subject.model.checkpoint', ckpt_str),
+                ('subject.model.quant', pinfo['quant']),
+                ('subject.model.pack', pinfo['pack_id']),
+                ('subject.model.files', ' '.join(f['name'] for f in pinfo['files'])),
+            ):
+                obs_quants = _detect_quants(field_val)
+                if obs_quants and not (obs_quants & expected_quants):
+                    _refuse(
+                        'quantization_binding_conflict',
+                        field_path,
+                        sorted(expected_quants),
+                        sorted(obs_quants),
+                        f'Explicit quantization {sorted(expected_quants)} conflicts with {field_path} ({field_val!r} -> {sorted(obs_quants)}).',
+                    )
+
+    # 5. Delivery block validation (#115 / #133)
+    found.extend(delivery_problems(document))
+    dinfo = delivery_info(document)
+    prov = provenance_info(document)
+    if dinfo['declared']:
+        cand_arms = prov['comparison_policy']['candidate_arms']
+        if cand_arms and len(cand_arms) > dinfo['max_deliveries']:
+            _refuse(
+                'delivery_cardinality_conflict',
+                'measurement.arms',
+                f'<= {dinfo["max_deliveries"]} candidate arm(s) matching delivery.max_deliveries',
+                cand_arms,
+                f'Contract declares {len(cand_arms)} candidate arms {cand_arms} but delivery.max_deliveries is {dinfo["max_deliveries"]}.',
+            )
+        if cand_arms and len(cand_arms) < dinfo['min_deliveries'] and not pinfo['staged_packs']:
+            _refuse(
+                'delivery_cardinality_conflict',
+                'measurement.arms',
+                f'>= {dinfo["min_deliveries"]} candidate arm(s) matching delivery.min_deliveries',
+                cand_arms,
+                f'Contract requires at least {dinfo["min_deliveries"]} deliveries but only names {len(cand_arms)} candidate arm(s) {cand_arms}.',
+            )
+
+    # 6. Run 2 parent provenance validation (#160)
+    parent = prov['parent']
+    has_parent_arm = bool(prov['comparison_policy'].get('parent_arm'))
+    if parent is not None or has_parent_arm:
+        eng = engine_info(document)
+        if parent is None or (parent.get('required', True) and not (parent.get('commit') or parent.get('tree') or parent.get('source_digest') or parent.get('engine_identity'))):
+            _refuse(
+                'missing_parent_binding',
+                'provenance.parent',
+                'pinned parent commit/tree/source_digest/engine_identity',
+                parent,
+                'Follow-up contract references a parent run/arm but omits the pinned parent source commit, tree, or source digest.',
+            )
+        elif parent:
+            p_commit = parent.get('commit') or ''
+            stock_rev = prov['stock_revision']
+            if p_commit and stock_rev and p_commit == stock_rev and parent.get('inherited_features'):
+                _refuse(
+                    'contradictory_provenance_binding',
+                    'provenance.parent.commit',
+                    'distinct accepted Run 1 parent commit (different from stock_revision)',
+                    p_commit,
+                    f'Parent commit {p_commit!r} is identical to stock_revision {stock_rev!r} while declaring inherited features {parent["inherited_features"]}.',
+                )
+            if p_commit and eng['revision'] and eng['revision'] != p_commit and eng['revision'] != stock_rev:
+                _refuse(
+                    'contradictory_provenance_binding',
+                    'subject.engine.revision',
+                    p_commit,
+                    eng['revision'],
+                    f'subject.engine.revision ({eng["revision"]!r}) disagrees with pinned parent.commit ({p_commit!r}).',
+                )
+            stock_arm = prov['comparison_policy'].get('stock_arm') or ''
+            parent_arm = prov['comparison_policy'].get('parent_arm') or ''
+            cand_arms = prov['comparison_policy'].get('candidate_arms') or []
+            if parent_arm and stock_arm and parent_arm == stock_arm:
+                _refuse(
+                    'contradictory_provenance_binding',
+                    'measurement.arms',
+                    'distinct stock and parent arm identities',
+                    parent_arm,
+                    f'Parent arm {parent_arm!r} collides with stock arm {stock_arm!r}.',
+                )
+            if parent_arm and parent_arm in cand_arms:
+                _refuse(
+                    'contradictory_provenance_binding',
+                    'measurement.arms',
+                    'distinct parent and candidate arm identities',
+                    parent_arm,
+                    f'Parent arm {parent_arm!r} collides with candidate treatment arm.',
+                )
+
+    # 7. Run 3 multi-pack route validation (#161)
+    staged_packs = pinfo['staged_packs']
+    if staged_packs:
+        eng = engine_info(document)
+        if not (eng['revision'] or (parent and (parent.get('commit') or parent.get('engine_identity')))):
+            _refuse(
+                'missing_required_field',
+                'subject.engine.revision',
+                'pinned Run 2 winning engine revision/identity',
+                eng['revision'],
+                'Multi-pack comparison routes require a pinned engine revision/identity shared across all routes.',
+            )
+        seen_pack_ids: set[str] = set()
+        seen_pack_digests: set[str] = set()
+        seen_pack_arms: set[str] = set()
+        ref_pack = pinfo['reference_pack']
+        ref_id = (ref_pack or {}).get('pack_id') or ''
+        ref_digest = (ref_pack or {}).get('manifest_sha256') or ''
+        for idx, pack in enumerate(staged_packs):
+            pid = pack['pack_id']
+            if not pid or not pack['recipe'] or not (pack['manifest_sha256'] or pack['files']):
+                _refuse(
+                    'missing_pack_binding',
+                    f'subject.model.packs[{idx}]',
+                    'pack_id, recipe/quant, and manifest_sha256 or shard files',
+                    pack,
+                    f'Staged pack route {pid or idx!r} is missing required recipe or shard/manifest digest binding.',
+                )
+            if pid in seen_pack_ids:
+                _refuse(
+                    'duplicate_pack_route',
+                    f'subject.model.packs[{idx}].pack_id',
+                    'distinct staged pack identity per route',
+                    pid,
+                    f'Duplicate staged pack identity {pid!r} across comparison routes.',
+                )
+            seen_pack_ids.add(pid)
+            if pack['manifest_sha256']:
+                if pack['manifest_sha256'] in seen_pack_digests:
+                    _refuse(
+                        'duplicate_pack_route',
+                        f'subject.model.packs[{idx}].manifest_sha256',
+                        'distinct staged pack manifest digest per route',
+                        pack['manifest_sha256'],
+                        f'Duplicate staged pack manifest digest {pack["manifest_sha256"]!r} across routes.',
+                    )
+                seen_pack_digests.add(pack['manifest_sha256'])
+            if pack['arm']:
+                if pack['arm'] in seen_pack_arms:
+                    _refuse(
+                        'duplicate_pack_route',
+                        f'subject.model.packs[{idx}].arm',
+                        'distinct arm identity per pack route',
+                        pack['arm'],
+                        f'Duplicate arm {pack["arm"]!r} across staged pack routes.',
+                    )
+                seen_pack_arms.add(pack['arm'])
+            if ref_pack and ((ref_id and pid == ref_id) or (ref_digest and pack['manifest_sha256'] == ref_digest)):
+                _refuse(
+                    'contradictory_pack_reference',
+                    f'subject.model.packs[{idx}]',
+                    f'treatment pack distinct from reference pack ({ref_id})',
+                    pid,
+                    f'Treatment pack route {pid!r} must remain distinct from the reference pack ({ref_id!r}).',
+                )
+        if dinfo['declared'] and not (dinfo['min_deliveries'] <= len(staged_packs) <= dinfo['max_deliveries']):
+            _refuse(
+                'delivery_cardinality_conflict',
+                'subject.model.packs',
+                f'{dinfo["min_deliveries"]}..{dinfo["max_deliveries"]} staged pack routes',
+                len(staged_packs),
+                f'Contract declares {len(staged_packs)} staged treatment packs but delivery requires {dinfo["min_deliveries"]}..{dinfo["max_deliveries"]}.',
+            )
+
+    return found
 
 
 def open_info(document):
@@ -726,13 +1703,21 @@ def summary_metadata(document):
     obs = obligations_list(document)
     meas = measurement_info(document)
     op = open_info(document)
+    dinfo = delivery_info(document)
+    pinfo = pack_info(document)
+    prov = provenance_info(document)
+    digests = contract_digest(document)
     return {
         'id': input_id(document) or '',
         'schema': str(document.get('schema') or FORMAT),
+        'contract_digest': digests['digest'],
         'objective': objective_text(document),
         'engine': engine,
         'model': model,
+        'model_pack': pinfo,
         'target': target,
+        'delivery': dinfo,
+        'provenance': prov,
         'constraints': {
             'allowed_effects': ec['allowed_effects'],
             'budget': ec['budget'],
@@ -816,13 +1801,17 @@ def _safe_memory_gb(raw) -> float | None:
 
 
 def _arm_role(arm: dict, index: int, total: int) -> str:
-    explicit = str(arm.get('role') or '').strip()
+    explicit = str(arm.get('role') or '').strip().lower()
     if explicit in {'baseline', 'reference', 'yardstick', 'candidate', 'combined'}:
         return explicit
-    aid = str(arm.get('id') or '').lower()
-    if aid in {'reference', 'ref'}:
+    if explicit == 'stock':
+        return 'baseline'
+    if explicit in {'parent', 'cross_quant_reference'}:
         return 'reference'
-    if aid in {'baseline', 'stock'}:
+    aid = str(arm.get('id') or '').lower()
+    if aid in {'reference', 'ref'} or 'parent' in aid or 'run1' in aid:
+        return 'reference'
+    if aid in {'baseline', 'stock'} or 'stock' in aid:
         return 'baseline'
     if aid in {'on', 'combined'} or ('combined' in str(arm.get('is') or '').lower() and total > 2):
         return 'combined'
@@ -846,6 +1835,7 @@ def to_contract(document):
     target_requires = {
         k: v for k, v in (
             ('machine', target['machine']),
+            ('physical_target', target['physical_target']),
             ('hardware', target['hardware']),
             ('arch', target['arch']),
             ('gpu', target['gpu']),
@@ -876,9 +1866,21 @@ def to_contract(document):
             'role': role,
             'summary': _safe_contract_text(str(arm.get('is') or arm.get('settings') or aid)[:500], aid),
         }
-        if role in {'candidate', 'combined'} and ref_arm_id and ref_arm_id != aid:
+        explicit_from = str(arm.get('from') or '').strip()
+        if explicit_from:
+            mapped_from = arm_id_map.get(explicit_from, _safe_arm_id(explicit_from, idx))
+            if mapped_from != aid:
+                entry['from'] = mapped_from
+        elif role in {'candidate', 'combined'} and ref_arm_id and ref_arm_id != aid:
             entry['from'] = ref_arm_id
         arms_out.append(entry)
+    valid_arm_ids = {a['id'] for a in arms_out}
+    for entry in arms_out:
+        if 'from' in entry and entry['from'] not in valid_arm_ids:
+            if ref_arm_id and ref_arm_id != entry['id']:
+                entry['from'] = ref_arm_id
+            else:
+                entry.pop('from', None)
 
     non_ref_arms = [a['id'] for a in arms_out if a['role'] not in {'reference', 'baseline', 'yardstick'}]
     default_applies = non_ref_arms[:1] or ([arms_out[0]['id']] if arms_out else [])
@@ -971,9 +1973,26 @@ def to_contract(document):
     subject_raw = (document.get('subject') or {}) if isinstance(document, dict) else {}
     has_model = isinstance(subject_raw.get('model'), dict) and bool(subject_raw['model'].get('name'))
     source_only = _is_source_only(document)
+    dinfo = delivery_info(document)
+    pinfo = pack_info(document)
+    prov_meta = provenance_info(document)
+    digests = contract_digest(document)
 
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
+
+    # Derive correctness equivalence floor from obligations instead of hardcoding 'approximate'
+    ob_levels = {str(o.get('level') or '').strip().lower() for o in obs if o.get('level')}
+    if source_only:
+        equivalence = 'not_required'
+    elif 'byte_identical_output' in ob_levels or 'byte_identical' in ob_levels:
+        equivalence = 'byte_identical_output'
+    elif 'bit_exact' in ob_levels or 'bit_exact_tokens' in ob_levels:
+        equivalence = 'bit_exact_tokens' if ref_arm_id else 'approximate'
+    elif 'numeric' in ob_levels:
+        equivalence = 'numeric' if ref_arm_id else 'approximate'
+    else:
+        equivalence = 'approximate'
 
     workload_def = _safe_contract_text(str(meas['workload'].get('definition') or 'Run contract measurement workload.'), 'Run contract measurement workload.')
     engine_fields = {
@@ -989,6 +2008,21 @@ def to_contract(document):
         provenance_notes.append(_safe_contract_text(f"Engine description status: {engine['description_status']}", 'Engine description status recorded.'))
     if acted_through['status']:
         provenance_notes.append(_safe_contract_text(f"Acted-through status: {acted_through['status']}", 'Acted-through status recorded.'))
+    if dinfo['declared']:
+        provenance_notes.append(_safe_contract_text(
+            f"Delivery policy: mode={dinfo['mode']}, deliveries={dinfo['min_deliveries']}..{dinfo['max_deliveries']}, distinct={dinfo['distinct']}",
+            'Delivery policy recorded.',
+        ))
+    if prov_meta['stock_report_ref']:
+        provenance_notes.append(_safe_contract_text(
+            f"Proposed stock report reference: {prov_meta['stock_report_ref'].get('ref') or prov_meta['stock_report_ref'].get('digest')}",
+            'Proposed stock report reference recorded.',
+        ))
+    if prov_meta['parent'] and prov_meta['parent'].get('commit'):
+        provenance_notes.append(_safe_contract_text(
+            f"Parent source commit: {prov_meta['parent']['commit']}",
+            'Parent source provenance recorded.',
+        ))
     for op_note in safe_op_notes:
         note_entry = _safe_contract_text(f'Operational note: {op_note}', '')
         if note_entry and note_entry not in provenance_notes:
@@ -1006,6 +2040,7 @@ def to_contract(document):
     extensions: dict = {
         'factory.intent-seam': _sanitize_extension_value({
             'format': 'factory.intent-seam/1',
+            'contract_digest': digests['digest'],
             'stays': stays,
             'withheld_verdicts': withheld,
             'open': op,
@@ -1014,6 +2049,30 @@ def to_contract(document):
             'operational_notes': safe_op_notes,
             'engine_description_status': engine['description_status'],
             'engine_description_stale': is_stale_description_status(engine['description_status']),
+            'delivery': dinfo,
+            'model_pack': pinfo,
+            'provenance': prov_meta,
+            'defaults_applied': dinfo['defaults_applied'],
+        }),
+        'factory.delivery': _sanitize_extension_value({
+            'format': 'factory.delivery/1',
+            'mode': dinfo['mode'],
+            'source_only': dinfo['source_only'],
+            'min_deliveries': dinfo['min_deliveries'],
+            'max_deliveries': dinfo['max_deliveries'],
+            'distinct': dinfo['distinct'],
+            'declared': dinfo['declared'],
+            'model_pack': pinfo,
+            'features': prov_meta['features'],
+        }),
+        'factory.comparison-policy': _sanitize_extension_value({
+            'format': 'factory.comparison-policy/1',
+            'stock_revision': prov_meta['stock_revision'],
+            'parent': prov_meta['parent'],
+            'stock_report_ref': prov_meta['stock_report_ref'],
+            'parent_report_ref': prov_meta['parent_report_ref'],
+            'shared_stock_policy': prov_meta['shared_stock_policy'],
+            'comparison_policy': prov_meta['comparison_policy'],
         }),
     }
     pinned_inputs: dict = {}
@@ -1043,10 +2102,16 @@ def to_contract(document):
         'engine': engine_fields or {'name': 'llama.cpp'},
     }
     if has_model:
-        subject_out['model'] = {
+        model_files = pinfo['files'] or [{'name': safe_file, 'size': 0, 'sha256': None}]
+        model_out: dict = {
             'name': _safe_contract_text(model['name'], 'target-model'),
-            'files': [{'name': safe_file, 'size': 0, 'sha256': None}],
+            'files': model_files,
         }
+        if pinfo['files'] and all(f.get('sha256') for f in pinfo['files']):
+            model_out['digest_status'] = 'verified'
+        elif pinfo['manifest_sha256']:
+            model_out['digest_status'] = f"manifest:{pinfo['manifest_sha256'][:16]}"
+        subject_out['model'] = model_out
 
     contract = {
         'schema': contract_v2.SCHEMA_ID,
@@ -1065,7 +2130,7 @@ def to_contract(document):
         'subject': subject_out,
         'arms': arms_out,
         'correctness': {
-            'equivalence': 'not_required' if source_only else 'approximate',
+            'equivalence': equivalence,
             'checks': checks_out,
         },
         'acceptance': {'rules': acceptance_rules},
@@ -1074,6 +2139,11 @@ def to_contract(document):
             'notes': exec_notes,
         },
         'provenance': {
+            'derived_from': [{
+                'contract_id': cid,
+                'sha256': digests['digest'],
+                'how': 'Projected from intent.contract/2 by Planner.',
+            }],
             'notes': provenance_notes,
         },
         'extensions': extensions,
@@ -1187,6 +2257,9 @@ def problems(document):
         if aid in seen_arms:
             found.append(f'measurement/arms/{aid}: duplicate arm id')
         seen_arms.add(aid)
+
+    for dprob in delivery_problems(document):
+        found.append(f"{dprob['field']}: {dprob['reason']}")
 
     if not _is_source_only(document):
         if not document.get('measurement'):
