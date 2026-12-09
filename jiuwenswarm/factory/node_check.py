@@ -1709,6 +1709,10 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
                 inputs = (result.get('provenance') or {}).get('inputs')
                 if isinstance(inputs, dict):
                     receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
+            if source_workbench and result.get('capability') == 'inspect':
+                output = (result.get('outputs') or {}).get('result')
+                if isinstance(output, dict):
+                    receipt['checkout'] = _trace_fields(output, ('root', 'head', 'tree'))
             if local_patch_check and result.get('capability') == 'local_patch_check':
                 output = result.get('outputs')
                 if isinstance(output, dict):

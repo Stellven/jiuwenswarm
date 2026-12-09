@@ -83,6 +83,16 @@ def test_source_edit_receipt_reaches_the_bound_checker_without_source_payloads(s
     assert 'private source' not in json.dumps(specialist)
 
 
+def test_workbench_inspection_trace_keeps_checkout_identity_without_file_listing():
+    identity = dict(root='/owned/checkout', head='prefix', tree='tree')
+    receipt = dict(cc='2', capability='inspect', outputs={'result': dict(identity, files=['private.cpp'])})
+
+    summary = node_check._tool_trace('call', receipt, source_workbench=True)
+
+    assert summary['checkout'] == identity
+    assert 'private.cpp' not in json.dumps(summary)
+
+
 def test_local_patch_trace_retains_exact_diagnostic_identity(store):
     patch = dict(passed=True, base_commit='stock', head='prefix', head_tree='tree',
                  paths=['src/fill.cpp', 'tools/server.cpp'], diff_sha256='whole-diff')
