@@ -295,3 +295,28 @@ def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home
     result = parallel.integration(store, 'p')  # only a result with a commit: the integration did not fail
     assert result and [x['node_id'] for x in result['applied']] == ['a', 'join']
     assert git(checkout, 'show', f'{result["commit"]}:one.txt') == 'one from a and b\n'
+
+
+
+def test_linear_node_materialization_records_verified_predecessor_diff(home):
+    controller = Controller(home)
+    checkout = home / 'agent-workspace' / 'src'
+    base = _repo(checkout)
+    make(controller, [('a', []), ('b', ['a'])], {'max_nodes': 2, 'worktrees': True},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    store = controller.store
+    admit_final(store, 'p', 'a')
+    first, _ = parallel.node_worktree(store, 'p', 'a', checkout, base)
+    (first / 'one.txt').write_text('one from a\n')
+    accept_diff(store, 'a', first)
+    parent = next(n for n in plan_get(store, 'p')['nodes'] if n['node_id'] == 'a')
+    check, output, digest, _ = parallel.accepted_diffs(store, 'p', parent)[0]
+    second, failure = parallel.node_worktree(store, 'p', 'b', checkout, base)
+    assert failure is None
+    assert (second / 'one.txt').read_text() == 'one from a\n'
+    receipt, = parallel.merge_records(store, 'p', 'b')
+    assert receipt['commit'] == git(second, 'rev-parse', 'HEAD').strip()
+    assert receipt['tree'] == git(second, 'rev-parse', 'HEAD^{tree}').strip()
+    assert receipt['applied'] == [dict(node_id='a', check=check, output=output, diff_sha256=digest)]
+    assert parallel.node_worktree(store, 'p', 'b', checkout, base) == (second, None)
+    assert len(parallel.merge_records(store, 'p', 'b')) == 1
