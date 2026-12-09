@@ -41,6 +41,7 @@ import math
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -54,6 +55,7 @@ from .store import ArtifactConflict, NotFound, ScopeDenied
 PACKAGE = 'factory.lab-package/1'
 QUEUE_LAB = 'factory-queue'
 DELIVERY_ORIGIN = 'factory.delivery-origin'
+PAIRED_VERIFICATION_EXTENSION = 'factory.activation-parity-prefix'
 
 
 def package_run_id(package):
@@ -119,6 +121,21 @@ def parse_lab_task(value):
     if not isinstance(value, dict):
         raise ValueError('lab_task must be an object or YAML text')
     return value
+
+
+def paired_stock_arm(contract, lab_task, subjects):
+    """Resolve only a pre-staged stock subject pinned by the paired contract."""
+    extension = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    image = extension.get('baseline_image_id') if isinstance(extension, dict) else None
+    baseline = [arm['id'] for arm in contract.get('arms', []) if arm['role'] == 'baseline']
+    if len(baseline) != 1 or not isinstance(image, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        return None
+    arm, = baseline
+    subject = subjects.get(lab_task['arms'].get(arm, {}).get('subject'), {})
+    if (subject.get('kind') == 'stock' and subject.get('identity', {}).get('id') == image
+            and subject.get('transfer', 'none') == 'none' and not subject.get('build_attempt_id')):
+        return arm
+    return None
 
 
 def task_problems(lab_task, contract, contract_sha256):
@@ -874,7 +891,10 @@ class LabManager:
             if pinned and pinned != digest:
                 raise ValueError('The release was sealed under another contract digest than the lab task')
             if source_build := (document.get('engine') or {}).get('build_attempt_id'):
-                for arm in lab_task['arms'].values():
+                stock = paired_stock_arm(contract, lab_task, subjects)
+                for arm_id, arm in lab_task['arms'].items():
+                    if arm_id == stock:
+                        continue
                     subject = subjects[arm['subject']]
                     if subject['kind'] != 'container_image' or subject.get('build_attempt_id') != source_build:
                         raise ValueError('The lab arm must cite the successful build that produced the sealed engine')
