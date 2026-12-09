@@ -8,6 +8,7 @@ import pytest
 from deploy.lab_agent import spark_command_adapter as adapter
 from jiuwenswarm.factory import lab_build, lab_source_models, release
 from jiuwenswarm.factory.contract_v2 import schema_errors
+from jiuwenswarm.factory.lab_manager import report_problems
 
 
 @pytest.fixture
@@ -252,6 +253,37 @@ def test_native_runtime_uses_resolved_model_and_preserves_inherited_libraries(so
         assert launch.call_args.kwargs["extra"] == model.launch_args
         assert launch.call_args.kwargs["env"]["LD_LIBRARY_PATH"] == f"{tmp_path}:/runtime/lib:/inherited/lib"
         assert "LLAMA_ARG_HF_REPO" not in launch.call_args.kwargs["env"]
+
+
+def test_native_smoke_with_missing_measurement_returns_a_valid_partial_report(source_package, tmp_path, monkeypatch):
+    document, package_path = source_package
+    contract = {"id": "contract", "sha256": "a" * 64}
+    document["contract"].update(contract)
+    document["package_id"] = "package"
+    document["lab_task"]["lab_task_id"] = "task"
+    head_tree = "a" * 40
+    document["subjects"]["mimo"]["payload"]["head_tree"] = head_tree
+    package_path.write_text(json.dumps(document))
+
+    model = tmp_path / "mimo.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setenv("FACTORY_LAB_MIMO_MODEL", str(model))
+    monkeypatch.setattr(lab_build, "assemble", Mock(return_value={
+        "app": str(tmp_path), "head_tree": head_tree, "executable_sha256": "c" * 64, "warm": False,
+    }))
+    monkeypatch.setattr(adapter, "run_local_llama_server", Mock(return_value={
+        "completions": [{"content": "answer"}], "decode_tokens_per_second": [],
+    }))
+
+    report, _, measurement = _run(source_package, tmp_path, monkeypatch)
+    assert report["outcome"] == measurement["run_context"]["outcome"] == "partial"
+    assert report["checks"][0]["verdict"] == "pass"
+    assert report["not_run"] == [{"test_id": "measure", "reason": "No samples captured for decode_tokens_per_second"}]
+    assert "decode=unavailable" in report["summary"]
+    assert "partially completed" in report["summary"]
+    report.update(schema="factory.lab-report/1", request_id="request", package_id="package",
+                  lab_task_id="task", contract=contract, lab={"name": "lab", "kind": "command"}, files=[])
+    assert report_problems(report, document) == []
 
 
 @pytest.fixture

@@ -322,7 +322,10 @@ def _extract_package_requirements(package: dict) -> dict:
 
     models: list[str] = []
     if not simulate_failure and not has_attached_pack and package.get("schema") != "factory.lab-package/2":
-        explicit_model = loop_ext.get("model_id") or loop_ext.get("model_ref")
+        contract_subject = contract_doc.get("subject")
+        model = contract_subject.get("model") if isinstance(contract_subject, dict) else None
+        sealed_name = model.get("name") if source_subjects and isinstance(model, dict) else None
+        explicit_model = sealed_name or loop_ext.get("model_id") or loop_ext.get("model_ref")
         if isinstance(explicit_model, str) and explicit_model.strip():
             models.append(explicit_model.strip())
         elif source_subjects:
@@ -977,6 +980,7 @@ class NSparkLabManager:
         self.rsi_token_file = Path(self.config["rsi_token_file"]).expanduser()
         self.factory_token_file = Path(self.config["factory_token_file"]).expanduser()
         self._lock = threading.RLock()
+        self._retry_lock = threading.Lock()
         self._rr_index = 0
         self._changed = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -1003,6 +1007,7 @@ class NSparkLabManager:
         self.req_custody: dict[str, dict] = {}
         self.delivery_views: dict[str, dict] = {}
         self.retries: dict[str, dict] = {}
+        self.retry_intents: dict[str, dict] = {}
         self._load_state()
         self.baselines = BaselineReuseRegistry(self.factory_home.parent / "baseline-reuse.json")
         self.deliveries = SourceDeliveryPipeline(self.factory_home.parent / "source-deliveries.json")
@@ -1017,13 +1022,15 @@ class NSparkLabManager:
             self.req_custody = data.get("req_custody", {})
             self.delivery_views = data.get("delivery_views", {})
             self.retries = data.get("retries", {})
+            self.retry_intents = data.get("retry_intents", {})
 
     def _save_state(self):
         tmp = self.state_file.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as output:
             json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
                        "req_custody": self.req_custody,
-                       "delivery_views": self.delivery_views, "retries": self.retries}, output)
+                       "delivery_views": self.delivery_views, "retries": self.retries,
+                       "retry_intents": self.retry_intents}, output)
             output.flush()
             os.fsync(output.fileno())
         tmp.replace(self.state_file)
@@ -2780,6 +2787,19 @@ class NSparkLabManager:
             items = [r for r in items if r.get("original_request_id") == original_request_id]
         return sorted(items, key=lambda r: (r.get("created_at", ""), r.get("retry_request_id", "")))
 
+    @staticmethod
+    def _match_retry(records, original_request_id, target_id, retry_key):
+        for record in records:
+            if record["original_request_id"] != original_request_id:
+                continue
+            destination = target_id or record["original_target_id"]
+            key = str(retry_key or f"retry:{original_request_id}:{destination}")
+            if record["retry_key"] == key:
+                if target_id is not None and record["target_id"] != target_id:
+                    raise ValueError("The retry key already names a different Lab target")
+                return record
+        return None
+
     def retry_request(
         self,
         *,
@@ -2791,6 +2811,33 @@ class NSparkLabManager:
         """Re-submit an archived mailbox package under a new request_id while preserving and linking the original."""
         if not isinstance(original_request_id, str) or not re.fullmatch(r"labreq-[a-f0-9]{16,64}", original_request_id):
             raise ValueError(f"Invalid original_request_id {original_request_id!r}")
+        if target_id is not None and (not isinstance(target_id, str) or not target_id):
+            raise ValueError("A retry target must be a nonempty target ID")
+        # Keep concurrent calls from publishing the same retry on different targets.
+        with self._retry_lock:
+            with self._lock:
+                existing = self._match_retry(self.retries.values(), original_request_id, target_id, retry_key)
+                if existing is not None:
+                    return dict(existing)
+                pending = self._match_retry(
+                    (intent["record"] for intent in self.retry_intents.values()),
+                    original_request_id, target_id, retry_key,
+                )
+                intent = self.retry_intents[pending["retry_request_id"]] if pending is not None else None
+            original_package = None
+            if intent is None:
+                intent, original_package = self._prepare_retry(original_request_id, target_id, reason, retry_key)
+            return self._publish_retry(intent, original_package)
+
+    def _check_retry_target(self, target_id, package):
+        eligible, code, issues, status, details = self._check_target_eligibility(
+            target_id, _extract_package_requirements(package),
+        )
+        if not eligible:
+            raise TargetConfigError(", ".join(issues), code=code, target_id=target_id, issues=issues,
+                                    details=details, http_status=status)
+
+    def _prepare_retry(self, original_request_id, target_id, reason, retry_key):
         source_target = self.resolve_request_target(original_request_id, "factory")
         if not source_target:
             raise ValueError(f"Unknown original_request_id {original_request_id!r}")
@@ -2799,32 +2846,22 @@ class NSparkLabManager:
         original_package = src_mailbox.package(original_request_id)
         if not isinstance(original_package, dict):
             raise ValueError(f"Original package missing for {original_request_id!r}")
-        orig_thread = src_mailbox.thread(original_request_id)
-
-        orig_report_sha = None
-        orig_outcome = None
-        for msg in reversed(orig_thread.get("messages") or []):
-            if msg.get("sender") == "lab" and msg.get("type") == "report" and isinstance(msg.get("body"), dict):
-                orig_report_sha = hashlib.sha256((canonical(msg["body"]) + "\n").encode("utf-8")).hexdigest()
-                orig_outcome = msg["body"].get("outcome")
-                break
-
-        # Build a non-mutating routing hint (original_package stays byte-identical).
-        routing_pkg = json.loads(json.dumps(original_package))
-        if target_id:
-            routing_pkg.setdefault("contract", {}).setdefault("document", {}).setdefault(
-                "extensions", {}
-            ).setdefault("factory.lab-control", {})["target_affinity"] = target_id
-        dest_target = self._select_target_for_package(routing_pkg, check_readiness=True)
-
+        dest_target = target_id or source_target
         package_id = str(original_package.get("package_id") or original_request_id)
         idem = str(retry_key or f"retry:{original_request_id}:{dest_target}")
         new_request_id = request_id_for(original_request_id, package_id, idem)
 
-        with self._lock:
-            existing = self.retries.get(new_request_id)
-            if existing:
-                return dict(existing)
+        self._check_retry_target(dest_target, original_package)
+
+        orig_thread = src_mailbox.thread(original_request_id)
+        if orig_thread["state"] not in TERMINAL:
+            raise ValueError("Only a terminal archived request can be retried")
+        orig_report_sha = None
+        orig_outcome = None
+        if orig_thread["state"] == "reported":
+            message = delivery_report_message(original_request_id, original_package, orig_thread)
+            orig_report_sha = hashlib.sha256((canonical(message) + "\n").encode("utf-8")).hexdigest()
+            orig_outcome = message["body"].get("outcome")
 
         source_digests: dict[str, str] = {}
         attached_refs: list[tuple[str, dict]] = []
@@ -2843,45 +2880,6 @@ class NSparkLabManager:
                 }
                 attached_refs.append((str(sub_name), ref))
 
-        dest_mailbox = self._mailbox(dest_target, "factory")
-        dest_mailbox.open_request(new_request_id, original_package)
-
-        uploaded_files: list[dict] = []
-        for sub_name, ref in attached_refs:
-            sha = ref["sha256"]
-            cached_path = src_mailbox.file_path(original_request_id, ref)
-            actual_sha = file_sha256(cached_path)
-            if actual_sha != sha:
-                raise ValueError(
-                    f"Archived subject {sub_name!r} digest mismatch for {original_request_id!r}: "
-                    f"expected {sha}, got {actual_sha}"
-                )
-            uploaded = dest_mailbox.attach(
-                new_request_id,
-                cached_path,
-                ref["name"],
-                media_type=ref["media_type"],
-                sha256=sha,
-            )
-            uploaded_files.append(uploaded)
-
-        link_body = {
-            "retry_of": original_request_id,
-            "original_target_id": source_target,
-            "original_package_id": package_id,
-            "original_report_sha256": orig_report_sha,
-            "original_outcome": orig_outcome,
-            "source_digests": source_digests,
-            "reason": reason,
-        }
-        dest_thread = dest_mailbox.thread(new_request_id)
-        already_posted = any(
-            m.get("sender") == "factory" and m.get("type") == "request"
-            for m in (dest_thread.get("messages") or [])
-        )
-        if not already_posted:
-            dest_mailbox.post(new_request_id, "factory", "request", link_body, files=uploaded_files)
-
         record = {
             "schema": "lab-loop.retry/1",
             "retry_request_id": new_request_id,
@@ -2896,11 +2894,95 @@ class NSparkLabManager:
             "reason": reason,
             "created_at": utc_now(),
         }
+        return {
+            "record": record,
+            "package_sha256": hashlib.sha256(canonical(original_package).encode("utf-8")).hexdigest(),
+            "attachments": attached_refs,
+        }, original_package
+
+    def _publish_retry(self, intent, original_package):
+        record = intent["record"]
+        request_id = record["retry_request_id"]
+        target_id = record["target_id"]
+        original_request_id = record["original_request_id"]
         with self._lock:
-            self.req_to_target[new_request_id] = dest_target
-            self.retries[new_request_id] = record
+            bound_target = self.req_to_target.get(request_id)
+            if bound_target is not None and bound_target != target_id:
+                raise ValueError("The retry request is already bound to a different Lab target")
+            self.retry_intents[request_id] = intent
+            self.req_to_target[request_id] = target_id
+            # Save on every attempt in case the previous reservation failed to reach disk.
             self._save_state()
+
+        dest_mailbox = self._mailbox(target_id, "factory")
+        link_body = {
+            "retry_of": original_request_id,
+            "original_target_id": record["original_target_id"],
+            "original_package_id": record["package_id"],
+            "original_report_sha256": record["original_report_sha256"],
+            "original_outcome": record["original_outcome"],
+            "source_digests": record["source_digests"],
+            "reason": record["reason"],
+        }
+        if not self._retry_published(dest_mailbox, intent, link_body):
+            src_mailbox = self._mailbox(record["original_target_id"], "factory")
+            if original_package is None:
+                original_package = src_mailbox.package(original_request_id)
+                actual_sha = hashlib.sha256(canonical(original_package).encode("utf-8")).hexdigest()
+                if actual_sha != intent["package_sha256"]:
+                    raise ValueError(f"Archived package has changed for {original_request_id!r}")
+                self._check_retry_target(target_id, original_package)
+            dest_mailbox.open_request(request_id, original_package)
+            uploaded_files: list[dict] = []
+            for sub_name, ref in intent["attachments"]:
+                sha = ref["sha256"]
+                cached_path = src_mailbox.file_path(original_request_id, ref)
+                actual_sha = file_sha256(cached_path)
+                if actual_sha != sha:
+                    raise ValueError(
+                        f"Archived subject {sub_name!r} digest mismatch for {original_request_id!r}: "
+                        f"expected {sha}, got {actual_sha}"
+                    )
+                uploaded = dest_mailbox.attach(
+                    request_id, cached_path, ref["name"], media_type=ref["media_type"], sha256=sha,
+                )
+                if uploaded != ref:
+                    raise ValueError(f"Uploaded subject {sub_name!r} differs from the archived reference")
+                uploaded_files.append(uploaded)
+            try:
+                dest_mailbox.post(request_id, "factory", "request", link_body, files=uploaded_files)
+            except RemoteError as exc:
+                if (exc.status != 409 and not exc.retryable) or not self._retry_published(dest_mailbox, intent, link_body):
+                    raise
+
+        with self._lock:
+            self.retries[request_id] = record
+            self.retry_intents.pop(request_id)
+            try:
+                self._save_state()
+            except Exception:
+                self.retries.pop(request_id)
+                self.retry_intents[request_id] = intent
+                raise
         return dict(record)
+
+    @staticmethod
+    def _retry_published(mailbox, intent, link_body):
+        request_id = intent["record"]["retry_request_id"]
+        try:
+            message = mailbox.latest(request_id, "request")
+        except RemoteError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        if message is None:
+            return False
+        package_sha = hashlib.sha256(canonical(mailbox.package(request_id)).encode("utf-8")).hexdigest()
+        if (package_sha != intent["package_sha256"] or message["sender"] != "factory"
+                or message["body"] != link_body
+                or message["files"] != [ref for _, ref in intent["attachments"]]):
+            raise ValueError(f"Published retry {request_id!r} differs from its saved intent")
+        return True
 
 
 LabLoopManager = NSparkLabManager
@@ -3239,6 +3321,10 @@ def make_handler(manager: NSparkLabManager):
                         self._send_json(200, manager.submit_experiment(body))
                         return
                     if path == "/v1/retries":
+                        role = manager.auth_role(self.headers.get("Authorization", ""))
+                        if role != "factory":
+                            self._send_json(401 if role is None else 403, {"error": "A Factory bearer token is required"})
+                            return
                         self._send_json(200, manager.retry_request(
                             original_request_id=body["original_request_id"],
                             target_id=body.get("target_id"),

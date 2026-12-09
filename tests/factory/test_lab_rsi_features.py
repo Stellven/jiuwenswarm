@@ -70,7 +70,7 @@ def test_mixed_tokenless_stream_summary_never_labels_batch_prompt_time_as_client
     ], ["empty-stream", "batch"])
     report, record, _ = _run_adapter_subprocess(tmp_path, "labreq-tokenless", package)
     assert not report.get("problems")
-    assert "client_ttft=n/a" in report["summary"]
+    assert "client_ttft=unavailable" in report["summary"]
     assert not any(m["timing_source"] == "client_stream_first_token" and m["value"] is not None
                    for m in record["measurements"])
 

@@ -53,6 +53,13 @@ export function ThreeLoopFlywheelCanvas({
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
   const rsiAutonomy = snapshot?.kpi.rsi.autonomy_level ?? 'A0';
   const diagKey = selectedPoint?.rsi_driver?.diagnosis_key ?? null;
+  const primaryHandoff = (selectedLineage?.rsi_handoffs?.[0] ?? null) as Record<string, unknown> | null;
+  const handoffState = primaryHandoff?.state ? String(primaryHandoff.state) : null;
+  const handoffReason = primaryHandoff?.reason ? String(primaryHandoff.reason) : null;
+  const primaryDiag = (selectedLineage?.diagnoses?.[0] ?? null) as Record<string, unknown> | null;
+  const diagSummary = primaryDiag?.summary ? String(primaryDiag.summary) : selectedPoint?.rsi_driver?.summary ?? null;
+  const activeFactoryRuns = snapshot?.kpi.factory.active_schedulers ?? 0;
+  const isGateHeld = s === 5 && Boolean(handoffState && ['needs_evidence', 'observed', 'rejected', 'waiting_report'].includes(handoffState));
 
   const stepCaption = (() => {
     switch (s) {
@@ -71,11 +78,15 @@ export function ThreeLoopFlywheelCanvas({
             ? `Lab Agent certified ${genLabel} at ${compositePct.toFixed(1)}% of Roofline (swap=0) — benchmark updated.`
             : `Lab Agent executing isolated hardware verification on Spark GB10.`;
       case 5:
-        return `Air-gapped RSI Observer (network_mode: none) reconciling sealed report receipts.`;
+        return handoffState
+          ? `RSI Observer reconciled receipt → ${handoffState}${handoffReason ? `: ${handoffReason}` : '.'}`
+          : `Air-gapped RSI Observer (network_mode: none) reconciling sealed report receipts.`;
       case 6:
-        return diagKey
-          ? `RSI Orchestrator anchored diagnosis ${diagKey} to verified report evidence (${rsiMode} mode).`
-          : `RSI Orchestrator (${rsiAutonomy} · ${rsiMode}) monitoring Lab diagnosis inbox & opening gates.`;
+        return diagSummary
+          ? `RSI Orchestrator (${rsiMode}): ${diagSummary}`
+          : diagKey
+            ? `RSI Orchestrator anchored diagnosis ${diagKey} to verified report evidence (${rsiMode} mode).`
+            : `RSI Orchestrator (${rsiAutonomy} · ${rsiMode}) monitoring Lab diagnosis inbox & opening gates.`;
       case 7:
       default:
         return `RSI Iterator private screening (rsidemo.slice) & future A2–A4 writeback contract.`;
@@ -99,16 +110,42 @@ export function ThreeLoopFlywheelCanvas({
               {stepCaption}
             </div>
           </div>
-          <span
-            className="ck-pill"
-            style={{
-              background: 'rgba(16,185,129,0.18)',
-              color: '#6ee7b7',
-              borderColor: 'rgba(52,211,153,0.4)',
-            }}
-          >
-            ● Step {s + 1} of 8
-          </span>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+            {activeFactoryRuns > 0 && (
+              <button
+                type="button"
+                className="ck-pill"
+                style={{
+                  background: 'rgba(37,99,235,0.22)',
+                  color: '#93c5fd',
+                  borderColor: 'rgba(96,165,250,0.45)',
+                  cursor: 'pointer',
+                }}
+                onClick={() => onNavigate('factory', 'scheduler')}
+                title="View currently active Factory runs on Bluezone"
+              >
+                ● {activeFactoryRuns} Live Runs
+              </button>
+            )}
+            <span
+              className="ck-pill"
+              style={
+                isGateHeld
+                  ? {
+                      background: 'rgba(245,158,11,0.2)',
+                      color: '#fcd34d',
+                      borderColor: 'rgba(251,191,36,0.45)',
+                    }
+                  : {
+                      background: 'rgba(16,185,129,0.18)',
+                      color: '#6ee7b7',
+                      borderColor: 'rgba(52,211,153,0.4)',
+                    }
+              }
+            >
+              ● Step {s + 1}/8{isGateHeld && handoffState ? ` · ${handoffState}` : ''}
+            </span>
+          </div>
         </div>
 
         <svg viewBox="0 0 820 336" width="100%" style={{ maxHeight: 372 }} xmlns="http://www.w3.org/2000/svg">

@@ -7,15 +7,14 @@ import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
 import { LineageInspectorModal } from './LineageInspectorModal';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
-import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
+import { LiveBenchmarkingPage, type BenchmarkFocusDim } from './LiveBenchmarkingPage';
 import { RsiControlDeckPanel } from './RsiControlDeckPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
 import { ParallelRepoFactoryPanel } from './trackB/ParallelRepoFactoryPanel';
-import { formatTrackBNavBadge } from './trackB/trackBApi';
+import { computeRepoFactoryBenchmark, formatTrackBNavBadge } from './trackB/trackBApi';
 import { useTrackBRuns } from './trackB/useTrackBRuns';
 import {
   cockpitApi,
-  type BenchmarkDimensionKey,
   type CockpitLineage,
   type LiveBenchmarkPoint,
 } from './cockpitApi';
@@ -44,7 +43,7 @@ interface CockpitShellProps {
   renderFactoryStage?: (stage: 'intent' | 'planner' | 'scheduler') => ReactNode;
 }
 
-const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99']);
+const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99', 'repo_factory']);
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
@@ -58,10 +57,11 @@ export function CockpitShell({
   const { snapshot, loading, error, paused, togglePaused, pollIntervalMs, refresh } = useCockpitSnapshot();
 
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
-  const trackB = useTrackBRuns(tab === 'track_b');
-  const [benchSub, setBenchSub] = useState<'all' | BenchmarkDimensionKey>(
+  const trackB = useTrackBRuns(tab === 'track_b' || tab === 'benchmark' || tab === 'overview');
+  const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
+  const [benchSub, setBenchSub] = useState<BenchmarkFocusDim>(
     initialLoop === 'benchmark' && initialSub && VALID_BENCH_SUBS.has(initialSub)
-      ? (initialSub as 'all' | BenchmarkDimensionKey)
+      ? (initialSub as BenchmarkFocusDim)
       : 'all',
   );
   const [factorySub, setFactorySub] = useState<FactorySubTab>(
@@ -104,7 +104,7 @@ export function CockpitShell({
     setTabState(initialLoop);
     if (initialSub) {
       if (initialLoop === 'benchmark' && VALID_BENCH_SUBS.has(initialSub)) {
-        setBenchSub(initialSub as 'all' | BenchmarkDimensionKey);
+        setBenchSub(initialSub as BenchmarkFocusDim);
       } else if (initialLoop === 'factory' && VALID_FACTORY_SUBS.has(initialSub)) {
         setFactorySub(initialSub as FactorySubTab);
       } else if (initialLoop === 'lab' && VALID_LAB_SUBS.has(initialSub)) {
@@ -126,7 +126,7 @@ export function CockpitShell({
       setTabState(nextTab);
       if (nextSub) {
         if (nextTab === 'benchmark' && VALID_BENCH_SUBS.has(nextSub)) {
-          setBenchSub(nextSub as 'all' | BenchmarkDimensionKey);
+          setBenchSub(nextSub as BenchmarkFocusDim);
         } else if (nextTab === 'factory' && VALID_FACTORY_SUBS.has(nextSub)) {
           setFactorySub(nextSub as FactorySubTab);
         } else if (nextTab === 'lab' && VALID_LAB_SUBS.has(nextSub)) {
@@ -454,6 +454,11 @@ export function CockpitShell({
             <span className="ck-mono">
               {replayActive ? 'REPLAY · ' : ''}
               {selectedPoint?.generation_label ?? 'Standby'} · {activeStep + 1}/8
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` (${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)})`
+                : ''}
             </span>
           </span>
         </div>
@@ -490,7 +495,15 @@ export function CockpitShell({
               )}
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              ● {activeStepObj.title}
+              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                : '● '}
+              {activeStepObj.title}
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                : ''}
             </span>
           </>
         )}
@@ -525,6 +538,17 @@ export function CockpitShell({
                   </button>
                 );
               })}
+              <button
+                type="button"
+                className={`ck-sub-btn ${benchSub === 'repo_factory' ? 'on-l2' : ''}`}
+                onClick={() => {
+                  setBenchSub('repo_factory');
+                  navigate('benchmark', 'repo_factory');
+                }}
+                data-testid="bench-sub-repo_factory"
+              >
+                Repo Factory ({repoBench.latest ? `${repoBench.latest.pct.toFixed(0)}%` : 'N/A'})
+              </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
               Roofline: 100% Max · Headroom: {latestHeadroom !== null ? `${latestHeadroom.toFixed(1)}%` : 'Awaiting Lab'}
@@ -787,6 +811,7 @@ export function CockpitShell({
                       snapshot={snapshot}
                       activeStepLabel={`Step ${activeStep + 1}/8 · ${activeStepObj.short}`}
                       activeGenLabel={selectedPoint?.generation_label ?? 'Standby'}
+                      repoFactoryPct={repoBench.latest?.pct ?? null}
                       onNavigate={(next) => navigate(next)}
                     />
                     <div className="ck-overview-split">
@@ -819,6 +844,9 @@ export function CockpitShell({
                     snapshot={snapshot}
                     focusDim={benchSub}
                     selectedCycleIndex={activeSeriesIndex >= 0 ? activeSeriesIndex : null}
+                    trackBRuns={trackB.runs}
+                    trackBOnline={trackB.online}
+                    trackBApiBase={trackB.apiBase}
                     onChangeFocusDim={(dim) => {
                       setBenchSub(dim);
                       navigate('benchmark', dim);
@@ -828,6 +856,7 @@ export function CockpitShell({
                       setManualStep(null);
                     }}
                     onOpenArtifact={handleOpenArtifact}
+                    onOpenTrackB={() => navigate('track_b')}
                   />
                 )}
 

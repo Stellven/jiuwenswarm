@@ -409,6 +409,15 @@
         "format": {
           "const": "cc-release/2"
         },
+        "native_runner": {
+          "type": "object",
+          "properties": {
+            "operation": {"type": "string", "pattern": "^[a-z][a-z0-9._-]*$"},
+            "image": {"type": "string", "pattern": "^(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}$"}
+          },
+          "required": ["operation", "image"],
+          "additionalProperties": false
+        },
         "declaration": {
           "$ref": "cc.schema.json"
         },
