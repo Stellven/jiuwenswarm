@@ -1,18 +1,22 @@
 """Unit and local HTTP integration tests for Lab report Discord webhook notifications."""
 from __future__ import annotations
 
+from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import types
+import urllib.error
+import urllib.request
 
 import pytest
 
 from lab_discord_fixture import _parse_multipart, _start_mock_discord
 
-from deploy.lab_agent.lab_loop_manager import NSparkLabManager
+from deploy.lab_agent.lab_loop_manager import NSparkLabManager, make_handler
 from jiuwenswarm.factory import blobstore, lab_mailbox
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_collect import collect_pending
@@ -29,6 +33,7 @@ from jiuwenswarm.factory.lab_discord import (
     should_notify,
     validate_webhook_url,
 )
+from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
 from jiuwenswarm.factory.lab_http import RemoteMailbox, serve as serve_mailbox
 from jiuwenswarm.factory.lab_mailbox import Mailbox
 from jiuwenswarm.factory.lab_manager import LabManager
@@ -285,10 +290,17 @@ def test_lab_collect_triggers_discord_notification(tmp_path):
             notifier = DiscordReportNotifier(cfg, state_file=home / 'discord-notifications.json')
             logs = []
             collect_pending(store, manager=mgr, log=logs.append, notifier=notifier)
+            body_sha = mgr.report('task-collect-1', req_id)['report_sha256']
+            envelope_sha = store.read_artifact('task-collect-1', f'{req_id}:report.json')['sha256']
+            assert body_sha != envelope_sha  # This is the cross-entrypoint regression from review.
 
         assert len(logs) == 1
         assert logs[0]['state'] == 'reported'
-        assert logs[0]['discord'] == 'sent'
+        assert logs[0]['discord'] == 'pending'
+        assert state['received'] == []
+        delivered = DiscordNotificationOutbox(notifier, home).process_pending()
+        assert delivered[0]['status'] == 'sent'
+        assert delivered[0]['report_sha256'] == envelope_sha
         assert len(state['received']) == 1
         payload, attachment = _parse_multipart(state['received'][0]['content_type'], state['received'][0]['body'])
         assert 'PASS' in payload['embeds'][0]['title']
@@ -296,6 +308,15 @@ def test_lab_collect_triggers_discord_notification(tmp_path):
         assert attachment is not None
         assert attachment[0].startswith('lab-report-')
         assert b'client_ttft_ms' in attachment[1]
+        hook_file = tmp_path / 'webhook.url'
+        hook_file.write_text(url, encoding='utf-8')
+        assert discord_cli_main(['--home', str(home), '--task-id', 'task-collect-1', '--request-id', req_id,
+                                 '--webhook-file', str(hook_file), '--allow-local']) == 0
+        assert len(state['received']) == 1
+        with Store(home) as store:
+            # The low-level notifier also normalizes a caller passing the body digest.
+            result = LabManager(store, mb, route='mailbox').report('task-collect-1', req_id)
+            assert notifier.notify_report(result, task_id='task-collect-1', store=store)['status'] == 'already_sent'
     finally:
         srv.shutdown()
         srv.server_close()
@@ -361,10 +382,14 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             'target_id': 'spark-01',
             'request_id': req_pass,
             'state': 'requested',
+            '_notification_authorized': True,
             '_instructions': {'auto_request_diagnosis': False},
         }
         manager.runs['labrun-pass01'] = dict(rec_pass)
         manager._collect_experiment(rec_pass)
+        assert manager.run('labrun-pass01')['discord_notification']['status'] == 'pending'
+        assert discord_state['received'] == []
+        assert manager.discord_outbox.process_pending()[0]['status'] == 'sent'
 
         stored_pass = manager.run('labrun-pass01')
         assert stored_pass['state'] == 'reported'
@@ -391,6 +416,7 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
             'target_id': 'spark-01',
             'request_id': req_fail,
             'state': 'requested',
+            '_notification_authorized': True,
             '_instructions': {'auto_request_diagnosis': False},
         }
         manager.runs['labrun-fail01'] = dict(rec_fail)
@@ -401,20 +427,22 @@ def test_nspark_lab_manager_notifies_discord_and_fails_soft(tmp_path, monkeypatc
                 raise RuntimeError(f'cannot render {discord_url}')
             patch.setattr(lab_discord, 'render_markdown_attachment', broken_renderer)
             manager._collect_experiment(rec_fail)
+            assert manager.discord_outbox.process_pending()[0]['status'] == 'failed'
         render_failed = manager.run('labrun-fail01')
         assert render_failed['state'] == 'reported'
         assert render_failed['report_valid'] is True
         assert render_failed['indexed_measurements'] > 0
-        assert render_failed['discord_notification']['status'] == 'failed'
+        assert render_failed['discord_notification']['status'] == 'pending'
         assert 'SUPER_SECRET_TOKEN_XYZ' not in render_failed['discord_notification']['error']
         assert len(discord_state['received']) == 1
         manager._collect_experiment(rec_fail)
+        assert manager.discord_outbox.process_pending(now=time.time() + 10)[0]['status'] == 'failed'
 
         stored_fail = manager.run('labrun-fail01')
         assert stored_fail['state'] == 'reported'
         assert stored_fail['report_valid'] is True
         assert stored_fail['indexed_measurements'] > 0
-        assert stored_fail['discord_notification']['status'] == 'failed'
+        assert stored_fail['discord_notification']['status'] == 'pending'
         assert 'SUPER_SECRET_TOKEN_XYZ' not in stored_fail['discord_notification']['error']
         assert len(discord_state['received']) == 2
 
@@ -601,3 +629,270 @@ def test_long_and_malformed_reports_still_produce_valid_notifications(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.fixture
+def notification_lab(tmp_path, monkeypatch):
+    for name in ('FACTORY_LAB_DISCORD_WEBHOOK_URL', 'FACTORY_LAB_DISCORD_WEBHOOK_FILE',
+                 'FACTORY_LAB_DISCORD_NOTIFY_ON'):
+        monkeypatch.delenv(name, raising=False)
+    discord_url, discord_server, state = _start_mock_discord()
+    mailbox_server = serve_mailbox(tmp_path / 'mailbox', host='127.0.0.1', port=0,
+                                  factory_token='ftok', lab_token='ltok', rsi_token='rtok')
+    threading.Thread(target=mailbox_server.serve_forever, daemon=True).start()
+    mailbox_url = f'http://127.0.0.1:{mailbox_server.server_port}'
+    factory_token = tmp_path / 'factory.token'
+    rsi_token = tmp_path / 'rsi.token'
+    factory_token.write_text('ftok', encoding='utf-8')
+    rsi_token.write_text('rtok', encoding='utf-8')
+    hook_file = tmp_path / 'webhook.url'
+    hook_file.write_text(discord_url, encoding='utf-8')
+    config_path = tmp_path / 'manager.json'
+    config = {
+        'factory_home': str(tmp_path / 'home' / 'factory'),
+        'factory_token_file': str(factory_token), 'rsi_token_file': str(rsi_token),
+        'targets': [{'target_id': 'spark-01', 'team_id': 'team-a', 'profile': 'spark-gb10',
+                     'enabled': True, 'mailbox_url': mailbox_url,
+                     'factory_token_file': str(factory_token), 'rsi_token_file': str(rsi_token)}],
+        'discord': {'webhook_url_file': str(hook_file), 'allow_local': True},
+    }
+    config_path.write_text(json.dumps(config), encoding='utf-8')
+    manager = NSparkLabManager(config_path)
+    gateway = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(manager))
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    lab = types.SimpleNamespace(manager=manager, config_path=config_path, config=config, state=state,
+                                hook_file=hook_file, mailbox_url=mailbox_url,
+                                gateway_url=f'http://127.0.0.1:{gateway.server_port}')
+    try:
+        yield lab
+    finally:
+        if state.get('release') is not None:
+            state['release'].set()
+        manager.close()
+        for server in (gateway, mailbox_server, discord_server):
+            server.shutdown()
+            server.server_close()
+
+
+def _ready_notification_report(lab, tmp_path, task_id, *, trusted=True):
+    manager = lab.manager
+    with Store(manager.factory_home) as store:
+        _, request_id = _make_contract_and_package(store, task_id, manager._mailbox('spark-01', 'factory'), tmp_path)
+    _submit_fixture_report(RemoteMailbox(lab.mailbox_url, token='ltok'), request_id, tmp_path)
+    record = dict(run_id='run-' + task_id, factory_run_id='factory-' + task_id, task_id=task_id,
+                  target_id='spark-01', request_id=request_id, state='requested', created_at='fixture',
+                  _instructions={'auto_request_diagnosis': False})
+    if trusted:
+        record['_notification_authorized'] = True
+    manager.runs[record['run_id']] = record
+    manager._save_state()
+    return record
+
+
+def _wait_for_notification(outbox, task_id, request_id, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        receipt = outbox.status(task_id, request_id)
+        if receipt and receipt.get('status') in ('sent', 'already_sent'):
+            return receipt
+        time.sleep(0.02)
+    pytest.fail(f'Notification did not complete: {outbox.status(task_id, request_id)}')
+
+
+@pytest.mark.parametrize('bad_settings', [
+    {'webhook_url_file': 'missing-SUPER_SECRET_TOKEN_XYZ'},
+    {'notify_on': 'SUPER_SECRET_TOKEN_XYZ'},
+    {'timeout_s': 'SUPER_SECRET_TOKEN_XYZ'},
+    {'timeout_s': float('nan')},
+    {'webhook_url_file': ['SUPER_SECRET_TOKEN_XYZ']},
+])
+def test_invalid_optional_settings_do_not_stop_manager(notification_lab, tmp_path, capsys, bad_settings):
+    lab = notification_lab
+    lab.config['discord'].update(bad_settings)
+    lab.config_path.write_text(json.dumps(lab.config), encoding='utf-8')
+    record = _ready_notification_report(lab, tmp_path, 'invalid-config')
+    manager = NSparkLabManager(lab.config_path)
+    assert not manager.discord.enabled
+    assert manager.discord.status_summary()['configuration_error']
+    manager._collect_experiment(record)
+    collected = manager.run(record['run_id'])
+    assert collected['state'] == 'reported' and collected['report_valid']
+    assert collected['indexed_measurements'] > 0
+    assert lab.state['received'] == []
+    diagnostic = capsys.readouterr().err
+    assert 'Discord notifications disabled' in diagnostic
+    assert 'SUPER_SECRET_TOKEN_XYZ' not in diagnostic
+
+
+def test_missing_webhook_file_does_not_stop_collector(notification_lab, tmp_path, monkeypatch, capsys):
+    from jiuwenswarm.factory import lab_collect
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'collector-config')
+    mailbox = lab.manager._mailbox('spark-01', 'factory')
+    monkeypatch.setattr(lab_collect, 'LabManager', lambda store: LabManager(store, mailbox, route='mailbox'))
+    lab_collect.main(['--home', str(lab.manager.factory_home), '--once', '--discord-webhook-file',
+                      str(tmp_path / 'missing-SUPER_SECRET_TOKEN_XYZ')])
+    with Store(lab.manager.factory_home) as store:
+        assert store.read(record['task_id'], record['request_id'] + ':report')['values']['valid']
+    assert lab.state['received'] == []
+    diagnostic = capsys.readouterr().err
+    assert 'Discord notifications disabled' in diagnostic and 'SUPER_SECRET_TOKEN_XYZ' not in diagnostic
+
+
+@pytest.mark.parametrize('entrypoint', ['collector', 'manager'])
+def test_notification_recovers_after_exit_following_report_commit(notification_lab, tmp_path, monkeypatch, entrypoint):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'crash-' + entrypoint)
+    real_report = LabManager.report
+
+    def commit_then_exit(*args, **kwargs):
+        real_report(*args, **kwargs)
+        raise SystemExit('injected exit after report commit')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LabManager, 'report', commit_then_exit)
+        with pytest.raises(SystemExit, match='injected exit'):
+            if entrypoint == 'manager':
+                lab.manager._collect_experiment(record)
+            else:
+                with Store(lab.manager.factory_home) as store:
+                    collect_pending(store, manager=LabManager(store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox'),
+                                    notifier=lab.manager.discord, log=lambda _: None)
+    assert lab.state['received'] == []
+    with Store(lab.manager.factory_home) as store:
+        assert store.read(record['task_id'], record['request_id'] + ':report')['values']['valid']
+        # This report no longer appears in collect_pending's SQL. Recovery must use durable intent.
+        logs = []
+        collect_pending(store, log=logs.append)
+        assert not logs
+    recovered_manager = NSparkLabManager(lab.config_path)
+    recovered_manager.discord_outbox.start()
+    try:
+        receipt = _wait_for_notification(recovered_manager.discord_outbox, record['task_id'], record['request_id'])
+        assert receipt['status'] == 'sent'
+        assert len(lab.state['received']) == 1
+        assert recovered_manager.discord_outbox.process_pending() == []
+    finally:
+        recovered_manager.close()
+
+
+def test_slow_webhook_does_not_block_later_report_collection(notification_lab, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    lab = notification_lab
+    first = _ready_notification_report(lab, tmp_path, 'slow-first')
+    second = _ready_notification_report(lab, tmp_path, 'slow-second')
+    lab.state['entered'] = threading.Event()
+    lab.state['release'] = threading.Event()
+    lab.manager._collect_experiment(first)
+    lab.manager.discord_outbox.start()
+    assert lab.state['entered'].wait(5)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            # First POST cannot finish until release is set below, but collection must finish now.
+            executor.submit(lab.manager._collect_experiment, second).result(timeout=2)
+        collected = lab.manager.run(second['run_id'])
+        assert collected['state'] == 'reported' and collected['report_valid']
+        assert collected['indexed_measurements'] > 0
+        assert not lab.state['release'].is_set()
+        assert len(lab.state['received']) == 1
+    finally:
+        lab.state['release'].set()
+    _wait_for_notification(lab.manager.discord_outbox, first['task_id'], first['request_id'])
+    _wait_for_notification(lab.manager.discord_outbox, second['task_id'], second['request_id'])
+    assert len(lab.state['received']) == 2
+
+
+def test_legacy_experiment_requires_factory_admission_for_notifications(notification_lab, tmp_path):
+    lab = notification_lab
+    payload = {'wait': False, 'idem_key': 'authorized', 'team_id': 'team-a', '_notification_authorized': True}
+    url = lab.gateway_url + '/v1/experiments'
+    for token, expected_status in ((None, 401), ('rtok', 403)):
+        headers = {'Content-Type': 'application/json'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req, timeout=5)
+        assert error.value.code == expected_status
+    assert lab.manager.runs == {}
+    assert not lab.manager.discord_outbox.path.exists()
+
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ftok'})
+    with urllib.request.urlopen(req, timeout=5) as response:
+        admitted = json.load(response)
+    assert admitted['state'] == 'queued'
+    record = lab.manager.runs[admitted['run_id']]
+    assert record['_notification_authorized'] is True
+    lab.manager._publish_experiment(record)
+    record = lab.manager.runs[admitted['run_id']]
+    agent = LabAgent(RemoteMailbox(lab.mailbox_url, token='ltok'), 'spark-lab', 'operator', 'spark-gb10')
+    request_id = record['request_id']
+    agent.accept(request_id)
+    package = agent.mailbox.package(request_id)
+    results, checks = [], []
+    for test in package['lab_task']['tests']:
+        for arm in test['arms']:
+            if 'check' in test:
+                checks.append(dict(test_id=test['id'], check=test['check'], arm=arm, verdict='pass'))
+            for metric in test.get('measure', []):
+                for request in test.get('requests', [None]):
+                    row = dict(test_id=test['id'], arm=arm, metric=metric, value=1, samples=[1],
+                               unit=package['contract']['document']['measurement']['metrics'][metric]['unit'])
+                    if request:
+                        row['request'] = request
+                    results.append(row)
+    agent.report(request_id, dict(outcome='completed', summary='Authenticated boundary fixture', results=results,
+                                  checks=checks, sections=dict(setup='Fixture', results='Passed', deviations='None')))
+    lab.manager._collect_experiment(record)
+    assert lab.manager.run(record['run_id'])['report_valid']
+    lab.manager.discord_outbox.start()
+    _wait_for_notification(lab.manager.discord_outbox, record['task_id'], request_id)
+    assert len(lab.state['received']) == 1
+
+    # Restored pre-authentication records remain ineligible, even when their reports are valid.
+    legacy = _ready_notification_report(lab, tmp_path, 'legacy-untrusted', trusted=False)
+    restored = NSparkLabManager(lab.config_path)
+    restored._collect_experiment(legacy)
+    assert restored.run(legacy['run_id'])['report_valid']
+    assert restored.run(legacy['run_id'])['discord_notification']['reason'] == 'untrusted_legacy_admission'
+    assert restored.discord_outbox.status(legacy['task_id'], legacy['request_id']) is None
+    assert len(lab.state['received']) == 1
+
+
+def test_collector_manager_and_cli_share_one_persisted_digest(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'all-entrypoints')
+    with Store(lab.manager.factory_home) as store:
+        manager = LabManager(store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox')
+        collect_pending(store, manager=manager, notifier=lab.manager.discord, log=lambda _: None)
+        persisted_sha = store.read_artifact(record['task_id'], record['request_id'] + ':report.json')['sha256']
+    assert lab.manager.discord_outbox.process_pending()[0]['report_sha256'] == persisted_sha
+    lab.manager._collect_experiment(record)
+    assert lab.manager.run(record['run_id'])['discord_notification']['report_sha256'] == persisted_sha
+    assert lab.manager.discord_outbox.process_pending() == []
+    assert discord_cli_main(['--home', str(lab.manager.factory_home), '--task-id', record['task_id'],
+                             '--request-id', record['request_id'], '--webhook-file', str(lab.hook_file),
+                             '--allow-local']) == 0
+    assert len(lab.state['received']) == 1
+
+
+def test_worker_exit_after_send_recovers_without_duplicate(notification_lab, tmp_path, monkeypatch):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'worker-exit')
+    lab.manager._collect_experiment(record)
+    actual_notify = lab.manager.discord.notify_report
+
+    def exit_after_sent(*args, **kwargs):
+        assert actual_notify(*args, **kwargs)['status'] == 'sent'
+        raise SystemExit('worker exits before acknowledging its queue entry')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab.manager.discord, 'notify_report', exit_after_sent)
+        with pytest.raises(SystemExit, match='worker exits'):
+            lab.manager.discord_outbox.process_pending()
+    assert len(lab.state['received']) == 1
+    restarted = NSparkLabManager(lab.config_path)
+    assert restarted.discord_outbox.process_pending() == []  # The unfinished lease is still held.
+    assert restarted.discord_outbox.process_pending(now=time.time() + 70)[0]['status'] == 'already_sent'
+    assert len(lab.state['received']) == 1

@@ -107,6 +107,27 @@ def test_legacy_mimo_is_used_only_when_no_model_is_explicit(tmp_path):
     assert unsupported.value.reason == 'recipe_not_supported'
 
 
+def test_legacy_mimo_selection_changes_when_the_opened_file_changes(tmp_path):
+    staged = tmp_path / 'mimo.gguf'
+    staged.write_bytes(b'GGUF original')
+    env = {'FACTORY_LAB_MIMO_MODEL': str(staged)}
+    package = _package('mimo')
+    original = models.resolve_source_model(package, 'mimo', env)
+    assert models.resolve_source_model(package, 'mimo', env) == original
+
+    staged.write_bytes(b'GGUF updated in place')
+    updated = models.resolve_source_model(package, 'mimo', env)
+    assert updated.path == original.path
+    assert updated != original
+
+    replacement = tmp_path / 'replacement.gguf'
+    replacement.write_bytes(staged.read_bytes())
+    replacement.replace(staged)
+    replaced = models.resolve_source_model(package, 'mimo', env)
+    assert replaced.path == updated.path
+    assert replaced != updated
+
+
 def test_native_source_preflight_skips_oci_and_ifbench_routes():
     package = _package('mimo')
     package['release'] = {'document': {'engine': {'manifest': {'sha256': '0' * 64}}}}

@@ -139,6 +139,8 @@ These are preparation and deployment instructions. Docker access, image setup, s
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
 gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
+This endpoint requires a Factory bearer token (missing/invalid token: 401;
+RSI token: 403), matching v2 package admission.
 `wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
 With the Factory token, `GET /v1/queue` shows the published entries in each
@@ -204,6 +206,12 @@ receipt and any file pins in the request. Reverify a pack after replacing its
 files. `root` may name a separate weights directory. If omitted, files are
 resolved relative to the pack manifest. An explicit model request with missing
 or mismatched assets is held until the requested pack is available.
+
+Use `POST /v1/retries` on the Lab Manager with the Factory bearer token to replay
+a terminal archived delivery. Supply its `original_request_id` and reuse the same
+`retry_key` when resuming the retry. The original target is the default. The
+retry receipt records the destination, original sealed report digest when
+available, and the preserved source digests.
 
 For a sealed OCI release with weights, the adapter uses the admitted pack and
 its declared entrypoint unless the launch supplies a model argument. Launch
@@ -276,9 +284,10 @@ idle to load changed settings.
 `lab_loop_manager.py` and `jiuwenswarm/factory/lab_collect.py` can automatically
 post a Discord Embed card (plus an optional rendered Markdown report attachment)
 whenever a `factory.lab-report/1` report is collected, including the v2 delivery
-`/v1/packages/v2/{request_id}/collect` endpoint. Notifications follow report
-storage and measurement indexing; the collection response includes a
-`discord_notification` receipt.
+`/v1/packages/v2/{request_id}/collect` endpoint. Collection records notification
+intent without making webhook calls. A separate worker sends the validated stored
+report; the collection response includes a `pending` notification receipt, and
+`GET /v1/runs/<run_id>` shows its current delivery status for legacy experiments.
 
 Keep the Discord webhook URL outside Git (mode `0600` file or environment
 variable):
@@ -301,15 +310,30 @@ variable):
   `verdict == "pass"`).
 - Environment fallback: `FACTORY_LAB_DISCORD_WEBHOOK_URL` or
   `FACTORY_LAB_DISCORD_WEBHOOK_FILE` (and `FACTORY_LAB_DISCORD_NOTIFY_ON`).
+- Missing/unreadable webhook files or invalid optional settings disable notifications
+  and log a diagnostic without echoing configuration values. Lab startup and report
+  collection continue; `/v1/health` includes the notification configuration status.
+- `<factory_home>/discord-notification-outbox.sqlite` persists notification intent
+  **before** report ingestion. The Manager and continuous collector run independent
+  workers, so slow webhooks do not hold up collection. Workers recover saved reports
+  and unfinished leases after restart. The collector's `--once` mode collects all
+  homes first, then performs one delivery pass; remaining work stays in the outbox.
+- Legacy experiment notifications require a trusted admission marker recorded by
+  the Manager. Existing records without that marker are not automatically promoted
+  to trusted notifications. The standalone collector is a trusted local operator
+  process; it registers the Factory requests it collects, without bulk backfilling
+  arbitrary historical reports.
 - Idempotency & fault isolation: sent receipts are persisted in
   `<factory_home>/discord-notifications.json` keyed by
-  `(task_id, agent_request_id, report_sha256)`. Manager, collector, and operator CLI
+  `(task_id, agent_request_id, report_sha256)`, using the stored **envelope** digest
+  from the artifact metadata in every entrypoint. Manager, collector, and operator CLI
   share this ledger and serialize concurrent sends. Rendering, ledger, and delivery
   errors return redacted failure receipts without invalidating the collected report.
   A crash after Discord accepts a message but before its receipt is saved may still
   cause a duplicate on retry; successful saved receipts survive restarts.
-- Failed sends do not retry indefinitely. Recollect a v2 delivery or resend its stored
-  report with `python3 -m jiuwenswarm.factory.lab_discord --home FACTORY_HOME
+- Failed background sends remain pending and retry with backoff from 2 seconds up
+  to 5 minutes, with bounded network attempts. To retry a stored report explicitly,
+  use `python3 -m jiuwenswarm.factory.lab_discord --home FACTORY_HOME
   --task-id TASK --request-id AGENT_REQUEST --webhook-file PRIVATE_FILE`. Use
   `--force` only for an intentional resend of a previously successful notification.
 - One-shot connectivity check:

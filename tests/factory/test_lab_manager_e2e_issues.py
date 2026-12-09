@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -1457,12 +1458,15 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert all(r["role"] == "candidate" for r in meas["measurements"])
         assert all(r["pack_manifest_sha256"] == pm_sha for r in meas["measurements"])
 
-        # The v2 collector sends the validated Agent report after persisting its receipt/index.
+        # Collection persists notification intent; only the independent worker sends it.
         notification = col["discord_notification"]
-        assert notification["status"] == ("sent" if discord_status == 200 else "failed")
+        assert notification["status"] == "pending"
         assert notification["request_id"] == agent_req_id
         assert notification["report_sha256"] == col["report_sha256"]
         assert "SUPER_SECRET_TOKEN_XYZ" not in json.dumps(col)
+        assert discord_state["received"] == []
+        sent = restarted_mgr.discord_outbox.process_pending()
+        assert sent[0]["status"] == ("sent" if discord_status == 200 else "failed")
         assert len(discord_state["received"]) == 1
         posted = discord_state["received"][0]
         payload, attachment = _parse_multipart(posted["content_type"], posted["body"])
@@ -1479,12 +1483,13 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         # A failed webhook can be retried; a successful one is not duplicated.
         st_again, again = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/collect", {}, token=FACTORY_TOKEN)
         assert st_again == 200
-        assert again["discord_notification"]["status"] == ("already_sent" if discord_status == 200 else "sent")
+        assert again["discord_notification"]["status"] == ("sent" if discord_status == 200 else "pending")
+        recovered_mgr = llm.NSparkLabManager(cfg_path)
+        recovered_mgr.discord_outbox.process_pending(now=time.time() + 10)
         expected_posts = 1 if discord_status == 200 else 2
         assert len(discord_state["received"]) == expected_posts
-        recovered_mgr = llm.NSparkLabManager(cfg_path)
         recovered = recovered_mgr.collect_v2_delivery(req_id)
-        assert recovered["discord_notification"]["status"] == "already_sent"
+        assert recovered["discord_notification"]["status"] == "sent"
         assert recovered["valid"] and recovered["indexed_measurements"] == 2
 
         # The operator CLI shares the Manager ledger, including after a restart.

@@ -542,12 +542,26 @@ class DiscordWebhookConfig:
     timeout_s: float = DEFAULT_TIMEOUT_S
     username: str = DEFAULT_USERNAME
     enabled: bool = True
+    configuration_error: str | None = None
+
+    @classmethod
+    def optional(cls, *, log=None, **sources) -> 'DiscordWebhookConfig':
+        """Optional service configuration must never prevent Lab startup."""
+        try:
+            return cls.from_sources(**sources)
+        except (OSError, ValueError, TypeError, OverflowError):
+            # Do not echo invalid values: a misplaced secret need not look like a URL.
+            diagnostic = ('Discord notifications disabled: invalid or unreadable optional configuration; '
+                          'check webhook_url_file, notify_on and timeout_s')
+            (log or (lambda message: print(message, file=sys.stderr)))(diagnostic)
+            return cls(enabled=False, configuration_error=diagnostic)
 
     @classmethod
     def from_sources(
         cls,
         *,
         config_block: dict | None = None,
+        config_dir: Path | None = None,
         webhook_url: str | None = None,
         webhook_file: str | Path | None = None,
         notify_on: str | None = None,
@@ -557,7 +571,13 @@ class DiscordWebhookConfig:
         env: dict[str, str] | None = None,
         allow_local: bool = False,
     ) -> 'DiscordWebhookConfig':
-        block = config_block if isinstance(config_block, dict) else {}
+        if config_block is not None and not isinstance(config_block, dict):
+            raise TypeError('Discord configuration must be an object')
+        block = dict(config_block or {})
+        for key in ('webhook_url_file', 'webhook_file'):
+            if block.get(key):
+                path = Path(block[key]).expanduser()
+                block[key] = path if path.is_absolute() or config_dir is None else config_dir / path
         env_map = os.environ if env is None else env
         enabled = bool(block.get('enabled', True))
         eff_notify = (
@@ -617,6 +637,8 @@ class DiscordReportNotifier:
         }
         if include_redacted_url:
             summary['webhook_url'] = redact_webhook_url(self.config.webhook_url) if self.config.webhook_url else None
+        if self.config.configuration_error:
+            summary['configuration_error'] = self.config.configuration_error
         return summary
 
     def _load_state(self) -> None:
@@ -701,6 +723,12 @@ class DiscordReportNotifier:
         sha = str(report_sha256 or collected.get('report_sha256') or 'no-sha')
         key = self._receipt_key(task_id, request_id, sha)
         try:
+            if store is not None:
+                # LabManager.report's report_sha256 hashes the body, not the stored envelope.
+                # Every notification path uses the persisted artifact digest instead.
+                artifact_id = collected.get('report_artifact_id') or f'{request_id}:report.json'
+                sha = store.read_artifact(task_id, artifact_id)['sha256']
+                key = self._receipt_key(task_id, request_id, sha)
             send_it, reason = should_notify(collected, self.config.notify_on)
             if not send_it:
                 return {'status': 'skipped', 'reason': reason, 'notify_on': self.config.notify_on}
@@ -773,6 +801,22 @@ class DiscordReportNotifier:
             }
 
 
+def stored_report(store: Store, task_id: str, request_id: str) -> dict:
+    """Read the immutable report and its authoritative digest for all notification paths."""
+    obs = store.read(task_id, f'{request_id}:report')
+    artifact_id = f'{request_id}:report.json'
+    sha = store.read_artifact(task_id, artifact_id)['sha256']
+    envelope = json.loads(store.artifact_bytes(task_id, artifact_id))
+    body = envelope.get('body') if isinstance(envelope, dict) else None
+    values = obs['values']
+    return {
+        'request_id': request_id, 'state': 'reported', 'published': True,
+        'valid': bool(values.get('valid')), 'problems': list(values.get('problems') or []),
+        'evidence_id': obs['obs_id'], 'report': dict(body if isinstance(body, dict) else {}, **values),
+        'report_artifact_id': artifact_id, 'report_sha256': sha,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--webhook-file', type=Path, help='Private file containing the Discord webhook URL')
@@ -788,7 +832,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--force', action='store_true', help='Bypass idempotency ledger and resend')
     args = parser.parse_args(argv)
 
-    cfg = DiscordWebhookConfig.from_sources(
+    cfg = DiscordWebhookConfig.optional(
         webhook_file=args.webhook_file,
         notify_on=args.notify_on,
         attach_markdown=not args.no_attach_markdown,
@@ -812,30 +856,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--task-id and --request-id are required with --home')
 
     with Store(args.home) as store:
-        obs = store.read(args.task_id, f'{args.request_id}:report')
-        report_aid = f'{args.request_id}:report.json'
-        report_sha = store.read_artifact(args.task_id, report_aid)['sha256']
-        vals = obs['values']
-        envelope = json.loads(store.artifact_bytes(args.task_id, report_aid))
-        body = envelope.get('body') if isinstance(envelope, dict) else None
-        report = dict(body if isinstance(body, dict) else {}, **vals)
-        collected = {
-            'request_id': args.request_id,
-            'state': 'reported',
-            'published': True,
-            'valid': bool(vals.get('valid')),
-            'problems': list(vals.get('problems') or []),
-            'evidence_id': obs['obs_id'],
-            'report': report,
-            'report_artifact_id': report_aid,
-            'report_sha256': report_sha,
-        }
+        collected = stored_report(store, args.task_id, args.request_id)
         notifier = DiscordReportNotifier(cfg, state_file=args.home / 'discord-notifications.json')
         result = notifier.notify_report(
             collected,
             task_id=args.task_id,
             store=store,
-            report_sha256=report_sha,
             force=args.force,
         )
     print(json.dumps(result))

@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 from .lab_discord import DiscordReportNotifier, DiscordWebhookConfig, NOTIFY_MODES
+from .lab_discord_outbox import DiscordNotificationOutbox
 from .lab_mailbox import MailboxError, TERMINAL
 from .lab_manager import LabManager
 from .store import FactoryError, Store
@@ -25,6 +26,8 @@ def record_terminal(manager, task_id, receipt, result):
 
 def collect_pending(store, manager=None, log=print, notifier=None):
     manager = manager or LabManager(store)
+    outbox = (notifier if isinstance(notifier, DiscordNotificationOutbox)
+              else DiscordNotificationOutbox(notifier, store.home) if notifier is not None else None)
     pending = store._db.execute("""
         SELECT request.task_id, request."values"
         FROM observations AS request
@@ -44,25 +47,22 @@ def collect_pending(store, manager=None, log=print, notifier=None):
         values = json.loads(row['values'])
         request_id = values['request_id']
         try:
+            # Persist intent before report() commits its observation. The worker can
+            # recover after a crash in the gap between ingestion and this function returning.
+            notification = outbox.register(task_id, request_id) if outbox and outbox.enabled else None
             result = manager.report(task_id, request_id)
             if result['state'] not in TERMINAL:
                 continue
             entry = dict(task_id=task_id, request_id=request_id, state=result['state'])
             if result['state'] != 'reported':
                 record_terminal(manager, task_id, values, result)
-            elif notifier is not None and notifier.enabled:
-                report_sha = result.get('report_sha256')
-                if not report_sha and result.get('report_artifact_id'):
-                    report_sha = store.read_artifact(task_id, result['report_artifact_id'])['sha256']
-                receipt = notifier.notify_report(
-                    result,
-                    task_id=task_id,
-                    store=store,
-                    report_sha256=report_sha,
-                )
-                entry['discord'] = receipt.get('status')
-                if receipt.get('error'):
-                    entry['discord_error'] = receipt['error']
+                if outbox:
+                    outbox.cancel(task_id, request_id)
+            elif notification:
+                entry['discord'] = notification['status']
+                if notification.get('error'):
+                    entry['discord_error'] = notification['error']
+                outbox.wake()
             log(entry)
         except (FactoryError, MailboxError, OSError, ValueError, sqlite3.Error) as exc:
             log(dict(task_id=task_id, request_id=request_id, error=str(exc)))
@@ -81,28 +81,44 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error('--interval must be positive')
-    discord_cfg = DiscordWebhookConfig.from_sources(
+    discord_cfg = DiscordWebhookConfig.optional(
         webhook_file=args.discord_webhook_file,
         notify_on=args.discord_notify_on,
         attach_markdown=not args.no_discord_attach_markdown,
     )
-    while True:
-        homes = [args.home] if args.home else sorted(args.scheduler_root.glob('*/factory.sqlite'))
-        for path in homes:
-            home = path if args.home else path.parent
-            if (args.home or not home.is_symlink()) and (home / 'factory.sqlite').is_file():
-                try:
-                    with Store(home) as store:
-                        notifier = (
-                            DiscordReportNotifier(discord_cfg, state_file=home / 'discord-notifications.json')
-                            if discord_cfg.enabled else None
-                        )
-                        collect_pending(store, notifier=notifier)
-                except (OSError, sqlite3.Error) as exc:
-                    print(dict(home=str(home), error=str(exc)), flush=True)
-        if args.once:
-            return
-        time.sleep(args.interval)
+    outboxes = {}
+    try:
+        while True:
+            homes = [args.home] if args.home else sorted(args.scheduler_root.glob('*/factory.sqlite'))
+            for path in homes:
+                home = (path if args.home else path.parent).expanduser()
+                if (args.home or not home.is_symlink()) and (home / 'factory.sqlite').is_file():
+                    try:
+                        with Store(home) as store:
+                            outbox = None
+                            if discord_cfg.enabled:
+                                if home not in outboxes:
+                                    notifier = DiscordReportNotifier(discord_cfg, state_file=home / 'discord-notifications.json')
+                                    outboxes[home] = DiscordNotificationOutbox(notifier, home)
+                                    if not args.once:
+                                        outboxes[home].start()
+                                outbox = outboxes[home]
+                            collect_pending(store, notifier=outbox)
+                    except (OSError, sqlite3.Error) as exc:
+                        print(dict(home=str(home), error=str(exc)), flush=True)
+            if args.once:
+                # Finish collecting every home before a bounded delivery pass.
+                # Failed or unfinished notifications remain durable for the next invocation.
+                for outbox in outboxes.values():
+                    try:
+                        outbox.process_pending()
+                    except (OSError, sqlite3.Error) as exc:
+                        print(outbox._error(exc), flush=True)
+                return
+            time.sleep(args.interval)
+    finally:
+        for outbox in outboxes.values():
+            outbox.close()
 
 
 if __name__ == '__main__':

@@ -43,6 +43,7 @@ class SourceModel:
     launch_args: tuple[str, ...]
     library_paths: tuple[str, ...]
     sha256: str | None
+    legacy_file_identity: tuple[int, ...] | None = None
 
 
 def native_source_subject(package):
@@ -109,10 +110,14 @@ def _pack(config, entry):
     return files, entrypoint, release.pack_identity(section)['sha256']
 
 
+def _file_identity(stream):
+    info = os.fstat(stream.fileno())
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _fingerprint(path):
     with release.open_payload(path) as stream:
-        info = os.fstat(stream.fileno())
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        return list(_file_identity(stream))
 
 
 def _verification_path(config, model_id):
@@ -203,9 +208,10 @@ def _legacy_model(package, subject, environ):
         with release.open_payload(path) as stream:
             if stream.read(4) != pack_parts.GGUF_MAGIC:
                 raise ValueError('Not a GGUF')
+            identity = _file_identity(stream)
     except (OSError, ValueError) as exc:
         raise SourceModelError('model_unreadable', 'The legacy MiMo GGUF cannot be opened') from exc
-    return SourceModel(subject, path, MIMO_ARGS, ('/usr/local/cuda/lib64',), None)
+    return SourceModel(subject, path, MIMO_ARGS, ('/usr/local/cuda/lib64',), None, legacy_file_identity=identity)
 
 
 def resolve_source_model(package, subject, environ=None):

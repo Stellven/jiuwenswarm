@@ -24,6 +24,10 @@ def _start_mock_discord(behavior: dict | None = None):
                 'body': body,
             }
             state['received'].append(entry)
+            if state.get('entered') is not None:
+                state['entered'].set()
+            if state.get('release') is not None:
+                state['release'].wait(10)
             code = state['statuses'].pop(0) if state['statuses'] else 200
             if entry['content_type'].startswith('multipart/'):
                 message, _ = _parse_multipart(entry['content_type'], body)

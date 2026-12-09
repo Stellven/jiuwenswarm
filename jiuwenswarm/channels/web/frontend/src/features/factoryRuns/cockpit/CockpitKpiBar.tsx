@@ -5,6 +5,7 @@ interface CockpitKpiBarProps {
   snapshot: CockpitSnapshot | null;
   activeStepLabel: string;
   activeGenLabel: string;
+  repoFactoryPct?: number | null;
   onNavigate: (tab: CockpitLoopTab) => void;
 }
 
@@ -12,6 +13,7 @@ export function CockpitKpiBar({
   snapshot,
   activeStepLabel,
   activeGenLabel,
+  repoFactoryPct = null,
   onNavigate,
 }: CockpitKpiBarProps) {
   const ie1h = snapshot?.kpi.ie_per_hour.window_1h.ie_per_hour ?? 0;
@@ -99,8 +101,10 @@ export function CockpitKpiBar({
         </div>
         <div className="ck-kpi-sub">
           {scorecard?.measured_dimension_count
-            ? `${scorecard.measured_dimension_count}/5 metrics measured · Open Live Benchmarking →`
-            : 'Reuses Lab report.json · Open Live Benchmarking →'}
+            ? `${scorecard.measured_dimension_count}/5 Spark${repoFactoryPct !== null ? ` + Repo Factory ${repoFactoryPct.toFixed(0)}%` : ''} · Open Live Benchmarking →`
+            : repoFactoryPct !== null
+              ? `Repo Factory ${repoFactoryPct.toFixed(0)}% live · Open Live Benchmarking →`
+              : 'Reuses Lab report.json · Open Live Benchmarking →'}
         </div>
       </button>
 

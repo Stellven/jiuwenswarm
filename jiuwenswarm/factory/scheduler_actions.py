@@ -1172,9 +1172,12 @@ def poll_cc_requests(store, task_id):
                     _apply_patch(host, task_id, {'reopen': [dict(node_id=node['node_id'], reason='capsule request resolved: ' + how,
                                                                  since=f'{task_id}:plan:{view["rev"] + 1}')]},
                                  view['rev'], 0, operator=True)
+            selection = {k: selected[k] for k in ('cc', 'version', 'release', 'folder', 'capabilities', 'registration')}
+            if image := selected.get('qualification', {}).get('native_runner_image'):
+                selection['native_runner_image'] = image
             row = host_record(host, task_id, CC_RESOLVED_KIND, dict(
                 request_id=request['obs_id'], node_id=request['node_id'], how=how, at=time.time(),
-                selected={k: selected[k] for k in ('cc', 'version', 'release', 'folder', 'capabilities', 'registration')}),
+                selected=selection),
                 by='controller', module=MODULE,
                 limitations='A capsule request was resolved; the node is finalized again before it runs.')
         done.append(row)
