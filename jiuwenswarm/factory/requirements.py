@@ -57,6 +57,10 @@ def objective_text(document):
     return str(objective_info(document).get('request') or '').strip()
 
 
+def _is_source_only(document):
+    return objective_info(document).get('kind') in ('change', 'deliver') and not document.get('measurement')
+
+
 def objective_terms(document):
     """Target sub-module change declarations from ``objective.in_target_terms.changes``."""
     terms = objective_info(document).get('in_target_terms')
@@ -907,7 +911,7 @@ def to_contract(document):
     for ob in obs:
         raw_arms = [arm_id_map.get(str(a), str(a)) for a in (ob.get('arms') or [])]
         matched_arms = [a for a in raw_arms if a in valid_arm_set]
-        applies_to = matched_arms or default_applies or ['candidate']
+        applies_to = matched_arms or default_applies
         checks_out.append({
             'id': str(ob['id']),
             'does': _safe_contract_text(str(ob['statement']), str(ob['id'])),
@@ -963,6 +967,10 @@ def to_contract(document):
         )
         if n_rule and n_rule not in acceptance_rules:
             acceptance_rules.append(n_rule)
+
+    subject_raw = (document.get('subject') or {}) if isinstance(document, dict) else {}
+    has_model = isinstance(subject_raw.get('model'), dict) and bool(subject_raw['model'].get('name'))
+    source_only = _is_source_only(document)
 
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
@@ -1031,6 +1039,15 @@ def to_contract(document):
                     entry_in['repo_path'] = r['repo_path']
                 pinned_inputs[r['id']] = entry_in
 
+    subject_out: dict = {
+        'engine': engine_fields or {'name': 'llama.cpp'},
+    }
+    if has_model:
+        subject_out['model'] = {
+            'name': _safe_contract_text(model['name'], 'target-model'),
+            'files': [{'name': safe_file, 'size': 0, 'sha256': None}],
+        }
+
     contract = {
         'schema': contract_v2.SCHEMA_ID,
         'contract_id': cid,
@@ -1045,30 +1062,10 @@ def to_contract(document):
             'profile': target['profile'],
             'requires': safe_target_requires,
         },
-        'subject': {
-            'engine': engine_fields or {'name': 'llama.cpp'},
-            'model': {
-                'name': _safe_contract_text(model['name'], 'target-model'),
-                'files': [{'name': safe_file, 'size': 0, 'sha256': None}],
-            },
-        },
-        'workload': {
-            'tool': 'bench',
-            'argv': [],
-            'requests': [{'id': 'workload_main', 'params': {'definition': workload_def[:400]}}],
-        },
+        'subject': subject_out,
         'arms': arms_out,
-        'measurement': {
-            'primary': primary,
-            'metrics': metrics_out,
-            'protocol': {
-                'repeats': 1,
-                'order': 'ABBA' if len(arms_out) >= 2 else 'sequential',
-                'notes': _safe_contract_text('; '.join(str(x) for x in meas['held_equal'][:3]), 'Projected from intent.contract/2 measurement.'),
-            },
-        },
         'correctness': {
-            'equivalence': 'approximate',
+            'equivalence': 'not_required' if source_only else 'approximate',
             'checks': checks_out,
         },
         'acceptance': {'rules': acceptance_rules},
@@ -1081,10 +1078,27 @@ def to_contract(document):
         },
         'extensions': extensions,
     }
+    if source_only:
+        contract['scope']['source_only'] = True
+    else:
+        contract['workload'] = {
+            'tool': 'bench',
+            'argv': [],
+            'requests': [{'id': 'workload_main', 'params': {'definition': workload_def[:400]}}],
+        }
+        contract['measurement'] = {
+            'primary': primary,
+            'metrics': metrics_out,
+            'protocol': {
+                'repeats': 1,
+                'order': 'ABBA' if len(arms_out) >= 2 else 'sequential',
+                'notes': _safe_contract_text('; '.join(str(x) for x in meas['held_equal'][:3]), 'Projected from intent.contract/2 measurement.'),
+            },
+        }
+        if ref_arm_id:
+            contract['correctness']['reference'] = {'arm': ref_arm_id}
     if pinned_inputs:
         contract['inputs'] = pinned_inputs
-    if ref_arm_id:
-        contract['correctness']['reference'] = {'arm': ref_arm_id}
     mem_gb = _safe_memory_gb(target.get('memory_gb'))
     if mem_gb:
         contract['limits'] = {
@@ -1101,9 +1115,9 @@ def contract_of(document):
 
 def contract_ids(contract):
     """``{arms, built_arms, checks, metrics}`` for an explicit ``factory.contract/2`` document."""
-    arms = {arm['id']: arm['role'] for arm in contract['arms']}
-    checks = {check['id']: check['does'] for check in contract['correctness']['checks']}
-    metrics = list(contract['measurement']['metrics'])
+    arms = {arm['id']: arm['role'] for arm in (contract.get('arms') or [])}
+    checks = {check['id']: check['does'] for check in ((contract.get('correctness') or {}).get('checks') or [])}
+    metrics = list(((contract.get('measurement') or {}).get('metrics') or {}))
     return {
         'arms': arms,
         'built_arms': [aid for aid, role in arms.items() if role != 'baseline' and role != 'reference'],
@@ -1174,13 +1188,22 @@ def problems(document):
             found.append(f'measurement/arms/{aid}: duplicate arm id')
         seen_arms.add(aid)
 
-    tinfo = target_info(document)
-    if tinfo['profile'] not in targets.PROFILES:
-        supported = ', '.join(sorted(targets.PROFILES))
-        found.append(
-            f"subject/machine: unsupported target hardware profile {tinfo['profile']!r} "
-            f"(derived from {tinfo['name']!r}); supported factory profiles are [{supported}]"
-        )
+    if not _is_source_only(document):
+        if not document.get('measurement'):
+            found.append('(top): measurement is required when objective.kind is not a source-only change/deliver')
+        subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
+        if not isinstance(subject.get('model'), dict):
+            found.append('subject: model is required when hardware measurement is requested')
+        if not isinstance(subject.get('machine'), dict):
+            found.append('subject: machine is required when hardware measurement is requested')
+        else:
+            tinfo = target_info(document)
+            if tinfo['profile'] not in targets.PROFILES:
+                supported = ', '.join(sorted(targets.PROFILES))
+                found.append(
+                    f"subject/machine: unsupported target hardware profile {tinfo['profile']!r} "
+                    f"(derived from {tinfo['name']!r}); supported factory profiles are [{supported}]"
+                )
 
     return found
 
