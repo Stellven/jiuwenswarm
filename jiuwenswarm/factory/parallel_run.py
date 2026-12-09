@@ -274,7 +274,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
     last_node_starts = _last_node_starts(c.home, task_id)
     stuck = state.setdefault('parallel_stuck', {})
     merge_failed = state.setdefault('merge_failed', {})
-    inflight = {}  # ('node'|'finalize'|'revise'|'task', node) -> asyncio.Task
+    inflight = {}  # ('node'|'direct'|'finalize'|'revise'|'task', node) -> asyncio.Task
+    direct_dispatches = {}
+    direct_fallbacks = {}
     hold = holds(task, worktrees)  # resources a node holds from its start until it is done (the proven model)
     runner = c.scheduler
 
@@ -382,12 +384,28 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         state['idle_turns'] = state.get('idle_turns', 0) + 1 if state['missing_decision'] and not started else 0
         c._save(task_id, state)
 
+    def run_direct(node):
+        from .scheduler_direct import execute_direct_node
+        from .store import Store
+
+        with Store(host.home) as worker_store:
+            return execute_direct_node(worker_store, task_id, node)
+
     async def drain(timeout):
         done, _ = await asyncio.wait(set(inflight.values()), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         for key, running in list(inflight.items()):
             if running in done:
                 del inflight[key]
-                running.result()  # a controller bug surfaces, as in the serial loop
+                result = running.result()  # a controller bug surfaces, as in the serial loop
+                kind, node_id = key
+                if kind == 'direct':
+                    dispatch = direct_dispatches.pop(node_id)
+                    if result:
+                        state['idle_turns'] = 0
+                        _event(c, task_id, event='node.direct', node=node_id, mode=result.get('mode'))
+                        c._save(task_id, state)
+                    else:
+                        direct_fallbacks[node_id] = dispatch
 
     managed = set()
 
@@ -417,8 +435,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         return c._finish(task_id, state, outcome)
 
     async def cancel_all():
-        for running in inflight.values():
-            running.cancel()
+        for (kind, _), running in inflight.items():
+            if kind != 'direct':
+                running.cancel()  # Direct writes finish before we release controller ownership.
         await asyncio.gather(*inflight.values(), return_exceptions=True)
         inflight.clear()
 
@@ -509,11 +528,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     busy.add(key)
             task_jobs = any(a['state'] in ACTIVE and not (a.get('request') or {}).get('node_id')
                             for a in c._snapshot(task_id)['attempts'])
-            workers = sum(kind == 'node' for kind, _ in inflight)
+            workers = sum(kind in {'node', 'direct'} for kind, _ in inflight)
             # A node holds its resources while its turn runs, while it is running between turns and while it has
             # jobs in flight (a build outlives the turn that started it).
             graph_nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
-            occupied = {node for kind, node in inflight if kind == 'node'} | {
+            occupied = {node for kind, node in inflight if kind in {'node', 'direct'}} | {
                 key for key, n in graph_nodes.items()
                 if n.get('state') == 'running' or node_attempts_active(host, task_id, key, ACTIVE)}
             held = {r: key for key in occupied if key in graph_nodes for r in hold(graph_nodes[key])}
@@ -522,7 +541,6 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             pending_lab = pending_reports(host, task_id, work['runnable'])
             blocked = {}
             graph_rows = list(graph_nodes.values())
-            direct_progress = False
             for item in _oldest_ready_first(work['runnable'], last_node_starts):
                 key = item['node_id']
                 info = nodes.get(key, {})
@@ -547,25 +565,17 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 elif any(held.get(r, key) != key for r in hold(graph_nodes.get(key, item))):
                     continue  # another running node holds its checkout or the builder; it waits for it
                 else:
-                    from .scheduler_direct import execute_direct_node
-                    from .store import Store as _WorkerStore
-                    def _run_direct(home_dir, tid, gnode):
-                        with _WorkerStore(home_dir) as worker_store:
-                            return execute_direct_node(worker_store, tid, gnode)
-                    direct = await asyncio.to_thread(_run_direct, host.home, task_id, graph_nodes[key])
-                    if direct:
-                        state['idle_turns'] = 0
-                        _event(c, task_id, event='node.direct', node=key, mode=direct.get('mode'))
-                        c._save(task_id, state)
-                        direct_progress = True
-                        break
                     workers += 1
-                    held.update({r: key for r in hold(graph_nodes.get(key, item))})
-                    remaining['turns'] -= 1
-                    inflight[('node', key)] = asyncio.create_task(node_turn(item, remaining['wall_clock_s'], handoff))
+                    held.update({r: key for r in hold(graph_nodes[key])})
                     busy.add(key)
-            if direct_progress:
-                continue  # A direct step changed durable state. Recompute readiness before dispatch.
+                    dispatch = (item['final_contract'], item.get('generation'))
+                    if graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch:
+                        direct_dispatches[key] = dispatch
+                        inflight['direct', key] = asyncio.create_task(asyncio.to_thread(run_direct, graph_nodes[key]))
+                        continue
+                    direct_fallbacks.pop(key, None)
+                    remaining['turns'] -= 1
+                    inflight['node', key] = asyncio.create_task(node_turn(item, remaining['wall_clock_s'], handoff))
             if stuck or blocked:
                 manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
                               **{k: ('stuck', v) for k, v in stuck.items()}})
