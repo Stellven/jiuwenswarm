@@ -242,7 +242,10 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
                     metrics[str(cname)] = item['value']
 
     candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target'}
-    safe_unified_terms = {'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time'}
+    safe_unified_terms = {
+        'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time',
+        'p99_tail_latency', 'bit_exact_parity',
+    }
     for row in report_body.get('results') or []:
         if not isinstance(row, dict):
             continue
@@ -630,6 +633,8 @@ class LabBridgeAdapter:
         manager_url: str | None = None,
         token: str | None = None,
         token_file: str | Path | None = None,
+        rsi_token: str | None = None,
+        rsi_token_file: str | Path | None = None,
         mailbox_dir: str | Path | None = None,
         custody_export_root: str | Path | None = None,
         timeout: float = 4.0,
@@ -637,6 +642,8 @@ class LabBridgeAdapter:
         self._explicit_url = manager_url
         self._explicit_token = token
         self._explicit_token_file = Path(token_file).expanduser() if token_file else None
+        self._explicit_rsi_token = rsi_token
+        self._explicit_rsi_token_file = Path(rsi_token_file).expanduser() if rsi_token_file else None
         self._explicit_mailbox_dir = Path(mailbox_dir).expanduser() if mailbox_dir else None
         self._custody_root = Path(custody_export_root).expanduser().resolve() if custody_export_root else None
         self.timeout = float(timeout)
@@ -661,6 +668,19 @@ class LabBridgeAdapter:
         except OSError:
             return None
 
+    def _resolved_rsi_token(self) -> str | None:
+        if self._explicit_rsi_token is not None:
+            return self._explicit_rsi_token.strip() or None
+        tok_file = self._explicit_rsi_token_file
+        if tok_file is None:
+            env_file = (os.environ.get('FACTORY_LAB_RSI_TOKEN_FILE') or '').strip()
+            if env_file:
+                tok_file = Path(env_file).expanduser()
+        try:
+            return lab_http.read_token(path=tok_file, env='FACTORY_LAB_RSI_TOKEN')
+        except OSError:
+            return None
+
     def _resolved_mailbox_dir(self) -> Path | None:
         if self._explicit_mailbox_dir is not None:
             return self._explicit_mailbox_dir
@@ -675,8 +695,8 @@ class LabBridgeAdapter:
         return (home_path() / 'cockpit-custody').resolve()
 
     def secrets(self) -> tuple[str, ...]:
-        tok = self._resolved_token()
-        return (tok,) if tok else ()
+        out = [tok for tok in (self._resolved_token(), self._resolved_rsi_token()) if tok]
+        return tuple(out)
 
     def _remote_headers(self) -> dict[str, str]:
         tok = self._resolved_token()
@@ -779,6 +799,16 @@ class LabBridgeAdapter:
             if isinstance(qtext, str) and qtext.strip():
                 latest_diag_question = qtext.strip()
 
+        advisory_messages = lab_mailbox.diagnosis_advisories(thread)
+        advisories = [
+            {
+                'id': m.get('id'),
+                'at': m.get('at'),
+                **(m.get('body') if isinstance(m.get('body'), dict) else {}),
+            }
+            for m in advisory_messages
+        ]
+
         return {
             'request_id': req_id,
             'task_id': origin.get('task_id'),
@@ -801,6 +831,8 @@ class LabBridgeAdapter:
             'diagnosis_count': len(diag_messages),
             'diagnosis_ids': diagnosis_ids,
             'latest_diagnosis_question': latest_diag_question,
+            'advisory_count': len(advisories),
+            'advisories': advisories,
             'outcome': str(outcome) if outcome else None,
             'verdict': verdict,
             'valid': None,
@@ -985,7 +1017,10 @@ class LabBridgeAdapter:
                 meas_by_req.setdefault(rid, []).append(row)
 
         candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target', ''}
-        safe_unified_terms = {'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time'}
+        safe_unified_terms = {
+            'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time',
+            'p99_tail_latency', 'bit_exact_parity',
+        }
         for item in items:
             rid = item['request_id']
             if mrun := runs_by_req.get(rid):
@@ -1324,6 +1359,92 @@ class LabBridgeAdapter:
             'report': report_body,
             'report_markdown': report_markdown,
         }
+
+    def submit_gateway_experiment(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch an autonomous Lab experiment via N-Spark Lab Loop Manager ``POST /v1/experiments``."""
+        url = self._resolved_url()
+        if not url:
+            raise BridgeHttpError(503, 'Lab Loop Manager URL (:19220) is not configured')
+        if not isinstance(payload, dict):
+            raise ValueError('Experiment payload must be a JSON object')
+        status, resp = _http_json(
+            url, 'POST', '/v1/experiments',
+            headers=self._remote_headers(), body=payload, timeout=self.timeout,
+        )
+        if status >= 400:
+            msg = resp.get('error') if isinstance(resp, dict) else f'Lab gateway /v1/experiments failed ({status})'
+            raise BridgeHttpError(status, str(msg), payload=resp if isinstance(resp, dict) else None)
+        return resp if isinstance(resp, dict) else {'response': resp}
+
+    def retry_gateway_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Trigger a Lab Loop Manager retry via ``POST /v1/retries``."""
+        url = self._resolved_url()
+        if not url:
+            raise BridgeHttpError(503, 'Lab Loop Manager URL (:19220) is not configured')
+        if not isinstance(payload, dict):
+            raise ValueError('Retry payload must be a JSON object')
+        status, resp = _http_json(
+            url, 'POST', '/v1/retries',
+            headers=self._remote_headers(), body=payload, timeout=self.timeout,
+        )
+        if status >= 400:
+            msg = resp.get('error') if isinstance(resp, dict) else f'Lab gateway /v1/retries failed ({status})'
+            raise BridgeHttpError(status, str(msg), payload=resp if isinstance(resp, dict) else None)
+        return resp if isinstance(resp, dict) else {'response': resp}
+
+    def post_diagnosis_advisory(
+        self,
+        req_id: str,
+        *,
+        diagnosis_key: str,
+        report_sha256: str,
+        advisory: str,
+        proposed_fix: str | None = None,
+        confidence: Any = None,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Post a scoped, non-state-mutating RSI ``diagnosis_advisory`` onto a reported Lab thread."""
+        if not SAFE_REF_ID.fullmatch(req_id or '') or '..' in req_id or '/' in req_id or '\\' in req_id:
+            raise ValueError('Invalid Lab request ID')
+        advisory_body: dict[str, Any] = {
+            'diagnosis_key': diagnosis_key,
+            'report_sha256': report_sha256,
+            'advisory': advisory,
+        }
+        if proposed_fix is not None:
+            advisory_body['proposed_fix'] = proposed_fix
+        if confidence is not None:
+            advisory_body['confidence'] = confidence
+        if run_id is not None:
+            advisory_body['run_id'] = run_id
+
+        url = self._resolved_url()
+        if url:
+            rsi_tok = self._resolved_rsi_token()
+            if not rsi_tok:
+                raise BridgeHttpError(
+                    503,
+                    'FACTORY_LAB_RSI_TOKEN is required to post a scoped diagnosis_advisory over Lab HTTP',
+                )
+            status, resp = _http_json(
+                url,
+                'POST',
+                f'/v1/requests/{req_id}/messages',
+                headers={'Authorization': f'Bearer {rsi_tok}'},
+                body={'sender': 'rsi', 'type': 'diagnosis_advisory', 'body': advisory_body, 'files': []},
+                timeout=self.timeout,
+            )
+            if status >= 400:
+                msg = resp.get('error') if isinstance(resp, dict) else f'Lab diagnosis_advisory failed ({status})'
+                raise BridgeHttpError(status, str(msg), payload=resp if isinstance(resp, dict) else None)
+            return {'source': 'lab_http', 'message': resp}
+
+        mb_dir = self._resolved_mailbox_dir()
+        if mb_dir is not None and mb_dir.is_dir():
+            msg = lab_mailbox.Mailbox(mb_dir).post(req_id, 'rsi', 'diagnosis_advisory', advisory_body, [])
+            return {'source': 'local_mailbox', 'message': msg}
+
+        raise BridgeHttpError(503, 'No Lab HTTP endpoint or local mailbox directory is configured')
 
     def export_custody(
         self,

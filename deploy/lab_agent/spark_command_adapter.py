@@ -701,6 +701,9 @@ def main() -> int:
         "prefill_tokens_per_second": "tokens/s",
         "prefill_rate": "tokens/s",
         "ttft_ms": "ms",
+        "client_ttft_ms": "ms",
+        "p99_tail_latency_ms": "ms",
+        "bit_exact_parity": "ratio",
         "peak_memory": "bytes",
     }
     peak_boundary = exec_meta.get("peak_memory_boundary") or live_data.get("peak_memory_boundary") or "container_cgroup_memory_peak"
@@ -757,6 +760,27 @@ def main() -> int:
             "boundary": ttft_boundary,
             "memory_pool": None,
         },
+        "client_ttft_ms": {
+            "unified_term": "ttft",
+            "unit": "ms",
+            "timing_source": "client_stream_first_token",
+            "boundary": "client_request_to_first_token",
+            "memory_pool": None,
+        },
+        "p99_tail_latency_ms": {
+            "unified_term": "p99_tail_latency",
+            "unit": "ms",
+            "timing_source": ttft_source or "client_stream_first_token",
+            "boundary": "cold_req_1_tail",
+            "memory_pool": None,
+        },
+        "bit_exact_parity": {
+            "unified_term": "bit_exact_parity",
+            "unit": "ratio",
+            "timing_source": "deterministic_greedy_parity",
+            "boundary": "greedy_flags_off",
+            "memory_pool": None,
+        },
         "peak_memory": {
             "unified_term": "peak_memory",
             "unit": "bytes",
@@ -784,7 +808,12 @@ def main() -> int:
                     "verdict": check_verdict,
                 })
         for metric in test.get("measure", []):
-            samples = live_data.get(metric) or (live_data.get("decode_tokens_per_second") if metric == "decode_rate" else [])
+            if metric == "decode_rate":
+                samples = live_data.get(metric) or live_data.get("decode_tokens_per_second") or []
+            elif metric in ("client_ttft_ms", "p99_tail_latency_ms"):
+                samples = live_data.get(metric) or live_data.get("ttft_ms") or []
+            else:
+                samples = live_data.get(metric) or []
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
             sem = measurement_semantics.get(metric) or {}
@@ -821,8 +850,17 @@ def main() -> int:
                             "report_pointer": f"/body/not_run/{nr_idx}",
                         })
                 continue
-            aggregation = "max" if metric == "peak_memory" else ("single" if len(samples) == 1 else "median")
-            val = int(max(samples)) if metric == "peak_memory" else round(float(statistics.median(samples)), 4)
+            if metric == "peak_memory":
+                aggregation = "max"
+                val = int(max(samples))
+            elif metric == "p99_tail_latency_ms":
+                aggregation = "p99"
+                ordered_samples = sorted(float(x) for x in samples)
+                p99_idx = max(0, min(len(ordered_samples) - 1, int(round(0.99 * (len(ordered_samples) - 1)))))
+                val = round(ordered_samples[p99_idx], 4)
+            else:
+                aggregation = "single" if len(samples) == 1 else "median"
+                val = round(float(statistics.median(samples)), 4)
             for arm in arms:
                 for req_id in requests:
                     row = {

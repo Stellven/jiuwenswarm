@@ -216,7 +216,11 @@ export function FactoryOverviewPanel({
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             <span className="ck-pill ck-pill-l1">deliver → Scheduler → Lab Manager</span>
             <span className="ck-pill ck-pill-bench" title="Slot 1: factory.multi_delivery_feed">
-              Multi-Delivery Fan-out: {(snapshot?.kpi.ie_per_hour.multi_delivery_runs ?? 0) > 0 ? 'LIVE' : 'READY FOR PR (Slot 1)'}
+              Multi-Delivery Fan-out:{' '}
+              {(snapshot?.slots.find((s) => s.id === 'factory.multi_delivery_feed')?.status === 'live' ||
+                (snapshot?.kpi.ie_per_hour.multi_delivery_runs ?? 0) > 0)
+                ? `LIVE (Slot 1 · ${snapshot?.kpi.ie_per_hour.multi_delivery_runs ?? 0} multi-runs)`
+                : 'READY FOR PR (Slot 1)'}
             </span>
           </div>
         </div>

@@ -331,6 +331,20 @@ SHARED_VOCABULARY = {
         "default_boundary": "container_cgroup_memory_peak",
         "default_memory_pool": None,
     },
+    "p99_tail_latency_ms": {
+        "unified_term": "p99_tail_latency",
+        "default_unit": "ms",
+        "default_timing_source": "client_stream_first_token",
+        "default_boundary": "cold_req_1_tail",
+        "default_memory_pool": None,
+    },
+    "bit_exact_parity": {
+        "unified_term": "bit_exact_parity",
+        "default_unit": "ratio",
+        "default_timing_source": "deterministic_greedy_parity",
+        "default_boundary": "greedy_flags_off",
+        "default_memory_pool": None,
+    },
 }
 
 
@@ -591,7 +605,11 @@ class MeasurementIndex:
                 timing_source = sem.get("timing_source") or vocab.get("default_timing_source")
                 boundary = sem.get("boundary") or vocab.get("default_boundary")
                 sample_count = len(samples_list) if samples_list is not None else 1
-                aggregation = row.get("statistic") or ("max" if orig_metric == "peak_memory" else ("single" if sample_count == 1 else "median"))
+                aggregation = row.get("statistic") or (
+                    "max" if orig_metric == "peak_memory"
+                    else ("p99" if orig_metric == "p99_tail_latency_ms"
+                          else ("single" if sample_count == 1 else "median"))
+                )
 
             req_tag = row.get("request") or ""
             workload = f"{workload_tool}:{req_tag}" if workload_tool and req_tag else (req_tag or workload_tool or None)
@@ -1744,9 +1762,33 @@ def make_handler(manager: NSparkLabManager):
                 return
             request_id = m.group("id")
             what = m.group("what")
-            if role == "rsi" and not (method == "GET" and what == "diagnoses"):
-                self._send_json(403, {"error": "The RSI token may only read report-linked diagnosis requests"})
-                return
+            if role == "rsi":
+                if method == "POST" and what == "messages":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length <= 0 or length > 65536:
+                        self._send_json(400, {"error": "Invalid diagnosis_advisory payload size"})
+                        return
+                    raw = self.rfile.read(length)
+                    try:
+                        payload = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        self._send_json(400, {"error": "Expected a JSON object"})
+                        return
+                    if (not isinstance(payload, dict)
+                            or payload.get("sender", "rsi") != "rsi"
+                            or payload.get("type") != "diagnosis_advisory"
+                            or payload.get("files")):
+                        self._send_json(403, {"error": "The RSI token may only read diagnosis requests or post diagnosis_advisory messages"})
+                        return
+                    tid = manager.resolve_request_target(request_id, "rsi")
+                    if not tid:
+                        self._send_json(404, {"error": f"Unknown request {request_id}"})
+                        return
+                    self._proxy_stream(tid, "rsi", method, path_and_query, preloaded_body=raw)
+                    return
+                if not (method == "GET" and what == "diagnoses"):
+                    self._send_json(403, {"error": "The RSI token may only read report-linked diagnosis requests or post diagnosis_advisory messages"})
+                    return
 
             if method == "PUT" and what == "package":
                 length = int(self.headers.get("Content-Length") or 0)

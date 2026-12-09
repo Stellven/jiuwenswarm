@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import (
     BridgeHttpError,
     CockpitAggregator,
@@ -161,6 +162,13 @@ class FactoryCockpitService:
             return public_cockpit_value(res, extra_secrets=self._secrets())
         except SlotNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
+        except BridgeHttpError as exc:
+            detail = exc.payload if isinstance(exc.payload, dict) else {
+                'error': public_cockpit_value(exc.message, extra_secrets=self._secrets()),
+            }
+            raise HTTPException(exc.status_code, public_cockpit_value(detail, extra_secrets=self._secrets())) from None
+        except (ValueError, lab_mailbox.MailboxError) as exc:
+            raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
 
 def attach_cockpit_routes(

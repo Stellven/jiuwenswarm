@@ -82,6 +82,63 @@ def test_disappearing_model_reports_configuration_failure_without_running_checks
                               lab={"name": "lab", "kind": "command"}, files=[]), "lab-report-1.schema.json") == []
 
 
+def test_p99_tail_latency_and_bit_exact_parity_honest_null_and_real_p99(tmp_path, monkeypatch):
+    """Issue #173: spark_command_adapter computes real nearest-rank P99 and leaves uncollected parity honestly null."""
+    for key in ("FACTORY_LAB_MIMO_MODEL", "FACTORY_LAB_MODELS_MANIFEST", "FACTORY_LAB_RELEASE",
+                "FACTORY_LAB_PROFILE", "FACTORY_LAB_RECIPES"):
+        monkeypatch.delenv(key, raising=False)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setenv("FACTORY_LAB_MIMO_MODEL", str(model))
+
+    document = {
+        "contract": {"document": {"target": {"profile": "cpu-local"}}},
+        "lab_task": {
+            "arms": {"candidate": {"subject": "mimo"}},
+            "tests": [
+                {"id": "smoke", "arms": ["candidate"], "check": "smoke"},
+                {
+                    "id": "roofline",
+                    "arms": ["candidate"],
+                    "measure": ["p99_tail_latency_ms", "bit_exact_parity"],
+                },
+            ],
+        },
+    }
+    pkg_path = tmp_path / "package.json"
+    pkg_path.write_text(json.dumps(document))
+    payloads = tmp_path / "payloads.json"
+    payloads.write_text("{}")
+    output = tmp_path / "out"
+
+    monkeypatch.setattr(sys, "argv", [str(adapter.__file__), str(pkg_path), str(output), str(payloads)])
+    monkeypatch.setattr(adapter, "gpu_telemetry", lambda: {})
+    monkeypatch.setattr(
+        adapter,
+        "run_local_llama_server",
+        lambda *_a, **_kw: {
+            "decode_tokens_per_second": [120.0, 122.0],
+            "prefill_tokens_per_second": [900.0, 910.0],
+            "ttft_ms": [12.0, 14.0, 15.0, 16.0, 22.0],
+            "ttft_sources": ["server_timings.prompt_ms"] * 5,
+            "completions": [{"content": "ok"}],
+        },
+    )
+    assert adapter.main() == 0
+    measurement = json.loads((output / "files/measurement-record.json").read_text())
+    by_metric = {row["original_metric"]: row for row in measurement["measurements"]}
+
+    assert by_metric["p99_tail_latency_ms"]["measurement_status"] == "measured"
+    assert by_metric["p99_tail_latency_ms"]["aggregation"] == "p99"
+    assert by_metric["p99_tail_latency_ms"]["unified_metric"] == "p99_tail_latency"
+    assert by_metric["p99_tail_latency_ms"]["value"] == 22.0
+
+    # bit_exact_parity was not emitted in live_data -> MUST remain honestly missing & null (never 0)
+    assert by_metric["bit_exact_parity"]["measurement_status"] == "missing"
+    assert by_metric["bit_exact_parity"]["value"] is None
+    assert by_metric["bit_exact_parity"]["unified_metric"] == "bit_exact_parity"
+
+
 @pytest.mark.parametrize("route", ["ifbench", "oci", "default"])
 def test_preflight_leaves_other_routes_alone(source_package, monkeypatch, capsys, route):
     document, package_path = source_package

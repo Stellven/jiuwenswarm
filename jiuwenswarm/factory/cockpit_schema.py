@@ -357,13 +357,17 @@ def build_connections(
         },
         {
             'id': 'rsi_diagnosis_reply_to_lab',
-            'kind': 'dashed',
+            'kind': (
+                'solid'
+                if (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status') == CapabilityStatus.LIVE.value
+                else 'dashed'
+            ),
             'from_loop': 'rsi',
             'to_loop': 'lab',
             'label': 'RSI Diagnosis Advisory -> Lab Thread',
             'slot_id': 'rsi.diagnosis_reply_to_lab',
             'status': (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status', CapabilityStatus.PLANNED_SLOT.value),
-            'count': 0,
+            'count': sum(int(r.get('advisory_count') or 0) for r in lab_requests),
         },
     ]
 
@@ -591,9 +595,11 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
             metrics,
             (
                 'candidate:p99_tail_latency_ms',
+                'candidate:p99_tail_latency',
                 'candidate:p99_latency_ms',
                 'candidate:p99_ms',
                 'p99_tail_latency_ms',
+                'p99_tail_latency',
                 'p99_latency_ms',
                 'p99_ms',
                 'client_p99_ms',
@@ -871,10 +877,14 @@ def build_backend_seams(
             'id': 'factory.multi_delivery_feed',
             'loop': 'factory',
             'title': 'Multi-Delivery Fan-out (C1..Ck -> deliver_1..k)',
-            'endpoint': 'cockpit_slots::factory.multi_delivery_feed',
-            'status': _slot_status('factory.multi_delivery_feed', CapabilityStatus.READY_FOR_PR.value),
+            'endpoint': 'POST /api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
+            'status': _slot_status('factory.multi_delivery_feed', CapabilityStatus.LIVE.value),
             'wired': _slot_status('factory.multi_delivery_feed', '') == CapabilityStatus.LIVE.value,
-            'note': 'Cockpit IE/h aggregator already counts >=2 deliveries/run; awaiting upstream Planner fan-out emission.',
+            'note': (
+                'Live Multi-Delivery IE/h feed wired to Planner/Scheduler deliveries and per-run fan-out counter.'
+                if _slot_status('factory.multi_delivery_feed', '') == CapabilityStatus.LIVE.value
+                else 'Cockpit IE/h aggregator already counts >=2 deliveries/run; awaiting upstream Planner fan-out emission.'
+            ),
         },
         {
             'id': 'lab.mailbox_and_custody',
@@ -950,10 +960,14 @@ def build_backend_seams(
             'id': 'rsi.diagnosis_reply_to_lab',
             'loop': 'rsi',
             'title': 'RSI Diagnosis Advisory -> Lab Thread Reply',
-            'endpoint': 'cockpit_slots::rsi.diagnosis_reply_to_lab',
-            'status': _slot_status('rsi.diagnosis_reply_to_lab', CapabilityStatus.PLANNED_SLOT.value),
+            'endpoint': 'POST /v1/requests/<id>/messages (role=rsi, type=diagnosis_advisory)',
+            'status': _slot_status('rsi.diagnosis_reply_to_lab', CapabilityStatus.LIVE.value),
             'wired': _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value,
-            'note': 'RSI Lab token is currently GET-only (/diagnoses); awaits scoped advisory POST role on Lab Manager.',
+            'note': (
+                'Scoped non-state-mutating diagnosis_advisory enabled for role=rsi in lab_mailbox.py, lab_http.py, and :19220 gateway.'
+                if _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value
+                else 'RSI Lab token is currently GET-only (/diagnoses); awaits scoped advisory POST role on Lab Manager.'
+            ),
         },
     ]
 
