@@ -525,9 +525,58 @@ class Mailbox:
 
     # ---- release blobs (authorized per request) ----------------------------------------------
     def release_blobs(self, request_id):
-        """Descriptors of the blobs the request's release names, by digest (empty without a release)."""
+        """Descriptors of the blobs the request's release (or v2 package) names, by digest."""
+        package = self.package(request_id)
+        if package.get('schema') == 'factory.lab-package/2':
+            found = {}
+            ce = package.get('compiled_engine') or {}
+            for key, role, name in (
+                ('archive', 'engine-archive', 'compiled-engine.tar'),
+                ('builder_receipt', 'builder-receipt', 'builder-receipt.json'),
+            ):
+                desc = ce.get(key)
+                if isinstance(desc, dict) and isinstance(desc.get('sha256'), str) and SHA256.fullmatch(desc['sha256']):
+                    sz = desc.get('size')
+                    if type(sz) is int and sz > 0:
+                        found[desc['sha256']] = dict(name=name, sha256=desc['sha256'], size=sz, role=role)
+            model = (package.get('lab_task') or {}).get('model') or {}
+            pm_sha = model.get('pack_manifest_sha256')
+            pm_size = model.get('pack_manifest_size')
+            if isinstance(pm_sha, str) and SHA256.fullmatch(pm_sha) and type(pm_size) is int and pm_size > 0:
+                found[pm_sha] = dict(name='pack-manifest.json', sha256=pm_sha, size=pm_size, role='pack-manifest')
+                if self.blobs.has(pm_sha, pm_size):
+                    try:
+                        pm_doc = json.loads(self.blobs.path(pm_sha).read_bytes().decode('utf-8'))
+                    except Exception:
+                        pm_doc = {}
+                    if isinstance(pm_doc, dict) and (pm_doc.get('format') or pm_doc.get('schema')) == 'factory.pack-manifest/1':
+                        for entry in pm_doc.get('files') or pm_doc.get('members') or []:
+                            if (isinstance(entry, dict) and isinstance(entry.get('sha256'), str)
+                                    and SHA256.fullmatch(entry['sha256'])):
+                                f_size = entry.get('bytes') if type(entry.get('bytes')) is int else entry.get('size')
+                                if type(f_size) is int and f_size >= 0:
+                                    found.setdefault(entry['sha256'], dict(
+                                        name=str(entry.get('name') or entry['sha256'][:16]),
+                                        sha256=entry['sha256'],
+                                        size=f_size,
+                                        role='pack',
+                                    ))
+                                for part in entry.get('parts') or []:
+                                    if (isinstance(part, dict) and isinstance(part.get('sha256'), str)
+                                            and SHA256.fullmatch(part['sha256']) and type(part.get('size')) is int):
+                                        found.setdefault(part['sha256'], dict(
+                                            name=f"{entry.get('name', entry['sha256'][:16])}.{part.get('role', 'part')}",
+                                            sha256=part['sha256'],
+                                            size=part['size'],
+                                            role='pack-part',
+                                        ))
+            if isinstance(package.get('release'), dict):
+                from .release import blobs
+                for row in blobs(package['release']['document'], parts=True):
+                    found.setdefault(row['sha256'], row)
+            return found
+
         if request_id not in self._release_blobs:
-            package = self.package(request_id)
             found = {}
             if isinstance(package.get('release'), dict):
                 from .release import blobs

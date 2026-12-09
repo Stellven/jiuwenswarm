@@ -14,17 +14,21 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tarfile
 import threading
 from typing import Any
 
-from .blobstore import hash_file
+from .blobstore import BlobStore, hash_file
 from .lab_build import SPARK_RUNTIME, load_recipes
 from .lab_mailbox import canonical, request_id_for, request_published
+from . import release as release_mod
+from . import targets as targets_mod
 
 DELIVERY_SCHEMA = "factory.lab-source-delivery/1"
 TARGET_BUNDLE_SCHEMA = "factory.lab-target-bundle/1"
@@ -537,7 +541,9 @@ class SourceDeliveryPipeline:
             existing_req_id = self._key_to_req.get(composite_key)
             if existing_req_id is not None:
                 existing = self._deliveries[existing_req_id]
-                if existing["payload_sha256"] != payload_sha256:
+                if existing["payload_sha256"] != payload_sha256 or (
+                    handoff.get("request_id") and str(handoff["request_id"]) != existing_req_id
+                ):
                     raise DeliveryConflictError(
                         f"Delivery key {delivery_key!r} for task {task_id!r} already bound to a different payload",
                         details={
@@ -880,13 +886,17 @@ class SourceDeliveryPipeline:
         rec = self.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown delivery request {request_id!r}")
+        asm = rec.get("assembly_receipt") or {}
         runtime_receipt = {
             "schema": "factory.lab-runtime-receipt/1",
             "request_id": request_id,
+            "agent_request_id": rec.get("agent_request_id") or asm.get("agent_request_id"),
             "task_id": rec["task_id"],
             "run_id": rec.get("run_id"),
             "candidate_id": rec.get("candidate_id"),
-            "build_image_digest": (rec.get("build_receipt") or {}).get("image_digest"),
+            "engine_id": rec.get("engine_id"),
+            "build_image_digest": (rec.get("build_receipt") or {}).get("image_digest") or asm.get("image_digest"),
+            "release_digest": asm.get("release_digest"),
             "report_sha256": report_sha256,
             "outcome": outcome,
             "valid": bool(valid),
@@ -921,7 +931,11 @@ class SourceDeliveryPipeline:
         delivery_key: str | None = None,
         request_id: str | None = None,
     ) -> dict:
-        """Accept a factory.lab-package/2 compiled-engine package and return durable custody ACK."""
+        """Accept a factory.lab-package/2 compiled-engine package and return durable custody ACK.
+
+        Does NOT mark source_materialization or compilation completed until the declared
+        archive and builder_receipt blobs have actually arrived and been verified.
+        """
         parsed = validate_lab_package_v2(package)
         task_id = parsed["origin"]["task_id"]
         pkg_id = parsed["package_id"]
@@ -934,13 +948,16 @@ class SourceDeliveryPipeline:
             existing_req_id = self._key_to_req.get(composite_key)
             if existing_req_id is not None:
                 existing = self._deliveries[existing_req_id]
-                if existing["payload_sha256"] != payload_sha:
+                if existing["payload_sha256"] != payload_sha or (
+                    request_id is not None and str(request_id) != existing_req_id
+                ):
                     raise DeliveryConflictError(
                         f"Delivery key {key!r} for task {task_id!r} already bound to a different v2 package",
                         details={
                             "task_id": task_id,
                             "delivery_key": key,
                             "existing_request_id": existing_req_id,
+                            "incoming_request_id": req_id,
                             "existing_payload_sha256": existing["payload_sha256"],
                             "incoming_payload_sha256": payload_sha,
                         },
@@ -948,7 +965,31 @@ class SourceDeliveryPipeline:
                 return {
                     "reused": True,
                     "request_id": existing_req_id,
-                    "engine_id": parsed["engine_id"],
+                    "engine_id": existing.get("engine_id") or parsed["engine_id"],
+                    "custody_receipt": dict(existing["custody_receipt"]),
+                    "delivery": json.loads(json.dumps(existing)),
+                }
+
+            if req_id in self._deliveries:
+                existing = self._deliveries[req_id]
+                if existing["payload_sha256"] != payload_sha:
+                    raise DeliveryConflictError(
+                        f"Request {req_id!r} is already bound to a different v2 package payload",
+                        details={
+                            "request_id": req_id,
+                            "task_id": existing.get("task_id"),
+                            "existing_delivery_key": existing.get("delivery_key"),
+                            "incoming_delivery_key": key,
+                            "existing_package_id": existing.get("package_id"),
+                            "incoming_package_id": pkg_id,
+                            "existing_payload_sha256": existing["payload_sha256"],
+                            "incoming_payload_sha256": payload_sha,
+                        },
+                    )
+                return {
+                    "reused": True,
+                    "request_id": req_id,
+                    "engine_id": existing.get("engine_id") or parsed["engine_id"],
                     "custody_receipt": dict(existing["custody_receipt"]),
                     "delivery": json.loads(json.dumps(existing)),
                 }
@@ -972,22 +1013,22 @@ class SourceDeliveryPipeline:
             }
             stages = _empty_stages()
             stages["source_materialization"].update({
-                "status": "completed",
+                "status": "awaiting_blobs",
                 "started_at": now,
-                "ended_at": now,
                 "details": {
                     "package_schema": PACKAGE_V2_SCHEMA,
                     "package_id": pkg_id,
                     "engine_id": parsed["engine_id"],
                     "archive_sha256": parsed["compiled_engine"]["archive"]["sha256"],
+                    "archive_size": parsed["compiled_engine"]["archive"]["size"],
                     "builder_receipt_sha256": parsed["compiled_engine"]["builder_receipt"]["sha256"],
+                    "builder_receipt_size": parsed["compiled_engine"]["builder_receipt"]["size"],
+                    "pack_manifest_sha256": parsed["model"]["pack_manifest_sha256"],
+                    "pack_manifest_size": parsed["model"]["pack_manifest_size"],
                 },
             })
-            # On the compiled-engine route, Scheduler/Builder owns compilation; record builder_receipt binding.
             stages["compilation"].update({
-                "status": "completed",
-                "started_at": now,
-                "ended_at": now,
+                "status": "pending",
                 "details": {
                     "compiled_by": "scheduler_builder",
                     "engine_id": parsed["engine_id"],
@@ -1006,21 +1047,28 @@ class SourceDeliveryPipeline:
                 "node_id": parsed["origin"].get("node_id"),
                 "run_id": parsed["origin"].get("run_id"),
                 "candidate_id": parsed["origin"].get("candidate_id"),
+                "lab_task_id": parsed["lab_task_id"],
+                "purpose": parsed["purpose"],
                 "role": parsed["role"],
                 "delivery_key": key,
                 "target_profile": parsed["lab_profile"],
                 "target_id": None,
+                "agent_request_id": None,
                 "candidate_revision": {"engine_id": parsed["engine_id"], "candidate_id": parsed["origin"].get("candidate_id")},
                 "compiled_engine": parsed["compiled_engine"],
                 "assembly_recipe": parsed["assembly_recipe"],
                 "model": parsed["model"],
-                "contract": {"id": parsed["contract"]["id"], "sha256": parsed["contract"]["sha256"]},
+                "contract": {
+                    "id": parsed["contract"]["id"],
+                    "sha256": parsed["contract"]["sha256"],
+                    "document": parsed["contract"]["document"],
+                },
                 "arm": parsed["arm"],
                 "tests": parsed["tests"],
                 "extensions": parsed["extensions"],
                 "created_at": now,
                 "updated_at": now,
-                "current_stage": "compilation",
+                "current_stage": "source_materialization",
                 "custody_receipt": custody_receipt,
                 "stages": stages,
                 "build_receipt": None,
@@ -1039,6 +1087,17 @@ class SourceDeliveryPipeline:
                 "delivery": json.loads(json.dumps(record)),
             }
 
+    def set_target_binding(self, request_id: str, target_id: str, *, agent_request_id: str | None = None):
+        with self._lock:
+            rec = self._deliveries.get(request_id)
+            if rec is None:
+                return
+            rec["target_id"] = target_id
+            if agent_request_id is not None:
+                rec["agent_request_id"] = agent_request_id
+            rec["updated_at"] = _utc_now()
+            self._save()
+
     def assemble_v2_package(
         self,
         request_id: str,
@@ -1049,8 +1108,10 @@ class SourceDeliveryPipeline:
         pack_manifest_bytes: bytes | None = None,
         authorized_recipe_doc: dict | None = None,
         local_shard_paths: dict[str, str] | None = None,
+        oci_output_dir: str | Path | None = None,
+        on_release_built=None,
     ) -> dict:
-        """Stage 3 for factory.lab-package/2: verify archive/builder_receipt/pack_manifest & execute assembly_recipe."""
+        """Verify uploaded archive/builder_receipt/pack_manifest, advance custody stages, and build a real loadable OCI image."""
         rec = self.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
@@ -1061,19 +1122,20 @@ class SourceDeliveryPipeline:
                 "assembly_receipt": rec["assembly_receipt"],
                 "target_bundle": rec["target_bundle"],
                 "model_pack": rec.get("_verified_model_pack"),
+                "release_digest": rec["assembly_receipt"].get("release_digest"),
+                "agent_request_id": rec.get("agent_request_id"),
             }
 
-        self._mark_stage(request_id, "image_assembly", "running")
         try:
             ce = rec["compiled_engine"]
-            # 1. Verify builder_receipt exact digest and size.
+            # 1. Verify builder_receipt exact digest and size (marks compilation verified).
             br_path = Path(builder_receipt_path).expanduser().resolve()
             if not br_path.is_file():
-                raise StageError("image_assembly", "missing_builder_receipt", f"Builder receipt not found: {br_path}")
+                raise StageError("source_materialization", "missing_builder_receipt", f"Builder receipt not found: {br_path}")
             br_sha, br_size = hash_file(br_path)
             if br_sha != ce["builder_receipt"]["sha256"] or br_size != int(ce["builder_receipt"]["size"]):
                 raise StageError(
-                    "image_assembly",
+                    "compilation",
                     "builder_receipt_digest_mismatch",
                     "Builder receipt digest or size does not match package",
                     details={"expected": ce["builder_receipt"], "actual": {"sha256": br_sha, "size": br_size}},
@@ -1086,6 +1148,37 @@ class SourceDeliveryPipeline:
                 expected_sha256=ce["archive"]["sha256"],
                 expected_size=int(ce["archive"]["size"]),
             )
+            # Only NOW advance source_materialization & compilation to completed!
+            self._mark_stage(
+                request_id,
+                "source_materialization",
+                "completed",
+                details={
+                    "package_schema": PACKAGE_V2_SCHEMA,
+                    "package_id": rec["package_id"],
+                    "engine_id": rec["engine_id"],
+                    "archive_sha256": verified_archive["archive_sha256"],
+                    "archive_size": verified_archive["archive_size"],
+                    "builder_receipt_sha256": br_sha,
+                    "builder_receipt_size": br_size,
+                    "verified": True,
+                },
+            )
+            self._mark_stage(
+                request_id,
+                "compilation",
+                "completed",
+                details={
+                    "compiled_by": "scheduler_builder",
+                    "engine_id": rec["engine_id"],
+                    "builder_receipt_sha256": br_sha,
+                    "builder_receipt_size": br_size,
+                    "executable": verified_archive["executable"],
+                    "verified": True,
+                },
+            )
+
+            self._mark_stage(request_id, "image_assembly", "running")
 
             # 3. Resolve & pin lab_task.assembly_recipe.{ref, sha256}.
             recipe_ref = rec["assembly_recipe"]["ref"]
@@ -1132,26 +1225,102 @@ class SourceDeliveryPipeline:
                 if verified_pack["_local_paths"]:
                     verified_pack["delivery_mode"] = "transfer_blobs"
 
-            # 5. Assemble runnable OCI image descriptor & assembly_receipt.
-            install_dir = resolved_recipe["spec"].get("install_dir", "/opt/llamacpp").rstrip("/")
-            exec_name = PurePosixPath(verified_archive["executable"]["path"]).name
-            container_entrypoint = f"{install_dir}/{exec_name}"
+            # 5. Build a REAL loadable OCI Image Layout from the verified archive and recipe.
             pinned_benchmarks = [
                 {"test_id": t["id"], "profiled": bool(t.get("profiled", False)),
                  "benchmark": t.get("benchmark"), "workload": t.get("workload"), "repeats": t.get("repeats")}
                 for t in (rec.get("tests") or [])
             ]
             has_profiled_pass = any(bool(t.get("profiled")) for t in (rec.get("tests") or []))
-            image_inputs = {
-                "assembly_recipe": {"ref": resolved_recipe["ref"], "sha256": resolved_recipe["sha256"]},
-                "runtime_base": resolved_recipe["spec"].get("runtime_base"),
-                "engine_archive_sha256": verified_archive["archive_sha256"],
-                "executable": verified_archive["executable"],
-                "files": verified_archive["files"],
-                "container_entrypoint": container_entrypoint,
-                "pinned_tools": pinned_benchmarks,
+            oci_root = Path(oci_output_dir) if oci_output_dir is not None else (self.state_file.parent / "oci-images" / request_id)
+            oci_built = build_oci_image_from_archive(
+                archive_path=archive_path,
+                verified_archive=verified_archive,
+                resolved_recipe=resolved_recipe,
+                output_dir=oci_root,
+                pinned_tools=pinned_benchmarks,
+                target_profile=rec["target_profile"],
+            )
+            container_entrypoint = oci_built["container_entrypoint"]
+            engine_sec = oci_built["engine_section"]
+            oci_sources = oci_built["sources"]
+            image_digest = engine_sec["manifest"]["digest"]
+
+            # Build real M2 factory.release/1 document bound to the real OCI engine, pack, launch, contract.
+            pack_sec = None
+            if verified_pack["members"] and verified_pack["first"]:
+                pack_sec = {
+                    "format": verified_pack["format"],
+                    "first": verified_pack["first"],
+                    "bytes": int(verified_pack["total_bytes"]),
+                    "members": [
+                        {
+                            "name": m["name"],
+                            "sha256": m["sha256"],
+                            "size": int(m["size"]),
+                            "role": m.get("role") if m.get("role") in ("shard", "sidecar", "tokenizer") else "shard",
+                        }
+                        for m in verified_pack["members"]
+                    ],
+                }
+                if verified_pack.get("pack_manifest_sha256") and verified_pack.get("pack_manifest_size"):
+                    pack_sec["manifest"] = {
+                        "name": "pack-manifest.json",
+                        "sha256": verified_pack["pack_manifest_sha256"],
+                        "size": int(verified_pack["pack_manifest_size"]),
+                    }
+            arm = rec["arm"]
+            pack_mount = resolved_recipe["spec"].get("pack_mount") or {"role": "pack", "target": "/pack", "readonly": True}
+            launch_arms = {
+                arm["id"]: {
+                    "argv": list(arm.get("args") or []),
+                    "env": dict(arm.get("env") or {}),
+                    "mounts": [dict(pack_mount)] if pack_sec else [],
+                }
             }
-            image_digest = "sha256:" + _sha256_canonical(image_inputs)
+            launch_sec = release_mod.launch_section(launch_arms)
+            contract_sec = {"id": rec["contract"]["id"], "sha256": rec["contract"]["sha256"]}
+            release_doc, release_digest = release_mod.make(
+                engine=engine_sec,
+                pack=pack_sec,
+                launch=launch_sec,
+                contract=contract_sec,
+            )
+
+            # Verify local OCI image integrity (executable inside tar layer + oci_view loadability).
+            local_store = BlobStore(oci_root.parent / ".oci-v")
+            for sha, src_path in oci_sources.items():
+                if not local_store.has(sha):
+                    local_store.put_file(src_path, sha)
+            found_exec_sha = release_mod.executable_in_layers(local_store, engine_sec, container_entrypoint)
+            if found_exec_sha != verified_archive["executable"]["sha256"]:
+                raise StageError(
+                    "image_assembly",
+                    "oci_executable_verification_failed",
+                    f"Built OCI layer executable digest {found_exec_sha!r} differs from archive executable {verified_archive['executable']['sha256']!r}",
+                )
+            oci_view_dir = release_mod.oci_view(local_store, engine_sec, image_digest.split(":", 1)[1][:16])
+            if not (oci_view_dir / "oci-layout").is_file() or not (oci_view_dir / "index.json").is_file():
+                raise StageError("image_assembly", "oci_view_invalid", "Built OCI layout view is missing oci-layout or index.json")
+
+            exec_package = build_v2_execution_package(
+                rec=rec,
+                release_doc=release_doc,
+                release_digest=release_digest,
+                container_entrypoint=container_entrypoint,
+                image_digest=image_digest,
+            )
+
+            hook_result: dict[str, Any] = {}
+            if on_release_built is not None:
+                hook_result = on_release_built(
+                    release_doc=release_doc,
+                    release_digest=release_digest,
+                    oci_sources=oci_sources,
+                    exec_package=exec_package,
+                    verified_pack=verified_pack,
+                    oci_layout_dir=oci_built["oci_layout_dir"],
+                ) or {}
 
             bundle = assemble_target_bundle(
                 request_id=request_id,
@@ -1161,8 +1330,8 @@ class SourceDeliveryPipeline:
                     "base_image": resolved_recipe["spec"].get("runtime_base"),
                     "executable_path": container_entrypoint,
                     "executable_sha256": verified_archive["executable"]["sha256"],
-                    "platform": resolved_recipe["spec"].get("platform"),
-                    "requires": resolved_recipe["spec"].get("requires"),
+                    "platform": engine_sec.get("platform"),
+                    "requires": engine_sec.get("requires"),
                     "recipe": resolved_recipe["ref"],
                     "recipe_sha256": resolved_recipe["sha256"],
                 },
@@ -1177,6 +1346,7 @@ class SourceDeliveryPipeline:
             assembly_receipt = {
                 "schema": ASSEMBLY_RECEIPT_SCHEMA,
                 "request_id": request_id,
+                "agent_request_id": hook_result.get("agent_request_id"),
                 "package_id": rec["package_id"],
                 "engine_id": rec["engine_id"],
                 "task_id": rec["task_id"],
@@ -1188,6 +1358,11 @@ class SourceDeliveryPipeline:
                 "executable": verified_archive["executable"],
                 "container_entrypoint": container_entrypoint,
                 "image_digest": image_digest,
+                "oci_config_digest": engine_sec["config"]["digest"],
+                "oci_layer_digests": [l["digest"] for l in engine_sec["layers"]],
+                "oci_layout_dir": str(oci_built["oci_layout_dir"]),
+                "release_digest": release_digest,
+                "admission_decision": hook_result.get("admission_decision") or "verified_local_oci",
                 "bundle_sha256": bundle["bundle_sha256"],
                 "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
                 "assembled_at": _utc_now(),
@@ -1202,6 +1377,9 @@ class SourceDeliveryPipeline:
                 }
                 self._deliveries[request_id]["assembly_receipt"] = assembly_receipt
                 self._deliveries[request_id]["target_bundle"] = bundle
+                self._deliveries[request_id]["release"] = {"digest": release_digest, "document": release_doc}
+                if hook_result.get("agent_request_id"):
+                    self._deliveries[request_id]["agent_request_id"] = hook_result["agent_request_id"]
                 self._save()
             self._mark_stage(
                 request_id,
@@ -1209,18 +1387,28 @@ class SourceDeliveryPipeline:
                 "completed",
                 details={
                     "image_digest": image_digest,
+                    "oci_config_digest": engine_sec["config"]["digest"],
+                    "oci_layer_digests": [l["digest"] for l in engine_sec["layers"]],
+                    "release_digest": release_digest,
+                    "agent_request_id": hook_result.get("agent_request_id"),
                     "container_entrypoint": container_entrypoint,
                     "executable_sha256": verified_archive["executable"]["sha256"],
                     "assembly_recipe_ref": resolved_recipe["ref"],
                     "assembly_recipe_sha256": resolved_recipe["sha256"],
                     "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
                     "pack_member_count": len(verified_pack["members"]),
+                    "admission_decision": assembly_receipt["admission_decision"],
                 },
             )
             return {
                 "reused": False,
                 "request_id": request_id,
+                "agent_request_id": hook_result.get("agent_request_id"),
                 "assembly_receipt": assembly_receipt,
+                "release_digest": release_digest,
+                "release_document": release_doc,
+                "exec_package": exec_package,
+                "oci_sources": oci_sources,
                 "target_bundle": bundle,
                 "model_pack": verified_pack,
             }
@@ -1236,6 +1424,331 @@ def _check_sha256(val: Any, field: str) -> str:
     if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
         raise ValueError(f"{field} must be a 64-char lowercase hex SHA-256")
     return val
+
+
+def compute_v2_package_id(package: dict) -> str:
+    """Compute canonical sealed package_id for a factory.lab-package/2 document (excluding package_id)."""
+    unsigned = {k: v for k, v in package.items() if k != "package_id"}
+    return "labpkg-" + hashlib.sha256(canonical(unsigned).encode("utf-8")).hexdigest()[:32]
+
+
+def seal_lab_package_v2(package: dict) -> dict:
+    """Return a copy of a factory.lab-package/2 package with canonical contract.sha256 and package_id."""
+    sealed = json.loads(json.dumps(package))
+    contract = sealed.get("contract")
+    if isinstance(contract, dict) and isinstance(contract.get("document"), dict) and not contract.get("sha256"):
+        contract["sha256"] = hashlib.sha256(canonical(contract["document"]).encode("utf-8")).hexdigest()
+    sealed.pop("package_id", None)
+    sealed["package_id"] = compute_v2_package_id(sealed)
+    return sealed
+
+
+def build_oci_image_from_archive(
+    *,
+    archive_path: str | Path,
+    verified_archive: dict,
+    resolved_recipe: dict,
+    output_dir: str | Path,
+    pinned_tools: list[dict] | None = None,
+    target_profile: str | None = None,
+) -> dict:
+    """Build a real, deterministic, loadable OCI Image Layout from a verified compiled_engine.archive.
+
+    Produces a standards-compliant OCI Image Layout directory (`oci-layout`, `index.json`,
+    `blobs/sha256/<manifest,config,layer>`) containing the verified executable at
+    `<install_dir>/<exec_name>`, any companion shared libraries, and pinned tool metadata,
+    then parses it through M2's `release.engine_section()` so `release.admit()`,
+    `release.executable_in_layers()`, `release.oci_view()`, and `docker load` all validate
+    the exact OCI manifest, config, layer, and executable digest.
+    """
+    spec = resolved_recipe["spec"]
+    install_dir = str(spec.get("install_dir") or "/opt/llamacpp").strip("/")
+    exec_rel = verified_archive["executable"]["path"]
+    exec_name = PurePosixPath(exec_rel).name
+    container_entrypoint = f"/{install_dir}/{exec_name}"
+
+    platform_spec = dict(spec.get("platform") or {"os": "linux", "architecture": "arm64"})
+    os_name = str(platform_spec.get("os") or "linux")
+    arch = str(platform_spec.get("architecture") or "arm64")
+    platform_str = f"{os_name}/{arch}"
+
+    # 1. Extract verified archive members and package them into a deterministic POSIX tar layer.
+    archive_bytes: dict[str, bytes] = {}
+    with tarfile.open(Path(archive_path).expanduser().resolve(), mode="r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            rel = _safe_tar_path(member.name)
+            fp = tf.extractfile(member)
+            if fp is not None:
+                archive_bytes[rel] = fp.read()
+
+    # Content-derived deterministic timestamp so identical archive + recipe produce identical OCI digests.
+    mtime = 1700000000 + (int(verified_archive["archive_sha256"][:8], 16) % 10000000)
+
+    layer_entries: list[tuple[str, bytes, int]] = []
+    for entry in sorted(verified_archive["files"], key=lambda r: r["path"]):
+        rel = entry["path"]
+        raw = archive_bytes[rel]
+        if rel == exec_rel:
+            dest = f"{install_dir}/{exec_name}"
+            mode = 0o755
+        elif rel.startswith("bin/"):
+            dest = f"{install_dir}/{rel[4:]}"
+            mode = 0o755
+        else:
+            dest = f"{install_dir}/{rel}"
+            mode = 0o644
+        layer_entries.append((dest, raw, mode))
+
+    tools_meta = {
+        "schema": "factory.lab-assembly-tools/1",
+        "assembly_recipe": {"ref": resolved_recipe["ref"], "sha256": resolved_recipe["sha256"]},
+        "runtime_base": spec.get("runtime_base"),
+        "archive_sha256": verified_archive["archive_sha256"],
+        "executable": {"path": container_entrypoint, "sha256": verified_archive["executable"]["sha256"]},
+        "pinned_tools": list(pinned_tools or []),
+    }
+    tools_mount_dir = str((spec.get("tools_mount") or {}).get("target") or "/opt/lab-tools").strip("/")
+    layer_entries.append((f"{tools_mount_dir}/assembly-manifest.json", (canonical(tools_meta) + "\n").encode("utf-8"), 0o644))
+
+    layer_buf = io.BytesIO()
+    with tarfile.open(fileobj=layer_buf, mode="w", format=tarfile.PAX_FORMAT) as out_tar:
+        seen_dirs: set[str] = set()
+        for dest_path, raw_bytes, mode in sorted(layer_entries, key=lambda item: item[0]):
+            parts = PurePosixPath(dest_path).parts
+            for i in range(1, len(parts)):
+                d = "/".join(parts[:i])
+                if d not in seen_dirs:
+                    seen_dirs.add(d)
+                    dinfo = tarfile.TarInfo(name=d)
+                    dinfo.type = tarfile.DIRTYPE
+                    dinfo.mode = 0o755
+                    dinfo.mtime = mtime
+                    dinfo.uid = 0
+                    dinfo.gid = 0
+                    dinfo.uname = "root"
+                    dinfo.gname = "root"
+                    out_tar.addfile(dinfo)
+            finfo = tarfile.TarInfo(name=dest_path)
+            finfo.size = len(raw_bytes)
+            finfo.mode = mode
+            finfo.mtime = mtime
+            finfo.uid = 0
+            finfo.gid = 0
+            finfo.uname = "root"
+            finfo.gname = "root"
+            out_tar.addfile(finfo, io.BytesIO(raw_bytes))
+
+    layer_bytes = layer_buf.getvalue()
+    layer_sha = hashlib.sha256(layer_bytes).hexdigest()
+    layer_digest = f"sha256:{layer_sha}"
+
+    # 2. Build OCI Image Config JSON.
+    labels: dict[str, str] = {
+        "factory.assembly.recipe": resolved_recipe["ref"],
+        "factory.assembly.recipe_sha256": resolved_recipe["sha256"],
+        "factory.engine.archive_sha256": verified_archive["archive_sha256"],
+    }
+    if target_profile and target_profile in targets_mod.PROFILES:
+        labels.update(targets_mod.labels(target_profile))
+    elif target_profile:
+        labels["campaign.target.profile"] = target_profile
+
+    config_doc = {
+        "architecture": arch,
+        "os": os_name,
+        "config": {
+            "Entrypoint": [container_entrypoint],
+            "Env": [
+                f"PATH=/{install_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                f"LD_LIBRARY_PATH=/{install_dir}:/{install_dir}/lib",
+            ],
+            "Labels": labels,
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [layer_digest],
+        },
+        "history": [
+            {
+                "created_by": f"lab-manager assembly_recipe={resolved_recipe['ref']}@{resolved_recipe['sha256'][:16]}",
+            }
+        ],
+    }
+    config_bytes = canonical(config_doc).encode("utf-8")
+    config_sha = hashlib.sha256(config_bytes).hexdigest()
+    config_digest = f"sha256:{config_sha}"
+
+    # 3. Build OCI Image Manifest JSON.
+    manifest_doc = {
+        "schemaVersion": 2,
+        "mediaType": release_mod.MEDIA["oci-manifest"],
+        "config": {
+            "mediaType": release_mod.MEDIA["oci-config"],
+            "digest": config_digest,
+            "size": len(config_bytes),
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": len(layer_bytes),
+            }
+        ],
+    }
+    manifest_bytes = canonical(manifest_doc).encode("utf-8")
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest_digest = f"sha256:{manifest_sha}"
+
+    # 4. Write standard OCI Image Layout atomically into output_dir.
+    out_dir = Path(output_dir).expanduser().resolve()
+    staging = out_dir.parent / f".oci-stage-{out_dir.name}-{manifest_sha[:12]}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    blobs_dir = staging / "blobs" / "sha256"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    (blobs_dir / layer_sha).write_bytes(layer_bytes)
+    (blobs_dir / config_sha).write_bytes(config_bytes)
+    (blobs_dir / manifest_sha).write_bytes(manifest_bytes)
+    (staging / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}', encoding="utf-8")
+    index_doc = {
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": release_mod.MEDIA["oci-manifest"],
+                "digest": manifest_digest,
+                "size": len(manifest_bytes),
+                "platform": {"os": os_name, "architecture": arch},
+            }
+        ],
+    }
+    (staging / "index.json").write_text(canonical(index_doc), encoding="utf-8")
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(staging, out_dir)
+
+    requires = dict(spec.get("requires") or {})
+    if target_profile and "profile" not in requires:
+        requires["profile"] = target_profile
+    engine_sec, sources = release_mod.engine_section(
+        oci_layout=out_dir,
+        platform=platform_str,
+        requires=requires or None,
+        entrypoint=[container_entrypoint],
+        executable={"path": container_entrypoint, "sha256": verified_archive["executable"]["sha256"]},
+    )
+    return {
+        "oci_layout_dir": out_dir,
+        "container_entrypoint": container_entrypoint,
+        "engine_section": engine_sec,
+        "sources": sources,
+        "manifest_digest": manifest_digest,
+        "config_digest": config_digest,
+        "layer_digest": layer_digest,
+    }
+
+
+def build_v2_execution_package(
+    *,
+    rec: dict,
+    release_doc: dict,
+    release_digest: str,
+    container_entrypoint: str,
+    image_digest: str,
+) -> dict:
+    """Build a real M2 factory.lab-package/1 execution package carrying the assembled factory.release/1."""
+    from .lab_manager import contract_view
+
+    contract_doc = rec["contract"].get("document") if isinstance(rec["contract"].get("document"), dict) else {}
+    view = contract_view(contract_doc) if contract_doc else {"format": 2, "metrics": None, "requests": None, "target": rec["target_profile"]}
+    arm = rec["arm"]
+    arm_id = arm["id"]
+    subject_name = f"engine-{arm_id}"
+
+    # Map v2 tests into M2 lab-task/1 test entries so LabAgent + return_problems() validate reports seamlessly.
+    contract_metrics = sorted((view.get("metrics") or {}).keys())
+    contract_requests = list(view.get("requests") or [])
+    m2_tests = []
+    for t in rec.get("tests") or []:
+        t_entry: dict[str, Any] = {
+            "id": t["id"],
+            "arms": [arm_id],
+        }
+        if contract_metrics:
+            t_entry["measure"] = contract_metrics
+        if contract_requests:
+            t_entry["requests"] = contract_requests
+        if t.get("repeats"):
+            t_entry["repeats"] = int(t["repeats"])
+        m2_tests.append(t_entry)
+
+    lab_task = {
+        "schema": "factory.lab-task/1",
+        "lab_task_id": rec.get("lab_task_id") or f"{rec['task_id']}-lab",
+        "purpose": rec.get("purpose") or "acceptance",
+        "contract": {"id": rec["contract"]["id"]},
+        "constraints": {"lab_profile": rec["target_profile"]},
+        "subjects": {
+            subject_name: {
+                "kind": "container_image",
+                "transfer": "reference",
+                "identity": {
+                    "image_digest": image_digest,
+                    "engine_id": rec["engine_id"],
+                    "entrypoint": container_entrypoint,
+                },
+            }
+        },
+        "arms": {
+            arm_id: {
+                "subject": subject_name,
+                "args": list(arm.get("args") or []),
+                "env": dict(arm.get("env") or {}),
+                **({"role": rec["role"]} if rec.get("role") else {}),
+            }
+        },
+        "tests": m2_tests,
+        "extensions": {
+            **(rec.get("extensions") or {}),
+            "factory.lab-package-v2": {
+                "v2_request_id": rec["request_id"],
+                "v2_package_id": rec["package_id"],
+                "engine_id": rec["engine_id"],
+                "candidate_id": rec.get("candidate_id"),
+                "role": rec.get("role"),
+                "pack_manifest_sha256": (rec.get("model") or {}).get("pack_manifest_sha256"),
+            },
+        },
+    }
+    exec_pkg = {
+        "schema": "factory.lab-package/1",
+        "origin": {
+            "task_id": rec["task_id"],
+            **({"node_id": rec["node_id"]} if rec.get("node_id") else {}),
+            **({"run_id": rec["run_id"]} if rec.get("run_id") else {}),
+            **({"candidate_id": rec["candidate_id"]} if rec.get("candidate_id") else {}),
+            "v2_request_id": rec["request_id"],
+            "v2_package_id": rec["package_id"],
+        },
+        "contract": {
+            "id": rec["contract"]["id"],
+            "sha256": rec["contract"]["sha256"],
+            "format": view.get("format", 2),
+            "document": contract_doc,
+        },
+        "lab_task": lab_task,
+        "subjects": dict(lab_task["subjects"]),
+        "release": {
+            "digest": release_digest,
+            "document": release_doc,
+            "fetch": {"blobs": "lab-manager"},
+        },
+    }
+    exec_pkg["package_id"] = "labpkg-" + hashlib.sha256(canonical(exec_pkg).encode("utf-8")).hexdigest()[:32]
+    return exec_pkg
 
 
 def assembly_recipe_definition(
@@ -1270,12 +1783,15 @@ def assembly_recipe_definition(
 
 
 def validate_lab_package_v2(package: dict) -> dict:
-    """Validate finalized factory.lab-package/2 and extract normalized fields.
+    """Validate finalized factory.lab-package/2, verifying full package seal and identity bindings.
 
-    Uses compiled_engine.archive.sha256 as canonical engine_id, supports optional
-    arm.role (falling back to contract.document.arms when omitted), and validates
-    assembly_recipe.{ref, sha256}, model.{pack_manifest_sha256, pack_manifest_size,
-    source_ref?}, and tests[].{id, profiled, workload, benchmark, repeats}.
+    Verifies:
+      - `package_id` matches the canonical SHA-256 of the package excluding `package_id`
+        (`labpkg-<32-hex>`, `labpkg-<64-hex>`, or `<64-hex>`).
+      - `contract.sha256` matches the canonical digest of `contract.document`.
+      - `lab_task.model.pack_manifest_size` is present and a positive integer.
+      - `compiled_engine.archive.sha256` is the canonical `engine_id`.
+      - `arm.role` is optional (falls back to `contract.document.arms` when omitted).
     """
     if not isinstance(package, dict) or package.get("schema") != PACKAGE_V2_SCHEMA:
         raise ValueError(f"Expected {PACKAGE_V2_SCHEMA} package")
@@ -1293,7 +1809,40 @@ def validate_lab_package_v2(package: dict) -> dict:
     contract = package.get("contract")
     if not isinstance(contract, dict) or not contract.get("id") or "document" not in contract:
         raise ValueError("factory.lab-package/2 requires contract.{id, sha256, document}")
-    _check_sha256(contract.get("sha256"), "contract.sha256")
+    contract_sha = _check_sha256(contract.get("sha256"), "contract.sha256")
+    contract_doc = contract.get("document")
+    if isinstance(contract_doc, dict):
+        if contract_doc.get("contract_id") and contract_doc["contract_id"] != contract["id"]:
+            raise ValueError(
+                f"contract.id ({contract['id']!r}) differs from contract.document.contract_id ({contract_doc['contract_id']!r})"
+            )
+        candidates = (
+            canonical(contract_doc),
+            json.dumps(contract_doc, indent=2),
+            json.dumps(contract_doc, indent=2, sort_keys=True),
+            json.dumps(contract_doc, ensure_ascii=False, indent=2),
+            json.dumps(contract_doc),
+        )
+        allowed_contract_digests = set()
+        for text in candidates:
+            for variant in (text, text + "\n", text.replace("\n", "\r\n"), (text + "\n").replace("\n", "\r\n")):
+                allowed_contract_digests.add(hashlib.sha256(variant.encode("utf-8")).hexdigest())
+        if contract_sha not in allowed_contract_digests:
+            raise ValueError(
+                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document"
+            )
+    elif isinstance(contract_doc, str):
+        c_raw = contract_doc.encode("utf-8")
+        allowed_contract_digests = {
+            hashlib.sha256(c_raw).hexdigest(),
+            hashlib.sha256(c_raw + b"\n").hexdigest(),
+        }
+        if contract_sha not in allowed_contract_digests:
+            raise ValueError(
+                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document"
+            )
+    else:
+        raise ValueError("contract.document must be a contract object or canonical string")
 
     ce = package.get("compiled_engine")
     if not isinstance(ce, dict):
@@ -1324,10 +1873,9 @@ def validate_lab_package_v2(package: dict) -> dict:
     if not isinstance(model, dict):
         raise ValueError("lab_task.model is required")
     _check_sha256(model.get("pack_manifest_sha256"), "lab_task.model.pack_manifest_sha256")
-    if "pack_manifest_size" in model:
-        msz = model["pack_manifest_size"]
-        if type(msz) is not int or msz <= 0:
-            raise ValueError("lab_task.model.pack_manifest_size must be a positive integer")
+    msz = model.get("pack_manifest_size")
+    if type(msz) is not int or msz <= 0:
+        raise ValueError("lab_task.model.pack_manifest_size is required and must be a positive integer")
 
     arm = lt.get("arm")
     if not isinstance(arm, dict) or not isinstance(arm.get("id"), str) or not arm["id"].strip():
@@ -1339,8 +1887,8 @@ def validate_lab_package_v2(package: dict) -> dict:
 
     # Resolve role: explicit arm.role (if present), else lookup arm.id in contract.document.arms.
     role = arm.get("role")
-    if not role and isinstance(contract.get("document"), dict):
-        for c_arm in contract["document"].get("arms") or []:
+    if not role and isinstance(contract_doc, dict):
+        for c_arm in contract_doc.get("arms") or []:
             if isinstance(c_arm, dict) and c_arm.get("id") == arm["id"] and c_arm.get("role"):
                 role = c_arm["role"]
                 break
@@ -1367,6 +1915,15 @@ def validate_lab_package_v2(package: dict) -> dict:
         extensions = {}
     elif not isinstance(extensions, dict):
         raise ValueError("lab_task.extensions must be an object")
+
+    # Verify sealed package_id matches the canonical digest of the package without package_id.
+    unsigned = {k: v for k, v in package.items() if k != "package_id"}
+    sealed_digest = hashlib.sha256(canonical(unsigned).encode("utf-8")).hexdigest()
+    expected_pkg_id = "labpkg-" + sealed_digest[:32]
+    if pkg_id not in {expected_pkg_id, sealed_digest, "labpkg-" + sealed_digest}:
+        raise ValueError(
+            f"package_id {pkg_id!r} does not match sealed package digest (expected {expected_pkg_id!r})"
+        )
 
     return {
         "package_id": pkg_id,
@@ -1551,10 +2108,11 @@ def verify_pack_manifest_blob(
     members: list[dict[str, Any]] = []
     total_bytes = 0
     for row in entries:
-        if not isinstance(row, dict) or not row.get("name") or not row.get("sha256") or row.get("size") is None:
-            raise StageError("model_readiness", "invalid_pack_manifest", "Each pack manifest file requires name, sha256, size")
+        raw_sz = row.get("bytes") if isinstance(row, dict) and row.get("bytes") is not None else (row.get("size") if isinstance(row, dict) else None)
+        if not isinstance(row, dict) or not row.get("name") or not row.get("sha256") or raw_sz is None:
+            raise StageError("model_readiness", "invalid_pack_manifest", "Each pack manifest file requires name, sha256, bytes/size")
         _check_sha256(row["sha256"], "pack_manifest.file.sha256")
-        sz = int(row["size"])
+        sz = int(raw_sz)
         members.append({
             "name": str(row["name"]),
             "sha256": str(row["sha256"]),

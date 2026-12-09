@@ -42,7 +42,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from jiuwenswarm.factory.blobstore import _fsync_dir
+from jiuwenswarm.factory import release as release_mod
+from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir, pull as pull_blobs
 from jiuwenswarm.factory.contract_v2 import file_sha256
 from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
@@ -50,13 +51,20 @@ from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for, request_published
-from jiuwenswarm.factory.lab_manager import LabManager, package_run_id
+from jiuwenswarm.factory.lab_manager import (
+    LabManager,
+    delivery_report_message,
+    package_run_id,
+    return_problems,
+    verdict_of,
+)
 from jiuwenswarm.factory.lab_packaging import (
     DeliveryConflictError,
     SourceDeliveryPipeline,
     StageError,
     build_model_pack_descriptor,
     inspect_custody_transition,
+    validate_lab_package_v2,
 )
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
@@ -95,16 +103,18 @@ def _package_custody_summary(package: dict) -> dict:
     contract = package.get("contract") if isinstance(package.get("contract"), dict) else {}
     contract_doc = contract.get("document") if isinstance(contract.get("document"), dict) else {}
     loop_ext = ((contract_doc.get("extensions") or {}).get("factory.lab-loop")) or {}
+    v2_ext = ((lab_task.get("extensions") or {}).get("factory.lab-package-v2")) or {}
     model_v2 = lab_task.get("model") if isinstance(lab_task.get("model"), dict) else {}
     arm_v2 = lab_task.get("arm") if isinstance(lab_task.get("arm"), dict) else {}
     assembly_v2 = lab_task.get("assembly_recipe") if isinstance(lab_task.get("assembly_recipe"), dict) else {}
     release_pack = (((package.get("release") or {}).get("document") or {}).get("pack")) or {}
     pack_sha = (
         model_v2.get("pack_manifest_sha256")
+        or v2_ext.get("pack_manifest_sha256")
         or (release_pack.get("manifest") or {}).get("sha256")
         or loop_ext.get("pack_manifest_sha256")
     )
-    resolved_role = arm_v2.get("role") or origin.get("role") or loop_ext.get("role")
+    resolved_role = arm_v2.get("role") or v2_ext.get("role") or origin.get("role") or loop_ext.get("role")
     if not resolved_role and arm_v2.get("id") and isinstance(contract_doc.get("arms"), list):
         for c_arm in contract_doc["arms"]:
             if isinstance(c_arm, dict) and c_arm.get("id") == arm_v2["id"] and c_arm.get("role"):
@@ -118,9 +128,9 @@ def _package_custody_summary(package: dict) -> dict:
         "task_id": origin.get("task_id"),
         "node_id": origin.get("node_id"),
         "run_id": origin.get("run_id") or package_run_id(package),
-        "candidate_id": origin.get("candidate_id") or loop_ext.get("candidate_id"),
+        "candidate_id": origin.get("candidate_id") or v2_ext.get("candidate_id") or loop_ext.get("candidate_id"),
         "role": resolved_role,
-        "engine_id": archive_sha or compiled.get("id") or compiled.get("pack_id") or loop_ext.get("engine_id"),
+        "engine_id": archive_sha or v2_ext.get("engine_id") or compiled.get("id") or compiled.get("pack_id") or loop_ext.get("engine_id"),
         "pack_manifest_sha256": pack_sha,
         "pack_manifest_size": model_v2.get("pack_manifest_size"),
         "model_source_ref": model_v2.get("source_ref"),
@@ -309,10 +319,8 @@ def _extract_package_requirements(package: dict) -> dict:
     has_attached_pack = bool(release_doc.get("pack"))
 
     models: list[str] = []
-    model_v2 = lab_task_obj.get("model") if isinstance(lab_task_obj.get("model"), dict) else {}
-    if not simulate_failure and not has_attached_pack:
-        v2_model_ref = model_v2.get("pack_manifest_sha256") or model_v2.get("id") or model_v2.get("name")
-        explicit_model = loop_ext.get("model_id") or loop_ext.get("model_ref") or v2_model_ref
+    if not simulate_failure and not has_attached_pack and package.get("schema") != "factory.lab-package/2":
+        explicit_model = loop_ext.get("model_id") or loop_ext.get("model_ref")
         if isinstance(explicit_model, str) and explicit_model.strip():
             models.append(explicit_model.strip())
         elif source_subjects:
@@ -343,6 +351,9 @@ M2_REQ_ROUTE = re.compile(
 )
 CUSTODY_ROUTE = re.compile(r"^/v1/requests/(?P<id>labreq-[a-f0-9]{16,64})/custody$")
 DELIVERY_ROUTE = re.compile(r"^/v1/deliveries/(?P<id>labreq-[a-f0-9]{16,64})$")
+PACKAGE_V2_ACTION_ROUTE = re.compile(
+    r"^/v1/packages/v2/(?P<id>labreq-[a-f0-9]{16,64})/(?P<action>assemble|dispatch|collect)$"
+)
 RUN_ROUTE = re.compile(r"^/v1/runs/(?P<id>[A-Za-z0-9._-]+)$")
 
 # Shared vocabulary mapping aligned with RSI-Lab integration brief (one unified term per measurement + boundary).
@@ -1942,102 +1953,459 @@ class NSparkLabManager:
         }
 
     def submit_v2_package(self, payload: dict) -> dict:
-        """Accept a finalized factory.lab-package/2 compiled-engine package, execute assembly_recipe,
-        and verify/stage model pack via factory.pack-manifest/1 (checking Agent store before transferring).
+        """Accept a sealed factory.lab-package/2 package, immediately bind its target and
+        authorize declared blobs on the mailbox so Factory can upload via /blobs right away.
+
+        When auto_prepare=True is passed, also runs real OCI image assembly and model readiness.
         """
         package = payload.get("package") if isinstance(payload.get("package"), dict) else payload
+        parsed = validate_lab_package_v2(package)
+        delivery_key = payload.get("delivery_key") or payload.get("idem_key")
+        explicit_req_id = payload.get("request_id")
+        task_id = parsed["origin"]["task_id"]
+        pkg_id = parsed["package_id"]
+        key = str(delivery_key or pkg_id)
+        req_id = str(explicit_req_id or request_id_for(task_id, pkg_id, key))
+
+        # Select target before creating a new custody record so invalid profile/unready targets
+        # fail cleanly without leaving an orphan delivery ledger entry.
+        existing_rec = self.deliveries.get(req_id)
+        if existing_rec is not None and existing_rec.get("target_id"):
+            target_id = existing_rec["target_id"]
+        else:
+            target_id = payload.get("target_id") or self._select_target(
+                profile=parsed["lab_profile"],
+                affinity=(parsed.get("extensions") or {}).get("target_affinity") or payload.get("target_affinity"),
+                team_id=(parsed.get("extensions") or {}).get("team_id") or payload.get("team_id"),
+                reqs={"profile": parsed["lab_profile"], "recipes": [], "models": []},
+                check_readiness=True,
+            )
+
         accepted = self.deliveries.accept_v2_compiled_package(
             package,
-            delivery_key=payload.get("delivery_key") or payload.get("idem_key"),
-            request_id=payload.get("request_id"),
+            delivery_key=delivery_key,
+            request_id=explicit_req_id,
         )
         request_id = accepted["request_id"]
+        bound_target = accepted["delivery"].get("target_id") or target_id
+
+        # Open the v2 package on the bound target mailbox NOW so POST/PUT /v1/requests/<id>/blobs
+        # resolves immediately (200) and authorizes archive, builder_receipt, pack_manifest, and shards.
+        mb = self._mailbox(bound_target, "factory")
+        mb.open_request(request_id, package)
+        self._bind_request_custody(request_id, bound_target, package, published=False)
+        self.deliveries.set_target_binding(request_id, bound_target)
+
         if not payload.get("auto_prepare"):
-            return accepted
+            return {
+                **accepted,
+                "target_id": bound_target,
+                "delivery": self.deliveries.get(request_id),
+            }
+
+        return self.assemble_v2_delivery(request_id, payload)
+
+    def _ensure_v2_blob_local(
+        self,
+        mb: RemoteMailbox,
+        request_id: str,
+        desc: dict,
+        mgr_blobs: BlobStore,
+        local_override: str | Path | None = None,
+    ) -> Path:
+        """Resolve a v2 declared blob: upload local_override if supplied, else fetch from target mailbox /blobs."""
+        sha = desc["sha256"]
+        size = int(desc["size"])
+        name = desc.get("name") or sha[:16]
+        if local_override is not None:
+            src = Path(local_override).expanduser().resolve()
+            if not src.is_file():
+                raise StageError("source_materialization", f"missing_{name}", f"Required file not found: {src}")
+            missing = mb.blobs_missing(request_id, [{"sha256": sha, "size": size}])
+            if missing:
+                mb.blob_upload(request_id, {"sha256": sha, "size": size, "name": name}, src)
+            return src
+        if mgr_blobs.has(sha, size):
+            return mgr_blobs.path(sha)
+        try:
+            mb.blob_download(request_id, {"sha256": sha, "size": size, "name": name}, mgr_blobs)
+        except (MailboxError, RemoteError, OSError) as exc:
+            raise StageError(
+                "source_materialization",
+                "missing_required_blob",
+                f"Blob {name} ({sha[:16]}) has not been uploaded for request {request_id}: {exc}",
+                details={"request_id": request_id, "name": name, "sha256": sha, "size": size},
+            ) from exc
+        return mgr_blobs.path(sha)
+
+    def assemble_v2_delivery(self, request_id: str, payload: dict | None = None) -> dict:
+        """Verify uploaded v2 blobs, build a real loadable OCI image + factory.release/1,
+        bind it to an Agent execution request, upload OCI blobs, and verify release.admit().
+        """
+        payload = dict(payload or {})
+        rec = self.deliveries.get(request_id)
+        if rec is None:
+            raise ValueError(f"Unknown v2 delivery request {request_id!r}")
+        target_id = rec.get("target_id") or payload.get("target_id") or self.resolve_request_target(request_id, "factory")
+        if not target_id:
+            raise ValueError(f"No bound target found for v2 delivery request {request_id!r}")
+
+        mb = self._mailbox(target_id, "factory")
+        mgr_blobs = BlobStore(self.factory_home / "lab-blobs")
+
+        ce = rec["compiled_engine"]
+        archive_path = self._ensure_v2_blob_local(
+            mb, request_id,
+            {"sha256": ce["archive"]["sha256"], "size": ce["archive"]["size"], "name": "compiled-engine.tar"},
+            mgr_blobs,
+            local_override=payload.get("archive_path"),
+        )
+        builder_receipt_path = self._ensure_v2_blob_local(
+            mb, request_id,
+            {"sha256": ce["builder_receipt"]["sha256"], "size": ce["builder_receipt"]["size"], "name": "builder-receipt.json"},
+            mgr_blobs,
+            local_override=payload.get("builder_receipt_path"),
+        )
+        model_spec = rec["model"]
+        pack_manifest_path: Path | None = None
+        if payload.get("pack_manifest_path") is not None:
+            pack_manifest_path = self._ensure_v2_blob_local(
+                mb, request_id,
+                {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
+                mgr_blobs,
+                local_override=payload.get("pack_manifest_path"),
+            )
+        else:
+            # Pull uploaded pack-manifest.json from target mailbox if Factory already uploaded it.
+            try:
+                pack_manifest_path = self._ensure_v2_blob_local(
+                    mb, request_id,
+                    {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
+                    mgr_blobs,
+                    local_override=None,
+                )
+            except StageError:
+                pack_manifest_path = None
+
+        probe = self.probe_target(target_id)
+        caps = probe.get("capabilities") or {}
+        oci_hook_state: dict[str, Any] = {}
+
+        def _bind_and_upload_oci(
+            *,
+            release_doc: dict,
+            release_digest: str,
+            oci_sources: dict[str, Path],
+            exec_package: dict,
+            verified_pack: dict,
+            oci_layout_dir: Path,
+        ) -> dict:
+            agent_req_id = request_id_for(request_id, release_digest, "agent-exec")
+            mb.open_request(agent_req_id, exec_package)
+            self._bind_request_custody(agent_req_id, target_id, exec_package, published=False)
+            self.deliveries.set_target_binding(request_id, target_id, agent_request_id=agent_req_id)
+
+            # Upload ONLY missing OCI blobs (manifest, config, layers) to the target mailbox.
+            all_rel_blobs = release_mod.blobs(release_doc)
+            oci_rows = [b for b in all_rel_blobs if b.get("role", "").startswith("oci-")]
+            if oci_rows:
+                missing_oci = {m["sha256"] for m in mb.blobs_missing(agent_req_id, oci_rows)}
+                for row in oci_rows:
+                    if row["sha256"] in missing_oci:
+                        src = oci_sources.get(row["sha256"])
+                        if src is None:
+                            raise StageError("image_assembly", "missing_oci_blob", f"Built OCI blob missing: {row['sha256']}")
+                        mb.blob_upload(agent_req_id, row, src)
+
+            # Verify engine OCI image via M2 release.admit() (executable_in_layers + manifest/config/platform).
+            verify_store = BlobStore(self.factory_home / "lab-blobs")
+            for sha, src in oci_sources.items():
+                if not verify_store.has(sha):
+                    verify_store.put_file(src, sha)
+            engine_only_doc = {k: v for k, v in release_doc.items() if k != "pack"}
+            if "launch" in engine_only_doc:
+                cleaned_arms = {
+                    aid: {**aspec, "mounts": [m for m in aspec.get("mounts", []) if m.get("role") != "pack"]}
+                    for aid, aspec in engine_only_doc["launch"]["arms"].items()
+                }
+                engine_only_doc["launch"] = release_mod.launch_section(cleaned_arms)
+            engine_only_digest = release_mod.digest_of(engine_only_doc)
+            admission = release_mod.admit(
+                engine_only_doc,
+                engine_only_digest,
+                verify_store,
+                profile=rec["target_profile"],
+                request_id=agent_req_id,
+                package_id=exec_package["package_id"],
+                contract_sha256=rec["contract"]["sha256"],
+            )
+            if admission.get("decision") != "admitted":
+                raise StageError(
+                    "image_assembly",
+                    "oci_admission_rejected",
+                    "Assembled OCI image failed release admission: " + "; ".join(admission.get("problems") or []),
+                    details={"admission": admission},
+                )
+            oci_hook_state.update({
+                "agent_request_id": agent_req_id,
+                "release_doc": release_doc,
+                "release_digest": release_digest,
+                "exec_package": exec_package,
+                "oci_sources": oci_sources,
+            })
+            return {
+                "agent_request_id": agent_req_id,
+                "admission_decision": admission["decision"],
+                "admission_receipt": admission,
+            }
 
         assembled = self.deliveries.assemble_v2_package(
             request_id,
-            archive_path=payload["archive_path"],
-            builder_receipt_path=payload["builder_receipt_path"],
-            pack_manifest_path=payload.get("pack_manifest_path"),
+            archive_path=archive_path,
+            builder_receipt_path=builder_receipt_path,
+            pack_manifest_path=pack_manifest_path,
             authorized_recipe_doc=payload.get("authorized_recipe_doc"),
             local_shard_paths=payload.get("local_shard_paths"),
+            oci_output_dir=self.factory_home / "oci-images" / request_id,
+            on_release_built=_bind_and_upload_oci,
         )
-        model_pack = assembled["model_pack"]
-        target_id = payload.get("target_id") or self._select_target(
-            profile=package["lab_task"]["lab_profile"],
-            affinity=(package["lab_task"].get("extensions") or {}).get("target_affinity") or payload.get("target_affinity"),
-            team_id=(package["lab_task"].get("extensions") or {}).get("team_id") or payload.get("team_id"),
-            reqs={"profile": package["lab_task"]["lab_profile"], "recipes": [], "models": []},
-            check_readiness=True,
-        )
-        probe = self.probe_target(target_id)
-        caps = probe.get("capabilities") or {}
+        model_pack = assembled.get("model_pack") or {
+            "model_id": model_spec["pack_manifest_sha256"][:16],
+            "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
+            "pack_manifest_size": model_spec.get("pack_manifest_size"),
+            "members": [],
+            "total_bytes": 0,
+            "delivery_mode": "staged",
+            "_local_paths": {},
+        }
+        agent_req_id = assembled.get("agent_request_id") or (self.deliveries.get(request_id) or {}).get("agent_request_id")
 
-        # Check Agent's verified store FIRST: only open/transfer missing blobs on a miss!
-        want_sha = model_pack.get("pack_manifest_sha256")
-        avail_models = caps.get("models") if isinstance(caps.get("models"), dict) else {}
-        agent_hit = any(
-            isinstance(e, dict)
-            and e.get("ready")
-            and e.get("readable", True)
-            and (e.get("pack_manifest_sha256") == want_sha or e.get("sha256") == want_sha)
-            for e in avail_models.values()
-        )
-        if not agent_hit and model_pack.get("delivery_mode") == "transfer_blobs" and model_pack.get("members"):
-            mb = self._mailbox(target_id, "factory")
-            try:
-                mb.package(request_id)
-            except Exception:
-                public_pack = {k: v for k, v in model_pack.items() if not k.startswith("_")}
-                staging_pkg = {
-                    "schema": "factory.lab-package/1",
-                    "package_id": package["package_id"],
-                    "origin": {"task_id": package["origin"]["task_id"], "node_id": package["origin"]["node_id"]},
-                    "contract": {
-                        "id": package["contract"]["id"],
-                        "sha256": package["contract"]["sha256"],
-                        "format": 2,
-                        "document": package["contract"]["document"] if isinstance(package["contract"]["document"], dict) else {},
+        # Stage 4: Check Agent's pre-staged store first; on miss, verify/transfer only missing pack shards.
+        if model_pack.get("members") and agent_req_id:
+            missing_shards = mb.blobs_missing(agent_req_id, model_pack["members"])
+            if not missing_shards:
+                model_pack = dict(model_pack, delivery_mode="transfer_blobs")
+                readiness_result = self.deliveries.ensure_model_readiness(
+                    request_id,
+                    model_pack=model_pack,
+                    target_capabilities=caps,
+                    transfer_fn=lambda rid, members, paths: {
+                        "target_id": target_id,
+                        "request_id": agent_req_id,
+                        "total_members": len(members),
+                        "missing_count": 0,
+                        "reused_count": len(members),
+                        "bytes_transferred": 0,
+                        "already_verified_in_blobstore": True,
                     },
-                    "lab_task": {
-                        "schema": "factory.lab-task/1",
-                        "lab_task_id": package["lab_task"]["lab_task_id"],
-                        "purpose": package["lab_task"]["purpose"],
-                        "contract": {"id": package["contract"]["id"]},
-                        "subjects": {},
-                        "arms": {},
-                        "tests": [],
-                    },
-                    "subjects": {},
-                    "release": {
-                        "digest": assembled["assembly_receipt"]["bundle_sha256"],
-                        "document": {
-                            "schema": "factory.release/1",
-                            "pack": {
-                                "format": public_pack["format"],
-                                "first": public_pack["first"],
-                                "bytes": public_pack["total_bytes"],
-                                "members": public_pack["members"],
-                            },
-                        },
-                    },
-                }
-                mb.open_request(request_id, staging_pkg)
-                self._bind_request_custody(request_id, target_id, staging_pkg, published=False)
+                )
+            else:
+                readiness_result = self.deliveries.ensure_model_readiness(
+                    request_id,
+                    model_pack=model_pack,
+                    target_capabilities=caps,
+                    transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(target_id, agent_req_id, members, paths),
+                )
+        else:
+            readiness_result = self.deliveries.ensure_model_readiness(
+                request_id,
+                model_pack=model_pack,
+                target_capabilities=caps,
+                transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(
+                    target_id, agent_req_id or rid, members, paths
+                ),
+            )
 
-        readiness_result = self.deliveries.ensure_model_readiness(
-            request_id,
-            model_pack=model_pack,
-            target_capabilities=caps,
-            transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(target_id, rid, members, paths),
-        )
+        # If all release blobs (OCI + pack) are now on the target, run full release.admit() (engine + pack + launch).
+        if oci_hook_state.get("release_doc") and agent_req_id:
+            r_doc = oci_hook_state["release_doc"]
+            r_dig = oci_hook_state["release_digest"]
+            e_pkg = oci_hook_state["exec_package"]
+            all_rel = release_mod.blobs(r_doc)
+            if not mb.blobs_missing(agent_req_id, all_rel):
+                verify_store = BlobStore(self.factory_home / "lab-blobs")
+                pull_blobs(mb, agent_req_id, all_rel, verify_store)
+                full_adm = release_mod.admit(
+                    r_doc,
+                    r_dig,
+                    verify_store,
+                    profile=rec["target_profile"],
+                    request_id=agent_req_id,
+                    package_id=e_pkg["package_id"],
+                    contract_sha256=rec["contract"]["sha256"],
+                )
+                if full_adm.get("decision") != "admitted":
+                    raise StageError(
+                        "image_assembly",
+                        "full_release_admission_rejected",
+                        "Assembled release (engine+pack) failed admission: " + "; ".join(full_adm.get("problems") or []),
+                        details={"admission": full_adm},
+                    )
+
+        dispatch_info = None
+        if payload.get("publish"):
+            dispatch_info = self.dispatch_v2_delivery(request_id)
+
+        rec_now = self.deliveries.get(request_id)
         return {
-            **accepted,
+            "reused": bool(assembled.get("reused")),
+            "request_id": request_id,
+            "agent_request_id": agent_req_id,
+            "engine_id": rec["engine_id"],
             "target_id": target_id,
+            "custody_receipt": rec["custody_receipt"],
             "assembly_receipt": assembled["assembly_receipt"],
+            "release_digest": assembled["assembly_receipt"].get("release_digest"),
             "target_bundle": assembled["target_bundle"],
             "model_readiness": readiness_result,
+            **({"dispatch": dispatch_info} if dispatch_info is not None else {}),
+            "delivery": rec_now,
+        }
+
+    def dispatch_v2_delivery(self, request_id: str) -> dict:
+        """Publish the assembled v2 execution package to the bound Lab Agent mailbox."""
+        rec = self.deliveries.get(request_id)
+        if rec is None:
+            raise ValueError(f"Unknown v2 delivery request {request_id!r}")
+        asm = rec.get("assembly_receipt")
+        agent_req_id = rec.get("agent_request_id") or (asm or {}).get("agent_request_id")
+        target_id = rec.get("target_id")
+        if not asm or not agent_req_id or not target_id:
+            raise StageError(
+                "runtime_evaluation",
+                "assembly_required_before_dispatch",
+                f"Request {request_id} must complete OCI assembly before dispatching to Lab Agent",
+            )
+        mb = self._mailbox(target_id, "factory")
+        thread = mb.thread(agent_req_id)
+        if not request_published(thread):
+            exec_pkg = mb.package(agent_req_id)
+            mb.post(
+                agent_req_id,
+                "factory",
+                "request",
+                {
+                    "package_id": exec_pkg["package_id"],
+                    "v2_request_id": request_id,
+                    "v2_package_id": rec["package_id"],
+                    "engine_id": rec["engine_id"],
+                    "release_digest": asm["release_digest"],
+                    "lab_profile": rec["target_profile"],
+                },
+            )
+        with self._lock:
+            if agent_req_id in self.req_custody:
+                self.req_custody[agent_req_id]["published"] = True
+                self.req_custody[agent_req_id]["updated_at"] = utc_now()
+                self._save_state()
+        self.deliveries.record_runtime_dispatch(request_id, target_id=target_id, mailbox_request_id=agent_req_id)
+        return {
+            "request_id": request_id,
+            "agent_request_id": agent_req_id,
+            "target_id": target_id,
+            "published": True,
+            "delivery": self.deliveries.get(request_id),
+        }
+
+    def collect_v2_delivery(self, request_id: str) -> dict:
+        """Collect and validate the Lab Agent's report for a v2 delivery, index measurements,
+        and record a separate correlated runtime_receipt.
+        """
+        rec = self.deliveries.get(request_id)
+        if rec is None:
+            raise ValueError(f"Unknown v2 delivery request {request_id!r}")
+        asm = rec.get("assembly_receipt") or {}
+        agent_req_id = rec.get("agent_request_id") or asm.get("agent_request_id")
+        target_id = rec.get("target_id")
+        if not agent_req_id or not target_id:
+            raise ValueError(f"Delivery {request_id!r} has not been assembled/dispatched to a Lab Agent")
+
+        mb = self._mailbox(target_id, "factory")
+        thread = mb.thread(agent_req_id)
+        state = thread.get("state")
+        if state != "reported":
+            return {
+                "request_id": request_id,
+                "agent_request_id": agent_req_id,
+                "target_id": target_id,
+                "state": state,
+                "reported": False,
+                "delivery": self.deliveries.get(request_id),
+            }
+
+        exec_pkg = mb.package(agent_req_id)
+        message = delivery_report_message(agent_req_id, exec_pkg, thread)
+        body = message["body"]
+        attached = list(message.get("files") or [])
+        problems = return_problems(body, exec_pkg, agent_req_id, attached)
+        valid = len(problems) == 0
+        verdict = verdict_of(body) if valid else "fail"
+        envelope_bytes = (canonical(message) + "\n").encode("utf-8")
+        report_sha256 = hashlib.sha256(envelope_bytes).hexdigest()
+
+        task_id = rec["task_id"]
+        with Store(self.factory_home) as store:
+            try:
+                store.get_task(task_id)
+            except NotFound:
+                store.create_task({
+                    "task_id": task_id,
+                    "objective": f"v2 delivery {request_id} ({rec['package_id']})",
+                    "contract_id": rec["contract"]["id"],
+                    "constraints": {"contract_sha256": rec["contract"]["sha256"]},
+                })
+            pkg_art_id = f"lab-package:{exec_pkg['package_id']}"
+            store.put_artifact(task_id, pkg_art_id, (canonical(exec_pkg) + "\n").encode("utf-8"), "application/json", None)
+            report_art_id = f"{agent_req_id}:report.json"
+            store.put_artifact(task_id, report_art_id, envelope_bytes, "application/json", None)
+            file_art_ids = [report_art_id]
+            for ref in attached:
+                fpath = mb.file_path(agent_req_id, ref)
+                aid = f"{agent_req_id}:file:{ref['sha256'][:16]}:{ref['name']}"
+                store.put_artifact(task_id, aid, fpath, ref.get("media_type") or "application/octet-stream", None)
+                file_art_ids.append(aid)
+            obs_id = f"{agent_req_id}:report"
+            try:
+                store._get("observations", task_id, obs_id)
+            except NotFound:
+                store.append_observation(task_id, {
+                    "obs_id": obs_id,
+                    "kind": "lab_report",
+                    "values": {
+                        "request_id": agent_req_id,
+                        "v2_request_id": request_id,
+                        "package_id": exec_pkg["package_id"],
+                        "engine_id": rec["engine_id"],
+                        "valid": valid,
+                        "verdict": verdict,
+                        "outcome": body.get("outcome"),
+                        "problems": problems,
+                    },
+                    "source_artifacts": file_art_ids,
+                })
+
+        indexed_rows = self.index.index_request(task_id, agent_req_id)
+        runtime_receipt = self.deliveries.record_runtime_outcome(
+            request_id,
+            report_sha256=report_sha256,
+            outcome=str(body.get("outcome") or "completed"),
+            valid=valid,
+            verdict=verdict,
+            summary=str(body.get("summary") or f"verdict={verdict}"),
+            problems=problems,
+        )
+        return {
+            "request_id": request_id,
+            "agent_request_id": agent_req_id,
+            "target_id": target_id,
+            "state": "reported",
+            "reported": True,
+            "valid": valid,
+            "verdict": verdict,
+            "problems": problems,
+            "report_sha256": report_sha256,
+            "indexed_measurements": indexed_rows,
+            "runtime_receipt": runtime_receipt,
             "delivery": self.deliveries.get(request_id),
         }
 
@@ -2542,6 +2910,14 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 if method == "POST":
+                    if path in ("/v1/deliveries/source", "/v1/packages/v2") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
+                        role = manager.auth_role(self.headers.get("Authorization", ""))
+                        if role != "factory":
+                            self._send_json(
+                                401 if role is None else 403,
+                                {"error": "A valid Factory bearer token is required"},
+                            )
+                            return
                     body = self._read_json()
                     if path == "/v1/reconcile":
                         self._send_json(200, manager.reconcile_gateway_state())
@@ -2565,6 +2941,18 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/packages/v2":
                         self._send_json(200, manager.submit_v2_package(body))
                         return
+                    v2m = PACKAGE_V2_ACTION_ROUTE.fullmatch(path)
+                    if v2m:
+                        req_id, action = v2m.group("id"), v2m.group("action")
+                        if action == "assemble":
+                            self._send_json(200, manager.assemble_v2_delivery(req_id, body))
+                            return
+                        if action == "dispatch":
+                            self._send_json(200, manager.dispatch_v2_delivery(req_id))
+                            return
+                        if action == "collect":
+                            self._send_json(200, manager.collect_v2_delivery(req_id))
+                            return
                     if path == "/v1/measurements/rebuild":
                         self._send_json(200, manager.index.rebuild_from_store())
                         return

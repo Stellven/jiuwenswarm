@@ -23,6 +23,7 @@ if str(DEPLOY_DIR) not in sys.path:
 
 import lab_loop_manager as llm  # noqa: E402
 from jiuwenswarm.factory import contract_v2  # noqa: E402
+from jiuwenswarm.factory import release as release_mod  # noqa: E402
 from jiuwenswarm.factory.lab_agent import LabAgent  # noqa: E402
 from jiuwenswarm.factory.lab_http import RemoteMailbox, serve  # noqa: E402
 from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for  # noqa: E402
@@ -31,6 +32,7 @@ from jiuwenswarm.factory.lab_packaging import (  # noqa: E402
     DeliveryConflictError,
     StageError,
     build_model_pack_descriptor,
+    seal_lab_package_v2,
 )
 from jiuwenswarm.factory.store import Store  # noqa: E402
 
@@ -470,18 +472,20 @@ def test_issue_127_source_delivery_packaging_model_transfer_and_conflicts(tmp_pa
             "contract": {"id": "mimo-iq2-xs-v1", "sha256": "c" * 64},
         }
 
-        # Stage 1 custody ACK + idempotent retry + 409 conflict on changed payload.
-        st1, ack1 = _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff)
+        # Stage 1 custody ACK + idempotent retry + 409 conflict on changed payload (Factory token required).
+        assert _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff)[0] == 401
+        assert _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff, token=RSI_TOKEN)[0] == 403
+        st1, ack1 = _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff, token=FACTORY_TOKEN)
         assert st1 == 200 and ack1["reused"] is False
         req_id = ack1["request_id"]
         assert ack1["custody_receipt"]["candidate_revision"]["head_tree"] == base_handoff["source"]["head_tree"]
 
-        st2, ack2 = _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff)
+        st2, ack2 = _http_json("POST", f"{gw_url}/v1/deliveries/source", base_handoff, token=FACTORY_TOKEN)
         assert st2 == 200 and ack2["reused"] is True and ack2["request_id"] == req_id
 
         changed = json.loads(json.dumps(base_handoff))
         changed["source"]["head_tree"] = "a" * 40
-        st_conflict, body_conflict = _http_json("POST", f"{gw_url}/v1/deliveries/source", changed)
+        st_conflict, body_conflict = _http_json("POST", f"{gw_url}/v1/deliveries/source", changed, token=FACTORY_TOKEN)
         assert st_conflict == 409 and body_conflict["code"] == "delivery_payload_conflict"
 
         # Now run Stages 2..5 on a NEW non-pre-staged quantized model pack -> verifies Test Target assembly
@@ -757,7 +761,7 @@ def test_issue_135_custody_inspection_readiness_proxy_task_comparison_and_v2_ir(
         }
         reqs = llm._extract_package_requirements(v2_pkg)
         assert reqs["profile"] == "spark-gb10"
-        assert reqs["models"] == ["a" * 64]
+        assert reqs["models"] == []
         chosen = gw_mgr._select_target_for_package(v2_pkg, check_readiness=True)
         assert chosen == "spark-135"
     finally:
@@ -933,7 +937,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     staged_manifest_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
         "model_id": "mimo-iq2-xs",
-        "files": [{"name": "mimo-iq2-xs.gguf", "sha256": hashlib.sha256(staged_shard_bytes).hexdigest(), "size": len(staged_shard_bytes), "role": "shard"}],
+        "files": [{"name": "mimo-iq2-xs.gguf", "sha256": hashlib.sha256(staged_shard_bytes).hexdigest(), "bytes": len(staged_shard_bytes), "role": "shard"}],
     }).encode("utf-8")
     staged_manifest_path.write_bytes(staged_manifest_bytes)
     staged_manifest_sha = hashlib.sha256(staged_manifest_bytes).hexdigest()
@@ -949,8 +953,8 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         "format": "factory.pack-manifest/1",
         "model_id": "mimo-bpw25-new",
         "files": [
-            {"name": miss_shard1.name, "sha256": miss_s1_sha, "size": miss_shard1.stat().st_size, "role": "shard"},
-            {"name": miss_shard2.name, "sha256": miss_s2_sha, "size": miss_shard2.stat().st_size, "role": "shard"},
+            {"name": miss_shard1.name, "sha256": miss_s1_sha, "bytes": miss_shard1.stat().st_size, "role": "shard"},
+            {"name": miss_shard2.name, "sha256": miss_s2_sha, "bytes": miss_shard2.stat().st_size, "role": "shard"},
         ],
     }).encode("utf-8")
     miss_manifest_path.write_bytes(miss_manifest_bytes)
@@ -983,16 +987,17 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         ],
     )
     try:
-        def make_v2_pkg(pkg_id: str, manifest_sha: str, manifest_size: int, *, include_role: bool = True, source_ref: str | None = None, recipe_sha: str | None = None):
+        def make_v2_pkg(manifest_sha: str, manifest_size: int, *, include_role: bool = True, source_ref: str | None = None, recipe_sha: str | None = None):
             arm_obj = {"id": "cand-arm", "args": ["--ctx-size", "4096"], "env": {}}
             if include_role:
                 arm_obj["role"] = "candidate"
             model_obj = {"pack_manifest_sha256": manifest_sha, "pack_manifest_size": manifest_size}
             if source_ref:
                 model_obj["source_ref"] = source_ref
-            return {
+            contract_doc = {"arms": [{"id": "cand-arm", "role": "candidate"}]}
+            contract_sha = hashlib.sha256(canonical(contract_doc).encode("utf-8")).hexdigest()
+            return seal_lab_package_v2({
                 "schema": "factory.lab-package/2",
-                "package_id": pkg_id,
                 "origin": {
                     "run_id": "run-v2-001",
                     "task_id": "task-v2-001",
@@ -1001,8 +1006,8 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 },
                 "contract": {
                     "id": "mimo-iq2-xs-v1",
-                    "sha256": "c" * 64,
-                    "document": {"arms": [{"id": "cand-arm", "role": "candidate"}]},
+                    "sha256": contract_sha,
+                    "document": contract_doc,
                 },
                 "compiled_engine": {
                     "archive": {"sha256": archive_sha, "size": len(archive_bytes)},
@@ -1026,11 +1031,11 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                     ],
                     "extensions": {},
                 },
-            }
+            })
 
         # Case 1: Agent ALREADY holds staged_manifest_sha -> complete hit => ZERO weight bytes transferred!
         # Also test arm.role omitted -> falls back cleanly to contract.document.arms role="candidate".
-        pkg_hit = make_v2_pkg("labpkg-" + "a" * 32, staged_manifest_sha, len(staged_manifest_bytes), include_role=False)
+        pkg_hit = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), include_role=False)
         st_hit, res_hit = _http_json(
             "POST",
             f"{gw_url}/v1/packages/v2",
@@ -1042,13 +1047,17 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 "builder_receipt_path": str(builder_receipt_path),
                 "pack_manifest_path": str(staged_manifest_path),
             },
+            token=FACTORY_TOKEN,
         )
-        assert st_hit == 200
+        assert st_hit == 200, res_hit
         assert res_hit["engine_id"] == archive_sha
         assert res_hit["custody_receipt"]["role"] == "candidate"
         assert res_hit["assembly_receipt"]["executable"] == {"path": "bin/llama-server", "sha256": bin_sha, "size": len(bin_bytes)}
         assert res_hit["assembly_receipt"]["container_entrypoint"] == "/opt/llamacpp/llama-server"
         assert res_hit["assembly_receipt"]["image_digest"].startswith("sha256:")
+        assert res_hit["assembly_receipt"]["admission_decision"] == "admitted"
+        assert Path(res_hit["assembly_receipt"]["oci_layout_dir"], "oci-layout").is_file()
+        assert Path(res_hit["assembly_receipt"]["oci_layout_dir"], "index.json").is_file()
         assert res_hit["model_readiness"]["mode"] == "staged"
         assert res_hit["model_readiness"]["transferred_bytes"] == 0
 
@@ -1056,7 +1065,6 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         # pre-seed shard1 on Agent, verify Lab Manager transfers ONLY missing shard2 via /blobs!
         target_mb.blobs.put_file(miss_shard1, miss_s1_sha)
         pkg_miss = make_v2_pkg(
-            "labpkg-" + "b" * 32,
             miss_manifest_sha,
             len(miss_manifest_bytes),
             source_ref="oci://registry.local/packs/mimo-bpw25",
@@ -1073,6 +1081,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 "pack_manifest_path": str(miss_manifest_path),
                 "local_shard_paths": {miss_s1_sha: str(miss_shard1), miss_s2_sha: str(miss_shard2)},
             },
+            token=FACTORY_TOKEN,
         )
         assert st_miss == 200
         assert res_miss["model_readiness"]["mode"] == "transferred_blobs"
@@ -1083,7 +1092,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         assert res_miss["target_bundle"]["model_pack"]["mount"] == {"role": "pack", "target": "/pack", "readonly": True}
 
         # Case 3: Assembly recipe digest mismatch -> explicit 422 stage failure at image_assembly!
-        pkg_bad_recipe = make_v2_pkg("labpkg-" + "c" * 32, staged_manifest_sha, len(staged_manifest_bytes), recipe_sha="0" * 64)
+        pkg_bad_recipe = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), recipe_sha="0" * 64)
         st_bad, bad_body = _http_json(
             "POST",
             f"{gw_url}/v1/packages/v2",
@@ -1094,6 +1103,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 "archive_path": str(archive_path),
                 "builder_receipt_path": str(builder_receipt_path),
             },
+            token=FACTORY_TOKEN,
         )
         assert st_bad == 422
         assert bad_body["stage"] == "image_assembly"
@@ -1101,5 +1111,348 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Full v2 Acceptance E2E: Auth -> Custody -> Blob Upload -> Real OCI Assembly ->
+#    Gateway Restart -> Conflicting Retry (409) -> Agent Admit/Run/Report ->
+#    Manager Report Validation & Separate Correlated Runtime Receipt
+# ---------------------------------------------------------------------------
+def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path):
+    import io
+    import tarfile
+    from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
+
+    target_srv, target_url, target_mb = _start_target_mailbox(tmp_path, "spark-e2e-v2")
+
+    # 1. Prepare realistic compiled_engine.archive, builder_receipt, contract, and model pack.
+    bin_bytes = b"\x7fELF-ARM64-LLAMA-SERVER-V2-E2E" * 128
+    lib_bytes = b"\x7fELF-ARM64-LIBLLAMA-V2-E2E" * 64
+    bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+    lib_sha = hashlib.sha256(lib_bytes).hexdigest()
+    ce_manifest = {
+        "schema": "factory.compiled-engine/1",
+        "executable": "llama-server",
+        "files": [
+            {"path": "bin/llama-server", "sha256": bin_sha, "size": len(bin_bytes)},
+            {"path": "lib/libllama.so", "sha256": lib_sha, "size": len(lib_bytes)},
+        ],
+    }
+    ce_manifest_bytes = json.dumps(ce_manifest, sort_keys=True).encode("utf-8")
+    archive_path = tmp_path / "cand-a-engine.tar"
+    with tarfile.open(archive_path, "w") as tf:
+        for name, data in (
+            ("manifest.json", ce_manifest_bytes),
+            ("bin/llama-server", bin_bytes),
+            ("lib/libllama.so", lib_bytes),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    archive_bytes = archive_path.read_bytes()
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    br_path = tmp_path / "cand-a-builder-receipt.json"
+    br_bytes = json.dumps({
+        "schema": "factory.builder-receipt/1",
+        "archive_sha256": archive_sha,
+        "target_platform": "linux/arm64",
+    }).encode("utf-8")
+    br_path.write_bytes(br_bytes)
+    br_sha = hashlib.sha256(br_bytes).hexdigest()
+
+    shard1 = tmp_path / "mimo-v2-00001-of-00002.gguf"
+    shard2 = tmp_path / "mimo-v2-00002-of-00002.gguf"
+    shard1.write_bytes(b"SHARD-1-WEIGHTS-V2" * 256)
+    shard2.write_bytes(b"SHARD-2-WEIGHTS-V2" * 256)
+    s1_sha = hashlib.sha256(shard1.read_bytes()).hexdigest()
+    s2_sha = hashlib.sha256(shard2.read_bytes()).hexdigest()
+    pm_path = tmp_path / "pack-manifest.json"
+    pm_bytes = json.dumps({
+        "format": "factory.pack-manifest/1",
+        "model_id": "mimo-v2-iq2-xs",
+        "files": [
+            {"name": shard1.name, "sha256": s1_sha, "bytes": shard1.stat().st_size, "role": "shard"},
+            {"name": shard2.name, "sha256": s2_sha, "bytes": shard2.stat().st_size, "role": "shard"},
+        ],
+    }).encode("utf-8")
+    pm_path.write_bytes(pm_bytes)
+    pm_sha = hashlib.sha256(pm_bytes).hexdigest()
+
+    cpath, cpath_sha = _write_contract(tmp_path / "v2-contract.json", contract_id="mimo-v2-acceptance")
+    contract_doc = json.loads(cpath.read_text(encoding="utf-8"))
+    # Match PR #171 sender: contract.sha256 is file_sha256 of pretty-printed on-disk contract.json!
+    contract_sha = cpath_sha
+    recipe_def = assembly_recipe_definition("llama-spark-runtime")
+
+    pkg_a_unsigned = {
+        "schema": "factory.lab-package/2",
+        "origin": {
+            "run_id": "run-e2e-v2-01",
+            "task_id": "task-e2e-v2-01",
+            "node_id": "deliver-cand-a",
+            "candidate_id": "cand-alpha",
+        },
+        "contract": {
+            "id": "mimo-v2-acceptance",
+            "sha256": contract_sha,
+            "document": contract_doc,
+        },
+        "compiled_engine": {
+            "archive": {"sha256": archive_sha, "size": len(archive_bytes)},
+            "builder_receipt": {"sha256": br_sha, "size": len(br_bytes)},
+        },
+        "lab_task": {
+            "lab_task_id": "lt-e2e-v2-01",
+            "purpose": "acceptance",
+            "lab_profile": "spark-gb10",
+            "assembly_recipe": {"ref": "llama-spark-runtime", "sha256": recipe_def["sha256"]},
+            "model": {"pack_manifest_sha256": pm_sha, "pack_manifest_size": len(pm_bytes)},
+            "arm": {"id": "candidate", "args": ["--ctx-size", "2048"], "env": {"LLAMA_LOG_COLORS": "0"}},
+            "tests": [
+                {
+                    "id": "measure",
+                    "profiled": False,
+                    "workload": {"ref": "pp512_tg32", "sha256": "d" * 64},
+                    "benchmark": {"ref": "llama-bench", "sha256": "e" * 64},
+                    "repeats": 3,
+                }
+            ],
+            "extensions": {},
+        },
+    }
+    # Use PR #171's exact full 64-hex `labpkg-<sha256>` package_id convention!
+    pkg_a = dict(pkg_a_unsigned, package_id="labpkg-" + hashlib.sha256(canonical(pkg_a_unsigned).encode("utf-8")).hexdigest())
+
+    # Pre-seed shard1 on target mailbox to prove missing-only upload negotiates ONLY shard2!
+    target_mb.blobs.put_file(shard1, s1_sha)
+
+    gw_mgr, gw_srv, gw_url, cfg_path = _start_gateway(
+        tmp_path,
+        [
+            {
+                "target_id": "spark-e2e-v2",
+                "team_id": "team-a",
+                "profile": "spark-gb10",
+                "enabled": True,
+                "mailbox_url": target_url,
+                "capabilities": {
+                    "recipes": ["llama-spark-runtime"],
+                    "build_cache_ready": True,
+                    "disk_free_bytes": 200 * (1 << 30),
+                    "models": {},
+                },
+            }
+        ],
+    )
+    restarted_srv = None
+    try:
+        # Step A: Auth enforcement BEFORE any custody write (#4).
+        st_noauth, _ = _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": pkg_a, "delivery_key": "k-alpha"})
+        assert st_noauth == 401
+        st_rsi, _ = _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": pkg_a, "delivery_key": "k-alpha"}, token=RSI_TOKEN)
+        assert st_rsi == 403
+        assert gw_mgr.deliveries.list_deliveries() == []
+
+        # Step B: Package seal verification (#5) — reject bad package_id, mismatched contract.sha256, missing pack_manifest_size.
+        bad_id_pkg = json.loads(json.dumps(pkg_a))
+        bad_id_pkg["package_id"] = "labpkg-" + "0" * 32
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": bad_id_pkg}, token=FACTORY_TOKEN)[0] == 400
+
+        bad_contract_pkg = json.loads(json.dumps(pkg_a))
+        bad_contract_pkg["contract"]["sha256"] = "1" * 64
+        bad_contract_pkg = seal_lab_package_v2(bad_contract_pkg)
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": bad_contract_pkg}, token=FACTORY_TOKEN)[0] == 400
+
+        missing_size_pkg = json.loads(json.dumps(pkg_a))
+        del missing_size_pkg["lab_task"]["model"]["pack_manifest_size"]
+        missing_size_pkg = seal_lab_package_v2(missing_size_pkg)
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": missing_size_pkg}, token=FACTORY_TOKEN)[0] == 400
+        assert gw_mgr.deliveries.list_deliveries() == []
+
+        # Step C: Authenticated custody intake (plain submission, NO auto_prepare) (#1).
+        st_cust, cust = _http_json(
+            "POST",
+            f"{gw_url}/v1/packages/v2",
+            {"package": pkg_a, "delivery_key": "k-alpha"},
+            token=FACTORY_TOKEN,
+        )
+        assert st_cust == 200
+        req_id = cust["request_id"]
+        assert cust["target_id"] == "spark-e2e-v2"
+        assert cust["engine_id"] == archive_sha
+        # Stages must NOT claim completion before blobs arrive!
+        assert cust["delivery"]["stages"]["source_materialization"]["status"] == "awaiting_blobs"
+        assert cust["delivery"]["stages"]["compilation"]["status"] == "pending"
+        assert cust["delivery"]["stages"]["image_assembly"]["status"] == "pending"
+
+        # Step D: Factory immediately negotiates & uploads declared blobs through the Gateway (#1) — 200, NOT 404!
+        factory_mb = RemoteMailbox(gw_url, token=FACTORY_TOKEN, cache=tmp_path / "factory-sender-cache")
+        initial_descs = [
+            {"name": "compiled-engine.tar", "sha256": archive_sha, "size": len(archive_bytes)},
+            {"name": "builder-receipt.json", "sha256": br_sha, "size": len(br_bytes)},
+            {"name": "pack-manifest.json", "sha256": pm_sha, "size": len(pm_bytes)},
+        ]
+        missing_initial = factory_mb.blobs_missing(req_id, initial_descs)
+        assert {m["sha256"] for m in missing_initial} == {archive_sha, br_sha, pm_sha}
+        factory_mb.blob_upload(req_id, initial_descs[0], archive_path)
+        factory_mb.blob_upload(req_id, initial_descs[1], br_path)
+        factory_mb.blob_upload(req_id, initial_descs[2], pm_path)
+
+        # Once pack-manifest.json is uploaded, its shards are dynamically authorized on /blobs!
+        shard_descs = [
+            {"name": shard1.name, "sha256": s1_sha, "size": shard1.stat().st_size},
+            {"name": shard2.name, "sha256": s2_sha, "size": shard2.stat().st_size},
+        ]
+        missing_shards = factory_mb.blobs_missing(req_id, shard_descs)
+        # shard1 was pre-seeded on target, so ONLY shard2 is missing!
+        assert [m["sha256"] for m in missing_shards] == [s2_sha]
+        factory_mb.blob_upload(req_id, shard_descs[1], shard2)
+        assert factory_mb.blobs_missing(req_id, shard_descs) == []
+
+        # Step E: Real OCI Image Assembly from uploaded blobs (#2) — produces real loadable OCI layout + release!
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2/{req_id}/assemble", {})[0] == 401
+        st_asm, asm = _http_json("POST", f"{gw_url}/v1/packages/v2/{req_id}/assemble", {}, token=FACTORY_TOKEN)
+        assert st_asm == 200, asm
+        asm_receipt = asm["assembly_receipt"]
+        agent_req_id = asm["agent_request_id"]
+        assert agent_req_id and agent_req_id != req_id
+        assert asm_receipt["image_digest"].startswith("sha256:")
+        assert asm_receipt["oci_config_digest"].startswith("sha256:")
+        assert len(asm_receipt["oci_layer_digests"]) == 1
+        assert asm_receipt["admission_decision"] == "admitted"
+        assert Path(asm_receipt["oci_layout_dir"], "oci-layout").is_file()
+        assert Path(asm_receipt["oci_layout_dir"], "index.json").is_file()
+        # Now source_materialization, compilation, image_assembly, and model_readiness are completed!
+        for stage_name in ("source_materialization", "compilation", "image_assembly", "model_readiness"):
+            assert asm["delivery"]["stages"][stage_name]["status"] == "completed"
+        assert asm["delivery"]["stages"]["runtime_evaluation"]["status"] == "pending"
+
+        # Step F: Restart Gateway and test conflicting retry (same request_id + new delivery_key + changed candidate -> 409) (#3).
+        gw_srv.shutdown()
+        gw_srv.server_close()
+
+        restarted_mgr = llm.NSparkLabManager(cfg_path)
+        restarted_srv = ThreadingHTTPServer(("127.0.0.1", 0), llm.make_handler(restarted_mgr))
+        restarted_url = f"http://127.0.0.1:{restarted_srv.server_address[1]}"
+        threading.Thread(target=restarted_srv.serve_forever, daemon=True).start()
+
+        pkg_b = json.loads(json.dumps(pkg_a))
+        pkg_b["origin"]["candidate_id"] = "cand-beta-conflict"
+        pkg_b = seal_lab_package_v2(pkg_b)
+
+        # New delivery_key + existing request_id + different candidate -> MUST return 409 and preserve original!
+        st_409_a, body_409_a = _http_json(
+            "POST",
+            f"{restarted_url}/v1/packages/v2",
+            {"package": pkg_b, "delivery_key": "k-beta-new-key", "request_id": req_id},
+            token=FACTORY_TOKEN,
+        )
+        assert st_409_a == 409
+        assert body_409_a["code"] == "delivery_payload_conflict"
+
+        # Same delivery_key + different candidate -> ALSO 409!
+        st_409_b, body_409_b = _http_json(
+            "POST",
+            f"{restarted_url}/v1/packages/v2",
+            {"package": pkg_b, "delivery_key": "k-alpha"},
+            token=FACTORY_TOKEN,
+        )
+        assert st_409_b == 409
+
+        # Identical retry after restart -> 200 with original custody receipt preserved!
+        st_idem, idem = _http_json(
+            "POST",
+            f"{restarted_url}/v1/packages/v2",
+            {"package": pkg_a, "delivery_key": "k-alpha", "request_id": req_id},
+            token=FACTORY_TOKEN,
+        )
+        assert st_idem == 200
+        assert idem["reused"] is True
+        assert idem["custody_receipt"] == cust["custody_receipt"]
+        st_get, preserved = _http_json("GET", f"{restarted_url}/v1/deliveries/{req_id}")
+        assert st_get == 200
+        assert preserved["candidate_id"] == "cand-alpha"
+        assert preserved["assembly_receipt"]["image_digest"] == asm_receipt["image_digest"]
+
+        # Step G: Dispatch assembled release to Lab Agent -> unmodified LabAgent admits real OCI image + /pack & reports!
+        st_disp, disp = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/dispatch", {}, token=FACTORY_TOKEN)
+        assert st_disp == 200
+        assert disp["published"] is True
+        assert disp["delivery"]["stages"]["runtime_evaluation"]["status"] == "running"
+
+        agent_cache = tmp_path / "agent-blob-cache"
+        agent_state = tmp_path / "agent-state" if hasattr(os, "O_DIRECTORY") else None
+        agent = LabAgent(target_mb, name="spark-e2e-v2", kind="operator", profile="spark-gb10", cache=agent_cache, state=agent_state)
+        inbox_ids = [row["request_id"] for row in agent.inbox()]
+        assert agent_req_id in inbox_ids
+        assert req_id not in inbox_ids  # Raw unassembled intake request is never exposed to Agent inbox.
+
+        admission = agent.admit(agent_req_id, verify=True)
+        assert admission["decision"] == "admitted"
+        assert admission["image"]["manifest_digest"] == asm_receipt["image_digest"]
+        assert admission["executable_sha256"] == bin_sha
+        assert Path(admission["pack"]["view"], shard1.name).is_file()
+        assert Path(admission["pack"]["view"], shard2.name).is_file()
+
+        # Verify Agent can materialize a real loadable OCI Image Layout view for `docker load`!
+        exec_pkg = target_mb.package(agent_req_id)
+        agent_oci_view = release_mod.oci_view(agent.blob_store(), exec_pkg["release"]["document"]["engine"], "agent-load-check")
+        assert (agent_oci_view / "oci-layout").is_file()
+        assert (agent_oci_view / "index.json").is_file()
+
+        agent.accept(agent_req_id, note="admitted real OCI v2 image")
+        agent.report(agent_req_id, {
+            "outcome": "completed",
+            "summary": "v2 OCI candidate evaluated cleanly",
+            "sections": {"setup": "spark-gb10 oci", "results": "decode 52.4 tok/s", "deviations": "none"},
+            "results": [
+                {"test_id": "measure", "arm": "candidate", "metric": "decode_rate", "unit": "tokens/s", "value": 52.4, "samples": [52.1, 52.4, 52.7]},
+                {"test_id": "measure", "arm": "candidate", "metric": "ttft", "unit": "ms", "value": 84.2, "samples": [83.9, 84.2, 84.5]},
+            ],
+            "checks": [],
+        })
+
+        # Step H: Manager collects, validates report, indexes SQLite measurements, and emits separate correlated runtime_receipt!
+        st_col, col = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/collect", {}, token=FACTORY_TOKEN)
+        assert st_col == 200
+        assert col["reported"] is True
+        assert col["valid"] is True
+        assert col["problems"] == []
+        assert col["verdict"] == "pass"
+        assert col["indexed_measurements"] == 2
+
+        rt_receipt = col["runtime_receipt"]
+        assert rt_receipt["schema"] == "factory.lab-runtime-receipt/1"
+        assert rt_receipt["request_id"] == req_id
+        assert rt_receipt["agent_request_id"] == agent_req_id
+        assert rt_receipt["build_image_digest"] == asm_receipt["image_digest"]
+        assert rt_receipt["release_digest"] == asm_receipt["release_digest"]
+        assert rt_receipt["report_sha256"] == col["report_sha256"]
+        assert rt_receipt["valid"] is True
+
+        st_final, final_deliv = _http_json("GET", f"{restarted_url}/v1/deliveries/{req_id}")
+        assert st_final == 200
+        for stage_name in ("source_materialization", "compilation", "image_assembly", "model_readiness", "runtime_evaluation"):
+            assert final_deliv["stages"][stage_name]["status"] == "completed"
+        assert final_deliv["assembly_receipt"]["image_digest"] == rt_receipt["build_image_digest"]
+
+        # Verify SQLite MeasurementIndex carries v2 engine_id, candidate_id, role, and pack_manifest_sha256!
+        st_meas, meas = _http_json("GET", f"{restarted_url}/v1/measurements?task_id=task-e2e-v2-01")
+        assert st_meas == 200
+        assert meas["count"] == 2
+        assert all(r["engine_id"] == archive_sha for r in meas["measurements"])
+        assert all(r["candidate_id"] == "cand-alpha" for r in meas["measurements"])
+        assert all(r["role"] == "candidate" for r in meas["measurements"])
+        assert all(r["pack_manifest_sha256"] == pm_sha for r in meas["measurements"])
+    finally:
+        if restarted_srv is not None:
+            restarted_srv.shutdown()
+            restarted_srv.server_close()
+        else:
+            gw_srv.shutdown()
+            gw_srv.server_close()
         target_srv.shutdown()
         target_srv.server_close()
