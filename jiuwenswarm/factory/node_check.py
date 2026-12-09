@@ -1367,6 +1367,8 @@ def _role_prompt(role, packet):
                    'Judge the combined outputs against every substantive node criterion. Interpret scope from '
                    'the brief and inputs. Use capsule sign-offs, artifacts, and host measurements to verify claims. '
                    'Trace receipts identify calls and jobs; historical findings apply to their original candidate. '
+                   'A local_patch trace describes the tool’s own declared base and diff. It can include carried '
+                   'changes when the tool compares against stock; use the host measurement for the node delta. '
                    'Issue the blocking verdict for this candidate map. This verdict fulfills the review lifecycle '
                    'requirement; the host records it and requires a current pass before closure. '
                    'Accept evidence in any form the contract allows. Fail on missing required evidence. For each '
@@ -1673,7 +1675,7 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result, *, source_workbench=False):
+def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1699,6 +1701,11 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 inputs = (result.get('provenance') or {}).get('inputs')
                 if isinstance(inputs, dict):
                     receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
+            if local_patch_check and result.get('capability') == 'local_patch_check':
+                output = result.get('outputs')
+                if isinstance(output, dict):
+                    receipt['local_patch'] = _trace_fields(
+                        output, ('passed', 'base_commit', 'head', 'head_tree', 'paths', 'diff_sha256'))
             break
         if 'isError' in result:
             receipt['tool_error'] = result['isError']
@@ -1760,15 +1767,18 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if turn not in turns and (turn in seen_turns or addressed.get('node_id') != node_id):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids[call_id] = owner
+                    call_ids[call_id] = owner, capability
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
                                       arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
                     call_id = event['tool_call_id']
-                    tool_results.append(_tool_trace(call_id, event.get('result'),
-                                                    source_workbench=call_ids[call_id] == 'factory.source_workbench'))
+                    owner, capability = call_ids[call_id]
+                    tool_results.append(_tool_trace(
+                        call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
+                        local_patch_check=(capability == 'local_patch_check' and owner in {
+                            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'})))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:

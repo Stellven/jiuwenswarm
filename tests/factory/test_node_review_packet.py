@@ -83,6 +83,29 @@ def test_source_edit_receipt_reaches_the_bound_checker_without_source_payloads(s
     assert 'private source' not in json.dumps(specialist)
 
 
+def test_local_patch_trace_retains_exact_diagnostic_identity(store):
+    patch = dict(passed=True, base_commit='stock', head='prefix', head_tree='tree',
+                 paths=['src/fill.cpp', 'tools/server.cpp'], diff_sha256='whole-diff')
+    response = dict(cc='2', call='native-local-patch', capability='local_patch_check', state='succeeded',
+                    outputs=dict(patch, issues=['unrelated output']))
+    events = [dict(event='turn.start', turn=1, t=11, query=json.dumps(dict(node_id='fill')))]
+    for call_id, owner in [('verified', 'engine.build_expert_fill'), ('unrelated', 'factory.evidence')]:
+        events.extend([
+            dict(event_type='chat.tool_call', turn=1, t=12, tool_call={
+                'name': 'cc.cc_call', 'tool_call_id': call_id,
+                'arguments': dict(cc=owner, capability='local_patch_check')}),
+            dict(event_type='chat.tool_result', turn=1, t=13, tool_call_id=call_id,
+                 result=dict(status='success', result=dict(content=[dict(type='text', text=json.dumps(response))]))),
+        ])
+    path = store.home / 'sessions' / 't.jsonl'
+    path.parent.mkdir()
+    path.write_text(''.join(json.dumps(event) + '\n' for event in events))
+    trace = node_check._attempt_traces(store, 't', dict(node_id='fill'), 10, {})
+    relevant, unrelated = trace['tool_results']
+    assert relevant['local_patch'] == patch and relevant['call'] == 'native-local-patch'
+    assert 'local_patch' not in unrelated and 'unrelated output' not in json.dumps(trace)
+
+
 def test_attempt_trace_keeps_receipts_and_findings_without_recursive_payloads(store):
     def transcript_event(kind, t, **fields):
         return dict(event=kind, t=t, **fields)
