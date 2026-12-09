@@ -76,6 +76,10 @@ RECIPES = {
                '-DLLAMA_BUILD_EXAMPLES=ON', '-DLLAMA_BUILD_TOOLS=OFF', '-DLLAMA_BUILD_SERVER=OFF', '-DLLAMA_OPENSSL=OFF',
                '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF'],
         env={}, library_roots=[], runtime=None),
+    'source-only': dict(
+        does='Source-only bundle: lab verifies and builds the source tree with its own target recipe.',
+        machine=None, targets=[], executable=None,
+        flags=[], env={}, library_roots=[], runtime=None),
 }
 LAYERS = ('toolkit', 'ggml', 'engine', 'bin')
 STAGED_MTIME = 315532800  # 1980-01-01
@@ -227,7 +231,7 @@ def _source_spec(checkout, base, staging, prefix, repository=None, include_base=
     return spec
 
 
-def make_bundle(checkout, base, output, recipe, repository=None, include_base=False, worktree=True,
+def make_bundle(checkout, base, output, recipe='source-only', repository=None, include_base=False, worktree=True,
                 deps=(), extra_flags=()):
     """Write a source bundle for ``checkout`` against ``base``; return its description.
 
@@ -235,6 +239,8 @@ def make_bundle(checkout, base, output, recipe, repository=None, include_base=Fa
     ``cmake_var`` and optionally ``repository`` and ``include_base``. The lab assembles
     each one and passes its directory to CMake as ``-D<cmake_var>=<dir>``.
     """
+    if recipe is None:
+        recipe = 'source-only'
     if recipe not in load_recipes():
         raise BuildError(f'Unknown recipe {recipe!r}; known: {", ".join(load_recipes())}')
     for flag in extra_flags:
@@ -382,6 +388,8 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
         recipe = recipes.get(document['recipe'])
         if recipe is None:
             raise BuildError(f'This lab has no recipe {document["recipe"]!r}')
+        if not recipe.get('targets') or not recipe.get('executable'):
+            raise BuildError(f'Recipe {document["recipe"]!r} is source-only and does not define local build targets')
         if recipe.get('machine') and platform.machine() not in recipe['machine']:
             raise BuildError(f'Recipe {document["recipe"]} builds on {"/".join(recipe["machine"])}, not {platform.machine()}')
         for flag in document.get('extra_flags', []):
@@ -546,7 +554,7 @@ def main(argv=None):
     bundle = sub.add_parser('bundle', help='factory side: write a source bundle')
     bundle.add_argument('checkout')
     bundle.add_argument('--base', required=True, help='commit the lab can fetch (upstream or fork); the diff starts here')
-    bundle.add_argument('--recipe', required=True)
+    bundle.add_argument('--recipe', default='source-only')
     bundle.add_argument('--repository', help='URL of the repository or fork holding --base (default: origin)')
     bundle.add_argument('--include-base', action='store_true', help='ship the base history too (no network needed in the lab)')
     bundle.add_argument('--committed', action='store_true', help='bundle HEAD only, not uncommitted changes')

@@ -146,6 +146,8 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
             env[key] = os.environ[key]
+    if 'FACTORY_BRIDGE_DIR' not in env and 'FACTORY_LLAMA_CROSS_ROOT' in os.environ:
+        env['FACTORY_LLAMA_CROSS_ROOT'] = os.environ['FACTORY_LLAMA_CROSS_ROOT']
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
     # verifiers that load tiny models) works from the agent's tools and the node checks they start.
     from .capped_run import user_bus_env
@@ -457,6 +459,8 @@ class Controller:
                 or actions.repair_turn_after(self.store, task_id, latest['decision_id'])):
             return False
         task = self.store.get_task(task_id)
+        if latest['action']['type'] == 'delivered':
+            return self._custody_complete(task)
         if latest['action']['type'] == 'accept':
             from .node_check import _staged_document, accepted_output, CheckError
             _, staged = _staged_document(task)
@@ -637,9 +641,8 @@ class Controller:
         return self.status(task_id)
 
     def _custody_complete(self, task):
-        if (task.get('constraints') or {}).get('lab_delivery') != 'custody':
-            return False
-        from .lab_manager import custody_receipt
+        """SC-01: Close delivery-only runs as 'delivered' (strictly distinct from performance 'accept')."""
+        from .lab_manager import custody_receipt, requires_lab_report
         from .scheduler import next_work
         from .taskgraph import plan_get
 
@@ -647,9 +650,14 @@ class Controller:
         if not next_work(self.store, task_id)['delivered']:
             return False
         graph = plan_get(self.store, task_id)
-        deliveries = [node for node in graph['nodes'] if node['kind'] == 'deliver' and node['state'] == 'done']
-        return bool(deliveries and all(custody_receipt(self.store, task, node, node['evidence_ids'])
-                                       for node in deliveries)
+        deliveries = [node for node in graph['nodes']
+                      if node['kind'] == 'deliver' and node['state'] not in {'cancelled', 'superseded'}]
+        if not deliveries or any(node['state'] != 'done' for node in deliveries):
+            return False
+        is_custody_mode = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
+        if not is_custody_mode and any(requires_lab_report(node) for node in deliveries):
+            return False
+        return bool(all(custody_receipt(self.store, task, node, node['evidence_ids']) for node in deliveries)
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
     async def run(self, task_id):
@@ -698,6 +706,8 @@ class Controller:
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
+                if self.scheduler is None or (task.get("constraints") or {}).get("auto_finalize"):
+                    _sched.auto_finalize_ready(self.store, task_id)
                 work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
                     from .node_worker import worker_start_problem
@@ -763,10 +773,13 @@ class Controller:
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if stuck:
-                    state['stop_reason'] = self._stuck_reason(state)
                     self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
                                                        kind='reject', node_id=n) for n in stuck])
-                    return self._finish(task_id, state, 'paused')
+                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
+                                 if item['node_id'] not in state.get('parallel_stuck', {})]
+                    if not ready_now:
+                        state['stop_reason'] = self._stuck_reason(state)
+                        return self._finish(task_id, state, 'paused')
                 self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
@@ -781,8 +794,11 @@ class Controller:
                 if await self._wait_for_cc(task_id, state, remaining['wall_clock_s']):
                     continue
                 if state.get('parallel_stuck'):
-                    state['stop_reason'] = self._stuck_reason(state)
-                    return self._finish(task_id, state, 'paused')
+                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
+                                 if item['node_id'] not in state.get('parallel_stuck', {})]
+                    if not ready_now:
+                        state['stop_reason'] = self._stuck_reason(state)
+                        return self._finish(task_id, state, 'paused')
                 paused = self._paused_at(task_id)
                 if paused:
                     # Nothing can run and the frontier is held or failed: stop without spending turns.
@@ -813,10 +829,23 @@ class Controller:
                 if blocked and not work['runnable']:
                     await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
                     continue
-                if failures(self.store, task_id, include_running=True):
+                stuck_nodes = set(state.get('parallel_stuck', ()))
+                active_failures = [f for f in failures(self.store, task_id, include_running=True)
+                                   if f['node_id'] not in stuck_nodes]
+                failed_ids = {f['node_id'] for f in active_failures} | stuck_nodes
+                work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in failed_ids]
+                if active_failures and not work['runnable']:
                     # A review can settle after the Scheduler scan and remove the node from runnable work.
                     continue
                 if work['runnable']:
+                    from .scheduler_direct import execute_direct_node
+                    from .taskgraph import plan_get as _plan_get
+                    _first_id = work['runnable'][0]['node_id']
+                    _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
+                    if _first_node and execute_direct_node(self.store, task_id, _first_node):
+                        state['idle_turns'] = 0
+                        self._save(task_id, state)
+                        continue
                     from .parallel_run import serial_node_turn
                     await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
                     if state.get('idle_turns', 0) >= STALL_TURNS:
@@ -1093,12 +1122,22 @@ class Controller:
 
     def _finalize_pending(self, task_id, state):
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
-        from . import scheduler as sched
+        from concurrent.futures import ThreadPoolExecutor
+        from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
-        pending = sched.next_work(self.store, task_id)['to_finalize']
-        for item in pending:
-            self._run_scheduler_node(task_id, state, item['node_id'])
-        return [i['node_id'] for i in pending if i['node_id'] in state.get('parallel_stuck', {})]
+        task = self.store.get_task(task_id)
+        if self.scheduler is None or (task.get('constraints') or {}).get('auto_finalize'):
+            sched.auto_finalize_ready(self.store, task_id)
+        all_pending = sched.next_work(self.store, task_id)['to_finalize']
+        pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
+        max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
+        if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:
+            with ThreadPoolExecutor(max_workers=min(len(pending), max_nodes)) as pool:
+                list(pool.map(lambda item: self._run_scheduler_node(task_id, state, item['node_id']), pending))
+        else:
+            for item in pending:
+                self._run_scheduler_node(task_id, state, item['node_id'])
+        return [i['node_id'] for i in all_pending if i['node_id'] in state.get('parallel_stuck', {})]
 
     def _revise_failed(self, task_id, state):
         """Return the nodes that received a revise turn after a failed check."""

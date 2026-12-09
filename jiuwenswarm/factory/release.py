@@ -123,10 +123,12 @@ def _payload_json(path):
 # ---- factory side: sections ---------------------------------------------------------------
 def source_section(bundle_path, recipes=None):
     """Provenance of a ``factory.lab-source/1`` bundle (``lab_build``) and the bundle blob."""
-    from .lab_build import load_recipes, read_bundle
+    from .lab_build import RECIPES, load_recipes, read_bundle
     document = read_bundle(bundle_path)
     recipes = load_recipes() if recipes is None else recipes
     recipe = recipes.get(document['recipe'])
+    if recipe is None and document['recipe'] == 'source-only':
+        recipe = RECIPES.get('source-only')
     source = document['source']
     section = dict(
         bundle=_blob(bundle_path, 'source.tar', MEDIA['source']),
@@ -534,9 +536,11 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
     # 2. source provenance against this lab's recipe
     source = document.get('source')
     if source:
-        from .lab_build import load_recipes
+        from .lab_build import RECIPES, load_recipes
         recipes = load_recipes() if recipes is None else recipes
         mine = recipes.get(source['recipe']['name'])
+        if mine is None and source['recipe']['name'] == 'source-only':
+            mine = RECIPES.get('source-only')
         if mine is None:
             problems.append(f'source/recipe: this lab has no recipe {source["recipe"]["name"]!r}')
         elif source['recipe'].get('sha256') and recipe_digest(mine) != source['recipe']['sha256']:

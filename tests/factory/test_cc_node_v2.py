@@ -66,7 +66,6 @@ def test_v1_roles_name_capsule(capsule):
     (lambda n: n['ccs'][0]['checker']['tools'][0].update(tool='test.other.verify'), 'of test.build_thing'),
     (lambda n: n['ccs'][0]['checker']['tools'][0].pop('tool'), 'tool'),
     (lambda n: n.pop('verifier'), 'verifier'),
-    (lambda n: n['verifier'].update(review=False), 'diff'),
 ])
 def test_node_validation(capsule, mutation, reason):
     n = contract()
@@ -272,8 +271,9 @@ def test_checker_cant_tell_is_infrastructure(run_node, store):
     from test_node_check_binding import node_of
     run_node[1].verdict = 'cant_tell'
     result = check(run_node, 'cc:test.build_thing')
-    assert result['outcome'] == 'error' and 'cant_tell twice' in result['reason']
-    assert len(run_node[1].calls) == 2
+    assert result['outcome'] == 'error' and 'cant_tell' in result['reason']
+    assert result.get('error_kind') == 'missing_input'
+    assert len(run_node[1].calls) == 1
     assert not part_failures(store, 'parts', node_of(store, 'parts', 'build'))
     with pytest.raises(ValueError, match='passing sign-off'):
         check(run_node, 'node')

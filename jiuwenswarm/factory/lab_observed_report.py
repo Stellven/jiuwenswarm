@@ -51,8 +51,9 @@ def _runtime(package, rid, run, raw, arm, spec):
     contract = package['contract']
     pins = dict(request_id=rid, package_id=package['package_id'], contract_sha256=contract['sha256'],
                 release_digest=rel.get('digest'), arm=arm, request=spec.get('id'),
-                manifest_digest=_object(engine.get('manifest')).get('digest'),
                 profile=contract['document']['target']['profile'])
+    if engine.get('manifest') or not doc.get('source'):
+        pins['manifest_digest'] = _object(engine.get('manifest')).get('digest')
     for kind, field in [('config', 'config_digest'), ('executable', 'executable_sha256')]:
         if pin := _object(engine.get(kind)).get('sha256' if kind == 'executable' else 'digest'):
             pins[field] = pin

@@ -95,10 +95,10 @@ def container_argv(contract, probe, guard):
     return args + ['--entrypoint','/bin/sh',contract['image'],'/probe/factory-wrapper.sh',*recipe]
 
 
-def bounded_run(argv, root, timeout, maximum, completed=None):
+def bounded_run(argv, root, timeout, maximum, completed=None, *, env=None):
     """Stream both channels; stop at the combined byte cap, retaining partial logs."""
     started = time.monotonic()
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     reason, total, completed_rc = None, 0, None
     try:
         with selectors.DefaultSelector() as poll, (root/'stdout').open('wb') as out, (root/'stderr').open('wb') as err:

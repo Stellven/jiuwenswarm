@@ -209,7 +209,9 @@ def resolve(contract, binding):
             return {key: walk(item) for key, item in value.items()}
         return value
 
-    workload = contract['workload']
+    workload = contract.get('workload')
+    if not workload:
+        return dict(argv=[], env={}, requests=[])
     requests = []
     for request in workload['requests']:
         resolved = dict(request, params=walk(request.get('params', {})))

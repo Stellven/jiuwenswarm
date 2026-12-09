@@ -626,15 +626,23 @@ def next_work(host, task_id):
         delivered = all(c['node_id'] in done_contracts for c in contracts['nodes'])
     else:
         delivered = bool(nodes) and all(n['state'] in {'done', 'cancelled', 'superseded'} for n in nodes.values())
+    delivered_nodes = [n['node_id'] for n in graph['nodes'] if n.get('kind') == 'deliver' and n.get('state') == 'done']
+    pending_deliveries = [n['node_id'] for n in graph['nodes']
+                          if n.get('kind') == 'deliver' and n.get('state') not in {'done', 'cancelled', 'superseded'}]
     return dict(schema='factory.next-work/1', task_id=task_id, graph_rev=graph['rev'],
                 planner=next((h.get('planner') for h in graph['history'] if h.get('origin') == 'seed'), None),
-                runnable=runnable, waiting=waiting, done=done, delivered=delivered, to_finalize=to_finalize,
+                runnable=runnable, waiting=waiting, done=done, delivered=delivered and not pending_deliveries,
+                delivered_nodes=delivered_nodes, pending_deliveries=pending_deliveries,
+                to_finalize=to_finalize,
                 held=[n['node_id'] for n in graph['nodes'] if n.get('hold')])
 
 
 def brief(work):
     """A compact form for the agent's turn message."""
     return dict(graph_rev=work['graph_rev'], done=work['done'], waiting=work['waiting'],
+                delivered=bool(work.get('delivered')),
+                delivered_nodes=list(work.get('delivered_nodes', ())),
+                pending_deliveries=list(work.get('pending_deliveries', ())),
                 runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'bound_ccs',
                                                  'helpful_ccs', 'inputs', 'limits_left', 'hands_to', 'briefing',
                                                  'worker_brief', 'final_contract', 'capsule_checks', 'verifier',
@@ -705,18 +713,36 @@ def capsule_roots(selected):
             ccs_root(), ccs_root() / 'expert_streaming' / 'components']
 
 
-def catalog():
-    """Capsule id -> version, folder, purpose and capabilities, from the factory capsule folders.
+_CATALOG_CACHE = {}
 
-    CC v2 declarations carry no top-level purpose; it then comes from the capsule's own doc (the
-    description in its front matter, or its first paragraph)."""
+
+def clear_catalog_cache():
+    _CATALOG_CACHE.clear()
+
+
+def catalog(*, profile=None, include_nested=False):
+    """Summary of installed capsules for the scheduler brief (cached in-process).
+
+    Drops legacy nested ``*/components/*/cc.yaml`` sub-capsules by default and supports
+    active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
+    """
+    import copy
     import yaml
     from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
-    found = {}
+
     root = ccs_root()
-    for path in sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml'))):
+    cache_key = (str(root.resolve()), profile, bool(include_nested))
+    cached = _CATALOG_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
+    found = {}
+    paths = set(root.glob('*/cc.yaml'))
+    if include_nested:
+        paths |= set(root.glob('*/components/*/cc.yaml'))
+    for path in sorted(paths):
         try:
             declaration = parse_declaration(path.read_text(encoding='utf-8'))
         except (OSError, yaml.YAMLError):
@@ -734,6 +760,10 @@ def catalog():
                 entry['role_evidence_gap'] = str(exc)[:240]
             else:
                 entry['capability_roles'] = {name: role['for'] for name, role in roles.items()}
+    if profile:
+        from . import cc_roster
+        found = cc_roster.filter_catalog(found, profile=profile)
+    _CATALOG_CACHE[cache_key] = copy.deepcopy(found)
     return found
 
 
@@ -778,9 +808,26 @@ def proposal_problems(contract, document, prelim, final, known, task=None, *, pl
     never-weaker against the preliminary contract, then the whole node-contract document with the final in place."""
     from .node_contract import problems
     from .node_finalize import check_final
-    found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice)
+    _c = task.get('constraints') if isinstance(task.get('constraints'), dict) else {}
+    _no_extra_rev = bool(_c.get('exploratory_source_delivery') or _c.get('enforce_no_extra_review'))
+    found = check_final(prelim, final, known_ccs=set(known), planner_advice=planner_advice, enforce_no_extra_review=_no_extra_rev)
     if found:
         return found
+    if _c.get('lab_delivery') == 'custody':
+        from .node_check import CheckError, _apply_engine_source_check_policy
+
+        if any(item['cc'] == 'factory.builder' for item in final['ccs']):
+            return ['Lab Manager owns compilation and image builds for source custody. Bind a source delivery capsule.']
+        for capsule in final['ccs']:
+            for tool in (capsule.get('checker') or {}).get('tools', ()):
+                cc, _, capability = tool['tool'].rpartition('.')
+                try:
+                    _apply_engine_source_check_policy(task, tool, dict(cc=cc, capability=capability),
+                                                      dict(tool.get('inputs') or {}))
+                except CheckError as exc:
+                    found.append(str(exc))
+        if found:
+            return found
     if document and contract_node_named(document, prelim['node_id']) is not None:
         replaced = [final if n['node_id'] == prelim['node_id'] else n for n in document['nodes']]
         found = problems(dict(document, nodes=replaced), contract)
@@ -1046,6 +1093,25 @@ def _host_error_reason(outcome):
     return f'Host validation failed for node {outcome["node_id"]}: ' + ', '.join(outcome['problems'])
 
 
+def seal_admitted_turn(store, task_id, node_id):
+    """Seal an open finalize turn as soon as final_contract is durably admitted.
+
+    Closing the turn revokes write authority for that turn token immediately so the
+    controller can dispatch the node actor without waiting for post-admission LLM prose.
+    """
+    host = getattr(store, '_store', store)
+    graph = _graph(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if not node or not node.get('final_contract'):
+        return None
+    sealed = None
+    for turn_id, (issued, ended, _rowid) in _turns(host, task_id).items():
+        if ended is not None or issued.get('node_id') != node_id or issued.get('mode', 'finalize') != 'finalize':
+            continue
+        sealed = close_turn(host, task_id, turn_id, None)
+    return sealed
+
+
 def reconcile_turns(store, task_id, running=()):
     """Close the turns a stopped controller left open (outcome from the records, else interrupted). Turns on the
     nodes in ``running`` are still in flight in this controller (a parallel run) and stay open."""
@@ -1257,3 +1323,131 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                             graph['rev'], 0, scheduler=True)
     return dict(admitted=True, outcome='admitted', node_id=node_id, digest=final_digest, diff=changes,
                 graph_rev=view['rev'], bound_ccs=[entry['cc'] for entry in final['ccs']])
+
+
+def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
+    """SC-05: Deterministically finalize ready nodes with zero scheduler LLM turns."""
+    from .node_finalize import deterministic_final
+    from .taskgraph import plan_get
+
+    host = getattr(store, '_store', store)
+    task = host.get_task(task_id)
+    work = next_work(host, task_id)
+    candidates = work.get('to_finalize') or []
+    if not candidates:
+        return []
+    graph = plan_get(host, task_id)
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    contracts = _contracts(host, task)
+    known = catalog()
+    finalized = []
+    for item in candidates:
+        key = item['node_id']
+        if node_id is not None and key != node_id:
+            continue
+        if key in busy or key in stuck:
+            continue
+        node = nodes.get(key)
+        if not node:
+            continue
+        prelim = preliminary_for(task, node, contracts)
+        if not prelim:
+            continue
+        proposed = deterministic_final(host, task, graph, node, prelim, known, contracts=contracts)
+        if proposed is None:
+            continue
+        try:
+            res = finalize(host, task_id, key, proposed,
+                           rationale='Deterministic ready-node binding (SC-05, zero model turns)',
+                           by='scheduler-deterministic', turn=None)
+            if isinstance(res, dict) and res.get('admitted'):
+                finalized.append(key)
+            else:
+                from . import telemetry
+                telemetry.emit(
+                    host.home,
+                    'scheduler.auto_finalize_error',
+                    task_id,
+                    node_id=key,
+                    error=f'finalize refused: {res}',
+                )
+        except Exception as exc:
+            from . import telemetry
+            telemetry.emit(
+                host.home,
+                'scheduler.auto_finalize_error',
+                task_id,
+                node_id=key,
+                error=f'{type(exc).__name__}: {exc}',
+            )
+            continue
+    return finalized
+
+
+def check_cross_run_reuse(store, task_id, node_id):
+    """SC-07: Check compatible prior receipts, in-flight attempts, or stable failures before dispatch."""
+    from . import reuse, telemetry
+    from .final_binding import dispatch_binding
+    from .taskgraph import plan_get
+
+    host = getattr(store, '_store', store)
+    graph = plan_get(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if not node or not node.get('final_contract'):
+        return dict(action='dispatch', compat_key=None, kind=node.get('kind') if node else None, record=None)
+    try:
+        binding = dispatch_binding(host, task_id, node_id)
+    except Exception:
+        return dict(action='dispatch', compat_key=None, kind=node.get('kind'), record=None)
+    compat_key = binding.get('compat_digest')
+    if not compat_key:
+        return dict(action='dispatch', compat_key=None, kind=node.get('kind'), record=None)
+    from .controller import read_tasks
+    readable = set(read_tasks(host.get_task(task_id)))
+    if hasattr(store, 'readable'):
+        readable &= set(store.readable)
+    decision = reuse.lookup_reusable(host, compat_key, node.get('kind', ''), exclude_task_id=task_id,
+                                     readable_task_ids=readable)
+    if decision['action'] != 'dispatch':
+        obs_id = f'reuse:{node_id}:{compat_key[:16]}'
+        try:
+            host.append_observation(task_id, dict(
+                obs_id=obs_id, kind='reuse_decision',
+                values=dict(node_id=node_id, action=decision['action'], kind=node.get('kind'),
+                            compat_key=compat_key, record=decision.get('record')),
+                source_artifacts=[], limitations='cross-run compatibility lookup',
+                host_run={'by': 'scheduler-reuse'},
+            ))
+        except Exception:
+            pass
+        try:
+            telemetry.emit_reuse(host.home, task_id, action=decision['action'], kind=node.get('kind'),
+                                 compat_key=compat_key, node_id=node_id, record=decision.get('record'))
+        except Exception:
+            pass
+    return decision
+
+
+def record_node_reuse(store, task_id, node_id, state, record_id, metadata=None):
+    """SC-07: Record a completed node or deterministic stable failure in reuse_index."""
+    from . import reuse
+    from .final_binding import dispatch_binding, frozen_binding
+    from .taskgraph import plan_get
+
+    host = getattr(store, '_store', store)
+    graph = plan_get(host, task_id)
+    node = next((n for n in graph['nodes'] if n['node_id'] == node_id), None)
+    if not node:
+        return None
+    binding = frozen_binding(host, task_id, node_id)
+    compat_key = (binding or {}).get('compat_digest')
+    if not compat_key and node.get('final_contract'):
+        try:
+            compat_key = dispatch_binding(host, task_id, node_id).get('compat_digest')
+        except Exception:
+            compat_key = None
+    if not compat_key:
+        return None
+    return reuse.record_reusable_outcome(
+        host, compat_key, node.get('kind', ''), task_id, node_id, record_id, state, metadata=metadata,
+    )

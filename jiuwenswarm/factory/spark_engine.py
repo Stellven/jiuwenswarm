@@ -287,6 +287,7 @@ def main():
     p.add_argument('--delivery', choices=['image', 'native'], default='image')
     p.add_argument('--verify-image', action='store_true')
     p.add_argument('--native-cmake-cache')
+    p.add_argument('--compile-env', type=json.loads)
     p.add_argument('--native-cmake-cache-sha256')
     p.add_argument('--native-ui-archive-sha256')
     a = p.parse_args()
@@ -303,12 +304,14 @@ def main():
     record = dict(status='failed', target=a.target, source={'commit': a.commit}, flags=FLAGS, build_target=a.build_target,
                   host_architecture=platform.machine(), phase_seconds={})
     start = time.monotonic()
+    compile_env = os.environ if a.compile_env is None else a.compile_env
     def run(name, argv, *, timeout=5400):
         phase_started = time.monotonic()
         try:
             from jiuwenswarm.factory.experiment_jobs import bounded_run
             streams=out/(name+'-streams');streams.mkdir()
-            result=bounded_run(list(map(str,argv)),streams,timeout,16*1024*1024)
+            result=bounded_run(list(map(str,argv)),streams,timeout,16*1024*1024,
+                               env={} if argv[0] == '/usr/bin/bwrap' else None)
             (out/(name+'.log')).write_bytes((streams/'stdout').read_bytes()+(streams/'stderr').read_bytes())
             if result['stop_reason']:
                 raise ValueError('Build phase stopped: '+result['stop_reason'])
@@ -377,13 +380,19 @@ def main():
         builder_image = os.environ.get('FACTORY_NATIVE_BUILDER_IMAGE')
         if a.delivery == 'native' and builder_image:
             raise ValueError('Stock-matched native delivery requires the host toolchain')
+        from jiuwenswarm.factory import native_sandbox
+
+        def compiler(argv, output=None):
+            return native_sandbox.command(argv, source, output, compile_env, readonly=(dependency, *compile_inputs))
+
+        compile_inputs = (Path(toolchain),) if route == 'cross' else ()
         if builder_image:
             builder_info = json.loads(run('builder-image', ['docker','image','inspect',builder_image]))[0]
             if builder_info['Id'] != builder_image or builder_info['Architecture'] != 'arm64':
                 raise ValueError('Native ARM64 builder identity mismatch')
             record['toolchain'] = dict(native_builder_image=builder_image)
         else:
-            record['toolchain'] = {t:run(t,[t,'--version']) for t in ('nvcc','gcc','cmake', 'make' if generator == 'Unix Makefiles' else 'ninja')}
+            record['toolchain'] = {t:run(t,compiler([t,'--version'])) for t in ('nvcc','gcc','cmake', 'make' if generator == 'Unix Makefiles' else 'ninja')}
             if 'release 13.' not in record['toolchain']['nvcc']:
                 raise ValueError('CUDA 13 compiler required')
         # Host compute admission supplements shared queue exclusivity, when the builder is the target.
@@ -400,13 +409,14 @@ def main():
         else:
             record['admission'] = dict(skipped='the builder is not the target; target GPU checks run at target execution')
         identity = dict(build_target=a.build_target, source=record['source'], toolchain=record['toolchain'], flags=flags, dependency=record['dependency'],
-                        environment={k:os.environ.get(k) for k in ('PATH','CC','CXX','CUDAHOSTCXX','CUDACXX','CFLAGS','CXXFLAGS','LDFLAGS','LD_LIBRARY_PATH')},
+                        environment={k:compile_env.get(k) for k in ('CC','CXX','CUDAHOSTCXX','CUDACXX','CFLAGS','CXXFLAGS','LDFLAGS','LD_LIBRARY_PATH')},
                         recipe_sha256=hashlib.sha256((Path(__file__).resolve().parents[2]/'deploy/spark/Runtime.Dockerfile').read_bytes()).hexdigest(),
                         builder_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
         if a.native_ui_archive_sha256:
             identity['native_ui_archive_sha256'] = a.native_ui_archive_sha256
         key = hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
-        build = Path(os.environ['FACTORY_HOME']).parent/'cache'/('deepseek-'+key[:24])
+        build = (Path(os.environ['FACTORY_HOME']).parent/'cache'/('deepseek-'+key[:24])
+                 if builder_image else out/'cmake')
         record['cache_path'], record['configuration_sha256'] = str(build), key
         record['build_cache_present'] = (build/'CMakeCache.txt').is_file()
         # Presence is not a hit: Ninja may still rebuild; retain compile timing/logs.
@@ -422,12 +432,12 @@ def main():
             record.update(json.loads((out/'native-compile.json').read_text()), native_builder_image=builder_image)
             record['toolchain']['native_builder_image'] = builder_image
         else:
-            run('configure',['cmake','-G',generator,'-S',source,'-B',build,*flags])
+            run('configure', compiler(['cmake','-G',generator,'-S',source,'-B',build,*flags], build))
             jobs = str(overlap['compiler_jobs']) if overlap else '8'
-            run('compile',['cmake','--build',build,'--parallel',jobs,'--target',a.build_target])
+            run('compile', compiler(['cmake','--build',build,'--parallel',jobs,'--target',a.build_target], build))
             app.mkdir(parents=True)
             executable = build/('bin/'+a.build_target if a.build_target=='llama-server' else a.build_target)
-            shutil.copy2(executable,app/executable.name)
+            shutil.copy2(native_sandbox.output_file(executable, build), app/executable.name)
             # Include non-system shared dependencies resolved by the actual executable.
             if route == 'cross':
                 cuda = Path(os.environ.get('CUDA_TOOLKIT_ROOT', '/usr/local/cuda'))
@@ -436,13 +446,15 @@ def main():
                 for path in libraries:
                     shutil.copy2(path, app / path.name)
             else:
-                ldd = run('ldd',['ldd',executable])
+                ldd = run('ldd', compiler(['ldd', executable], build))
                 record['linked_libraries'] = ldd
                 for line in ldd.splitlines():
                     if '=>' in line:
                         path = Path(line.split('=>',1)[1].strip().split()[0])
-                        if path.is_file() and (str(path).startswith('/usr/local/cuda') or path.is_relative_to(build)):
-                            shutil.copy2(path,app/path.name)
+                        if path.is_relative_to(build):
+                            shutil.copy2(native_sandbox.output_file(path, build), app/path.name)
+                        elif str(path).startswith('/usr/local/cuda') and path.is_file():
+                            shutil.copy2(path, app/path.name)
             record['executable_sha256'] = hashlib.sha256(executable.read_bytes()).hexdigest()
         if a.delivery == 'native':
             executable = app / 'llama-server'

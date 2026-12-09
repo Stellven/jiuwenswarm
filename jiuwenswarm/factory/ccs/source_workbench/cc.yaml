@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.source_workbench
-version: 1.2.1
+version: 1.2.2
 materials:
   checker:
     path: CHECKER.md
@@ -21,9 +21,12 @@ bindings:
 capabilities:
   verify_change:
     using: verifier
-    does: Check that the exact proposed change applies to HEAD in the task-owned workbench and only edits bounded regular UTF-8 source files.
-    takes: {checkout: text, diff_path: {kind: text, optional: true}}
-    gives: {done: json, checks: json}
+    does: Check that the exact proposed change (working tree or local commits ahead of base_commit) applies cleanly in the task-owned workbench and only edits bounded regular UTF-8 source files, returning a reusable receipt.
+    takes:
+      checkout: {kind: text, optional: true}
+      base_commit: {kind: text, optional: true}
+      diff_path: {kind: text, optional: true}
+    gives: {done: json, checks: json, receipt: json}
     needs: [python]
     changes: [workspace.read, process.exec]
   inspect:

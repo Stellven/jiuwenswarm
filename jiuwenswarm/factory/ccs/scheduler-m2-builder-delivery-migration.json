@@ -1,0 +1,88 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "builder/cc.yaml",
+      "from_version": "1.3.4",
+      "from_release": "da51ffd13eb06919b4cefddff1c14c71355661f3337481ade18a9bd150adad22",
+      "from_commit": "b24537dd38366ae154c30d2236698dd38d41da97",
+      "to_version": "1.3.6",
+      "to_release": "85e44b9245fc14cc2bd18e0cdd64138283a54f8a11def86ef052658d2ee70e76",
+      "changed_files": [
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.5",
+      "from_release": "b5cb430fc05ca53ed46f7add125e86075a7169f5ac43a4a1a7d5bcc3e32b555f",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "2.0.6",
+      "to_release": "1d3ba044e1c7cf62c0d513d448b19bd2e2e19807500b9e875f1f1d131a89145e",
+      "changed_files": [
+        "cc.yaml",
+        "helpers/fill_rules.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    },
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.5",
+      "from_release": "9844f0784686359422ac1a305e82761588a3b1a1a88e4f50307d65dc1fba68d9",
+      "from_commit": "b24537dd38366ae154c30d2236698dd38d41da97",
+      "to_version": "1.1.7",
+      "to_release": "f08684cf04c0af4a5cf9b469b9af4b4ffb2fdeceea4d7c84032a733416db4dfc",
+      "changed_files": [
+        "LAB-MANAGER.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    },
+    {
+      "path": "mimo_moe_specialist/cc.yaml",
+      "from_version": "1.0.1",
+      "from_release": "ed12f88d576c9de94b20412f3d7391f01dee7d40d4c4d52f971abee4f65bfe81",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.2",
+      "to_release": "7a3b2584caedb2819e828c5837205e6987864aff6ec865701e7a302bc69ee3b4",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "3b997522091bd3ee641181d97ece337001e95d0a26021af6ceb5a9e9cf26d45b",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.6",
+      "to_release": "74240db1b9240db49fc476c7f7d6799e03adc00e55f306fd4438cca6eb0eb553",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    },
+    {
+      "path": "source_workbench/cc.yaml",
+      "from_version": "1.2.1",
+      "from_release": "37a93afc8b795ee45f140941146db3594f5b192b2747d20fe024f65fb4e9270d",
+      "from_commit": "b24537dd38366ae154c30d2236698dd38d41da97",
+      "to_version": "1.2.2",
+      "to_release": "e783a64d18d855b63514a20f1584409eabadd7c40693c9c5d39e6fdafbef683d",
+      "changed_files": [
+        "cc.yaml",
+        "verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Integrate Builder and compiled Lab custody with M2 DeepAgent contracts and sealed MiMo capsules"
+    }
+  ]
+}

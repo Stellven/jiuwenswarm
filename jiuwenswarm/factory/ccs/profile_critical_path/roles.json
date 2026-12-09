@@ -1,0 +1,38 @@
+{
+  "format": "factory-roles/2",
+  "capabilities": {
+    "analyze_profile": {
+      "for": "both",
+      "kind": "tool"
+    },
+    "check_parity_gate": {
+      "for": "checker",
+      "kind": "tool"
+    }
+  },
+  "materials": {
+    "method": {
+      "for": "both",
+      "kind": "method"
+    },
+    "profile_critical_path": {
+      "for": "both",
+      "kind": "component"
+    },
+    "runner": {
+      "for": "both",
+      "kind": "reference"
+    },
+    "roles": {
+      "for": "both",
+      "kind": "reference"
+    }
+  },
+  "agent_contract": {
+    "runtime": "openjiuwen.deep_agent",
+    "progressive_tools": true,
+    "max_output_bytes": 8192,
+    "subagent_capable": true,
+    "skill_entrypoint": "METHOD.md"
+  }
+}

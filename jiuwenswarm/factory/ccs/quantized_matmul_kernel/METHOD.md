@@ -108,3 +108,13 @@ Keep evidence for these component obligations with the candidate. The CC checker
 - A budget taken from the requested size alone, without the admission and fallback described under Resource admission.
 - An edit outside the allowlist or inside a protected path, a diff that does not apply, or a syntax error in a new file.
 - A speed or benefit claim without a same-flag stock comparison on the target hardware.
+
+## GB10 Between-Kernel & CUDA Graph Playbook (uSmith Blackwell Lessons)
+
+- **Between-kernel boundaries > single-kernel micro-tuning:** On Blackwell MoE decode, eliminating kernel-boundary HBM round-trips and host syncs saves >2x more latency than isolated matmul micro-tuning.
+- **Preserve whole-step CUDA Graph capture:** Never introduce per-layer host synchronization inside ggml_cuda_mul_mat_id or get_mmvq_mmid_max_batch on decode (atch=1..8).
+- **Target GGML_TYPE_IQ2_XS and GGML_TYPE_MXFP4:** Prioritize in-register dequantization and mmvq / mmq-few dispatch for Uniform IQ2_XS (94.04 GB, full GPU offload) and selective MXFP4 packs.
+- **Negative results (DO NOT repeat):**
+  - Do NOT fuse full Attention + MoE into one megakernel (causes register/icache pressure regression, +244 us in uSmith).
+  - Do NOT fuse MoE gate/up and down GEMMs into a single persistent kernel when overlapping pairs drain earlier (+68 us regression).
+  - Always gate behind LLAMA_QMM_SWITCH=1 and emit GGML_LOG_INFO("quantized_matmul_kernel: active ...") visible at -lv 3.

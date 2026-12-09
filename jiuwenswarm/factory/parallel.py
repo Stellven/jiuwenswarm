@@ -81,13 +81,15 @@ def holds(task, worktrees):
     named = {key: _normalize(value) for key, value in (found or {}).items()}
 
     def hold(node):
-        if node['node_id'] in named:
-            resources = set(named[node['node_id']])
-        else:
-            resources = ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+        base = set(named[node['node_id']]) if node['node_id'] in named else (
+            ({'checkout'} if shared else set()) | ({'builder'} if node.get('kind') == 'build' else set())
+        )
         if shared and node.get('kind') in {'integrate', 'merge', 'build', 'tune'}:
-            resources.add('checkout')
-        return resources
+            base.add('checkout')
+        bid = branch_identifier(node)
+        if worktrees and bid:
+            base.add('branch:' + bid)
+        return base
     return hold
 
 
@@ -425,8 +427,41 @@ def worktree_root(home):
     return Path(home) / 'node-worktrees'
 
 
+def branch_identifier(node):
+    """Extract a stable branch identifier from `node['branch']` (dict with `hypothesis` or string), or None."""
+    import re
+    branch = node.get('branch')
+    raw = None
+    if isinstance(branch, dict):
+        raw = branch.get('hypothesis') or branch.get('branch_id') or branch.get('name')
+    elif isinstance(branch, str):
+        raw = branch
+    if isinstance(raw, str) and raw.strip():
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', raw.strip()).strip('-')
+        if safe:
+            return f'{safe[:64]}-{hashlib.sha256(raw.strip().encode()).hexdigest()[:20]}'
+    return None
+
+
+def worktree_key(node):
+    """Identify a node's isolated worktree using the existing `branch` field when present."""
+    return branch_identifier(node) or node['node_id']
+
+
 def _candidate_path(root, task_id, node, stamp, resolve):
-    return root / task_id / (f'{node["node_id"]}-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else ''))
+    suffix = f'-{_path_stamp(stamp, node)}' + ('-resolve' if resolve else '')
+    identifier = branch_identifier(node)
+    if identifier:
+        # Reattach a retained old-format worktree only when its registration owns the node.
+        from .cleanup import registry
+
+        legacy_prefix = identifier.rsplit('-', 1)[0]
+        legacy = root / task_id / (legacy_prefix + suffix)
+        if (legacy / '.git').exists() and any(
+                row.get('task_id') == task_id and row.get('node_id') == node['node_id']
+                and row.get('path') == str(legacy) for row in registry(root.parent)):
+            return legacy
+    return root / task_id / (worktree_key(node) + suffix)
 
 
 def retained_work_digest(host, task_id, task, node, nodes):
@@ -620,21 +655,15 @@ def node_worktree(host, task_id, node_id, checkout, base, root=None):
 
 # -- the task's integrated result and worktree removal ------------------------------------------------
 
-def integrate(host, task_id, checkout, base, root=None):
-    """The task's integrated result: ``base`` plus the accepted diffs of every done node in topological order, as
-    one commit (``refs/factory/<task>/integrated`` in the owned checkout) and one diff archived by digest, recorded
-    as ``node_integration``. Build and delivery take the task's change from there. None when no node has an
-    accepted diff; the same set of diffs is integrated once."""
+def _integrate_scope(host, task_id, checkout, base, root, nodes, sink, deps, ref, extra=None):
     from .scheduler import _host_records, host_record
-    from .taskgraph import plan_get
-    sink = '@integrated'
-    nodes = plan_get(host, task_id)['nodes']
-    graph = nodes + [dict(node_id=sink, depends_on=[n['node_id'] for n in nodes], state='proposed')]
+    graph = nodes + [dict(node_id=sink, depends_on=list(deps), state='proposed')]
     plan, stamp = merge_plan(host, task_id, sink, base, nodes=graph)
     if not plan:
         return None
+    branch_key = (extra or {}).get('branch_node_id')
     for obs_id, values, _ in _host_records(host, task_id, INTEGRATION_KIND):
-        if values.get('stamp') == stamp:
+        if values.get('stamp') == stamp and values.get('branch_node_id') == branch_key:
             return dict(values, obs_id=obs_id)
     root = Path(root) if root is not None else worktree_root(host.home)
     path = root / task_id / f'{sink}-{stamp}'
@@ -655,25 +684,68 @@ def integrate(host, task_id, checkout, base, root=None):
         _git(path, 'commit', '-q', '--allow-empty', '-m', f'factory integrate: {item["node_id"]} {item["output"]}')
         applied.append(record)
     values = dict(base=base, stamp=stamp, applied=applied, failed=failed)
+    if extra:
+        values.update(extra)
     if failed is None:
         commit = _git(path, 'rev-parse', 'HEAD').stdout.strip()
         data = subprocess.run(['git', '-C', str(path), 'diff', '--binary', '--full-index', base, commit],
                               capture_output=True, check=True).stdout
         digest = hashlib.sha256(data).hexdigest()
         artifact = host.put_artifact(task_id, f'integrated-{digest[:16]}', data, 'text/x-diff', None)
-        _git(checkout, 'update-ref', f'refs/factory/{task_id}/integrated', commit, check=False)
-        values.update(commit=commit, ref=f'refs/factory/{task_id}/integrated', diff_sha256=digest,
+        _git(checkout, 'update-ref', ref, commit, check=False)
+        values.update(commit=commit, ref=ref, diff_sha256=digest,
                       artifact_id=artifact['artifact_id'])
     _git(checkout, 'worktree', 'remove', '--force', str(path), check=False)
     return host_record(host, task_id, INTEGRATION_KIND, values, by='controller', module='jiuwenswarm.factory.parallel',
                        limitations='Host record: the done nodes\' accepted diffs combined on the source base.')
 
 
-def integration(host, task_id):
+def integrate(host, task_id, checkout, base, root=None, *, target_node_id=None):
+    """The task's integrated result: ``base`` plus the accepted diffs of every done node in topological order, as
+    one commit (``refs/factory/<task>/integrated`` in the owned checkout) and one diff archived by digest, recorded
+    as ``node_integration``. Build and delivery take the task's change from there. None when no node has an
+    accepted diff; the same set of diffs is integrated once.
+
+    When ``target_node_id`` is specified, or when multiple ``deliver`` leaves exist in a multi-delivery graph,
+    integration is scoped to each branch's ancestors (under ``refs/factory/<task>/integrated/<branch>``) so
+    mutually exclusive candidate branches are never merged into one conflicting ``@integrated`` commit."""
+    from .taskgraph import plan_get
+    nodes = plan_get(host, task_id)['nodes']
+    if target_node_id is not None:
+        sink = f'@integrated-{target_node_id}'
+        ref = f'refs/factory/{task_id}/integrated/{target_node_id}'
+        return _integrate_scope(host, task_id, checkout, base, root, nodes, sink, [target_node_id], ref,
+                                extra={'branch_node_id': target_node_id})
+
+    depended = {d for n in nodes for d in (n.get('depends_on') or [])}
+    deliver_leaves = [n for n in nodes if n.get('kind') == 'deliver' and n['node_id'] not in depended]
+    if len(deliver_leaves) > 1:
+        branches = {}
+        last = None
+        for leaf in deliver_leaves:
+            lid = leaf['node_id']
+            rec = _integrate_scope(
+                host, task_id, checkout, base, root, nodes,
+                f'@integrated-{lid}', [lid], f'refs/factory/{task_id}/integrated/{lid}',
+                extra={'branch_node_id': lid, 'multi_delivery': True},
+            )
+            if rec is not None:
+                branches[lid] = rec
+                last = rec
+        if not branches:
+            return None
+        return dict(last, multi_delivery=True, branches=branches)
+
+    sink = '@integrated'
+    ref = f'refs/factory/{task_id}/integrated'
+    return _integrate_scope(host, task_id, checkout, base, root, nodes, sink, [n['node_id'] for n in nodes], ref)
+
+
+def integration(host, task_id, *, branch_node_id=None):
     """The latest integrated result of the task (see integrate) with a commit, or None."""
     from .scheduler import _host_records
     found = [dict(v, obs_id=o) for o, v, _ in _host_records(getattr(host, '_store', host), task_id, INTEGRATION_KIND)
-             if v.get('commit')]
+             if v.get('commit') and (branch_node_id is None or v.get('branch_node_id') == branch_node_id)]
     return found[-1] if found else None
 
 
@@ -692,11 +764,14 @@ def remove_node_worktrees(store, task_id, node_ids=None, *, all_idle=False):
     source = host.get_task(task_id).get('source') or {}
     owned = host.home / 'agent-workspace' / source['subpath'] if source.get('subpath') else None
     nodes = {n['node_id']: n for n in plan_get(host, task_id)['nodes']}
+    from .cleanup import registry
+    owners = {row['path']: row['node_id'] for row in registry(host.home)
+              if row.get('task_id') == task_id and row.get('node_id') and row.get('path')}
     removed = []
     for path in sorted(folder.iterdir()):
         if not path.is_dir() or path.name.endswith('.unmerged'):
             continue
-        key = path.name.removesuffix('-resolve').rsplit('-', 1)[0]
+        key = owners.get(str(path), path.name.removesuffix('-resolve').rsplit('-', 1)[0])
         node = nodes.get(key)
         if node_ids is not None and key not in node_ids:
             continue

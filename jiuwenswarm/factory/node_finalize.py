@@ -355,7 +355,7 @@ def _direction_problems(path, spec, before, after):
     return []
 
 
-def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
+def check_final(prelim, final, *, known_ccs=None, planner_advice=False, enforce_no_extra_review=False):
     """Every reason the proposed final contract may not replace the preliminary one; empty to admit."""
     if isinstance(prelim, dict) and 'verifiers' in prelim:
         return [V1_CONVERSION_REQUIRED]
@@ -364,22 +364,22 @@ def check_final(prelim, final, *, known_ccs=None, planner_advice=False):
     found = shape_problems(final)
     if found:
         return found
-    return _compare(prelim, final, known_ccs, planner_advice=planner_advice)
+    return _compare(prelim, final, known_ccs, planner_advice=planner_advice, enforce_no_extra_review=enforce_no_extra_review)
 
 
-def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False):
+def check_revision(prelim, previous, final, *, known_ccs, planner_advice=False, enforce_no_extra_review=False):
     """Check prior commitments after the proposed final passed preliminary admission."""
     before = dict(previous, stage=PRELIMINARY)
     if 'bounds' in prelim:
         before['bounds'] = prelim['bounds']
-    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True)
+    return _compare(before, final, known_ccs, planner_advice=planner_advice, revising=True, enforce_no_extra_review=enforce_no_extra_review)
 
 
 def _texts(values):
     return {canonical(v) for v in values or []}
 
 
-def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
+def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False, enforce_no_extra_review=False):
     found = []
     if final.get('stage') != FINAL:
         found.append('the final contract must say stage: final')
@@ -411,7 +411,7 @@ def _compare(prelim, final, known_ccs, *, planner_advice=False, revising=False):
         if lost:
             found.append(f'output {name}: criteria must be kept word for word; missing: ' + ' | '.join(lost))
 
-    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising))
+    found.extend(retained_checks(prelim, final, prelim['node_id'], planner_advice=planner_advice, revising=revising, enforce_no_extra_review=enforce_no_extra_review))
 
     before_limits, after_limits = prelim.get('node_limits') or {}, final.get('node_limits') or {}
     for key, value in before_limits.items():
@@ -643,4 +643,112 @@ def draft_final(prelim):
     final['stage'] = FINAL
     final.pop('slots', None)
     final.pop('bounds', None)
+    return final
+
+
+def deterministic_final(host, task, graph, node, prelim, known, *, contracts=None):
+    """SC-05: Deterministically finalize a ready node with zero LLM turns when unambiguous.
+
+    Returns a validated final node contract dict, or None to defer to the LLM scheduler
+    (for example when non-CC dynamic slots, unfixed bounds, unresolved upstream inputs,
+    or post-failure reopenings require model judgment).
+    """
+    if not isinstance(prelim, dict):
+        return None
+    if node.get('checks_after') or node.get('reopen'):
+        return None
+    if any(s.get('at') != 'ccs' for s in (prelim.get('slots') or [])):
+        return None
+    if prelim.get('bounds'):
+        return None
+
+    from . import cc_roster
+    from .contract import load_for_task
+    from .node_contract import dispatched_catalog
+    from .scheduler import (
+        _contracts,
+        _resolve,
+        capsule_roots,
+        planner_binding_advice,
+        proposal_problems,
+        selected_catalog,
+    )
+
+    resolved_inputs = _resolve(host, task, prelim, graph.get('nodes', []), node)
+    if any(isinstance(v, dict) and v.get('pending') for v in resolved_inputs.values()):
+        return None
+
+    selected = selected_catalog(host, task['task_id'], node['node_id'])
+    node_known = dict(known)
+    node_known.update({cc: dict(pin, purpose='Qualified capsule returned for this node') for cc, pin in selected.items()})
+
+    final = draft_final(prelim)
+    constraints = task.get('constraints') or {}
+    exploratory = bool(
+        constraints.get('lab_delivery') == 'custody'
+        or constraints.get('exploratory_source_delivery')
+        or constraints.get('actor_only_source_delivery')
+    )
+    if exploratory and (prelim.get('verifier') or {}).get('review') is not True:
+        final['verifier'] = dict(final.get('verifier') or {}, review=False)
+
+    if not final.get('ccs'):
+        work = prelim.get('work') or {}
+        candidates = []
+        cap = work.get('capability')
+        if isinstance(cap, str) and '.' in cap:
+            cc_prefix = cap.rpartition('.')[0]
+            if cc_prefix in node_known:
+                candidates.append(cc_prefix)
+        if not candidates:
+            eligible = [c for c in (work.get('eligible_ccs') or []) if c in node_known]
+            if len(eligible) == 1:
+                candidates = eligible
+            elif len(eligible) > 1:
+                return None
+        if not candidates:
+            defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in node_known]
+            if len(defaults) == 1:
+                candidates = defaults
+        if not candidates:
+            return None
+        outputs = [o['name'] for o in (final.get('outputs') or []) if o.get('required', True)] or [
+            o['name'] for o in (final.get('outputs') or [])
+        ]
+        if not outputs:
+            return None
+        final['ccs'] = [dict(cc=cc_id, outputs=outputs, checker=dict(tools=[])) for cc_id in candidates]
+
+    # Ensure every bound CC is present in known catalog.
+    if any(entry.get('cc') not in node_known for entry in (final.get('ccs') or [])):
+        return None
+
+    doc = contracts if contracts is not None else _contracts(host, task)
+    try:
+        contract = load_for_task(task, task['contract_id']) if doc and task.get('contract_id') else None
+        with dispatched_catalog(host, task['task_id'], capsule_roots(selected),
+                                candidate=(prelim['node_id'], selected) if selected else None):
+            if shape_problems(final):
+                return None
+            problems = proposal_problems(
+                contract,
+                doc,
+                prelim,
+                final,
+                node_known,
+                task,
+                planner_advice=planner_binding_advice(host, task, prelim),
+            )
+    except Exception as exc:
+        from . import telemetry
+        telemetry.emit(
+            host.home,
+            'scheduler.auto_finalize_error',
+            task['task_id'],
+            node_id=node['node_id'],
+            error=f'{type(exc).__name__}: {exc}',
+        )
+        return None
+    if problems:
+        return None
     return final

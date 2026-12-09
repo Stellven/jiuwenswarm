@@ -184,3 +184,112 @@ def main(argv=None):
 
 if __name__ == '__main__':
     main()
+
+
+_DIAG_RE = None
+
+
+def extract_lab_build_diagnostics(store, task_id, request_id, *, report_result=None):
+    """Extract structured native compile/link diagnostics from a failed Lab report or mailbox failure.
+
+    Enables Lab intake to reject broken candidate builds in seconds and hand back exact
+    compiler/linker diagnostics for a focused repair revision without slowing Software Factory.
+    """
+    import re
+    from .redact import sanitize
+
+    host = getattr(store, '_store', store)
+    obs_id = f'{request_id}:report'
+    values = {}
+    evidence_ids = []
+    try:
+        obs = host.read(task_id, obs_id)
+        if isinstance(obs, dict):
+            values = obs.get('values') or {}
+            evidence_ids.append(obs_id)
+    except Exception:
+        pass
+    if not values and isinstance(report_result, dict):
+        values = report_result.get('report') if isinstance(report_result.get('report'), dict) else report_result
+
+    package_id = values.get('package_id') or (report_result or {}).get('package_id')
+    node_id = values.get('node_id') or (report_result or {}).get('node_id')
+    summary = str(values.get('summary') or (report_result or {}).get('note') or '')
+
+    head_tree, base_commit = None, None
+    if package_id:
+        try:
+            pkg = json.loads(host.artifact_bytes(task_id, 'lab-package:' + package_id))
+            node_id = node_id or (pkg.get('origin') or {}).get('node_id')
+            for subj in (pkg.get('subjects') or {}).values():
+                ident = subj.get('identity') or {}
+                if ident.get('head_tree'):
+                    head_tree = ident['head_tree']
+                    base_commit = ident.get('base_commit')
+                    break
+        except Exception:
+            pass
+
+    raw_blobs = [summary]
+    for prob in (values.get('problems') or ()):
+        raw_blobs.append(str(prob))
+    for fitem in (values.get('files') or ()):
+        if not isinstance(fitem, dict):
+            continue
+        art_id = fitem.get('artifact_id')
+        name = str(fitem.get('name') or '')
+        if art_id and any(tok in name.lower() for tok in ('log', 'telemetry', 'compile', 'build', 'error')):
+            try:
+                raw_blobs.append(host.artifact_bytes(task_id, art_id)[:16000].decode('utf-8', errors='replace'))
+            except Exception:
+                pass
+
+    combined = '\n'.join(b for b in raw_blobs if b)
+    low = combined.lower()
+    if any(tok in low for tok in ('undefined reference', 'ld returned', 'linker command failed', 'native link rejected')):
+        stage = 'link'
+    elif any(tok in low for tok in ('error:', 'fatal error:', 'nvcc fatal', 'native compile rejected', 'no matching function', 'invalid conversion')):
+        stage = 'compile'
+    elif any(tok in low for tok in ('cmake error', 'configure failed')):
+        stage = 'configure'
+    elif values.get('outcome') == 'failed' or (report_result or {}).get('state') == 'failed':
+        stage = 'runtime'
+    else:
+        stage = 'validation'
+
+    is_build_failure = stage in {'configure', 'compile', 'link'}
+    diag_pat = re.compile(
+        r'(undefined reference to[^\n]+|error:[^\n]+|fatal error:[^\n]+|cmake error[^\n]+|'
+        r'nvcc fatal[^\n]+|native (?:compile|link) rejected[^\n]+|ld returned[^\n]+)',
+        re.IGNORECASE,
+    )
+    errors = []
+    for m in diag_pat.finditer(combined):
+        line = m.group(0).strip()
+        if line and line not in errors:
+            errors.append(line[:400])
+        if len(errors) >= 12:
+            break
+    if not errors and summary and is_build_failure:
+        errors.append(summary[:400])
+
+    file_pat = re.compile(r'((?:src|ggml|tools|common)/[A-Za-z0-9_./-]+\.(?:cpp|cuh|hpp|cc|cu|c|h))(?![A-Za-z0-9_])(?::(\d+))?')
+    files_mentioned = []
+    for m in file_pat.finditer(combined):
+        fpath = m.group(1)
+        if fpath not in files_mentioned:
+            files_mentioned.append(fpath)
+
+    return sanitize(dict(
+        request_id=request_id,
+        package_id=package_id,
+        node_id=node_id,
+        head_tree=head_tree,
+        base_commit=base_commit,
+        stage=stage,
+        is_build_failure=is_build_failure,
+        errors=errors,
+        files_mentioned=files_mentioned,
+        summary=summary[:1000],
+        evidence_ids=evidence_ids,
+    ))

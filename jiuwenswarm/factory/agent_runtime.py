@@ -398,6 +398,10 @@ async def _run(request, mcp_path, role, events, settings):
     params = StdioServerParameters(command=server['command'], args=server['args'], env=env,
                                    cwd=env['FACTORY_WORKSPACE'])
     instructions = (f'You are the Jiuwen Software Factory {role}. Use the scoped Factory tools to act on the task. '
+        'Factory produces source diffs and prepares compatible quantizations. Lab Manager owns target '
+        'compilation, image assembly and execution. For source custody, do not build or run inference in '
+        'Factory. For an explicitly compiled handoff, use the admitted artifact and existing launch settings. '
+        'Do not add hooks to a delivery. Hand off each verified candidate as soon as it is ready. '
         'Use cc_call to invoke capabilities. A node brief already lists its bound actor_kits, including '
         'capabilities and materials. Use cc_list for missing catalog information. On a repair, start '
         'from the specific checker finding and cited source location in the retained checkout. Read '
@@ -468,8 +472,11 @@ async def runtime_stream(request, mcp_path, *, role):
         try:
             await _run(request, mcp_path, role, events, settings)
         except Exception as exc:
+            cause = exc
+            while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
+                cause = cause.exceptions[0]
             events.put_nowait(dict(event_type='chat.error', code='TURN_FAILED',
-                                   detail=f'{type(exc).__name__}: {exc}'))
+                                   detail=f'{type(cause).__name__}: {cause}'[:500]))
         finally:
             events.put_nowait(None)
 

@@ -97,15 +97,31 @@ def gate_default(code):
     """('off'|'on'|None, evidence) for the LLAMA_EXPERT_FILL gate in the added code."""
     on, off = [], []
     lit = re.escape(f'"{GATE}"')
-    # helper(name, default, ...): the default argument
-    for m in re.finditer(rf"\b\w+\s*\(\s*{lit}\s*,\s*([^,\)]+)", code):
-        d = m.group(1).strip().strip('"')
-        (off if d in ("0", "0L", "0u", "false", "") else on).append(m.group(0))
+    # The fallback of an environment parser is distinct from the expected value of a comparison.
+    for m in re.finditer(rf"\b(?:env_long|env_uint|env_number|env_flag)\s*\(\s*{lit}\s*,\s*"
+                         r"(0[lLuU]*|1[lLuU]*|false|true)\s*[,)]", code):
+        (off if m.group(1).lower().rstrip("lu") in ("0", "false") else on).append(m.group(0))
+
+    # Require the comparator's definition to prove that an absent variable compares false.
+    for m in re.finditer(
+            r"\bbool\s+(\w+)\s*\(\s*const\s+char\s*\*\s*(\w+)\s*,\s*const\s+char\s*\*\s*(\w+)\s*\)\s*\{"
+            r"\s*const\s+char\s*\*\s*(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*\2\s*\)\s*;"
+            r"\s*return\s+\4\s*&&\s*(?:std::)?strcmp\s*\(\s*\4\s*,\s*\3\s*\)\s*==\s*0\s*;\s*\}", code):
+        call = rf"\b{re.escape(m.group(1))}\s*\(\s*{lit}\s*,\s*\"1\"\s*\)"
+        guard = rf"if\s*\(\s*!\s*{call}\s*\)\s*\{{?\s*return\s+(?:nullptr|false|0)\s*;"
+        guarded_init = (rf"if\s*\(\s*{call}\s*\)\s*\{{(?:[^{{}}]|\{{[^{{}}]*\}})*\}}"
+                        r"\s*(?:#endif[^\n]*\n\s*)?return\s+(?:nullptr|false|0)\s*;")
+        off += [hit.group(0) for hit in re.finditer(rf"{guard}|{guarded_init}", code)]
     # const char * X = getenv("LLAMA_EXPERT_FILL") and how X's absence is read
     for m in re.finditer(rf"(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*{lit}\s*\)", code):
         x = re.escape(m.group(1))
+        absent = rf"(?:!\s*{x}\b|\b{x}\s*==\s*(?:nullptr|NULL|0)\b)"
+        reject = (rf"if\s*\(\s*{absent}(?:\s*\|\|[^\n;{{]+)?\s*\)\s*\{{?\s*"
+                  r"return\s+(?:nullptr|false|0)\s*;")
+        off += [n.group(0) for n in re.finditer(reject, code)]
+        other = re.sub(reject, "", code)
         for p in (rf"!\s*{x}\s*\|\|", rf"\b{x}\s*==\s*(?:nullptr|NULL|0)\s*\|\|", rf"\b{x}\s*\?[^:;]*:\s*(?:true|1)\b"):
-            on += [n.group(0) for n in re.finditer(p, code)]
+            on += [n.group(0) for n in re.finditer(p, other)]
         for p in (rf"\b{x}\s*&&", rf"\b{x}\s*!=\s*(?:nullptr|NULL|0)\s*&&", rf"\b{x}\s*\?[^:;]*:\s*(?:false|0)\b",
                   rf"if\s*\(\s*{x}\s*\)", rf"if\s*\(\s*!\s*{x}\s*\)\s*(?:\{{\s*)?return\b"):
             off += [n.group(0) for n in re.finditer(p, code)]

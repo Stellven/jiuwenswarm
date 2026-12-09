@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.5",
+      "from_release": "ab9b100b4da8bfc419fa13a5241ef681d019bc5736fb1e95dd6c812c30dc6606",
+      "from_commit": "b089c3a5116aeb75bcbc49af3d8e0df32c220bfc",
+      "to_version": "1.1.6",
+      "to_release": "cbb2ddb758fe20d5d672fddf90009e4afc38ec042558aed20a4fec5f00c364e9",
+      "changed_files": [
+        "LAB-MANAGER.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Default retained Builder archives to v2 compiled-engine delivery"
+    }
+  ]
+}

@@ -90,7 +90,7 @@ def test_controller_dispatches_fresh_verifier_after_signoff_replaced(store, tmp_
     inconclusive = node_check.NodeChecks(store, reviewer=Inconclusive())
     signoff(inconclusive, candidates)
     error = request(inconclusive, candidates)
-    assert error['outcome'] == 'error' and 'cant_tell twice' in error['reason']
+    assert error['outcome'] == 'error' and 'cant_tell' in error['reason'] and error.get('error_kind') == 'missing_input'
     (checkout / 'change.c').write_text('int gate_off(void) { return 2; }\n')
     checks = node_check.NodeChecks(store, reviewer=RoleReviewer())
     current = signoff(checks, candidates)
@@ -117,9 +117,16 @@ def test_controller_dispatches_fresh_verifier_after_signoff_replaced(store, tmp_
     assert [row['seq'] for row in history(store)] == [1, 2]
 
 
+class TransientNodeError(RoleReviewer):
+    def __call__(self, prompt, *, role='node_verifier', workspace=None):
+        if role == 'node_verifier':
+            raise node_check.TransientTransportError('temporary transport reset')
+        return super().__call__(prompt, role=role, workspace=workspace)
+
+
 def test_restarted_host_skips_inflight_retry_after_signoff_changes(store, tmp_path, monkeypatch):
     _, candidates = prepare(store, tmp_path)
-    checks = node_check.NodeChecks(store, reviewer=Inconclusive())
+    checks = node_check.NodeChecks(store, reviewer=TransientNodeError())
     first = signoff(checks, candidates)
     error = request(checks, candidates)
     assert error['outcome'] == 'error'
@@ -181,7 +188,7 @@ def test_superseded_passing_verdict_cannot_close_node(store, tmp_path):
 @pytest.mark.parametrize('infra', ['missing', 'recovers', 'interrupted'])
 def test_same_evidence_retries_remain_bounded(store, tmp_path, monkeypatch, infra):
     _, candidates = prepare(store, tmp_path)
-    checks = node_check.NodeChecks(store, reviewer=Inconclusive())
+    checks = node_check.NodeChecks(store, reviewer=TransientNodeError())
     part = signoff(checks, candidates)
     assert request(checks, candidates)['outcome'] == 'error'
     work = []
@@ -197,14 +204,12 @@ def test_same_evidence_retries_remain_bounded(store, tmp_path, monkeypatch, infr
         with Store(store.home) as restarted:
             lost = node_check.NodeChecks(restarted)._decide(json.loads((work[0] / 'request.json').read_text()))
         assert lost['outcome'] == 'error' and 'before its deadline' in lost['reason']
-    for i in range(2 if infra == 'missing' else 1):
-        if i:
-            assert actions.retry_check_errors(store, TASK) == ({NODE}, set())
-        with Store(store.home) as restarted:
-            result = node_check.NodeChecks(restarted)._decide(json.loads((work[-1] / 'request.json').read_text()))
-        assert result['passed'] == (infra != 'missing')
-        if infra == 'missing':
-            assert 'No reviewer configured' in result['reason']
+    with Store(store.home) as restarted:
+        result = node_check.NodeChecks(restarted)._decide(json.loads((work[-1] / 'request.json').read_text()))
+    assert result['passed'] == (infra != 'missing')
+    if infra == 'missing':
+        assert 'No reviewer configured' in result['reason']
+        assert result.get('error_kind') == 'stable_defect'
     reservations = history(store)
     assert len({r['key'] for r in reservations}) == 1
     assert all(r['signoffs'] == {CC: part['obs_id']} for r in reservations)
@@ -213,5 +218,5 @@ def test_same_evidence_retries_remain_bounded(store, tmp_path, monkeypatch, infr
         close(store, part, result)
     else:
         actions.retry_check_errors(store, TASK)
-        assert len(reservations) == len(history(store)) == 1 + actions.ERROR_RETRIES
+        assert len(reservations) == len(history(store)) == 2  # SC-04: missing reviewer is stable_defect, halts without extra retry
         assert 'still errored after 2 retries' in run_pause.current(store, TASK)['reason']

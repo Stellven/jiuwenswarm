@@ -63,6 +63,10 @@ class FactoryLoop:
             self.templates[item['id']] = item
         if 'require_branch_binding' in policy and type(policy['require_branch_binding']) is not bool:
             raise ValueError('require_branch_binding must be boolean')
+        if 'allow_concurrent_branches' in policy and type(policy['allow_concurrent_branches']) is not bool:
+            raise ValueError('allow_concurrent_branches must be boolean')
+        if 'max_concurrent_cycles' in policy and (type(policy['max_concurrent_cycles']) is not int or policy['max_concurrent_cycles'] <= 0):
+            raise ValueError('max_concurrent_cycles must be positive integer')
         self.policy = policy
         self.benchmark = benchmark
         with self.store._transaction(inject=False):
@@ -310,8 +314,17 @@ class FactoryLoop:
                     raise ScopeDenied('Confirmation requires a qualifying same-treatment screen')
             self._admit()
             cycles = self._cycles()
-            if any(c['state'] != 'collected' for c in cycles):
-                raise ValueError('Collect the pending cycle before selecting another')
+            active = [c for c in cycles if c['state'] != 'collected']
+            if 'max_concurrent_cycles' in self.policy:
+                max_concurrent = self.policy['max_concurrent_cycles']
+            elif self.policy.get('allow_concurrent_branches') is True:
+                max_concurrent = min(self.policy['max_cycles'], self.policy['max_experiments'])
+            else:
+                max_concurrent = 1
+            if len(active) >= max_concurrent:
+                if max_concurrent <= 1:
+                    raise ValueError('Collect the pending cycle before selecting another')
+                raise ValueError(f'Concurrent cycle limit ({max_concurrent}) reached; collect an active cycle before selecting another')
             if len(cycles) >= min(self.policy['max_cycles'], self.policy['max_experiments']):
                 raise ValueError('Loop cycle/experiment budget exhausted')
             if self.store.get_task(self.task_id)['current_decision_rev'] != expected_rev:

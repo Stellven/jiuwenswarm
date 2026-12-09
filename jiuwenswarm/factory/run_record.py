@@ -791,7 +791,7 @@ def run_metrics(store, task_id):
     document = run_record(host, task_id)
     attempts = [host._decode('attempts', row) for row in host._db.execute(
         'SELECT * FROM attempts WHERE task_id=? ORDER BY rowid', (task_id,))]
-    extra_kinds = ('attempt_excused', 'reuse_decision', 'lab_report', 'capped_run', 'lab_result', 'ab_result', 'lab_request')
+    extra_kinds = ('attempt_excused', 'reuse_decision', 'lab_report', 'capped_run', 'lab_result', 'ab_result', 'lab_request', 'lab_compiled_custody')
     extra_rows = host._db.execute(
         f'SELECT * FROM observations WHERE task_id=? AND kind IN ({",".join("?" for _ in extra_kinds)}) ORDER BY rowid',
         (task_id, *extra_kinds),
@@ -802,7 +802,7 @@ def run_metrics(store, task_id):
     for row in extra_rows:
         obs = host._decode('observations', row)
         kind, values = obs['kind'], obs['values']
-        if kind == 'lab_request':
+        if kind in {'lab_request', 'lab_compiled_custody'}:
             values = telemetry.custody_publication(host, task, nodes, obs)
             if values is None:
                 continue
