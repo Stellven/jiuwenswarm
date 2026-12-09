@@ -51,6 +51,8 @@ from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
+from jiuwenswarm.factory.lab_discord import DiscordReportNotifier, DiscordWebhookConfig
+from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for, request_published
 from jiuwenswarm.factory.lab_manager import (
@@ -1014,6 +1016,18 @@ class NSparkLabManager:
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
 
+        raw_discord = self.config.get("discord")
+        discord_cfg = DiscordWebhookConfig.optional(
+            config_block=raw_discord,
+            config_dir=self.config_path.parent,
+            allow_local=isinstance(raw_discord, dict) and bool(raw_discord.get("allow_local", False)),
+        )
+        self.discord = DiscordReportNotifier(
+            discord_cfg,
+            state_file=self.factory_home / "discord-notifications.json",
+        )
+        self.discord_outbox = DiscordNotificationOutbox(self.discord, self.factory_home)
+
     def _load_state(self):
         if self.state_file.exists():
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -1743,7 +1757,13 @@ class NSparkLabManager:
     def run(self, run_id):
         with self._lock:
             record = self.runs.get(run_id)
-            return {k: v for k, v in record.items() if not k.startswith("_")} if record else None
+            snapshot = {k: v for k, v in record.items() if not k.startswith("_")} if record else None
+            trusted = record and record.get("_notification_authorized")
+        if snapshot and trusted and snapshot.get("request_id"):
+            notification = self.discord_outbox.status(snapshot["task_id"], snapshot["request_id"])
+            if notification:
+                snapshot["discord_notification"] = notification
+        return snapshot
 
     def list_runs(self):
         with self._lock:
@@ -1825,7 +1845,8 @@ class NSparkLabManager:
                     diagnostic_tests=[d["id"] for d in diagnostic_tests],
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
-                    outcome=None, summary=None, diagnosis_request=None, _instructions=instructions)
+                    outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
+                    _notification_authorized=True)
                 self._save_state()
                 self._changed.notify_all()
             if wait:
@@ -1938,9 +1959,18 @@ class NSparkLabManager:
             # collection to the independent collector.
             self._update_run(run_id, request_id=published_request_id, state="requested", error=None)
 
+    def _register_discord_experiment(self, record):
+        if not record.get("_notification_authorized"):
+            return {"status": "skipped", "reason": "untrusted_legacy_admission"}
+        return self.discord_outbox.register(
+            record["task_id"], record["request_id"], target_id=record["target_id"],
+            factory_run_id=record.get("factory_run_id"), run_id=record["run_id"],
+        )
+
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (
             record[k] for k in ("run_id", "task_id", "target_id", "request_id"))
+        discord_receipt = self._register_discord_experiment(record)
         with Store(self.factory_home) as store:
             mgr = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox")
             collected = mgr.report(task_id, request_id)
@@ -1950,6 +1980,7 @@ class NSparkLabManager:
                     if state in TERMINAL:
                         receipt = store.read(task_id, request_id + ":request")["values"]
                         record_terminal(mgr, task_id, receipt, collected)
+                        self.discord_outbox.cancel(task_id, request_id)
                     self._update_run(run_id, state=state, problems=collected.get("problems", []),
                                      summary=collected.get("note"), error=None)
                 return
@@ -1972,11 +2003,14 @@ class NSparkLabManager:
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
                 except (ValueError, MailboxError, OSError) as exc:
                     print(f"{run_id}: diagnosis unavailable: {exc}", file=sys.stderr)
+            if discord_receipt.get("status") == "failed":
+                print(f"{run_id}: discord registration failed: {discord_receipt.get('error')}", file=sys.stderr)
             self._update_run(run_id, state="reported", outcome=body.get("outcome"), summary=summary,
                              report_valid=valid, report_sha256=report_sha, problems=collected["problems"],
                              results=body.get("results", []), checks=body.get("checks", []),
                              files=body.get("files", []), indexed_measurements=indexed,
-                             diagnosis_request=diagnosis, error=None)
+                             diagnosis_request=diagnosis, discord_notification=discord_receipt, error=None)
+            self.discord_outbox.wake()
 
     def _work_experiments(self, publish):
         while not self._stop.is_set():
@@ -2002,6 +2036,15 @@ class NSparkLabManager:
             self._stop.wait(1)
 
     def start(self):
+        for record in list(self.runs.values()):
+            if record.get("request_id") and record.get("_notification_authorized"):
+                self._register_discord_experiment(record)
+        for record in self.deliveries.list_deliveries():
+            request_id = record.get("agent_request_id")
+            if request_id:
+                self.discord_outbox.register(record["task_id"], request_id, target_id=record.get("target_id"),
+                                             factory_run_id=record.get("run_id"), run_id=record["request_id"])
+        self.discord_outbox.start()
         try:
             self.reconcile_gateway_state()
         except Exception:
@@ -2011,6 +2054,7 @@ class NSparkLabManager:
 
     def close(self):
         self._stop.set()
+        self.discord_outbox.close()
 
     def inspect_request_custody(self, request_id: str) -> dict:
         """Inspect any retained Lab request (origin, last durable event, readiness, stages) (#135)."""
@@ -2615,6 +2659,10 @@ class NSparkLabManager:
         report_sha256 = hashlib.sha256(envelope_bytes).hexdigest()
 
         task_id = rec["task_id"]
+        discord_receipt = self.discord_outbox.register(
+            task_id, agent_req_id, target_id=target_id,
+            factory_run_id=rec.get("run_id"), run_id=request_id,
+        )
         with Store(self.factory_home) as store:
             try:
                 store.get_task(task_id)
@@ -2665,6 +2713,8 @@ class NSparkLabManager:
             summary=str(body.get("summary") or f"verdict={verdict}"),
             problems=problems,
         )
+        discord_receipt = dict(discord_receipt, report_sha256=report_sha256)
+        self.discord_outbox.wake()
         return {
             "request_id": request_id,
             "agent_request_id": agent_req_id,
@@ -2677,6 +2727,7 @@ class NSparkLabManager:
             "report_sha256": report_sha256,
             "indexed_measurements": indexed_rows,
             "runtime_receipt": runtime_receipt,
+            "discord_notification": discord_receipt,
             "delivery": self.deliveries.get(request_id),
         }
 
@@ -3170,6 +3221,7 @@ def make_handler(manager: NSparkLabManager):
                             "enabled_targets": manager.enabled_target_ids(),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     else:
                         self._send_json(200, {
@@ -3180,6 +3232,7 @@ def make_handler(manager: NSparkLabManager):
                             "total_targets": len(manager.targets_cfg),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     return
 
@@ -3271,7 +3324,7 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 if method == "POST":
-                    if path in ("/v1/deliveries/source", "/v1/packages/v2") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
+                    if path in ("/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
                         role = manager.auth_role(self.headers.get("Authorization", ""))
                         if role != "factory":
                             self._send_json(

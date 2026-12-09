@@ -139,6 +139,8 @@ These are preparation and deployment instructions. Docker access, image setup, s
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
 gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
+This endpoint requires a Factory bearer token (missing/invalid token: 401;
+RSI token: 403), matching v2 package admission.
 `wait: false` returns a persisted run ID immediately. Poll `GET /v1/runs/<run_id>`
 for progress and results. Reuse the same `idem_key` and inputs when retrying.
 With the Factory token, `GET /v1/queue` shows the published entries in each
@@ -335,3 +337,63 @@ idle to load changed settings.
 - Timestamps on journal/outbox and transfer records include UTC and process-host monotonic clocks. Compare monotonic timestamps within one boot. Measurement windows refer to each adapter's phase. The reported event includes wall time from admission through sealing and any overrun of the requested total. Storage flushes and safety cleanup can outlast a deadline. The Agent preserves the evidence and records the overrun. The unprofiled speed run precedes a separate profiler engine launch when requested. A diagnostic latency or whole-request latency is a different measurement from benchmark TTFT.
 - Keep Linux Agent RSS, same-tick container RSS, cgroup memory, file cache, host MemAvailable, CUDA allocation and device-wide utilization distinct. A sample sum of RSS can include shared pages twice. Missing counters carry null values or reasons. The Linux GB10 host has unified memory. A GPU selector, ordinary container memory limit, or free-memory floor does not establish an exclusive CUDA memory quota.
 - The offline memory test uses a separate actual supervisor PID, matching 10 ms sampling cadence idle/active, a real worker and an 8 MiB synthetic disk producer. It excludes workloads in containers and cache. It is a fixture overhead baseline. To qualify production overhead, repeat matched input/engine/temperature/cadence runs and compare the same phase, raw samples and independent scopes. Qualification of a profiler slowdown needs the same generated work in both runs.
+
+### Discord webhook notifications for Lab reports
+
+`lab_loop_manager.py` and `jiuwenswarm/factory/lab_collect.py` can automatically
+post a Discord Embed card (plus an optional rendered Markdown report attachment)
+whenever a `factory.lab-report/1` report is collected, including the v2 delivery
+`/v1/packages/v2/{request_id}/collect` endpoint. Collection records notification
+intent without making webhook calls. A separate worker sends the validated stored
+report; the collection response includes a `pending` notification receipt, and
+`GET /v1/runs/<run_id>` shows its current delivery status for legacy experiments.
+
+Keep the Discord webhook URL outside Git (mode `0600` file or environment
+variable):
+
+```json
+{
+  "discord": {
+    "enabled": true,
+    "webhook_url_file": "/etc/jiuwenswarm-lab/discord-webhook.url",
+    "notify_on": "all",
+    "attach_markdown": true,
+    "timeout_s": 10.0,
+    "username": "JiuwenSwarm Lab"
+  }
+}
+```
+
+- `notify_on`: `"all"` (default, posts every collected report with color-coded
+  PASS/FAIL/INVALID status) or `"approved"` (posts only when `valid == true` and
+  `verdict == "pass"`).
+- Environment fallback: `FACTORY_LAB_DISCORD_WEBHOOK_URL` or
+  `FACTORY_LAB_DISCORD_WEBHOOK_FILE` (and `FACTORY_LAB_DISCORD_NOTIFY_ON`).
+- Missing/unreadable webhook files or invalid optional settings disable notifications
+  and log a diagnostic without echoing configuration values. Lab startup and report
+  collection continue; `/v1/health` includes the notification configuration status.
+- `<factory_home>/discord-notification-outbox.sqlite` persists notification intent
+  **before** report ingestion. The Manager and continuous collector run independent
+  workers, so slow webhooks do not hold up collection. Workers recover saved reports
+  and unfinished leases after restart. The collector's `--once` mode collects all
+  homes first, then performs one delivery pass; remaining work stays in the outbox.
+- Legacy experiment notifications require a trusted admission marker recorded by
+  the Manager. Existing records without that marker are not automatically promoted
+  to trusted notifications. The standalone collector is a trusted local operator
+  process; it registers the Factory requests it collects, without bulk backfilling
+  arbitrary historical reports.
+- Idempotency & fault isolation: sent receipts are persisted in
+  `<factory_home>/discord-notifications.json` keyed by
+  `(task_id, agent_request_id, report_sha256)`, using the stored **envelope** digest
+  from the artifact metadata in every entrypoint. Manager, collector, and operator CLI
+  share this ledger and serialize concurrent sends. Rendering, ledger, and delivery
+  errors return redacted failure receipts without invalidating the collected report.
+  A crash after Discord accepts a message but before its receipt is saved may still
+  cause a duplicate on retry; successful saved receipts survive restarts.
+- Failed background sends remain pending and retry with backoff from 2 seconds up
+  to 5 minutes, with bounded network attempts. To retry a stored report explicitly,
+  use `python3 -m jiuwenswarm.factory.lab_discord --home FACTORY_HOME
+  --task-id TASK --request-id AGENT_REQUEST --webhook-file PRIVATE_FILE`. Use
+  `--force` only for an intentional resend of a previously successful notification.
+- One-shot connectivity check:
+  `python3 -m jiuwenswarm.factory.lab_discord --webhook-file /etc/jiuwenswarm-lab/discord-webhook.url --test-message "Lab webhook connected"`
