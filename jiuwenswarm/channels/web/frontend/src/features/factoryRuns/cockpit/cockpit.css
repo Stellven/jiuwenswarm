@@ -609,6 +609,18 @@
   gap: 10px;
 }
 
+.ck-kpi-grid-6 {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 9px;
+}
+
+@media (max-width: 1320px) {
+  .ck-kpi-grid-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .ck-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -630,7 +642,8 @@
 
 @media (max-width: 1180px) {
   .ck-kpi-grid-4,
-  .ck-kpi-grid-5 {
+  .ck-kpi-grid-5,
+  .ck-kpi-grid-6 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ck-overview-split,
