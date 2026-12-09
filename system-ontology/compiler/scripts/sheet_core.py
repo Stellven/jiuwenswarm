@@ -43,6 +43,22 @@ def render_sheet(contract_path, out_path=None):
     put(f'CONTRACT {c["contract"]["id"]} v{c["contract"]["version"]} ({c["contract"]["state"]}) | kind: {ob["kind"]} | review: {c["basis"]["written_by"]["review"]}')
     put(f'Request: "{ob["request"]}"')
     put(f'Target: {c["basis"]["target"]["spec"]} ({c["basis"]["target"]["checked"]})')
+    delivery = c.get('delivery')
+    if isinstance(delivery, dict) and delivery:
+        bits = []
+        min_d, max_d = delivery.get('min_deliveries'), delivery.get('max_deliveries')
+        if min_d is not None and max_d is not None:
+            bits.append(f'count={min_d}' if min_d == max_d else f'count={min_d}..{max_d}')
+        elif min_d is not None:
+            bits.append(f'min={min_d}')
+        elif max_d is not None:
+            bits.append(f'max={max_d}')
+        if delivery.get('mode') is not None:
+            bits.append(f'mode={delivery["mode"]}')
+        if delivery.get('distinct') is not None:
+            bits.append(f'distinct={"true" if delivery["distinct"] else "false"}')
+        if bits:
+            put(f'Delivery: {", ".join(bits)}')
     put()
     heading('OBJECTIVE & SUBJECT')
     lw = s['engine'].get('local_workspace')

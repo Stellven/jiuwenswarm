@@ -859,17 +859,34 @@ def main():
                     bad('LEVEL', p + '/levels', 'open means output_level cannot pre-assert can_reach/through')
 
     # --- DEPENDENCY DAG ---
+    def obs_parents(oid):
+        o = obs_by_id[oid]
+        parents = [(d, False) for d in o.get('depends_on', []) if d.startswith('O')]
+        pid = (o.get('deliverable') or {}).get('part_of')
+        if pid:
+            parents.append((pid, True))
+        return parents
+
+    bad_part_of = set()
+    for o in obligations:
+        pid = (o.get('deliverable') or {}).get('part_of')
+        if pid and pid not in obs_by_id:
+            bad('DEPENDENCY', f'/obligations/{o["id"]}/deliverable/part_of', f'part_of references unknown obligation {pid}')
+            bad_part_of.add(o['id'])
+
     visiting, visited = set(), set()
-    def dfs(oid):
+    def dfs(oid, src_oid=None, via_part_of=False):
         if oid in visiting:
-            bad('DEPENDENCY', f'/obligations/{oid}', 'dependency cycle detected')
+            if via_part_of and src_oid:
+                bad('DEPENDENCY', f'/obligations/{src_oid}/deliverable/part_of', f'part_of cycle involving {oid}')
+            else:
+                bad('DEPENDENCY', f'/obligations/{oid}', 'dependency cycle detected')
             return
         if oid in visited or oid not in obs_by_id:
             return
         visiting.add(oid)
-        for d in obs_by_id[oid].get('depends_on', []):
-            if d.startswith('O'):
-                dfs(d)
+        for pid, is_part_of in obs_parents(oid):
+            dfs(pid, oid, is_part_of)
         visiting.remove(oid)
         visited.add(oid)
 
@@ -877,23 +894,26 @@ def main():
         dfs(oid)
 
     def reachable_obs(oid):
-        seen, stack = set(), [d for d in obs_by_id[oid].get('depends_on', []) if d.startswith('O')]
+        seen, stack = set(), [pid for pid, _ in obs_parents(oid)]
         while stack:
             cur = stack.pop()
             if cur in seen or cur not in obs_by_id:
                 continue
             seen.add(cur)
-            stack.extend(d for d in obs_by_id[cur].get('depends_on', []) if d.startswith('O'))
+            stack.extend(pid for pid, _ in obs_parents(cur))
+        seen.discard(oid)
         return seen
 
     src_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'source_change'}
     bld_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild'}
     for o in obligations:
         dk = (o.get('deliverable') or {}).get('kind')
+        if dk not in ('build', 'evidence'):
+            continue
         anc = reachable_obs(o['id'])
         if dk == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild' and src_ids and not (anc & src_ids):
             bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'build obligation must depend on source_change {sorted(src_ids)}')
-        if dk == 'evidence' and not o.get('deliverable', {}).get('part_of'):
+        if dk == 'evidence' and o['id'] not in bad_part_of:
             if bld_ids:
                 if not (anc & bld_ids):
                     bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on build {sorted(bld_ids)}')

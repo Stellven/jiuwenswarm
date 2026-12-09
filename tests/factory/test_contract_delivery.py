@@ -28,6 +28,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import assemble_core as asm  # noqa: E402
+import sheet_core as sheet  # noqa: E402
 
 
 _CLI_ENV = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
@@ -42,8 +43,20 @@ def _write_yaml(path: Path, data: Any) -> None:
 _PRELOAD_DECISION = _load_yaml(PRELOAD / 'decision.yaml')
 
 
+def _obs_by_item(decision: dict[str, Any], item: str) -> list[dict[str, Any]]:
+    return [o for o in decision['obligations'] if o['from'].get('item') == item]
+
+
 def _ob_by_item(decision: dict[str, Any], item: str) -> dict[str, Any]:
-    return next(o for o in decision['obligations'] if o['from'].get('item') == item)
+    return _obs_by_item(decision, item)[0]
+
+
+def _strip_o_deps(ob: dict[str, Any]) -> None:
+    deps = [d for d in ob.get('depends_on', []) if not d.startswith('O')]
+    if deps:
+        ob['depends_on'] = deps
+    else:
+        ob.pop('depends_on', None)
 
 
 def _run_py(*args: str) -> subprocess.CompletedProcess[str]:
@@ -253,6 +266,7 @@ def test_full_cli_verify_and_sheet_render_for_source_only_without_build(tmp_path
     sheet_text = (work / 'sheet.txt').read_text(encoding='utf-8')
     assert len(sheet_text.splitlines()) > 10
     assert 'CONTRACT muse-nvfp4-preload' in sheet_text
+    assert 'Delivery: count=4, mode=source_only, distinct=true' in sheet_text.splitlines()
     assert 'deliverable=source_change' in sheet_text
     assert 'deliverable=evidence' in sheet_text
     assert 'deliverable=build' not in sheet_text
@@ -319,14 +333,8 @@ def test_source_only_allows_omitting_build_across_engine_changed_kinds(tmp_path,
 @pytest.mark.parametrize('kind', ['change', 'enable', 'improve'])
 def test_source_only_without_build_rejects_orphan_evidence(tmp_path, kind):
     dec = _decision(kind, include_build=False, delivery={'mode': 'source_only'})
-    src_id = _ob_by_item(dec, 'SOURCE' if kind == 'change' else 'IMPLEMENT')['id']
-    for o in dec['obligations']:
-        if o['from'].get('item') == 'EVIDENCE':
-            deps = [d for d in o.get('depends_on', []) if d != src_id]
-            if deps:
-                o['depends_on'] = deps
-            else:
-                o.pop('depends_on', None)
+    for o in _obs_by_item(dec, 'EVIDENCE'):
+        _strip_o_deps(o)
     _, res = _assemble_and_check(tmp_path, f'orphan-{kind}', dec)
     assert res.returncode != 0 and '[DEPENDENCY]' in res.stdout and 'source_only mode' in res.stdout, res.stdout
 
@@ -384,3 +392,171 @@ def test_source_only_repurposed_build_obligation_fails_kind(tmp_path, mutation):
     _, res = _assemble_and_check(tmp_path, f'repurpose-{mutation}', dec)
     assert res.returncode != 0
     assert '[KIND]' in res.stdout and expected in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize(
+    'include_build,delivery',
+    [(False, {'mode': 'source_only'}), (True, ...)],
+    ids=['source-only', 'default-with-build'],
+)
+def test_evidence_part_of_unknown_parent_fails_dependency(tmp_path, include_build, delivery):
+    dec = _change_decision(include_build=include_build, delivery=delivery)
+    for o in _obs_by_item(dec, 'EVIDENCE'):
+        _strip_o_deps(o)
+        o['deliverable']['part_of'] = 'O999'
+    _, res = _assemble_and_check(tmp_path, 'part-of-unknown', dec)
+    assert res.returncode != 0
+    assert '[DEPENDENCY]' in res.stdout and 'part_of references unknown obligation O999' in res.stdout, res.stdout
+
+
+def test_multi_hop_part_of_unknown_blames_broken_link_only(tmp_path):
+    dec = _change_decision(include_build=False, delivery={'mode': 'source_only'})
+    ev1, ev2 = _obs_by_item(dec, 'EVIDENCE')[:2]
+    _strip_o_deps(ev1)
+    ev1['deliverable']['part_of'] = 'O999'
+    _strip_o_deps(ev2)
+    ev2['deliverable']['part_of'] = ev1['id']
+    _, res = _assemble_and_check(tmp_path, 'part-of-multi-hop-unknown', dec)
+    assert res.returncode != 0
+    assert f"[DEPENDENCY] /obligations/{ev1['id']}/deliverable/part_of: part_of references unknown obligation O999" in res.stdout, res.stdout
+    assert f"/obligations/{ev2['id']}/deliverable/part_of" not in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize('cycle_kind', ['self', 'two-node'])
+def test_source_only_evidence_part_of_cycle_fails_dependency(tmp_path, cycle_kind):
+    dec = _change_decision(include_build=False, delivery={'mode': 'source_only'})
+    evs = _obs_by_item(dec, 'EVIDENCE')
+    assert len(evs) >= 2
+    if cycle_kind == 'self':
+        _strip_o_deps(evs[0])
+        evs[0]['deliverable']['part_of'] = evs[0]['id']
+    else:
+        _strip_o_deps(evs[0])
+        _strip_o_deps(evs[1])
+        evs[0]['deliverable']['part_of'] = evs[1]['id']
+        evs[1]['deliverable']['part_of'] = evs[0]['id']
+    _, res = _assemble_and_check(tmp_path, f'part-of-cycle-{cycle_kind}', dec)
+    assert res.returncode != 0
+    assert '[DEPENDENCY]' in res.stdout and 'part_of cycle involving' in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize(
+    'include_build,delivery',
+    [(True, ...), (False, {'mode': 'source_only'})],
+    ids=['default-with-build', 'source-only'],
+)
+def test_mixed_depends_on_and_part_of_cycle_fails_dependency(tmp_path, include_build, delivery):
+    dec = _change_decision(include_build=include_build, delivery=delivery)
+    ev = _obs_by_item(dec, 'EVIDENCE')[1]
+    opt_on = _ob_by_item(dec, 'OPT-ON')
+    assert ev['id'] in opt_on.get('depends_on', [])
+    _strip_o_deps(ev)
+    ev['deliverable']['part_of'] = opt_on['id']
+    _, res = _assemble_and_check(tmp_path, 'mixed-cycle', dec)
+    assert res.returncode != 0
+    assert '[DEPENDENCY]' in res.stdout and 'cycle' in res.stdout, res.stdout
+
+
+def test_non_evidence_deliverable_part_of_unknown_fails_dependency(tmp_path):
+    dec = _decision('enable', include_build=False, delivery={'mode': 'source_only'})
+    _ob_by_item(dec, 'DECLARE')['deliverable']['part_of'] = 'O999'
+    _, res = _assemble_and_check(tmp_path, 'non-ev-part-of-unknown', dec)
+    assert res.returncode != 0
+    assert '[DEPENDENCY]' in res.stdout and 'part_of references unknown obligation O999' in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize(
+    'kind,include_build,delivery,parent_item,expected',
+    [
+        ('enable', False, {'mode': 'source_only'}, 'DECLARE', 'source_only mode'),
+        ('change', True, ..., 'SOURCE', 'must depend on build'),
+    ],
+    ids=['source-only-declare', 'default-built-source'],
+)
+def test_evidence_part_of_unrelated_parent_fails_dependency(tmp_path, kind, include_build, delivery, parent_item, expected):
+    dec = _decision(kind, include_build=include_build, delivery=delivery)
+    parent_id = _ob_by_item(dec, parent_item)['id']
+    ev = _ob_by_item(dec, 'EVIDENCE')
+    _strip_o_deps(ev)
+    ev['deliverable']['part_of'] = parent_id
+    _, res = _assemble_and_check(tmp_path, 'part-of-unrelated', dec)
+    assert res.returncode != 0
+    assert '[DEPENDENCY]' in res.stdout and expected in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize('parent_kind', ['direct-source', 'parent-evidence'])
+def test_source_only_evidence_part_of_valid_parent_passes(tmp_path, parent_kind):
+    dec = _change_decision(include_build=False, delivery={'mode': 'source_only'})
+    src_id = _ob_by_item(dec, 'SOURCE')['id']
+    evs = _obs_by_item(dec, 'EVIDENCE')
+    assert len(evs) >= 2
+    child = evs[1]
+    _strip_o_deps(child)
+    child['deliverable']['part_of'] = src_id if parent_kind == 'direct-source' else evs[0]['id']
+    _, res = _assemble_and_check(tmp_path, f'part-of-valid-{parent_kind}', dec)
+    assert res.returncode == 0 and '0 findings' in res.stdout, res.stdout
+
+
+def test_default_evidence_part_of_parent_depending_on_build_passes(tmp_path):
+    dec = _change_decision(include_build=True)
+    evs = _obs_by_item(dec, 'EVIDENCE')
+    assert len(evs) >= 2
+    child = evs[1]
+    _strip_o_deps(child)
+    child['deliverable']['part_of'] = evs[0]['id']
+    _, res = _assemble_and_check(tmp_path, 'part-of-default-build', dec)
+    assert res.returncode == 0 and '0 findings' in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize(
+    'include_build,delivery,root_item',
+    [(False, {'mode': 'source_only'}, 'SOURCE'), (True, ..., 'BUILD')],
+    ids=['source-only', 'default-with-build'],
+)
+def test_depends_on_through_part_of_transitive_chain_passes(tmp_path, include_build, delivery, root_item):
+    dec = _change_decision(include_build=include_build, delivery=delivery)
+    root_id = _ob_by_item(dec, root_item)['id']
+    ev1, ev2 = _obs_by_item(dec, 'EVIDENCE')[:2]
+    _strip_o_deps(ev1)
+    ev1['deliverable']['part_of'] = root_id
+    ev2['depends_on'] = [ev1['id'], *[d for d in ev2.get('depends_on', []) if not d.startswith('O')]]
+    _, res = _assemble_and_check(tmp_path, 'depends-on-then-part-of', dec)
+    assert res.returncode == 0 and '0 findings' in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize(
+    'delivery,expected_line',
+    [
+        ({'min_deliveries': 4, 'max_deliveries': 4, 'mode': 'source_only', 'distinct': True},
+         'Delivery: count=4, mode=source_only, distinct=true'),
+        ({'min_deliveries': 2, 'max_deliveries': 4}, 'Delivery: count=2..4'),
+        ({'min_deliveries': 4}, 'Delivery: min=4'),
+        ({'max_deliveries': 4}, 'Delivery: max=4'),
+        ({'mode': 'source_only'}, 'Delivery: mode=source_only'),
+        ({'mode': 'built'}, 'Delivery: mode=built'),
+        ({'distinct': True}, 'Delivery: distinct=true'),
+        ({'distinct': False}, 'Delivery: distinct=false'),
+        ({'min_deliveries': 2, 'max_deliveries': 4, 'mode': 'built', 'distinct': False},
+         'Delivery: count=2..4, mode=built, distinct=false'),
+    ],
+    ids=[
+        'fixed-4-source-only-distinct-true', 'range-2-4', 'min-only-4', 'max-only-4',
+        'mode-source-only', 'mode-built', 'distinct-true', 'distinct-false', 'range-built-distinct-false',
+    ],
+)
+def test_sheet_renders_structured_delivery_line(tmp_path, baseline_contract, delivery, expected_line):
+    _, base_doc = baseline_contract
+    doc = copy.deepcopy(base_doc)
+    doc['delivery'] = delivery
+    con_path = tmp_path / 'contract.yaml'
+    _write_yaml(con_path, doc)
+    out_p, _ = sheet.render_sheet(con_path, tmp_path / 'sheet.txt')
+    lines = out_p.read_text(encoding='utf-8').splitlines()
+    assert [ln for ln in lines if ln.startswith('Delivery:')] == [expected_line]
+
+
+def test_sheet_omits_delivery_line_when_delivery_omitted(tmp_path):
+    out_p, _ = sheet.render_sheet(PRELOAD / 'contract.yaml', tmp_path / 'sheet.txt')
+    rendered = out_p.read_text(encoding='utf-8')
+    assert not any(ln.startswith('Delivery:') for ln in rendered.splitlines())
+    assert rendered == (PRELOAD / 'sheet.txt').read_text(encoding='utf-8')
