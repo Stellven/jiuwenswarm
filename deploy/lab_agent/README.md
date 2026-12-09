@@ -134,6 +134,41 @@ These are preparation and deployment instructions. Docker access, image setup, s
 
 ## Operations and measurement boundaries
 
+### Paired greedy verification on Spark
+
+Enable the benchmark with the `factory.activation-parity-prefix` extension in
+the sealed format-2 contract. Set `env_gate` to the candidate's 0/1 environment
+switch, `marker` to a literal log fragment emitted by the exercised path,
+`baseline_image_id` to the stock image's locally staged OCI config digest
+(`sha256:…`), and `pack_sha256` to the release pack identity. The release
+supplies the candidate OCI image and the pack. Give its declared baseline and
+candidate arms the same launch settings, with the gate set to `1` on the
+candidate. Bind the baseline arm to a `stock` subject whose `identity.id` is
+the stock image digest. Bind the candidate arm to the release's
+`container_image` subject. Use `-m {pack}/<entrypoint> -np 1` and a
+read-only `/pack` mount.
+The runner launches a third instance of the candidate image with the gate set
+to `0`.
+
+For variants that report aggregate engagement at shutdown, set
+`activity_counter` to the counter name on the marker line and add
+`--no-warmup` to both launches. The counter must increase after readiness.
+The attachment attributes this evidence to the isolated arm and its two
+requests.
+
+Declare two `llama-server` requests in order, each with an inline `prompt`,
+`temperature: 0`, an explicit `seed` and `n_predict` between 2 and 256. The
+second prompt must extend the first in both text and token IDs. The protocol
+uses one sequential run and starts timing after readiness. Name
+`candidate_activation`, `candidate_opt_out`, `greedy_token_parity` and
+`exact_prefix_reuse` in the task to surface them as report checks. The
+`client_ttft_ms` metric has separate values for the fresh and extended request
+IDs. Request `warm_decode_tok_s` on the extended request and
+`bit_exact_parity` for the greedy pair. The evidence attachment
+`activation-parity-prefix.json` binds the streams and token IDs to the release,
+pack, arms and request IDs. It records typed diagnostics for missing hooks,
+unsupported requests and admission mismatches. Each engine run has its own log.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing

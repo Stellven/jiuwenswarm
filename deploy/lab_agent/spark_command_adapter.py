@@ -34,6 +34,7 @@ NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET",
     "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MODEL_DRAFT", "LLAMA_ARG_HF_REPO_DRAFT",
 })
+PAIRED_VERIFICATION_EXTENSION = "factory.activation-parity-prefix"
 
 
 def utc_now() -> str:
@@ -137,19 +138,7 @@ def _read_proc_vmhwm(pid: int) -> tuple[int | None, str]:
 
 
 def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive) -> dict:
-    deadline = time.monotonic() + 180.0
-    ready = False
-    while time.monotonic() < deadline:
-        check_alive()
-        try:
-            status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
-            if status == 200 and body.get("status") == "ok":
-                ready = True
-                break
-        except Exception:
-            time.sleep(0.5)
-    if not ready:
-        raise RuntimeError("llama-server did not become healthy within 180s")
+    await_server(port, check_alive)
 
     decode_tps = []
     prefill_tps = []
@@ -200,6 +189,20 @@ def benchmark_server(port: int, prompts: list[str], n_predict: int, check_alive)
         "completions": completions,
         "port": port,
     }
+
+
+def await_server(port: int, check_alive) -> None:
+    deadline = time.monotonic() + 180.0
+    while time.monotonic() < deadline:
+        check_alive()
+        try:
+            status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
+            if status == 200 and body.get("status") == "ok":
+                return
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("llama-server did not become healthy within 180s")
 
 
 def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
@@ -277,7 +280,8 @@ def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf:
         raise ValueError(f"The admitted pack entrypoint {name!r} is missing or does not match the sealed model") from exc
 
 
-def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int, port: int) -> tuple[list[str], list[str], list[str], dict]:
+def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
+                         arm_name=None, env_override=None) -> tuple[list[str], list[str], list[str], dict]:
     """Build container mounts (-v), env (-e), and server argv from release.pack + release.launch."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
@@ -286,10 +290,9 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
 
     launch = release_doc.get("launch") or {}
     arms = launch.get("arms") if isinstance(launch, dict) else None
-    arm_name = None
     arm_spec = None
     if isinstance(arms, dict) and arms:
-        arm_name = "candidate" if "candidate" in arms else next(iter(arms))
+        arm_name = arm_name or ("candidate" if "candidate" in arms else next(iter(arms)))
         arm_spec = arms[arm_name]
 
     pack_mount_target = "/pack"
@@ -298,7 +301,7 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
             if isinstance(m, dict) and m.get("role") == "pack" and isinstance(m.get("target"), str):
                 pack_mount_target = m["target"]
                 break
-        for k, v in (arm_spec.get("env") or {}).items():
+        for k, v in {**(arm_spec.get("env") or {}), **(env_override or {})}.items():
             if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 env_flags.extend(["-e", f"{k}={v}"])
 
@@ -367,15 +370,30 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
 def run_docker_oci_engine(
     release_doc: dict,
     request_id: str,
-    model_path: Path,
+    model_path: Path | None,
     prompts: list[str],
     n_predict: int,
     ngl: int,
     log_path: Path,
+    *,
+    arm_name=None,
+    env_override=None,
+    pinned_image=None,
+    benchmark=None,
 ) -> tuple[dict, dict]:
     port = free_port()
-    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
-    image_ref, load_status = ensure_oci_image_loaded(release_doc)
+    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(
+        release_doc, model_path, ngl, port, arm_name=arm_name, env_override=env_override)
+    if pinned_image is None:
+        image_ref, load_status = ensure_oci_image_loaded(release_doc)
+    else:
+        image_ref, load_status = pinned_image, "pinned_in_docker"
+    limits = ((release_doc.get("launch") or {}).get("arms") or {}).get(arm_name, {}).get("limits") or {}
+    limit_flags = []
+    if "memory_bytes" in limits:
+        limit_flags.extend(["--memory", str(limits["memory_bytes"]), "--memory-swap", str(limits["memory_bytes"])])
+    if "cpus" in limits:
+        limit_flags.extend(["--cpus", str(limits["cpus"])])
     safe_req = re.sub(r"[^A-Za-z0-9_.-]", "-", request_id)[:48]
     cname = f"labloop-{safe_req}"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
@@ -386,6 +404,7 @@ def run_docker_oci_engine(
         "--label", f"org.jiuwenswarm.lab.run_id={request_id}",
         "--device", "nvidia.com/gpu=all",
         "--network", "host",
+        *limit_flags,
         *mounts_flags,
         *env_flags,
         image_ref,
@@ -397,6 +416,11 @@ def run_docker_oci_engine(
         raise RuntimeError(f"docker run failed: {started.stderr.strip()[:300]}")
 
     container_id = started.stdout.strip()
+
+    def read_logs():
+        logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True, timeout=15, check=True)
+        return logs.stdout, logs.stderr
+
     try:
         def check_alive():
             st = subprocess.run(
@@ -408,7 +432,8 @@ def run_docker_oci_engine(
             if st.returncode != 0 or not st.stdout.strip().startswith("true"):
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
 
-        live = benchmark_server(port, prompts, n_predict, check_alive)
+        live = (benchmark(port, check_alive, read_logs) if benchmark is not None
+                else benchmark_server(port, prompts, n_predict, check_alive))
         peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
         if peak_mem_bytes is not None:
             live["peak_memory"] = [peak_mem_bytes]
@@ -427,12 +452,19 @@ def run_docker_oci_engine(
             **launch_meta,
         }
     finally:
-        logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True, timeout=15)
-        log_path.write_text((logs.stdout or "") + "\n" + (logs.stderr or ""), encoding="utf-8")
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
-        verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
-        if verify.returncode == 0:
-            raise RuntimeError(f"Container teardown verification failed for {cname}")
+        try:
+            try:
+                if benchmark is not None:
+                    # Give native runtimes a chance to emit their final counters.
+                    subprocess.run(["docker", "stop", "--time", "10", cname], capture_output=True, timeout=20, check=True)
+            finally:
+                stdout, stderr = read_logs()
+                log_path.write_text(stdout + "\n" + stderr, encoding="utf-8")
+        finally:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
+            verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
+            if verify.returncode == 0:
+                raise RuntimeError(f"Container teardown verification failed for {cname}")
 
 
 def run_local_llama_server(model_path: Path, llama_bin: Path, prompts: list[str], n_predict: int, ngl: int,
@@ -503,6 +535,9 @@ def preflight(package_path: Path) -> int:
     except (OSError, ValueError):
         print("Could not read the Lab package for preflight", file=sys.stderr)
         return 2
+    if PAIRED_VERIFICATION_EXTENSION in (package["contract"]["document"].get("extensions") or {}):
+        # The command validates this benchmark after the worker stages the admission.
+        return 0
     try:
         subject = native_source_subject(package)
         if subject is not None:
@@ -550,6 +585,12 @@ def main() -> int:
     contract_doc = package["contract"]["document"]
     lab_task = package["lab_task"]
     extensions = contract_doc.get("extensions") or {}
+
+    if PAIRED_VERIFICATION_EXTENSION in extensions:
+        from deploy.lab_agent.activation_parity_prefix import run
+
+        run(package, pkg_path.parent.name, out_dir, await_server, run_docker_oci_engine, ensure_oci_image_loaded)
+        return 0
 
     ifb_ext = extensions.get("factory.ifbench")
     if isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
