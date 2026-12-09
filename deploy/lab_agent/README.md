@@ -308,6 +308,14 @@ absent, the result explicitly records `unavailable`; this does not qualify GPU
 profiling or Spark/OCI deployment. Without the two asset variables this test
 is skipped, so an ordinary unit-test pass alone is not real-engine acceptance.
 
+When testing an integration tree that also contains PR #124, add
+`FACTORY_LAB_E2E_DISCORD=1`. The same real-engine test then verifies background
+notifications for both reports, their request IDs, stored report hashes,
+metrics and Markdown attachments, plus deduplication after Manager restart,
+recollection and CLI delivery. It uses an ephemeral local webhook fixture and
+sends no messages to Discord. This flag requires PR #124's notification code
+and test fixture; PR #120's normal acceptance has no dependency on that PR.
+
 To provision the M2 mailbox and command agent, run
 `deploy/lab_agent/deploy-spark-node.sh <target_id> <bind_host> [port] [repo_dir] [python_bin]`
 on the Spark and register the node in `sparks.json`. By default, the worker

@@ -3,6 +3,8 @@
 Set FACTORY_LAB_E2E_LLAMA_SERVER and FACTORY_LAB_E2E_MODEL to existing local
 assets. The test uses CPU inference, bounded requests, and ephemeral HTTP ports;
 it never changes an installed service, model, or engine.
+With PR124 present, set FACTORY_LAB_E2E_DISCORD=1 to also check background
+notifications against a local HTTP fixture (no Discord account or credentials).
 """
 from http.server import ThreadingHTTPServer
 import json
@@ -49,7 +51,26 @@ def _stored_file(gateway, record, name):
     return json.loads(raw)
 
 
-def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, server, monkeypatch):
+@pytest.fixture
+def discord_e2e(tmp_path):
+    if os.environ.get("FACTORY_LAB_E2E_DISCORD") != "1":
+        yield None
+        return
+    # This opt-in deliberately fails if PR124 is absent from the integration tree.
+    from lab_discord_fixture import _parse_multipart, _start_mock_discord
+
+    url, httpd, state = _start_mock_discord()
+    hook_file = tmp_path / "mock-discord.url"
+    hook_file.write_text(url)
+    try:
+        yield {"config": {"webhook_url_file": str(hook_file), "allow_local": True},
+               "hook_file": hook_file, "state": state, "parse": _parse_multipart}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, server, monkeypatch, discord_e2e):
     engine_env = os.environ.get("FACTORY_LAB_E2E_LLAMA_SERVER")
     model_env = os.environ.get("FACTORY_LAB_E2E_MODEL")
     if not engine_env or not model_env:
@@ -63,7 +84,8 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
     target = "pr120-isolated-cpu"
     profile = "cpu-local"
     url, _ = server
-    gateway = _make_gateway(tmp_path, url, profile=profile, target_id=target)
+    gateway = _make_gateway(tmp_path, url, profile=profile, target_id=target,
+                            discord=discord_e2e["config"] if discord_e2e else None)
     mailbox = RemoteMailbox(url, LAB, cache=tmp_path / "agent-cache")
     agent = LabAgent(mailbox, target, "command", profile=profile, state=tmp_path / "agent-state")
     script = Path(__file__).resolve().parents[2] / "deploy/lab_agent/spark_command_adapter.py"
@@ -78,6 +100,32 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_port}"
     evidence = {"schema": "pr120.live-e2e/1", **identities, "hardware": f"{socket.gethostname()}/{profile}"}
+
+    def notification(run):
+        completed = _wait_run(base, run["run_id"],
+                              lambda r: r.get("discord_notification", {}).get("status") == "sent")
+        receipt = completed["discord_notification"]
+        assert receipt["request_id"] == run["request_id"]
+        assert receipt["report_sha256"] == run["report_sha256"]
+        posts = discord_e2e["state"]["received"]
+        payload, attachment = discord_e2e["parse"](posts[-1]["content_type"], posts[-1]["body"])
+        embed = payload["embeds"][0]
+        fields = {f["name"]: f["value"] for f in embed["fields"]}
+        assert "PASS" in embed["title"]
+        assert fields["Report Valid"] == "true" and fields["Outcome"] == "completed"
+        assert run["request_id"] in fields["Request ID"]
+        assert run["task_id"] in fields["Lineage"] and run["run_id"] in fields["Lineage"]
+        assert target in fields["Target / Hardware"]
+        assert "client_ttft=" in embed["description"]
+        assert "decode_tokens_per_second" in fields["Key Metrics"]
+        assert run["report_sha256"][:16] in embed["footer"]["text"]
+        assert attachment and attachment[0].endswith(".md")
+        markdown = attachment[1].decode("utf-8")
+        assert run["request_id"] in markdown and run["report_sha256"] in markdown
+        assert "measurement-record.json" in markdown and "client_ttft_ms" in markdown
+        assert "SUPER_SECRET_TOKEN_XYZ" not in json.dumps(completed)
+        return {"request_id": receipt["request_id"], "report_sha256": receipt["report_sha256"],
+                "status": receipt["status"], "attachment": attachment[0]}
 
     def execute(payload):
         status, run = _http_json(f"{base}/v1/experiments", "POST", {
@@ -138,6 +186,8 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
         assert indexed_rows("physical_device_id") == original_rows
         evidence["baseline"] = {"request_id": baseline["request_id"], "report_sha256": baseline["report_sha256"],
                                 "timings": measured, "indexed_rows": len(original_rows)}
+        if discord_e2e:
+            evidence["notifications"] = [notification(baseline)]
 
         diagnostics = execute({
             "idem_key": "real-standalone-diagnostics", "diagnostic_tests": [
@@ -164,11 +214,15 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
             assert profiler["reason"] and profiler["metrics"] == {}
         evidence["diagnostics"] = {"request_id": diagnostics["request_id"], "report_sha256": diagnostics["report_sha256"],
                                    "results": probes["diagnostics"]}
+        if discord_e2e:
+            evidence["notifications"].append(notification(diagnostics))
+            assert len(discord_e2e["state"]["received"]) == 2
 
         gateway.close()
         httpd.shutdown()
         httpd.server_close()
         gateway = NSparkLabManager(tmp_path / "sparks.json")
+        gateway.start()
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_port}"
@@ -176,6 +230,21 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
         code, rebuilt = _http_json(f"{base}/v1/measurements/rebuild", "POST", {}, token=FACTORY)
         assert code == 200, rebuilt
         assert indexed_rows("physical_device_id") == original_rows
+        if discord_e2e:
+            from jiuwenswarm.factory.lab_discord import main as discord_cli_main
+
+            for run in (baseline, diagnostics):
+                # Recollection, restart and explicit CLI delivery share the same receipt.
+                gateway._collect_experiment(dict(gateway.runs[run["run_id"]]))
+                assert gateway.run(run["run_id"])["discord_notification"]["status"] == "sent"
+                assert discord_cli_main([
+                    "--home", str(gateway.factory_home), "--task-id", run["task_id"],
+                    "--request-id", run["request_id"], "--webhook-file", str(discord_e2e["hook_file"]),
+                    "--allow-local",
+                ]) == 0
+            assert gateway.discord_outbox.process_pending() == []
+            assert len(discord_e2e["state"]["received"]) == 2
+            evidence["notification_restart_and_dedup"] = {"status": "passed", "http_posts": 2}
         evidence["restart_and_rebuild"] = "passed"
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in (engine, model)] == before
         (tmp_path / "live-e2e-result.json").write_text(json.dumps(evidence, indent=2) + "\n")

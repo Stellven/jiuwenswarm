@@ -338,7 +338,7 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None, token: s
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def _make_gateway(tmp_path: Path, url: str, *, profile="spark-gb10", target_id="tpc-spark-001") -> NSparkLabManager:
+def _make_gateway(tmp_path: Path, url: str, *, profile="spark-gb10", target_id="tpc-spark-001", discord=None) -> NSparkLabManager:
     factory_token, lab_token = tmp_path / "factory.token", tmp_path / "lab.token"
     factory_token.write_text(FACTORY)
     lab_token.write_text(LAB)
@@ -349,6 +349,7 @@ def _make_gateway(tmp_path: Path, url: str, *, profile="spark-gb10", target_id="
                 factory_home=str(tmp_path / "factory"),
                 factory_token_file=str(factory_token),
                 rsi_token_file=str(factory_token),
+                **({"discord": discord} if discord is not None else {}),
                 targets=[
                     dict(
                         target_id=target_id,
