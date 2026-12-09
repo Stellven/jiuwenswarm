@@ -340,6 +340,24 @@ def test_direct_source_deliver_requires_head_tree_and_never_binds_candidate_to_b
         assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree, manager=manager) is None
         assert inspected == ['star-deepseek-v2']
 
+        from jiuwenswarm.factory.scheduler import _host_records
+
+        def unavailable(*_):
+            raise OSError('test contract source unavailable')
+
+        assert not _host_records(store, 't-guard', 'direct_delivery_failure')
+        monkeypatch.setattr(manager, '_contract', unavailable)
+        assert scheduler_direct.try_direct_source_deliver(store, 't-guard', deliver_with_tree, manager=manager) is None
+        _, record, _ = _host_records(store, 't-guard', 'direct_delivery_failure')[0]
+        assert record == dict(node_id='deliver_2', final_contract='final', generation=None, stage='load_contract',
+                              error_type='OSError', diagnostic='test contract source unavailable', head_tree=head_tree)
+        task = store.get_task('t-guard')
+        context = scheduler_direct.build_agent_context(store, task, deliver_with_tree)
+        assert context['direct_delivery_failure']['diagnostic'] == record['diagnostic']
+        revised = dict(deliver_with_tree, checks_after='new-generation')
+        assert 'direct_delivery_failure' not in scheduler_direct.build_agent_context(store, task, revised)
+
+
 
 # --- Finding #7: build_agent_context applies task read grants to prior_lessons ---
 def test_build_agent_context_enforces_task_read_grants_on_prior_lessons(tmp_path):

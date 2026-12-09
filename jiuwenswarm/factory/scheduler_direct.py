@@ -108,6 +108,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     if not custody_delivery(task, node):
         return None
 
+    stage = 'load_contract'
     try:
         from . import contract_v2 as _cv2
         lm = manager or LabManager(host)
@@ -141,6 +142,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         engine = ((loaded_contract.get('subject') or {}).get('engine') or {}).get('name')
         profile = (loaded_contract.get('target') or {}).get('profile')
         recipe = 'llama-server-cuda-sm121' if (engine, profile) == ('llama.cpp', 'spark-gb10') else 'source-only'
+        stage = 'seal_source'
         bundle = lm.source_bundle(
             task_id,
             checkout=receipt['checkout'],
@@ -161,6 +163,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
                 return None
             subjects['baseline'] = baseline_subject
             arm_subjects[next(iter(required_baselines))] = 'baseline'
+        stage = 'draft_lab_task'
         draft = lm.draft_task(
             task_id,
             arm_subjects,
@@ -168,10 +171,13 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
             purpose=node.get('objective') or node.get('title') or 'source delivery',
         )
         if not isinstance(draft, dict) or draft.get('problems') or not draft.get('lab_task'):
-            return None
+            raise ValueError(f"Lab task draft rejected: {draft.get('problems') if isinstance(draft, dict) else None}")
+        stage = 'compose_package'
         composed = lm.compose(task_id, draft['lab_task'], node_id=node['node_id'])
+        stage = 'bind_dispatch'
         _sched.bind_dispatch(host, task_id, node)
         idem_key = f'{task_id}:{node["node_id"]}:{receipt["head_tree"]}'
+        stage = 'send_package'
         sent = lm.send(
             task_id,
             composed['package_id'],
@@ -185,7 +191,15 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return dict(mode='direct_source_deliver', node_id=node['node_id'],
                     request_id=request_id, package_id=composed['package_id'],
                     bundle_artifact_id=bundle['artifact_id'])
-    except Exception:
+    except Exception as exc:
+        from .redact import sanitize
+
+        _sched.host_record(host, task_id, 'direct_delivery_failure', dict(
+            node_id=node['node_id'], final_contract=node.get('final_contract'),
+            generation=node.get('checks_after'), stage=stage, error_type=type(exc).__name__,
+            diagnostic=sanitize(str(exc))[:1000], head_tree=receipt['head_tree']),
+            by='controller', module=__name__,
+            limitations='Direct delivery failed. Recovery may use the normal dispatch path.')
         return None
 
 
@@ -251,7 +265,7 @@ def build_agent_context(host, task, node, final=None):
     except Exception:
         pass
 
-    return dict(
+    context = dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
         branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),
@@ -259,3 +273,13 @@ def build_agent_context(host, task, node, final=None):
         branch_objective=node.get('objective') or node.get('title'),
         deterministic_verify=bool(final and not (final.get('verifier') or {}).get('review', True)),
     )
+
+    if node.get('kind') == 'deliver' and task.get('task_id'):
+        from .scheduler import _host_records
+
+        for obs_id, failure, _ in reversed(_host_records(host, task['task_id'], 'direct_delivery_failure')):
+            if (failure['node_id'], failure['final_contract'], failure['generation']) == (
+                    node.get('node_id'), node.get('final_contract'), node.get('checks_after')):
+                context['direct_delivery_failure'] = dict(failure, obs_id=obs_id)
+                break
+    return context
