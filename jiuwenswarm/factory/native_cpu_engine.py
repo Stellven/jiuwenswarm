@@ -171,20 +171,22 @@ def bundle(record, out):
     )
     if record.get('sm'):
         manifest.update(sm=record['sm'], base_image=record['base_image'])
+    files = manifest['files']
+    if any(Path(name).name != name for name in files):
+        raise ValueError('Invalid runtime library name')
+    manifest['files'] = {'bin/' + name: digest for name, digest in sorted(files.items())}
     manifest_path = out / 'compiled-engine.json'
     manifest_path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
     with tarfile.open(archive, 'w', dereference=True) as tar:
         for name, digest in manifest['files'].items():
-            if Path(name).name != name:
-                raise ValueError('Invalid runtime library name')
-            path = executable.parent / name
+            path = executable.parent / Path(name).name
             if not path.resolve().is_relative_to(executable.parent.resolve()):
                 raise ValueError('Runtime file resolves outside the build artifact')
             with path.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                     raise ValueError(f'Runtime file changed after compilation: {name}')
                 stream.seek(0)
-                info = tar.gettarinfo(str(path), arcname='bin/' + name)
+                info = tar.gettarinfo(str(path), arcname=name)
                 info.uid = info.gid = info.mtime = 0
                 info.uname = info.gname = ''
                 tar.addfile(info, stream)

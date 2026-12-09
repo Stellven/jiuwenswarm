@@ -557,6 +557,10 @@ class RemoteMailbox:
         self._upload('files', request_id, sha256, size, source, name, progress)
         return reference
 
+    def submit_compiled_package(self, package, request_id, delivery_key):
+        return self._call('POST', '/v1/packages/v2', dict(
+            package=package, request_id=request_id, delivery_key=delivery_key))
+
     # ---- release blobs ------------------------------------------------------------------
     def blobs_missing(self, request_id, wanted):
         rows = [dict(sha256=w['sha256'], size=w['size']) for w in wanted]

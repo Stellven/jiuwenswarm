@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.lab_manager
-version: 1.1.4
+version: 1.1.6
 materials:
   product_check:
     path: check.py
@@ -106,12 +106,15 @@ capabilities:
   compose:
     does: Check a lab task (factory.lab-task/1, as an object or YAML text) against the task's
       pinned contract, verify each subject against its build receipt, and seal the lab task,
-      the contract and the subjects into a lab package. Returns the package id.
+      the contract and the subjects into a lab package. A retained Builder archive always
+      uses factory.lab-package/2. Supply a pinned v2 Lab task or a single archive subject
+      with one arm and pinned compiled evaluation settings.
     takes:
       lab_task: json
       contract_id: {kind: text, optional: true}
       node_id: {kind: text, optional: true}
       release: {kind: text, optional: true, description: Release digest returned by the release capability.}
+      compiled_engine: {kind: json, optional: true, description: An object containing only build_attempt_id.}
     gives:
       result: json
     needs: [python]

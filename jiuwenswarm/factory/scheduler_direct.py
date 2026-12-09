@@ -90,6 +90,35 @@ def try_direct_reuse_inspect(host, task_id, node):
         return None
 
 
+def _deliver_compiled(host, task, node, attempts, manager):
+    """Seal and transfer the one retained compiled candidate for this delivery node."""
+    from . import lab_compiled_delivery, scheduler
+    from .lab_manager import LabManager
+    from .store import FactoryError
+
+    if len(attempts) != 1:
+        return None  # The actor must identify which retained build this arm uses.
+    task_id, node_id = task['task_id'], node['node_id']
+    lm = manager or LabManager(host)
+    try:
+        contract, _ = lm._contract(task, task.get('contract_id'))
+        lab_task = lab_compiled_delivery.pinned_task(contract, arm_id=node.get('arm'))
+        scheduler.bind_dispatch(host, task_id, node)
+        composed = lm.compose(task_id, lab_task, node_id=node_id, actor_node=node_id)
+        sent = lm.send(task_id, composed['package_id'], f'compiled:{node_id}:{composed["package_id"]}',
+                       actor_node=node_id)
+    except (FactoryError, OSError, ValueError) as exc:
+        # The actor can recover the handoff without substituting a source bundle.
+        from . import telemetry
+        telemetry.emit(host.home, 'lab.compiled_delivery_blocked', task_id, node_id=node_id,
+                       reason=str(exc))
+        return None
+    if not sent.get('evidence_id'):
+        return None
+    return dict(mode='direct_compiled_deliver', node_id=node_id, request_id=sent['request_id'],
+                package_id=composed['package_id'], evidence_id=sent['evidence_id'])
+
+
 def try_direct_source_deliver(host, task_id, node, *, manager=None):
     """SC-01 / LM-01: Execute a pure source-only custody delivery directly in host Python (0 LLM turns).
 
@@ -109,6 +138,9 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
     if custody_receipt(host, task, node):
         return None  # Already delivered; complete_verified_node will close it.
+    from .lab_compiled_delivery import predecessor_attempts
+    if predecessor_attempts(host, task_id, node['node_id']):
+        return None
     receipt = _upstream_diff_receipt(host, task_id, node)
     if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
             or not receipt.get('head_tree')):
@@ -191,7 +223,16 @@ def execute_direct_node(host, task_id, node, *, manager=None):
     if node.get('kind') == 'inspect':
         return try_direct_reuse_inspect(host, task_id, node)
     if node.get('kind') == 'deliver':
-        return try_direct_source_deliver(host, task_id, node, manager=manager)
+        from .lab_compiled_delivery import predecessor_attempts
+        from .lab_manager import custody_delivery, custody_receipt
+
+        attempts = predecessor_attempts(host, task_id, node['node_id'])
+        if not attempts:
+            return try_direct_source_deliver(host, task_id, node, manager=manager)
+        task = host.get_task(task_id)
+        if (node.get('state') in {'proposed', 'ready', 'running'}
+                and custody_delivery(task, node) and not custody_receipt(host, task, node)):
+            return _deliver_compiled(host, task, node, attempts, manager)
     return None
 
 

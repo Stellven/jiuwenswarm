@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory.lab-package/2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "package_id", "origin", "contract", "compiled_engine", "lab_task"],
+  "properties": {
+    "schema": {"const": "factory.lab-package/2"},
+    "package_id": {"type": "string", "pattern": "^labpkg-[0-9a-f]{64}$"},
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "task_id", "node_id", "candidate_id"],
+      "properties": {
+        "run_id": {"$ref": "#/$defs/text"},
+        "task_id": {"$ref": "#/$defs/text"},
+        "node_id": {"$ref": "#/$defs/text"},
+        "candidate_id": {"$ref": "#/$defs/text"}
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sha256", "document"],
+      "properties": {
+        "id": {"$ref": "#/$defs/text"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "document": {"type": "object"}
+      }
+    },
+    "compiled_engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["archive", "builder_receipt"],
+      "properties": {
+        "archive": {"$ref": "#/$defs/blob"},
+        "builder_receipt": {"$ref": "#/$defs/blob"}
+      }
+    },
+    "lab_task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lab_task_id", "purpose", "lab_profile", "assembly_recipe", "model", "arm", "tests", "extensions"],
+      "properties": {
+        "lab_task_id": {"$ref": "#/$defs/text"},
+        "purpose": {"$ref": "#/$defs/text"},
+        "lab_profile": {"$ref": "#/$defs/text"},
+        "assembly_recipe": {"$ref": "#/$defs/pin"},
+        "model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pack_manifest_sha256", "pack_manifest_size"],
+          "properties": {
+            "pack_manifest_sha256": {"$ref": "#/$defs/sha256"},
+            "pack_manifest_size": {"$ref": "#/$defs/size"},
+            "source_ref": {"$ref": "#/$defs/text"}
+          }
+        },
+        "arm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "args", "env"],
+          "properties": {
+            "id": {"$ref": "#/$defs/text"},
+            "role": {"enum": ["baseline", "candidate"]},
+            "args": {"type": "array", "items": {"type": "string"}},
+            "env": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
+        },
+        "tests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "profiled", "workload", "benchmark", "repeats"],
+            "properties": {
+              "id": {"$ref": "#/$defs/text"},
+              "profiled": {"type": "boolean"},
+              "workload": {"$ref": "#/$defs/pin"},
+              "benchmark": {"$ref": "#/$defs/pin"},
+              "repeats": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "extensions": {"type": "object"}
+      }
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "size": {"type": "integer", "minimum": 1},
+    "pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "sha256"],
+      "properties": {"ref": {"$ref": "#/$defs/text"}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "blob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "size"],
+      "properties": {"sha256": {"$ref": "#/$defs/sha256"}, "size": {"$ref": "#/$defs/size"}}
+    }
+  }
+}

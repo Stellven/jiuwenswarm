@@ -174,10 +174,16 @@ def node_message(c, task, state, item, checkout, first, notes=()):
     except Exception:
         pass
     if custody_delivery(task, node):
-        message['closure'] = ('Package the predecessor source diff and its pinned base with the Lab build recipe. '
-                              'Compose and send through the bound Lab Manager with a stable idempotency key. '
-                              'End the turn after confirmed publication. Scheduler closes from the custody '
-                              'receipt and the background collector ingests results.')
+        from .lab_compiled_delivery import predecessor_attempts
+        if attempts := predecessor_attempts(c.store, task_id, node['node_id']):
+            message['compiled_build_attempts'] = attempts
+            message['closure'] = ('Compose one retained Builder archive through Lab Manager using its v2 task pins. '
+                                  'Send with a stable key and cite the custody evidence once blob transfer succeeds.')
+        else:
+            message['closure'] = ('Package the predecessor source diff and its pinned base with the Lab build recipe. '
+                                  'Compose and send through the bound Lab Manager with a stable idempotency key. '
+                                  'End the turn after confirmed publication. Scheduler closes from the custody '
+                                  'receipt and the background collector ingests results.')
     if first:
         message.update(objective=task['objective'], operator_labels=task.get('operator_labels', {}),
                        resources=task.get('resources', {}),

@@ -7,7 +7,8 @@ deliver. The lab manager checks the lab task against the task's pinned contract,
 three into a lab package (``factory.lab-package/1``) and posts it to the lab mailbox
 (``lab_mailbox``). Any lab agent that reads the mailbox can take it, set up the lab, answer
 questions and deliver a report (``factory.lab-report/1``). The lab manager checks the
-report against the package and records it as factory evidence.
+report against the package and records it as factory evidence. Retained Builder
+archives use the compiled package endpoint with ``factory.lab-package/2``.
 
 A subject marked ``transfer: attach`` travels with the package: a container image as a
 ``docker save`` archive, a stored artifact as it is (``lab_payload``), or a source bundle:
@@ -47,6 +48,7 @@ import time
 
 import yaml
 
+from . import lab_compiled_delivery
 from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
                           fold, legacy_request_id_for, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
@@ -59,6 +61,8 @@ DELIVERY_ORIGIN = 'factory.delivery-origin'
 
 def package_run_id(package):
     """The Factory run identity sealed by composition, if this package carries one."""
+    if isinstance(package, dict) and package.get('schema') == lab_compiled_delivery.PACKAGE:
+        return package['origin']['run_id']
     task = package.get('lab_task') if isinstance(package, dict) else None
     extensions = task.get('extensions') if isinstance(task, dict) else None
     origin = extensions.get(DELIVERY_ORIGIN) if isinstance(extensions, dict) else None
@@ -427,6 +431,8 @@ class LabManager:
                 record = self.store._get('artifacts', task_id, identity['artifact_id'])
             except NotFound:
                 raise ValueError(f'subjects/{name}/identity/artifact_id: no such artifact in this task') from None
+            if record['media_type'] == lab_compiled_delivery.ARCHIVE_MEDIA:
+                raise ValueError('A compiled engine requires factory.lab-package/2')
             from .lab_build import MEDIA_TYPE, read_bundle
             if record['media_type'] == MEDIA_TYPE:
                 source = read_bundle(self.store.home / record['location'])
@@ -899,13 +905,32 @@ class LabManager:
         moved['seconds'] = round(_time.monotonic() - started, 3)
         return moved
 
-    def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None):
-        task = self.store.get_task(task_id)
+    def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None, *,
+                compiled_engine=None, actor_node=None):
         lab_task = parse_lab_task(lab_task)
+        if compiled_engine is not None:
+            if not isinstance(compiled_engine, dict) or set(compiled_engine) != {'build_attempt_id'}:
+                raise ValueError('compiled_engine must supply exactly one build_attempt_id')
+            return lab_compiled_delivery.compose(
+                self, task_id, lab_task, node_id, compiled_engine['build_attempt_id'], contract_id, release, actor_node)
+        task = self.store.get_task(task_id)
         contract, digest = self._contract(task, contract_id or (lab_task.get('contract') or {}).get('id'))
+        if 'arm' in lab_task:
+            attempts = lab_compiled_delivery.predecessor_attempts(self.store, task_id, node_id)
+            if len(attempts) != 1:
+                raise ValueError('Select exactly one compiled Builder attempt for this v2 Lab task')
+            return lab_compiled_delivery.compose(
+                self, task_id, lab_task, node_id, attempts[0], contract_id, release, actor_node)
         found = task_problems(lab_task, contract, digest)
         if found:
             raise ValueError('Invalid lab task: ' + '; '.join(found[:20]))
+        compiled_subjects = {name: attempt for name, subject in lab_task['subjects'].items()
+                             if (attempt := lab_compiled_delivery.subject_attempt(self.store, task_id, subject))}
+        if compiled_subjects:
+            attempt, compiled_task = lab_compiled_delivery.from_subjects(
+                self, task_id, lab_task, compiled_subjects, contract)
+            return lab_compiled_delivery.compose(
+                self, task_id, compiled_task, node_id, attempt, contract['contract_id'], release, actor_node)
         lab_task = json.loads(canonical(lab_task))
         from .node_contract import from_contract
         if (from_contract(contract) or {}).get('staged_release'):
@@ -1043,6 +1068,14 @@ class LabManager:
             package = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + package_id))
         except NotFound:
             raise ValueError('Unknown lab package; compose it first') from None
+        compiled = package.get('schema') == lab_compiled_delivery.PACKAGE
+        if not compiled and any(
+                lab_compiled_delivery.subject_attempt(self.store, task_id, subject)
+                or (subject.get('payload') or {}).get('media_type') == lab_compiled_delivery.ARCHIVE_MEDIA
+                for subject in package.get('subjects', {}).values()):
+            raise ValueError('A compiled engine requires factory.lab-package/2; compose this legacy package again')
+        if compiled and wait_for_report:
+            raise ValueError('Compiled-engine intake only supports custody acknowledgement on this receiver')
         wait_s = 0
         if wait_for_report:
             wait_s = float(os.environ.get('FACTORY_LAB_REPORT_WAIT_S', '5'))
@@ -1050,7 +1083,7 @@ class LabManager:
                 raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
         request_id = request_id_for(task_id, package_id, idem_key, run_id=package_run_id(package))
         legacy_id = legacy_request_id_for(task_id, package_id, idem_key)
-        if legacy_id != request_id:
+        if not compiled and legacy_id != request_id:
             try:
                 existing_legacy = self.store._get('observations', task_id, f'{legacy_id}:request')
                 sent_legacy = existing_legacy.get('values') or {}
@@ -1072,6 +1105,9 @@ class LabManager:
             else:
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if compiled:
+                caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
+                return lab_compiled_delivery.send(self, task_id, request_id, package, idem_key, caller)
             status = self._publish(task_id, request_id, package, idem_key, wait_for_report, actor_node=actor_node)
         if wait_for_report:
             self._wait_for_report(task_id, package, status, min(wait_s, max(0, poll_deadline - time.monotonic())))
@@ -1261,6 +1297,8 @@ class LabManager:
         return status
 
     def status(self, task_id, request_id):
+        if compiled := lab_compiled_delivery.custody_status(self.store, task_id, request_id):
+            return compiled
         package = self._package_for(task_id, request_id)
         route = self._advance(request_id, package)
         return self._thread_status(self.mailbox.thread(request_id), route)
@@ -1514,7 +1552,7 @@ def custody_receipt(store, task, node, evidence_ids=None):
     expected = dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'], custody=True)
     cursor = 0
     while True:
-        page = store.query(task_id, kinds=['lab_request'], since=cursor)
+        page = store.query(task_id, kinds=['lab_request', 'lab_compiled_custody'], since=cursor)
         if not page['items']:
             return None
         cursor = page['cursor']
@@ -1590,8 +1628,9 @@ def dispatch(store, task_id, operation, inputs):
         fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose'}, {'arm_subjects', 'subjects'})
         return manager.draft_task(task_id, **inputs)
     if operation == 'compose':
-        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release'}, {'lab_task'})
-        return manager.compose(task_id, **inputs)
+        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release', 'compiled_engine'}, {'lab_task'})
+        actor_node = os.environ.get('FACTORY_NODE_ID', '') if host is not store else None
+        return manager.compose(task_id, **inputs, actor_node=actor_node)
     if operation == 'release':
         fields(inputs, {'source_artifact', 'pack_manifest', 'pack_files', 'pack_root', 'engine', 'launch', 'workload',
                         'regenerate', 'contract_id', 'shard_parts'}, set())
@@ -1628,7 +1667,8 @@ def dispatch(store, task_id, operation, inputs):
         return result
     if operation == 'send':
         fields(inputs, {'package_id', 'idem_key', 'wait_for_report'}, {'package_id', 'idem_key'})
-        return manager.send(task_id, **inputs)
+        actor_node = os.environ.get('FACTORY_NODE_ID') if host is not store else None
+        return manager.send(task_id, **inputs, actor_node=actor_node)
     if operation == 'status':
         fields(inputs, {'request_id'}, {'request_id'})
         return manager.status(task_id, **inputs)

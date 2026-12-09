@@ -350,6 +350,7 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
 
     result = asyncio.run(Controller(store=store, facade=actor).run(task_id))
     request_id, = calls
+    assert manager.mailbox.package(request_id)['schema'] == 'factory.lab-package/1'
     assert result['outcome'] == 'delivered' and plan_get(store, task_id)['nodes'][0]['state'] == 'done'
     assert [m['type'] for m in manager.mailbox.thread(request_id)['messages']] == ['request']
     agent = LabAgent(manager.mailbox, 'test-spark', 'command')

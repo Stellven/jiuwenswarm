@@ -1,0 +1,26 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_manager/cc.yaml",
+      "from_version": "1.1.4",
+      "from_release": "6034e555842d05e92cabe1ed60bc2e8f4a11c4834e8640d341684fe8e4d23bbe",
+      "from_commit": "52bcaf7ff4cfa593290ca91a57011010be5337d9",
+      "to_version": "1.1.5",
+      "to_release": "ab9b100b4da8bfc419fa13a5241ef681d019bc5736fb1e95dd6c812c30dc6606",
+      "changed_files": [
+        "LAB-MANAGER.md",
+        "cc.yaml",
+        "roles.json"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+          "version": "1.1.4",
+          "release": "23176ee71c0c2d6c11e396d44c062c30e01a7c2476c56e0781937c7a9c81d984"
+        }
+      ],
+      "reason": "Expose compiled-engine package composition, stable custody and missing-only transfers"
+    }
+  ]
+}
