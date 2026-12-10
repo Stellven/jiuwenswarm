@@ -37,6 +37,7 @@ PACKAGE_V2_SCHEMA = "factory.lab-package/2"
 COMPILED_ENGINE_SCHEMA = "factory.compiled-engine/1"
 ASSEMBLY_RECEIPT_SCHEMA = "factory.lab-assembly-receipt/1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+WAVE_COMPARISON_EXTENSION = "factory.wave-comparison"
 
 # Registered Lab Manager runtime image assembly recipes (executed on compiled_engine.archive).
 ASSEMBLY_RECIPES: dict[str, dict[str, Any]] = {
@@ -1324,6 +1325,11 @@ class SourceDeliveryPipeline:
                 workload = rec["contract"]["document"]["workload"]
                 launch_arms[stock] = dict(candidate, argv=workload.get("argv") or candidate["argv"],
                                           env={**candidate["env"], extension["env_gate"]: "0"})
+            if comparison := _wave_comparison(rec):
+                stock = comparison["baseline"]
+                launch_arms[stock["id"]] = dict(
+                    argv=stock["args"], env=stock["env"], mounts=[dict(pack_mount)] if pack_sec else [],
+                )
             launch_sec = release_mod.launch_section(launch_arms)
             contract_sec = {"id": rec["contract"]["id"], "sha256": rec["contract"]["sha256"]}
             release_doc, release_digest = release_mod.make(
@@ -1642,6 +1648,35 @@ def _native_paired_fixture(rec):
     return roles["baseline"], extension
 
 
+def _wave_comparison(rec):
+    """Resolve a Bluezone delivery's sealed baseline launch and screening policy.
+
+    By default both arms use the admitted runtime with their own args and env.
+    A baseline executable digest pins a separately staged stock executable.
+    """
+    from .lab_manager import PAIRED_VERIFICATION_EXTENSION
+
+    comparison = (rec.get("extensions") or {}).get(WAVE_COMPARISON_EXTENSION)
+    if comparison is None:
+        return None
+    contract = rec["contract"]["document"]
+    arms = contract.get("arms", [])
+    stock = comparison.get("baseline") if isinstance(comparison, dict) else None
+    if (rec["target_profile"] != "bluezone-sm89"
+            or PAIRED_VERIFICATION_EXTENSION in (contract.get("extensions") or {})
+            or not isinstance(stock, dict)
+            or not isinstance(stock.get("id"), str) or not stock["id"]
+            or comparison.get("gate_policy") not in ("bit_exact", "quality_non_inferiority")
+            or [arm["id"] for arm in arms if arm["role"] == "baseline"] != [stock.get("id")]
+            or not any(arm["id"] == rec["arm"]["id"] and arm["role"] == "candidate" for arm in arms)
+            or not isinstance(stock.get("args"), list) or any(not isinstance(arg, str) for arg in stock["args"])
+            or not isinstance(stock.get("env"), dict)
+            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in stock["env"].items())
+            or ("executable_sha256" in stock and not SHA256_RE.fullmatch(str(stock["executable_sha256"])))):
+        raise ValueError("A Bluezone wave comparison requires one pinned baseline launch, candidate, and gate policy")
+    return comparison
+
+
 def compiled_workload_requests(contract: dict, workload_ref: str) -> list[dict]:
     """Return the ordered contract requests bound to the compiled test's workload input."""
     return [
@@ -1728,6 +1763,20 @@ def build_v2_execution_package(
             },
         },
     }
+    if comparison := _wave_comparison({**rec, "contract": {"document": contract_doc}}):
+        stock = comparison["baseline"]
+        base_id = stock["id"]
+        base_subject = subject_name
+        if stock_sha := stock.get("executable_sha256"):
+            base_subject = f"engine-{base_id}"
+            lab_task["subjects"][base_subject] = dict(kind="stock", identity=dict(id=f"sha256:{stock_sha}"))
+        lab_task["arms"][base_id] = dict(subject=base_subject, args=stock["args"], env=stock["env"], role="baseline")
+        for test in m2_tests:
+            test.update(arms=[base_id, arm_id], compare=dict(base=base_id, candidate=arm_id))
+            if comparison["gate_policy"] == "quality_non_inferiority" and "bit_exact_parity" in test.get("measure", []):
+                test["measure"].remove("bit_exact_parity")
+                if not test["measure"]:
+                    raise ValueError("A quality non-inferiority test requires a measurement besides exact parity")
     if fixture := _native_paired_fixture(rec):
         from .contract_v2 import arms_for
 

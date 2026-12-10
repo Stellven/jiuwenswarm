@@ -10,7 +10,7 @@ PROFILES = {
 
 def uses_native_x86(profile, engine=None):
     platform = (engine or {}).get('platform') or {}
-    return (profile == 'x86-64-cpu' or os.environ.get('FACTORY_LAB_EXECUTION_MODE') == 'native_x86_64'
+    return (profile in {'x86-64-cpu', 'bluezone-sm89'} or os.environ.get('FACTORY_LAB_EXECUTION_MODE') == 'native_x86_64'
             or (platform.get('os') == 'linux' and platform.get('architecture') == 'amd64'
                 and bool(os.environ.get('FACTORY_LAB_NATIVE_BINARY'))))
 

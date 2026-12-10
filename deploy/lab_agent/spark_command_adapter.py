@@ -13,6 +13,7 @@ Supports:
 3) Live GB10 GPU local llama-server inference fallback with unconditional process teardown.
 4) Native source builds with a node-configured model. Use --preflight before claiming work.
 5) Native x86-64 CPU execution of sealed runtime files or operator-provided executables.
+6) Native Bluezone CUDA execution of sealed runtimes and paired compiled tests.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +52,7 @@ NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MODEL_DRAFT", "LLAMA_ARG_HF_REPO_DRAFT",
 })
 PAIRED_VERIFICATION_EXTENSION = "factory.activation-parity-prefix"
+BLUEZONE_CUDA_LIB = Path("/home/tcpuser01/cuda-13.2/lib64")
 
 MAX_PINNED_PROMPT_BYTES = 1 << 20
 PINNED_REQUEST_PARAMS = frozenset({
@@ -348,6 +351,7 @@ def _run_completion_request(
     timings: dict = {}
     tokens_predicted = None
     tokens_evaluated = None
+    token_ids = []
     used_sse = False
     terminated = False
     done_received = False
@@ -400,6 +404,8 @@ def _run_completion_request(
             tokens_predicted = chunk.get("tokens_predicted")
         if chunk.get("tokens_evaluated") is not None:
             tokens_evaluated = chunk["tokens_evaluated"]
+        if isinstance(chunk.get("tokens"), list):
+            token_ids.extend(chunk["tokens"])
         if chunk.get("stop") is True or finish_reason is not None:
             terminated = True
         chunk_count += 1
@@ -473,6 +479,8 @@ def _run_completion_request(
             timings = res.get("timings") if isinstance(res.get("timings"), dict) else {}
             tokens_predicted = res.get("tokens_predicted")
             tokens_evaluated = res.get("tokens_evaluated")
+            if isinstance(res.get("tokens"), list):
+                token_ids.extend(res["tokens"])
         if time.monotonic() > deadline:
             raise TimeoutError("POST /completion exceeded total request deadline")
     finally:
@@ -495,6 +503,7 @@ def _run_completion_request(
         "content_chars": total_content_chars,
         "tokens_predicted": tokens_predicted,
         "tokens_evaluated": tokens_evaluated,
+        "token_ids": token_ids,
         "timings": timings,
         "decode_tps": float(d_tps) if isinstance(d_tps, (int, float)) and d_tps > 0 else None,
         "prefill_tps": float(p_tps) if isinstance(p_tps, (int, float)) and p_tps > 0 else None,
@@ -985,6 +994,20 @@ def gpu_telemetry() -> dict:
         return {"status": "unavailable", "reason": str(exc), "host": socket.gethostname()}
 
 
+def _gpu_process_memory(pid: int) -> int | None:
+    """Read the CUDA memory charged to this process across its visible GPUs."""
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True, timeout=2, stderr=subprocess.DEVNULL,
+        )
+        memory = [int(mib) for owner, mib in
+                  (map(str.strip, line.split(",")) for line in output.splitlines()) if owner == str(pid)]
+        return sum(memory) * 2**20 if memory else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -1338,8 +1361,15 @@ def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launc
                 if (type(value) in (int, float) and math.isfinite(value) and value >= 0
                         and (not metric.endswith("_per_second") or value > 0)):
                     measured.setdefault(metric, []).append(value)
-            measured["completions"].append({"repeat": repeat + 1, "content": body["content"][:200],
-                                            "tokens_predicted": body.get("tokens_predicted"), "timings": timings})
+            completion = {"repeat": repeat + 1, "content": body["content"][:200],
+                          "tokens_predicted": body.get("tokens_predicted"), "timings": timings}
+            if request["payload"].get("return_tokens"):
+                tokens = body.get("token_ids") or []
+                if (not tokens or any(type(token) is not int or token < 0 for token in tokens)
+                        or len(tokens) != body.get("tokens_predicted")):
+                    raise RuntimeError("Exact parity requires the complete native token sequence")
+                completion["token_ids"] = tokens
+            measured["completions"].append(completion)
     return live
 
 
@@ -1434,7 +1464,8 @@ def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf:
 
 def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
                          arm_name=None, env_override=None,
-                         warmed_context: int | None = None, native=False) -> tuple[list[str], list[str], list[str], dict]:
+                         warmed_context: int | None = None, native=False,
+                         native_cuda=False) -> tuple[list[str], list[str], list[str], dict]:
     """Resolve the release's model, environment and server arguments."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
@@ -1473,14 +1504,15 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
     while i < len(raw_argv):
         tok = str(raw_argv[i])
         option, equal, _ = tok.partition("=")
-        if option in ("--host", "--port") or (native and option in (
-            "-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe", "--device", "-dev",
+        if option in ("--host", "--port") or (native and option in ("-ngl", "--gpu-layers", "--n-gpu-layers")) or (
+            native and not native_cuda and option in (
+            "-ncmoe", "--n-cpu-moe", "--device", "-dev",
             "-ts", "--tensor-split", "-sm", "--split-mode", "-mg", "--main-gpu",
             "-lv", "--verbosity", "--log-verbosity", "--slot-save-path",
         )):
             i += 1 if equal else 2
             continue
-        if native and option in ("--cpu-moe", "-cmoe"):
+        if native and not native_cuda and option in ("--cpu-moe", "-cmoe"):
             i += 1
             continue
         if warmed_context is not None:
@@ -1539,6 +1571,8 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         if not any(token.partition("=")[0] in ("-c", "--ctx-size") for token in cleaned_argv):
             cleaned_argv.extend(["-c", "2048"])
         cleaned_argv.extend(["-lv", "3"])
+        if native_cuda:
+            cleaned_argv.extend(["-ngl", str(ngl)])
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
         "pack_dir_mounted": str(pack_dir) if pack_dir is not None else None,
@@ -1683,15 +1717,18 @@ def run_docker_oci_engine(
 
 def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id: str, model_path: Path,
                              ngl: int, files_dir: Path, min_decode_tps, *,
-                             native_x86: bool = False) -> tuple[dict, dict, list[str], dict]:
+                             native_x86: bool = False, cuda: bool = False) -> tuple[dict, dict, list[str], dict]:
     """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
+    from jiuwenswarm.factory.lab_packaging import WAVE_COMPARISON_EXTENSION
+
     task = package["lab_task"]
     origin = package.get("origin") or {}
     pin_envelope = (task.get("extensions") or {}).get("factory.lab-package-v2") or {}
     runs = {}
     unavailable = {}
     failures = []
-    meta = {"execution_mode": "native_x86_64" if native_x86 else "docker_oci", "compiled_tests": {}}
+    mode = "native_bluezone_cuda" if cuda else "native_x86_64" if native_x86 else "docker_oci"
+    meta = {"execution_mode": mode, "compiled_tests": {}}
     tasks = task.get("tests", [])
     pins = pin_envelope.get("tests") if isinstance(pin_envelope, dict) else None
     if (not origin.get("v2_request_id") or not origin.get("v2_package_id")
@@ -1712,16 +1749,38 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
     with Path(__file__).open("rb") as stream:
         benchmark_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     contract_doc = package["contract"]["document"]
+    launch_arms = (release_doc.get("launch") or {}).get("arms") or {}
+    comparison = (task.get("extensions") or {}).get(WAVE_COMPARISON_EXTENSION) or {}
     for index, (task_test, test) in enumerate(zip(tasks, pins), start=1):
         test_id = task_test["id"]
-        log_path = files_dir / f"llama-server-test-{index}.log"
         test_meta = meta["compiled_tests"][test_id] = {"pins": test}
+        arms = task_test.get("arms") or ["candidate"]
+        pair = task_test.get("compare")
+        policy = comparison.get("gate_policy", "bit_exact")
         try:
+            if len(arms) > 1 and (
+                not cuda or not isinstance(pair, dict) or len(arms) != 2
+                or pair.get("base") == pair.get("candidate")
+                or set(arms) != {pair.get("base"), pair.get("candidate")}
+                or not set(arms) <= launch_arms.keys()
+            ):
+                raise PinnedTestUnavailable("paired_launch_unavailable: two distinct sealed CUDA arms are required")
+            if launch_arms and not set(arms) <= launch_arms.keys():
+                raise PinnedTestUnavailable("sealed_launch_unavailable: test names an undeclared launch arm")
+            if policy not in {"bit_exact", "quality_non_inferiority"}:
+                raise PinnedTestUnavailable("unsupported_gate_policy: the compiled test has an unknown gate")
             prepared = _compiled_test_requests(contract_doc, release_doc, test, benchmark_sha256)
-            if [request["id"] for request in prepared] != task_test.get("requests", []):
+            request_ids = [request["id"] for request in prepared]
+            if request_ids != task_test.get("requests", []) or len(set(request_ids)) != len(request_ids):
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task requests differ from the sealed workload")
             if task_test.get("repeats") != test["repeats"]:
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task repeats differ from the sealed test")
+            exact = len(arms) == 2 and policy == "bit_exact"
+            if exact:
+                for spec in prepared:
+                    if spec["payload"].get("temperature") != 0:
+                        raise PinnedTestUnavailable("bit_exact requires a sealed greedy workload")
+                    spec["payload"]["return_tokens"] = True
         except PinnedTestUnavailable as exc:
             unavailable[test_id] = str(exc)
             test_meta.update(status="not_run", reason=str(exc))
@@ -1732,30 +1791,53 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
             test_meta.update(status="not_run", reason=reason)
             failures.append(f"{test_id}: {reason}")
             continue
+        test_runs = {}
+        executions = {}
         try:
-            if native_x86:
-                with TemporaryDirectory(prefix="lab-runtime-", dir=files_dir.parent) as directory:
-                    binary = _native_candidate(release_doc, Path(directory))
-                    live, execution = run_native_x86_engine(
-                        release_doc, request_id, model_path, [], 0, 0, log_path,
-                        binaries={None: binary}, pinned_requests=prepared,
+            for arm_index, arm in enumerate(arms, start=1):
+                log_path = files_dir / f"llama-server-test-{index}-arm-{arm_index}.log"
+                if native_x86:
+                    with TemporaryDirectory(prefix="lab-runtime-", dir=files_dir.parent) as directory:
+                        if pair and arm == pair["base"] and (stock_sha := comparison.get("baseline", {}).get("executable_sha256")):
+                            binary = _checked_binary(os.environ.get("FACTORY_LAB_STOCK_BINARY"), stock_sha)
+                        else:
+                            binary = _native_candidate(release_doc, Path(directory), cuda=cuda)
+                        live, execution = run_native_x86_engine(
+                            release_doc, request_id, model_path, [], 0, 99 if cuda else 0, log_path,
+                            binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda,
+                        )
+                else:
+                    launch = {"arm_name": arm} if launch_arms else {}
+                    live, execution = run_docker_oci_engine(
+                        release_doc, request_id, model_path, [], 0, ngl, log_path, pinned_requests=prepared, **launch,
                     )
-            else:
-                live, execution = run_docker_oci_engine(release_doc, request_id, model_path, [], 0, ngl, log_path,
-                                                        pinned_requests=prepared)
-            if set(live.get("requests", {})) != {request["id"] for request in prepared}:
-                raise RuntimeError("The benchmark did not return the sealed requests")
-            for spec in prepared:
-                observations = live["requests"][spec["id"]]
-                if len(observations.get("completions", [])) != spec["repeats"]:
-                    raise RuntimeError(f"The benchmark returned the wrong repeat count for {spec['id']!r}")
-                if problem := _decode_threshold_failure(observations, min_decode_tps):
-                    failures.append(f"{test_id}/{spec['id']}: {problem}")
-            runs[test_id] = live
-            test_meta.update(status="observed", execution=execution)
-            for field in ("image_id", "pack_dir_mounted", "peak_memory_boundary"):
-                if value := execution.get(field):
-                    meta[field] = value
+                if set(live.get("requests", {})) != {request["id"] for request in prepared}:
+                    raise RuntimeError("The benchmark did not return the sealed requests")
+                for spec in prepared:
+                    observations = live["requests"][spec["id"]]
+                    if len(observations.get("completions", [])) != spec["repeats"]:
+                        raise RuntimeError(f"The benchmark returned the wrong repeat count for {spec['id']!r}")
+                    if problem := _decode_threshold_failure(observations, min_decode_tps):
+                        failures.append(f"{test_id}/{arm}/{spec['id']}: {problem}")
+                test_runs[arm] = live
+                executions[arm] = execution
+                for field in ("image_id", "pack_dir_mounted", "peak_memory_boundary"):
+                    if value := execution.get(field):
+                        meta[field] = value
+            if exact:
+                for spec in prepared:
+                    rid = spec["id"]
+                    base, candidate = [test_runs[pair[role]]["requests"][rid] for role in ("base", "candidate")]
+                    parity = [int(a["token_ids"] == b["token_ids"])
+                              for a, b in zip(base["completions"], candidate["completions"], strict=True)]
+                    base["bit_exact_parity"] = [1] * len(parity)
+                    candidate["bit_exact_parity"] = parity
+                    if not all(parity):
+                        failures.append(f"{test_id}/{rid}: bit_exact token parity failed")
+            runs[test_id] = test_runs
+            test_meta.update(status="observed", gate_policy=policy, arms=executions)
+            if len(arms) == 1:
+                test_meta["execution"] = executions[arms[0]]
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             missing = _missing_runtime_library(str(exc), log_path)
             code = "missing_runtime_dependency" if missing else "compiled_test_execution_failed"
@@ -1808,7 +1890,7 @@ def run_local_llama_server(
     return live
 
 
-def _run_llama_process(argv, port, log_path, env, benchmark):
+def _run_llama_process(argv, port, log_path, env, benchmark, *, cuda=False):
     def read_logs():
         return (log_path.read_text(encoding="utf-8", errors="replace"),)
 
@@ -1818,12 +1900,36 @@ def _run_llama_process(argv, port, log_path, env, benchmark):
                 if process.poll() is not None:
                     raise RuntimeError(f"llama-server exited early with code {process.returncode}")
 
+            stop = Event()
+            sampled_peak = None
+
+            def sample_memory():
+                nonlocal sampled_peak
+                while not stop.is_set():
+                    if (memory := _gpu_process_memory(process.pid)) is not None:
+                        sampled_peak = max(memory, sampled_peak or 0)
+                    stop.wait(0.25)
+
+            sampler = Thread(target=sample_memory) if cuda else None
+            if sampler:
+                sampler.start()
             try:
                 live = benchmark(port, check_alive, read_logs, lambda: _read_proc_vmhwm(process.pid))
                 check_alive()
-                peak, _ = _read_proc_vmhwm(process.pid)
+                if sampler:
+                    final_memory = _gpu_process_memory(process.pid)
+                    stop.set()
+                    sampler.join()
+                    peak = sampled_peak
+                    if final_memory is not None:
+                        peak = max(final_memory, peak or 0)
+                else:
+                    peak, _ = _read_proc_vmhwm(process.pid)
                 return live, process.pid, peak
             finally:
+                if sampler:
+                    stop.set()
+                    sampler.join()
                 if process.poll() is None:
                     process.terminate()
                     try:
@@ -1846,18 +1952,19 @@ def _checked_binary(path, expected=None):
     return binary, actual
 
 
-def _native_candidate(document, directory, fallback=None):
+def _native_candidate(document, directory, fallback=None, *, cuda=False):
     from jiuwenswarm.factory.blobstore import BlobStore
 
     engine = document.get("engine") or {}
     platform = engine.get("platform") or {}
     if platform and (platform.get("os"), platform.get("architecture")) != ("linux", "amd64"):
         raise ValueError("Native x86-64 requires a linux/amd64 release")
-    if (engine.get("requires") or {}).get("cuda"):
+    if not cuda and (engine.get("requires") or {}).get("cuda"):
         raise ValueError("Native x86-64 requires a CPU engine")
     executable = engine.get("executable") or {}
     expected = executable.get("sha256")
-    if direct := os.environ.get("FACTORY_LAB_NATIVE_BINARY"):
+    direct = os.environ.get("FACTORY_LAB_NATIVE_BINARY")
+    if direct and (not cuda or not engine.get("layers")):
         return _checked_binary(direct, expected)
     if not engine:
         return _checked_binary(fallback or os.environ.get("FACTORY_LAB_STOCK_BINARY"))
@@ -1877,18 +1984,21 @@ def _native_candidate(document, directory, fallback=None):
                 files = {}
                 for member in archive:
                     path = PurePosixPath(member.name.lstrip("/"))
-                    if path.parent != wanted.parent:
+                    if path.parent != wanted.parent and not (cuda and path.parent == wanted.parent / "lib"):
                         continue
-                    if path.name in files:
+                    relative = path.relative_to(wanted.parent).as_posix()
+                    if relative in files:
                         raise ValueError("Duplicate file in the native runtime directory")
-                    files[path.name] = member
+                    files[relative] = member
                 if wanted.name not in files:
                     if ".wh." + wanted.name in files or ".wh..wh..opq" in files:
                         break
                     continue
                 for name, member in files.items():
-                    if member.isfile() and not name.startswith(".wh."):
-                        with archive.extractfile(member) as source, (directory / name).open("xb") as dest:
+                    path = directory / name
+                    if member.isfile() and not path.name.startswith(".wh."):
+                        path.parent.mkdir(exist_ok=True)
+                        with archive.extractfile(member) as source, path.open("xb") as dest:
                             shutil.copyfileobj(source, dest)
                 binary = directory / wanted.name
                 binary.chmod(0o700)
@@ -1912,7 +2022,7 @@ def prepare_native_pair(document, baseline_id, *, directory):
 def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, ngl, log_path, *,
                           binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
                           warmed_context=None, pinned_requests=None, stream=False,
-                          diagnostic_tests=None, context=2048, request_plans=None):
+                          diagnostic_tests=None, context=2048, request_plans=None, cuda=False):
     port = free_port()
     arms = (document.get("launch") or {}).get("arms") or {}
     arm_name = arm_name or ("candidate" if "candidate" in arms else next(iter(arms), None))
@@ -1920,12 +2030,23 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         raise ValueError("Native x86-64 launch does not support container resource limits")
     _, env_flags, args, meta = _resolve_launch_spec(
         document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
-        warmed_context=warmed_context, native=True)
+        warmed_context=warmed_context, native=True, native_cuda=cuda)
     binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
     env.update(flag.split("=", 1) for flag in env_flags[1::2])
     env["LD_LIBRARY_PATH"] = str(binary.parent)
+    if cuda:
+        env["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", env.get("CUDA_VISIBLE_DEVICES", "0,1"))
+        if not env["CUDA_VISIBLE_DEVICES"]:
+            raise ValueError("Bluezone worker has no visible CUDA devices")
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        for key in ("LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT", *NATIVE_MODEL_ENV_OVERRIDES):
+            env.pop(key, None)
+        lib_paths = [binary.parent, binary.parent / "lib", BLUEZONE_CUDA_LIB]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join([str(path) for path in lib_paths if path.is_dir()] +
+                                                 ([inherited] if (inherited := os.environ.get("LD_LIBRARY_PATH")) else []))
+        meta["cuda_visible_devices"] = env["CUDA_VISIBLE_DEVICES"]
     launched = time.monotonic()
 
     def measure(port, alive, logs, snapshot):
@@ -1940,17 +2061,23 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         )
 
     if warmed_context is None:
-        live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure)
+        live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure, cuda=cuda)
     else:
         # Pinned llama-server enables all slot actions, including erase, only with a save directory.
         with TemporaryDirectory(prefix=".slot-cache-", dir=log_path.parent) as directory:
             args.extend(["--slot-save-path", directory])
-            live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure)
-    if "peak_memory_boundary" in live:
+            live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure, cuda=cuda)
+    if cuda:
+        live.pop("peak_memory", None)
+        live["peak_memory_boundary"] = "nvidia_smi_sampled_process_vram" if peak is not None else "unavailable"
+        if peak is not None:
+            live["peak_memory"] = [peak]
+    elif "peak_memory_boundary" in live:
         peak = next(iter(live.get("peak_memory", [])), None)
     elif peak is not None:
         live["peak_memory"] = [peak]
-    return live, dict(meta, execution_mode="native_x86_64", executable_sha256=sha, pid=pid, port=port,
+    return live, dict(meta, execution_mode="native_bluezone_cuda" if cuda else "native_x86_64",
+                      executable_sha256=sha, pid=pid, port=port,
                       teardown="reaped", peak_memory_bytes=peak,
                       peak_memory_boundary=live.get("peak_memory_boundary",
                                                     "process_rss_hwm" if peak is not None else "unavailable"))
@@ -2049,6 +2176,7 @@ def main() -> int:
     engine = ((package.get("release") or {}).get("document") or {}).get("engine")
     target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package) or "spark-gb10"
     native_x86 = uses_native_x86(target_profile, engine)
+    bluezone = target_profile == "bluezone-sm89"
 
     if PAIRED_VERIFICATION_EXTENSION in extensions:
         from deploy.lab_agent.activation_parity_prefix import run
@@ -2102,7 +2230,7 @@ def main() -> int:
     request_id = pkg_path.parent.name
 
     started_at = utc_now()
-    pre_gpu = {"status": "unavailable", "reason": "CPU execution"} if native_x86 else gpu_telemetry()
+    pre_gpu = {"status": "unavailable", "reason": "CPU execution"} if native_x86 and not bluezone else gpu_telemetry()
     server_log = files_dir / "llama-server.log"
 
     results = []
@@ -2133,11 +2261,13 @@ def main() -> int:
     smoke_ran = False
     if compiled_delivery:
         compiled_runs, compiled_skips, failure_reasons, exec_meta = _evaluate_compiled_tests(
-            package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps, native_x86=native_x86
+            package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps,
+            native_x86=native_x86, cuda=bluezone,
         )
         exec_meta["release_digest"] = (release_wrapper or {}).get("digest")
         model_name = exec_meta.get("pack_dir_mounted")
-        live_data = {"compiled_tests": compiled_runs}
+        live_data = {"compiled_tests": {test: next(iter(arms.values())) if len(arms) == 1 else {"arms": arms}
+                                       for test, arms in compiled_runs.items()}}
         not_run.extend({"test_id": test_id, "reason": reason} for test_id, reason in compiled_skips.items())
     elif native_source:
         from jiuwenswarm.factory.lab_agent import build_summary
@@ -2224,9 +2354,10 @@ def main() -> int:
                 with TemporaryDirectory(prefix="lab-runtime-", dir=out_dir) as directory:
                     document = release_doc or {}
                     fallback = os.environ.get("FACTORY_LAB_STOCK_BINARY") or llama_bin
-                    binary = _native_candidate(document, Path(directory), fallback)
+                    binary = _native_candidate(document, Path(directory), fallback, cuda=bluezone)
                     live_data, exec_meta = run_native_x86_engine(
-                        document, request_id, model_path, prompts, n_predict, 0, server_log, binaries={None: binary},
+                        document, request_id, model_path, prompts, n_predict, 99 if bluezone else 0, server_log,
+                        binaries={None: binary}, cuda=bluezone,
                         stream=stream, diagnostic_tests=server_diagnostics, context=context,
                         request_plans=request_plans)
                     if release_wrapper:
@@ -2308,7 +2439,7 @@ def main() -> int:
     if diagnostics_results:
         live_data["diagnostics"] = diagnostics_results
 
-    post_gpu = pre_gpu if native_x86 else gpu_telemetry()
+    post_gpu = pre_gpu if native_x86 and not bluezone else gpu_telemetry()
     ended_at = utc_now()
 
     metrics_cfg = (contract_doc.get("measurement") or {}).get("metrics") or {}
@@ -2492,8 +2623,7 @@ def main() -> int:
                     "arm": arm,
                     "verdict": verdict,
                 })
-        for metric in test.get("measure", []):
-            test_run = compiled_runs.get(test_id) or {}
+        for metric in dict.fromkeys(test.get("measure", [])):
             metric_requests = [None] if compiled_delivery and metric in {"peak_memory", "load_seconds"} else requests
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None
             unit = (m_info.get("unit") if isinstance(m_info, dict) else None) or default_units.get(metric, "unit")
@@ -2502,6 +2632,7 @@ def main() -> int:
                     sem = measurement_semantics.get(metric) or {}
                     incomplete = False
                     if compiled_delivery:
+                        test_run = compiled_runs.get(test_id, {}).get(arm, {})
                         if metric in {"peak_memory", "load_seconds"}:
                             case_data = test_run
                         else:
@@ -2509,12 +2640,14 @@ def main() -> int:
                         samples = _compiled_metric_samples(metric, case_data)
                         incomplete = bool(case_data) and req_id is not None and len(samples) != test["repeats"]
                         if metric == "peak_memory":
-                            execution = exec_meta["compiled_tests"].get(test_id, {}).get("execution") or {}
+                            execution = exec_meta["compiled_tests"].get(test_id, {}).get("arms", {}).get(arm, {})
                             boundary = execution.get("peak_memory_boundary")
                             source = {"container_cgroup_memory_peak": "container_cgroup_v2",
                                       "container_cgroup_memory_current": "container_cgroup_v2",
-                                      "container_cgroup_docker_stats": "docker_stats"}.get(boundary)
-                            sem = {**sem, "timing_source": source, "boundary": boundary}
+                                      "container_cgroup_docker_stats": "docker_stats",
+                                      "nvidia_smi_sampled_process_vram": "nvidia_smi"}.get(boundary)
+                            sem = {**sem, "timing_source": source, "boundary": boundary,
+                                   "memory_pool": "vram" if source == "nvidia_smi" else None}
                     else:
                         req_bucket, req_stream = _bucket_for_request(req_id)
                         if metric == "peak_memory":
@@ -2573,6 +2706,12 @@ def main() -> int:
                         p99_idx = max(0, min(len(ordered_samples) - 1, int(round(0.99 * (len(ordered_samples) - 1)))))
                         val = round(ordered_samples[p99_idx], 4)
                     rounded_samples = [int(x) if metric == "peak_memory" else round(float(x), 4) for x in samples]
+                    if compiled_delivery and metric in {"decode_tokens_per_second", "client_ttft_ms"}:
+                        # RSI checks the reported median against the exact published samples.
+                        aggregation = "median"
+                        middle = len(rounded_samples) // 2
+                        ordered = sorted(rounded_samples)
+                        val = ordered[middle] if len(ordered) % 2 else ordered[middle - 1] / 2 + ordered[middle] / 2
                     row = {
                         "test_id": test_id,
                         "arm": arm,
@@ -2747,7 +2886,7 @@ def main() -> int:
     if failure_reasons:
         summary_text = f"FAILED ({mode_label}): " + "; ".join(failure_reasons)
     elif compiled_delivery:
-        summary_text = (f"Spark ran {len(compiled_runs)} of {len(lab_task.get('tests', []))} sealed tests on "
+        summary_text = (f"{target_profile} ran {len(compiled_runs)} of {len(lab_task.get('tests', []))} sealed tests on "
                         f"{socket.gethostname()}. See per-test evidence for the measured or unavailable results.")
     else:
         summary_text = (f"Live {target_profile} {mode_label} run {completion} on {socket.gethostname()}: "

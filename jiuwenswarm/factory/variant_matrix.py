@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import NamedTemporaryFile
 
 from . import perf_predictor, tactics_ledger as ledger
 from .redact import sanitize
@@ -784,4 +785,115 @@ def export_screening_handoff(
     tmp = out.with_suffix(out.suffix + '.tmp')
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
     tmp.replace(out)
+    return payload
+
+
+def export_sealed_wave_bundle(
+    out_dir: Path | str,
+    *,
+    campaign_id: str,
+    target_profile: str,
+    dimension_shape: Mapping[str, int] | str,
+    parent_winner: Mapping[str, str] | None,
+    combos: Sequence[VariantCombo],
+    model_packs: Mapping[str, Mapping],
+    compiled_receipts: Mapping[str, Mapping] | None = None,
+) -> dict:
+    """Seal wave deliveries and a paired decode plan using the shared request ID `decode`.
+
+    The wave control (stock or the parent winner) fills the `stock` arm.
+    Model packs are descriptors keyed by pack ID. Options select a pack via
+    their predictor inputs, or callers can key a descriptor by combo ID.
+    Compiled receipts can be keyed by combo ID or a unique screening label.
+    Each delivery and the manifest hash their canonical fields before adding
+    `sha256`. The manifest also pins the exact companion plan file bytes.
+    """
+    from .lab_mailbox import canonical
+    from .targets import profile
+
+    def digest(value):
+        return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+    shape = parse_dimension_shape(dimension_shape)
+    profile(target_profile)
+    parent = dict(parent_winner or {})
+    selections = [(combo, _serialize_combo_entry(combo, None)) for combo in combos]
+    labels = Counter(row["label"] for _, row in selections)
+    deliveries = {}
+    for combo, row in selections:
+        choices = row["choices"]
+        control = all(choices.get(slot) == option for slot, option in parent.items()) and all(
+            option == parent.get(slot, "stock") for slot, option in choices.items()
+        )
+        label = row["label"]
+        if control:
+            combo_id = "stock"
+        elif label == "stock" or labels[label] > 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]{0,63}", label):
+            combo_id = f"combo-{digest(choices)[:40]}"
+        else:
+            combo_id = label
+        if combo_id in deliveries:
+            raise ValueError(f"Duplicate wave combo: {combo_id}")
+
+        inputs = _prediction_inputs(combo)
+        if inputs is None:
+            raise ValueError(f"Conflicting predictor inputs for {combo_id}")
+        pack_id = inputs["pack"].get("id", combo_id)
+        if "id" in inputs["pack"] and pack_id not in model_packs:
+            raise ValueError(f"No sealed model pack for {combo_id}: {pack_id}")
+        if pack_id in model_packs:
+            row["model_pack"] = dict(model_packs[pack_id])
+        if compiled_receipts:
+            receipt = compiled_receipts.get(combo_id)
+            if receipt is None and labels[label] == 1:
+                receipt = compiled_receipts.get(label)
+            if receipt is not None:
+                row["compiled_receipt"] = dict(receipt)
+        row["combo_id"] = combo_id
+        row["sha256"] = digest(row)
+        deliveries[combo_id] = row
+
+    if "stock" not in deliveries:
+        raise ValueError("A sealed wave requires its control combo")
+    candidates = sorted(deliveries.keys() - {"stock"})
+    plan = {
+        "arms": [{"id": "stock", "role": "baseline"}, *(
+            {"id": combo_id, "role": "candidate"} for combo_id in candidates
+        )],
+        "metrics": {"decode_tokens_per_second": {"unit": "tokens/s", "better": "higher"}},
+        "tests": [{
+            "id": combo_id if "+" not in combo_id else f"measure-{digest(combo_id)[:40]}",
+            "arms": ["stock", combo_id],
+            "compare": {"base": "stock", "candidate": combo_id},
+            "requests": ["decode"],
+            "measure": ["decode_tokens_per_second"],
+        } for combo_id in candidates],
+    }
+    plan_bytes = (canonical(plan) + "\n").encode("utf-8")
+    payload = {
+        "schema": "factory.wave-handoff/1",
+        "campaign_id": campaign_id,
+        "target_profile": target_profile,
+        "dimension_shape": shape,
+        "parent_winner": parent or None,
+        "model_packs": dict(model_packs),
+        "deliveries": [deliveries[combo_id] for combo_id in ("stock", *candidates)],
+        "comparison_plan": plan,
+        "comparison_plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+    }
+    payload["sha256"] = digest(payload)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for filename, content in (
+        ("comparison-plan.json", plan_bytes),
+        ("wave-handoff.json", (canonical(payload) + "\n").encode("utf-8")),
+    ):
+        with NamedTemporaryFile(dir=out, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(content)
+                stream.close()
+                temporary.replace(out / filename)
+            finally:
+                temporary.unlink(missing_ok=True)
     return payload
