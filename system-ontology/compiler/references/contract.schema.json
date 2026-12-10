@@ -411,6 +411,18 @@
         "operational_notes": {"type": "array", "items": {"type": "string"}, "minItems": 1}
       }
     },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Optional multi-delivery and source-only handoff settings. Omit for the default single built delivery.",
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"type": "string", "enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
+    },
     "open": {
       "type": "object", "additionalProperties": false, "required": ["undecided", "needs"],
       "properties": {

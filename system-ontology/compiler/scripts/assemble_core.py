@@ -13,6 +13,7 @@ import re
 import jsonschema
 import yaml
 
+from check_core import delivery_problems
 import ground_core as ground
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -180,6 +181,10 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     errs = list(jsonschema.Draft202012Validator(dec_schema).iter_errors(dec))
     if errs:
         return False, [f'[DECISION-SHAPE] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in errs]
+    if 'delivery' in dec:
+        d_errs = delivery_problems(dec['delivery'])
+        if d_errs:
+            return False, [f'[DELIVERY] {path}: {msg}' for path, msg in d_errs]
 
     so_check = ground.load_so_check(onto)
     ws = so_check.Workspace(onto)
@@ -663,6 +668,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'obligations': obligations,
         'measurement': measurement,
         **({'execution_constraints': exec_c} if exec_c else {}),
+        **({'delivery': dict(dec['delivery'])} if 'delivery' in dec else {}),
         'open': open_sec,
     }
 

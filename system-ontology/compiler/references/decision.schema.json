@@ -157,6 +157,18 @@
       "minItems": 1,
       "items": {"$ref": "#/$defs/obligation"}
     },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Optional multi-delivery and source-only handoff settings. Omit for the default single built delivery.",
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"type": "string", "enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
+    },
     "extra_needs": {
       "type": "array",
       "items": {

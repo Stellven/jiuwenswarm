@@ -114,6 +114,11 @@ Pick the `objective.kind` (`references/checks.yaml`) whose owed result matches t
 - Quote YAML string values containing colons, key-value phrases, or special characters, including strings nested under `from` and `says`. Write `"wait_for_report false."`, `"off"`, and `"on"` as quoted strings.
 - Reference an `N-*` or `U-*` ID only when it appears verbatim in `ground.yaml` or you declare it under `extra_needs` or `extra_undecided`. When the user supplies a concrete value for an undecided target requirement, quote the request and use that value for the request-specific arm setting or obligation. Keep any target-wide verdict that still requires an owner decision withheld on the canonical target ID.
 
+### 4. Optional `delivery` (Multi-Delivery / Source-Only)
+- Emit top-level `delivery` in `decision.yaml` **only** when the user explicitly asks for multiple deliveries, candidate distinctness, or a `source_only` handoff; omit it for ordinary single built deliveries (never fabricate a count or emit `delivery: {}`).
+- Allowed fields: `min_deliveries` (`1..16`), `max_deliveries` (`1..16`, `min_deliveries <= max_deliveries`), `mode` (`source_only | built`), `distinct` (`boolean`).
+- Only when `delivery.mode: source_only` may `enable`/`change`/`improve` omit `BUILD`; then `EVIDENCE` depends directly on `SOURCE`/`IMPLEMENT`.
+
 ---
 
 ## Headless Factory Invocation

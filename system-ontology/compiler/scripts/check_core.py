@@ -27,6 +27,21 @@ from repo_policy import is_scp_repository
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
+def delivery_problems(delivery):
+    """Check delivery rules beyond JSON Schema Draft 2020-12 (integral floats, min <= max)."""
+    issues = []
+    for key in ('min_deliveries', 'max_deliveries'):
+        if isinstance(delivery.get(key), float):
+            issues.append((f'/delivery/{key}', 'must be an integer, got float'))
+    min_d, max_d = delivery.get('min_deliveries'), delivery.get('max_deliveries')
+    if (
+        isinstance(min_d, int) and not isinstance(min_d, bool)
+        and isinstance(max_d, int) and not isinstance(max_d, bool)
+        and min_d > max_d
+    ):
+        issues.append(('/delivery', f'min_deliveries ({min_d}) must be <= max_deliveries ({max_d})'))
+    return issues
+
 
 def host_path_pattern(rules):
     # Extend the pinned host-path rule to additional OS roots and consume the full path.
@@ -162,6 +177,10 @@ def main():
     undecided = {u['id']: u for u in c['open']['undecided']}
     needs = {n['id']: n for n in c['open']['needs']}
     optional = bool(terms.get('optional'))
+    source_only = (c.get('delivery') or {}).get('mode') == 'source_only'
+    if 'delivery' in c:
+        for d_path, d_msg in delivery_problems(c['delivery']):
+            bad('DELIVERY', d_path, d_msg)
     engine_name = c['subject']['engine']['name']
     revision = c['subject']['engine']['revision']
 
@@ -840,17 +859,34 @@ def main():
                     bad('LEVEL', p + '/levels', 'open means output_level cannot pre-assert can_reach/through')
 
     # --- DEPENDENCY DAG ---
+    def obs_parents(oid):
+        o = obs_by_id[oid]
+        parents = [(d, False) for d in o.get('depends_on', []) if d.startswith('O')]
+        pid = (o.get('deliverable') or {}).get('part_of')
+        if pid:
+            parents.append((pid, True))
+        return parents
+
+    bad_part_of = set()
+    for o in obligations:
+        pid = (o.get('deliverable') or {}).get('part_of')
+        if pid and pid not in obs_by_id:
+            bad('DEPENDENCY', f'/obligations/{o["id"]}/deliverable/part_of', f'part_of references unknown obligation {pid}')
+            bad_part_of.add(o['id'])
+
     visiting, visited = set(), set()
-    def dfs(oid):
+    def dfs(oid, src_oid=None, via_part_of=False):
         if oid in visiting:
-            bad('DEPENDENCY', f'/obligations/{oid}', 'dependency cycle detected')
+            if via_part_of and src_oid:
+                bad('DEPENDENCY', f'/obligations/{src_oid}/deliverable/part_of', f'part_of cycle involving {oid}')
+            else:
+                bad('DEPENDENCY', f'/obligations/{oid}', 'dependency cycle detected')
             return
         if oid in visited or oid not in obs_by_id:
             return
         visiting.add(oid)
-        for d in obs_by_id[oid].get('depends_on', []):
-            if d.startswith('O'):
-                dfs(d)
+        for pid, is_part_of in obs_parents(oid):
+            dfs(pid, oid, is_part_of)
         visiting.remove(oid)
         visited.add(oid)
 
@@ -858,29 +894,40 @@ def main():
         dfs(oid)
 
     def reachable_obs(oid):
-        seen, stack = set(), [d for d in obs_by_id[oid].get('depends_on', []) if d.startswith('O')]
+        seen, stack = set(), [pid for pid, _ in obs_parents(oid)]
         while stack:
             cur = stack.pop()
             if cur in seen or cur not in obs_by_id:
                 continue
             seen.add(cur)
-            stack.extend(d for d in obs_by_id[cur].get('depends_on', []) if d.startswith('O'))
+            stack.extend(pid for pid, _ in obs_parents(cur))
+        seen.discard(oid)
         return seen
 
     src_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'source_change'}
     bld_ids = {o['id'] for o in obligations if (o.get('deliverable') or {}).get('kind') == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild'}
     for o in obligations:
         dk = (o.get('deliverable') or {}).get('kind')
+        if dk not in ('build', 'evidence'):
+            continue
         anc = reachable_obs(o['id'])
         if dk == 'build' and (o.get('deliverable') or {}).get('named') != 'clean_rebuild' and src_ids and not (anc & src_ids):
             bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'build obligation must depend on source_change {sorted(src_ids)}')
-        if dk == 'evidence' and not o.get('deliverable', {}).get('part_of') and bld_ids and not (anc & bld_ids):
-            bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on build {sorted(bld_ids)}')
+        if dk == 'evidence' and o['id'] not in bad_part_of:
+            if bld_ids:
+                if not (anc & bld_ids):
+                    bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on build {sorted(bld_ids)}')
+            elif source_only and src_ids:
+                if not (anc & src_ids):
+                    bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode')
 
     # --- KIND ---
     aimed_ids = terms.get('requirements') or ([terms['aims_at']] if 'aims_at' in terms else [])
     for entry in KIND['owes']:
-        if (entry.get('when') == 'optional' and not optional) or (entry.get('when') == 'not_optional' and optional):
+        when = entry.get('when')
+        if when is not None and when not in {'optional', 'not_optional', 'not_source_only'}:
+            raise ValueError(f'unknown checks.yaml when condition: {when!r}')
+        if (when == 'optional' and not optional) or (when == 'not_optional' and optional):
             continue
         met_by = by_item.get(entry['item'], [])
         per = {'aimed_requirement': aimed_ids, 'delivery_item': [d['item'] for d in (target.get('delivery') or {}).get('deliverables', [])]}.get(entry.get('per'), [None])
@@ -891,6 +938,8 @@ def main():
                 and (not entry.get('arms') or set(entry['arms']) <= set(o.get('arms', [])))
             ]
             if not fit:
+                if when == 'not_source_only' and source_only:
+                    continue
                 hint = ''
                 if entry.get('per') == 'aimed_requirement' and one:
                     hint = (f' Add a bound on {one} with from: {{origin: target_requirement, requirement: {one}, as: aim}},'
