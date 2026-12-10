@@ -23,7 +23,7 @@ export function targetMemory(c,target,query) {
 
 export async function runCaseDiagnosis(c,request,action,{model,qa,lookup,route,toolRefs,log}) {
   const allowedQA=Boolean(route);
-  const qaBudget=allowedQA?Math.min(24000,Math.floor(action.tokenEstimate/3)):0;
+  const qaBudget=allowedQA?Math.floor(action.tokenEstimate/3):0;
   const deadline=Date.now()+action.timeout;
   const qaUsage=[];
   const qaAnswers=new Map();
@@ -91,7 +91,7 @@ export async function runCaseDiagnosis(c,request,action,{model,qa,lookup,route,t
         }
       }
       toolRefs.push(ref);
-      log(c,'diagnosis_lookup',name+' · '+query,{key:request.key,case_id:action.caseId,ref});
+      log(c,'diagnosis_lookup',name+' Â· '+query,{key:request.key,case_id:action.caseId,ref});
       return {evidence_ref:ref,data};
     });
   };

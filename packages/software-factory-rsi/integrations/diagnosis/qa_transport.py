@@ -51,9 +51,11 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
                 return self.reject(400, 'Expected a bounded non-streaming QA request')
             calls = ledger['calls']
             spent = sum(r['input_tokens'] + r['output_tokens'] for r in calls)
+            # A routed model can add its own instructions beyond the local request body.
+            estimated_input = max(size, max((r['input_tokens'] for r in calls), default=0))
             remaining = deadline - time.monotonic()
             if (ledger['started'] != len(calls) or len(calls) >= config['rounds'] or remaining < 1
-                    or spent + size + 2048 > config['token_limit'] or not authorized()):
+                    or spent + estimated_input + 2048 > config['token_limit'] or not authorized()):
                 return self.reject(403, 'QA allowance exhausted or awaiting receipt')
             ledger['started'] += 1
             try:
