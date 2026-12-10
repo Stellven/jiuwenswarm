@@ -226,6 +226,16 @@ with the same mailbox endpoint and Factory role token, independently of Schedule
 For one run home, use `--home <run-home>`. The collector writes into the existing
 Factory store so RSI can observe results there.
 
+### Compiled-engine deliveries
+
+For **factory.lab-package/2**, upload the sealed Builder archive, receipt, and model pack manifest through the existing v2 intake. The Manager uses Docker Buildx to assemble the binaries on the recipe’s digest-pinned runtime base. It can export directly to OCI or use the OCI layout included in a modern Docker image archive. The Manager host needs access to the pinned base.
+
+Assembly retains the image and release digests. Before fresh dispatch, the Manager verifies that the target has the exact release blobs. A complete target-side model pack stays in place. The Agent admits that release and returns its report through the linked runtime request.
+
+For an object-form contract, pin the canonical JSON SHA-256 or register the exact source snapshot on the Manager so its file SHA-256 can be verified. A sender that carries the exact UTF-8 snapshot can continue to pin its file bytes. A pack manifest may list tokenizers and sidecars alongside the model shards. The Manager and Agent verify their roles and byte identities from the same manifest.
+
+Each compiled Spark test runs independently. The `llama-server` benchmark pin is the SHA-256 of the deployed `spark_command_adapter.py`, and a workload pin identifies the exact UTF-8 input used by a request in the sealed contract. Spark runs the declared repeats and records samples for each request. Unavailable benchmark pins, inputs, and profilers produce a `not_run` reason for that test.
+
 ### Measurement index, shared vocabulary, and N-Spark deployment
 
 The gateway (`lab_loop_manager.py`) maintains a rebuildable SQLite measurement
