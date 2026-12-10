@@ -1,0 +1,34 @@
+name: Factory CI
+
+on:
+  pull_request:
+    branches: [M2]
+  push:
+    branches: [M2]
+
+permissions:
+  contents: read
+
+jobs:
+  factory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        # Scheduler imports the existing Capsule canonicalizer and model transport.
+        run: python -m pip install pytest pyyaml jsonschema rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
+      - name: Run Factory tests
+        run: |
+          PYTHONPATH=. pytest -o addopts="" -q \
+            tests/factory/test_variant_matrix.py \
+            tests/factory/test_declarative_cdr_waves.py \
+            tests/factory/test_cdr_traits_and_scheduler_ccs.py \
+            tests/factory/test_granite_production_matrix.py \
+            tests/factory/test_lab_stats.py \
+            tests/factory/test_bluezone_e2e_handoff_239.py \
+            tests/factory/test_spark_command_adapter.py \
+            tests/factory/test_engineering_report.py
