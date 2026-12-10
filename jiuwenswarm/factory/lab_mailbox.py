@@ -51,7 +51,8 @@ from .blobstore import BlobError, BlobStore, _fsync_dir
 FORMAT = 'factory.lab-mailbox/1'
 MESSAGE = 'factory.lab-message/1'
 SENDERS = {'factory': {'request', 'question', 'cancel'},
-           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'request_diagnosis', 'failed', 'cancelled'}}
+           'lab': {'accepted', 'rejected', 'progress', 'answer', 'report', 'request_diagnosis', 'failed', 'cancelled'},
+           'rsi': {'diagnosis_advisory'}}
 TERMINAL = {'rejected', 'reported', 'failed', 'cancelled'}
 # lab message type -> (states it may follow, resulting state)
 LAB_TRANSITIONS = {
@@ -62,7 +63,7 @@ LAB_TRANSITIONS = {
     'failed': ({'requested', 'accepted', 'running', 'cancel_requested'}, 'failed'),
     'cancelled': ({'requested', 'accepted', 'running', 'cancel_requested'}, 'cancelled'),
 }
-NAME = re.compile(r'^(factory|lab)-(\d{6})\.json$')
+NAME = re.compile(r'^(factory|lab|rsi)-(\d{6})\.json$')
 REQUEST_ID = re.compile(r'^labreq-[a-f0-9]{16,64}$')
 SHA256 = re.compile(r'^[a-f0-9]{64}$')
 FILE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
@@ -81,9 +82,35 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def request_id_for(task_id, package_id, idem_key):
-    """The mailbox identity of a particular Factory send, including resumed sends."""
-    return 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+def legacy_request_id_for(task_id, package_id, idem_key):
+    """M2-era mailbox identity derived from (task_id, package_id, idem_key)."""
+    if (not isinstance(task_id, str) or not task_id
+            or not isinstance(package_id, str) or not package_id
+            or not isinstance(idem_key, str) or not idem_key):
+        raise ValueError('task_id, package_id, and idem_key are required')
+    seed = f'{task_id}\0{package_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
+
+
+def request_id_for(task_id, package_id=None, idem_key=None, *, run_id=None):
+    """The mailbox identity of a particular Factory send.
+
+    When `run_id` is supplied, derives from (task_id, run_id, idem_key).
+    Without `run_id`, preserves M2's (task_id, package_id, idem_key) formula when
+    `package_id` is provided, or (task_id, idem_key) for 2-argument calls.
+    """
+    if idem_key is None:
+        idem_key = package_id
+        package_id = None
+    if not isinstance(task_id, str) or not task_id or not isinstance(idem_key, str) or not idem_key:
+        raise ValueError('task_id and idem_key are required')
+    if run_id:
+        seed = f'{task_id}\0{run_id}\0{idem_key}'
+    elif isinstance(package_id, str) and package_id:
+        seed = f'{task_id}\0{package_id}\0{idem_key}'
+    else:
+        seed = f'{task_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
 def default_root(home=None):
@@ -193,6 +220,36 @@ def check_message(sender, kind, body, thread):
             raise MailboxError(f'Request is already {state}')
     elif not request_published(thread):
         raise MailboxError('Wait for the factory request message before acting on the package')
+    elif sender == 'rsi':
+        report = diagnosis_report(thread)
+        allowed_keys = {'diagnosis_key', 'report_sha256', 'advisory', 'proposed_fix', 'confidence', 'run_id'}
+        required_keys = {'diagnosis_key', 'report_sha256', 'advisory'}
+        expected_digests = (
+            {
+                hashlib.sha256((canonical(report) + '\n').encode()).hexdigest(),
+                hashlib.sha256(canonical(report['body']).encode()).hexdigest(),
+            }
+            if report else set()
+        )
+        proposed_fix = body.get('proposed_fix') if isinstance(body, dict) else None
+        confidence = body.get('confidence') if isinstance(body, dict) else None
+        run_id = body.get('run_id') if isinstance(body, dict) else None
+        valid_confidence = (
+            confidence is None
+            or (isinstance(confidence, str) and len(confidence.strip()) <= 64)
+            or (isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and 0.0 <= float(confidence) <= 1.0)
+        )
+        if (not report or not isinstance(body, dict)
+                or not required_keys.issubset(body) or set(body) - allowed_keys
+                or body.get('report_sha256') not in expected_digests
+                or not isinstance(body.get('diagnosis_key'), str)
+                or not 1 <= len(body['diagnosis_key'].strip()) <= 128
+                or not isinstance(body.get('advisory'), str)
+                or not 1 <= len(body['advisory'].strip()) <= 2000
+                or (proposed_fix is not None and (not isinstance(proposed_fix, str) or len(proposed_fix) > 2000))
+                or (run_id is not None and (not isinstance(run_id, str) or len(run_id.strip()) > 128))
+                or not valid_confidence):
+            raise MailboxError('Diagnosis advisory needs a posted report, matching report_sha256, diagnosis_key, and advisory text')
     elif kind == 'request_diagnosis':
         report = diagnosis_report(thread)
         if (not report or not isinstance(body, dict) or set(body) != {'run_id', 'report_sha256', 'question'}
@@ -217,6 +274,11 @@ def diagnosis_report(thread):
         ignored = {entry['id'] for entry in thread['ignored']}
         return next((m for m in thread['messages'] if m['sender'] == 'lab'
                      and m['type'] == 'report' and m['id'] not in ignored), None)
+
+
+def diagnosis_advisories(thread):
+    """Advisory-only replies posted by RSI on a reported thread (never mutate Lab verdict/state)."""
+    return [m for m in thread['messages'] if m['sender'] == 'rsi' and m['type'] == 'diagnosis_advisory']
 
 
 def diagnosis_inbox(thread, after=0):
@@ -278,6 +340,23 @@ class Mailbox:
         if not base.is_dir():
             return []
         return sorted(p.name for p in base.iterdir() if REQUEST_ID.fullmatch(p.name) and (p / 'package.json').is_file())
+
+    def queued_requests(self):
+        """Durable published, non-terminal requests in accepted/created order across restarts."""
+        found = []
+        for request_id in self.requests():
+            thread = self.thread(request_id)
+            if not request_published(thread) or thread['state'] in TERMINAL:
+                continue
+            posted = next(m for m in thread['messages'] if m['sender'] == 'factory' and m['type'] == 'request')
+            msg_path = self._dir(request_id) / 'messages' / f"{posted['id']}.json"
+            try:
+                mtime_ns = msg_path.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            found.append((posted['at'], mtime_ns, request_id))
+        found.sort()
+        return [request_id for _, _, request_id in found]
 
     @contextmanager
     def _queue_transaction(self):
@@ -489,9 +568,58 @@ class Mailbox:
 
     # ---- release blobs (authorized per request) ----------------------------------------------
     def release_blobs(self, request_id):
-        """Descriptors of the blobs the request's release names, by digest (empty without a release)."""
+        """Descriptors of the blobs the request's release (or v2 package) names, by digest."""
+        package = self.package(request_id)
+        if package.get('schema') == 'factory.lab-package/2':
+            found = {}
+            ce = package.get('compiled_engine') or {}
+            for key, role, name in (
+                ('archive', 'engine-archive', 'compiled-engine.tar'),
+                ('builder_receipt', 'builder-receipt', 'builder-receipt.json'),
+            ):
+                desc = ce.get(key)
+                if isinstance(desc, dict) and isinstance(desc.get('sha256'), str) and SHA256.fullmatch(desc['sha256']):
+                    sz = desc.get('size')
+                    if type(sz) is int and sz > 0:
+                        found[desc['sha256']] = dict(name=name, sha256=desc['sha256'], size=sz, role=role)
+            model = (package.get('lab_task') or {}).get('model') or {}
+            pm_sha = model.get('pack_manifest_sha256')
+            pm_size = model.get('pack_manifest_size')
+            if isinstance(pm_sha, str) and SHA256.fullmatch(pm_sha) and type(pm_size) is int and pm_size > 0:
+                found[pm_sha] = dict(name='pack-manifest.json', sha256=pm_sha, size=pm_size, role='pack-manifest')
+                if self.blobs.has(pm_sha, pm_size):
+                    try:
+                        pm_doc = json.loads(self.blobs.path(pm_sha).read_bytes().decode('utf-8'))
+                    except Exception:
+                        pm_doc = {}
+                    if isinstance(pm_doc, dict) and (pm_doc.get('format') or pm_doc.get('schema')) == 'factory.pack-manifest/1':
+                        for entry in pm_doc.get('files') or pm_doc.get('members') or []:
+                            if (isinstance(entry, dict) and isinstance(entry.get('sha256'), str)
+                                    and SHA256.fullmatch(entry['sha256'])):
+                                f_size = entry.get('bytes') if type(entry.get('bytes')) is int else entry.get('size')
+                                if type(f_size) is int and f_size >= 0:
+                                    found.setdefault(entry['sha256'], dict(
+                                        name=str(entry.get('name') or entry['sha256'][:16]),
+                                        sha256=entry['sha256'],
+                                        size=f_size,
+                                        role='pack',
+                                    ))
+                                for part in entry.get('parts') or []:
+                                    if (isinstance(part, dict) and isinstance(part.get('sha256'), str)
+                                            and SHA256.fullmatch(part['sha256']) and type(part.get('size')) is int):
+                                        found.setdefault(part['sha256'], dict(
+                                            name=f"{entry.get('name', entry['sha256'][:16])}.{part.get('role', 'part')}",
+                                            sha256=part['sha256'],
+                                            size=part['size'],
+                                            role='pack-part',
+                                        ))
+            if isinstance(package.get('release'), dict):
+                from .release import blobs
+                for row in blobs(package['release']['document'], parts=True):
+                    found.setdefault(row['sha256'], row)
+            return found
+
         if request_id not in self._release_blobs:
-            package = self.package(request_id)
             found = {}
             if isinstance(package.get('release'), dict):
                 from .release import blobs
@@ -685,6 +813,13 @@ class Mailbox:
                 if files:
                     raise MailboxError('A diagnosis request cites the posted report and takes no attachments')
                 existing = next((m for m in self.messages(request_id)[0] if m['sender'] == 'lab'
+                                 and m['type'] == kind and m['body'] == body), None)
+                if existing:
+                    return existing
+            if kind == 'diagnosis_advisory':
+                if files:
+                    raise MailboxError('A diagnosis advisory cites the posted report and takes no attachments')
+                existing = next((m for m in self.messages(request_id)[0] if m['sender'] == 'rsi'
                                  and m['type'] == kind and m['body'] == body), None)
                 if existing:
                     return existing

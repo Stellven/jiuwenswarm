@@ -120,9 +120,11 @@ class Trace:
         manifest = json.loads(data)
         require(manifest['format'] == 'cc-release/2' and manifest['declaration']['id'] == cc,
                 f'CC release manifest identity mismatch: {release}')
-        return dict(release_digest=release, status='manifest_verified',
-                    manifest=dict(location=path.relative_to(self.home).as_posix(), sha256=release,
-                                  version=manifest['declaration']['version']))
+        summary = dict(location=path.relative_to(self.home).as_posix(), sha256=release,
+                       version=manifest['declaration']['version'])
+        if 'native_runner' in manifest:
+            summary['native_runner'] = manifest['native_runner']
+        return dict(release_digest=release, status='manifest_verified', manifest=summary)
 
     def planner_history(self, run_id):
         """Link the scheduler's account to the original graph and the actual graph mutation."""
@@ -415,12 +417,18 @@ class Trace:
                     check_stage_links(value)
                     qualification = cited(row, 'job_id request_id target cc release previous_release defect_id '
                                           'checker_id actor_id qualifier_id verdict checks scope source started_at finished_at at '
-                                          'policy_id operation route profile_sha256 calls')
+                                          'policy_id operation route native_runner_image profile_sha256 calls')
                     qualification['values']['source'] = source_receipt(value.get('source'))
                     require(qualification['values']['source'] == job['values']['source']
                             and is_digest((qualification['values']['source'] or {}).get('sha256')),
                             f'Wrong CC qualification source: {ref}')
                     qualification['release'] = self.capsule_release(value['release'], value['cc'])
+                    if value.get('route') == 'ccv2-native-image':
+                        manifest = qualification['release']['manifest'] or {}
+                        require(isinstance(value.get('native_runner_image'), str)
+                                and manifest.get('native_runner') == {
+                                    'operation': value['operation'], 'image': value['native_runner_image']},
+                                f'Qualification runner differs from the sealed CC release: {ref}')
                     qualifications[ref] = qualification
                     if value.get('checks'):
                         findings.append(dict(qualification, values=fields(qualification['values'],
@@ -617,14 +625,23 @@ class Trace:
             # Supply the orchestrator with declarations from the verified package. Keep
             # the immutable observer receipt and its on-disk identity unchanged.
             measurement = contract_doc.get('measurement') or {}
+            model = (contract_doc.get('subject') or {}).get('model') or {}
+            files = model.get('files') or []
+            pinned_model = files and all(isinstance(f, dict) and re.fullmatch('[a-f0-9]{64}', f.get('sha256') or '') for f in files)
             out['comparison_plan'] = dict(
+                primary=measurement.get('primary'),
+                scope_sha256=document_digest(dict(target=target, model=model,
+                    engine=contract_doc['subject'].get('engine', {}).get('name'), inputs=contract_doc.get('inputs', {}),
+                    workload=contract_doc['workload'], protocol=measurement['protocol']))
+                if (isinstance(target, dict) and target.get('profile') and pinned_model and
+                    contract_doc.get('workload') and measurement.get('protocol')) else None,
                 arms=contract_doc.get('arms'), metrics=measurement.get('metrics'),
                 tests=[fields(test, 'id arms compare measure requests check') for test in lab_task.get('tests', [])])
         if report_row:
-            self.report(out, report_row, lab_task, release_doc)
+            self.report(out, report_row, lab_task, release_doc, package['origin'].get('node_id'))
         return out
 
-    def report(self, out, row, lab_task, release_doc):
+    def report(self, out, row, lab_task, release_doc, node_id=None):
         rid, pid = out['request_id'], out['package_id']
         vals = json.loads(row['values'])
         sources = json.loads(row['source_artifacts'])
@@ -674,7 +691,11 @@ class Trace:
             report['setup'] = body.get('setup')
             report['builds'] = {subject: {key: build[key] for key in ('head_tree', 'executable_sha256', 'image_id')
                                          if key in build} for subject, build in (body.get('builds') or {}).items()}
-            report['results'] = [dict(cell, report_pointer=f'/body/results/{i}') for i, cell in enumerate(body['results'])]
+            report['results'] = []
+            for i, cell in enumerate(body['results']):
+                result = dict(cell, report_pointer=f'/body/results/{i}')
+                result.pop('capsule_execution', None)  # Only the Manager evaluation can supply this link.
+                report['results'].append(result)
         else:
             report['result_count'] = len(body['results'])
         # QueueAdapter exports one result document per test/arm, including a single result for an A/B pair.
@@ -707,6 +728,49 @@ class Trace:
                 report['trials'].append(dict(attempt_id=result['attempt_id'], test_id=test, arm=arm,
                                              state=result.get('state'), outcome=result.get('execution_outcome'),
                                              evidence_id=aid, native_attempt_id=native[0] if native else None))
+                if self.include_results and native and arm is not None and node_id and out['admitted_release_digest']:
+                    self.queue_capsule_cell(out, node_id, test, arm, native[0])
+
+    def queue_capsule_cell(self, out, node_id, test, arm, attempt):
+        """Bind one scored per-arm queue execution to the immutable Manager evaluation."""
+        row = self.db.execute(
+            """SELECT a.request, a.result_refs, e.eval_id, e.inputs FROM attempts a JOIN evaluations e
+               ON e.task_id=a.task_id AND e.eval_id=a.attempt_id || ':evaluation'
+               WHERE a.task_id=? AND a.attempt_id=? AND a.state='succeeded' AND e.execution_outcome='ok'
+               AND e.evidence_completeness='complete' AND e.correctness='pass'""", (self.task, attempt)).fetchone()
+        if not row:
+            return
+        request, refs, eval_id, inputs = json.loads(row[0]), json.loads(row[1]), row[2], json.loads(row[3])
+        pin = request.get('capsule_execution')
+        if not pin or request.get('node_id') != node_id or eval_id not in refs or request.get('profile'):
+            return
+        image, command = pin['image'], pin['command']
+        measured = inputs['run']
+        observation = attempt + ':observation'
+        if (inputs.get('observation_id') != observation or observation not in refs
+                or measured.get('run_ref') != attempt or measured.get('image_id') != image
+                or image != request['admission']['image']['id']
+                or command != ['/app/' + request['contract']['workload']['tool'], *request['argv']]
+                or pin['contract_sha256'] != out['contract_sha256']
+                or request['contract']['contract_id'] != out['contract_id']
+                or out['arms'][arm]['identity'].get('capsule_execution') != dict(release=pin['release'], operation=pin['operation'])):
+            return
+        raw_id = attempt + ':result.json'
+        if raw_id not in inputs.get('source_artifacts', []) or raw_id not in refs:
+            return
+        raw_ref, raw = self.artifact(raw_id, document=True)
+        if (raw.get('image') != image or raw.get('argv') != [request['contract']['workload']['tool'], *request['argv']]
+                or raw.get('status') != 'ok' or raw.get('exit_code') != 0):
+            return
+        value = measured['details'].get('eval_ms_per_token')
+        for cell in out['report']['results']:
+            if (cell['test_id'] == test and cell['arm'] == arm and cell.get('request') is None
+                    and cell['metric'] == 'decode_ms_per_token' and cell['unit'] == 'ms/token'
+                    and cell.get('statistic') == 'single' and type(value) in (int, float) and value > 0
+                    and cell.get('value') == value and cell.get('samples', [value]) == [value]):
+                cell['capsule_execution'] = dict(cc=pin['cc'], release=pin['release'], operation=pin['operation'],
+                                                 node_id=node_id, execution_sha256=document_digest([image, command]),
+                                                 evaluation_id=eval_id, attempt_id=attempt, worker_result=raw_ref)
 
     def read(self):
         state = self.home / 'sessions' / (self.task + '.state.json')

@@ -8,6 +8,25 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwenswarm.factory import agent_runtime as runtime
+from jiuwenswarm.factory.deep_agent_runtime import SCHEDULER_HARD_BUDGET
+
+
+def test_scheduler_brief_keeps_verbatim_draft_with_bounded_tool_output():
+    draft = {'outputs': [{'name': 'patch', 'criteria': ['Keep exact "0" and unset behavior.']}],
+             'verifier': {'review': True}}
+    note = {'note_id': 'note-1', 'text': 'Use the verified receipt.'}
+    receipt = {'outputs': {'brief': {
+        'draft_final': draft,
+        'latest_operator_note': note,
+        'preliminary': {'slots': [{'id': 'bind', 'at': 'ccs'}]},
+        'task': {'contract': 'long context ' * 10_000},
+    }}}
+    summary = runtime._scheduler_model_brief([{'text': json.dumps(receipt)}], 'receipt-fixture')
+    assert summary['brief']['draft_final'] == draft
+    assert summary['brief']['latest_operator_note'] == note
+    assert summary['brief']['slots'] == [{'id': 'bind', 'at': 'ccs'}]
+    assert summary['receipt_id'] == 'receipt-fixture'
+    assert runtime._serialized_len(summary) <= 8192
 
 
 def turn_query(checkout, **overrides):
@@ -122,5 +141,6 @@ def test_only_exhausted_actor_with_retained_diff_gets_one_handoff(
     else:
         with pytest.raises(RuntimeError, match=status):
             asyncio.run(runtime._run(request, mcp_path, role, events, ('key', 'https://example.invalid', role)))
-        assert calls == [(runtime.ACTOR_ITERATIONS if role == 'actor' else 16, all_tools, 'work')]
+        iterations = runtime.ACTOR_ITERATIONS if role == 'actor' else SCHEDULER_HARD_BUDGET
+        assert calls == [(iterations, all_tools, 'work')]
         assert events.empty()

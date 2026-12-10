@@ -7,7 +7,8 @@ deliver. The lab manager checks the lab task against the task's pinned contract,
 three into a lab package (``factory.lab-package/1``) and posts it to the lab mailbox
 (``lab_mailbox``). Any lab agent that reads the mailbox can take it, set up the lab, answer
 questions and deliver a report (``factory.lab-report/1``). The lab manager checks the
-report against the package and records it as factory evidence.
+report against the package and records it as factory evidence. Retained Builder
+archives use the compiled package endpoint with ``factory.lab-package/2``.
 
 A subject marked ``transfer: attach`` travels with the package: a container image as a
 ``docker save`` archive, a stored artifact as it is (``lab_payload``), or a source bundle:
@@ -41,13 +42,15 @@ import math
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 
 import yaml
 
+from . import lab_compiled_delivery
 from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
-                          fold, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
+                          fold, legacy_request_id_for, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
@@ -58,6 +61,8 @@ DELIVERY_ORIGIN = 'factory.delivery-origin'
 
 def package_run_id(package):
     """The Factory run identity sealed by composition, if this package carries one."""
+    if isinstance(package, dict) and package.get('schema') == lab_compiled_delivery.PACKAGE:
+        return package['origin']['run_id']
     task = package.get('lab_task') if isinstance(package, dict) else None
     extensions = task.get('extensions') if isinstance(task, dict) else None
     origin = extensions.get(DELIVERY_ORIGIN) if isinstance(extensions, dict) else None
@@ -428,6 +433,8 @@ class LabManager:
                 record = self.store._get('artifacts', task_id, identity['artifact_id'])
             except NotFound:
                 raise ValueError(f'subjects/{name}/identity/artifact_id: no such artifact in this task') from None
+            if record['media_type'] == lab_compiled_delivery.ARCHIVE_MEDIA:
+                raise ValueError('A compiled engine requires factory.lab-package/2')
             from .lab_build import MEDIA_TYPE, read_bundle
             if record['media_type'] == MEDIA_TYPE:
                 source = read_bundle(self.store.home / record['location'])
@@ -462,9 +469,15 @@ class LabManager:
 
     # helpers
     def _factory_run_id(self, task_id):
-        from .scheduler_handoff import compute_run_id
+        try:
+            from .scheduler_handoff import compute_run_id
 
-        return compute_run_id(self.store.home, task_id)
+            return compute_run_id(self.store.home, task_id)
+        except ModuleNotFoundError as exc:
+            if exc.name != 'fcntl':
+                raise
+            resolved = str(Path(self.store.home).expanduser().resolve())
+            return hashlib.sha256((resolved + '\0' + task_id).encode('utf-8')).hexdigest()[:24]
 
     def _contract(self, task, contract_id):
         from .contract import load_for_task
@@ -500,6 +513,15 @@ class LabManager:
             recorded = executable.get('sha256') if isinstance(executable, dict) else None
             if stated and recorded and stated != recorded:
                 raise ValueError(f'subjects/{name}/identity/executable_sha256: differs from the build receipt')
+            if receipt.get('compiled_engine'):
+                artifact = receipt['compiled_engine']
+                if (stated != recorded or identity.get('artifact_id') != artifact['artifact_id']
+                        or subject.get('transfer') != 'attach'):
+                    raise ValueError(f'subjects/{name}: compiled engine must attach the exact build artifact')
+                stored = self.store.read_artifact(task_id, artifact['artifact_id'])
+                if (stored['sha256'] != artifact['sha256'] or stored['producer_attempt'] != attempt_id
+                        or artifact['artifact_id'] not in build['result_refs']):
+                    raise ValueError(f'subjects/{name}: compiled engine does not match its build receipt')
         return dict(verified=True, against=f'build receipt of {attempt_id}')
 
     def _package_for(self, task_id, request_id, *, delivered=False):
@@ -521,9 +543,19 @@ class LabManager:
                 raise ScopeDenied('Published lab request has no stored delivery receipt in this Factory task') from None
             sent = receipt['values']
             package_id = sent.get('package_id')
+            expected_id = request_id_for(task_id, package_id, sent.get('idem_key'), run_id=package_run_id(package))
+            legacy_id = (
+                legacy_request_id_for(task_id, package_id, sent.get('idem_key'))
+                if isinstance(package_id, str) and package_id and isinstance(sent.get('idem_key'), str) and sent.get('idem_key')
+                else None
+            )
+            id_matches = request_id == expected_id or (legacy_id is not None and request_id == legacy_id)
+            run_matches = (
+                sent.get('run_id') == package_run_id(package)
+                or (legacy_id is not None and request_id == legacy_id and sent.get('run_id') in (None, package_run_id(package)))
+            )
             if (receipt['kind'] != 'lab_request' or sent.get('request_id') != request_id
-                    or request_id_for(task_id, package_id, sent.get('idem_key')) != request_id
-                    or sent.get('run_id') != package_run_id(package)
+                    or not id_matches or not run_matches
                     or 'lab-package:' + str(package_id) not in receipt['source_artifacts']):
                 raise ScopeDenied('Lab request differs from its stored delivery receipt')
         # Judge the lab against the package the factory sealed, never a copy in the mailbox.
@@ -545,14 +577,48 @@ class LabManager:
             return self.store.append_observation(task_id, dict(record, obs_id=obs_id))
 
     # capabilities
-    def source_bundle(self, task_id, checkout, base, recipe, repository=None, include_base=False,
-                      worktree=True, deps=(), extra_flags=()):
+    def source_bundle(self, task_id, checkout, base, recipe='source-only', repository=None, include_base=False,
+                      worktree=True, deps=(), extra_flags=(), receipt=None, expected_head_tree=None):
         """Store a source bundle of ``checkout`` against ``base``; return a subject that ships it."""
-        from .lab_build import MEDIA_TYPE, make_bundle
+        from .lab_build import COMMIT, MEDIA_TYPE, _git, make_bundle
         self.store.get_task(task_id)
+        if recipe is None:
+            recipe = 'source-only'
+        expected_base = None
+        if receipt is not None:
+            if not isinstance(receipt, dict):
+                raise ValueError('receipt must be a verify_change receipt object')
+            expected_base = receipt.get('base_commit')
+            receipt_tree = receipt.get('head_tree')
+            if not COMMIT.fullmatch(str(expected_base or '')) or not COMMIT.fullmatch(str(receipt_tree or '')):
+                raise ValueError('receipt must carry full 40-hex base_commit and head_tree')
+            if expected_head_tree is not None and expected_head_tree != receipt_tree:
+                raise ValueError('expected_head_tree differs from receipt head_tree')
+            expected_head_tree = receipt_tree
+        if expected_head_tree is not None and not COMMIT.fullmatch(str(expected_head_tree)):
+            raise ValueError('expected_head_tree must be a full 40-hex git tree id')
+        resolved_base = _git(checkout, 'rev-parse', '--verify', f'{base}^{{commit}}')
+        if subprocess.run(['git', '-C', str(checkout), 'merge-base', '--is-ancestor', resolved_base, 'HEAD'],
+                          capture_output=True, stdin=subprocess.DEVNULL).returncode != 0:
+            raise ValueError(f'base commit {resolved_base} is not an ancestor of HEAD')
+        if expected_base is not None and resolved_base != expected_base:
+            raise ValueError(f'base commit {resolved_base} differs from receipt base_commit {expected_base}')
+        if expected_head_tree is not None:
+            if worktree:
+                with tempfile.TemporaryDirectory(prefix='factory-check-') as check_scratch:
+                    env = dict(os.environ, GIT_INDEX_FILE=str(Path(check_scratch) / 'index'))
+                    _git(checkout, 'read-tree', 'HEAD', env=env)
+                    _git(checkout, 'add', '-A', env=env)
+                    actual_tree = _git(checkout, 'write-tree', env=env)
+            else:
+                actual_tree = _git(checkout, 'rev-parse', 'HEAD^{tree}')
+            if actual_tree != expected_head_tree:
+                raise ValueError(f'checkout head_tree {actual_tree} differs from expected {expected_head_tree}')
         with tempfile.TemporaryDirectory(dir=self.store.home) as scratch:
-            made = make_bundle(checkout, base, Path(scratch) / 'source.tar', recipe, repository, include_base,
+            made = make_bundle(checkout, resolved_base, Path(scratch) / 'source.tar', recipe, repository, include_base,
                                worktree, deps, extra_flags)
+            if expected_head_tree is not None and made['head_tree'] != expected_head_tree:
+                raise ValueError(f'bundled head_tree {made["head_tree"]} differs from expected {expected_head_tree}')
             artifact_id = f'lab-source:{made["sha256"][:32]}'
             self.store.put_artifact(task_id, artifact_id, Path(made['path']), MEDIA_TYPE, None)
         identity = dict(base_commit=made['base_commit'], head_tree=made['head_tree'], artifact_id=artifact_id)
@@ -588,6 +654,10 @@ class LabManager:
         from .extensions import task_hooks
         for hook, config in task_hooks('lab_draft', task):
             draft = hook(task, config, contract, draft)
+        pinned_base = ((contract.get('measurement') or {}).get('pinned_baseline')
+                       if isinstance(contract, dict) else None)
+        if isinstance(pinned_base, dict) and pinned_base.get('reuse_if_recorded', True):
+            draft.setdefault('constraints', {})['pinned_baseline'] = dict(pinned_base)
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
     # ---- releases ---------------------------------------------------------------------
@@ -704,7 +774,7 @@ class LabManager:
                 engine, retained = self._retained_engine(task_id, build_attempt_id, actor_node)
             profile = engine.get('profile') or contract_view(contract)['target']
             requires = None
-            if isinstance(profile, str) and profile in PROFILES:
+            if isinstance(profile, str) and 'cuda' in PROFILES.get(profile, {}):
                 requires = dict(profile=profile, cuda=PROFILES[profile]['cuda'], sm=PROFILES[profile]['sm'])
             layout = engine.get('oci_layout')
             try:
@@ -845,17 +915,36 @@ class LabManager:
         moved['seconds'] = round(_time.monotonic() - started, 3)
         return moved
 
-    def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None):
-        task = self.store.get_task(task_id)
+    def compose(self, task_id, lab_task, contract_id=None, node_id=None, release=None, *,
+                compiled_engine=None, actor_node=None):
         lab_task = parse_lab_task(lab_task)
+        if compiled_engine is not None:
+            if not isinstance(compiled_engine, dict) or set(compiled_engine) != {'build_attempt_id'}:
+                raise ValueError('compiled_engine must supply exactly one build_attempt_id')
+            return lab_compiled_delivery.compose(
+                self, task_id, lab_task, node_id, compiled_engine['build_attempt_id'], contract_id, release, actor_node)
+        task = self.store.get_task(task_id)
         contract, digest = self._contract(task, contract_id or (lab_task.get('contract') or {}).get('id'))
+        if 'arm' in lab_task:
+            attempts = lab_compiled_delivery.predecessor_attempts(self.store, task_id, node_id)
+            if len(attempts) != 1:
+                raise ValueError('Select exactly one compiled Builder attempt for this v2 Lab task')
+            return lab_compiled_delivery.compose(
+                self, task_id, lab_task, node_id, attempts[0], contract_id, release, actor_node)
         found = task_problems(lab_task, contract, digest)
         if found:
             raise ValueError('Invalid lab task: ' + '; '.join(found[:20]))
+        compiled_subjects = {name: attempt for name, subject in lab_task['subjects'].items()
+                             if (attempt := lab_compiled_delivery.subject_attempt(self.store, task_id, subject))}
+        if compiled_subjects:
+            attempt, compiled_task = lab_compiled_delivery.from_subjects(
+                self, task_id, lab_task, compiled_subjects, contract)
+            return lab_compiled_delivery.compose(
+                self, task_id, compiled_task, node_id, attempt, contract['contract_id'], release, actor_node)
         lab_task = json.loads(canonical(lab_task))
         from .node_contract import from_contract
         if (from_contract(contract) or {}).get('staged_release'):
-            self._verify_factory_stage(task_id, node_id, lab_task)
+            self._verify_factory_stage(task_id, node_id, lab_task, contract=contract)
         from .extensions import task_hooks
         for hook, config in task_hooks('lab_compose', task):
             hook(self.store, task, config, node_id, lab_task)
@@ -894,26 +983,62 @@ class LabManager:
         # Ordinary deliveries need a Factory run binding to distinguish identical
         # submissions. Explicit Spark plans already bind a target and attempt
         # through the operator grant, and native workers allowlist their extensions.
+        run_id = None
         if 'spark.agent-v1' not in lab_task.get('extensions', {}):
-            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': self._factory_run_id(task_id)}
+            run_id = self._factory_run_id(task_id)
+            lab_task.setdefault('extensions', {})[DELIVERY_ORIGIN] = {'run_id': run_id}
         package['package_id'] = 'labpkg-' + hashlib.sha256(canonical(package).encode()).hexdigest()[:32]
         artifact = self._record(task_id, 'lab-package:' + package['package_id'], (canonical(package) + '\n').encode())
         return dict(package_id=package['package_id'], artifact_id=artifact, contract=package['contract']['id'],
                     contract_sha256=digest, tests=[t['id'] for t in lab_task['tests']],
+                    **({'run_id': run_id} if run_id is not None else {}),
                     **({'release_digest': release} if release else {}),
                     subjects={name: s['verification'] for name, s in subjects.items()},
                     payloads={name: {k: s['payload'][k] for k in ('name', 'sha256', 'size', 'format')}
                               for name, s in subjects.items() if 'payload' in s})
 
-    def _verify_factory_stage(self, task_id, node_id, lab_task):
+    def _verify_factory_stage(self, task_id, node_id, lab_task, contract=None):
         from .node_check import accepted_stage
         from .taskgraph import plan_get
         node = next((item for item in plan_get(self.store, task_id)['nodes'] if item['node_id'] == node_id), None)
         if not node or node['kind'] != 'deliver':
             raise ValueError('Staged lab composition requires the contracted delivery node')
+        subjects = lab_task['subjects']
+        roles = contract_view(contract)['roles'] if contract else {}
+        candidate_arms = [arm_id for arm_id in lab_task['arms'] if roles.get(arm_id) in {'candidate', 'combined'}]
+        if not candidate_arms:
+            candidate_arms = list(lab_task['arms'])
+        candidate_subjects = [subjects[lab_task['arms'][arm_id]['subject']] for arm_id in candidate_arms]
+        all_arm_subjects = [subjects[arm['subject']] for arm in lab_task['arms'].values()]
+        if (candidate_subjects
+                and all(subj.get('kind') == 'source' for subj in candidate_subjects)
+                and not any(subj.get('kind') == 'container_image' for subj in all_arm_subjects)):
+            from .lab_build import COMMIT, MEDIA_TYPE, read_bundle
+            for arm_id, arm in lab_task['arms'].items():
+                subj_name = arm['subject']
+                subj = subjects[subj_name]
+                if subj.get('kind') != 'source':
+                    continue
+                identity = subj.get('identity') or {}
+                base_commit = identity.get('base_commit')
+                head_tree = identity.get('head_tree')
+                artifact_id = identity.get('artifact_id')
+                if not COMMIT.fullmatch(str(base_commit or '')) or not COMMIT.fullmatch(str(head_tree or '')):
+                    raise ValueError(f'subjects/{subj_name}/identity: source delivery requires 40-hex base_commit and head_tree')
+                if not isinstance(artifact_id, str) or not artifact_id:
+                    raise ValueError(f'subjects/{subj_name}/identity/artifact_id: source delivery requires a stored bundle artifact')
+                try:
+                    record = self.store._get('artifacts', task_id, artifact_id)
+                except NotFound:
+                    raise ValueError(f'subjects/{subj_name}/identity/artifact_id: no such stored artifact in this task') from None
+                if record.get('media_type') == MEDIA_TYPE:
+                    bundle = read_bundle(self.store.home / record['location'])
+                    if (bundle['source']['base_commit'] != base_commit
+                            or bundle['source']['head_tree'] != head_tree):
+                        raise ValueError(f'subjects/{subj_name}: stored source bundle differs from declared base_commit or head_tree')
+            return
         _, check = accepted_stage(self.store, task_id, node, 'factory_stage')
         sealed = (check.get('verifier') or {}).get('sealed_artifact')
-        subjects = lab_task['subjects']
         evidence = subjects.get('factory_stage') or {}
         if (not sealed or evidence.get('kind') != 'artifact' or evidence.get('transfer') != 'attach'
                 or evidence.get('identity', {}).get('artifact_id') != sealed):
@@ -925,10 +1050,11 @@ class LabManager:
                     or image['identity'].get('id') != stage.get('image_id')):
                 raise ValueError('The staged lab arms must use the checked container image and name its build attempt')
 
-    def _delivery_dispatch(self, task_id, node_id, engine):
+    def _delivery_dispatch(self, task_id, node_id, engine, *, actor_node=None):
         from .final_binding import frozen_binding, require_binding_current
 
-        if not node_id or node_id != os.environ.get('FACTORY_NODE_ID'):
+        caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
+        if not node_id or node_id != caller:
             if engine:
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
             raise ValueError('Only the delivery node that composed the package can await its report')
@@ -945,7 +1071,7 @@ class LabManager:
                 raise ScopeDenied('The sealed engine differs from the build accepted for delivery')
         return dict(node_id=node_id, dispatch=binding['digest'], final_digest=binding['final_digest'])
 
-    def send(self, task_id, package_id, idem_key, *, wait_for_report=False):
+    def send(self, task_id, package_id, idem_key, *, wait_for_report=False, actor_node=None):
         poll_deadline = time.monotonic() + 45  # The capsule API subprocess has a 49-second deadline.
         if not isinstance(idem_key, str) or not idem_key:
             raise ValueError('idem_key is required')
@@ -955,12 +1081,36 @@ class LabManager:
             package = json.loads(self.store.artifact_bytes(task_id, 'lab-package:' + package_id))
         except NotFound:
             raise ValueError('Unknown lab package; compose it first') from None
+        compiled = package.get('schema') == lab_compiled_delivery.PACKAGE
+        if not compiled and any(
+                lab_compiled_delivery.subject_attempt(self.store, task_id, subject)
+                or (subject.get('payload') or {}).get('media_type') == lab_compiled_delivery.ARCHIVE_MEDIA
+                for subject in package.get('subjects', {}).values()):
+            raise ValueError('A compiled engine requires factory.lab-package/2; compose this legacy package again')
+        if compiled and wait_for_report:
+            raise ValueError('Compiled-engine intake only supports custody acknowledgement on this receiver')
         wait_s = 0
         if wait_for_report:
             wait_s = float(os.environ.get('FACTORY_LAB_REPORT_WAIT_S', '5'))
             if not math.isfinite(wait_s) or wait_s < 0:
                 raise ValueError('FACTORY_LAB_REPORT_WAIT_S must be a finite nonnegative duration')
-        request_id = request_id_for(task_id, package_id, idem_key)
+        request_id = request_id_for(task_id, package_id, idem_key, run_id=package_run_id(package))
+        legacy_id = legacy_request_id_for(task_id, package_id, idem_key)
+        if not compiled and legacy_id != request_id:
+            try:
+                legacy_receipt = self.store._get('observations', task_id, f'{legacy_id}:request')
+            except NotFound:
+                legacy_receipt = None
+            if legacy_receipt is not None and legacy_receipt['kind'] == 'lab_request':
+                retained = legacy_receipt.get('values') or {}
+            else:
+                try:
+                    retained = json.loads(self.store.artifact_bytes(task_id, legacy_id + ':send-intent'))
+                except NotFound:
+                    retained = {}
+            if (retained.get('request_id') == legacy_id and retained.get('package_id') == package_id
+                    and retained.get('idem_key') == idem_key):
+                request_id = legacy_id
         # The remote message log and Factory store cannot commit in one transaction.
         # Serialize callers sharing this Factory home; the durable intent also survives a crash.
         lock_dir = self.store.home / 'lab-send-locks'
@@ -973,12 +1123,15 @@ class LabManager:
             else:
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            status = self._publish(task_id, request_id, package, idem_key, wait_for_report)
+            if compiled:
+                caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
+                return lab_compiled_delivery.send(self, task_id, request_id, package, idem_key, caller)
+            status = self._publish(task_id, request_id, package, idem_key, wait_for_report, actor_node=actor_node)
         if wait_for_report:
             self._wait_for_report(task_id, package, status, min(wait_s, max(0, poll_deadline - time.monotonic())))
         return status
 
-    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing):
+    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing, *, actor_node=None):
         node_id = package['origin'].get('node_id')
         task = self.store.get_task(task_id)
         graph_node = None
@@ -987,8 +1140,9 @@ class LabManager:
             graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), None)
         custody = (graph_node and custody_delivery(task, graph_node)
                    and not wait_for_report and self.route == 'mailbox' and direct_source_package(package))
+        caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
         if retained or custody:
-            if node_id and node_id != os.environ.get('FACTORY_NODE_ID'):
+            if node_id and node_id != caller:
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
             try:
                 authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
@@ -1014,30 +1168,49 @@ class LabManager:
             dispatch_precondition(self.store, task_id, node_id)
             check_package(expected, package, contract)
         report_required = wait_for_report or requires_lab_report(graph_node or {})
-        dispatch = self._delivery_dispatch(task_id, node_id, retained) if retained or report_required or custody else {}
+        dispatch = self._delivery_dispatch(task_id, node_id, retained, actor_node=actor_node) if retained or report_required or custody else {}
         if custody:
             return dispatch, dict(dispatch, custody=True)
         return dispatch, dispatch if report_required else {}
 
-    def _publish(self, task_id, request_id, package, idem_key, wait_for_report):
+    def _publish(self, task_id, request_id, package, idem_key, wait_for_report, *, actor_node=None):
         package_id = package['package_id']
+        package_sha256 = hashlib.sha256(canonical(package).encode()).hexdigest()
+        release_digest = (package.get('release') or {}).get('digest')
         try:
             existing = self.store.read(task_id, request_id + ':request')['values']
         except NotFound:
             existing = None
+        if existing is not None and (
+                existing.get('package_id') != package_id
+                or (existing.get('package_sha256') is not None and existing.get('package_sha256') != package_sha256)
+                or existing.get('release_digest') != release_digest):
+            raise ValueError('idem_key already bound to a different lab package')
+        intent_id = request_id + ':send-intent'
+        try:
+            previous_intent = json.loads(self.store.artifact_bytes(task_id, intent_id))
+        except NotFound:
+            previous_intent = None
+        if previous_intent is not None and (
+                previous_intent.get('package_id') != package_id
+                or (previous_intent.get('package_sha256') is not None
+                    and previous_intent.get('package_sha256') != package_sha256)
+                or previous_intent.get('release_digest', release_digest) != release_digest):
+            raise ValueError('idem_key already bound to a different lab package')
         run_id = package_run_id(package)
-        if existing is not None and existing.get('run_id') != run_id:
+        is_legacy = request_id == legacy_request_id_for(task_id, package_id, idem_key)
+        if (existing is not None and existing.get('run_id') != run_id
+                and not (is_legacy and existing.get('run_id') is None)):
             raise ScopeDenied('Lab package belongs to another Factory run than its send receipt')
         if existing is None and run_id is not None and run_id != self._factory_run_id(task_id):
             raise ScopeDenied('Lab package was sealed by another Factory run')
         engine = ((package.get('release') or {}).get('document') or {}).get('engine') or {}
         retained = engine if engine.get('build_attempt_id') else None
-        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing)
+        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing, actor_node=actor_node)
         if existing is not None and existing.get('delivery', {}) != delivery:
             raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
         may_publish = existing is None and dispatch is not None
         if may_publish:
-            intent_id = request_id + ':send-intent'
             if retained or delivery.get('custody'):
                 try:
                     self.store.read_artifact(task_id, 'lab-publication:' + request_id)
@@ -1054,12 +1227,29 @@ class LabManager:
             # resume an uncertain POST; other views may confirm an existing publication.
             mailbox_id = hashlib.sha256(str(self.mailbox.root).encode()).hexdigest()
             intent = dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
+                          package_sha256=package_sha256, release_digest=release_digest,
                           delivery=delivery, mailbox_sha256=mailbox_id)
             try:
                 self._record(task_id, intent_id, canonical(intent).encode())
             except ArtifactConflict:
                 previous = json.loads(self.store.artifact_bytes(task_id, intent_id))
-                if dict(previous, mailbox_sha256=mailbox_id) != intent:
+                # Normalize legacy send-intents (which may omit default empty delivery
+                # or mailbox_sha256, or carry a matching run_id) so an upgrade after
+                # committed remote publication reconciles cleanly without duplicating.
+                if (previous.get('package_id') != package_id
+                        or previous.get('package_sha256') not in (None, package_sha256)
+                        or previous.get('release_digest', release_digest) != release_digest):
+                    raise ValueError('idem_key already bound to a different lab package') from None
+                normalized_prev = dict(
+                    request_id=previous.get('request_id'),
+                    package_id=previous.get('package_id'),
+                    idem_key=previous.get('idem_key'),
+                    package_sha256=package_sha256,
+                    release_digest=release_digest,
+                    delivery=previous.get('delivery', {}),
+                    mailbox_sha256=mailbox_id,
+                )
+                if normalized_prev != intent or previous.get('run_id') not in (None, run_id):
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy') from None
                 may_publish = False
         if may_publish:
@@ -1093,7 +1283,7 @@ class LabManager:
                 if attached != expected:
                     raise ValueError(f'Payload {payload["name"]} changed after the package was sealed')
             if dispatch:
-                if self._delivery_dispatch(task_id, package['origin']['node_id'], retained) != dispatch:
+                if self._delivery_dispatch(task_id, package['origin']['node_id'], retained, actor_node=actor_node) != dispatch:
                     raise ScopeDenied('The delivery dispatch changed during transfer')
                 if retained or delivery.get('custody'):
                     authorization = dict(dispatch=dispatch, delivery=delivery)
@@ -1111,11 +1301,10 @@ class LabManager:
         if len(published) != 1 or published[0]['body'] != body or published[0]['files'] != files:
             raise MailboxError(f'{request_id}: published request differs from the sealed handoff')
         values = dict(request_id=request_id, package_id=package_id, idem_key=idem_key,
+                      package_sha256=package_sha256, release_digest=release_digest,
                       lab_task_id=lab_task['lab_task_id'], contract=package['contract']['id'])
         if run_id is not None:
             values['run_id'] = run_id
-        if package.get('release'):
-            values['release_digest'] = package['release']['digest']
         if delivery:
             values['delivery'] = delivery
         if existing is not None:
@@ -1137,6 +1326,8 @@ class LabManager:
         return status
 
     def status(self, task_id, request_id):
+        if compiled := lab_compiled_delivery.custody_status(self.store, task_id, request_id):
+            return compiled
         package = self._package_for(task_id, request_id)
         route = self._advance(request_id, package)
         return self._thread_status(self.mailbox.thread(request_id), route)
@@ -1255,12 +1446,23 @@ class LabManager:
         return dict(request_id=request_id, question=question, state='answered', answer=answer['body'],
                     files=files, evidence_id=observation['obs_id'])
 
-    def report(self, task_id, request_id):
+    def report(self, task_id, request_id, *, expected_node_id=None):
         thread = self.mailbox.thread(request_id)
         if thread.get('request_id') != request_id:
             raise MailboxError('Mailbox returned a thread for another request')
         published = request_published(thread)
         package = self._package_for(task_id, request_id, delivered=published)
+        if expected_node_id is not None:
+            origin_node_id = package.get('origin', {}).get('node_id')
+            delivery_node_id = None
+            try:
+                sent_obs = self.store.read(task_id, request_id + ':request')['values']
+                delivery_node_id = (sent_obs.get('delivery') or {}).get('node_id')
+            except NotFound:
+                pass
+            actual_node_id = delivery_node_id or origin_node_id
+            if actual_node_id != expected_node_id or (origin_node_id is not None and origin_node_id != expected_node_id):
+                raise ScopeDenied(f'Lab request belongs to delivery node {actual_node_id!r}, not {expected_node_id!r}')
         if published and self.route == 'queue' and thread['state'] not in TERMINAL:
             self._advance(request_id, package)
             thread = self.mailbox.thread(request_id)
@@ -1371,7 +1573,7 @@ def matches_custody_receipt(receipt, binding):
     request_id = values.get('request_id')
     expected = dict(node_id=binding['node_id'], dispatch=binding['digest'],
                     final_digest=binding['final_digest'], custody=True)
-    return (receipt['kind'] == 'lab_request' and isinstance(request_id, str) and bool(request_id)
+    return (receipt['kind'] in {'lab_request', 'lab_compiled_custody'} and isinstance(request_id, str) and bool(request_id)
             and receipt['obs_id'] == request_id + ':request' and values.get('delivery') == expected)
 
 
@@ -1387,7 +1589,7 @@ def custody_receipt(store, task, node, evidence_ids=None):
     require_binding_current(store, task_id, node_id, binding)
     cursor = 0
     while True:
-        page = store.query(task_id, kinds=['lab_request'], since=cursor)
+        page = store.query(task_id, kinds=['lab_request', 'lab_compiled_custody'], since=cursor)
         if not page['items']:
             return None
         cursor = page['cursor']
@@ -1421,8 +1623,17 @@ def latest_report_requests(store, task_id, bindings):
 def pending_reports(store, task_id, runnable):
     """Find runnable deliveries awaiting a report for their current frozen dispatch."""
     from .final_binding import frozen_binding
-    bindings = {node['node_id']: frozen_binding(store, task_id, node['node_id'])
-                for node in runnable if node.get('kind') == 'deliver'}
+    from .taskgraph import plan_get
+    task = store.get_task(task_id)
+    plan_nodes = {n['node_id']: n for n in plan_get(store, task_id)['nodes']}
+    bindings = {}
+    for item in runnable:
+        if item.get('kind') != 'deliver':
+            continue
+        node = plan_nodes.get(item['node_id'], item)
+        if custody_delivery(task, node) or not requires_lab_report(node):
+            continue
+        bindings[item['node_id']] = frozen_binding(store, task_id, item['node_id'])
     latest = latest_report_requests(store, task_id, bindings) if bindings else {}
     if not latest:
         return set()
@@ -1440,8 +1651,9 @@ def dispatch(store, task_id, operation, inputs):
         host = store
     manager = LabManager(host)
     if operation == 'source_bundle':
-        fields(inputs, {'checkout', 'base', 'recipe', 'repository', 'include_base', 'worktree', 'deps', 'extra_flags'},
-               {'checkout', 'base', 'recipe'})
+        fields(inputs, {'checkout', 'base', 'recipe', 'repository', 'include_base', 'worktree', 'deps', 'extra_flags',
+                        'receipt', 'expected_head_tree'},
+               {'checkout', 'base'})
         if host is not store:  # an agent: its checkouts must be in its workspace
             roots = [Path(v).expanduser().resolve() for v in (os.environ.get('FACTORY_WORKSPACE'),) if v]
             for path in [inputs['checkout'], *(d.get('checkout', '') for d in inputs.get('deps') or [])]:
@@ -1452,8 +1664,9 @@ def dispatch(store, task_id, operation, inputs):
         fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose'}, {'arm_subjects', 'subjects'})
         return manager.draft_task(task_id, **inputs)
     if operation == 'compose':
-        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release'}, {'lab_task'})
-        return manager.compose(task_id, **inputs)
+        fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release', 'compiled_engine'}, {'lab_task'})
+        actor_node = os.environ.get('FACTORY_NODE_ID', '') if host is not store else None
+        return manager.compose(task_id, **inputs, actor_node=actor_node)
     if operation == 'release':
         fields(inputs, {'source_artifact', 'pack_manifest', 'pack_files', 'pack_root', 'engine', 'launch', 'workload',
                         'regenerate', 'contract_id', 'shard_parts'}, set())
@@ -1490,11 +1703,15 @@ def dispatch(store, task_id, operation, inputs):
         return result
     if operation == 'send':
         fields(inputs, {'package_id', 'idem_key', 'wait_for_report'}, {'package_id', 'idem_key'})
-        return manager.send(task_id, **inputs)
-    if operation in {'status', 'report'}:
+        actor_node = os.environ.get('FACTORY_NODE_ID') if host is not store else None
+        return manager.send(task_id, **inputs, actor_node=actor_node)
+    if operation == 'status':
         fields(inputs, {'request_id'}, {'request_id'})
-        result = getattr(manager, operation)(task_id, **inputs)
-        if operation == 'report' and result['state'] == 'reported':
+        return manager.status(task_id, **inputs)
+    if operation == 'report':
+        fields(inputs, {'request_id', 'expected_node_id'}, {'request_id'})
+        result = manager.report(task_id, **inputs)
+        if result['state'] == 'reported':
             # The released Lab Manager capsule reconstructs this product exactly from Store.
             return {key: result[key] for key in ('request_id', 'state', 'evidence_id', 'report', 'valid', 'problems')}
         return result

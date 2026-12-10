@@ -101,6 +101,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     from jiuwenswarm.ccv2.agent_mcp import Catalog
     from jiuwenswarm.ccv2.ccv2 import CCError, Host, port
     from .cc_roles import release_kit
+    from .cc_selection import require_selected_runner
     from .final_binding import frozen_binding, require_binding_current
     from .scheduler_actions import require_running, selected_capsules
     from .store import Store
@@ -118,10 +119,16 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         bound = {cc: pin['release'] for cc, pin in (pins or {}).get('releases', {}).items()}
         final = None
         selected = selected_capsules(store, task_id, node_id, bound_releases=bound) if node_id else {}
+        for pin in selected.values():
+            registration = store.read(task_id, pin['registration'])['values']
+            require_selected_runner(store.home / 'ccstore', pin, registration)
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']
-    control = {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'}
+    deterministic_only = bool(final and 'ccs' in final and not (final.get('verifier') or {}).get('review', True))
+    control = ({'factory.evidence', 'factory.node_check', 'factory.node_verifier'}
+               if deterministic_only else
+               {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'})
     host = Host(store_dir)
     releases = dict(bound)
     for root in roots:
@@ -148,6 +155,14 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         }
 
     class ActorHost(Host):
+        def consumer_scope(self, release):
+            if node_id and not scheduler:
+                for cc, pin in selected.items():
+                    if pin['release'] == release and pin.get('registration') and bound.get(cc) == release:
+                        return dict(task_id=task_id, node_id=node_id, cc=cc, binding=pins['digest'],
+                                    registration=pin['registration'])
+            return None
+
         def describe(self, release):
             declared = super().describe(release)
             kit = kits[release]

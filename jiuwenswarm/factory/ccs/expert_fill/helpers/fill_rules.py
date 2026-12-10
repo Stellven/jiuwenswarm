@@ -97,15 +97,31 @@ def gate_default(code):
     """('off'|'on'|None, evidence) for the LLAMA_EXPERT_FILL gate in the added code."""
     on, off = [], []
     lit = re.escape(f'"{GATE}"')
-    # helper(name, default, ...): the default argument
-    for m in re.finditer(rf"\b\w+\s*\(\s*{lit}\s*,\s*([^,\)]+)", code):
-        d = m.group(1).strip().strip('"')
-        (off if d in ("0", "0L", "0u", "false", "") else on).append(m.group(0))
+    # The fallback of an environment parser is distinct from the expected value of a comparison.
+    for m in re.finditer(rf"\b(?:env_long|env_uint|env_number|env_flag)\s*\(\s*{lit}\s*,\s*"
+                         r"(0[lLuU]*|1[lLuU]*|false|true)\s*[,)]", code):
+        (off if m.group(1).lower().rstrip("lu") in ("0", "false") else on).append(m.group(0))
+
+    # Require the comparator's definition to prove that an absent variable compares false.
+    for m in re.finditer(
+            r"\bbool\s+(\w+)\s*\(\s*const\s+char\s*\*\s*(\w+)\s*,\s*const\s+char\s*\*\s*(\w+)\s*\)\s*\{"
+            r"\s*const\s+char\s*\*\s*(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*\2\s*\)\s*;"
+            r"\s*return\s+\4\s*&&\s*(?:std::)?strcmp\s*\(\s*\4\s*,\s*\3\s*\)\s*==\s*0\s*;\s*\}", code):
+        call = rf"\b{re.escape(m.group(1))}\s*\(\s*{lit}\s*,\s*\"1\"\s*\)"
+        guard = rf"if\s*\(\s*!\s*{call}\s*\)\s*\{{?\s*return\s+(?:nullptr|false|0)\s*;"
+        guarded_init = (rf"if\s*\(\s*{call}\s*\)\s*\{{(?:[^{{}}]|\{{[^{{}}]*\}})*\}}"
+                        r"\s*(?:#endif[^\n]*\n\s*)?return\s+(?:nullptr|false|0)\s*;")
+        off += [hit.group(0) for hit in re.finditer(rf"{guard}|{guarded_init}", code)]
     # const char * X = getenv("LLAMA_EXPERT_FILL") and how X's absence is read
     for m in re.finditer(rf"(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*{lit}\s*\)", code):
         x = re.escape(m.group(1))
+        absent = rf"(?:!\s*{x}\b|\b{x}\s*==\s*(?:nullptr|NULL|0)\b)"
+        reject = (rf"if\s*\(\s*{absent}(?:\s*\|\|[^\n;{{]+)?\s*\)\s*\{{?\s*"
+                  r"return\s+(?:nullptr|false|0)\s*;")
+        off += [n.group(0) for n in re.finditer(reject, code)]
+        other = re.sub(reject, "", code)
         for p in (rf"!\s*{x}\s*\|\|", rf"\b{x}\s*==\s*(?:nullptr|NULL|0)\s*\|\|", rf"\b{x}\s*\?[^:;]*:\s*(?:true|1)\b"):
-            on += [n.group(0) for n in re.finditer(p, code)]
+            on += [n.group(0) for n in re.finditer(p, other)]
         for p in (rf"\b{x}\s*&&", rf"\b{x}\s*!=\s*(?:nullptr|NULL|0)\s*&&", rf"\b{x}\s*\?[^:;]*:\s*(?:false|0)\b",
                   rf"if\s*\(\s*{x}\s*\)", rf"if\s*\(\s*!\s*{x}\s*\)\s*(?:\{{\s*)?return\b"):
             off += [n.group(0) for n in re.finditer(p, code)]
@@ -184,7 +200,20 @@ def cache_query_problems(patch_files):
     return problems
 
 
-def fill_checks(patch_files, stage=STAGE):
+def default_on_opt_out(code):
+    """Recognize an absent value enabling fill and an exact "0" disabling it."""
+    for read in re.finditer(rf'\b(\w+)\s*=\s*(?:std::)?getenv\s*\(\s*"{GATE}"\s*\)\s*;', code):
+        value = re.escape(read[1])
+        absent = rf"(?:!\s*{value}\b|{value}\s*==\s*nullptr)"
+        compare = rf'(?:std::)?strcmp\s*\(\s*{value}\s*,\s*"0"\s*\)\s*!=\s*0'
+        match = re.match(rf"\s*(?:(?:static\s+)?(?:const\s+)?bool\s+\w+\s*=|return)\s*"
+                         rf"{absent}\s*\|\|\s*{compare}\s*;", code[read.end():])
+        if match:
+            return match[0].strip()
+    return None
+
+
+def fill_checks(patch_files, stage=STAGE, *, activation_policy="default_off"):
     out = []
     paths = sorted({p for fp in patch_files for p in (fp["old"], fp["new"]) if p})
     outside = [p for p in paths if p not in ALLOWED]
@@ -202,12 +231,17 @@ def fill_checks(patch_files, stage=STAGE):
     out.append(check("gate_env", "pass" if f'"{GATE}"' in allcode else "fail",
                      f'reads "{GATE}"' if f'"{GATE}"' in allcode else f'the change never reads "{GATE}": no off switch',
                      stage))
-    state, evidence = gate_default(allcode)
-    out.append(check("gate_default_off", {"off": "pass", "on": "fail", None: "inconclusive"}[state],
-                     {"off": f"unset reads as off: {evidence}",
-                      "on": f"unset (or absent) {GATE} turns the fill on: {evidence}",
-                      None: f"no recognized {GATE} parse; runtime acceptance (no marker without the gate) decides"}[state],
-                     stage))
+    if activation_policy == "default_on":
+        opt_out = default_on_opt_out(allcode)
+        out.append(check("gate_default_on", "pass" if opt_out else "fail",
+                         opt_out or f'expected unset {GATE} to enable fill and literal "0" to disable it', stage))
+    else:
+        state, evidence = gate_default(allcode)
+        out.append(check("gate_default_off", {"off": "pass", "on": "fail", None: "inconclusive"}[state],
+                         {"off": f"unset reads as off: {evidence}",
+                          "on": f"unset (or absent) {GATE} turns the fill on: {evidence}",
+                          None: f"no recognized {GATE} parse; runtime acceptance (no marker without the gate) decides"}[state],
+                         stage))
 
     after = sorted({m.group(0) for m in MATMUL_NAME.finditer(allcode)})
     eval_hook = bool(EVAL_HOOK.search(allcode))

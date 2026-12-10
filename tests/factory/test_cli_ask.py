@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from jiuwenswarm.factory.cli import ask_task
 
 
@@ -29,6 +31,47 @@ def test_ask_overrides_and_dry_run_writes_nothing(tmp_path):
 
 
 def test_ask_rejects_empty_instruction(tmp_path):
-    import pytest
     with pytest.raises(ValueError):
         ask_task(args(instruction='   '), tmp_path)
+
+
+@pytest.mark.parametrize(('argv', 'profile'), [
+    (['auth-status'], '.jiuwenswarm-factory'),
+    (['--home', '~/status-profile', 'auth-status'], 'status-profile'),
+    (['login', '--home', '~/login-profile'], 'login-profile'),
+])
+def test_auth_uses_factory_home(argv, profile, tmp_path, monkeypatch, capsys):
+    from jiuwenswarm.factory import cli
+    from jiuwenswarm.server.runtime.codex_subscription.service import AppServerTransport
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('JIUWENSWARM_DATA_DIR', str(tmp_path / 'global-profile'))
+    monkeypatch.delenv('FACTORY_HOME', raising=False)
+    monkeypatch.delenv('JIUWENSWARM_M1_PROFILE', raising=False)
+    account_root = tmp_path / profile / 'agent-data' / 'subscription'
+    requests = []
+
+    async def start(transport):
+        assert transport.root == account_root
+
+    async def request(transport, method, params):
+        assert transport.home == account_root / 'codex-home'
+        requests.append(method)
+        if method == 'account/login/start':
+            return dict(type='chatgpt', authUrl='https://auth.openai.com/fixture', loginId='fixture')
+        transport.listeners.copy().pop()('account/login/completed', {'loginId': 'fixture', 'success': True})
+        return dict(account=dict(type='chatgpt', planType='fixture'))
+
+    async def close(transport):
+        requests.append('close')
+
+    async def sleep(_):
+        pass
+
+    monkeypatch.setattr(AppServerTransport, 'start', start)
+    monkeypatch.setattr(AppServerTransport, 'request', request)
+    monkeypatch.setattr(AppServerTransport, 'close', close)
+    monkeypatch.setattr(cli.asyncio, 'sleep', sleep)
+    cli.main(argv)
+    assert requests == (['account/login/start'] if 'login' in argv else []) + ['account/read', 'close']
+    assert '"state": "ready"' in capsys.readouterr().out

@@ -8,6 +8,7 @@ import pytest
 from deploy.lab_agent import spark_command_adapter as adapter
 from jiuwenswarm.factory import lab_build, lab_source_models, release
 from jiuwenswarm.factory.contract_v2 import schema_errors
+from jiuwenswarm.factory.lab_manager import report_problems
 
 
 @pytest.fixture
@@ -80,6 +81,63 @@ def test_disappearing_model_reports_configuration_failure_without_running_checks
     assert schema_errors(dict(report, schema="factory.lab-report/1", request_id="request", package_id="package",
                               lab_task_id="task", contract={"id": "contract", "sha256": "a" * 64},
                               lab={"name": "lab", "kind": "command"}, files=[]), "lab-report-1.schema.json") == []
+
+
+def test_p99_tail_latency_and_bit_exact_parity_honest_null_and_real_p99(tmp_path, monkeypatch):
+    """Issue #173: spark_command_adapter computes real nearest-rank P99 and leaves uncollected parity honestly null."""
+    for key in ("FACTORY_LAB_MIMO_MODEL", "FACTORY_LAB_MODELS_MANIFEST", "FACTORY_LAB_RELEASE",
+                "FACTORY_LAB_PROFILE", "FACTORY_LAB_RECIPES"):
+        monkeypatch.delenv(key, raising=False)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setenv("FACTORY_LAB_MIMO_MODEL", str(model))
+
+    document = {
+        "contract": {"document": {"target": {"profile": "cpu-local"}}},
+        "lab_task": {
+            "arms": {"candidate": {"subject": "mimo"}},
+            "tests": [
+                {"id": "smoke", "arms": ["candidate"], "check": "smoke"},
+                {
+                    "id": "roofline",
+                    "arms": ["candidate"],
+                    "measure": ["p99_tail_latency_ms", "bit_exact_parity"],
+                },
+            ],
+        },
+    }
+    pkg_path = tmp_path / "package.json"
+    pkg_path.write_text(json.dumps(document))
+    payloads = tmp_path / "payloads.json"
+    payloads.write_text("{}")
+    output = tmp_path / "out"
+
+    monkeypatch.setattr(sys, "argv", [str(adapter.__file__), str(pkg_path), str(output), str(payloads)])
+    monkeypatch.setattr(adapter, "gpu_telemetry", lambda: {})
+    monkeypatch.setattr(
+        adapter,
+        "run_local_llama_server",
+        lambda *_a, **_kw: {
+            "decode_tokens_per_second": [120.0, 122.0],
+            "prefill_tokens_per_second": [900.0, 910.0],
+            "ttft_ms": [12.0, 14.0, 15.0, 16.0, 22.0],
+            "ttft_sources": ["server_timings.prompt_ms"] * 5,
+            "completions": [{"content": "ok"}],
+        },
+    )
+    assert adapter.main() == 0
+    measurement = json.loads((output / "files/measurement-record.json").read_text())
+    by_metric = {row["original_metric"]: row for row in measurement["measurements"]}
+
+    assert by_metric["p99_tail_latency_ms"]["measurement_status"] == "measured"
+    assert by_metric["p99_tail_latency_ms"]["aggregation"] == "p99"
+    assert by_metric["p99_tail_latency_ms"]["unified_metric"] == "p99_tail_latency"
+    assert by_metric["p99_tail_latency_ms"]["value"] == 22.0
+
+    # bit_exact_parity was not emitted in live_data -> MUST remain honestly missing & null (never 0)
+    assert by_metric["bit_exact_parity"]["measurement_status"] == "missing"
+    assert by_metric["bit_exact_parity"]["value"] is None
+    assert by_metric["bit_exact_parity"]["unified_metric"] == "bit_exact_parity"
 
 
 @pytest.mark.parametrize("route", ["ifbench", "oci", "default"])
@@ -195,6 +253,37 @@ def test_native_runtime_uses_resolved_model_and_preserves_inherited_libraries(so
         assert launch.call_args.kwargs["extra"] == model.launch_args
         assert launch.call_args.kwargs["env"]["LD_LIBRARY_PATH"] == f"{tmp_path}:/runtime/lib:/inherited/lib"
         assert "LLAMA_ARG_HF_REPO" not in launch.call_args.kwargs["env"]
+
+
+def test_native_smoke_with_missing_measurement_returns_a_valid_partial_report(source_package, tmp_path, monkeypatch):
+    document, package_path = source_package
+    contract = {"id": "contract", "sha256": "a" * 64}
+    document["contract"].update(contract)
+    document["package_id"] = "package"
+    document["lab_task"]["lab_task_id"] = "task"
+    head_tree = "a" * 40
+    document["subjects"]["mimo"]["payload"]["head_tree"] = head_tree
+    package_path.write_text(json.dumps(document))
+
+    model = tmp_path / "mimo.gguf"
+    model.write_bytes(b"GGUF")
+    monkeypatch.setenv("FACTORY_LAB_MIMO_MODEL", str(model))
+    monkeypatch.setattr(lab_build, "assemble", Mock(return_value={
+        "app": str(tmp_path), "head_tree": head_tree, "executable_sha256": "c" * 64, "warm": False,
+    }))
+    monkeypatch.setattr(adapter, "run_local_llama_server", Mock(return_value={
+        "completions": [{"content": "answer"}], "decode_tokens_per_second": [],
+    }))
+
+    report, _, measurement = _run(source_package, tmp_path, monkeypatch)
+    assert report["outcome"] == measurement["run_context"]["outcome"] == "partial"
+    assert report["checks"][0]["verdict"] == "pass"
+    assert report["not_run"] == [{"test_id": "measure", "reason": "No samples captured for decode_tokens_per_second"}]
+    assert "decode=unavailable" in report["summary"]
+    assert "partially completed" in report["summary"]
+    report.update(schema="factory.lab-report/1", request_id="request", package_id="package",
+                  lab_task_id="task", contract=contract, lab={"name": "lab", "kind": "command"}, files=[])
+    assert report_problems(report, document) == []
 
 
 @pytest.fixture

@@ -218,7 +218,7 @@ def test_native_workbench_uses_the_bound_parallel_worktree(owned, tmp_path, monk
     assert git(root, 'rev-parse', 'HEAD') == git(right, 'rev-parse', 'HEAD') == head
     from jiuwenswarm.factory.builder import Builder
     builder = Builder(store)
-    monkeypatch.setattr(builder.jobs, 'submit', lambda task_id, kind, request, *args: request)
+    monkeypatch.setattr(builder.jobs, 'submit', lambda task_id, kind, request, *args: dict(request, attempt_id='att-fixture', state='queued'))
     revision = dict(path=str(left), commit=committed['outputs']['result']['commit'])
     build = dict(target='spark-gb10', build_target='llama-server', tag='factory/llamacpp:fixture',
                  source=revision, dependency=revision)

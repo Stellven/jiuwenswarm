@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.4",
+      "from_release": "28f15aa7e537f95227095ef640d8b8118ef8a2b962f04120d26ebfe1569bbf8d",
+      "from_commit": "577d42e6f3e87fb1779825dba879c9bdfbc68867",
+      "to_version": "1.0.5",
+      "to_release": "993fbe639325543b06a68dc6d4770ae68ead634f5624e546acbac8aa7d232955",
+      "changed_files": [
+        "cc.yaml",
+        "components/quantized_matmul_kernel/component.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Apply the pinned activation policy consistently in the component rules used by the checker."
+    }
+  ]
+}

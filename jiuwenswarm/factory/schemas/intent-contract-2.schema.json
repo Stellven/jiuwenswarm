@@ -41,10 +41,19 @@
                 "additionalProperties": true,
                 "required": ["part"],
                 "properties": {
-                  "part": {"type": "string", "minLength": 1},
-                  "form_added": {"type": "string"},
-                  "optional": {"type": "boolean"},
-                  "required": {"type": "boolean"}
+                  "part": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "form_added": {
+                    "type": "string"
+                  },
+                  "optional": {
+                    "type": "boolean"
+                  },
+                  "required": {
+                    "type": "boolean"
+                  }
                 }
               }
             },
@@ -119,10 +128,20 @@
             "additionalProperties": true,
             "required": ["node_type", "role"],
             "properties": {
-              "node_type": {"type": "string", "minLength": 1},
-              "role": {"type": "string", "minLength": 1},
-              "optional": {"type": "boolean"},
-              "required": {"type": "boolean"}
+              "node_type": {
+                "type": "string",
+                "minLength": 1
+              },
+              "role": {
+                "type": "string",
+                "minLength": 1
+              },
+              "optional": {
+                "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
+              }
             }
           }
         }
@@ -196,6 +215,30 @@
               "kind": {"type": "string", "minLength": 1},
               "polarity": {"enum": ["lower_is_better", "higher_is_better", "none"]},
               "unit": {"type": "string"}
+            }
+          }
+        },
+        "pinned_baseline": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "baseline_id": {
+              "type": "string"
+            },
+            "reuse_if_recorded": {
+              "type": "boolean"
+            },
+            "short_ttft_s": {
+              "type": "number"
+            },
+            "short_decode_tok_s": {
+              "type": "number"
+            },
+            "sustained_ttft_s": {
+              "type": "number"
+            },
+            "sustained_decode_tok_s": {
+              "type": "number"
             }
           }
         }

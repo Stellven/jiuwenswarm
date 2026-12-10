@@ -90,7 +90,7 @@ def _set(path, value):
     (_set(['ccs', 0, 'checker', 'tools', 0, 'inputs', 'tolerance'], 9), 'outside the allowed'),
     (lambda f: f['ccs'][0]['checker']['tools'][0]['inputs'].pop('tolerance'), 'tolerance is not filled'),
     (_set(['ccs', 0, 'checker', 'tools', 0, 'inputs', 'skip_slow_checks'], True), 'only through a slot'),
-    (_set(['verifier', 'review'], False), 'requires node verifier review'),
+    (_set(['verifier', 'review'], False), 'must stay on'),
     (_set(['ccs', 0, 'checker', 'tools', 0, 'stage'], 'fixture'), 'stage must remain at least native CC execution'),
     (_set(['node_limits', 'turns'], 40), 'exceeds the ceiling'),
     (lambda f: f['node_limits'].pop('build_attempts'), 'a ceiling stays'),
@@ -165,6 +165,58 @@ def test_a_preliminary_node_waits_for_the_scheduler(planned):
     brief = scheduler.finalize_brief(planned, 'pf', 'integrate')
     assert brief['preliminary']['stage'] == 'preliminary' and brief['draft_final']['stage'] == 'final'
     assert set(brief['capsules']) <= {CC, 'factory.node_check'} and CC in brief['capsules']
+
+
+def test_restricted_actor_release_needs_a_separately_runnable_checker(store, tmp_path, contract_capsules):
+    import json
+    import shutil
+    import yaml
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import cc_selection, scheduler_actions
+
+    actor = 'test.pack_thing'
+    image = 'sha256:' + 'a' * 64
+    nodes = preliminary_nodes()
+    nodes['nodes'][0]['work']['eligible_ccs'].append(actor)
+    store.create_task(dict(task_id='checker', objective='Check the selected actor',
+                           contract_id=write_contract(tmp_path, nodes), constraints={}))
+    seed_plan(store, store.get_task('checker'))
+    store.advance_decision('checker', 0, {'hypothesis': 'Run the selected capsule with an independent check'})
+    bundle = tmp_path / 'patched'
+    shutil.copytree(contract_capsules / 'thing', bundle)
+    path = bundle / 'cc.yaml'
+    declaration = yaml.safe_load(path.read_text())
+    declaration.update(id=actor, version='1.0.1')
+    declaration['capabilities']['run'] = dict(does='Produce the candidate', changes=['process.exec'])
+    path.write_text(yaml.safe_dump(declaration))
+    roles = json.loads((bundle / 'roles.json').read_text())
+    roles['capabilities']['run'] = {'kind': 'tool', 'for': 'actor'}
+    (bundle / 'roles.json').write_text(json.dumps(roles))
+    host = Host(store.home / 'ccstore')
+    release = host.prepare(bundle, native_runner=('run', image))
+    pin = dict(cc=actor, release=release, version='1.0.1', capabilities=['run'], folder=str(host.release(release)[1]))
+    registration = scheduler.host_record(store, 'checker', cc_selection.KIND,
+        dict(pin, qualification={'native_runner_image': image}), **cc_selection.PROVENANCE, limitations='Test selection')
+    scheduler.host_record(store, 'checker', scheduler_actions.CC_RESOLVED_KIND,
+        dict(node_id='integrate', request_id='fixture-request', selected=dict(pin, registration=registration['obs_id'])),
+        by='scheduler', module='scheduler_actions', limitations='Test resolution')
+
+    final = good_final(nodes['nodes'][0])
+    tools = [dict(tool=actor + '.verify', outputs=['change'], stage='native CC execution')]
+    final['ccs'].append(dict(cc=actor, outputs=['change'], checker={'tools': tools}))
+    final['work']['capability'] = actor + '.run'
+    brief = scheduler.finalize_brief(store, 'checker', 'integrate')
+    assert brief['capsules'][actor]['checker_tools_by_output']['change'] == []
+    assert brief['capsules'][CC]['checker_tools_by_output']['change']
+    rehearsal = scheduler.preview_proposal(store, 'checker', 'integrate', final, 'Exercise the native release')
+    refused = scheduler.finalize(store, 'checker', 'integrate', final, 'Use the checker on the actor release')
+    assert not rehearsal['validated'] and not refused['admitted']
+    for result in (rehearsal, refused):
+        assert any('Checker verify cannot run on pinned release ' + release in p for p in result['problems'])
+    assert not scheduler.recorded_finals(store, 'checker')
+    tools.clear()
+    admitted = scheduler.finalize(store, 'checker', 'integrate', final, 'Use the independent checker capsule')
+    assert admitted['admitted'], admitted
 
 
 def test_refused_then_admitted(planned):

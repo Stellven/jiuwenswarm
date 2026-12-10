@@ -53,6 +53,13 @@ export function ThreeLoopFlywheelCanvas({
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
   const rsiAutonomy = snapshot?.kpi.rsi.autonomy_level ?? 'A0';
   const diagKey = selectedPoint?.rsi_driver?.diagnosis_key ?? null;
+  const primaryHandoff = (selectedLineage?.rsi_handoffs?.[0] ?? null) as Record<string, unknown> | null;
+  const handoffState = primaryHandoff?.state ? String(primaryHandoff.state) : null;
+  const handoffReason = primaryHandoff?.reason ? String(primaryHandoff.reason) : null;
+  const primaryDiag = (selectedLineage?.diagnoses?.[0] ?? null) as Record<string, unknown> | null;
+  const diagSummary = primaryDiag?.summary ? String(primaryDiag.summary) : selectedPoint?.rsi_driver?.summary ?? null;
+  const activeFactoryRuns = snapshot?.kpi.factory.active_schedulers ?? 0;
+  const isGateHeld = s === 5 && Boolean(handoffState && ['needs_evidence', 'observed', 'rejected', 'waiting_report'].includes(handoffState));
 
   const stepCaption = (() => {
     switch (s) {
@@ -71,11 +78,15 @@ export function ThreeLoopFlywheelCanvas({
             ? `Lab Agent certified ${genLabel} at ${compositePct.toFixed(1)}% of Roofline (swap=0) — benchmark updated.`
             : `Lab Agent executing isolated hardware verification on Spark GB10.`;
       case 5:
-        return `Air-gapped RSI Observer (network_mode: none) reconciling sealed report receipts.`;
+        return handoffState
+          ? `RSI Observer reconciled receipt → ${handoffState}${handoffReason ? `: ${handoffReason}` : '.'}`
+          : `Air-gapped RSI Observer (network_mode: none) reconciling sealed report receipts.`;
       case 6:
-        return diagKey
-          ? `RSI Orchestrator anchored diagnosis ${diagKey} to verified report evidence (${rsiMode} mode).`
-          : `RSI Orchestrator (${rsiAutonomy} · ${rsiMode}) monitoring Lab diagnosis inbox & opening gates.`;
+        return diagSummary
+          ? `RSI Orchestrator (${rsiMode}): ${diagSummary}`
+          : diagKey
+            ? `RSI Orchestrator anchored diagnosis ${diagKey} to verified report evidence (${rsiMode} mode).`
+            : `RSI Orchestrator (${rsiAutonomy} · ${rsiMode}) monitoring Lab diagnosis inbox & opening gates.`;
       case 7:
       default:
         return `RSI Iterator private screening (rsidemo.slice) & future A2–A4 writeback contract.`;
@@ -99,16 +110,42 @@ export function ThreeLoopFlywheelCanvas({
               {stepCaption}
             </div>
           </div>
-          <span
-            className="ck-pill"
-            style={{
-              background: 'rgba(16,185,129,0.18)',
-              color: '#6ee7b7',
-              borderColor: 'rgba(52,211,153,0.4)',
-            }}
-          >
-            ● Step {s + 1} of 8
-          </span>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+            {activeFactoryRuns > 0 && (
+              <button
+                type="button"
+                className="ck-pill"
+                style={{
+                  background: 'rgba(37,99,235,0.22)',
+                  color: '#93c5fd',
+                  borderColor: 'rgba(96,165,250,0.45)',
+                  cursor: 'pointer',
+                }}
+                onClick={() => onNavigate('factory', 'scheduler')}
+                title="View currently active Factory runs on Bluezone"
+              >
+                ● {activeFactoryRuns} Live Runs
+              </button>
+            )}
+            <span
+              className="ck-pill"
+              style={
+                isGateHeld
+                  ? {
+                      background: 'rgba(245,158,11,0.2)',
+                      color: '#fcd34d',
+                      borderColor: 'rgba(251,191,36,0.45)',
+                    }
+                  : {
+                      background: 'rgba(16,185,129,0.18)',
+                      color: '#6ee7b7',
+                      borderColor: 'rgba(52,211,153,0.4)',
+                    }
+              }
+            >
+              ● Step {s + 1}/8{isGateHeld && handoffState ? ` · ${handoffState}` : ''}
+            </span>
+          </div>
         </div>
 
         <svg viewBox="0 0 820 336" width="100%" style={{ maxHeight: 372 }} xmlns="http://www.w3.org/2000/svg">
@@ -137,7 +174,7 @@ export function ThreeLoopFlywheelCanvas({
           <ellipse cx="410" cy="166" rx="254" ry="124" fill="none" stroke="rgba(148,163,184,0.14)" strokeWidth="1.5" />
           <circle className="ck-spin-ring" cx="410" cy="166" r="74" fill="none" stroke="url(#ck-ring-g)" strokeWidth="1.4" opacity="0.35" />
 
-          {/* Directional Signal Arcs (Arc 4 dashed when A2-A4 writeback is planned_slot) */}
+          {/* Directional Signal Arcs */}
           <use
             href="#ck-path-1"
             fill="none"
@@ -170,7 +207,6 @@ export function ThreeLoopFlywheelCanvas({
             fill="none"
             stroke="#c084fc"
             strokeWidth={activeArc === 4 ? 3.8 : 2}
-            strokeDasharray="6,4"
             opacity={activeArc === 4 ? 1 : 0.3}
             className={activeArc === 4 ? 'ck-arc-flow' : undefined}
             markerEnd="url(#ck-m-p)"
@@ -254,7 +290,7 @@ export function ThreeLoopFlywheelCanvas({
             </text>
           </g>
           <g opacity={activeArc === 4 ? 1 : 0.6}>
-            <rect x="52" y="208" width="204" height="23" rx="11.5" fill="#3b0764" stroke="#c084fc" strokeDasharray="4,2" strokeWidth={activeArc === 4 ? 1.8 : 1} />
+            <rect x="52" y="208" width="204" height="23" rx="11.5" fill="#3b0764" stroke="#c084fc" strokeWidth={activeArc === 4 ? 1.8 : 1} />
             <text x="154" y="223" textAnchor="middle" fill="#f3e8ff" fontSize="9.6" fontWeight="750">
               ④ Approved Fix → Next Round
             </text>

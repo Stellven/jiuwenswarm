@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 from typing import Any, Iterable, Sequence
 
 DEFAULT_GLOBS: tuple[str, ...] = (
@@ -225,6 +226,33 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     )
 
 
+def snapshot_diff(checkout, *, base=None, read_only=True):
+    """Capture the canonical patch using a private index and, by default, private objects."""
+    def git(*args, env=None):
+        done = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout), *args],
+            capture_output=True, env=env, check=False,
+        )
+        if done.returncode:
+            detail = done.stderr.decode(errors="replace").strip()[:300]
+            raise ValueError(f"git {args[0]} failed: {detail}")
+        return done.stdout
+
+    with tempfile.TemporaryDirectory(prefix="factory-scratch-") as scratch:
+        root = Path(scratch)
+        env = dict(os.environ, GIT_INDEX_FILE=str(root / "index"))
+        if read_only:
+            objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+            alternates = root / "objects/info/alternates"
+            alternates.parent.mkdir(parents=True)
+            alternates.write_bytes(objects)
+            env["GIT_OBJECT_DIRECTORY"] = str(root / "objects")
+        git("read-tree", "HEAD", env=env)
+        git("add", "-A", env=env)
+        tree = git("write-tree", env=env).decode("ascii").strip()
+        return git("diff", "--binary", "--full-index", "--no-renames", base or "HEAD", tree, env=env)
+
+
 def _strip_c_comments_and_strings(text: str) -> str:
     """Remove C/C++/CUDA comments, string literals, and char literals for brace balance."""
     out: list[str] = []
@@ -342,14 +370,6 @@ def local_patch_check(
     else:
         base = head
 
-    # Tracked changes between base and working tree (captures committed + staged + unstaged).
-    diff_proc = _git(root, "diff", "--no-ext-diff", "--binary", base)
-    if diff_proc.returncode != 0:
-        issues.append(f"git diff failed: {diff_proc.stderr.decode('utf-8', errors='replace').strip()}")
-        tracked_diff_bytes = b""
-    else:
-        tracked_diff_bytes = diff_proc.stdout
-
     names_proc = _git(root, "diff", "--name-only", "-z", base)
     tracked_paths: list[str] = []
     if names_proc.returncode == 0 and names_proc.stdout:
@@ -370,17 +390,11 @@ def local_patch_check(
 
     paths = sorted(set(tracked_paths) | set(untracked_paths))
 
-    hasher = hashlib.sha256()
-    hasher.update(tracked_diff_bytes)
-    for rel in sorted(set(untracked_paths)):
-        fpath = root / rel
-        hasher.update(f"\n--- /dev/null\n+++ b/{rel}\n".encode("utf-8"))
-        if fpath.is_file() and not fpath.is_symlink() and _is_contained(root, fpath):
-            try:
-                hasher.update(fpath.read_bytes())
-            except OSError:
-                pass
-    diff_sha256 = hasher.hexdigest()
+    try:
+        diff_sha256 = hashlib.sha256(snapshot_diff(root, base=base)).hexdigest()
+    except (OSError, ValueError) as exc:
+        issues.append(f"cannot capture canonical patch: {exc}")
+        diff_sha256 = ""
 
     if not paths:
         issues.append(f"no changed or untracked files relative to base_commit {base[:12]}")

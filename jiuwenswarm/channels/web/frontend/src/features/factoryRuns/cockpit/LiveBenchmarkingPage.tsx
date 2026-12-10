@@ -8,27 +8,45 @@ import type {
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
+  ROOFLINE_DERIVATIONS,
   computeBenchmarkChartGeometry,
+  formatRooflineSubstitution,
   rooflineYForPct,
   type CockpitArtifactKind,
 } from './cockpitModel';
+import {
+  REPO_FACTORY_ROOFLINE_SPEC,
+  REPO_FACTORY_ROOFLINE_TOK_S,
+  computeRepoFactoryBenchmark,
+  type TrackBRun,
+} from './trackB/trackBApi';
+
+export type BenchmarkFocusDim = 'all' | BenchmarkDimensionKey | 'repo_factory';
 
 interface LiveBenchmarkingPageProps {
   snapshot: CockpitSnapshot | null;
-  focusDim: 'all' | BenchmarkDimensionKey;
+  focusDim: BenchmarkFocusDim;
   selectedCycleIndex: number | null;
-  onChangeFocusDim: (dim: 'all' | BenchmarkDimensionKey) => void;
+  trackBRuns?: TrackBRun[];
+  trackBOnline?: boolean;
+  trackBApiBase?: string;
+  onChangeFocusDim: (dim: BenchmarkFocusDim) => void;
   onSelectCycle: (seriesIdx: number) => void;
   onOpenArtifact: (kind: CockpitArtifactKind, point?: LiveBenchmarkPoint) => void;
+  onOpenTrackB?: () => void;
 }
 
 export function LiveBenchmarkingPage({
   snapshot,
   focusDim,
   selectedCycleIndex,
+  trackBRuns = [],
+  trackBOnline = false,
+  trackBApiBase,
   onChangeFocusDim,
   onSelectCycle,
   onOpenArtifact,
+  onOpenTrackB,
 }: LiveBenchmarkingPageProps) {
   const [overlays, setOverlays] = useState<Record<BenchmarkDimensionKey, boolean>>({
     decode: true,
@@ -37,11 +55,23 @@ export function LiveBenchmarkingPage({
     quality: false,
     p99: true,
   });
+  const [repoFactoryOverlay, setRepoFactoryOverlay] = useState<boolean>(true);
+  const [expandedRoofline, setExpandedRoofline] = useState<Record<BenchmarkDimensionKey | 'repo_factory', boolean>>({
+    decode: false,
+    ttft: false,
+    mem: false,
+    quality: false,
+    p99: false,
+    repo_factory: false,
+  });
   const [hovered, setHovered] = useState<{
     point: LiveBenchmarkPoint;
     left: number;
     top: number;
   } | null>(null);
+
+  const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackBRuns), [trackBRuns]);
+  const isRepoFocus = focusDim === 'repo_factory';
 
   const bench = snapshot?.live_benchmark;
   const series = useMemo(() => bench?.series ?? [], [bench?.series]);
@@ -56,24 +86,47 @@ export function LiveBenchmarkingPage({
     return measuredSeries.length > 0 ? measuredSeries[measuredSeries.length - 1] : null;
   }, [measuredSeries, selectedCycleIndex, series]);
 
+  const sparkFocusDim: 'all' | BenchmarkDimensionKey = isRepoFocus ? 'all' : focusDim;
   const { measuredCoords, inFlightSlots, allX } = useMemo(
-    () => computeBenchmarkChartGeometry(series, focusDim),
-    [series, focusDim],
+    () => computeBenchmarkChartGeometry(series, sparkFocusDim),
+    [series, sparkFocusDim],
   );
 
+  const repoCoords = useMemo(() => {
+    const pts = repoBench.series;
+    if (pts.length === 0) return [];
+    const n = pts.length;
+    return pts.map((pt, idx) => {
+      const x = n === 1 ? 640 : Math.round(135 + (idx / (n - 1)) * 965);
+      const y = rooflineYForPct(pt.pct);
+      return { x, y, val: pt.pct, point: pt };
+    });
+  }, [repoBench.series]);
+
   const areaPath = useMemo(() => {
+    if (isRepoFocus) {
+      if (repoCoords.length < 2) return '';
+      const line = repoCoords.map((pt) => `${pt.x} ${pt.y}`).join(' L ');
+      return `M ${line} L ${repoCoords[repoCoords.length - 1].x} 220 L ${repoCoords[0].x} 220 Z`;
+    }
     if (measuredCoords.length < 2) return '';
     const line = measuredCoords.map((pt) => `${pt.x} ${pt.y}`).join(' L ');
     const lastX = measuredCoords[measuredCoords.length - 1].x;
     const firstX = measuredCoords[0].x;
     return `M ${line} L ${lastX} 220 L ${firstX} 220 Z`;
-  }, [measuredCoords]);
+  }, [isRepoFocus, measuredCoords, repoCoords]);
 
-  const latestCoord = measuredCoords.length > 0 ? measuredCoords[measuredCoords.length - 1] : null;
+  const latestCoord = isRepoFocus
+    ? (repoCoords.length > 0 ? repoCoords[repoCoords.length - 1] : null)
+    : (measuredCoords.length > 0 ? measuredCoords[measuredCoords.length - 1] : null);
   const latestHeadroom = latestCoord ? (100 - latestCoord.val).toFixed(1) : '—';
 
   const toggleOverlay = (key: BenchmarkDimensionKey) => {
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleRooflineCalc = (key: BenchmarkDimensionKey | 'repo_factory') => {
+    setExpandedRoofline((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const handleNodeHover = (evt: MouseEvent<SVGGElement>, point: LiveBenchmarkPoint) => {
@@ -87,24 +140,32 @@ export function LiveBenchmarkingPage({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-live-benchmarking">
-      {/* 5 Comprehensive Product Roofline Scorecards */}
-      <div className="ck-kpi-grid-5" data-testid="benchmark-scorecards">
+      {/* 6 Comprehensive Product Roofline Scorecards (5 Spark GB10 + 6th Parallel Repo Factory) */}
+      <div className="ck-kpi-grid-6" data-testid="benchmark-scorecards">
         {DIMENSION_ORDER.map((dimKey) => {
           const meta = DIMENSION_META[dimKey];
           const dim = activeScorecardPoint?.dimensions[dimKey] ?? scorecard?.dimensions[dimKey];
           const isFocus = focusDim === dimKey;
           const isMeasured = Boolean(dim?.measured && dim.pct !== null);
           const isFail = Boolean(dim?.guard_failed);
+          const isExp = Boolean(expandedRoofline[dimKey]);
           return (
-            <button
+            <div
               key={dimKey}
-              type="button"
+              role="button"
+              tabIndex={0}
               className="ck-kpi-card is-clickable"
               style={{
                 borderTop: `3px solid ${meta.color}`,
                 ...(isFocus ? { boxShadow: `0 0 0 2px ${meta.color}40`, background: '#fafcff' } : {}),
               }}
               onClick={() => onChangeFocusDim(isFocus ? 'all' : dimKey)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onChangeFocusDim(isFocus ? 'all' : dimKey);
+                }
+              }}
               data-testid={`scorecard-${dimKey}`}
             >
               <div className="ck-kpi-top">
@@ -114,16 +175,16 @@ export function LiveBenchmarkingPage({
                 <span
                   className="ck-mono"
                   style={{
-                    color: !isMeasured ? '#64748b' : isFail ? '#dc2626' : '#059669',
+                    color: !isMeasured ? '#d97706' : isFail ? '#dc2626' : '#059669',
                     fontWeight: 750,
                   }}
                 >
-                  {isMeasured ? (dim?.delta ?? 'measured') : 'unmeasured'}
+                  {isMeasured ? (dim?.delta ?? 'measured') : 'pending seam'}
                 </span>
               </div>
-              <div className="ck-kpi-val" style={{ fontSize: 20, color: meta.color }}>
+              <div className="ck-kpi-val" style={{ fontSize: 19.5, color: meta.color }}>
                 {isMeasured && dim && dim.pct !== null ? `${dim.pct.toFixed(0)}%` : '—'}{' '}
-                <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
+                <span style={{ fontSize: 11, fontWeight: 650, color: '#64748b' }}>
                   ({dim?.raw_display ?? 'N/A (unmeasured)'})
                 </span>
               </div>
@@ -136,13 +197,357 @@ export function LiveBenchmarkingPage({
                   }}
                 />
               </span>
-              <div className="ck-kpi-sub" style={{ marginTop: 3 }}>
-                {meta.ceilingHint}
+              <div className="ck-roof-foot">
+                <span className="ck-kpi-sub" style={{ fontSize: 10 }}>
+                  {meta.ceilingHint}
+                </span>
+                <button
+                  type="button"
+                  className={`ck-roof-toggle-btn ${isExp ? 'open' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleRooflineCalc(dimKey);
+                  }}
+                  data-testid={`roofline-derive-${dimKey}`}
+                >
+                  {isExp ? '▴ Hide' : '▾ Derive'}
+                </button>
               </div>
-            </button>
+            </div>
           );
         })}
+
+        {/* 6. Repo Factory (Parallel Track B · Standalone :18400 Live Metric) */}
+        {(() => {
+          const rf = repoBench.latest;
+          const isExp = Boolean(expandedRoofline.repo_factory);
+          const isFail = Boolean(rf && !rf.guardPassed);
+          const col = REPO_FACTORY_ROOFLINE_SPEC.color;
+          return (
+            <div
+              role="button"
+              tabIndex={0}
+              className="ck-kpi-card is-clickable"
+              style={{
+                borderTop: `3px solid ${col}`,
+                ...(isRepoFocus ? { boxShadow: `0 0 0 2px ${col}40`, background: '#f0fdfa' } : {}),
+              }}
+              onClick={() => onChangeFocusDim(isRepoFocus ? 'all' : 'repo_factory')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onChangeFocusDim(isRepoFocus ? 'all' : 'repo_factory');
+                }
+              }}
+              data-testid="scorecard-repo_factory"
+            >
+              <div className="ck-kpi-top">
+                <span>6. REPO FACTORY</span>
+                <span
+                  className="ck-mono"
+                  style={{
+                    color: !rf ? '#d97706' : isFail ? '#dc2626' : '#0f766e',
+                    fontWeight: 750,
+                  }}
+                >
+                  {repoBench.activeRunning
+                    ? '● running'
+                    : rf
+                      ? rf.deltaStr
+                      : trackBOnline
+                        ? 'no runs'
+                        : ':18400 offline'}
+                </span>
+              </div>
+              <div className="ck-kpi-val" style={{ fontSize: 19.5, color: col }}>
+                {rf ? `${rf.pct.toFixed(0)}%` : '—'}{' '}
+                <span style={{ fontSize: 11, fontWeight: 650, color: '#64748b' }}>
+                  ({rf ? `${rf.decodeTokS.toFixed(1)} tok/s` : 'Awaiting Track B'})
+                </span>
+              </div>
+              <span className="ck-bar-track-full">
+                <span
+                  className="ck-bar-fill"
+                  style={{
+                    width: `${rf ? rf.pct : 0}%`,
+                    background: isFail ? '#dc2626' : col,
+                  }}
+                />
+              </span>
+              <div className="ck-roof-foot">
+                <span className="ck-kpi-sub" style={{ fontSize: 10 }}>
+                  Roofline: {REPO_FACTORY_ROOFLINE_TOK_S.toFixed(1)} tok/s x86 DDR5
+                </span>
+                <button
+                  type="button"
+                  className={`ck-roof-toggle-btn ${isExp ? 'open' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleRooflineCalc('repo_factory');
+                  }}
+                  data-testid="roofline-derive-repo_factory"
+                >
+                  {isExp ? '▴ Hide' : '▾ Derive'}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </div>
+
+      {/* Expandable Roofline Derivation Panel for 6. Repo Factory */}
+      {expandedRoofline.repo_factory && (
+        <div
+          className="ck-roof-panel"
+          style={{ borderLeft: `4px solid ${REPO_FACTORY_ROOFLINE_SPEC.color}` }}
+          data-testid="roofline-panel-repo_factory"
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span
+                className="ck-pill"
+                style={{
+                  background: REPO_FACTORY_ROOFLINE_SPEC.soft,
+                  color: REPO_FACTORY_ROOFLINE_SPEC.color,
+                  borderColor: REPO_FACTORY_ROOFLINE_SPEC.border,
+                }}
+              >
+                {REPO_FACTORY_ROOFLINE_SPEC.label}
+              </span>
+              <strong style={{ fontSize: 13, color: '#0f172a' }}>{REPO_FACTORY_ROOFLINE_SPEC.shortTitle}</strong>
+              <span style={{ fontSize: 11, color: '#64748b' }}>· {REPO_FACTORY_ROOFLINE_SPEC.bound}</span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {onOpenTrackB && (
+                <button type="button" className="ck-src-btn ck-src-btn-l2" onClick={onOpenTrackB}>
+                  <span>Open Track B Tab →</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="ck-roof-toggle-btn open"
+                onClick={() => toggleRooflineCalc('repo_factory')}
+              >
+                ✕ Collapse
+              </button>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 6, fontSize: 11.5, color: '#475569' }}>
+            <strong>Physical Reason:</strong> {REPO_FACTORY_ROOFLINE_SPEC.whyLimit}
+          </div>
+
+          <div className="ck-roof-grid">
+            <div className="ck-roof-box">
+              <div className="ck-roof-box-h">
+                <span>1. Physical Inputs (x86 Host + Model)</span>
+                <span className="ck-mono" style={{ color: '#0f766e' }}>
+                  {repoBench.latest?.hostname ?? 'tpcbluezone2'}
+                </span>
+              </div>
+              {REPO_FACTORY_ROOFLINE_SPEC.inputs.map(([k, v]) => (
+                <div key={k} className="ck-kv-row" style={{ padding: '4px 0', fontSize: 11 }}>
+                  <span style={{ color: '#64748b' }}>{k}</span>
+                  <span className="ck-mono" style={{ fontWeight: 700, textAlign: 'right' }}>{v}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="ck-roof-box">
+              <div className="ck-roof-box-h">
+                <span>2. Step-by-Step Roofline Arithmetic</span>
+                <span className="ck-mono" style={{ color: '#b45309' }}>100% Optimal Limit</span>
+              </div>
+              <pre className="ck-code-block" style={{ margin: 0, fontSize: 10.6 }}>
+                {REPO_FACTORY_ROOFLINE_SPEC.formula}
+              </pre>
+            </div>
+
+            <div className="ck-roof-box">
+              <div className="ck-roof-box-h">
+                <span>3. Live Track B Substitution</span>
+                <span className="ck-mono" style={{ color: '#0f766e' }}>
+                  {repoBench.latest ? repoBench.latest.runId : 'Standby'}
+                </span>
+              </div>
+              <div style={{ fontSize: 11.3, color: '#334155', lineHeight: 1.55 }}>
+                {repoBench.latest ? (
+                  <>
+                    <div>
+                      <strong>Observed ({repoBench.latest.runId}):</strong>{' '}
+                      <span className="ck-mono">
+                        {repoBench.latest.decodeTokS.toFixed(2)} tok/s ÷ {REPO_FACTORY_ROOFLINE_TOK_S.toFixed(1)} tok/s ={' '}
+                        <strong style={{ color: '#0f766e' }}>{repoBench.latest.pct.toFixed(1)}%</strong>
+                      </span>
+                    </div>
+                    <div style={{ marginTop: 4 }}>
+                      <strong>Companion Telemetry:</strong> TTFT{' '}
+                      <span className="ck-mono">{repoBench.latest.ttftMs !== null ? `${repoBench.latest.ttftMs} ms` : 'N/A'}</span> ·
+                      KV-Cartridge{' '}
+                      <span className="ck-mono" style={{ color: '#059669', fontWeight: 700 }}>
+                        {repoBench.latest.cartridgeSpeedup !== null ? `${repoBench.latest.cartridgeSpeedup.toFixed(2)}×` : 'N/A'}
+                      </span>{' '}
+                      · Peak RSS{' '}
+                      <span className="ck-mono">
+                        {repoBench.latest.peakRssGib !== null ? `${repoBench.latest.peakRssGib.toFixed(2)} GiB` : 'N/A'}
+                      </span>{' '}
+                      · Parity <span className="ck-mono">{repoBench.latest.parity}</span>
+                    </div>
+                    <div style={{ marginTop: 4 }}>
+                      <strong>Why not 100% yet?</strong> Remaining {(100 - repoBench.latest.pct).toFixed(1)}% headroom reflects CPU
+                      cache-line fetch overhead, OpenMP barrier sync across {repoBench.latest.threads} threads, and Q4_K dequantization
+                      ALU cycles on {repoBench.latest.cpuModel}.
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    No completed Track B run found on <code>{trackBApiBase ?? ':18400'}</code> yet. Launch a run in the Track B tab
+                    and the latest verified report will appear here automatically.
+                  </div>
+                )}
+              </div>
+              <div className="ck-roof-qa">
+                <strong>{REPO_FACTORY_ROOFLINE_SPEC.qaTitle}</strong>
+                <div>{REPO_FACTORY_ROOFLINE_SPEC.qaAnswer}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Width Expandable 3-Column Roofline Physical Derivation Panels */}
+      {DIMENSION_ORDER.filter((k) => expandedRoofline[k]).map((dimKey) => {
+        const spec = ROOFLINE_DERIVATIONS[dimKey];
+        const dim = activeScorecardPoint?.dimensions[dimKey] ?? scorecard?.dimensions[dimKey];
+        const sub = formatRooflineSubstitution(dimKey, dim, activeScorecardPoint);
+        return (
+          <div
+            key={`derive-${dimKey}`}
+            className="ck-roof-panel"
+            style={{ borderLeft: `4px solid ${spec.color}` }}
+            data-testid={`roofline-panel-${dimKey}`}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  className="ck-pill"
+                  style={{ background: spec.soft, color: spec.color, borderColor: spec.border }}
+                >
+                  {spec.label}
+                </span>
+                <strong style={{ fontSize: 13, color: '#0f172a' }}>{spec.shortTitle}</strong>
+                <span style={{ fontSize: 11, color: '#64748b' }}>· {spec.bound}</span>
+                {sub.isPendingSeam && (
+                  <span className="ck-pill ck-pill-amber" style={{ fontSize: 9.5 }}>
+                    Pending Backend Metric Seam
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="ck-src-btn"
+                  onClick={() => onOpenArtifact('intent_spec', activeScorecardPoint ?? undefined)}
+                >
+                  <FileText size={10} aria-hidden />
+                  <span>spark-target-spec.md</span>
+                </button>
+                <button
+                  type="button"
+                  className="ck-roof-toggle-btn open"
+                  onClick={() => toggleRooflineCalc(dimKey)}
+                >
+                  ✕ Collapse
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 6, fontSize: 11.5, color: '#475569' }}>
+              <strong>Physical Reason:</strong> {spec.whyLimit}
+            </div>
+
+            <div className="ck-roof-panel-grid">
+              {/* Column 1: Hardware & Workload Physical Inputs */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>1. Physical Inputs (Hardware + Workload)</span>
+                  <span className="ck-pill ck-pill-muted" style={{ fontSize: 9, padding: '1px 6px' }}>
+                    Spec + Contract
+                  </span>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {spec.inputs.map(([lbl, val]) => (
+                    <div
+                      key={lbl}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        fontSize: 10.8,
+                        borderBottom: '1px solid #e2e8f0',
+                        paddingBottom: 3,
+                      }}
+                    >
+                      <span style={{ color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>{lbl}</span>
+                      <span className="ck-mono" style={{ color: '#0f172a', fontWeight: 650, textAlign: 'right' }}>
+                        {val}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Column 2: Step-by-Step Roofline Arithmetic */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>2. Step-by-Step Roofline Arithmetic</span>
+                  <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '1px 6px' }}>
+                    100% Optimal Limit
+                  </span>
+                </div>
+                <div className="ck-roof-formula">{spec.formulaBlock}</div>
+              </div>
+
+              {/* Column 3: Live Substitution & Manager Q&A */}
+              <div className="ck-roof-box">
+                <div className="ck-roof-box-title" style={{ color: spec.color }}>
+                  <span>
+                    3. Live Substitution ({activeScorecardPoint?.generation_label ?? 'Standby'}) &amp; Q&amp;A
+                  </span>
+                  <span
+                    className={`ck-pill ${sub.isPendingSeam ? 'ck-pill-amber' : 'ck-pill-l2'}`}
+                    style={{ fontSize: 9, padding: '1px 6px' }}
+                  >
+                    {sub.isPendingSeam ? 'Unmeasured Seam' : 'From report.json'}
+                  </span>
+                </div>
+                <div
+                  className="ck-mono"
+                  style={{
+                    background: sub.isPendingSeam ? '#fffbeb' : spec.soft,
+                    border: `1px solid ${sub.isPendingSeam ? '#fde68a' : spec.border}`,
+                    borderRadius: 7,
+                    padding: '7px 9px',
+                    fontSize: 10.5,
+                    fontWeight: 750,
+                    color: sub.isPendingSeam ? '#b45309' : spec.color,
+                  }}
+                >
+                  {sub.scoreRule}
+                </div>
+                <div style={{ marginTop: 6, fontSize: 10.8, color: '#334155' }}>
+                  <strong>Why not 100% yet?</strong> {sub.gapExplain}
+                </div>
+                <div className="ck-roof-qa">
+                  <strong>{spec.qaTitle}</strong>
+                  <br />
+                  {spec.qaAnswer}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
 
       {/* Full-Width Live Benchmarking vs. 100% Roofline Chart */}
       <div className="ck-card" style={{ padding: '14px 18px' }} data-testid="live-roofline-chart-card">
@@ -150,31 +555,65 @@ export function LiveBenchmarkingPage({
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <span>Holistic Live Benchmarking vs. 100% Roofline</span>
             <span className="ck-pill ck-pill-bench">
-              {focusDim === 'all' ? 'All-Product Composite' : DIMENSION_META[focusDim].title}
+              {focusDim === 'all'
+                ? 'All-Product Composite'
+                : focusDim === 'repo_factory'
+                  ? 'REPO FACTORY (x86_64 CPU)'
+                  : DIMENSION_META[focusDim].title}
             </span>
-            <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>
-              Source: Lab report.json
+            <span
+              className={`ck-pill ${
+                isRepoFocus
+                  ? repoBench.measured
+                    ? 'ck-pill-l2'
+                    : 'ck-pill-amber'
+                  : bench?.source === 'lab_measurement_index' || hasMeasured
+                    ? 'ck-pill-l2'
+                    : 'ck-pill-amber'
+              }`}
+              style={{ fontSize: 9.5 }}
+            >
+              {isRepoFocus
+                ? repoBench.measured
+                  ? `${trackBApiBase ?? ':18400'}/api/v1/runs (${repoBench.completedCount} verified)`
+                  : 'Track B :18400 standby'
+                : bench?.source === 'lab_measurement_index'
+                  ? ':19220/v1/measurements (measured)'
+                  : hasMeasured
+                    ? 'Source: Lab report.json'
+                    : 'Pending Lab Seam'}
             </span>
           </div>
 
           <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
             {focusDim === 'all' ? (
-              DIMENSION_ORDER.map((key) => {
-                const meta = DIMENSION_META[key];
-                const isOn = overlays[key];
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`ck-metric-toggle ${isOn ? 'on' : ''}`}
-                    style={isOn ? { background: meta.color } : undefined}
-                    onClick={() => toggleOverlay(key)}
-                    data-testid={`overlay-toggle-${key}`}
-                  >
-                    {isOn ? '✓' : '+'} {meta.shortLabel}
-                  </button>
-                );
-              })
+              <>
+                {DIMENSION_ORDER.map((key) => {
+                  const meta = DIMENSION_META[key];
+                  const isOn = overlays[key];
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`ck-metric-toggle ${isOn ? 'on' : ''}`}
+                      style={isOn ? { background: meta.color } : undefined}
+                      onClick={() => toggleOverlay(key)}
+                      data-testid={`overlay-toggle-${key}`}
+                    >
+                      {isOn ? '✓' : '+'} {meta.shortLabel}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className={`ck-metric-toggle ${repoFactoryOverlay ? 'on' : ''}`}
+                  style={repoFactoryOverlay ? { background: REPO_FACTORY_ROOFLINE_SPEC.color } : undefined}
+                  onClick={() => setRepoFactoryOverlay((v) => !v)}
+                  data-testid="overlay-toggle-repo_factory"
+                >
+                  {repoFactoryOverlay ? '✓' : '+'} Repo Factory
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -318,71 +757,167 @@ export function LiveBenchmarkingPage({
                 );
               })}
 
-            {/* Area Fill & Color-Coded Segments */}
-            {areaPath && <path d={areaPath} fill="url(#ck-b-area)" />}
-            {measuredCoords.slice(1).map((b, idx) => {
-              const a = measuredCoords[idx];
-              const isDip = b.val < a.val || !b.point.guard_passed;
+            {/* Repo Factory Latest Reference Line Overlay (All-Product Composite mode) */}
+            {focusDim === 'all' && repoFactoryOverlay && repoBench.latest && (() => {
+              const ry = rooflineYForPct(repoBench.latest.pct);
               return (
-                <path
-                  key={`${a.point.cycle}-${b.point.cycle}`}
-                  d={`M ${a.x} ${a.y} L ${b.x} ${b.y}`}
-                  fill="none"
-                  stroke={isDip ? '#dc2626' : '#059669'}
-                  strokeWidth="3.6"
-                  strokeDasharray={isDip ? '6,3' : undefined}
-                />
-              );
-            })}
-
-            {/* Measured Data Nodes */}
-            {measuredCoords.map((coord, i) => {
-              const isLatest = i === measuredCoords.length - 1;
-              const isDip = !coord.point.guard_passed || coord.point.status === 'regression_dip';
-              const col = isDip ? '#dc2626' : isLatest ? '#059669' : i === 0 ? '#64748b' : '#2563eb';
-              return (
-                <g
-                  key={coord.point.cycle}
-                  style={{ cursor: 'pointer' }}
-                  onMouseEnter={(e) => handleNodeHover(e, coord.point)}
-                  onMouseLeave={() => setHovered(null)}
-                  onClick={() => onSelectCycle(coord.seriesIndex)}
-                >
-                  {isLatest && (
-                    <circle cx={coord.x} cy={coord.y} r="14" fill="rgba(16,185,129,0.24)">
-                      <animate attributeName="r" values="10;17;10" dur="1.8s" repeatCount="indefinite" />
-                      <animate attributeName="opacity" values="0.6;0.1;0.6" dur="1.8s" repeatCount="indefinite" />
-                    </circle>
-                  )}
-                  <circle cx={coord.x} cy={coord.y} r={isLatest ? 7.5 : 6.2} fill={col} stroke="#ffffff" strokeWidth="2.2" />
+                <g data-testid="repo-factory-overlay-line">
+                  <line
+                    x1="64"
+                    y1={ry}
+                    x2="1236"
+                    y2={ry}
+                    stroke={REPO_FACTORY_ROOFLINE_SPEC.color}
+                    strokeWidth="2"
+                    strokeDasharray="7,4"
+                    opacity="0.88"
+                  />
+                  <rect
+                    x="74"
+                    y={Math.max(32, ry - 18)}
+                    width="246"
+                    height="17"
+                    rx="8.5"
+                    fill="#f0fdfa"
+                    stroke="#5eead4"
+                    strokeWidth="1.2"
+                  />
                   <text
-                    className="ck-chart-label-halo"
-                    x={coord.x}
-                    y={isDip ? coord.y + 21 : coord.y - 13}
-                    textAnchor="middle"
-                    fill={col}
-                    fontSize="10.8"
+                    x="84"
+                    y={Math.max(43.5, ry - 6.5)}
+                    fill="#0f766e"
+                    fontSize="9.4"
                     fontWeight="800"
                     fontFamily="SF Mono,Menlo,monospace"
                   >
-                    {coord.val.toFixed(1)}%{isDip ? ' ↓' : i > 0 ? ' ↑' : ''}
-                  </text>
-                  <text
-                    x={coord.x}
-                    y="242"
-                    textAnchor="middle"
-                    fill={isLatest ? '#047857' : isDip ? '#dc2626' : '#475569'}
-                    fontSize="10.2"
-                    fontWeight={isLatest ? 800 : 700}
-                  >
-                    {coord.point.generation_label} · {coord.point.tag}
+                    REPO FACTORY · {repoBench.latest.pct.toFixed(1)}% ({repoBench.latest.decodeTokS.toFixed(1)} tok/s)
                   </text>
                 </g>
               );
-            })}
+            })()}
+
+            {/* Area Fill & Color-Coded Segments */}
+            {areaPath && <path d={areaPath} fill="url(#ck-b-area)" />}
+            {isRepoFocus
+              ? repoCoords.slice(1).map((b, idx) => {
+                  const a = repoCoords[idx];
+                  const isDip = b.val < a.val || !b.point.guardPassed;
+                  return (
+                    <path
+                      key={`rf-${a.point.runId}-${b.point.runId}`}
+                      d={`M ${a.x} ${a.y} L ${b.x} ${b.y}`}
+                      fill="none"
+                      stroke={isDip ? '#dc2626' : REPO_FACTORY_ROOFLINE_SPEC.color}
+                      strokeWidth="3.6"
+                      strokeDasharray={isDip ? '6,3' : undefined}
+                    />
+                  );
+                })
+              : measuredCoords.slice(1).map((b, idx) => {
+                  const a = measuredCoords[idx];
+                  const isDip = b.val < a.val || !b.point.guard_passed;
+                  return (
+                    <path
+                      key={`${a.point.cycle}-${b.point.cycle}`}
+                      d={`M ${a.x} ${a.y} L ${b.x} ${b.y}`}
+                      fill="none"
+                      stroke={isDip ? '#dc2626' : '#059669'}
+                      strokeWidth="3.6"
+                      strokeDasharray={isDip ? '6,3' : undefined}
+                    />
+                  );
+                })}
+
+            {/* Measured Data Nodes */}
+            {isRepoFocus
+              ? repoCoords.map((coord, i) => {
+                  const isLatest = i === repoCoords.length - 1;
+                  const col = !coord.point.guardPassed ? '#dc2626' : REPO_FACTORY_ROOFLINE_SPEC.color;
+                  return (
+                    <g
+                      key={coord.point.runId}
+                      style={{ cursor: onOpenTrackB ? 'pointer' : 'default' }}
+                      onClick={() => onOpenTrackB?.()}
+                    >
+                      {isLatest && (
+                        <circle cx={coord.x} cy={coord.y} r="14" fill="rgba(13,148,136,0.22)">
+                          <animate attributeName="r" values="10;17;10" dur="1.8s" repeatCount="indefinite" />
+                          <animate attributeName="opacity" values="0.6;0.1;0.6" dur="1.8s" repeatCount="indefinite" />
+                        </circle>
+                      )}
+                      <circle cx={coord.x} cy={coord.y} r={isLatest ? 7.5 : 6.2} fill={col} stroke="#ffffff" strokeWidth="2.2" />
+                      <text
+                        className="ck-chart-label-halo"
+                        x={coord.x}
+                        y={coord.y - 13}
+                        textAnchor="middle"
+                        fill={col}
+                        fontSize="10.8"
+                        fontWeight="800"
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {coord.val.toFixed(1)}% ({coord.point.decodeTokS.toFixed(1)} tok/s)
+                      </text>
+                      <text
+                        x={coord.x}
+                        y="242"
+                        textAnchor="middle"
+                        fill="#0f766e"
+                        fontSize="10.2"
+                        fontWeight={isLatest ? 800 : 700}
+                      >
+                        {coord.point.label} · {coord.point.runId}
+                      </text>
+                    </g>
+                  );
+                })
+              : measuredCoords.map((coord, i) => {
+                  const isLatest = i === measuredCoords.length - 1;
+                  const isDip = !coord.point.guard_passed || coord.point.status === 'regression_dip';
+                  const col = isDip ? '#dc2626' : isLatest ? '#059669' : i === 0 ? '#64748b' : '#2563eb';
+                  return (
+                    <g
+                      key={coord.point.cycle}
+                      style={{ cursor: 'pointer' }}
+                      onMouseEnter={(e) => handleNodeHover(e, coord.point)}
+                      onMouseLeave={() => setHovered(null)}
+                      onClick={() => onSelectCycle(coord.seriesIndex)}
+                    >
+                      {isLatest && (
+                        <circle cx={coord.x} cy={coord.y} r="14" fill="rgba(16,185,129,0.24)">
+                          <animate attributeName="r" values="10;17;10" dur="1.8s" repeatCount="indefinite" />
+                          <animate attributeName="opacity" values="0.6;0.1;0.6" dur="1.8s" repeatCount="indefinite" />
+                        </circle>
+                      )}
+                      <circle cx={coord.x} cy={coord.y} r={isLatest ? 7.5 : 6.2} fill={col} stroke="#ffffff" strokeWidth="2.2" />
+                      <text
+                        className="ck-chart-label-halo"
+                        x={coord.x}
+                        y={isDip ? coord.y + 21 : coord.y - 13}
+                        textAnchor="middle"
+                        fill={col}
+                        fontSize="10.8"
+                        fontWeight="800"
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {coord.val.toFixed(1)}%{isDip ? ' ↓' : i > 0 ? ' ↑' : ''}
+                      </text>
+                      <text
+                        x={coord.x}
+                        y="242"
+                        textAnchor="middle"
+                        fill={isLatest ? '#047857' : isDip ? '#dc2626' : '#475569'}
+                        fontSize="10.2"
+                        fontWeight={isLatest ? 800 : 700}
+                      >
+                        {coord.point.generation_label} · {coord.point.tag}
+                      </text>
+                    </g>
+                  );
+                })}
 
             {/* In-Flight Unmeasured Marker (Honest: Never Fabricates Score) */}
-            {inFlightSlots.map(({ x, point }) => (
+            {!isRepoFocus && inFlightSlots.map(({ x, point }) => (
               <g key={`inflight-${point.cycle}`}>
                 <line x1={x} y1="32" x2={x} y2="220" stroke="#93c5fd" strokeWidth="1.5" strokeDasharray="4,4" />
                 <rect
@@ -462,14 +997,87 @@ export function LiveBenchmarkingPage({
             )}
 
             {/* Honest Empty State when zero runs exist */}
-            {series.length === 0 && (
+            {((!isRepoFocus && series.length === 0) || (isRepoFocus && repoCoords.length === 0)) && (
               <text x="650" y="132" textAnchor="middle" fill="#64748b" fontSize="13" fontWeight="650">
-                No Lab-verified benchmark reports in snapshot yet — chart populates automatically when Loop 2 Lab reports land.
+                {isRepoFocus
+                  ? 'No completed Repo Factory runs on :18400 yet — launch a Track B run to populate this Roofline series.'
+                  : 'No Lab-verified benchmark reports in snapshot yet — chart populates automatically when Loop 2 Lab reports land.'}
               </text>
             )}
           </svg>
         </div>
       </div>
+
+      {/* Parallel Repo Factory (Track B) Live Runs Ledger */}
+      {(isRepoFocus || repoBench.series.length > 0) && (
+        <div className="ck-card" style={{ borderLeft: '4px solid #0d9488' }} data-testid="repo-factory-benchmark-ledger">
+          <div className="ck-card-title">
+            <span>Parallel Repo Factory Benchmark Ledger (Live :18400 · Latest Verified Used When Idle)</span>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <span className="ck-pill ck-pill-l2 ck-mono">
+                {repoBench.completedCount} verified · {repoBench.activeRunning ? 'running now' : 'idle (latest shown)'}
+              </span>
+              {onOpenTrackB && (
+                <button type="button" className="ck-btn ck-btn-ghost" style={{ padding: '3px 9px', fontSize: 11 }} onClick={onOpenTrackB}>
+                  Open Track B →
+                </button>
+              )}
+            </div>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="ck-table">
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>Roofline %</th>
+                  <th>Headroom</th>
+                  <th>Decode (x86 CPU)</th>
+                  <th>Client TTFT</th>
+                  <th>KV-Cartridge Speedup</th>
+                  <th>Peak RSS</th>
+                  <th>Parity</th>
+                  <th>Host / Model</th>
+                </tr>
+              </thead>
+              <tbody>
+                {repoBench.series.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} style={{ textAlign: 'center', color: '#64748b', padding: 14 }}>
+                      Awaiting completed Track B runs from {trackBApiBase ?? ':18400'}.
+                    </td>
+                  </tr>
+                ) : (
+                  [...repoBench.series].reverse().map((pt) => (
+                    <tr key={pt.runId} className={pt.guardPassed ? 'winner-row' : 'blocked-row'}>
+                      <td>
+                        <strong>{pt.label}</strong> · <span className="ck-mono" style={{ fontSize: 11 }}>{pt.runId}</span>
+                      </td>
+                      <td className="ck-mono" style={{ fontWeight: 800, color: pt.guardPassed ? '#0f766e' : '#dc2626' }}>
+                        {pt.pct.toFixed(1)}%
+                      </td>
+                      <td className="ck-mono" style={{ color: '#b45309' }}>{(100 - pt.pct).toFixed(1)}%</td>
+                      <td className="ck-mono">{pt.decodeTokS.toFixed(2)} tok/s</td>
+                      <td className="ck-mono">{pt.ttftMs !== null ? `${pt.ttftMs.toFixed(1)} ms` : 'N/A'}</td>
+                      <td className="ck-mono" style={{ color: '#059669', fontWeight: 700 }}>
+                        {pt.cartridgeSpeedup !== null ? `${pt.cartridgeSpeedup.toFixed(2)}×` : 'N/A'}
+                      </td>
+                      <td className="ck-mono">
+                        {pt.peakRssGib !== null ? `${pt.peakRssGib.toFixed(2)} / ${pt.maxRssGib}G` : 'N/A'}
+                      </td>
+                      <td>
+                        <strong style={{ color: pt.parity === 'PASS' ? '#059669' : '#dc2626' }}>{pt.parity}</strong>
+                      </td>
+                      <td className="ck-mono" style={{ fontSize: 10.5, color: '#475569' }}>
+                        {pt.hostname} · {pt.modelFilename}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Cycle-by-Cycle All-Product Benchmark Ledger */}
       <div className="ck-card" data-testid="benchmark-ledger-table">

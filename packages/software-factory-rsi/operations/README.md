@@ -4,7 +4,13 @@ The PC hosts the deterministic Factory observer, the optional local LLM observer
 
 ## Lab Manager diagnosis requests
 
-Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. The file contains that read-only credential. These settings are optional for installations using only Factory report handoff.
+Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. This credential can read diagnosis requests and post report-linked advisories. Installations using only Factory report handoff can omit it.
+
+### Automatic single-arm investigations
+
+A finished, admitted single-arm report can open a read-only thread in **Investigations** when the primary governed measurement misses its contract goal or lacks a baseline and has no numeric goal. Authors can set a numeric goal at `measurement.metrics.<metric>.target` in the declared unit. RSI checks the metric definition, result and mandatory test checks, and uses the existing diagnosis token allowance.
+
+RSI posts a baseline request on the original Lab mailbox thread. An acknowledgement changes the cockpit status to **Waiting for Lab**. Lab can supply the measurement through ordinary Factory report ingestion from the same source, with the measured arm declared as `baseline` or `reference`. Automatic matching requires pinned model files, hardware profile, workload, protocol, test, metric boundary and comparable Lab setup. A matching receipt resumes the original case with both measurements and the earlier finding. Recording a baseline request spends no Spark allowance. Change sessions still need a separately qualified opportunity.
 
 After posting a report, the Lab can call `LabAgent.request_diagnosis` or use its existing Lab credential with the CLI:
 
@@ -209,6 +215,10 @@ Factory enrolls the direct check under `constraints.cc_factory.patch_profiles` w
 
 `ccv2-image` uses the capsule's existing digest-pinned image. `ccv2-fixture` supports the bounded Factory expression runtime. An indirect fix through the built-in generator needs an enrolled intake and prior Factory fixture qualification for the parent on that host. Other generation routes use the configured CC Factory provider.
 
+For an ordinary native callable, set the direct check profile's `route` to `ccv2-native-image` and its `runner_image` to a local Docker image ID or repository digest. The task operator selects an image containing the native command and its dependencies. The parent regression, child regression, child happy path, and the requesting node's call all execute the original declared command in that image. The capsule retains its native binding. This route supports operations whose effects are empty or limited to `process.exec` and whose ports require no resource handles. The container has no network or workspace mount.
+
+The child release digest covers its source, declaration, qualified operation and runner image. Reopening or resealing the installed child preserves that identity. Changing the image or operation produces a distinct release. Run the qualifier and consuming node with the updated CCv2 host. Experimental registrations created by earlier PR builds with a separate `native-runner.json` require fresh qualification from the parent and original patch.
+
 For an operation that reports a defect as a CCv2 error, use `"parent_error": {"code": "INVALID_FIXTURE"}` in place of `parent_outputs` in the regression case. Factory requires a schema-valid error from the parent process and complete successful outputs from the repaired child on both checks.
 
 For a Lab Markdown handoff, attach the original `.diff` or `.patch` file to the report and include `"patch_evidence": {"path": "/absolute/path/to/repair.diff", "sha256": "<attachment digest>"}` alongside `direct` on the enrolled route. The orchestrator must be able to read this file. Before diagnosis it checks the file against the report attachment and saves the exact bytes. A Markdown action can select that saved patch by returning `{"action":"direct","cc":"...","why":"..."}`. If the attachment or matching file is unavailable, the handoff can still request an indirect repair.
@@ -241,3 +251,17 @@ In Autonomous mode, an eligible diagnosis of an enrolled run can produce a struc
 When a diagnosis identifies a needed change but lacks the capsule ID, the orchestrator saves the finding and dispatches a read-only QA lookup under the active allowance. QA can inspect operation names, capsule IDs and release evidence from the enrolled Factory node. An existing-capsule repair needs a verified ID and parent release. A new-capsule proposal needs evidence of the missing capability and an available ID. Direct fixes retain the diagnosis patch and its enrolled parent.
 
 The operator cockpit shows lookup progress under **Capsule lookup**. A temporary receiver failure schedules another attempt with backoff. If the evidence is ambiguous, RSI keeps the request pending and checks for updated inventory before spending tokens on another QA call. Other capsule submissions can proceed while QA works. The original request resumes automatically when the checks pass.
+
+### Durable repair cases
+
+An enrolled repair retains the original finding, claim, success criterion and next actor in the controller journal. A route can pin a consumer check in its `success` field. For example, a numeric result can use this shape (supply the actual digest when enrolling).
+
+```json
+{"kind":"node","operation":"evaluate","inputs_sha256":"<SHA-256 of fresh CCv2 inputs>","output_path":["result","max_abs_error"],"expected":1}
+```
+
+Compute the input digest with Python's `hashlib.sha256(jiuwenswarm.ccv2.ccv2.encoded(inputs)).hexdigest()`. This preserves integer precision and the JSON representation of floats. Factory registration leaves the case open. The enrolled host checks the CCv2 call ledger against the requesting node, its dispatch, registration, child release, operation, input digest and expected output. Historical acknowledgements on a matching enrolled route can restart receipt collection. Routes without a machine-checkable criterion retain an open case.
+
+For a performance claim, enroll `kind: "lab"` with the sealed `contract_sha256`, `test_id`, `workload` (or null), `metric`, `unit`, `baseline_arm`, `candidate_arm` and nonnegative `minimum_gain` in that unit. For named indirect proposals, the case records the parent release from Scheduler's admitted request. The Factory queue can attest paired `decode_ms_per_token` cells for image-backed CCv2 operations. Enroll each subject's immutable image and exact capsule command as described in the [Lab Manager guide](../../../jiuwenswarm/factory/ccs/lab_manager/LAB-MANAGER.md#measuring-an-image-backed-capsule-repair). Each arm must trace to its own native worker result and Manager evaluation under the requesting node. A benchmark without those links leaves the case waiting for Lab. A regression, no improvement, or insufficient gain returns the comparison to diagnosis.
+
+With the operations directory and enrollment configured, run `node operations/orchestrator.mjs repair-cases` to see the durable state. `repair-poll` processes outstanding receipts once. The daemon does this during its normal tick even after the token allowance runs out. To stop a case, pass `{"case_id":"…","reason":"…"}` on stdin to `repair-stop`. For a diagnosis awaiting more evidence, pass `{"case_id":"…","ref":{"id":"…","sha256":"…"},"reason":"…"}` to `repair-evidence`. Diagnosis consumes the new evidence under the existing allowance and approval controls.

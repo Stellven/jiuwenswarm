@@ -1,6 +1,6 @@
 cc: '2'
 id: weights.build_muse_nvfp4_reader
-version: 1.3.3
+version: 1.3.4
 materials:
   guide:
     path: GUIDE.md

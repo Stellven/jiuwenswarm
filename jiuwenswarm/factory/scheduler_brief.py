@@ -228,6 +228,9 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS, *, node=None, summary=Fals
     except ValueError as exc:
         view['capability_evidence_unavailable'] = str(exc)[:300]
     else:
+        runner = (entry.get('qualification_scope') or {}).get('native_runner')
+        if runner:
+            audience_roles = {name: role for name, role in audience_roles.items() if name == runner['operation']}
         if node is not None:
             try:
                 release_kit(declaration, folder, 'checker')
@@ -489,7 +492,7 @@ def _operator_notes(host, task_id, limit):
             if not isinstance(value.get('note_id'), str) or not value['note_id'] or not isinstance(value.get('text'), str) \
                     or not value['text'].strip() or type(value.get('created')) not in (int, float):
                 raise ValueError('Expected a note ID, creation time and nonempty text')
-            notes.append(dict(note_id=value['note_id'], created=value['created'],
+            notes.append(dict(note_id=value['note_id'], created=value['created'], node_id=value.get('node_id'),
                               **_cut_text(value['text'], limit, 'The operator inbox holds the whole note.')))
         except (OSError, ValueError) as exc:
             notes.append(dict(file=path.name, error=str(exc)))
@@ -712,6 +715,7 @@ def _decision_history(host, task_id, graph):
 
 
 def _registration_scope(host, task_id, pin):
+    from jiuwenswarm.ccv2.ccv2 import Host
     from .cc_selection import KIND, PROVENANCE
     record = host.read(task_id, pin['registration'])
     values = record['values']
@@ -721,6 +725,9 @@ def _registration_scope(host, task_id, pin):
     proof = values['qualification']
     scope = {key: proof[key] for key in ('claim_scope', 'runtime_qualified', 'scientific_benefit',
                                         'verification_ids') if key in proof}
+    runner = Host.verified_manifest(host.home / 'ccstore', pin['release']).get('native_runner')
+    if runner:
+        scope['native_runner'] = runner
     from .cc_factory import LEGACY_POLICY, POLICY, actor_kit_transfer_evidence
     from .store import NotFound
     if proof.get('policy_id') in (LEGACY_POLICY, POLICY) and len(proof.get('verification_ids', [])) == 1:
@@ -730,6 +737,19 @@ def _registration_scope(host, task_id, pin):
         except (ValueError, OSError, KeyError, NotFound):
             scope['actor_kit_transfer_unavailable'] = True
     return scope
+
+
+def _roster_known(known, eligible, used, planner_advice):
+    """CC-06: Prune advisory catalog exposure to the active MiMo roster plus explicitly eligible/used CCs."""
+    if not planner_advice:
+        return known
+    from . import cc_roster
+    keep = set(eligible or ()) | set(used or ())
+    filtered = cc_roster.filter_catalog(known, profile='mimo_spark')
+    for cc_id in keep:
+        if cc_id in known and cc_id not in filtered:
+            filtered[cc_id] = known[cc_id]
+    return filtered
 
 
 def _capsules(known, eligible, used, file_chars, node=None, summaries=None, *, advisory=False, detail=None):
@@ -890,6 +910,12 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
                  budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
+    if model_packet:
+        notes = _operator_notes(host, task_id, 1200)
+        current_note = next((note for scope in (node_id, None) for note in reversed(notes)
+                             if note.get('text') and note.get('node_id') == scope), None)
+        if current_note:
+            fixed['latest_operator_note'] = current_note
     if performance:
         fixed['performance_context'] = performance
     from .rsi_cc_requests import pending
@@ -921,7 +947,8 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(known, eligible, used, file_chars, node=checker_node, advisory=planner_advice, detail=detail,
+            capsules=_capsules(_roster_known(known, eligible, used, planner_advice), eligible, used, file_chars,
+                               node=checker_node, advisory=planner_advice, detail=detail,
                                summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
                         brief_chars=budget,
@@ -969,7 +996,7 @@ PAGED_LISTS = (('history', 'operator', 'host_readings'), ('history', 'operator',
                ('failure', 'revisions'), ('failure', 'fix_notes'))
 # Kept whatever the budget: what the node is and the identities of what it takes.
 CORE = ('schema', 'task_id', 'node_id', 'state', 'preliminary', 'draft_final', 'inputs', 'limits_left', 'budget_left',
-        'bounds', 'reading', 'rule')
+        'latest_operator_note', 'bounds', 'reading', 'rule')
 REVISE_CORE = ('failure', 'current_final', 'draft_final', 'briefing')
 
 

@@ -170,3 +170,103 @@ def validate_broad_campaign(store, task_id):
                and aa['arms']['A'] == confirm['arms']['A'] for aa in aa_contracts):
             return
     raise ValueError('Broad acceptance requires matching host-verified A/A and full-quality confirmation')
+
+
+SCREENING_ONLY_SCOPES = {'smoke', 'screening', 'custody', 'delivered', 'version_smoke', 'diagnostic'}
+
+
+def validate_promotion(
+    store,
+    task_id,
+    *,
+    acceptance_attempt_id=None,
+    report_obs_id=None,
+    baseline_ttft_s=None,
+    max_ttft_regression_pct=None,
+    require_activation_markers=False,
+    require_parity_probe=False,
+):
+    """VE-01 & VE-02: Separate screening/smoke/custody from independent engine promotion.
+
+    Refuses promoting a candidate from smoke, screening, or Factory custody (`delivered`)
+    evidence alone, and requires binding to the exact acceptance attempt and verified
+    benchmark/correctness/quality report on the tested artifact.
+    """
+    host = getattr(store, '_store', store)
+    records = host.dump(task_id)
+    observations = records.get('observations', [])
+    attempts = {a['attempt_id']: a for a in records.get('attempts', [])}
+
+    if acceptance_attempt_id is not None:
+        attempt = attempts.get(acceptance_attempt_id)
+        if attempt is None:
+            raise ValueError(f'Promotion requires an existing acceptance attempt: {acceptance_attempt_id!r} not found')
+        if attempt.get('state') != 'succeeded':
+            raise ValueError(f'Acceptance attempt {acceptance_attempt_id!r} did not succeed (state={attempt.get("state")!r})')
+
+    selected = None
+    for obs in reversed(observations):
+        if report_obs_id is not None:
+            if obs.get('obs_id') == report_obs_id:
+                selected = obs
+                break
+        elif obs.get('kind') in {'lab_report', 'lab_result'}:
+            selected = obs
+            break
+
+    if selected is None:
+        raise ValueError('Engine promotion requires a verified Lab acceptance report; custody/delivered receipts cannot authorize promotion')
+
+    kind = selected.get('kind')
+    values = selected.get('values') or {}
+    if kind in {'lab_request', 'lab_delivery_blocker'}:
+        raise ValueError('Factory custody or delivery receipts are not engine promotion evidence')
+
+    scope = str(values.get('scope') or (values.get('report') or {}).get('scope') or values.get('stage') or '').lower()
+    if scope in SCREENING_ONLY_SCOPES:
+        raise ValueError(f'Screening/smoke evidence ({scope!r}) cannot authorize engine promotion')
+
+    if kind == 'lab_report':
+        if values.get('valid') is not True:
+            raise ValueError('Promotion requires a valid Lab report')
+        report = values.get('report') or {}
+        if report.get('verdict') != 'pass':
+            raise ValueError(f'Promotion requires a passing Lab verdict (got {report.get("verdict")!r})')
+        report_attempt = values.get('attempt_id') or report.get('attempt_id') or values.get('request_id')
+        if acceptance_attempt_id is not None and report_attempt != acceptance_attempt_id:
+            raise ValueError(f'Acceptance attempt mismatch: expected {acceptance_attempt_id!r}, report bound to {report_attempt!r}')
+        has_metrics = bool(report.get('metrics') or report.get('measurements') or report.get('benchmarks'))
+        has_checks = bool(report.get('checks'))
+        if not (has_metrics or has_checks):
+            raise ValueError('Promotion requires matched benchmark and correctness evidence in the Lab report')
+        # uSmith Sec. 7 anti-gaming gates: prevent ITL-only TTFT gaming, unactivated stock passes, and numerical drift.
+        metrics = report.get('metrics') or {}
+        if baseline_ttft_s is not None and max_ttft_regression_pct is not None:
+            cand_ttft = metrics.get('ttft_s') or metrics.get('median_ttft_s')
+            if cand_ttft is None:
+                raise ValueError('Promotion TTFT gate enabled but Lab report omitted ttft_s / median_ttft_s')
+            max_allowed = float(baseline_ttft_s) * (1.0 + float(max_ttft_regression_pct) / 100.0)
+            if float(cand_ttft) > max_allowed:
+                raise ValueError(
+                    f'Promotion rejected by TTFT anti-gaming gate: candidate TTFT {cand_ttft}s exceeds '
+                    f'allowed {max_allowed:.3f}s (+{max_ttft_regression_pct}% over baseline {baseline_ttft_s}s)'
+                )
+        if require_activation_markers:
+            markers = report.get('engine_markers') or values.get('engine_markers') or []
+            if not markers:
+                raise ValueError('Promotion rejected: opt-in activation marker required but engine_markers is empty (candidate may have executed stock path)')
+        if require_parity_probe:
+            parity = report.get('parity_probe') or values.get('parity_probe')
+            if not isinstance(parity, dict) or parity.get('passed') is not True:
+                raise ValueError('Promotion rejected: passing 3-prompt greedy/logit parity_probe is required')
+        return dict(promoted=True, obs_id=selected['obs_id'], request_id=values.get('request_id'),
+                    attempt_id=report_attempt, verdict=report.get('verdict'))
+
+    if kind == 'lab_result':
+        if values.get('verdict') not in {'accept', 'pass'}:
+            raise ValueError(f'Promotion requires a passing/accepted lab_result verdict (got {values.get("verdict")!r})')
+        if acceptance_attempt_id is not None and values.get('attempt_id') and values.get('attempt_id') != acceptance_attempt_id:
+            raise ValueError(f'Acceptance attempt mismatch: expected {acceptance_attempt_id!r}, got {values.get("attempt_id")!r}')
+        return dict(promoted=True, obs_id=selected['obs_id'], attempt_id=values.get('attempt_id'), verdict=values.get('verdict'))
+
+    raise ValueError(f'Unsupported promotion evidence kind: {kind!r}')

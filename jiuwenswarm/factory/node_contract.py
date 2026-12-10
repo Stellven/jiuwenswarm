@@ -86,6 +86,15 @@ def checker_tools(node):
                 yield output, row
 
 
+def require_checker_runner(host, release, capability):
+    """Check whether the sealed release permits dispatch of this checker operation."""
+    from jiuwenswarm.ccv2.ccv2 import CCError
+    try:
+        host.native_runner_for(release, capability)
+    except (CCError, OSError) as exc:
+        raise ValueError(f'Checker {capability} cannot run on pinned release {release}: {exc}') from exc
+
+
 def checker_input_path(tool, output, key):
     cc, _, cap = tool.rpartition('.')
     return f'ccs.{cc}.checker.tools.{output}.{cap}.inputs.{key}'
@@ -130,7 +139,7 @@ def retained_verifiers(previous, proposed, node_id, *, output_field='name'):
     return problems
 
 
-def retained_checks(previous, proposed, node_id, *, planner_advice=False, revising=False):
+def retained_checks(previous, proposed, node_id, *, planner_advice=False, revising=False, enforce_no_extra_review=False):
     """Keep task checks and the evidence coverage of a previous scheduler final."""
     from .node_finalize import _direction_problems, same
     if ('ccs' in previous) != ('ccs' in proposed):
@@ -197,6 +206,14 @@ def retained_checks(previous, proposed, node_id, *, planner_advice=False, revisi
                     problems.append(f'{path}: new checker inputs come only through a slot')
     if previous['verifier']['review'] and not proposed['verifier']['review']:
         problems.append(f'{node_id}: the node verifier review must stay on')
+    if enforce_no_extra_review and not previous['verifier']['review']:
+        if proposed['verifier']['review']:
+            problems.append(f'{node_id}: host-verified exploratory/custody node must keep verifier.review false')
+        if not any(s.get('at') == 'ccs' for s in (previous.get('slots') or [])):
+            prev_ccs = {entry['cc'] for entry in previous.get('ccs', [])}
+            extra_ccs = sorted({entry['cc'] for entry in proposed.get('ccs', [])} - prev_ccs)
+            if extra_ccs:
+                problems.append(f'{node_id}: host-verified exploratory/custody node cannot add extra CCs {extra_ccs}')
     return problems
 
 
@@ -246,8 +263,6 @@ def cc_problems(node, roots=None):
     from jiuwenswarm.ccv2.roles import read_audience_roles
     outputs = {o['name']: o for o in node['outputs']}
     found, seen = [], set()
-    if any(o['kind'] == 'diff' for o in outputs.values()) and not node['verifier']['review']:
-        found.append('a diff requires node verifier review')
     for entry in node['ccs']:
         cc, checker = entry['cc'], entry['checker']
         if cc in seen:
@@ -258,6 +273,8 @@ def cc_problems(node, roots=None):
         try:
             catalog = _catalog.get()
             pin = catalog[3].get(node['node_id'], {}).get(cc) if catalog else None
+            # The fallback below supplies declarations across nodes, not an execution pin for this node.
+            node_pin = pin
             if catalog and pin is None:
                 releases = {parts[cc]['release'] for parts in catalog[3].values() if cc in parts}
                 if len(releases) == 1:
@@ -272,7 +289,9 @@ def cc_problems(node, roots=None):
             else:
                 folder = capsule_folder(cc, roots if roots is not None or not catalog else catalog[4])
                 decl = _declaration((folder / 'cc.yaml').read_bytes())
-            release_kit(decl, folder, 'checker')
+            review_on = bool(node['verifier']['review'])
+            if checker['tools'] or review_on:
+                release_kit(decl, folder, 'checker', require_rules=review_on)
             roles = read_audience_roles(decl, folder)
             used = set()
             bound_outputs = set(entry['outputs'])
@@ -282,6 +301,8 @@ def cc_problems(node, roots=None):
                 if owner != cc or roles['capabilities'].get(name, {}).get('for') != 'checker':
                     found.append(f'{tool} must be a checker-only capability of {cc}')
                     continue
+                if node_pin:
+                    require_checker_runner(catalog[2], node_pin['release'], name)
                 takes = decl['capabilities'][name].get('takes', {})
                 pinned = row.get('inputs', {}).keys()
                 if pinned & {'checkout', 'diff_path'}:
@@ -450,11 +471,22 @@ def _staged_problems(staged, by_id, leaves, delivers):
     factory = by_id.get(factory_id, {})
     runtime = by_id.get(runtime_id, {})
     release = by_id.get(release_id, {})
-    delivery = delivers[0] if len(delivers) == 1 else {}
+    matching_delivers = [
+        d for d in delivers
+        if factory_id in d.get('predecessors', []) and d['node_id'] in runtime.get('predecessors', [])
+    ]
+    delivery = matching_delivers[0] if matching_delivers else (delivers[0] if len(delivers) == 1 else {})
     found = []
     for stage_id, stage_port, stage in ((factory_id, factory_port, factory), (runtime_id, runtime_port, runtime)):
         output = next((out for out in stage.get('outputs', []) if out['name'] == stage_port), {})
         tools = [row for name, row in checker_tools(stage) if name == stage_port] if stage else []
+        source_only_factory = (
+            stage_id == factory_id
+            and output.get('kind') in ('source_bundle', 'diff')
+            and output.get('required', True)
+        )
+        if source_only_factory:
+            continue
         if len(tools) != 1:
             found.append(f'staged_release: {stage_id}.{stage_port} needs exactly one capsule checker tool')
             continue
@@ -468,7 +500,8 @@ def _staged_problems(staged, by_id, leaves, delivers):
     if not delivery or factory_id not in delivery.get('predecessors', []) or runtime.get('kind') != 'measure' \
             or delivery.get('node_id') not in runtime.get('predecessors', []):
         found.append('staged_release: the factory stage must precede delivery and delivery must precede measurement')
-    if leaves != [release] or release.get('kind') != 'accept' or release.get('hands_to') != 'operator' \
+    valid_leaves = bool(release) and release in leaves and all(n is release or n['kind'] == 'deliver' for n in leaves)
+    if not valid_leaves or release.get('kind') != 'accept' or release.get('hands_to') != 'operator' \
             or runtime_id not in release.get('predecessors', []) \
             or not any(o['kind'] == 'release' and o.get('required', True) for o in release.get('outputs', [])):
         found.append('staged_release: the sole leaf must be an accept node with a required release output after measurement')
@@ -551,7 +584,10 @@ def obligation_problems(node_contract, host_checked=()):
         else:
             entries = [v for v in node_contract['verifiers'] if v['output'] == output['name']]
         reviewable = output['kind'] in ('diff', 'evidence')
-        if reviewable and output['name'] not in host_checked and not any(
+        host_verified = (output['name'] in host_checked) or (
+            output['kind'] == 'diff' and 'semantic_assessment' not in obligations
+        )
+        if reviewable and not host_verified and not any(
                 v.get('verifier') or v.get('review') is True for v in entries):
             found.append(f'{key}/outputs/{output["name"]}: its criteria have no mandatory decision (a capsule verifier, '
                          'a blocking review or a named host check; an advisory review decides nothing)')

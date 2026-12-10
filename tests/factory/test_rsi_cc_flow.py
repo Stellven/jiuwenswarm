@@ -1,5 +1,6 @@
 """Exercise the RSI CLI, Scheduler admission, Factory qualification and consumer together."""
 import copy
+import difflib
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
 from jiuwenswarm.factory import api, cc_factory, cc_selection, node_contract, rsi_cc_requests, scheduler, scheduler_actions
-from jiuwenswarm.factory import cc_proposal_intake
+from jiuwenswarm.factory import cc_proposal_intake, rsi_cc_lookup
 from jiuwenswarm.factory.node_finalize import draft_final
 from jiuwenswarm.factory.node_worker import actor_catalog
 from jiuwenswarm.factory.store import Store
@@ -32,7 +33,7 @@ def node(*args):
     return subprocess.check_output(['node', *map(str, args)], cwd=PACKAGE, text=True).strip()
 
 
-def rsi_finding(workspace):
+def rsi_finding(workspace, description):
     node('rsi/cli/index.js', 'init', '--workspace', workspace, '--factory', ROOT)
     return json.loads(node('--input-type=module', '-e', """
         import {Store} from './rsi/store/index.js';
@@ -41,16 +42,16 @@ def rsi_finding(workspace):
         const {factoryId} = store.events().find(e=>e.type==='workspace_config').payload;
         const ref = store.put(createRecord({factory_id:factoryId, kind:'artifact',
           producer:{role:'orchestrator', skills:[], models:[]},
-          payload:{artifact_type:'rsi_diagnosis_advisory', content:{finding:'Check negative token reservations'}}}));
+          payload:{artifact_type:'rsi_diagnosis_advisory', content:{finding:process.argv[2]}}}));
         console.log(JSON.stringify(ref));
         store.close();
-    """, workspace))
+    """, workspace, description))
 
 
-def contract_file(tmp_path):
+def contract_file(tmp_path, objective='Check token reservations'):
     doc = json.loads((SOURCE.parents[1] / 'contracts/star-deepseek-v2.json').read_text())
-    inspect = dict(node_id='inspect', kind='inspect', objective='Check token reservations', hands_to='deliver',
-        stage='preliminary', outputs=[dict(name='result', kind='evidence', criteria=['Correct token count'])],
+    inspect = dict(node_id='inspect', kind='inspect', objective=objective, hands_to='deliver',
+        stage='preliminary', outputs=[dict(name='result', kind='evidence', criteria=[objective])],
         ccs=[], slots=[dict(id='bind', at='ccs', kind='ccs', **{'from': 'catalog'})], verifier={'review': True})
     deliver = dict(node_id='deliver', kind='deliver', objective='Send results', hands_to='lab_manager',
         predecessors=['inspect'], outputs=[dict(name='lab', kind='lab_request')],
@@ -132,32 +133,83 @@ def test_admitted_proposal_creates_and_qualifies_one_operation_without_intake(tm
         assert any(row['registration']['values']['cc'] == name for row in trace['cc_requests'])
 
 
-@pytest.mark.parametrize('mode', ['new', 'indirect', 'direct'])
-def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
+def precision_outputs(error, equal):
+    return {'result': dict(max_abs_error=error, rmse=float(error), within_budget=error == 0,
+                           exact_equal=equal, exact_gate=equal, numerical_change=not equal,
+                           approximation_gate=error == 0, qualification='cpu_reference_qualified',
+                           model_quality_proven=False)}
+
+
+def precision_inputs(reference, candidate):
+    return {'request': {'reference': [reference], 'candidate': [candidate]}}
+
+
+def precision_patch(bundle):
+    # The shipped implementation rounds the integer to binary64 before subtracting.
+    replacements = {
+        'cc.yaml': [('version: 1.0.3', 'version: 1.0.4')],
+        'components/precision.py': [
+            ('import math', 'from fractions import Fraction\nimport math'),
+            ('abs(a-b) for a,b in zip(reference,candidate)',
+             'abs(a-b) if type(a) is type(b) else float(abs(Fraction(a)-Fraction(b)))\n'
+             '              for a,b in zip(reference,candidate)')],
+    }
+    patch = []
+    for name, edits in replacements.items():
+        original = (bundle / name).read_text(encoding='utf-8')
+        updated = original
+        for before, after in edits:
+            assert updated.count(before) == 1
+            updated = updated.replace(before, after)
+        patch.extend(difflib.unified_diff(original.splitlines(True), updated.splitlines(True),
+                                          fromfile='a/' + name, tofile='b/' + name))
+    return ''.join(patch).encode()
+
+
+@pytest.mark.parametrize('scenario', ['new', 'indirect', 'direct',
+    pytest.param('native', marks=pytest.mark.skipif(not os.environ.get('FACTORY_CC_PATCH_TEST_IMAGE'),
+        reason='Set FACTORY_CC_PATCH_TEST_IMAGE to a local digest-pinned Python image'))])
+def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
     if not shutil.which('node') or int(node('--version').lstrip('v').split('.')[0]) < 24:
         pytest.skip('RSI CLI requires Node 24')
     monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
     workspace, home = tmp_path / 'controller', tmp_path / 'factory'
-    finding = rsi_finding(workspace)
+    native = scenario == 'native'
+    mode = 'direct' if native else scenario
+    why = 'Measure the full error for mixed integer and floating-point tensors' if native else 'Handle negative token reservations'
+    finding = rsi_finding(workspace, why)
     spec = copy.deepcopy(intake)
     target = spec['targets'][0]
-    cc = PATCH_CC if mode == 'direct' else CC
+    cc = 'engine.precision_lab' if native else PATCH_CC if mode == 'direct' else CC
+    operation = 'evaluate' if native else 'reserve'
+    actor_inputs = precision_inputs(2**53 + 3, float(2**53 + 4)) if native else {
+        'argument': -3 if mode == 'direct' else {'tokens': -3}}
+    expected = precision_outputs(1.0, False) if native else {'result': 0}
     options = dict(component_map=[TARGET], max_seconds=120)
     with Store(home) as store:
         host = Host(home / 'ccstore', session_grants=['process.exec'])
         parent = None
         extra = []
         if mode == 'direct':
-            bundle = tmp_path / 'existing'
             image = os.environ.get('FACTORY_CC_PATCH_TEST_IMAGE')
-            _bundle(bundle, image)
+            if native:
+                bundle = ROOT / 'jiuwenswarm/factory/ccs/precision_lab'
+                profile = dict(route='ccv2-native-image', runner_image=image,
+                    regression=dict(inputs=precision_inputs(2**53 + 1, float(2**53)),
+                                    parent_outputs=precision_outputs(0.0, False), expected_outputs=expected),
+                    happy=dict(inputs=precision_inputs(3, 3), expected_outputs=precision_outputs(0, True)))
+                patch_bytes = precision_patch(bundle)
+            else:
+                bundle = tmp_path / 'existing'
+                _bundle(bundle, image)
+                profile = dict(route='ccv2-image' if image else 'ccv2-fixture',
+                    regression=dict(inputs={'argument': -1}, parent_outputs={'result': -1}, expected_outputs={'result': 0}),
+                    happy=dict(inputs={'argument': 3}, expected_outputs={'result': 3}))
+                patch_bytes = _patch(bundle, image=bool(image))
             parent = host.prepare(bundle)
-            options['patch_profiles'] = {'reserve': dict(cc=cc, parent_release=parent, operation='reserve',
-                route='ccv2-image' if image else 'ccv2-fixture',
-                regression=dict(inputs={'argument': -1}, parent_outputs={'result': -1}, expected_outputs={'result': 0}),
-                happy=dict(inputs={'argument': 3}, expected_outputs={'result': 3}))}
+            options['patch_profiles'] = {operation: dict(cc=cc, parent_release=parent, operation=operation, **profile)}
             patch = tmp_path / 'repair.diff'
-            patch.write_bytes(_patch(bundle, image=bool(image)))
+            patch.write_bytes(patch_bytes)
             extra = ['--patch', patch]
         else:
             if mode == 'indirect':
@@ -167,7 +219,7 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
             entry.write_bytes(json.dumps(spec).encode())
             options['request_intakes'] = {cc: dict(path=str(entry), sha256=hashlib.sha256(entry.read_bytes()).hexdigest())}
         store.create_task(dict(task_id='task', objective='Verify an RSI capsule change',
-            contract_id=str(contract_file(tmp_path)), constraints={'cc_factory': options}, allowed_effects=['process.exec']))
+            contract_id=str(contract_file(tmp_path, why)), constraints={'cc_factory': options}, allowed_effects=['process.exec']))
         seed_plan(store, store.get_task('task'))
         if mode == 'indirect':
             original = cc_factory.run(store, 'task', intake, request(store), runner=role_runner(reserve=ARGUMENT))
@@ -177,13 +229,13 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
             catalog = scheduler.catalog()
             catalog[cc] = dict(version='1.0.0', folder=str(bundle))
             monkeypatch.setattr(scheduler, 'catalog', lambda: catalog)
-        evidence = store.append_observation('task', dict(kind='reservation_example', values={'tokens': -1}))
+        evidence = store.append_observation('task', dict(kind='operation_example',
+            values=profile['regression'] if native else {'tokens': -1}))
         proposal = dict(mode=mode, cc=cc, finding_ref=finding, finding_id=evidence['obs_id'],
-                        why='Handle negative token reservations', capability='reserve')
-        if parent:
-            proposal['parent_release'] = parent
+                        why=why, capability=operation)
         if mode == 'direct':
-            proposal['check_profile'] = 'reserve'
+            proposal['parent_release'] = parent
+            proposal['check_profile'] = operation
         path = tmp_path / 'proposal.json'
         path.write_text(json.dumps(proposal))
         args = ['rsi/cli/index.js', 'cc-request', '--workspace', workspace, '--factory-checkout', ROOT, '--home', home,
@@ -198,6 +250,12 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
         sent = api.dispatch(store, 'task', 'scheduler.cc_request',
                             {'inputs': dict(node_id='inspect', **hint['request'])})['result']
         assert sent['admitted'], sent
+        if mode == 'indirect':
+            packet = dict(proposal=submission['proposal_id'], route=dict(home=str(home), task_id='task',
+                          node_id='inspect', finding_id=evidence['obs_id']))
+            reader = PACKAGE / 'operations/repair_receipts.py'
+            rows = json.loads(subprocess.check_output([sys.executable, str(reader)], input=json.dumps(packet), text=True))
+            assert dict(kind='scheduler_parent', ref=sent['request_id'], parent_release=parent) in rows
         if mode != 'direct':
             # Only the generative roles are deterministic test substitutes.
             run = cc_factory.run
@@ -217,21 +275,20 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
         child = cc_selection.resolve(store, 'task', sent['request_id'])
         assert child and child['release'] != parent
         binding = scheduler_actions.selected_capsules(store, 'task', 'inspect')[cc]
-        assert binding['release'] == child['release'] and 'reserve' in binding['capabilities']
-        arg = -3 if mode == 'direct' else {'tokens': -3}
+        assert binding['release'] == child['release'] and operation in binding['capabilities']
         task = store.get_task('task')
         current = next(n for n in plan_get(store, 'task')['nodes'] if n['node_id'] == 'inspect')
         final = draft_final(scheduler.preliminary_for(task, current, node_contract.for_task(task)))
         final['ccs'] = [dict(cc=cc, outputs=['result'], checker={'tools': []})]
-        final['work'] = {'capability': cc + '.reserve'}
-        admitted = scheduler.finalize(store, 'task', 'inspect', final, 'Run the qualified reserve operation')
+        final['work'] = {'capability': cc + '.' + operation}
+        admitted = scheduler.finalize(store, 'task', 'inspect', final, 'Run the qualified ' + operation + ' operation')
         assert admitted['admitted'], admitted
         current = next(n for n in plan_get(store, 'task')['nodes'] if n['node_id'] == 'inspect')
         dispatch = scheduler.bind_dispatch(store, 'task', current)
         assert dispatch['releases'][cc]['release'] == child['release']
         actor = actor_catalog([SOURCE.parent], home / 'ccstore', ['process.exec'], tmp_path, home, 'task', 'inspect')
-        actual = actor.host.call(actor.release_for(cc), 'reserve', {'argument': arg}, grants=['process.exec'])
-        assert actual['state'] == 'succeeded' and actual['outputs'] == {'result': 0}, actual
+        actual = actor.host.call(actor.release_for(cc), operation, actor_inputs, grants=['process.exec'])
+        assert actual['state'] == 'succeeded' and actual['outputs'] == expected, actual
         trace = TRACE['trace_run'](home, TRACE['factory_run_id'](str(home), 'task'), str(home), True)
         chosen = next(row for row in trace['cc_requests'] if row['request_id'] == sent['request_id'])
         assert chosen['registration']['values']['release'] == child['release']
@@ -241,5 +298,39 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, mode):
             proof, = trace['qualification_receipts']
             assert proof['values']['source']['patch_sha256'] == hashlib.sha256(patch.read_bytes()).hexdigest()
             assert set(proof['values']['calls']) == {'parent_regression', 'child_regression', 'child_happy'}
-        print(json.dumps(dict(mode=mode, proposal=submission['proposal_id'], parent=parent,
-                              release=child['release'], call=actual['key'], output=actual['outputs'])))
+        report = dict(mode=mode, cc=cc, proposal=submission['proposal_id'], request=sent['request_id'],
+                      registration=chosen['registration']['observation_id'], parent=parent,
+                      release=child['release'], call=actual['key'], output=actual['outputs'])
+        if native:
+            before, after = host.release(parent)[0], host.release(child['release'])[0]
+            assert proof['release']['manifest']['native_runner'] == {'operation': operation, 'image': image}
+            with Store.open_readonly(home) as reader:
+                inventory = rsi_cc_lookup.lookup(reader, 'task', 'inspect', evidence['obs_id'], {'cc': cc})
+            pinned, = inventory['candidates']
+            assert pinned['source'] == 'node_final' and pinned['release'] == child['release']
+            assert before['id'] == after['id'] == cc
+            assert (before['version'], after['version']) == ('1.0.3', '1.0.4')
+            assert before['bindings'] == after['bindings']
+            assert after['bindings'][after['capabilities'][operation]['using']]['kind'] == 'native'
+            assert actual['release'] == child['release'] and actual['capability'] == operation
+            assert actual['provenance']['native_runner_image'] == image
+            assert actual['effects']['assurance'] == 'container' and 'network_disabled' in actual['effects']['enforced']
+            value = proof['values']
+            assert (value['route'], value['native_runner_image']) == ('ccv2-native-image', image)
+            assert store.read('task', proof['observation_id'])['values']['native_runner_image'] == image
+            calls = {name: host.status(key) for name, key in value['calls'].items()}
+            assert calls['parent_regression']['release'] == parent
+            assert calls['child_regression']['release'] == calls['child_happy']['release'] == child['release']
+            for row in calls.values():
+                assert row['capability'] == operation and row['provenance']['native_runner_image'] == image
+                assert row['effects']['assurance'] == 'container' and 'network_disabled' in row['effects']['enforced']
+            assert calls['parent_regression']['outputs'] == profile['regression']['parent_outputs']
+            assert calls['child_regression']['outputs'] == expected
+            assert calls['child_happy']['outputs'] == profile['happy']['expected_outputs']
+            report.update(parent_version=before['version'], child_version=after['version'], operation=operation,
+                route=value['route'], runner_image=image, assurance=actual['effects']['assurance'],
+                enforced=actual['effects']['enforced'], qualification=proof['observation_id'],
+                checks={name: {'key': row['key'], 'release': row['release'], 'outputs': row['outputs'],
+                               'runner_image': row['provenance']['native_runner_image'], 'assurance': row['effects']['assurance']}
+                        for name, row in calls.items()})
+        print(json.dumps(report))

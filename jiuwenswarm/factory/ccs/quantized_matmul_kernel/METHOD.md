@@ -5,7 +5,7 @@
 Use the actor's deterministic callable tools in your own session before editing or handing off:
 
 1. **Anchor hooks with `backend.build_quantized_matmul_kernel.locate_hooks`** — pass `checkout` (and optional `patterns` / `globs`) to get exact `{file, line, symbol, text}` locations for CUDA quantized matmul and grouped-expert dispatch hooks (`ggml_cuda_op_mul_mat_vec_q`, `ggml_cuda_mul_mat_id`, `mmvq`, `mmq`) without blind grepping.
-2. **Keep edits surgical & off by default** — stay within the allowed source files, preserve stock behavior when `LLAMA_QMM_SWITCH` is unset/non-`1`, and follow the marker/invariant contract below.
+2. **Keep edits surgical and honor the pinned activation policy** — stay within the allowed source files and preserve stock behavior on the disabled path. The examples below use `default_off`. When the node pins `default_on`, unset enables the override on eligible inputs and `LLAMA_QMM_SWITCH=0` takes the quiet stock path. Expect the `env_gate_default_on` source row and inspect the explicit zero path by hand.
 3. **Self-verify with `backend.build_quantized_matmul_kernel.local_patch_check`** — validate `base_commit`, `head`, `diff_sha256`, changed paths, UTF-8/size limits, absence of merge-conflict markers, and lightweight syntax directly in your session.
 4. **Source-only delivery boundary** — deliver the verified source diff/commit on your owned checkout for checker and Lab Manager custody; **no Factory Docker image build is required** in this specialist node.
 
@@ -108,3 +108,13 @@ Keep evidence for these component obligations with the candidate. The CC checker
 - A budget taken from the requested size alone, without the admission and fallback described under Resource admission.
 - An edit outside the allowlist or inside a protected path, a diff that does not apply, or a syntax error in a new file.
 - A speed or benefit claim without a same-flag stock comparison on the target hardware.
+
+## GB10 Between-Kernel & CUDA Graph Playbook (uSmith Blackwell Lessons)
+
+- **Between-kernel boundaries > single-kernel micro-tuning:** On Blackwell MoE decode, eliminating kernel-boundary HBM round-trips and host syncs saves >2x more latency than isolated matmul micro-tuning.
+- **Preserve whole-step CUDA Graph capture:** Never introduce per-layer host synchronization inside ggml_cuda_mul_mat_id or get_mmvq_mmid_max_batch on decode (atch=1..8).
+- **Target GGML_TYPE_IQ2_XS and GGML_TYPE_MXFP4:** Prioritize in-register dequantization and mmvq / mmq-few dispatch for Uniform IQ2_XS (94.04 GB, full GPU offload) and selective MXFP4 packs.
+- **Negative results (DO NOT repeat):**
+  - Do NOT fuse full Attention + MoE into one megakernel (causes register/icache pressure regression, +244 us in uSmith).
+  - Do NOT fuse MoE gate/up and down GEMMs into a single persistent kernel when overlapping pairs drain earlier (+68 us regression).
+  - Always gate behind LLAMA_QMM_SWITCH=1 and emit GGML_LOG_INFO("quantized_matmul_kernel: active ...") visible at -lv 3.

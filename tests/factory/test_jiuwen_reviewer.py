@@ -6,7 +6,22 @@ from threading import Thread
 
 import pytest
 
-from jiuwenswarm.factory.node_check import JiuwenReviewer, _role_decision
+from jiuwenswarm.factory.node_check import ExecutionError, JiuwenReviewer, _role_decision
+
+
+@pytest.mark.parametrize('failure', [ConnectionError, RuntimeError])
+def test_reviewer_reports_transport_failure_as_retryable_execution_error(monkeypatch, failure):
+    from jiuwenswarm.factory import deep_agent_runtime
+
+    async def unavailable(**settings):
+        raise failure(f'Connection failed with {settings["api_key"]}')
+
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-private-key')
+    monkeypatch.setattr(deep_agent_runtime, 'invoke_factory_deep_agent', unavailable)
+    reviewer = JiuwenReviewer('http://localhost/v1', 'fixture')
+
+    with pytest.raises(ExecutionError, match='Connection failed with <redacted>'):
+        reviewer('Check the evidence.')
 
 
 def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monkeypatch):
@@ -25,7 +40,7 @@ def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monke
 
         def do_POST(self):
             requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
-            content = json.dumps(inconclusive if len(requests) == 1 else valid)
+            content = 'not json' if len(requests) == 1 else json.dumps(valid)
             payload = json.dumps(dict(id='completion', object='chat.completion', created=1, model='fixture',
                                       choices=[dict(index=0, message=dict(role='assistant', content=content),
                                                     finish_reason='stop')])).encode()

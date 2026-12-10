@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_expert_fill
-version: 2.0.4
+version: 2.0.8
 materials:
   guide:
     path: GUIDE.md
@@ -95,7 +95,7 @@ capabilities:
       this base. Static - only SOURCE-MAP paths touched (no kernel, graph builder
       or model graph edit); src/llama-moe-cache.{h,cpp} only gain const member functions
       (a read-only is-cached query; no changed line, no new member, no write); the
-      change reads LLAMA_EXPERT_FILL with its unset value off, LLAMA_EXPERT_FILL_SKIP_CACHED
+      change reads LLAMA_EXPERT_FILL according to the pinned activation policy, LLAMA_EXPERT_FILL_SKIP_CACHED
       with a cache query, and LLAMA_EXPERT_FILL_MAX_MIB; the fill is keyed on the
       router output, not on an expert matmul output; no write into tensor data or
       the mapping; no new graph op; the stats line names the tier counters (calls,
@@ -103,8 +103,8 @@ capabilities:
       reads, read_errors, fill_us). Compile - CPU build of llama-simple and llama-perplexity
       from base plus the change in a scratch directory. Runtime acceptance (with tiny_dir)
       - greedy llama-simple byte-identical to stock with the gate unset and set (resident
-      skip on and off), exactly one activation marker with the gate set and no expert_fill
-      line without it, consistent counters (calls and selected > 0, gpu_cached 0 on
+      skip on and off), exactly one activation marker when enabled and a quiet disabled
+      path, consistent counters (calls and selected > 0, gpu_cached 0 on
       a CPU build, with the resident skip off reads and bytes_read > 0 and host_resident_bytes
       0), a prompt-only run not filled, a prompt of several ubatches with the fill
       on every ubatch plus 96 greedy tokens byte-identical, LLAMA_EXPERT_FILL_MAX_MIB=1
@@ -118,6 +118,11 @@ capabilities:
       the change under review is judged (base, diff_path, carried_diff); done needs
       require_stage (default runtime acceptance).
     takes:
+      activation_policy:
+        kind: text
+        optional: true
+        description: default_off (legacy) or default_on. In default_on read
+          LLAMA_EXPERT_FILL with getenv and enable if unset or strcmp(value, "0") is nonzero.
       checkout:
         kind: text
         description: Root of the owned llama.cpp Git checkout.

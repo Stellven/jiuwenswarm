@@ -296,12 +296,15 @@ def _assert_compiler_rejects_delivery(tmp_path: Path, baseline_contract: tuple[P
     {'min_deliveries': 2.5}, {'max_deliveries': 2.5},
     {'mode': 'source_change'}, {'distinct': 'yes'}, {'distinct': 1},
     None, 'source_only', ['source_only'],
+    {}, {'min_deliveries': 5, 'max_deliveries': 3},
+    {'min_deliveries': 2.0}, {'max_deliveries': 2.0}, {'min_deliveries': 1.0e1},
 ], ids=[
     'min-0', 'min-neg1', 'min-17', 'max-0', 'max-neg1', 'max-17',
     'min-true', 'min-false', 'max-true', 'max-false',
     'min-float-2.5', 'max-float-2.5',
     'bad-mode', 'distinct-str', 'distinct-int',
     'delivery-null', 'delivery-str', 'delivery-list',
+    'empty', 'min-gt-max', 'min-whole-float', 'max-whole-float', 'min-sci-float',
 ])
 def test_invalid_delivery_rejected_at_compiler_and_factory_boundaries(tmp_path, baseline_contract, bad_delivery):
     tampered = _assert_compiler_rejects_delivery(tmp_path, baseline_contract, bad_delivery)
@@ -310,14 +313,10 @@ def test_invalid_delivery_rejected_at_compiler_and_factory_boundaries(tmp_path, 
 
 
 @pytest.mark.parametrize('bad_delivery', [
-    {'extra': 1}, {1: 'x'}, {}, {'min_deliveries': 5, 'max_deliveries': 3},
-    {'min_deliveries': 2.0}, {'max_deliveries': 2.0}, {'min_deliveries': 1.0e1},
-], ids=['extra-key', 'non-string-key', 'empty', 'min-gt-max', 'min-whole-float', 'max-whole-float', 'min-sci-float'])
+    {'extra': 1}, {1: 'x'},
+], ids=['extra-key', 'non-string-key'])
 def test_compiler_only_delivery_rejections_open_in_factory_schema(tmp_path, baseline_contract, bad_delivery):
-    """Compiler rejects unknown keys, empty dicts, min > max, and whole floats;
-    factory schema stays open (additionalProperties: true, no minProperties) and
-    requirements.py projection/parity for min > max and whole floats is deferred per Issue #115.
-    """
+    """Compiler rejects unknown keys and non-string keys; factory schema stays open (additionalProperties: true)."""
     tampered = _assert_compiler_rejects_delivery(tmp_path, baseline_contract, bad_delivery)
     assert req.problems(tampered) == []
 

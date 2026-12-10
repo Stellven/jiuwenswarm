@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Pause, Play, RefreshCw, Search, Settings, SkipForward } from 'lucide-react';
+import { FileText, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
+import { LineageInspectorModal } from './LineageInspectorModal';
 import { LineageRelayDrawer } from './LineageRelayDrawer';
-import { LiveBenchmarkingPage } from './LiveBenchmarkingPage';
+import { LiveBenchmarkingPage, type BenchmarkFocusDim } from './LiveBenchmarkingPage';
 import { RsiControlDeckPanel } from './RsiControlDeckPanel';
 import { ThreeLoopFlywheelCanvas } from './ThreeLoopFlywheelCanvas';
+import { ParallelRepoFactoryPanel } from './trackB/ParallelRepoFactoryPanel';
+import { computeRepoFactoryBenchmark, formatTrackBNavBadge } from './trackB/trackBApi';
+import { useTrackBRuns } from './trackB/useTrackBRuns';
 import {
   cockpitApi,
-  type BenchmarkDimensionKey,
   type CockpitLineage,
   type LiveBenchmarkPoint,
 } from './cockpitApi';
@@ -22,6 +25,7 @@ import {
   buildCockpitArtifact,
   capabilityBadgeMeta,
   deriveCompletedStep,
+  describeStepDetail,
   findMatchingLineage,
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
@@ -39,7 +43,7 @@ interface CockpitShellProps {
   renderFactoryStage?: (stage: 'intent' | 'planner' | 'scheduler') => ReactNode;
 }
 
-const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99']);
+const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99', 'repo_factory']);
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
@@ -53,9 +57,11 @@ export function CockpitShell({
   const { snapshot, loading, error, paused, togglePaused, pollIntervalMs, refresh } = useCockpitSnapshot();
 
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
-  const [benchSub, setBenchSub] = useState<'all' | BenchmarkDimensionKey>(
+  const trackB = useTrackBRuns(tab === 'track_b' || tab === 'benchmark' || tab === 'overview');
+  const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
+  const [benchSub, setBenchSub] = useState<BenchmarkFocusDim>(
     initialLoop === 'benchmark' && initialSub && VALID_BENCH_SUBS.has(initialSub)
-      ? (initialSub as 'all' | BenchmarkDimensionKey)
+      ? (initialSub as BenchmarkFocusDim)
       : 'all',
   );
   const [factorySub, setFactorySub] = useState<FactorySubTab>(
@@ -78,6 +84,9 @@ export function CockpitShell({
 
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
   const [resolvedTraceLineage, setResolvedTraceLineage] = useState<CockpitLineage | null>(null);
+  const [lineageModalOpen, setLineageModalOpen] = useState<boolean>(false);
+  const [replayActive, setReplayActive] = useState<boolean>(false);
+  const [replaySpeed, setReplaySpeed] = useState<1 | 2>(1);
   const [selectedCycleIndex, setSelectedCycleIndex] = useState<number | null>(null);
   const [manualStep, setManualStep] = useState<number | null>(null);
   const [modalArtifact, setModalArtifact] = useState<CockpitArtifactPayload | null>(null);
@@ -95,7 +104,7 @@ export function CockpitShell({
     setTabState(initialLoop);
     if (initialSub) {
       if (initialLoop === 'benchmark' && VALID_BENCH_SUBS.has(initialSub)) {
-        setBenchSub(initialSub as 'all' | BenchmarkDimensionKey);
+        setBenchSub(initialSub as BenchmarkFocusDim);
       } else if (initialLoop === 'factory' && VALID_FACTORY_SUBS.has(initialSub)) {
         setFactorySub(initialSub as FactorySubTab);
       } else if (initialLoop === 'lab' && VALID_LAB_SUBS.has(initialSub)) {
@@ -117,7 +126,7 @@ export function CockpitShell({
       setTabState(nextTab);
       if (nextSub) {
         if (nextTab === 'benchmark' && VALID_BENCH_SUBS.has(nextSub)) {
-          setBenchSub(nextSub as 'all' | BenchmarkDimensionKey);
+          setBenchSub(nextSub as BenchmarkFocusDim);
         } else if (nextTab === 'factory' && VALID_FACTORY_SUBS.has(nextSub)) {
           setFactorySub(nextSub as FactorySubTab);
         } else if (nextTab === 'lab' && VALID_LAB_SUBS.has(nextSub)) {
@@ -137,14 +146,34 @@ export function CockpitShell({
     [traceQuery],
   );
 
-  const series = snapshot?.live_benchmark.series ?? [];
+  const series = useMemo(
+    () => snapshot?.live_benchmark.series ?? [],
+    [snapshot?.live_benchmark.series],
+  );
   const activeSeriesIndex = useMemo(() => {
     if (series.length === 0) return -1;
+    const q = traceQuery.trim().toLowerCase();
+    if (q) {
+      const hitIdx = series.findIndex((pt) =>
+        [
+          pt.generation_label,
+          pt.task_id,
+          pt.intent_run_id,
+          pt.plan_id,
+          pt.run_id,
+          pt.release_digest,
+          pt.lab_request_id,
+          pt.report_sha256,
+          pt.rsi_driver?.diagnosis_key,
+        ].some((v) => v && v.toLowerCase().includes(q)),
+      );
+      if (hitIdx >= 0) return hitIdx;
+    }
     if (selectedCycleIndex !== null && selectedCycleIndex >= 0 && selectedCycleIndex < series.length) {
       return selectedCycleIndex;
     }
     return series.length - 1;
-  }, [selectedCycleIndex, series.length]);
+  }, [selectedCycleIndex, series, traceQuery]);
 
   const selectedPoint: LiveBenchmarkPoint | null =
     activeSeriesIndex >= 0 ? series[activeSeriesIndex] : null;
@@ -163,27 +192,75 @@ export function CockpitShell({
   const activeStepObj = E2E_STEPS[activeStep] ?? E2E_STEPS[0];
 
   const handleStepNext = useCallback(() => {
-    setManualStep((prev) => {
-      const base = prev !== null ? prev : completedStep;
-      return (base + 1) % E2E_STEPS.length;
-    });
-  }, [completedStep]);
+    setReplayActive(false);
+    const base = manualStep !== null ? manualStep : completedStep;
+    const next = (base + 1) % E2E_STEPS.length;
+    setManualStep(next);
+    const nextObj = E2E_STEPS[next];
+    if (nextObj) {
+      navigate(nextObj.tab, nextObj.sub);
+    }
+  }, [completedStep, manualStep, navigate]);
+
+  const handleToggleReplay = useCallback(() => {
+    if (replayActive) {
+      setReplayActive(false);
+      setManualStep(null);
+      setSelectedCycleIndex(null);
+      showToast('Exited REPLAY mode — resumed LIVE telemetry view');
+      return;
+    }
+    if (series.length === 0) {
+      showToast('No recorded benchmark cycles in backend yet to replay — keeping honest LIVE standby');
+      return;
+    }
+    setSelectedCycleIndex(0);
+    setManualStep(0);
+    setReplayActive(true);
+    showToast(`Started REPLAY across ${series.length} recorded cycle(s)`);
+  }, [replayActive, series.length, showToast]);
+
+  useEffect(() => {
+    if (!replayActive || series.length === 0) return undefined;
+    const intervalMs = replaySpeed === 2 ? 900 : 1800;
+    const timer = window.setInterval(() => {
+      setManualStep((prevStep) => {
+        const curStep = prevStep ?? 0;
+        if (curStep < E2E_STEPS.length - 1) {
+          return curStep + 1;
+        }
+        setSelectedCycleIndex((prevCycle) => {
+          const curCycle = prevCycle ?? 0;
+          return (curCycle + 1) % series.length;
+        });
+        return 0;
+      });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [replayActive, replaySpeed, series.length]);
 
   const handleTraceSubmit = useCallback(async () => {
     const ref = traceQuery.trim();
     if (!ref) {
       setResolvedTraceLineage(null);
+      setLineageModalOpen(false);
       return;
     }
     try {
       const chain = await cockpitApi.getLineage(ref);
       setResolvedTraceLineage(chain);
+      setLineageModalOpen(true);
       showToast(`Located cross-loop lineage ${chain.lineage_id}`);
     } catch {
       setResolvedTraceLineage(null);
-      showToast(`No exact lineage match for "${ref}" — highlighting local matches`);
+      if (selectedLineage) {
+        setLineageModalOpen(true);
+        showToast(`Showing closest local lineage match for "${ref}"`);
+      } else {
+        showToast(`No cross-loop lineage found in backend for "${ref}"`);
+      }
     }
-  }, [showToast, traceQuery]);
+  }, [selectedLineage, showToast, traceQuery]);
 
   const handleOpenArtifact = useCallback(
     (kind: CockpitArtifactKind, pointOverride?: LiveBenchmarkPoint) => {
@@ -205,6 +282,11 @@ export function CockpitShell({
     snapshot?.kpi.lab.status === 'live' &&
     snapshot?.kpi.rsi.status === 'live';
 
+  const trackBBadge = useMemo(
+    () => formatTrackBNavBadge(trackB.runs, trackB.online),
+    [trackB.online, trackB.runs],
+  );
+
   const navItems: Array<{
     id: CockpitLoopTab;
     label: string;
@@ -225,8 +307,20 @@ export function CockpitShell({
       id: 'rsi',
       label: 'RSI',
       activeCls: 'active-rsi',
-      badge: pendingApprovals > 0 ? `${pendingApprovals} Pending` : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
+      badge:
+        pendingApprovals > 0
+          ? `${pendingApprovals} Pending`
+          : snapshot?.kpi.rsi.status === 'live'
+            ? 'Synced'
+            : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
       alert: pendingApprovals > 0,
+    },
+    {
+      id: 'track_b',
+      label: 'Parallel Repo Factory',
+      activeCls: 'active-benchmark',
+      badge: trackBBadge.text,
+      alert: trackBBadge.alert,
     },
   ];
 
@@ -287,15 +381,23 @@ export function CockpitShell({
             />
           </div>
 
-          <div className="ck-sim-bar" title="Live Polling & E2E Step Inspector">
+          <div className="ck-sim-bar" title="Live Polling, Step Spotlight & Retained History Replay">
             <button
               type="button"
-              className={`ck-sim-btn ${!paused ? 'is-live' : ''}`}
-              onClick={togglePaused}
+              className={`ck-sim-btn ${!paused && !replayActive ? 'is-live' : ''}`}
+              onClick={() => {
+                if (replayActive) {
+                  setReplayActive(false);
+                  setManualStep(null);
+                  setSelectedCycleIndex(null);
+                } else {
+                  togglePaused();
+                }
+              }}
               data-testid="cockpit-poll-toggle"
             >
-              {paused ? <Play size={11} aria-hidden /> : <Pause size={11} aria-hidden />}
-              <span>{paused ? 'Paused' : 'Live'}</span>
+              {paused || replayActive ? <Play size={11} aria-hidden /> : <Pause size={11} aria-hidden />}
+              <span>{replayActive ? 'Exit Replay' : paused ? 'Paused' : 'Live'}</span>
             </button>
             <button
               type="button"
@@ -309,6 +411,27 @@ export function CockpitShell({
             </button>
             <button
               type="button"
+              className={`ck-sim-btn ${replayActive ? 'is-replay' : ''}`}
+              onClick={handleToggleReplay}
+              title="Replay retained real benchmark cycles step-by-step"
+              data-testid="cockpit-replay-btn"
+            >
+              <RotateCcw size={11} aria-hidden />
+              <span>{replayActive ? 'Replaying' : 'Replay'}</span>
+            </button>
+            {replayActive && (
+              <button
+                type="button"
+                className="ck-sim-btn"
+                onClick={() => setReplaySpeed((s) => (s === 1 ? 2 : 1))}
+                title="Toggle replay speed"
+                data-testid="cockpit-replay-speed"
+              >
+                <span>{replaySpeed}×</span>
+              </button>
+            )}
+            <button
+              type="button"
               className="ck-sim-btn"
               onClick={() => void refresh()}
               title="Refresh snapshot immediately"
@@ -319,13 +442,23 @@ export function CockpitShell({
           </div>
 
           <span
-            className={`ck-live-pill ${allLive ? '' : 'is-degraded'}`}
-            title={`Polling every ${(pollIntervalMs / 1000).toFixed(1)}s`}
+            className={`ck-live-pill ${replayActive ? 'is-replay' : allLive ? '' : 'is-degraded'}`}
+            title={
+              replayActive
+                ? `REPLAYING retained history (${replaySpeed}x) — click Exit Replay for live view`
+                : `Polling every ${(pollIntervalMs / 1000).toFixed(1)}s`
+            }
             data-testid="cockpit-heartbeat"
           >
             <span className="ck-pulse-dot" />
             <span className="ck-mono">
+              {replayActive ? 'REPLAY · ' : ''}
               {selectedPoint?.generation_label ?? 'Standby'} · {activeStep + 1}/8
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` (${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)})`
+                : ''}
             </span>
           </span>
         </div>
@@ -362,7 +495,15 @@ export function CockpitShell({
               )}
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              ● {activeStepObj.title}
+              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                : '● '}
+              {activeStepObj.title}
+              {activeStep === 5 &&
+              selectedLineage?.rsi_handoffs?.[0] &&
+              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                : ''}
             </span>
           </>
         )}
@@ -397,6 +538,17 @@ export function CockpitShell({
                   </button>
                 );
               })}
+              <button
+                type="button"
+                className={`ck-sub-btn ${benchSub === 'repo_factory' ? 'on-l2' : ''}`}
+                onClick={() => {
+                  setBenchSub('repo_factory');
+                  navigate('benchmark', 'repo_factory');
+                }}
+                data-testid="bench-sub-repo_factory"
+              >
+                Repo Factory ({repoBench.latest ? `${repoBench.latest.pct.toFixed(0)}%` : 'N/A'})
+              </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
               Roofline: 100% Max · Headroom: {latestHeadroom !== null ? `${latestHeadroom.toFixed(1)}%` : 'Awaiting Lab'}
@@ -512,25 +664,53 @@ export function CockpitShell({
             </div>
           </>
         )}
+
+        {tab === 'track_b' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">Track B Standalone Seam:</span>
+              <span className={`ck-pill ${trackB.preflight?.reachable ? 'ck-pill-l2' : 'ck-pill-muted'}`}>
+                {trackB.preflight?.reachable
+                  ? `● ${trackB.preflight.hostname ?? 'Remote x86'} (${trackB.preflight.ssh_target})`
+                  : '○ tcpuser01@100.95.174.50'}
+              </span>
+              <span className="ck-pill ck-pill-l1">
+                {trackB.activeCount} active · {trackB.runs.length} total runs
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
+              <span className="ck-mono" style={{ fontSize: 11, color: '#475569' }}>
+                Backend: {trackB.apiBase}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-ghost"
+                style={{ padding: '4px 10px', fontSize: 11 }}
+                onClick={() => void trackB.refreshPreflight()}
+                disabled={trackB.preflightLoading}
+                data-testid="cockpit-track-b-recheck-ssh"
+              >
+                <RefreshCw size={11} aria-hidden />
+                <span>Re-check SSH</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {/* ==================== MAIN VIEWPORT ==================== */}
-      {tab === 'factory' && factorySub !== 'summary' && renderFactoryStage ? (
-        <FactoryOverviewPanel
-          snapshot={snapshot}
-          subTab={factorySub}
-          onChangeSubTab={(next) => {
-            setFactorySub(next);
-            navigate('factory', next);
-          }}
-          onNavigate={navigate}
-          onOpenArtifact={handleOpenArtifact}
-          renderStage={renderFactoryStage}
-        />
-      ) : (
-        <div className="ck-scroll">
-          <main className="ck-main">
-            {error && (
+      <div className="ck-scroll">
+        <main className="ck-main">
+            {/* Track B parallel workspace: mounted persistently outside Track A BFF gates */}
+            <div style={{ display: tab === 'track_b' ? 'block' : 'none' }}>
+              <ParallelRepoFactoryPanel
+                trackB={trackB}
+                onOpenArtifact={(payload) => setModalArtifact(payload)}
+                onNotify={showToast}
+              />
+            </div>
+
+            {tab !== 'track_b' && error && (
               <div className="ck-banner-notice" role="alert">
                 <span>
                   <strong>Cockpit BFF Notice:</strong> {error} (retaining last verified telemetry snapshot)
@@ -541,7 +721,85 @@ export function CockpitShell({
               </div>
             )}
 
-            {loading && !snapshot ? (
+            {/* Step Focus Spotlight Banner (when stepping or replaying) */}
+            {tab !== 'track_b' && (manualStep !== null || replayActive) && (
+              <div
+                className={`ck-step-focus-banner loop-${activeStepObj.loop}`}
+                data-testid="cockpit-step-focus-banner"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0, flexWrap: 'wrap' }}>
+                  {replayActive && (
+                    <span className="ck-pill ck-pill-amber">REPLAY HISTORY</span>
+                  )}
+                  <span
+                    className={`ck-pill ${
+                      activeStepObj.loop === 0 ? 'ck-pill-l1' : activeStepObj.loop === 1 ? 'ck-pill-l2' : 'ck-pill-l3'
+                    }`}
+                  >
+                    ● {selectedPoint?.generation_label ?? 'Standby'} · {activeStepObj.title}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: '#334155' }}>
+                    {describeStepDetail(activeStep, selectedPoint, selectedLineage, snapshot)}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className={`ck-src-btn ${
+                      activeStepObj.loop === 1 ? 'ck-src-btn-l2' : activeStepObj.loop === 2 ? 'ck-src-btn-l3' : ''
+                    }`}
+                    style={{ padding: '4px 9px' }}
+                    onClick={() => handleOpenArtifact(activeStepObj.artifactKind)}
+                  >
+                    <FileText size={10} aria-hidden />
+                    <span>{activeStepObj.artifactLabel}</span>
+                  </button>
+                  {tab !== activeStepObj.tab && (
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      style={{ padding: '4px 9px', fontSize: 11 }}
+                      onClick={() => navigate(activeStepObj.tab, activeStepObj.sub)}
+                    >
+                      Inspect {activeStepObj.short} →
+                    </button>
+                  )}
+                  {tab !== 'overview' && (
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      style={{ padding: '4px 9px', fontSize: 11 }}
+                      onClick={() => navigate('overview')}
+                    >
+                      Overview
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`ck-btn ${
+                      activeStepObj.loop === 0 ? 'ck-btn-l1' : activeStepObj.loop === 1 ? 'ck-btn-l2' : 'ck-btn-l3'
+                    }`}
+                    style={{ padding: '4px 10px', fontSize: 11 }}
+                    onClick={handleStepNext}
+                  >
+                    Next Step ⏭
+                  </button>
+                  <button
+                    type="button"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '4px 8px', fontSize: 11 }}
+                    onClick={() => {
+                      setReplayActive(false);
+                      setManualStep(null);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {tab !== 'track_b' && (loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
               </div>
@@ -553,6 +811,7 @@ export function CockpitShell({
                       snapshot={snapshot}
                       activeStepLabel={`Step ${activeStep + 1}/8 · ${activeStepObj.short}`}
                       activeGenLabel={selectedPoint?.generation_label ?? 'Standby'}
+                      repoFactoryPct={repoBench.latest?.pct ?? null}
                       onNavigate={(next) => navigate(next)}
                     />
                     <div className="ck-overview-split">
@@ -585,6 +844,9 @@ export function CockpitShell({
                     snapshot={snapshot}
                     focusDim={benchSub}
                     selectedCycleIndex={activeSeriesIndex >= 0 ? activeSeriesIndex : null}
+                    trackBRuns={trackB.runs}
+                    trackBOnline={trackB.online}
+                    trackBApiBase={trackB.apiBase}
                     onChangeFocusDim={(dim) => {
                       setBenchSub(dim);
                       navigate('benchmark', dim);
@@ -594,12 +856,15 @@ export function CockpitShell({
                       setManualStep(null);
                     }}
                     onOpenArtifact={handleOpenArtifact}
+                    onOpenTrackB={() => navigate('track_b')}
                   />
                 )}
 
                 {tab === 'factory' && (
                   <FactoryOverviewPanel
                     snapshot={snapshot}
+                    selectedPoint={selectedPoint}
+                    selectedLineage={selectedLineage}
                     subTab={factorySub}
                     onChangeSubTab={(next) => {
                       setFactorySub(next);
@@ -641,12 +906,18 @@ export function CockpitShell({
                   />
                 )}
               </>
-            )}
+            ))}
           </main>
         </div>
-      )}
 
       <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
+      <LineageInspectorModal
+        lineage={resolvedTraceLineage ?? selectedLineage}
+        query={traceQuery}
+        open={lineageModalOpen}
+        onClose={() => setLineageModalOpen(false)}
+        onNavigate={navigate}
+      />
       {toast && <div className="ck-toast">{toast}</div>}
     </div>
   );

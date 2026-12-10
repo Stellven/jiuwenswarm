@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.builder
-version: 1.3.3
+version: 1.3.6
 materials:
   checker:
     path: CHECKER.md
@@ -30,7 +30,7 @@ capabilities:
     changes: [workspace.read]
   submit:
     does: Submit a durable build job. For Spark llama-server image delivery, set request.verify_image
-      to true to retain a GPU-free, network-isolated version and executable digest check. Inspect
+      to true to retain a GPU-free, network-isolated version and executable digest check. For local CPU compilation use target x86-64-cpu, build_target llama-server and delivery native. For an operator-provisioned CUDA 13 cross compiler use target spark-gb10 and delivery compiled. Inspect
       status and result after submission.
     takes:
       request: json

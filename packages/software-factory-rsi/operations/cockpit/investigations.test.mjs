@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Store} from '../../rsi/store/index.js';
+import {createRecord,digest} from '../../rsi/records/index.js';
+import {InvestigationFeed} from './investigations.mjs';
+
+test('QA and iteration reports follow evidence identity across polling and restart',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'rsi-investigation-'));
+  const store=new Store(join(dir,'controller'));
+  let feed=new InvestigationFeed(dir);
+  t.after(()=>{feed.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  const factory='example',run='same-run';
+  const append=(type,data)=>store.appendEvent(type,{factory_id:factory,...data});
+  const artifact=(type,content)=>store.put(createRecord({kind:'artifact',factory_id:factory,payload:{artifact_type:type,content}}));
+  store.appendEvent('workspace_config',{factoryId:factory});
+  function diagnosis(key) {
+    const opportunity=artifact('opportunity-fixture',key);
+    const ref=artifact('rsi_diagnosis_advisory',{summary:key});
+    append('observer_diagnosis_requested',{run_id:run,key,symptom:'Same symptom'});
+    append('orchestration_dispatch',{key,opportunity_ref:opportunity,message:'Started diagnosis'});
+    append('orchestration_result',{key,ref,message:'Recorded diagnosis'});
+    return {id:digest([factory,run,key]),opportunity,ref};
+  }
+  const a=diagnosis('first'),b=diagnosis('second');
+  append('rsi_cc_lookup_result',{ref:b.ref,reason:'Matched the release manifest',evidence_ids:['manifest-1']});
+  const session_id='iteration';
+  append('iteration_session_opened',{session_id,opportunity_ref:a.opportunity});
+  const proposal=artifact('m2_iteration_proposal',{hypothesis:'Reduce repeated reads',patch:'private patch'});
+  append('iteration_attempt_phase',{session_id,from:'proposing',to:'proposed',result:{ref:proposal}});
+  append('iteration_attempt_phase',{session_id,from:'reviewing',to:'rejected',result:{feedback:'Prediction misses the measured operation'}});
+  const first=feed.read(a.id),second=feed.read(b.id);
+  assert.deepEqual(first.messages.slice(-2).map(m=>m.role),['Change proposer','Critic']);
+  assert.match(first.messages.at(-2).body,/Reduce repeated reads/);
+  assert.match(first.messages.at(-1).body,/Prediction misses/);
+  assert.doesNotMatch(JSON.stringify(first),/private patch|Matched the release manifest/);
+  assert.equal(second.messages.at(-1).role,'QA');
+  assert.doesNotMatch(JSON.stringify(second),/Reduce repeated reads/);
+  const foreign='foreign factory';
+  append('rsi_cc_lookup_result',{factory_id:foreign,ref:b.ref,reason:'different workspace'});
+  feed.close();
+  feed=new InvestigationFeed(dir);
+  assert.deepEqual(feed.read(a.id),first);
+  assert.deepEqual(feed.read(b.id),second);
+  append('orchestration_dispatch',{key:'second',opportunity_ref:a.opportunity,message:'Reused opportunity'});
+  assert.ok(!feed.read(a.id).messages.some(m=>m.role==='Critic'));
+  assert.ok(!feed.read(b.id).messages.some(m=>m.role==='Critic'));
+});

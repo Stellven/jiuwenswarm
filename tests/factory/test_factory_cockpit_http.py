@@ -1238,3 +1238,663 @@ def test_rsi_bridge_real_status_json_schema_proxy_approval_and_missing_token(tmp
             headers=ok_origin,
         )
         assert resp_403.status_code == 403
+
+
+def test_day5_nspark_lab_gateway_19220_simulated_null_honesty_and_backend_seams(tmp_path: Path):
+    """Day 5: verify read-only wiring to :19220 lab_loop_manager endpoints, simulated=null honesty, report_valid vs outcome, and backend_seams."""
+    lab_token = 'factory_gateway_secret_' + 'f' * 24
+    req_blocked = 'labreq-' + '3' * 24
+    pkg_blocked = {
+        'schema': 'factory.lab-package/1',
+        'package_id': 'pkg-gen03',
+        'origin': {'task_id': 'mimo-mxfp4-spark-improve', 'run_id': 'run-spark-003', 'node_id': 'deliver'},
+        'release': {'digest': 'sha256:' + 'c' * 64},
+        'contract': {'id': 'mimo-mxfp4-spark-improve', 'document': {'target': {'profile': 'spark-gb10'}}},
+    }
+    report_blocked = {
+        'schema': 'factory.lab-report/1',
+        'request_id': req_blocked,
+        'package_id': 'pkg-gen03',
+        'report_valid': True,
+        'outcome': 'failed',
+        'target_id': 'tpc-spark-001',
+        'hardware': 'gn100-730a/spark-gb10',
+        'admission': {'decision': 'admitted'},
+        'results': [
+            {
+                'id': 'decode_tokens_per_second',
+                'unified_metric': 'decode_rate',
+                'arm': 'candidate',
+                'value': 42.2,
+                'unit': 'tokens/s',
+                'measurement_status': 'measured',
+            },
+            {
+                'id': 'client_ttft_ms',
+                'unified_metric': 'ttft',
+                'arm': 'candidate',
+                'value': 188.0,
+                'unit': 'ms',
+                'measurement_status': 'measured',
+            },
+            {
+                'id': 'p99_tail_latency_ms',
+                'arm': 'candidate',
+                'value': None,
+                'unit': 'ms',
+                'measurement_status': 'simulated',
+            },
+        ],
+        'checks': [
+            {'id': 'c-mem', 'verdict': 'fail', 'observed_gib': 114.2},
+            {'id': 'bit_exact_parity', 'verdict': 'pass'},
+        ],
+    }
+
+    class _MockNSparkGateway(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _send(self, code: int, body: dict):
+            raw = json.dumps(body).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split('?')[0]
+            if path == '/v1/health':
+                return self._send(200, {
+                    'format': 'factory.lab-mailbox/1',
+                    'role': 'factory',
+                    'gateway': 'multi-target',
+                    'factory_home': str(tmp_path / 'private-lab-home'),
+                    'enabled_targets': ['tpc-spark-001'],
+                    'all_targets_ready': True,
+                })
+            if path == '/v1/requests':
+                return self._send(200, {'requests': [{'request_id': req_blocked, 'target_id': 'tpc-spark-001'}]})
+            if path == f'/v1/requests/{req_blocked}/package':
+                return self._send(200, pkg_blocked)
+            if path == f'/v1/requests/{req_blocked}/messages':
+                return self._send(200, {
+                    'messages': [
+                        {'id': 'factory-000001', 'seq': 1, 'sender': 'factory', 'type': 'request', 'request_id': req_blocked, 'body': {'package_id': 'pkg-gen03'}, 'at': '2026-12-09T11:59:00Z'},
+                        {'id': 'lab-000001', 'seq': 1, 'sender': 'lab', 'type': 'accepted', 'request_id': req_blocked, 'body': {'lab': {'name': 'tpc-spark-001', 'profile': 'spark-gb10'}}, 'at': '2026-12-09T11:59:10Z'},
+                        {'id': 'lab-000002', 'seq': 2, 'sender': 'lab', 'type': 'report', 'request_id': req_blocked, 'body': report_blocked, 'at': '2026-12-09T12:00:00Z'},
+                    ],
+                    'invalid': [],
+                })
+            if path == f'/v1/requests/{req_blocked}/diagnoses':
+                return self._send(200, {
+                    'requests': [
+                        {'id': 'lab-000002', 'type': 'request_diagnosis', 'body': {'question': 'Memory guard 114.2 GiB > 108.0 GiB'}},
+                    ],
+                })
+            if path == '/v1/queue':
+                return self._send(200, {
+                    'deliveries': [{'request_id': req_blocked, 'receipt_sequence': 1, 'state': 'reported', 'target_id': 'tpc-spark-001'}],
+                    'unavailable_targets': [],
+                })
+            if path == '/v1/targets':
+                return self._send(200, {
+                    'schema': 'lab-loop.targets/1',
+                    'factory_home': str(tmp_path / 'private-lab-home'),
+                    'targets': [
+                        {
+                            'target_id': 'tpc-spark-001',
+                            'team_id': 'core',
+                            'profile': 'spark-gb10',
+                            'enabled': True,
+                            'health': {'reachable': True},
+                            'target': {'host': 'gn100-730a', 'profile': 'spark-gb10'},
+                            'readiness': {'ready': True, 'advertised': True, 'issues': []},
+                        },
+                    ],
+                })
+            if path == '/v1/measurements':
+                return self._send(200, {
+                    'schema': 'lab-loop.measurements/1',
+                    'db_path': str(tmp_path / 'measurement-index.sqlite'),
+                    'count': 2,
+                    'measurements': [
+                        {
+                            'id': 'm-mem-1',
+                            'unified_metric': 'peak_memory',
+                            'original_metric': 'peak_memory',
+                            'value': float(114.2 * (1024 ** 3)),
+                            'unit': 'bytes',
+                            'memory_pool': None,
+                            'boundary': 'container_cgroup_memory_peak',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'target_id': 'tpc-spark-001',
+                            'hardware': 'gn100-730a/spark-gb10',
+                            'outcome': 'failed',
+                            'request_id': req_blocked,
+                        },
+                        {
+                            'id': 'm-sim-ignored',
+                            'unified_metric': 'whole_request_latency',
+                            'original_metric': 'p99_tail_latency_ms',
+                            'value': 0.0,
+                            'unit': 'ms',
+                            'measurement_status': 'simulated',
+                            'arm': 'candidate',
+                            'request_id': req_blocked,
+                        },
+                    ],
+                })
+            if path == '/v1/runs':
+                return self._send(200, {
+                    'runs': [
+                        {
+                            'run_id': 'mgr-run-03',
+                            'request_id': req_blocked,
+                            'target_id': 'tpc-spark-001',
+                            'state': 'reported',
+                            'outcome': 'failed',
+                            'report_valid': True,
+                        },
+                    ],
+                })
+            if path == '/v1/retries':
+                return self._send(200, {'retries': []})
+            return self._send(404, {'error': 'Not found'})
+
+    with _MockServer(_MockNSparkGateway) as gw:
+        app = FastAPI()
+        attach_cockpit_routes(
+            app,
+            intent_service=_StubIntentService([]),
+            planner_service=_StubPlannerService([]),
+            scheduler_service=_StubSchedulerService([], homes=[]),
+            lab_adapter=LabBridgeAdapter(manager_url=gw.url, token=lab_token),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url='http://127.0.0.1:1', timeout=0.2),
+        )
+        client = TestClient(app)
+        snap_resp = client.get('/api/factory/cockpit/snapshot')
+        assert snap_resp.status_code == 200
+        snap = snap_resp.json()
+
+        lab_loop = snap['loops']['lab']
+        assert lab_loop['status'] == 'live'
+        assert lab_loop['source'] == 'lab_loop_gateway'
+        assert lab_loop['gateway_capabilities'] == {
+            'health': True,
+            'requests': True,
+            'queue': True,
+            'targets': True,
+            'measurements': True,
+            'runs': True,
+            'retries': True,
+        }
+        assert len(lab_loop['targets']) == 1
+        assert lab_loop['targets'][0]['target_id'] == 'tpc-spark-001'
+        assert lab_loop['targets'][0]['hardware'] == 'gn100-730a/spark-gb10'
+        assert lab_loop['measurement_index']['available'] is True
+        assert lab_loop['measurement_index']['measured_row_count'] == 1  # simulated row excluded!
+
+        req_summary = lab_loop['requests'][0]
+        assert req_summary['report_valid'] is True
+        assert req_summary['outcome'] == 'failed'
+        assert req_summary['checks_summary'] == 'checks[c-mem]: fail'
+        assert req_summary['target_id'] == 'tpc-spark-001'
+        assert req_summary['hardware'] == 'gn100-730a/spark-gb10'
+        assert req_summary['valid'] is None  # raw mailbox unverified security boundary preserved
+
+        # Live benchmark reflects :19220 measurement index, blocks >108 GiB guard, and leaves simulated P99 unmeasured!
+        bench = snap['live_benchmark']
+        assert bench['source'] == 'lab_measurement_index'
+        pt = bench['series'][0]
+        assert pt['measured'] is True
+        assert pt['guard_passed'] is False
+        assert pt['status'] == 'guard_blocked'
+        assert pt['dimensions']['decode']['measured'] is True
+        assert pt['dimensions']['ttft']['measured'] is True
+        assert pt['dimensions']['mem']['measured'] is True
+        assert pt['dimensions']['mem']['guard_failed'] is True
+        assert pt['dimensions']['quality']['measured'] is True
+        assert pt['dimensions']['quality']['pct'] == 100.0
+        assert pt['dimensions']['p99']['measured'] is False
+        assert pt['dimensions']['p99']['pct'] is None
+        assert pt['dimensions']['p99']['raw_display'] == 'N/A (unmeasured)'
+
+        # Backend seams matrix accurately reports wired vs pending seams
+        seams = {s['id']: s for s in snap['backend_seams']}
+        assert seams['lab.gateway_targets_and_index']['status'] == 'live'
+        assert seams['lab.gateway_targets_and_index']['wired'] is True
+        assert seams['lab.sla_p99_and_parity_metrics']['wired'] is False  # p99 unmeasured -> honestly marked pending!
+        assert seams['rsi.approved_fix_to_iteration']['status'] == 'cli_only'
+        assert seams['rsi.a2_a4_factory_writeback']['status'] == 'planned_slot'
+
+        # Zero token or host filesystem path leak
+        assert lab_token not in snap_resp.text
+        assert str(tmp_path) not in snap_resp.text
+
+
+def test_seams_patch_slots_1_2_3_and_6_end_to_end_and_rsi_advisory_security(tmp_path: Path):
+    """Issue #173: verify Slots 1, 2, 3, and 6 live wiring, P99/parity indexing, and scoped RSI advisory security."""
+    from deploy.lab_agent.lab_loop_manager import MeasurementIndex
+    from jiuwenswarm.factory import lab_http, lab_observed_report
+    from jiuwenswarm.factory.cockpit_slots import default_slot_registry
+
+    factory_token = 'factory_tok_173_' + 'a' * 24
+    lab_token = 'lab_tok_173_' + 'b' * 24
+    rsi_token = 'rsi_tok_173_' + 'c' * 24
+
+    # 1. Start a REAL Lab HTTP server (jiuwenswarm/factory/lab_http.py) with distinct factory/lab/rsi tokens
+    mb_dir = tmp_path / 'real-lab-mailbox'
+    server = lab_http.MailboxServer(
+        ('127.0.0.1', 0),
+        lab_mailbox.Mailbox(mb_dir),
+        tokens={'factory': factory_token, 'lab': lab_token, 'rsi': rsi_token},
+    )
+    t_lab = threading.Thread(target=server.serve_forever, daemon=True)
+    t_lab.start()
+    lab_url = f'http://127.0.0.1:{server.server_address[1]}'
+
+    req_id = 'labreq-' + '7' * 24
+    pkg = {
+        'schema': 'factory.lab-package/1',
+        'package_id': 'pkg-seams-173',
+        'origin': {'task_id': 'task-173', 'run_id': 'run-173', 'node_id': 'deliver_1'},
+        'release': {'digest': 'e' * 64},
+        'lab_task': {'lab_task_id': 'lt-173'},
+    }
+    report_body = {
+        'schema': 'factory.lab-report/1',
+        'request_id': req_id,
+        'package_id': 'pkg-seams-173',
+        'lab_task_id': 'lt-173',
+        'outcome': 'passed',
+        'verdict': 'pass',
+        'report_valid': True,
+        'checks': {'bit_exact_parity': True},
+        'results': [
+            {'arm': 'candidate', 'metric': 'decode_tokens_per_second', 'value': 126.4, 'unit': 'tokens/s', 'measurement_status': 'measured'},
+            {'arm': 'candidate', 'metric': 'client_ttft_ms', 'value': 108.5, 'unit': 'ms', 'measurement_status': 'measured'},
+            {'arm': 'candidate', 'metric': 'peak_memory', 'value': 101.2 * (1024 ** 3), 'unit': 'bytes', 'measurement_status': 'measured'},
+            {'arm': 'candidate', 'metric': 'p99_tail_latency_ms', 'value': 15.8, 'unit': 'ms', 'measurement_status': 'measured'},
+            {'arm': 'candidate', 'metric': 'bit_exact_parity', 'value': 1.0, 'unit': 'ratio', 'measurement_status': 'measured'},
+        ],
+    }
+
+    try:
+        mb_factory = lab_http.RemoteMailbox(lab_url, factory_token)
+        mb_lab = lab_http.RemoteMailbox(lab_url, lab_token)
+        mb_rsi = lab_http.RemoteMailbox(lab_url, rsi_token)
+
+        mb_factory.open_request(req_id, pkg)
+        mb_factory.post(req_id, 'factory', 'request', {'package_id': 'pkg-seams-173'})
+        mb_lab.post(req_id, 'lab', 'accepted', {'lab': {'name': 'spark-173', 'profile': 'spark-gb10'}})
+        report_msg = mb_lab.post(req_id, 'lab', 'report', report_body)
+        report_env_sha = hashlib.sha256((lab_mailbox.canonical(report_msg) + '\n').encode('utf-8')).hexdigest()
+        mb_lab.post(
+            req_id,
+            'lab',
+            'request_diagnosis',
+            {'run_id': 'a' * 24, 'report_sha256': report_env_sha, 'question': 'Verify P99 tail latency headroom'},
+        )
+
+        # Verify negative security on real lab_http server: RSI token is STILL blocked from everything except GET /diagnoses and POST diagnosis_advisory
+        try:
+            mb_rsi.package(req_id)
+            raise AssertionError('RSI token must not read package')
+        except lab_http.RemoteError as exc:
+            assert exc.status == 403
+        try:
+            mb_rsi.post(req_id, 'rsi', 'report', {'verdict': 'pass'})
+            raise AssertionError('RSI token must not post report')
+        except lab_http.RemoteError as exc:
+            assert exc.status == 403
+        try:
+            mb_rsi.post(req_id, 'lab', 'diagnosis_advisory', {'diagnosis_key': 'k', 'report_sha256': report_env_sha, 'advisory': 'x'})
+            raise AssertionError('RSI token must not spoof sender=lab')
+        except lab_http.RemoteError as exc:
+            assert exc.status == 403
+
+        # Build a multi-delivery Factory stub + Cockpit app wired to the REAL Lab HTTP server
+        class _MultiDeliveryFactoryStub:
+            def collect(self):
+                now_ts = time.time()
+                deliveries = [
+                    build_delivery_record(
+                        delivery_id='run-173:deliver_1:c1',
+                        node_id='deliver_1',
+                        candidate_id='C1',
+                        task_id='task-173',
+                        run_id='run-173',
+                        delivered_at=now_ts - 60,
+                        release_digest='e' * 64,
+                        lab_request_id=req_id,
+                        lab_state='reported',
+                        report_sha256=report_env_sha,
+                        verdict='pass',
+                        valid=True,
+                    ),
+                    build_delivery_record(
+                        delivery_id='run-173:deliver_2:c2',
+                        node_id='deliver_2',
+                        candidate_id='C2',
+                        task_id='task-173',
+                        run_id='run-173',
+                        delivered_at=now_ts - 30,
+                        release_digest='f' * 64,
+                        lab_request_id='labreq-' + '8' * 24,
+                        lab_state='running',
+                    ),
+                ]
+                return {
+                    'status': 'live',
+                    'source': 'studio_factory_services',
+                    'degraded_reason': None,
+                    'summary': {'delivery_count': len(deliveries), 'sealed_release_count': 2},
+                    'intents': [],
+                    'plans': [],
+                    'scheduler_runs': [],
+                    'deliveries': deliveries,
+                    'stored_lab_requests': [],
+                }
+
+            def find_store_for_request(self, _rid: str):
+                return None
+
+        app = FastAPI()
+        service = attach_cockpit_routes(
+            app,
+            lab_adapter=LabBridgeAdapter(
+                manager_url=lab_url,
+                token=factory_token,
+                rsi_token=rsi_token,
+                custody_export_root=tmp_path / 'custody',
+            ),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path / 'missing-rsi'),
+            slot_registry=default_slot_registry(),
+        )
+        service.factory_adapter = _MultiDeliveryFactoryStub()
+        service.aggregator.factory_adapter = service.factory_adapter
+        client = TestClient(app)
+        ok_origin = {'Origin': 'http://testserver'}
+
+        # Confirm default slot registry statuses: Slots 1/2/3/6 LIVE; Slots 4/5 untouched
+        slots_resp = client.get('/api/factory/cockpit/slots').json()
+        by_id = {s['id']: s for s in slots_resp['slots']}
+        assert by_id['factory.multi_delivery_feed']['status'] == 'live'
+        assert by_id['factory.multi_delivery_feed']['invocable'] is True
+        assert by_id['lab.autonomous_daemon']['status'] == 'live'
+        assert by_id['lab.general_benchmark_validator']['status'] == 'live'
+        assert by_id['rsi.diagnosis_reply_to_lab']['status'] == 'live'
+        assert by_id['rsi.approved_fix_to_iteration']['status'] == 'cli_only'
+        assert by_id['rsi.a2_a4_factory_writeback']['status'] == 'planned_slot'
+
+        # Slots 4 & 5 still return 501 (packages/software-factory-rsi/ untouched)
+        assert client.post('/api/factory/cockpit/slots/rsi.approved_fix_to_iteration/invoke', json={}, headers=ok_origin).status_code == 501
+        assert client.post('/api/factory/cockpit/slots/rsi.a2_a4_factory_writeback/invoke', json={}, headers=ok_origin).status_code == 501
+
+        # Slot 1: live multi-delivery feed + IE/h
+        s1 = client.post(
+            '/api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
+            json={'run_id': 'run-173'},
+            headers=ok_origin,
+        )
+        assert s1.status_code == 200
+        s1_res = s1.json()['result']
+        assert s1_res['schema'] == 'factory.multi-delivery-feed/1'
+        assert s1_res['delivery_count'] == 2
+        assert s1_res['multi_delivery_runs'] == 1
+        assert s1_res['per_run_counts']['run-173'] == 2
+        assert s1_res['ie_per_hour']['window_1h']['delivered_count'] == 2
+
+        # Slot 3: live general benchmark validator (catalog probe + passing 5-metric report + guard-failing report + unmeasured report)
+        s3_cat = client.post('/api/factory/cockpit/slots/lab.general_benchmark_validator/invoke', json={}, headers=ok_origin)
+        assert s3_cat.status_code == 200
+        assert s3_cat.json()['result']['mode'] == 'catalog'
+        assert 'p99_max_ms' in s3_cat.json()['result']['available_validators']
+        assert 'bit_exact_parity' in s3_cat.json()['result']['available_validators']
+
+        s3_pass = client.post(
+            '/api/factory/cockpit/slots/lab.general_benchmark_validator/invoke',
+            json={
+                'request_id': req_id,
+                'rules': {
+                    'decode_min_tps': 110.0,
+                    'ttft_max_ms': 130.0,
+                    'peak_memory_max_gib': 108.0,
+                    'bit_exact_parity': True,
+                    'p99_max_ms': 18.0,
+                },
+            },
+            headers=ok_origin,
+        )
+        assert s3_pass.status_code == 200
+        receipt = s3_pass.json()['result']
+        assert receipt['schema'] == lab_observed_report.VALIDATOR_RECEIPT_SCHEMA
+        assert receipt['passed'] is True
+        assert len(receipt['report_sha256']) == 64
+        assert len(receipt['receipt_sha256']) == 64
+        assert all(c['status'] == 'pass' for c in receipt['checks'])
+
+        s3_fail = client.post(
+            '/api/factory/cockpit/slots/lab.general_benchmark_validator/invoke',
+            json={
+                'report': {
+                    'checks': {'bit_exact_parity': False},
+                    'results': [{'metric': 'peak_memory', 'value': 115.0 * (1024 ** 3), 'measurement_status': 'measured'}],
+                },
+                'rules': {'peak_memory_max_gib': 108.0, 'bit_exact_parity': True, 'p99_max_ms': 18.0},
+            },
+            headers=ok_origin,
+        )
+        assert s3_fail.status_code == 200
+        fail_checks = {c['plugin']: c for c in s3_fail.json()['result']['checks']}
+        assert s3_fail.json()['result']['passed'] is False
+        assert fail_checks['peak_memory_max_gib']['status'] == 'fail'
+        assert fail_checks['bit_exact_parity']['status'] == 'fail'
+        assert fail_checks['p99_max_ms']['status'] == 'unmeasured'
+
+        # Slot 6: live scoped RSI diagnosis_advisory -> Lab thread reply
+        before_thread = mb_factory.thread(req_id)
+        assert before_thread['state'] == 'reported'
+        s6_bad_sha = client.post(
+            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
+            json={
+                'request_id': req_id,
+                'diagnosis_key': 'diag-173',
+                'report_sha256': '0' * 64,
+                'advisory': 'Forged digest must be rejected',
+            },
+            headers=ok_origin,
+        )
+        assert s6_bad_sha.status_code == 409
+
+        advisory_payload = {
+            'request_id': req_id,
+            'diagnosis_key': 'diag-173',
+            'report_sha256': report_env_sha,
+            'advisory': 'Pin KV page prefetch window to 64 to keep cold-start P99 under 16ms.',
+            'proposed_fix': 'Tune kv_prefetch_pages=64 in runtime_config.json',
+            'confidence': 0.92,
+        }
+        s6_ok = client.post(
+            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
+            json=advisory_payload,
+            headers=ok_origin,
+        )
+        assert s6_ok.status_code == 200
+        posted_msg = s6_ok.json()['result']['message']
+        assert posted_msg['id'] == 'rsi-000001'
+        assert posted_msg['sender'] == 'rsi'
+        assert posted_msg['type'] == 'diagnosis_advisory'
+
+        # Idempotent re-post returns the same message ID
+        s6_dup = client.post(
+            '/api/factory/cockpit/slots/rsi.diagnosis_reply_to_lab/invoke',
+            json=advisory_payload,
+            headers=ok_origin,
+        )
+        assert s6_dup.status_code == 200
+        assert s6_dup.json()['result']['message']['id'] == 'rsi-000001'
+
+        # Lab thread state & verdict are NEVER mutated by RSI advisory
+        after_thread = mb_factory.thread(req_id)
+        assert after_thread['state'] == 'reported'
+        assert lab_mailbox.diagnosis_report(after_thread)['body']['verdict'] == 'pass'
+        assert len(lab_mailbox.diagnosis_advisories(after_thread)) == 1
+
+        # Snapshot surfaces all 5 Roofline dimensions, solid Slot 6 pipe, advisory_count, and ZERO token leakage
+        snap_resp = client.get('/api/factory/cockpit/snapshot')
+        assert snap_resp.status_code == 200
+        snap = snap_resp.json()
+        conn_map = {c['id']: c for c in snap['connections']}
+        assert conn_map['rsi_diagnosis_reply_to_lab']['kind'] == 'solid'
+        assert conn_map['rsi_diagnosis_reply_to_lab']['status'] == 'live'
+        assert conn_map['rsi_diagnosis_reply_to_lab']['count'] == 1
+
+        bench_pt = snap['live_benchmark']['series'][0]
+        assert bench_pt['dimensions']['quality']['measured'] is True
+        assert bench_pt['dimensions']['p99']['measured'] is True
+        assert bench_pt['dimensions']['p99']['raw_value'] == 15.8
+        seams = {s['id']: s for s in snap['backend_seams']}
+        assert seams['lab.sla_p99_and_parity_metrics']['status'] == 'live'
+        assert seams['lab.sla_p99_and_parity_metrics']['wired'] is True
+        assert seams['factory.multi_delivery_feed']['wired'] is True
+        assert seams['rsi.diagnosis_reply_to_lab']['wired'] is True
+
+        # MeasurementIndex indexes p99_tail_latency_ms (p99) and bit_exact_parity via real Store sync
+        from jiuwenswarm.factory.store import Store
+
+        idx_home = tmp_path / 'idx-factory-home'
+        with Store(idx_home) as idx_store:
+            idx_store.create_task({'task_id': 'task-173', 'objective': 'seams-test'})
+            idx_store.put_artifact('task-173', f'{req_id}:report.json', json.dumps(report_msg).encode('utf-8'), 'application/json', None)
+            idx_store.append_observation(
+                'task-173',
+                {
+                    'obs_id': f'{req_id}:report',
+                    'kind': 'lab_report',
+                    'values': {'request_id': req_id, 'valid': True, 'verdict': 'pass'},
+                    'source_artifacts': [f'{req_id}:report.json'],
+                },
+            )
+        idx_db = MeasurementIndex(tmp_path / 'idx.sqlite', idx_home)
+        idx_db.rebuild_from_store()
+        p99_rows = idx_db.query({'unified_metric': 'p99_tail_latency'})['measurements']
+        parity_rows = idx_db.query({'unified_metric': 'bit_exact_parity'})['measurements']
+        assert len(p99_rows) == 1 and p99_rows[0]['aggregation'] == 'p99' and p99_rows[0]['value'] == 15.8
+        assert len(parity_rows) == 1 and parity_rows[0]['value'] == 1.0
+
+        # Zero secret leak across snapshot & slot responses
+        for secret in (factory_token, lab_token, rsi_token):
+            assert secret not in snap_resp.text
+            assert secret not in s6_ok.text
+            assert secret not in s6_bad_sha.text
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_slot2_lab_autonomous_daemon_status_submit_retry_and_offline_honesty():
+    """Issue #173: verify Slot 2 (lab.autonomous_daemon) status/submit_experiment/retry_request against :19220 gateway."""
+    from jiuwenswarm.factory.cockpit_slots import default_slot_registry
+
+    gw_token = 'gw_daemon_tok_' + 'd' * 24
+    received_posts: list[tuple[str, dict]] = []
+
+    class _GatewayHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            if self.headers.get('Authorization') != f'Bearer {gw_token}':
+                return self._send(401, {'error': 'unauthorized'})
+            path = self.path.split('?', 1)[0]
+            if path == '/v1/health':
+                return self._send(200, {'status': 'ok', 'role': 'factory'})
+            if path == '/v1/requests':
+                return self._send(200, {'requests': []})
+            if path == '/v1/targets':
+                return self._send(200, {'targets': [{'target_id': 'spark-01', 'enabled': True, 'health': {'reachable': True}, 'readiness': {'ready': True, 'advertised': True}}]})
+            if path == '/v1/queue':
+                return self._send(200, {'deliveries': [], 'unavailable_targets': []})
+            return self._send(404, {'error': 'not found'})
+
+        def do_POST(self):  # noqa: N802
+            if self.headers.get('Authorization') != f'Bearer {gw_token}':
+                return self._send(401, {'error': 'unauthorized'})
+            length = int(self.headers.get('Content-Length') or 0)
+            body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+            received_posts.append((self.path, body))
+            if self.path == '/v1/experiments':
+                return self._send(202, {'request_id': 'labreq-' + '9' * 24, 'status': 'queued'})
+            if self.path == '/v1/retries':
+                return self._send(200, {'retried': True, 'request_id': body.get('request_id')})
+            return self._send(404, {'error': 'not found'})
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), _GatewayHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    gw_url = f'http://127.0.0.1:{srv.server_address[1]}'
+    ok_origin = {'Origin': 'http://testserver'}
+
+    try:
+        app = FastAPI()
+        attach_cockpit_routes(
+            app,
+            lab_adapter=LabBridgeAdapter(manager_url=gw_url, token=gw_token),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+            slot_registry=default_slot_registry(),
+        )
+        client = TestClient(app)
+
+        st = client.post('/api/factory/cockpit/slots/lab.autonomous_daemon/invoke', json={'action': 'status'}, headers=ok_origin)
+        assert st.status_code == 200
+        assert st.json()['result']['online_devices'] == 1
+        assert st.json()['result']['targets'][0]['target_id'] == 'spark-01'
+
+        sub = client.post(
+            '/api/factory/cockpit/slots/lab.autonomous_daemon/invoke',
+            json={'action': 'submit_experiment', 'experiment': {'wait': False, 'idem_key': 'exp-173'}},
+            headers=ok_origin,
+        )
+        assert sub.status_code == 200
+        assert sub.json()['result']['submission']['status'] == 'queued'
+
+        ret = client.post(
+            '/api/factory/cockpit/slots/lab.autonomous_daemon/invoke',
+            json={'action': 'retry_request', 'retry': {'request_id': 'labreq-' + '9' * 24}},
+            headers=ok_origin,
+        )
+        assert ret.status_code == 200
+        assert ret.json()['result']['retry']['retried'] is True
+        assert [p for p, _ in received_posts] == ['/v1/experiments', '/v1/retries']
+        assert gw_token not in st.text and gw_token not in sub.text and gw_token not in ret.text
+
+        # Offline gateway returns clean 503 for submit_experiment
+        off_app = FastAPI()
+        attach_cockpit_routes(
+            off_app,
+            lab_adapter=LabBridgeAdapter(manager_url='', token=''),
+            rsi_adapter=RsiBridgeAdapter(cockpit_url=''),
+            slot_registry=default_slot_registry(),
+        )
+        off_client = TestClient(off_app)
+        off_res = off_client.post(
+            '/api/factory/cockpit/slots/lab.autonomous_daemon/invoke',
+            json={'action': 'submit_experiment', 'experiment': {'wait': False}},
+            headers=ok_origin,
+        )
+        assert off_res.status_code == 503
+    finally:
+        srv.shutdown()
+        srv.server_close()

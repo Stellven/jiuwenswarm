@@ -27,8 +27,8 @@ DEFAULT_ROOFLINE = {
     'hardware_label': 'NVIDIA DGX Spark GB10 (arm64 · Blackwell · CUDA 13.0 · 127.25 GiB Unified RAM)',
     'dimension_ceilings': {
         'decode': {'label': 'Decode Throughput', 'unit': 'tok/s', 'ceiling': 54.8, 'higher_better': True},
-        'ttft': {'label': 'Prefill / TTFT', 'unit': 'ms', 'ceiling': 102.0, 'higher_better': False},
-        'mem': {'label': 'Memory Efficiency', 'unit': 'GiB', 'ceiling': 108.0, 'higher_better': False},
+        'ttft': {'label': 'Client TTFT', 'unit': 'ms', 'ceiling': 102.0, 'higher_better': False},
+        'mem': {'label': 'Peak Memory (cgroup v2)', 'unit': 'GiB', 'ceiling': 108.0, 'higher_better': False},
         'quality': {'label': 'Quality & Exactness', 'unit': '%', 'ceiling': 100.0, 'higher_better': True},
         'p99': {'label': 'P99 & Stability', 'unit': 'ms', 'ceiling': 14.5, 'higher_better': False},
     },
@@ -357,13 +357,17 @@ def build_connections(
         },
         {
             'id': 'rsi_diagnosis_reply_to_lab',
-            'kind': 'dashed',
+            'kind': (
+                'solid'
+                if (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status') == CapabilityStatus.LIVE.value
+                else 'dashed'
+            ),
             'from_loop': 'rsi',
             'to_loop': 'lab',
             'label': 'RSI Diagnosis Advisory -> Lab Thread',
             'slot_id': 'rsi.diagnosis_reply_to_lab',
             'status': (slot_map.get('rsi.diagnosis_reply_to_lab') or {}).get('status', CapabilityStatus.PLANNED_SLOT.value),
-            'count': 0,
+            'count': sum(int(r.get('advisory_count') or 0) for r in lab_requests),
         },
     ]
 
@@ -425,9 +429,15 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
             metrics,
             (
                 'candidate:decode_tokens_per_second',
+                'changed:decode_tokens_per_second',
+                'candidate:decode_rate',
+                'changed:decode_rate',
                 'candidate:decode',
+                'changed:c-decode',
                 'decode_tokens_per_second',
+                'decode_rate',
                 'decode',
+                'c-decode',
                 'decode_tok_s',
                 'tokens_per_second',
             ),
@@ -446,15 +456,19 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
     else:
         dims['decode'] = _unmeasured_dim()
 
-    # 2. Prefill / TTFT (ms, lower is better, Roofline floor = 102.0 ms)
+    # 2. Client TTFT (ms, lower is better, Roofline floor = 102.0 ms)
     raw_ttft = _coerce_float(
         _pick_metric(
             metrics,
             (
                 'candidate:client_ttft_ms',
+                'changed:client_ttft_ms',
                 'candidate:ttft_ms',
+                'changed:ttft_ms',
+                'changed:c-ttft',
                 'client_ttft_ms',
                 'ttft_ms',
+                'c-ttft',
                 'prefill_ttft_ms',
                 'ttft',
             ),
@@ -473,17 +487,23 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
     else:
         dims['ttft'] = _unmeasured_dim()
 
-    # 3. Memory Efficiency (cgroup peak GiB, lower is better, hard guard <= 108.0 GiB)
+    # 3. Peak Memory (cgroup v2 peak GiB, memory_pool: null, hard guard <= 108.0 GiB)
     raw_mem = _coerce_float(
         _pick_metric(
             metrics,
             (
                 'candidate:sampled_peak_memory_bytes',
+                'changed:sampled_peak_memory_bytes',
                 'candidate:peak_memory_bytes',
                 'candidate:cgroup_peak_memory_bytes',
+                'candidate:peak_memory',
+                'changed:peak_memory',
                 'sampled_peak_memory_bytes',
                 'peak_memory_bytes',
                 'cgroup_peak_memory_bytes',
+                'peak_memory',
+                'candidate:cgroup_peak_memory_gib',
+                'cgroup_peak_memory_gib',
                 'candidate:sampled_peak_memory_gib',
                 'sampled_peak_memory_gib',
                 'peak_memory_gib',
@@ -575,9 +595,11 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
             metrics,
             (
                 'candidate:p99_tail_latency_ms',
+                'candidate:p99_tail_latency',
                 'candidate:p99_latency_ms',
                 'candidate:p99_ms',
                 'p99_tail_latency_ms',
+                'p99_tail_latency',
                 'p99_latency_ms',
                 'p99_ms',
                 'client_p99_ms',
@@ -607,6 +629,7 @@ def build_live_benchmark_series(
     deliveries: list[dict[str, Any]],
     lab_requests: list[dict[str, Any]] | None = None,
     rsi_diagnoses: list[dict[str, Any]] | None = None,
+    measurement_index_available: bool = False,
 ) -> dict[str, Any]:
     """Build the ``live_benchmark`` Roofline series directly from real Lab reports & deliveries.
 
@@ -808,13 +831,145 @@ def build_live_benchmark_series(
 
     return {
         'schema': SCHEMA_LIVE_BENCHMARK,
-        'source': 'lab_reports',
+        'source': 'lab_measurement_index' if measurement_index_available else 'lab_reports',
         'roofline': DEFAULT_ROOFLINE,
         'latest_scorecard': latest_scorecard,
         'series': series,
         'measured_count': measured_count,
         'in_flight_count': in_flight_count,
     }
+
+
+def build_backend_seams(
+    *,
+    factory_loop: dict[str, Any],
+    lab_loop: dict[str, Any],
+    rsi_loop: dict[str, Any],
+    live_benchmark: dict[str, Any],
+    slots: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build explicit backend wiring & pending-seam descriptors across all 3 loops."""
+    f_status = str(factory_loop.get('status') or CapabilityStatus.DEGRADED_OFFLINE.value)
+    l_status = str(lab_loop.get('status') or CapabilityStatus.DEGRADED_OFFLINE.value)
+    r_status = str(rsi_loop.get('status') or CapabilityStatus.DEGRADED_OFFLINE.value)
+    gw_caps = lab_loop.get('gateway_capabilities') if isinstance(lab_loop.get('gateway_capabilities'), dict) else {}
+    slot_map = {str(s.get('id')): s for s in slots if isinstance(s, dict) and s.get('id')}
+    score_dims = (live_benchmark.get('latest_scorecard') or {}).get('dimensions') or {}
+
+    def _slot_status(sid: str, default: str) -> str:
+        st = str((slot_map.get(sid) or {}).get('status') or default)
+        return st if st in VALID_CAPABILITY_STATUSES else default
+
+    p99_measured = bool((score_dims.get('p99') or {}).get('measured'))
+    qual_measured = bool((score_dims.get('quality') or {}).get('measured'))
+
+    return [
+        {
+            'id': 'factory.pipeline_services',
+            'loop': 'factory',
+            'title': 'Intent / Planner / Scheduler & Store Pipeline',
+            'endpoint': '/api/factory/{intents,plans,scheduler} + factory.sqlite',
+            'status': f_status if f_status in VALID_CAPABILITY_STATUSES else CapabilityStatus.DEGRADED_OFFLINE.value,
+            'wired': f_status == CapabilityStatus.LIVE.value,
+            'note': 'Direct read-only attachment to Studio Stage 1–3 services and sealed factory.release/1 SQLite observations.',
+        },
+        {
+            'id': 'factory.multi_delivery_feed',
+            'loop': 'factory',
+            'title': 'Multi-Delivery Fan-out (C1..Ck -> deliver_1..k)',
+            'endpoint': 'POST /api/factory/cockpit/slots/factory.multi_delivery_feed/invoke',
+            'status': _slot_status('factory.multi_delivery_feed', CapabilityStatus.LIVE.value),
+            'wired': _slot_status('factory.multi_delivery_feed', '') == CapabilityStatus.LIVE.value,
+            'note': (
+                'Live Multi-Delivery IE/h feed wired to Planner/Scheduler deliveries and per-run fan-out counter.'
+                if _slot_status('factory.multi_delivery_feed', '') == CapabilityStatus.LIVE.value
+                else 'Cockpit IE/h aggregator already counts >=2 deliveries/run; awaiting upstream Planner fan-out emission.'
+            ),
+        },
+        {
+            'id': 'lab.mailbox_and_custody',
+            'loop': 'lab',
+            'title': 'Lab Mailbox, Thread Folding & Custody Export',
+            'endpoint': 'GET /v1/{health,requests} (:19220 / :8790) + lab_report_custody',
+            'status': l_status if l_status in VALID_CAPABILITY_STATUSES else CapabilityStatus.DEGRADED_OFFLINE.value,
+            'wired': l_status in {CapabilityStatus.LIVE.value, CapabilityStatus.DEGRADED_FILE_FALLBACK.value},
+            'note': f"Source: {lab_loop.get('source') or 'none'}. Separates envelope report_valid from execution outcome.",
+        },
+        {
+            'id': 'lab.gateway_targets_and_index',
+            'loop': 'lab',
+            'title': 'N-Spark Target Readiness & SQLite Measurement Index',
+            'endpoint': 'GET :19220/v1/{targets,queue,measurements?measurement_status=measured}',
+            'status': (
+                CapabilityStatus.LIVE.value
+                if (gw_caps.get('targets') or gw_caps.get('measurements'))
+                else CapabilityStatus.DEGRADED_OFFLINE.value
+            ),
+            'wired': bool(gw_caps.get('targets') or gw_caps.get('measurements')),
+            'note': (
+                'Connected to lab_loop_manager.py (:19220) target registry and measurement-index.sqlite.'
+                if (gw_caps.get('targets') or gw_caps.get('measurements'))
+                else 'Not advertised by current Lab endpoint (point FACTORY_LAB_MANAGER_URL at :19220 lab_loop_manager.py to enable).'
+            ),
+        },
+        {
+            'id': 'lab.sla_p99_and_parity_metrics',
+            'loop': 'lab',
+            'title': '5-Metric Roofline Coverage (Quality Parity & Cold-Start P99)',
+            'endpoint': 'factory.lab-report/1::{checks[bit_exact_parity], results[p99_tail_latency_ms]}',
+            'status': (
+                CapabilityStatus.LIVE.value
+                if (p99_measured and qual_measured)
+                else CapabilityStatus.PLANNED_SLOT.value
+            ),
+            'wired': bool(p99_measured and qual_measured),
+            'note': (
+                'All 5 Roofline dimensions reported in latest Lab receipt.'
+                if (p99_measured and qual_measured)
+                else 'Uncollected dimensions remain honestly null / N/A (unmeasured) until emitted by contract & Lab adapter.'
+            ),
+        },
+        {
+            'id': 'rsi.observer_and_orchestrator',
+            'loop': 'rsi',
+            'title': 'RSI Observer, Report Handoff & Manual/Auto Approval Proxy',
+            'endpoint': 'GET :19207/status.json + POST :19207/operator/orchestration',
+            'status': r_status if r_status in VALID_CAPABILITY_STATUSES else CapabilityStatus.DEGRADED_OFFLINE.value,
+            'wired': r_status in {CapabilityStatus.LIVE.value, CapabilityStatus.DEGRADED_FILE_FALLBACK.value},
+            'note': f"Source: {rsi_loop.get('source') or 'none'}. Server-side X-RSI-Operator token isolated from browser.",
+        },
+        {
+            'id': 'rsi.approved_fix_to_iteration',
+            'loop': 'rsi',
+            'title': 'Approved Fix -> RSI Reproduce / Iterate Trigger',
+            'endpoint': 'cockpit_slots::rsi.approved_fix_to_iteration',
+            'status': _slot_status('rsi.approved_fix_to_iteration', CapabilityStatus.CLI_ONLY.value),
+            'wired': _slot_status('rsi.approved_fix_to_iteration', '') == CapabilityStatus.LIVE.value,
+            'note': 'Approval currently records governance decision; reproduce/iterate runs via CLI until daemon hook lands.',
+        },
+        {
+            'id': 'rsi.a2_a4_factory_writeback',
+            'loop': 'rsi',
+            'title': 'RSI A2–A4 Referee, CCv2 Admission & Factory Writeback',
+            'endpoint': 'cockpit_slots::rsi.a2_a4_factory_writeback',
+            'status': _slot_status('rsi.a2_a4_factory_writeback', CapabilityStatus.PLANNED_SLOT.value),
+            'wired': _slot_status('rsi.a2_a4_factory_writeback', '') == CapabilityStatus.LIVE.value,
+            'note': 'Reserved for controller.js signed Referee qualification, CC admission, and next-round Intent dispatch.',
+        },
+        {
+            'id': 'rsi.diagnosis_reply_to_lab',
+            'loop': 'rsi',
+            'title': 'RSI Diagnosis Advisory -> Lab Thread Reply',
+            'endpoint': 'POST /v1/requests/<id>/messages (role=rsi, type=diagnosis_advisory)',
+            'status': _slot_status('rsi.diagnosis_reply_to_lab', CapabilityStatus.LIVE.value),
+            'wired': _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value,
+            'note': (
+                'Scoped non-state-mutating diagnosis_advisory enabled for role=rsi in lab_mailbox.py, lab_http.py, and :19220 gateway.'
+                if _slot_status('rsi.diagnosis_reply_to_lab', '') == CapabilityStatus.LIVE.value
+                else 'RSI Lab token is currently GET-only (/diagnoses); awaits scoped advisory POST role on Lab Manager.'
+            ),
+        },
+    ]
 
 
 def build_cockpit_snapshot(
@@ -841,10 +996,19 @@ def build_cockpit_snapshot(
         deliveries=deliveries,
         slots=slots,
     )
+    gw_caps = lab_loop.get('gateway_capabilities') if isinstance(lab_loop.get('gateway_capabilities'), dict) else {}
     live_benchmark = build_live_benchmark_series(
         deliveries=deliveries,
         lab_requests=lab_loop.get('requests') or [],
         rsi_diagnoses=rsi_loop.get('diagnoses') or [],
+        measurement_index_available=bool(gw_caps.get('measurements')),
+    )
+    backend_seams = build_backend_seams(
+        factory_loop=factory_loop,
+        lab_loop=lab_loop,
+        rsi_loop=rsi_loop,
+        live_benchmark=live_benchmark,
+        slots=slots,
     )
     sealed_release_count = sum(1 for d in deliveries if isinstance(d, dict) and d.get('release_digest'))
 
@@ -888,6 +1052,7 @@ def build_cockpit_snapshot(
             'rsi': rsi_loop,
         },
         'connections': connections,
+        'backend_seams': backend_seams,
         'deliveries': deliveries,
         'lineages': lineages,
         'slots': slots,

@@ -58,6 +58,27 @@ HOST_KINDS = frozenset({'build_result', 'lab_result', 'evaluation', 'admission',
 # Spark), so no node check inside the graph runs such a verifier: that evidence comes back through the lab manager
 # after delivery and is judged by the staged release (runtime_stage consumes the lab manager's validated report).
 LAB_STAGES = frozenset({'hardware measurement'})
+ENGINE_VERIFIERS_WITH_LOCAL_BUILD = frozenset({
+    ('engine.build_expert_fill', 'verify'),
+    ('weights.build_expert_scale_wiring', 'verify'),
+})
+
+
+def _apply_engine_source_check_policy(task, entry, verifier, inputs):
+    """Align sealed engine verifiers' policy switches with the Factory/Lab boundary."""
+    if (verifier['cc'], verifier['capability']) not in ENGINE_VERIFIERS_WITH_LOCAL_BUILD:
+        return
+    stage = entry.get('stage')
+    native = 'native CC execution'
+    custody = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
+    build_requested = inputs.get('build') is True or inputs.get('require_stage') not in {None, 'fixture', native}
+    if custody and (stage not in {None, 'fixture', native} or build_requested):
+        raise CheckError('Lab Manager owns engine compilation and runtime checks for source custody. '
+                         'Bind a source check in Factory and request target checks in the Lab handoff.')
+    if custody or (stage in {'fixture', native} and not build_requested):
+        inputs['build'] = False
+        if inputs.get('require_stage') is None:
+            inputs['require_stage'] = stage or native
 OBLIGATIONS = ('captured_input_and_output', 'invocation_observation', 'mandatory_checks', 'semantic_assessment')
 # Capsule verifiers that run inside a host-owned capped scope once an operator approves them (module: approved, submit).
 HOST_SCOPED_VERIFIERS = {'weights.build_expert_scale_wiring': 'jiuwenswarm.factory.wiring_fixture'}
@@ -99,12 +120,36 @@ class ExecutionError(CheckError):
     """The check could not run (reviewer or verifier infrastructure); retryable, never a verdict."""
 
 
+class TransientTransportError(ExecutionError):
+    """A transient transport, timeout, or process-spawn error eligible for bounded retry."""
+
+
+def _is_deterministic_only(spec):
+    return bool(isinstance(spec, dict) and 'ccs' in spec and not (spec.get('verifier') or {}).get('review', True))
+
+
+def _classify_error_kind(exc):
+    if isinstance(exc, (TransientTransportError, subprocess.TimeoutExpired, TimeoutError, ConnectionError, OSError)):
+        return 'transient_transport'
+    if isinstance(exc, InconclusiveDecision):
+        return 'missing_input'
+    if isinstance(exc, ExecutionError):
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ('timeout', 'timed out', 'connection reset', 'connection refused', '502', '503', '504', 'temporarily unavailable', 'temporary', 'reviewer command exited')):
+            return 'transient_transport'
+        return 'stable_defect'
+    if isinstance(exc, CheckError):
+        return 'missing_input'
+    return 'stable_defect'
+
+
 class InconclusiveDecision(ExecutionError):
     """A reviewer ran twice and still could not judge the submitted evidence."""
 
-    def __init__(self, role, reply, repeated=True):
+    def __init__(self, role, reply, repeated=False):
         self.reply = reply
-        super().__init__(f'{role} returned cant_tell ' + ('twice' if repeated else 'after format correction'))
+        suffix = ' twice' if repeated else ''
+        super().__init__(f'{role} returned cant_tell{suffix}')
 
 
 class SupersededDecision(CheckError):
@@ -500,11 +545,11 @@ def _candidate_problem(host, task_id, node, check):
     if check.get('kind') != 'diff' or not check.get('working') or not check.get('checkout'):
         return None
     try:
-        head = _git(check['checkout'], 'rev-parse', 'HEAD')
-        diff = working_diff(check['checkout'])
+        _, base = _diff_base(host, host.get_task(task_id), check['checkout'])
+        diff = working_diff(check['checkout'], base=base)
     except (CheckError, OSError) as exc:
         return f"the checked checkout cannot be read at closure ({exc}); check it again"
-    if head != check.get('head') or _sha(diff) != check.get('diff_sha256'):
+    if base != check.get('head') or _sha(diff) != check.get('diff_sha256'):
         return f"the checkout no longer holds the work node check {check['obs_id']} passed; check it again"
     return None
 
@@ -749,7 +794,7 @@ def accepted_entries(host, task_id, node, output):
         parts, verdict, _ = _decision_state(host, task_id, node)
         if output not in verdict['candidates']:
             raise OutputNotAccepted(f'Node {node["node_id"]} has no accepted output {output}')
-        receipt, = [c for c in verdict['measurements'] if c['output'] == output]
+        receipt, = [c for c in verdict['measurements'] if c['output'] == output and not c['entry'].get('verifier')]
         covering = {cc: p['obs_id'] for cc, p in parts.items() if output in p['candidates']}
         return [dict(receipt, node_verdict=verdict['obs_id'], cc_signoffs=covering,
                      candidate_digest=verdict['candidates'][output])]
@@ -814,8 +859,11 @@ def accepted_tool_receipts(host, task_id, node, output):
     receipts = accepted_entries(host, task_id, node, output)
     if 'ccs' not in node['check']:
         return [m for m in receipts if m['entry'].get('verifier')]
-    return [m for p in signoffs(host, task_id, node).values() for m in p['measurements']
-            if m['output'] == output and m['entry'].get('verifier')]
+    parts, verdict, _ = _decision_state(host, task_id, node)
+    measurements = [m for part in parts.values() for m in part['measurements']]
+    measurements.extend(verdict['measurements'])
+    return list({m['entry']['verifier']: m for m in measurements
+                 if m['output'] == output and m['entry'].get('verifier')}.values())
 
 
 def accepted_stage(host, task_id, node, stage):
@@ -836,7 +884,9 @@ def accepted_delivery(host, task_id, runtime_node):
     document, staged = _staged_document(host.get_task(task_id))
     if not staged:
         raise CheckError('This task does not declare staged release')
-    delivery = next(node for node in document['nodes'] if node['kind'] == 'deliver')
+    delivers = [n for n in document['nodes'] if n['kind'] == 'deliver']
+    deps = set(runtime_node.get('depends_on') or ())
+    delivery = next((n for n in delivers if n['node_id'] in deps), delivers[0])
     output = next(out['name'] for out in delivery['outputs']
                   if out['kind'] == 'lab_request' and out.get('required', True))
     producer = _predecessor(host, task_id, runtime_node, delivery['node_id'])
@@ -862,14 +912,37 @@ def _git(checkout, *args, env=None, binary=False):
     return done.stdout if binary else done.stdout.decode().strip()
 
 
-def working_diff(checkout):
-    """Staged, unstaged and untracked changes against HEAD, without touching the index."""
-    with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / 'index'))
-        _git(checkout, 'read-tree', 'HEAD', env=env)
-        _git(checkout, 'add', '-A', env=env)
-        tree = _git(checkout, 'write-tree', env=env)
-    return _git(checkout, 'diff', '--binary', '--full-index', '--no-renames', 'HEAD', tree, binary=True)
+def working_diff(checkout, *, base=None, read_only=False):
+    """Capture staged, unstaged and untracked changes without touching the real index."""
+    from .cc_mimo_tools import snapshot_diff
+
+    try:
+        return snapshot_diff(checkout, base=base, read_only=read_only)
+    except ValueError as exc:
+        raise CheckError(str(exc)) from exc
+
+
+def _diff_base(host, task, checkout):
+    """Return HEAD and the candidate's preimage, including any accepted ancestor merges."""
+    head = _git(checkout, 'rev-parse', 'HEAD')
+    if task is None and host is not None:
+        return head, head
+    base = ((task or {}).get('source') or {}).get('pre_integration_commit')
+    if host is not None and base and (Path(checkout) / '.git').is_file():
+        from .parallel import merge_records
+
+        records = merge_records(getattr(host, '_store', host), task['task_id'])
+        merged = next((row for row in reversed(records)
+                       if row.get('outcome') == 'merged' and row.get('path') == str(checkout)), None)
+        if merged:
+            base = merged['commit']
+    if not base or head == base or not (task.get('constraints') or {}).get('local_commits'):
+        return head, head
+    check = subprocess.run(
+        ['git', '--no-optional-locks', '-C', str(checkout), 'merge-base', '--is-ancestor', base, head],
+        capture_output=True,
+    )
+    return (head, base) if check.returncode == 0 else (head, head)
 
 
 def _source_file_versions(checkout, *, index_env=None):
@@ -926,6 +999,21 @@ def _carried_source_trace(host, task_id, node, checkout, versions):
                                    unchanged_in_candidate=name in versions and
                                    versions[name]['candidate_sha256'] == row['candidate_sha256'])
                         for name, row in original.items()})
+    return None
+
+
+def _source_ancestry(host, task_id, node_id, checkout, preimage):
+    """Expose accepted ancestor diffs only when they produced this candidate's exact preimage."""
+    from .parallel import merge_records
+
+    path = str(Path(checkout).resolve())
+    for row in reversed(merge_records(getattr(host, '_store', host), task_id, node_id)):
+        if row.get('outcome') != 'merged' or row.get('unmerged'):
+            continue
+        if row.get('path') == path and row.get('commit') == preimage:
+            return dict(observation=row['obs_id'], engine_base=row['base'], preimage_commit=row['commit'],
+                        preimage_tree=row.get('tree') or _git(checkout, 'rev-parse', f'{preimage}^{{tree}}'),
+                        accepted_diffs=row['applied'])
     return None
 
 
@@ -1150,9 +1238,9 @@ Look for:
   unhandled errors, changed behaviour when the feature is off;
 - anything the automatic verifier below could not see (it reads source text only).
 
-Judge only the output this step owes. Later steps build the engine, run it and measure it,
-and a lab tests it; do not fail this step because their evidence is not here yet. If the
-method asks for such evidence, say which later step must supply it, as "minor".
+Judge only the output this step owes. For a source diff, assess the source and the captured
+checks. Lab Manager owns engine compilation, image assembly, target execution, and measurement.
+Treat outstanding Lab evidence as pending and identify the required evidence as "minor".
 
 Do not ask for style changes. A "blocker" means this output is wrong or unsafe as it
 stands (it breaks a criterion, can crash, corrupt data or change behaviour when the feature
@@ -1259,14 +1347,21 @@ def _limited(argv, role):
 def _role_prompt(role, packet):
     schema = ROLE_SCHEMAS[role]
     instruction = ('Check this CC against its checker rules. Use the supplied candidate evidence and checker '
-                   'materials. Judge each applicable rule separately '
+                   'materials. Use the output scope for context and judge this capsule’s own contribution. '
+                   'The standalone node verifier judges the combined output. Do not require other capsule '
+                   'sign-offs or the node verdict unless a sealed checker rule explicitly requires that evidence. '
+                   'Judge each applicable rule separately '
                    'and cite the observed evidence for each status. A tool row with verified_diff is linked by '
                    'the host to the exact patch bytes and base revision that the tool checked. '
+                   'A source_ancestry record links that preimage to the pinned engine base through accepted '
+                   'ancestor diffs. Use it when judging the base and the scope of a downstream patch. '
                    'Use passing tool results for the mechanical properties they check, such as whether the '
                    'patch applies. If a tool result conflicts with other evidence, identify that evidence. '
                    'For Source Workbench, file_versions contains base and candidate SHA256 and Git-measured '
                    'line counts after applying the exact patch in a private checkout. Use those counts for '
-                   'mechanical line totals. '
+                   'mechanical line totals. Workbench signs source custody, applicability, and file scope; '
+                   'the specialist decides domain semantics and the separate node verdict combines the sign-offs. '
+                   'A local_patch trace records its own explicit base and patch identity. '
                    'Read and edit receipts describe the file at the time of that call. Account for later writes '
                    'when comparing a receipt with the final candidate. A carried_source observation proves how '
                    'the host seeded the revised checkout. For files marked unchanged_in_candidate, that transfer '
@@ -1278,12 +1373,19 @@ def _role_prompt(role, packet):
                    'Judge the combined outputs against every substantive node criterion. Interpret scope from '
                    'the brief and inputs. Use capsule sign-offs, artifacts, and host measurements to verify claims. '
                    'Trace receipts identify calls and jobs; historical findings apply to their original candidate. '
+                   'A local_patch trace describes the tool’s own declared base and diff. It can include carried '
+                   'changes when the tool compares against stock; use the host measurement for the node delta. '
                    'Issue the blocking verdict for this candidate map. This verdict fulfills the review lifecycle '
                    'requirement; the host records it and requires a current pass before closure. '
                    'Accept evidence in any form the contract allows. Fail on missing required evidence. For each '
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if role == 'checker' and packet.get('lab_delivery') == 'custody':
+        instruction += (' Use output_scope to judge the admitted criteria and tool stages. For a source diff '
+                        'admitted for custody, judge each rule that can be checked at the admitted stage. '
+                        'Describe later Lab execution, parity and timing as pending in findings. Use '
+                        'cant_tell only when evidence required at the admitted stage is missing.')
     if any(isinstance(subject, dict) and subject.get('kind') == 'image' for subject in subjects.values()):
         instruction += (' When the host image check supplies a Builder submission, it has matched the sealed CCv2 '
                         'capsule release in builder_submissions.compilation.release to dispatch_binding.builder_pin.release '
@@ -1330,10 +1432,12 @@ def _checked_role_reply(raw, role, packet):
     failed_rows = any(row['status'] == 'fail' for row in rows)
     if reply['verdict'] == 'fail' and not (failed_rows or findings):
         raise ValueError(f'{role} reported failure without evidence of what failed')
+    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
+    if failed:
+        return reply, False
     if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
         return reply, None
-    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
-    return reply, not failed
+    return reply, True
 
 
 def _role_decision(reviewer, role, packet, workspace):
@@ -1361,11 +1465,8 @@ def _role_decision(reviewer, role, packet, workspace):
             continue
         if passed is not None:
             return reply, passed
-        if attempt:
-            raise InconclusiveDecision(role, reply, repeated=inconclusive)
-        inconclusive = True
-        correction = ('Your prior verdict was inconclusive. Re-examine the same evidence. Return cant_tell '
-                      'and identify what is missing if you still cannot substantiate a judgment.\n')
+        # SC-04: Do not re-prompt the model on identical unchanged evidence when it returns cant_tell.
+        raise InconclusiveDecision(role, reply, repeated=False)
 
 
 def review_inconclusive(result):
@@ -1377,6 +1478,8 @@ def review_inconclusive(result):
 
 
 def _has_agent_judgment(row):
+    if row.get('decided_by') == 'host' and row.get('deterministic') is True and row.get('reviewer') == 'host:deterministic':
+        return bool(row.get('session_id'))
     return bool(row.get('reviewer') and row.get('session_id') and row.get('agent_reply'))
 
 
@@ -1511,32 +1614,36 @@ def _repair_rows(checks):
 def _decision_pending(host, task, node, context, closing):
     from .final_binding import binding_record, require_binding_current
     parts, verdict, _ = _decision_state(host, task['task_id'], node)
-    for cc in context['check']['ccs']:
-        part = parts.get(cc['cc'])
-        if not part or not part['passed']:
-            return f'{cc["cc"]}: ' + (part['reason'] if part else 'needs a current passing sign-off; candidate changed or has no sign-off')
+    deterministic_only = _is_deterministic_only(context['check'])
+    if not deterministic_only:
+        for cc in context['check']['ccs']:
+            part = parts.get(cc['cc'])
+            if not part or not part['passed']:
+                return f'{cc["cc"]}: ' + (part['reason'] if part else 'needs a current passing sign-off; candidate changed or has no sign-off')
     if not verdict or not verdict['passed']:
         return verdict['reason'] if verdict else 'needs a current passing node verdict'
-    for row in [*parts.values(), verdict]:
+    checked_rows = [verdict] if deterministic_only else [*parts.values(), verdict]
+    for row in checked_rows:
         if row['obs_id'] not in node['evidence_ids']:
             return f'cite {row["obs_id"]} to close this node'
     if closing:
         try:
             binding = binding_record(host, task['task_id'], node['node_id'], verdict['binding'])
             require_binding_current(host, task['task_id'], node['node_id'], binding)
-            for bound in context['check']['ccs']:
-                cc = bound['cc']
-                row = parts[cc]
-                _require_verifier_pin(cc, binding['releases'], row['release'])
-                expected = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[bound])))
-                if [m['entry'] for m in row['measurements']] != expected:
-                    return f'{cc}: sign-off does not cover every contracted checker tool and output'
-                for measurement in row['measurements']:
-                    receipt = measurement['verifier']
-                    _require_verifier_pin(cc, binding['releases'], receipt['release'])
-                    if f'{cc}.{receipt["capability"]}' != measurement['entry']['verifier'] or cc != receipt['cc']:
-                        return f'{cc}: tool receipt differs from the accepted checker capability'
-            for row in [*parts.values(), verdict]:
+            if not deterministic_only:
+                for bound in context['check']['ccs']:
+                    cc = bound['cc']
+                    row = parts[cc]
+                    _require_verifier_pin(cc, binding['releases'], row['release'])
+                    expected = list(tool_entries(dict(outputs=context['check']['outputs'], ccs=[bound])))
+                    if [m['entry'] for m in row['measurements']] != expected:
+                        return f'{cc}: sign-off does not cover every contracted checker tool and output'
+                    for measurement in row['measurements']:
+                        receipt = measurement['verifier']
+                        _require_verifier_pin(cc, binding['releases'], receipt['release'])
+                        if f'{cc}.{receipt["capability"]}' != measurement['entry']['verifier'] or cc != receipt['cc']:
+                            return f'{cc}: tool receipt differs from the accepted checker capability'
+            for row in checked_rows:
                 if row['binding'] != binding['digest']:
                     return 'decision belongs to a different dispatch binding'
                 for measure in row['measurements']:
@@ -1558,9 +1665,9 @@ def _subject(host, task_id, kind, inputs):
         if not inputs.get('checkout') or 'refs' in inputs:
             raise CheckError('A diff candidate requires a checkout')
         path = inputs.get('diff_path')
-        data = Path(path).read_bytes() if path else working_diff(inputs['checkout'])
-        head = _git(inputs['checkout'], 'rev-parse', 'HEAD')
-        identity = dict(kind=kind, head=head, diff_sha256=_sha(data))
+        _, base = _diff_base(host, host.get_task(task_id), inputs['checkout'])
+        data = Path(path).read_bytes() if path else working_diff(inputs['checkout'], base=base)
+        identity = dict(kind=kind, head=base, diff_sha256=_sha(data))
         text = data.decode('utf-8', errors='replace')
         return _sha(identity), dict(identity, diff=text[:MAX_DIFF], truncated=len(text) > MAX_DIFF)
     if not isinstance(inputs.get('refs'), dict) or set(inputs) & {'checkout', 'diff_path'}:
@@ -1581,7 +1688,7 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result, *, source_workbench=False):
+def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1607,6 +1714,15 @@ def _tool_trace(call_id, result, *, source_workbench=False):
                 inputs = (result.get('provenance') or {}).get('inputs')
                 if isinstance(inputs, dict):
                     receipt['requested_file'] = _trace_fields(inputs, ('path', 'expected_sha256', 'result_sha256'))
+            if source_workbench and result.get('capability') == 'inspect':
+                output = (result.get('outputs') or {}).get('result')
+                if isinstance(output, dict):
+                    receipt['checkout'] = _trace_fields(output, ('root', 'head', 'tree'))
+            if local_patch_check and result.get('capability') == 'local_patch_check':
+                output = result.get('outputs')
+                if isinstance(output, dict):
+                    receipt['local_patch'] = _trace_fields(
+                        output, ('passed', 'base_commit', 'head', 'head_tree', 'paths', 'diff_sha256'))
             break
         if 'isError' in result:
             receipt['tool_error'] = result['isError']
@@ -1624,8 +1740,13 @@ def _tool_trace(call_id, result, *, source_workbench=False):
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
+    def local_patch_check(owner, capability):
+        return capability == 'local_patch_check' and owner in {
+            'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
+
     def visible(owner, capability):
         return (cc_id is None or owner == cc_id or
+                (cc_id == 'factory.source_workbench' and local_patch_check(owner, capability)) or
                 (share_source_writes and owner == 'factory.source_workbench'
                  and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
@@ -1668,15 +1789,17 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if turn not in turns and (turn in seen_turns or addressed.get('node_id') != node_id):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids[call_id] = owner
+                    call_ids[call_id] = owner, capability
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
                                       arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
                     call_id = event['tool_call_id']
-                    tool_results.append(_tool_trace(call_id, event.get('result'),
-                                                    source_workbench=call_ids[call_id] == 'factory.source_workbench'))
+                    owner, capability = call_ids[call_id]
+                    tool_results.append(_tool_trace(
+                        call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
+                        local_patch_check=local_patch_check(owner, capability)))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -1820,25 +1943,35 @@ class JiuwenReviewer:
         return _run_coro_sync(self._invoke(prompt, role, session_id or uuid.uuid4().hex))
 
     async def _invoke(self, prompt, role, session_id):
-        from openjiuwen.core.single_agent import AgentCard, ReActAgent, ReActAgentConfig
         from .agent_runtime import read_api_key
+        from .deep_agent_runtime import invoke_factory_deep_agent
         from .redact import sanitize
 
-        agent = ReActAgent(AgentCard(id=f'factory-{role}', name=role))
         key = read_api_key(self.api_key_env)
-        config = ReActAgentConfig().configure_model_client('OpenAI', key, self.base_url, self.model, verify_ssl=True)
-        config.configure_prompt_template([{'role': 'system', 'content': f'{role}\n{REVIEW_EVIDENCE_BOUNDARY}'}])
-        config.model_config_obj.temperature = 0
-        config.model_client_config.timeout = self.timeout
-        # Each synchronous review opens a temporary loop, so its HTTP client must close on that loop.
-        config.model_client_config.use_shared_llm_http_client = False
-        agent.configure(config)
         try:
-            reply = await asyncio.wait_for(agent.invoke({'query': prompt, 'conversation_id': session_id}), self.timeout)
+            reply = await asyncio.wait_for(
+                invoke_factory_deep_agent(
+                    role=role,
+                    api_key=key,
+                    base_url=self.base_url,
+                    model_name=self.model,
+                    system_prompt=f'{role}\n{REVIEW_EVIDENCE_BOUNDARY}',
+                    query=prompt,
+                    session_id=session_id,
+                    temperature=0,
+                    timeout=self.timeout,
+                    use_shared_http_client=False,
+                    agent_id=f'factory-{role}',
+                ),
+                self.timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+            raise TransientTransportError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
         except Exception as exc:
-            raise ExecutionError(sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))) from None
-        finally:
-            await agent.clear_session(session_id)
+            msg = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=(key,))
+            if any(tok in msg.lower() for tok in ('timeout', 'timed out', 'connection', '502', '503', '504', 'temporarily unavailable')):
+                raise TransientTransportError(msg) from None
+            raise ExecutionError(msg) from None
         if reply.get('result_type') != 'answer' or not isinstance(reply.get('output'), str):
             raise ExecutionError(f'Jiuwen {role} did not produce a text verdict')
         return sanitize(reply['output'], extra_secrets=(key,) if key != 'not-required' else ())
@@ -2049,13 +2182,26 @@ class NodeChecks:
                 allowed = allowed | {name for name, out in outputs.items() if out['kind'] == 'image'
                                      and out.get('required', True)}
             tool_outputs = set()
+            diff_ports = {}
             for entry in tool_entries(dict(outputs=spec['outputs'], ccs=[parts[selector]])):
                 tool_outputs.add(entry['name'])
                 given = candidates.get(entry['name'], {}).get('verifier_inputs', {})
                 if not isinstance(given, dict):
                     raise CheckError(f'{entry["name"]}: checker tool inputs must be an object')
+                if given and entry['kind'] == 'diff':
+                    verifier = self._prepare_verifier(entry, binding['releases'])
+                    capability, _ = self._capability_spec(verifier)
+                    ports = capability['takes'].keys()
+                    diff_ports.setdefault(entry['name'], set()).update(ports)
+                    supplied = {k: given[k] for k in given.keys() & ports}
+                    self._admit_subject_inputs(entry, verifier, pin_inputs(entry, supplied), supplied, None)
                 prerequisites = _sibling_selectors(entry, given | entry.get('inputs', {}))
                 allowed = allowed | {name for name, tool in prerequisites if tool is None}
+            for name, ports in diff_ports.items():
+                unknown = candidates[name]['verifier_inputs'].keys() - ports
+                if unknown:
+                    raise CheckError(f'{selector}/{name}: unrecognized verifier inputs {sorted(unknown)}. '
+                                     'Submit the checkout and omit inputs the checker does not declare.')
             required = required | (allowed - set(parts[selector]['outputs']))
             if not isinstance(claim, str) or not claim.strip():
                 raise CheckError('A CC check needs a step_claim')
@@ -2074,22 +2220,32 @@ class NodeChecks:
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
                                        {name: snapshot[1] for name, snapshot in snapshots.items()})
+        deterministic_only = _is_deterministic_only(spec)
         signed = {}
         if selector == 'node':
             latest = signoffs(self.store, task_id, node)
-            for cc in spec['ccs']:
-                part = latest.get(cc['cc'])
-                if (not part or not part['passed'] or part['binding'] != binding['digest'] or
-                        any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
-                    raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
-                signed[cc['cc']] = part['obs_id']
+            if deterministic_only:
+                for cc_id, part in latest.items():
+                    if part and part.get('passed') and part.get('obs_id'):
+                        signed[cc_id] = part['obs_id']
+            else:
+                for cc in spec['ccs']:
+                    part = latest.get(cc['cc'])
+                    if (not part or not part['passed'] or part['binding'] != binding['digest'] or
+                            any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
+                        raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
+                    signed[cc['cc']] = part['obs_id']
         reviewer = self.reviewer
         role = 'node_verifier' if selector == 'node' else 'checker'
-        if reviewer is None:
-            raise ExecutionError(f'No {role} reviewer configured for {selector}')
+        if deterministic_only:
+            reviewer_id = 'host:deterministic'
+        else:
+            if reviewer is None:
+                raise ExecutionError(f'No {role} reviewer configured for {selector}')
+            reviewer_id = reviewer.identity
         req = dict(format=FORMAT, task_id=task_id, node_id=node_id, output=selector, subjects=subjects,
                    candidates=digests, generation=generation_of(node, context), binding=binding['digest'],
-                   reviewer=reviewer.identity, step_claim=claim, signoffs=signed,
+                   reviewer=reviewer_id, step_claim=claim, signoffs=signed,
                    runtime_probe_ids=[row['obs_id'] for row in runtime],
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
         req['key'] = _sha(req)
@@ -2149,8 +2305,66 @@ class NodeChecks:
             with dispatched_catalog(self.store, task_id, req['catalog_roots']):
                 return self._judge(req, task_id, node_id, selector)
 
+    def _deterministic_node_check(self, task, node, context, binding, req, values, subjects):
+        """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
+        task_id = task['task_id']
+        for out in context['check']['outputs']:
+            name = out['name']
+            if name not in subjects:
+                continue
+            inputs = {k: v for k, v in req['subjects'][name]['inputs'].items() if k != 'verifier_inputs'}
+            measure = self._measure(task, node, context, out, **inputs)
+            row = self._measurement(task_id, measure)
+            values['measurements'].append(row)
+            if out['kind'] == 'image' and row['passed']:
+                self._attach_build_evidence(values, name, row)
+            if not row['passed']:
+                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                             likely_cause='work', severity='blocker'))
+        spec = context['check']
+        selector = req['output']
+        if selector == 'node':
+            signed = signoffs(self.store, task_id, node)
+            if not _matching_signoffs(req, signed):
+                raise SupersededDecision('A CC sign-off changed after the node verdict was reserved')
+            for name, subject in subjects.items():
+                require_signed_candidate(name, req, signed, subject)
+        else:
+            cc_id = selector.removeprefix('cc:')
+            spec = dict(spec, ccs=[cc for cc in spec['ccs'] if cc['cc'] == cc_id])
+            signed = {}
+        for entry in tool_entries(spec):
+            name = entry['name']
+            if name not in subjects:
+                continue
+            owner, _ = _split(entry['verifier'])
+            if any(row['passed'] and row['entry'] == entry and not row.get('fresh_verdict')
+                   for row in signed.get(owner, {}).get('measurements', ())):
+                continue
+            inputs = dict(req['subjects'][name]['inputs'])
+            if supplied := inputs.get('verifier_inputs'):
+                verifier = self._prepare_verifier(entry, binding['releases'])
+                capability, _ = self._capability_spec(verifier)
+                inputs['verifier_inputs'] = {k: v for k, v in supplied.items() if k in capability['takes']}
+            measure = self._measure(task, node, context, entry, **inputs)
+            row = self._measurement(task_id, measure)
+            values['measurements'].append(row)
+            if not row['passed']:
+                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                             likely_cause='work', severity='blocker'))
+        values['session_id'] = uuid.uuid4().hex
+        values['decided_by'] = 'host'
+        values['deterministic'] = True
+        if values['issues']:
+            values.update(passed=False, outcome='fail',
+                          reason='Deterministic check failed: ' + str(values['issues'][0].get('what', 'failed'))[:300])
+        else:
+            values.update(passed=True, outcome='pass', reason='passed (deterministic host check)')
+
     def _judge(self, req, task_id, node_id, selector):
         from .final_binding import binding_record, require_binding_current, require_final
+        started_mono = time.monotonic()
+        role = 'node_verifier' if selector == 'node' else 'checker'
         values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
                       measurements=[], session_id=None, agent_reply=None)
         artifacts = []
@@ -2158,13 +2372,15 @@ class NodeChecks:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
                 raise SupersededDecision('The candidate or its required sign-offs changed after review was reserved')
-            reviewer = self.reviewer
-            if reviewer is None:
-                raise ExecutionError(f'No reviewer configured for {selector}')
-            if not req['reviewer'] or reviewer.identity != req['reviewer']:
-                raise ExecutionError('Configured reviewer differs from the reserved reviewer')
             task = self.store.get_task(task_id)
             context = require_final(self.store, task_id, node_id, purpose='node checks')
+            deterministic_only = _is_deterministic_only(context['check']) and req.get('reviewer') == 'host:deterministic'
+            reviewer = self.reviewer
+            if not deterministic_only:
+                if reviewer is None:
+                    raise ExecutionError(f'No reviewer configured for {selector}')
+                if not req['reviewer'] or reviewer.identity != req['reviewer']:
+                    raise ExecutionError('Configured reviewer differs from the reserved reviewer')
             binding = binding_record(self.store, task_id, node_id, req['binding'])
             require_binding_current(self.store, task_id, node_id, binding)
             subjects = {}
@@ -2179,7 +2395,10 @@ class NodeChecks:
             artifacts.extend(artifact['artifact_id'] for row in runtime for artifact in row['artifacts'])
             with tempfile.TemporaryDirectory(prefix='factory-review-') as tmp:
                 workspace = Path(tmp)
-                if selector == 'node':
+                if deterministic_only:
+                    self._deterministic_node_check(task, node, context, binding, req, values, subjects)
+                    packet = None
+                elif selector == 'node':
                     packet = self._node_packet(task, node, context, req, values, subjects)
                     role = 'node_verifier'
                 else:
@@ -2231,7 +2450,7 @@ class NodeChecks:
                     if any(v.get('truncated') for v in subjects.values()):
                         values.update(outcome='fail', reason=f'{role} had incomplete artifact coverage')
                     elif inconclusive and values.get('reason') is None:
-                        values.update(outcome='error', reason=inconclusive + detail)
+                        values.update(outcome='error', error_kind='missing_input', reason=inconclusive + detail)
                     elif not passed and values.get('reason') is None:
                         values.update(outcome='fail', reason=f'{role} failed' + detail)
                     elif passed and values.get('reason') is None:
@@ -2242,8 +2461,20 @@ class NodeChecks:
                     raise SupersededDecision(f'{name}: candidate changed during review')
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
-        except Exception as exc:  # Record a retryable infrastructure failure with its reason.
-            values.update(passed=False, outcome='error', reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
+        except Exception as exc:  # Classify error_kind so Scheduler only retries transient transport failures.
+            values.update(passed=False, outcome='error', error_kind=_classify_error_kind(exc),
+                          reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
+        try:
+            from . import telemetry
+            telemetry.emit_reviewer_call(
+                self.store.home, task_id, node_id=node_id, selector=selector, role=role,
+                reviewer=values.get('reviewer'), outcome=values.get('outcome'),
+                passed=bool(values.get('passed')), decided_by=values.get('decided_by', 'reviewer'),
+                duration_ms=int((time.monotonic() - started_mono) * 1000),
+                error_kind=values.get('error_kind'),
+            )
+        except Exception:
+            pass
         return self._record(task_id, node_id, values, artifacts)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
@@ -2371,13 +2602,17 @@ class NodeChecks:
                 _git(inputs['checkout'], 'clone', '--no-local', '--no-checkout', '--template=', '--',
                      inputs['checkout'], target)
                 _git(target, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', subjects[name]['head'])
-                patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'])
+                _, base = _diff_base(self.store, task, inputs['checkout'])
+                patch = Path(inputs['diff_path']).read_bytes() if 'diff_path' in inputs else working_diff(inputs['checkout'], base=base)
                 if _sha(patch) != subjects[name]['diff_sha256']:
                     raise ExecutionError(f'{name}: patch changed during checkout preparation')
                 subprocess.run(['git', '-C', str(target), 'apply', '--binary', '--index', '-'], input=patch, check=True,
                                capture_output=True)
                 versions = _source_file_versions(target)
                 outputs[name]['file_versions'] = versions
+                ancestry = _source_ancestry(self.store, task['task_id'], node['node_id'], inputs['checkout'], base)
+                if ancestry:
+                    outputs[name]['source_ancestry'] = ancestry
                 carry = _carried_source_trace(self.store, task['task_id'], node, target, versions)
                 if carry:
                     outputs[name]['carried_source'] = carry
@@ -2401,8 +2636,15 @@ class NodeChecks:
             except UnicodeDecodeError:
                 material['encoding'] = 'binary'
             content[name] = material
+        output_scope = {
+            out['name']: dict(criteria=out.get('criteria', []), tools=[
+                _trace_fields(entry, ('verifier', 'stage')) for entry in entries if entry['name'] == out['name']
+            ])
+            for out in context['check']['outputs'] if out['name'] in outputs
+        }
         return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
+                    output_scope=output_scope, lab_delivery=(task.get('constraints') or {}).get('lab_delivery'),
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
 
@@ -2521,6 +2763,10 @@ class NodeChecks:
             row = self._measurement(task['task_id'], measure)
             values['measurements'].append(row)
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
+            if out['kind'] == 'diff':
+                ancestry = _source_ancestry(self.store, task_id, node['node_id'], inputs['checkout'], row['head'])
+                if ancestry:
+                    results[name]['source_ancestry'] = ancestry
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
             if not row['passed']:
@@ -2666,8 +2912,8 @@ class NodeChecks:
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are set by the host from the work being checked, not in verifier_inputs')
         checkout = Path(checkout).expanduser().resolve()
-        head = _git(checkout, 'rev-parse', 'HEAD')
-        diff = Path(diff_path).expanduser().read_bytes() if diff_path else working_diff(checkout)
+        _, head = _diff_base(self.store, task, checkout)
+        diff = Path(diff_path).expanduser().read_bytes() if diff_path else working_diff(checkout, base=head)
         if not diff.strip():
             raise CheckError('There is no change to check')
         verifier = self._prepare_verifier(entry, context['releases'])
@@ -2719,7 +2965,10 @@ class NodeChecks:
             elif port(takes[key], defs)['optional']:
                 problems.append(f'{key} is an optional (policy) input; only the node contract may set it')
         if problems:
-            raise CheckError(f'Output {entry["name"]}: verifier inputs refused: ' + '; '.join(problems))
+            guidance = (' For a diff check, submit the checkout as the candidate and omit guessed verifier '
+                        'inputs. The host supplies the checkout and patch, and the contract owns optional policy inputs.'
+                        if records is None else '')
+            raise CheckError(f'Output {entry["name"]}: verifier inputs refused: ' + '; '.join(problems) + guidance)
         if records is not None:
             cited = set()
             _leaves(records, cited)
@@ -2751,6 +3000,7 @@ class NodeChecks:
         if not entry.get('verifier'):
             return None
         from jiuwenswarm.ccv2.ccv2 import Host
+        from .node_contract import candidate_input_problem, require_checker_runner
         cc_id, capability = _split(entry['verifier'])
         host = Host(self.store.home / 'ccstore')
         release = None if releases is None else releases[cc_id]['release']
@@ -2758,6 +3008,7 @@ class NodeChecks:
             if releases is None:
                 release = host.prepare(capsule_folder(cc_id, self.ccs_roots))
             declaration, _ = host.release(release)
+            require_checker_runner(host, release, capability)
         except (ValueError, OSError, yaml.YAMLError) as exc:
             raise ExecutionError(f'Cannot prepare verifier {cc_id}, release {release}: {exc}') from exc
         _require_active_release(release, capability)
@@ -2765,7 +3016,6 @@ class NodeChecks:
             raise ExecutionError(f'Expected capsule {cc_id}, release {release} contains {declaration["id"]}')
         if capability not in declaration['capabilities']:
             raise CheckError(f'{cc_id} has no capability {capability}')
-        from .node_contract import candidate_input_problem
         problem = candidate_input_problem(entry['kind'], entry, declaration)
         if problem:
             raise CheckError(problem)
@@ -3117,9 +3367,10 @@ class NodeChecks:
                               request['sibling_checks'])
         if request['kind'] == 'evidence':
             return
-        if _git(request['checkout'], 'rev-parse', 'HEAD') != request['head']:
+        _, base = _diff_base(self.store, self.store.get_task(request['task_id']), request['checkout'])
+        if base != request['head']:
             raise CheckError('the checkout moved to another commit after the check was requested')
-        if request['working'] and _sha(working_diff(request['checkout'])) != request['diff_sha256']:
+        if request['working'] and _sha(working_diff(request['checkout'], base=base)) != request['diff_sha256']:
             raise CheckError('the checkout changed after the check was requested')
 
     def _recheck(self, task_id, check):
@@ -3172,6 +3423,11 @@ class NodeChecks:
                 require_binding_current(self.store, task_id, node_id, binding)
             except ValueError as exc:
                 raise ExecutionError(str(exc)) from exc
+        inputs = dict(request['verifier_inputs'])
+        task = self.store.get_task(request['task_id'])
+        _apply_engine_source_check_policy(task, request['entry'], verifier, inputs)
+        if inputs != request['verifier_inputs']:
+            request = dict(request, verifier_inputs=inputs)
         runner = _scoped_runner(request)
         if runner is not None:
             _require_policy(runner, self.store.home, request)
@@ -3201,6 +3457,12 @@ class NodeChecks:
         except ExecutionError as exc:
             return dict(result, error=True, passed=False, stage_reached=None, reason=str(exc))
         result.update(passed=passed, stage_reached=reached, reason=reason)
+        if passed and (cc, verifier['capability']) == ('factory.source_workbench', 'verify_change'):
+            source = outputs.get('receipt')
+            fields = {'base_commit': r'[0-9a-f]{40}', 'head_tree': r'[0-9a-f]{40}', 'diff_sha256': r'[0-9a-f]{64}'}
+            if isinstance(source, dict) and all(re.fullmatch(pattern, str(source.get(key, '')))
+                                                for key, pattern in fields.items()):
+                result['source_receipt'] = {key: source[key] for key in fields}
         if (passed or request.get('runtime_check_revision')) and request['entry'].get('seal'):
             port = request['entry']['seal']
             if port is True:
@@ -3237,6 +3499,9 @@ class NodeChecks:
         capability = declaration['capabilities'][verifier['capability']]
         takes = capability['takes']
         inputs = dict(request['verifier_inputs'] if approved_inputs is None else approved_inputs)
+        workbench = (verifier['cc'], verifier['capability']) == ('factory.source_workbench', 'verify_change')
+        if workbench and 'base_commit' in takes:
+            inputs.setdefault('base_commit', request['head'])
         if 'diff_path' in takes:
             # Capped workers have a separate job directory. The verified store blob is the same
             # captured patch for both ordinary and capped dispatch.
@@ -3259,8 +3524,7 @@ class NodeChecks:
         with ExitStack() as stack:
             if 'checkout' in takes:
                 inputs['checkout'] = request['checkout']
-                if (request['working'] and 'diff_path' in takes
-                        and (verifier['cc'], verifier['capability']) != ('factory.source_workbench', 'verify_change')):
+                if request['working'] and 'diff_path' in takes and not workbench:
                     # Patch consumers apply to a preimage. The workbench attests the original path itself
                     # and reads its preimage from HEAD using a private index.
                     base = Path(work) / (call_key + '-base')

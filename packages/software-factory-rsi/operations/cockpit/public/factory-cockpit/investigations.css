@@ -1,0 +1,17 @@
+.investigations { display:grid;grid-template-columns:minmax(200px,30%) minmax(0,1fr);gap:32px;align-items:start }
+.investigations aside {border-top:1px solid #555;padding-top:14px}
+#threads {display:grid;margin-top:16px;gap:4px}
+#threads a {color:inherit;text-decoration:none;text-align:left;display:block;padding:10px 12px;border-left:2px solid transparent;overflow-wrap:anywhere}
+#threads a[aria-current] {background:#242322;border-left-color:#ee6018}
+#threads small,.meta,#connection,.entry-meta,.state {color:#b5b1ac;font:12px/1.5 var(--mono)}
+#threads small {display:block;margin-top:4px}
+.investigations h1 {margin:4px 0;font-size:clamp(24px,3vw,38px);line-height:1.15;overflow-wrap:anywhere}
+#transcript {padding:0;list-style:none;margin-top:24px}
+#transcript li {border-top:1px solid #484643;padding:16px 0;overflow-wrap:anywhere}
+#transcript p {white-space:pre-wrap;margin:6px 0 12px}
+#transcript details {padding:8px 12px;border-left:2px solid #716151;background:#20201f}
+#transcript summary {cursor:pointer}
+#transcript dt {margin-top:12px;color:#f5c1a5}
+#transcript dd {margin:4px 0 0;white-space:pre-wrap}
+#transcript code {color:#aaa;font-size:11px;display:block;overflow-wrap:anywhere}
+@media(max-width:700px){.investigations{grid-template-columns:1fr;gap:16px}#threads{max-height:180px;overflow:auto}}

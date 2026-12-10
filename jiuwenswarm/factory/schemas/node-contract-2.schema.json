@@ -78,7 +78,6 @@
       "required": [
         "node_id",
         "kind",
-        "objective",
         "outputs",
         "hands_to",
         "ccs",
@@ -165,8 +164,18 @@
               "name",
               "kind"
             ],
-            "if": {"required": ["require_report"]},
-            "then": {"properties": {"kind": {"const": "lab_request"}}},
+            "if": {
+              "required": [
+                "require_report"
+              ]
+            },
+            "then": {
+              "properties": {
+                "kind": {
+                  "const": "lab_request"
+                }
+              }
+            },
             "properties": {
               "name": {
                 "$ref": "#/$defs/id"
@@ -459,14 +468,19 @@
               "checker": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["tools"],
+                "required": [
+                  "tools"
+                ],
                 "properties": {
                   "tools": {
                     "type": "array",
                     "items": {
                       "type": "object",
                       "additionalProperties": false,
-                      "required": ["tool", "outputs"],
+                      "required": [
+                        "tool",
+                        "outputs"
+                      ],
                       "properties": {
                         "tool": {
                           "$ref": "#/$defs/capability"
@@ -496,7 +510,14 @@
                           "description": "Pinned inputs for this tool row. Conflicting candidate inputs are refused."
                         },
                         "seal": {
-                          "oneOf": [{"type": "boolean"}, {"$ref": "#/$defs/id"}],
+                          "oneOf": [
+                            {
+                              "type": "boolean"
+                            },
+                            {
+                              "$ref": "#/$defs/id"
+                            }
+                          ],
                           "description": "Store the unique declared JSON evidence output, or the explicitly named evidence output, as a host artifact."
                         }
                       }

@@ -8,10 +8,11 @@
 
 1. Require the candidate's verify receipt to satisfy the applicable gates and stage below. Check the router hook, cache read-only query and budget against the actual delta.
 2. For runtime evidence require marker_only_with_gate and fill_stats: one enabled marker, positive calls and selections, and positive reads and bytes with resident skipping disabled. Check the parity and budget rows for the same build.
+3. The verdict follows the pinned `activation_policy`. With `default_on`, require the `gate_default_on` row and trace literal `LLAMA_EXPERT_FILL=0` to the inactive stock path. Legacy gate-unset silence applies to `default_off`. For source-only custody, judge the required native stage and leave compilation and runtime rows to Lab. At the pinned engine boundary validate the decoder graph and bounded nonempty token count. One-token prompt tails are eligible under the default limit. Larger microbatches and non-decoder graphs are excluded for a positive limit. A zero limit admits every nonempty microbatch.
 
 **Planted faults:**
 
-- Turn the feature on by default. The gate_default_off or marker_only_with_gate row catches it.
+- Under `default_off`, turning the feature on by default fails. Under `default_on`, removing the explicit zero opt-out fails.
 - Ignore the per-ubatch byte budget. The budget_knob and budget_bounds_reads rows check its declaration and effect.
 
 **Pass / halt:** Pass only when every rule for the claimed output passes and every checker tool row passes for this candidate. Fail on contradictory evidence or a failed check. If a required input, tool, receipt or observation is missing, halt with `cant_tell` and name what is missing.
@@ -55,7 +56,7 @@ engagement, parity); it never measures speed.
 | `parity_gate_set` | the same with `LLAMA_EXPERT_FILL=1`, and again with `LLAMA_EXPERT_FILL_SKIP_RESIDENT=0`, differs from stock. |
 | `marker_only_with_gate` | any `expert_fill` line without the gate, or not exactly one `expert_fill: active` line with it. |
 | `fill_stats` | no stats line or a missing counter; with the gate set `calls` or `selected` 0; `gpu_cached` > 0 on the CPU build (there is no GPU cache) or `gpu_cached + unmapped > selected`; with the resident skip off `calls`, `reads` or `bytes_read` 0, `host_resident_bytes` > 0 or `read_errors` > 0. |
-| `prefill_not_filled` | a prompt-only run (`-n 1`, gate set) reports `calls` != 0 or no stats line. |
+| `prefill_not_filled` | the standard multi-token prompt-only fixture (`-n 1`, gate set) reports nonzero `calls` or has no stats line. This fixture checks the token limit on that input. One-token decoder microbatches remain eligible. |
 | `parity_multi_ubatch` | a 3887-character prompt (about 900 tokens, two ubatches of the default 512) plus 96 greedy tokens with the fill on every ubatch and read-all (`MAX_TOKENS=0`, `SKIP_RESIDENT=0`) differs from stock, does not fill, or has read errors. |
 | `budget_bounds_reads` | with `LLAMA_EXPERT_FILL_MAX_MIB=1` and read-all: output differs from stock, `budget_skipped_bytes` is 0, or `bytes_read` is not below the unbudgeted read-all run. |
 | `no_nan` | `llama-perplexity -c 128 -b 128 -ub 32 --chunks 4` (four ubatches per chunk) with the fill on every ubatch is not finite, differs from stock's final estimate, or did not fill. |

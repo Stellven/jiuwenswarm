@@ -37,6 +37,7 @@ def _selection(store, task_id, node_id, cc, pin):
             or request['target']['cc'] != cc or any(pin[k] != record['values'][k]
                 for k in ('cc', 'version', 'release', 'capabilities'))):
         raise ValueError('Capsule selection differs from its request registration')
+    cc_selection.require_selected_runner(store.home / 'ccstore', pin, record['values'])
     return pin['capabilities']
 
 
@@ -59,7 +60,7 @@ def _folder(store, cc, entry, release):
 def _row(store, cc, source, evidence_id, release, entry, names, operation, version):
     folder = _folder(store, cc, entry, release)
     declaration = load(folder / 'cc.yaml')
-    actual = final_binding.release_digest(folder)
+    actual = final_binding.release_digest(folder, ccstore=store.home / 'ccstore')
     if (release is not None and actual != release) or declaration['id'] != cc or declaration['version'] != version:
         raise ValueError('Capsule content differs from its pinned identity')
     if set(names) - declaration['capabilities'].keys():

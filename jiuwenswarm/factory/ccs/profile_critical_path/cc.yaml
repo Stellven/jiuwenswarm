@@ -1,0 +1,64 @@
+cc: '2'
+id: eval.profile_critical_path
+version: 1.0.0
+materials:
+  method:
+    path: METHOD.md
+  profile_critical_path:
+    path: components/profile_critical_path/component.yaml
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  analyze_profile:
+    does: Parse 3-level Lab critical-path profile data (request path, op timings, CUDA graph, HBM BW) and return top-3 bottleneck recommendations.
+    takes:
+      profile:
+        kind: json
+        schema: {type: object}
+    gives:
+      has_profile:
+        kind: json
+        schema: {type: boolean}
+      dominant_class:
+        kind: json
+        schema: {type: string}
+      top_ops:
+        kind: json
+        schema: {type: array}
+      recommendations:
+        kind: json
+        schema: {type: array}
+    needs: [python]
+    changes: []
+  check_parity_gate:
+    does: Evaluate anti-gaming TTFT ceiling, opt-in activation markers, and 3-prompt parity probe on a Lab report payload.
+    takes:
+      report:
+        kind: json
+        schema: {type: object}
+      baseline_ttft_s:
+        kind: json
+        optional: true
+        schema: {type: number}
+      max_ttft_regression_pct:
+        kind: json
+        optional: true
+        schema: {type: number}
+    gives:
+      passed:
+        kind: json
+        schema: {type: boolean}
+      reasons:
+        kind: json
+        schema: {type: array}
+    needs: [python]
+    changes: []

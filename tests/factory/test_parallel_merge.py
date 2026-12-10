@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from jiuwenswarm.factory import parallel, scheduler, scheduler_actions
+from jiuwenswarm.factory import parallel, scheduler, scheduler_actions, scheduler_direct
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import plan_get
@@ -295,3 +295,66 @@ def test_a_join_that_resolved_a_conflict_is_integrated_without_replaying_it(home
     result = parallel.integration(store, 'p')  # only a result with a commit: the integration did not fail
     assert result and [x['node_id'] for x in result['applied']] == ['a', 'join']
     assert git(checkout, 'show', f'{result["commit"]}:one.txt') == 'one from a and b\n'
+
+
+
+def test_linear_node_materialization_records_verified_predecessor_diff(home):
+    from jiuwenswarm.factory.node_check import _source_ancestry
+
+    controller = Controller(home)
+    checkout = home / 'agent-workspace' / 'src'
+    base = _repo(checkout)
+    make(controller, [('a', []), ('b', ['a'])], {'max_nodes': 2, 'worktrees': True},
+         source={'subpath': 'src', 'pre_integration_commit': base}, output='diff')
+    store = controller.store
+    admit_final(store, 'p', 'a')
+    first, _ = parallel.node_worktree(store, 'p', 'a', checkout, base)
+    (first / 'one.txt').write_text('one from a\n')
+    accept_diff(store, 'a', first)
+    parent = next(n for n in plan_get(store, 'p')['nodes'] if n['node_id'] == 'a')
+    check, output, digest, _ = parallel.accepted_diffs(store, 'p', parent)[0]
+    second, failure = parallel.node_worktree(store, 'p', 'b', checkout, base)
+    assert failure is None
+    assert (second / 'one.txt').read_text() == 'one from a\n'
+    receipt, = parallel.merge_records(store, 'p', 'b')
+    assert receipt['commit'] == git(second, 'rev-parse', 'HEAD').strip()
+    assert receipt['tree'] == git(second, 'rev-parse', 'HEAD^{tree}').strip()
+    assert receipt['applied'] == [dict(node_id='a', check=check, output=output, diff_sha256=digest)]
+    assert _source_ancestry(store, 'p', 'b', second, receipt['commit']) == dict(
+        observation=receipt['obs_id'], engine_base=base, preimage_commit=receipt['commit'],
+        preimage_tree=receipt['tree'], accepted_diffs=receipt['applied'])
+    assert _source_ancestry(store, 'p', 'b', second, base) is None
+    assert parallel.node_worktree(store, 'p', 'b', checkout, base) == (second, None)
+    assert len(parallel.merge_records(store, 'p', 'b')) == 1
+
+
+def test_direct_delivery_materializes_all_accepted_ancestor_diffs(home):
+    from jiuwenswarm.factory.node_check import _diff_base
+
+    controller = Controller(home)
+    checkout = home / 'agent-workspace' / 'src'
+    base = _repo(checkout)
+    make(controller, [('a', []), ('b', ['a']), ('deliver', ['b'])],
+         {'max_nodes': 2, 'worktrees': True}, output='diff',
+         source={'subpath': 'src', 'pre_integration_commit': base})
+    store = controller.store
+    task = store.get_task('p')
+    task['constraints']['local_commits'] = True
+    for node_id, name in [('a', 'one.txt'), ('b', 'two.txt')]:
+        admit_final(store, 'p', node_id)
+        worktree, failure = parallel.node_worktree(store, 'p', node_id, checkout, base)
+        assert failure is None
+        source_head = git(worktree, 'rev-parse', 'HEAD').strip()
+        assert _diff_base(store, task, worktree) == (source_head, source_head)
+        (worktree / name).write_text(f'change {node_id}\n')
+        accept_diff(store, node_id, worktree)
+    parallel.remove_node_worktrees(store, 'p', {'a', 'b'})
+
+    deliver = next(node for node in plan_get(store, 'p')['nodes'] if node['node_id'] == 'deliver')
+    source = scheduler_direct._materialized_delivery_source(store, store.get_task('p'), deliver)
+    assert source['base_commit'] == base
+    assert git(checkout, 'show', f'{source["head_tree"]}:one.txt') == 'change a\n'
+    assert git(checkout, 'show', f'{source["head_tree"]}:two.txt') == 'change b\n'
+    diff = subprocess.check_output(['git', '-C', str(checkout), 'diff', '--binary',
+                                    '--full-index', '--no-renames', base, source['head_tree']])
+    assert source['diff_sha256'] == hashlib.sha256(diff).hexdigest()

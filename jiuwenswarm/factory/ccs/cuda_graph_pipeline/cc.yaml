@@ -1,0 +1,94 @@
+cc: '2'
+id: backend.build_cuda_graph_pipeline
+version: 1.0.0
+materials:
+  method:
+    path: METHOD.md
+  source_map:
+    path: SOURCE-MAP.md
+  cuda_graph_pipeline:
+    path: components/cuda_graph_pipeline/component.yaml
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  locate_hooks:
+    does: Deterministically locate cuda_graph_pipeline symbols and file/line anchors in a llama.cpp checkout.
+    takes:
+      checkout: text
+      patterns:
+        kind: json
+        optional: true
+        schema:
+          type: array
+          items: {type: string}
+      max_matches:
+        kind: json
+        optional: true
+        schema: {type: integer, minimum: 1, maximum: 500}
+    gives:
+      matches:
+        kind: json
+        schema: {type: array}
+      searched_files:
+        kind: json
+        schema: {type: integer}
+      truncated:
+        kind: json
+        schema: {type: boolean}
+    needs: [python]
+    changes: [workspace.read]
+  local_patch_check:
+    does: Run fast sub-second diff, brace, header/cpp parity, and LOG_*V arity checks on the actor checkout.
+    takes:
+      checkout: text
+      base_commit:
+        kind: text
+        optional: true
+    gives:
+      passed:
+        kind: json
+        schema: {type: boolean}
+      paths:
+        kind: json
+        schema: {type: array}
+      issues:
+        kind: json
+        schema: {type: array}
+      warnings:
+        kind: json
+        schema: {type: array}
+    needs: [python]
+    changes: [workspace.read, process.exec]
+  verify:
+    does: Verify host-free whole-step CUDA Graph pipeline patch (zero new decode host syncs, gate, -lv 3 marker).
+    takes:
+      checkout: text
+      base_commit:
+        kind: text
+        optional: true
+    gives:
+      done:
+        kind: json
+        schema: {type: boolean}
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required: [name, status, detail]
+            properties:
+              name: {type: string}
+              status: {enum: [pass, fail, skipped, info]}
+              detail: {}
+    needs: [python]
+    changes: [workspace.read, process.exec]
