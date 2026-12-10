@@ -122,7 +122,9 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
         assert attachment and attachment[0].endswith(".md")
         markdown = attachment[1].decode("utf-8")
         assert run["request_id"] in markdown and run["report_sha256"] in markdown
-        # The webhook carries a readable summary; raw attachments stay in Store.
+        assert "## 4. Raw evidence, deviations and errors" in markdown
+        assert "measurement-record.json" in markdown
+        assert "Mailbox message" in markdown
         assert all(metric in markdown for metric in (
             "client_ttft_ms", "total_request_duration_ms", "server_prompt_eval_ms",
         ))
