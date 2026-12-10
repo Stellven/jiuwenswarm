@@ -23,6 +23,9 @@ def normalize_submission(value):
 def add_contract_tests(contract, submission):
     """Add a separate workload and metric without changing inference requests."""
     spec = normalize_submission(submission)
+    arms = [arm["id"] for arm in contract.get("arms", [])]
+    if len(arms) != 1:
+        raise ValueError("SOL-ExecBench requires exactly one submitted arm")
     contract["extensions"][EXTENSION] = spec
     contract["measurement"]["metrics"][METRIC] = {
         "unit": "ms", "better": "lower",
@@ -30,7 +33,7 @@ def add_contract_tests(contract, submission):
     }
     contract["correctness"]["checks"].append({
         "id": CHECK, "does": "Every submitted SOL workload passes the official evaluator correctness checks.",
-        "applies_to": ["candidate"],
+        "applies_to": arms,
     })
     for index, workload in enumerate(spec["workloads"]):
         contract["workload"]["requests"].append({
@@ -41,18 +44,39 @@ def add_contract_tests(contract, submission):
 
 
 def add_lab_tests(lab_task, spec):
-    """Split draft_task's all-metric cross-product into independent SOL tests."""
+    """Idempotently split inference and submitted-kernel tests for one arm."""
+    arms = list(lab_task.get("arms") or {})
+    if len(arms) != 1:
+        raise ValueError("SOL-ExecBench requires exactly one submitted arm")
     request_ids = {f"sol-{index}" for index in range(len(spec["workloads"]))}
-    for test in lab_task["tests"]:
+    tests, correctness = [], None
+    for original in lab_task.get("tests", []):
+        test = dict(original)
+        if test.get("check") == CHECK:
+            if correctness is None:
+                correctness = {key: value for key, value in test.items() if key not in {"measure", "requests"}}
+                correctness["arms"] = arms
+            continue
         if "measure" in test:
             test["measure"] = [metric for metric in test["measure"] if metric != METRIC]
-            test["requests"] = [request for request in test.get("requests", []) if request not in request_ids]
+            if not test["measure"]:
+                test.pop("measure")
+        if "requests" in test:
+            test["requests"] = [request for request in test["requests"] if request not in request_ids]
+        if test.get("measure") or test.get("check"):
+            tests.append(test)
+    tests.append(correctness or {"id": "sol-correctness", "arms": arms, "check": CHECK,
+                                 "does": "Verify the submitted standalone kernel on every selected workload."})
     for index in range(len(spec["workloads"])):
-        lab_task["tests"].append({
-            "id": f"sol-execbench-{index}",
+        tid = f"sol-execbench-{index}"
+        if any(test["id"] == tid for test in tests):
+            raise ValueError("SOL test identity conflicts with another test")
+        tests.append({
+            "id": tid,
             "does": "Measure the submitted standalone kernel after numerical correctness checks.",
-            "arms": ["candidate"], "measure": [METRIC], "requests": [f"sol-{index}"],
+            "arms": arms, "measure": [METRIC], "requests": [f"sol-{index}"],
         })
+    lab_task["tests"] = tests
 
 
 def is_sol_test(test):

@@ -1,6 +1,6 @@
 # Specification — SOL-001
 TASK: [SOL-001](TASK.md); parent: [register](../TASKS.md).
-Revision 2, 2026-12-10; branch `M2-SOL-Bench`; status: specified, not verified.
+Revision 3, 2026-12-10; branch `M2-SOL-Bench`; status: specified, not verified.
 Input: user-authorized minimal real Lab journey, existing Factory handoff contracts.
 
 ## User scenario and edge cases
@@ -31,3 +31,13 @@ This task owns system verification only for the requested Lab path.
 | AC | Requirement/source | Observable result | Verification |
 | --- | --- | --- | --- |
 | AC-005 | User follow-up: identify subject and tests in every readable report | Discord and Markdown show model/engine/hardware and benchmark/case coverage from retained evidence; unknowns explicit; no requested-only test labeled executed; source artifacts unchanged | V04/V03 |
+
+## Revision 3 acceptance
+| AC | Requirement/source | Observable result | Verification |
+| --- | --- | --- | --- |
+| AC-006 | User: real Scheduler delivery and combined small evaluations | Actual Scheduler/Actor receipts bind the sealed engine/model and explicit benchmark/profiling plan to the same Agent request; existing benchmarks plus SOL run and retain per-tool evidence | V05/V06 |
+| AC-007 | User: complete report automatically reaches Discord | Returned report and downloaded Discord Markdown identify each requested benchmark, sample size, actual execution status/results, separate profiling and subject identities; missing evidence cannot pass | V04/V06 |
+The selected existing core includes real llama-benchy, GSM8K (3 questions), RULER
+(2 cases), infer-check (1 prompt twice), token probabilities where supported, and
+Nsight Systems in a separate pass, plus the two accepted SOL workloads. Small
+sample correctness scores remain measurements, not claims of model-wide quality.

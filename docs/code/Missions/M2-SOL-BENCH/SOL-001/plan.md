@@ -56,3 +56,23 @@ regressions; verify subject/case provenance, incomplete evidence, redaction,
 rendering limits and unchanged deduplication. V03: one new tiny real GPU request
 through the updated test Manager, automatic Discord delivery, and GET verification
 of the message and Markdown contents. Existing production services remain intact.
+
+## Revision 3 design and checks
+B05: preserve explicit benchmark test grouping in native LabManager drafting;
+compose existing IFBench execution and standalone SOL within one report, pin
+configuration, run profiling separately, and retain raw evidence and identity.
+B06: isolated real Scheduler/Actor -> LabManager -> remote Agent -> collected
+report -> ordinary Discord outbox. Existing model endpoints may run Scheduler
+and Actor; scripted/mock decisions cannot satisfy this live check.
+V05: focused grouping, combined adapter, failure visibility and identity checks.
+V06: actual Scheduler tool receipts and artifact/subject hashes, remote GPU tool
+outputs, Manager validation, Discord accepted receipt plus content GET readback.
+Prior V03 proves only the bounded SOL path; it cannot substitute for V06.
+
+
+Revision3 real-result compatibility: performance policy can separately pin
+`prompt_tokens` (official tool input) and optional `rendered_prompt_tokens`
+(actual server usage after template rendering). Both are shown in the report;
+rendered count is exact and does not inherit a logical-token tolerance. Nsight
+acceptance follows the analyzer's per-request prefill/decode window protocol and
+retains independent CUDA/clock/timing/comparability checks.

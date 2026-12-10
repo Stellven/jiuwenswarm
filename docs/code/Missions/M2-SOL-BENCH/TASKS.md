@@ -32,3 +32,9 @@ to be checked, not assumed successes. No other product-source changes.
 User request on 2026-12-10 adds model/engine/hardware and benchmark/test-case
 information to future readable reports and Discord. SOL-001 owns this additive
 display work; only the M2-SOL-Bench test deployment is authorized.
+
+## Revision 3: combined Scheduler qualification
+User authorizes a regular E2E using a real Scheduler handoff, existing small-sample
+benchmarks plus SOL, separately captured profiling, and automatic Discord delivery.
+SOL-001 owns AC-006/007 and the existing Factory interfaces; production deployment
+and merging M2 remain excluded. Previous SOL-only evidence does not satisfy these ACs.

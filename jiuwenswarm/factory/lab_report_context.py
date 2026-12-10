@@ -11,7 +11,7 @@ import re
 import unicodedata
 
 UNKNOWN = "unknown (not recorded)"
-_PARAMS = ("n_predict", "max_tokens", "prompt_tokens", "output_tokens", "questions",
+_PARAMS = ("n_predict", "max_tokens", "prompt_tokens", "rendered_prompt_tokens", "output_tokens", "questions",
            "repeats", "runs", "prompts", "context", "context_length", "seq_len",
            "batch_size", "num_samples", "sample_count", "sample_len", "max_seq_len", "positions", "top_k")
 
@@ -81,6 +81,47 @@ def _family(request_id, test, case, tool):
     return "inference" if tool in ("lab_command_adapter", "llama-server") else "benchmark"
 
 
+def _execution_plan(package, files):
+    plan = _attachment(files, "evaluation-plan.json")
+    if (plan.get("schema") != "factory.lab-execution/1"
+            or not package.get("package_id")
+            or plan.get("package_id") != package.get("package_id")
+            or not _obj(package.get("contract")).get("sha256")
+            or plan.get("contract_sha256") != _obj(package.get("contract")).get("sha256")):
+        return {}
+    return plan
+
+
+def _execution_lines(package, files, *, compact=False):
+    plan = _execution_plan(package, files)
+    lines = []
+    for row in _rows(plan.get("benchmarks"))[:64]:
+        tool = _text(row.get("tool") or row.get("benchmark"))
+        name = _text(row.get("benchmark") or row.get("tool"))
+        status = row.get("status")
+        # ifbench uses fail/incomplete for nonzero exits and timed-out tool runs.
+        if status == "fail":
+            status = "failed"
+        if status not in ("ok", "completed", "passed", "failed", "incomplete", "error", "not_run", "unavailable", "blocked", "skipped"):
+            status = "unknown"
+        count = row.get("sample_count", row.get("workload_count"))
+        samples = f"; samples={count}" if type(count) is int and count >= 0 else ""
+        mode = "imported evidence" if plan.get("evidence_mode") == "imported" else "runner-reported"
+        independent = "; separate profiling pass" if row.get("diagnostic_only") is True else ""
+        label = name if name == tool else f"{name} ({tool})"
+        detail = f"{label}: {status}{samples}{independent}"
+        if not compact:
+            params = _params(row.get("requested_parameters"))
+            detail = (f"{name}; tool={tool}; {mode} tool status={status}{samples}{independent}"
+                      + (f"; settings: {params}" if params else "")
+                      + f"; evidence={_text(row.get('evidence'), filename=True)}")
+        elif mode == "imported evidence":
+            detail += "; imported evidence"
+        if detail not in lines:
+            lines.append(detail)
+    return lines
+
+
 def _subject(report, package, contract, files):
     lines, observed = [], set()
     def add(kind, source, value, *, filename=False):
@@ -138,6 +179,18 @@ def _subject(report, package, contract, files):
         environment = _obj(runtime.get("environment"))
         for kind, key in (("Hardware GPU", "gpu"), ("Hardware architecture", "architecture"), ("Driver", "driver")):
             add(kind, "runner-reported", environment.get(key))
+    plan = _execution_plan(package, files)
+    add("Execution mode", "runner-reported", plan.get("execution_mode"))
+    add("Evidence mode", "runner-reported", plan.get("evidence_mode"))
+    for item in _rows(plan.get("subjects"))[:8]:
+        for model_file in _rows(item.get("model_files"))[:4]:
+            add("Model file", "runner-reported", model_file.get("name"), filename=True)
+        actual_engine, hardware = _obj(item.get("engine")), _obj(item.get("hardware"))
+        add("Engine", "runner-reported", actual_engine.get("name"))
+        add("Engine image", "runner-reported", actual_engine.get("image"))
+        add("Engine executable SHA-256", "runner-reported", actual_engine.get("executable_sha256"))
+        for kind, key in (("Hardware GPU", "gpu"), ("Driver", "driver"), ("Hardware architecture", "arch")):
+            add(kind, "runner-reported", hardware.get(key))
     native = _attachment(files, "spark-report.json")
     runtime = _obj(native.get("runtime"))
     for kind, key in (("Hardware GPU", "gpu_name"), ("Driver", "driver_version"),
@@ -215,7 +268,7 @@ def _benchmarks(report, package, contract, files):
         if tid not in known:
             tests.append({"id": tid})
             known.add(tid)
-    lines = _sol(contract, files)
+    lines = _execution_lines(package, files) + _sol(contract, files)
     tool = _obj(contract.get("workload")).get("tool")
     for test in tests:
         tid = str(test.get("id", "unknown"))
@@ -271,7 +324,8 @@ def build_context(report, package=None, files=None):
     def bounded(lines, count):
         lines = list(dict.fromkeys(lines))
         return lines[:count] + ([f"{len(lines) - count} additional entries omitted from this summary"] if len(lines) > count else [])
-    return {"subject": bounded(subject, 24), "benchmarks": bounded(benchmarks, 32)}
+    return {"subject": bounded(subject, 24), "benchmarks": bounded(benchmarks, 64),
+            "benchmark_summary": bounded(_execution_lines(package, files, compact=True), 24)}
 
 
 def markdown_context(context):

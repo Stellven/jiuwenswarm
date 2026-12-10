@@ -1586,8 +1586,6 @@ def main() -> int:
 
     ifb_ext = extensions.get("factory.ifbench")
     if isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
-        if "factory.sol-execbench" in extensions:
-            raise ValueError("SOL-ExecBench requires the native/OCI Spark adapter; delegated ifbench runs are unsupported")
         from benchmarks.ifbench.lab_adapter import run_command_adapter
         run_command_adapter(
             pkg_path,
@@ -1596,6 +1594,7 @@ def main() -> int:
             bundle_dir=Path(ifb_ext["bundle"]) if ifb_ext.get("bundle") else None,
             config_path=Path(ifb_ext["config"]) if ifb_ext.get("config") else None,
             set_name=ifb_ext.get("set", "compact"),
+            profile_set_name=ifb_ext.get("profile_set"),
         )
         return 0
 
@@ -1961,12 +1960,17 @@ def main() -> int:
             primary_arm = arms[0]
         requests = test.get("requests") or [None]
         if "check" in test:
+            verdict = check_verdict
+            if test["check"] != "smoke":
+                verdict = "not_run"
+                not_run.append({"test_id": test_id, "reason":
+                                f"The native Spark inference adapter does not implement check {test['check']}"})
             for arm in arms:
                 checks.append({
                     "test_id": test_id,
                     "check": test["check"],
                     "arm": arm,
-                    "verdict": check_verdict,
+                    "verdict": verdict,
                 })
         for metric in test.get("measure", []):
             m_info = metrics_cfg.get(metric) if isinstance(metrics_cfg, dict) else None

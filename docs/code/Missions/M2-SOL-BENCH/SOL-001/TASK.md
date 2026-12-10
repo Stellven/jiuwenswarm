@@ -51,3 +51,19 @@ versus observed identity and failed/not-run/unknown coverage. Do not publish
 raw prompts, host paths, environment values or credentials in the new fields.
 No wire-schema change, altered report digest, or claim of RSI delivery. The live
 qualification also reads back the Discord message and its Markdown contents.
+
+## Revision 3: Scheduler and combined evaluation
+User follow-up expands the qualification beyond the direct SOL experiment API.
+Use real Scheduler and Actor delivery through existing LabManager capabilities,
+a sealed engine/model identity, explicit small benchmark cases, independent
+profiling, and one collected report automatically delivered to Discord. Preserve
+production services. Do not substitute an unrelated stock engine or precollected
+benchmark results for the dispatched subject.
+
+SOL-IF-001@r2 extends the existing factory.ifbench contract extension with an
+optional explicit tests list, config_sha256, and profile_set. The Manager preserves
+test-to-workload grouping and adds separate SOL cases. The Agent validates the
+configuration and subject, runs the selected benchmark set and a distinct profile
+set, then SOL after engine teardown. Raw traces and per-stage execution identity
+are retained; unavailable tests stay not_run, not smoke-derived passes. Existing
+contracts without these optional fields preserve their defaults.

@@ -651,6 +651,38 @@ class LabManager:
                      subjects=subjects, arms={arm: dict(subject=arm_subjects[arm]) for arm in arms}, tests=tests,
                      deliverables=dict(raw_samples=True, sections=['setup', 'results', 'deviations']),
                      constraints=dict(lab_profile=contract['target']['profile']), questions=dict(allowed=True))
+        # A pinned IFBench plan groups metrics with their own workloads. The
+        # generic all-metric cross-product is unsuitable for mixed benchmarks.
+        extensions = contract.get('extensions') or {}
+        ifbench = extensions.get('factory.ifbench') or {}
+        explicit_tests = ifbench.get('tests') if isinstance(ifbench, dict) else None
+        if isinstance(ifbench, dict) and 'wall_clock_s' in ifbench:
+            budget = ifbench['wall_clock_s']
+            if type(budget) is not int or not 30 <= budget <= 21600:
+                raise ValueError('factory.ifbench.wall_clock_s must be an integer in 30..21600')
+            draft['constraints']['wall_clock_s'] = budget
+        if explicit_tests is not None:
+            if (not isinstance(explicit_tests, list) or not explicit_tests
+                    or len(explicit_tests) > 128
+                    or any(not isinstance(test, dict) for test in explicit_tests)):
+                raise ValueError('factory.ifbench.tests must contain 1..128 test objects')
+            draft['tests'] = json.loads(json.dumps(explicit_tests))
+        if 'factory.sol-execbench' in extensions:
+            from deploy.lab_agent.sol_lab import add_lab_tests
+            add_lab_tests(draft, extensions['factory.sol-execbench'])
+        if explicit_tests is not None:
+            plan_problems = task_problems(draft, contract, digest)
+            if plan_problems:
+                raise ValueError('Invalid sealed benchmark test plan: ' + '; '.join(plan_problems))
+            covered_metrics = {metric for test in draft['tests'] for metric in test.get('measure', [])}
+            covered_checks = {test['check'] for test in draft['tests'] if test.get('check')}
+            covered_requests = {request for test in draft['tests'] for request in test.get('requests', [])}
+            if set(request_ids(contract)) - covered_requests:
+                raise ValueError('Sealed benchmark test plan omits contract workloads')
+            if set(metric_ids(contract)) - covered_metrics:
+                raise ValueError('Sealed benchmark test plan omits contract metrics')
+            if {check['id'] for check in contract['correctness']['checks']} - covered_checks:
+                raise ValueError('Sealed benchmark test plan omits contract correctness checks')
         from .extensions import task_hooks
         for hook, config in task_hooks('lab_draft', task):
             draft = hook(task, config, contract, draft)

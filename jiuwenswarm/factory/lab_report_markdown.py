@@ -292,6 +292,12 @@ def render(report, package, files, receipt=None, native_response=None):
     native = _observation(files, 'spark-report.json')
     backend = native.get('runtime', {}).get('backend')
     mode = run.get('evidence_mode') or ('synthetic' if backend == 'offline-fixture' else None)
+    if mode is None:
+        from .lab_report_context import _execution_plan
+        execution = _execution_plan(package, files)
+        if execution.get('evidence_mode') == 'live':
+            mode = 'real'
+
     title = ('Synthetic execution' if mode == 'synthetic' else 'Runner-reported hardware execution'
              if mode == 'real' else 'Execution provenance unavailable')
     kind = report['contract']['id']

@@ -210,3 +210,38 @@ def test_legacy_samples_only_and_unavailable_measurements(measurement, recorded)
     text = rendered({'results': [row]})
     assert ('measurements recorded (rate)' in text) is recorded
     assert ('unknown; requested only' in text) is not recorded
+
+
+@pytest.mark.parametrize("raw_status,displayed", [("fail", "failed"), ("incomplete", "incomplete"), ("unexpected", "unknown")])
+def test_ifbench_failure_status_survives_context_and_discord(raw_status, displayed):
+    from jiuwenswarm.factory.lab_discord import build_embed
+    pkg = package()
+    pkg['package_id'] = 'pkg'
+    pkg['contract']['sha256'] = 'abc'
+    plan = {'schema': 'factory.lab-execution/1', 'package_id': 'pkg', 'contract_sha256': 'abc',
+            'evidence_mode': 'live'}
+    plan["benchmarks"] = [{"benchmark": "gsm8k_sample", "tool": "lm-eval", "status": raw_status,
+        "sample_count": 1, "diagnostic_only": False, "evidence": "raw.json"}]
+    context = build_context({}, pkg, {"evaluation-plan.json": plan})
+    markdown = markdown_context(context)
+    embed = build_embed({"state": "reported", "valid": True, "report": {}}, task_id="fixture", report_context=context)
+    overview = next(field["value"] for field in embed["fields"] if field["name"] == "Benchmarks / Test cases")
+    assert f"gsm8k_sample (lm-eval): {displayed}; samples=1" in overview
+    assert f"runner-reported tool status={displayed}; samples=1" in markdown
+    assert "tool status=ok" not in markdown
+    if raw_status in ("fail", "incomplete"):
+        assert "unknown" not in overview
+
+
+def test_benchy_logical_and_rendered_prompt_sizes_are_distinct_in_report():
+    pkg = package()
+    pkg['package_id'] = 'pkg'
+    pkg['contract']['sha256'] = 'abc'
+    plan = {'schema': 'factory.lab-execution/1', 'package_id': 'pkg', 'contract_sha256': 'abc',
+            'evidence_mode': 'live', 'benchmarks': [{
+                'benchmark': 'llama_benchy', 'tool': 'llama-benchy', 'status': 'ok',
+                'sample_count': 1, 'requested_parameters': {
+                    'prompt_tokens': 512, 'rendered_prompt_tokens': 519, 'max_tokens': 32}}]}
+    rendered = markdown_context(build_context({}, pkg, {'evaluation-plan.json': plan}))
+    assert 'prompt_tokens=512' in rendered
+    assert 'rendered_prompt_tokens=519' in rendered

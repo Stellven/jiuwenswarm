@@ -241,7 +241,8 @@ def build_embed(
 
     context = report_context if report_context is not None else build_context(report)
     for label, key in (('Test target', 'subject'), ('Benchmarks / Test cases', 'benchmarks')):
-        fields.append({'name': label, 'value': _truncate('\n'.join(context[key]), 1000), 'inline': False})
+        lines = (context.get('benchmark_summary') or context[key]) if key == 'benchmarks' else context[key]
+        fields.append({'name': label, 'value': _truncate('\n'.join(lines), 1000), 'inline': False})
 
     lab_meta = report.get('lab') if isinstance(report.get('lab'), dict) else {}
     target_bits = []

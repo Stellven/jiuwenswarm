@@ -1,5 +1,5 @@
 # Tasks — SOL-001
-TASK: [SOL-001](TASK.md); spec/plan revision 2.
+TASK: [SOL-001](TASK.md); spec/plan revision 3.
 Feature: `docs/code/Missions/M2-SOL-BENCH/SOL-001/`.
 
 ## Work
@@ -79,3 +79,38 @@ The report notification was automatic, not a CLI resend. No RSI handoff was
 asserted or exercised. Raw report bytes and existing notification deduplication
 remain unchanged. These observations supersede only the report-rendering checks
 affected by revision 2; earlier core SOL evidence remains historical evidence.
+
+## Revision 3 work in progress
+- [x] T011 Register the user's combined Scheduler qualification scope.
+- [x] T012 Implement explicit grouping, IFBench/SOL composition and truthful coverage.
+- [x] T013 Verify selected tools, sealed engine/model identity and isolated runtime.
+- [x] T014 Run focused V05 and report regressions.
+- [x] T015 Run real Scheduler V06 through report/Discord and retain evidence.
+AC-006/007: IN_PROGRESS, not yet accepted. Linux Manager/report suites: 162 passed
+in 26.80s; IFBench suites: 339 passed in 17.88s, no skips. Real attempt 01
+reached Scheduler admission but Actor release timed out while hashing the 94GB
+pack inside the capsule. It published no request and ran no GPU work. Attempt
+02 uses the existing manifest/root intake with the retained release digests;
+this avoids producer-side rehashing, preserving receiver verification. A new
+real Scheduler/Actor dispatch is running in an isolated Factory home. Prior
+SOL-only results remain historical and do not establish combined acceptance.
+No production service update or M2 merge.
+
+## Revision3 final verification
+AC-006/007: PASS for the requested evaluation/report pipeline, not model quality.
+Actual attempt05 Scheduler/Actor delivery, remote GPU evaluation, Manager
+collection and automatic Discord delivery/readback all completed. All seven
+tool families, eleven measurements and five checks are present; not_run is empty.
+The experimental quality verdict is correctly FAIL: two of seven selected
+quality requests were truncated, exceeding the unchanged zero-percent limit.
+Four other checks passed. Failed quality is a valid report, not a reason to
+remove benchmarks or rerun until green. No further GPU evaluation was launched
+after attempt05; subsequent work only retained evidence and stopped test services.
+
+Request labreq-069fd585b4d3c46e0ac7cb6d; Discord message1580653949373907105.
+Report SHA f29714d8de9b286c9649deb7068e344dda63d915e1056efa32aa3a034232de27.
+Linux verification:394 IFBench tests passed in20.66s and166 unchanged
+Manager/report tests passed in26.19s. The isolated Manager exited and test
+mailbox PID1579387 stopped; GPU idle, production15175 healthy and Manager
+PID1314845 unchanged. No commit, push or M2 merge performed for revision3.
+Full history and candidate digests: evidence/2026-12-10-combined.md.

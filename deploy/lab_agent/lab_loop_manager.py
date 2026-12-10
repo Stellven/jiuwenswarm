@@ -2051,6 +2051,50 @@ class NSparkLabManager:
                     self._update_run(run_id, state="failed", summary=str(exc))
             self._stop.wait(1)
 
+    def _collect_forwarded_reports(self):
+        """Collect authenticated native deliveries sharing the Factory Store.
+
+        Historical custody alone never grants notification authority. The normal
+        LabManager verifies the sealed package and immutable send receipt.
+        """
+        with self._lock:
+            records = [dict(row) for row in self.req_custody.values()
+                       if row.get("_forwarded_notification_authorized") and row.get("published")
+                       and not row.get("forwarded_collection_complete")]
+        for row in records:
+            rid, task_id, target_id = row["request_id"], row.get("task_id"), row["target_id"]
+            try:
+                with Store(self.factory_home) as store:
+                    store.get_task(task_id)
+                    registration = self.discord_outbox.register(
+                        task_id, rid, target_id=target_id, factory_run_id=row.get("run_id"))
+                    collected = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox").report(task_id, rid)
+                if collected["state"] == "reported":
+                    self.index.index_request(task_id, rid)
+                    self.discord_outbox.wake()
+                elif collected["state"] in TERMINAL:
+                    self.discord_outbox.cancel(task_id, rid)
+                else:
+                    continue
+                with self._lock:
+                    self.req_custody[rid].update(
+                        forwarded_collection_complete=(collected["state"] != "reported" or registration.get("status") != "failed"),
+                        forwarded_report_state=collected["state"])
+                    self.req_custody[rid].pop("forwarded_collection_error", None)
+                    self._save_state()
+            except NotFound:
+                # The Actor may still be committing its receipt after HTTP publication.
+                continue
+            except Exception as exc:
+                with self._lock:
+                    self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
+                    self._save_state()
+
+    def _work_forwarded_reports(self):
+        while not self._stop.is_set():
+            self._collect_forwarded_reports()
+            self._stop.wait(1.0)
+
     def start(self):
         for record in list(self.runs.values()):
             if record.get("request_id") and record.get("_notification_authorized"):
@@ -2067,6 +2111,7 @@ class NSparkLabManager:
             pass
         for publish in (True, False):
             threading.Thread(target=self._work_experiments, args=(publish,), daemon=True).start()
+        threading.Thread(target=self._work_forwarded_reports, daemon=True).start()
 
     def close(self):
         self._stop.set()
@@ -3211,6 +3256,11 @@ def make_handler(manager: NSparkLabManager):
                     else:
                         tid = manager._select_target_for_package(pkg, check_readiness=True)
                 manager._bind_request_custody(request_id, tid, pkg, published=False)
+                # The package PUT has passed Factory authentication. Persist authority
+                # before forwarding so a restart cannot lose notification intent.
+                with manager._lock:
+                    manager.req_custody[request_id]["_forwarded_notification_authorized"] = True
+                    manager._save_state()
                 self._proxy_stream(tid, "factory", method, path_and_query, preloaded_body=raw)
                 return
 
