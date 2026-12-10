@@ -440,10 +440,14 @@ export interface TrackBExecutiveSummary {
   e2eTtftReductionPct: number | null;
   wallReductionPct: number | null;
   wallSpeedup: number | null;
+  baselineEffectiveTps: number | null;
+  currentEffectiveTps: number | null;
+  effectiveTpsGainPct: number | null;
   memoryUsedPct: number | null;
   memoryHeadroomPct: number | null;
   decodeMaxTps: number;
   decodeMinTps: number | null;
+  decodeJitterPct: number | null;
   currentWinsCount: number;
 }
 
@@ -480,6 +484,17 @@ export function buildExecutiveSummary(report: TrackBReport | null | undefined): 
         ? Math.round((coldTotal / warmTotal) * 100) / 100
         : null;
 
+  // Real-world end-to-end effective output rate on the 64-token long-context task (cold vs disk-restored warm)
+  const longCtxTokens = 64;
+  const baselineEffectiveTps =
+    coldTotal ? Math.round((longCtxTokens / (coldTotal / 1000)) * 10) / 10 : null;
+  const currentEffectiveTps =
+    warmTotal ? Math.round((longCtxTokens / (warmTotal / 1000)) * 10) / 10 : null;
+  const effectiveTpsGainPct =
+    baselineEffectiveTps && currentEffectiveTps && baselineEffectiveTps > 0
+      ? Math.round(((currentEffectiveTps - baselineEffectiveTps) / baselineEffectiveTps) * 100)
+      : null;
+
   const peakRss = typeof guards?.peak_rss_gib === 'number' ? guards.peak_rss_gib : null;
   const maxRss = typeof guards?.max_rss_gib === 'number' && guards.max_rss_gib > 0 ? guards.max_rss_gib : null;
   const memoryUsedPct =
@@ -492,6 +507,12 @@ export function buildExecutiveSummary(report: TrackBReport | null | undefined): 
     .filter((v): v is number => typeof v === 'number' && v > 0);
   const decodeMaxTps = tpsValues.length > 0 ? Math.max(...tpsValues) : 1;
   const decodeMinTps = tpsValues.length > 0 ? Math.min(...tpsValues) : null;
+  const decodeAvgTps =
+    tpsValues.length > 0 ? tpsValues.reduce((acc, v) => acc + v, 0) / tpsValues.length : null;
+  const decodeJitterPct =
+    decodeMinTps !== null && decodeAvgTps && decodeAvgTps > 0
+      ? Math.round((((decodeMaxTps - decodeMinTps) / 2) / decodeAvgTps) * 1000) / 10
+      : null;
 
   let currentWinsCount = 0;
   if (e2eTtftReductionPct !== null && e2eTtftReductionPct > 0) currentWinsCount += 1;
@@ -504,10 +525,14 @@ export function buildExecutiveSummary(report: TrackBReport | null | undefined): 
     e2eTtftReductionPct,
     wallReductionPct,
     wallSpeedup,
+    baselineEffectiveTps,
+    currentEffectiveTps,
+    effectiveTpsGainPct,
     memoryUsedPct,
     memoryHeadroomPct,
     decodeMaxTps,
     decodeMinTps,
+    decodeJitterPct,
     currentWinsCount,
   };
 }
