@@ -62,6 +62,28 @@ def _is_source_only(document):
     return objective_info(document).get('kind') in ('change', 'deliver') and not document.get('measurement')
 
 
+def _has_deferred_build_delivery(document) -> bool:
+    """Recognize a source handoff with build and evaluation work deferred beyond it."""
+    if not isinstance(document, dict) or document.get('schema') != FORMAT:
+        return False
+    obligations = obligations_list(document)
+    withheld = {item['id']: item['until_then'] for item in withheld_verdicts(document)}
+
+    def kind(obligation):
+        deliverable = obligation.get('deliverable')
+        return deliverable.get('kind') if isinstance(deliverable, dict) else None
+
+    build_or_evaluation = [
+        str(ob.get('id') or '') for ob in obligations
+        if kind(ob) in {'build', 'container', 'evidence'} or ob.get('judged_by') == 'measurement'
+    ]
+    return (
+        bool(build_or_evaluation)
+        and all(withheld.get(oid) == 'not judged' for oid in build_or_evaluation)
+        and any(kind(ob) == 'source_change' and str(ob.get('id') or '') not in withheld for ob in obligations)
+    )
+
+
 def _canonical_json_bytes(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
 
@@ -188,6 +210,9 @@ def delivery_info(document) -> dict:
     if block.get('mode') in {'source_only', 'built'}:
         mode = str(block['mode'])
         mode_source = f'{src_field}.mode'
+    elif src_field == 'default' and _has_deferred_build_delivery(document):
+        mode = 'source_only'
+        mode_source = 'obligations.verdict.withheld'
     elif _is_source_only(document):
         mode = 'source_only'
         mode_source = 'objective.kind_without_measurement'
