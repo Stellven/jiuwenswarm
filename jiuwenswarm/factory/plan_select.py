@@ -46,7 +46,7 @@ _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
     'memory-planning': {'workspace', 'allocator', 'workspace_allocator'},
     'draft-proposal': {'speculative', 'decoder', 'speculative_decoder'},
     'draft-verification': {'speculative', 'decoder', 'speculative_decoder'},
-    'layer-compute': {'matmul', 'kernel', 'repack', 'quantized_matmul_kernel', 'cpu_weight_repack'},
+    'layer-compute': {'matmul', 'kernel', 'repack', 'quantized_matmul_kernel', 'cpu_weight_repack', 'rust_custom_engine_workbench', 'between_kernel_fuser', 'rust', 'mamba2'},
     'cuda-decode': {'quantized', 'matmul', 'kernel', 'quantized_matmul_kernel', 'iq2_xs', 'cuda'},
 }
 

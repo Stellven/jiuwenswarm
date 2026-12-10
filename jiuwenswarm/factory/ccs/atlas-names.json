@@ -747,6 +747,24 @@
       "component": "Workspace allocator",
       "target": "llama.cpp",
       "summary": "Compute-buffer budget by measure-only reservation and micro-batch admission."
+    },
+    "rust_custom_engine_workbench": {
+      "capsule_id": "engine.rust_custom_engine_workbench",
+      "title": "Rust custom engine & C-ABI kernel workbench",
+      "kind": "builder",
+      "atlas_cc_id": "engine.rust_custom_engine_workbench",
+      "component": "Rust custom engine workbench",
+      "target": "llama.cpp",
+      "summary": "Incremental Rust staticlib C-ABI kernels (Mamba2 SSM, RMSNorm, quant dots) with strict parity and env gating."
+    },
+    "between_kernel_fuser": {
+      "capsule_id": "backend.build_between_kernel_fuser",
+      "title": "Between-kernel graph & operator fuser",
+      "kind": "builder",
+      "atlas_cc_id": "backend.build_between_kernel_fuser",
+      "component": "Between-kernel fuser",
+      "target": "llama.cpp",
+      "summary": "Inter-kernel graph fusion and inplace scaling/residual optimizations for hybrid Mamba2 + MoE architectures."
     }
   }
 }
