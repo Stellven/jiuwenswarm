@@ -1,7 +1,7 @@
 # M2-SOL-BENCH task register
 
 ## Identity and source baselines
-Revision 1, 2026-12-10. Coordinator/executor: Codex at Pengyu's request.
+Revision 2, 2026-12-10. Coordinator/executor: Codex at Pengyu's request.
 Source: user request in this chat to branch from M2, add a very small real
 SOL-ExecBench evaluation to the Manager/Agent path, and verify a Discord report.
 This bounded feature does not change the master PRD or claim whole-M2 acceptance.
@@ -12,7 +12,7 @@ Branch: `M2-SOL-Bench`. Candidate/evidence: [native tasks](SOL-001/tasks.md).
 ## Task register and source coverage
 | Task | Scope/source allocation | Executor | Dependencies | Native directory |
 | --- | --- | --- | --- | --- |
-| [SOL-001](SOL-001/TASK.md) | Entire requested feature and its integrated live journey; AC-001–004 | Codex | Existing M2 package/report/mailbox/Discord interfaces; GPU runtime | SOL-001/ |
+| [SOL-001](SOL-001/TASK.md) | Bounded SOL journey and readable report subject/test coverage; AC-001–005 | Codex | Existing M2 package/report/mailbox/Discord interfaces; GPU runtime | SOL-001/ |
 
 ## Interface index
 SOL-IF-001@r1 is owned by [SOL-001](SOL-001/TASK.md#interface-sol-if-001r1).
@@ -27,3 +27,8 @@ production service replacement, and unrelated M2 subsystem qualification.
 ## Open inputs
 GB10 compatibility and an available Discord destination are runtime prerequisites
 to be checked, not assumed successes. No other product-source changes.
+
+## Report-content follow-up
+User request on 2026-12-10 adds model/engine/hardware and benchmark/test-case
+information to future readable reports and Discord. SOL-001 owns this additive
+display work; only the M2-SOL-Bench test deployment is authorized.

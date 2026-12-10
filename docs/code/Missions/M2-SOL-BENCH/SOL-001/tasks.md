@@ -1,5 +1,5 @@
 # Tasks — SOL-001
-TASK: [SOL-001](TASK.md); spec/plan revision 1.
+TASK: [SOL-001](TASK.md); spec/plan revision 2.
 Feature: `docs/code/Missions/M2-SOL-BENCH/SOL-001/`.
 
 ## Work
@@ -51,3 +51,31 @@ Detailed run records, dependency snapshots and raw logs remain in this feature's
 local `evidence/` directory, intentionally excluded from Git by repository policy.
 This is a sample-kernel integration qualification, not an engine optimization,
 full SOL suite result or official B200 score.
+
+## Revision 2 report-content follow-up
+- [x] T007 Record the user-requested model/engine/hardware and test coverage scope.
+- [x] T008 Implement shared evidence-based context and normal/fallback/Discord views.
+- [x] T009 Run V04 and fresh V03 with message and attachment readback.
+- [x] T010 Publish the verified changes on M2-SOL-Bench.
+
+AC-005: PASS. Final Linux report/context/notification regressions: **145 passed
+in 20.87s**, no skips. The initial expanded checks exposed missing fixture loading,
+the omitted native Lab Agent dependency and rfc8785 in the isolated test setup;
+those prerequisites were restored before the successful final run.
+
+Fresh real request `labreq-5685772f5c0384915ea1b113` completed inference and both
+SOL workloads. The ordinary Manager outbox automatically sent Discord message
+`1580619658346631173` (HTTP 200); GET readback verified the model and engine IDs,
+NVIDIA GB10, RMSNorm definition, both workload UUIDs and batch sizes in the Embed
+and the downloaded Markdown. The full Markdown includes setup and the retained
+mailbox message ID, so this did not merely verify the fallback renderer.
+
+Report SHA-256: `71e0e17c425c41910a9ebe857e190ee3d2aa3196b11597fd608786eb1055286d`.
+Updated-code archive SHA-256:
+`314227b0d9af57ec5bfb31ed1cde10d9bb8371bc22a1cb8f39c70fb274a2816d`.
+Local details: `evidence/2026-12-10-report-context.md`. Production Manager PID
+remained 1314845; the test Manager and mailbox were stopped and GPU was idle.
+The report notification was automatic, not a CLI resend. No RSI handoff was
+asserted or exercised. Raw report bytes and existing notification deduplication
+remain unchanged. These observations supersede only the report-rendering checks
+affected by revision 2; earlier core SOL evidence remains historical evidence.

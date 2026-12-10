@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 
 from .store import FactoryError, NotFound, Store
+from .lab_report_context import build_context, markdown_context
 
 ENV_WEBHOOK_URL = 'FACTORY_LAB_DISCORD_WEBHOOK_URL'
 ENV_WEBHOOK_FILE = 'FACTORY_LAB_DISCORD_WEBHOOK_FILE'
@@ -196,6 +197,7 @@ def build_embed(
     factory_run_id: str | None = None,
     run_id: str | None = None,
     report_sha256: str | None = None,
+    report_context: dict | None = None,
 ) -> dict:
     """Build a Discord Embed payload summarizing a collected factory.lab-report/1."""
     report = collected.get('report') if isinstance(collected.get('report'), dict) else {}
@@ -236,6 +238,10 @@ def build_embed(
         {'name': 'Request ID', 'value': _truncate(f'`{request_id}`', 256), 'inline': True},
         {'name': 'Contract', 'value': _truncate(f'`{contract}`', 256), 'inline': True},
     ]
+
+    context = report_context if report_context is not None else build_context(report)
+    for label, key in (('Test target', 'subject'), ('Benchmarks / Test cases', 'benchmarks')):
+        fields.append({'name': label, 'value': _truncate('\n'.join(context[key]), 1000), 'inline': False})
 
     lab_meta = report.get('lab') if isinstance(report.get('lab'), dict) else {}
     target_bits = []
@@ -317,6 +323,7 @@ def _fallback_markdown(
     factory_run_id: str | None = None,
     run_id: str | None = None,
     report_sha256: str | None = None,
+    report_context: dict | None = None,
 ) -> str:
     report = collected.get('report') if isinstance(collected.get('report'), dict) else {}
     request_id = str(collected.get('request_id') or report.get('request_id') or 'unknown')
@@ -340,6 +347,8 @@ def _fallback_markdown(
         lines.append(f'- **Lab Run ID**: `{run_id}`')
     if report_sha256:
         lines.append(f'- **Report SHA-256**: `{report_sha256}`')
+    context = report_context if report_context is not None else build_context(report)
+    lines += ['', markdown_context(context)]
     if report.get('summary'):
         lines += ['', '## Summary', '', str(report['summary'])]
     results = _as_list(report.get('results'))
@@ -367,6 +376,39 @@ def _fallback_markdown(
     return '\n'.join(lines)
 
 
+def _report_inputs(store, task_id, request_id, collected):
+    """Read the retained package/evidence; never reconstruct identity from log text."""
+    report = collected.get('report') if isinstance(collected.get('report'), dict) else {}
+    body, package, files = report, {}, {}
+    if store is None or not collected.get('valid'):
+        return body, package, files
+    try:
+        aid = collected.get('report_artifact_id') or f'{request_id}:report.json'
+        envelope = json.loads(store.artifact_bytes(task_id, aid))
+        if isinstance(envelope, dict) and isinstance(envelope.get('body'), dict):
+            body = envelope['body']
+        package_id = body.get('package_id') or report.get('package_id')
+        if package_id:
+            candidate = json.loads(store.artifact_bytes(task_id, f'lab-package:{package_id}'))
+            if isinstance(candidate, dict):
+                package = candidate
+    except (FactoryError, NotFound, OSError, ValueError, TypeError):
+        pass
+    for ref in _as_list(report.get('files')):
+        if not isinstance(ref, dict):
+            continue
+        name, aid = ref.get('name'), ref.get('artifact_id')
+        if not aid and name and ref.get('sha256'):
+            aid = f"{request_id}:file:{ref['sha256'][:16]}:{name}"
+        size = ref.get('size', 0)
+        if name and aid and type(size) is int and 0 <= size <= 512 * 1024:
+            try:
+                files[name] = store.artifact_bytes(task_id, aid)
+            except (FactoryError, NotFound, OSError):
+                continue
+    return body, package, files
+
+
 def render_markdown_attachment(
     store: Store | None,
     *,
@@ -377,48 +419,25 @@ def render_markdown_attachment(
     factory_run_id: str | None = None,
     run_id: str | None = None,
     report_sha256: str | None = None,
+    report_context: dict | None = None,
+    report_inputs: tuple | None = None,
 ) -> tuple[str, bytes]:
     """Render a readable Markdown attachment from Store artifacts with safe fallback."""
     safe_req = re.sub(r'[^A-Za-z0-9._-]+', '_', request_id)[:80] or 'report'
     filename = f'lab-report-{safe_req}.md'
-    markdown_text: str | None = None
-    if store is not None and collected.get('valid'):
+    body, package, files = report_inputs or _report_inputs(store, task_id, request_id, collected)
+    context = report_context if report_context is not None else build_context(body, package, files)
+    markdown_text = None
+    if collected.get('valid') and package:
         try:
             from . import lab_report_markdown
-
-            report_aid = collected.get('report_artifact_id') or f'{request_id}:report.json'
-            env = json.loads(store.artifact_bytes(task_id, report_aid).decode('utf-8'))
-            body = env['body'] if isinstance(env, dict) and isinstance(env.get('body'), dict) else None
-            report_vals = collected.get('report') if isinstance(collected.get('report'), dict) else {}
-            package_id = (body or {}).get('package_id') or report_vals.get('package_id')
-            if body is not None and package_id:
-                package = json.loads(store.artifact_bytes(task_id, f'lab-package:{package_id}').decode('utf-8'))
-                stored_files: dict[str, bytes] = {}
-                for ref in (report_vals.get('files') or []):
-                    if not isinstance(ref, dict):
-                        continue
-                    name = ref.get('name')
-                    aid = ref.get('artifact_id')
-                    if not aid and name and ref.get('sha256'):
-                        aid = f"{request_id}:file:{ref['sha256'][:16]}:{name}"
-                    size = ref.get('size', 0)
-                    if name and aid and isinstance(size, int) and size <= 512 * 1024:
-                        try:
-                            stored_files[name] = store.artifact_bytes(task_id, aid)
-                        except (FactoryError, NotFound, OSError):
-                            continue
-                markdown_text = lab_report_markdown.render(body, package, stored_files, receipt=collected)
+            markdown_text = lab_report_markdown.render(body, package, files, receipt=collected)
         except Exception:  # noqa: BLE001
             markdown_text = None
-
     if not markdown_text:
         markdown_text = _fallback_markdown(
-            collected,
-            task_id=task_id,
-            target_id=target_id,
-            factory_run_id=factory_run_id,
-            run_id=run_id,
-            report_sha256=report_sha256,
+            collected, task_id=task_id, target_id=target_id, factory_run_id=factory_run_id,
+            run_id=run_id, report_sha256=report_sha256, report_context=context,
         )
 
     raw = markdown_text.encode('utf-8')
@@ -748,6 +767,8 @@ class DiscordReportNotifier:
                 if not force and existing and existing.get('status') == 'sent':
                     return dict(existing, status='already_sent')
 
+                inputs = _report_inputs(store, task_id, request_id, collected)
+                context = build_context(*inputs)
                 embed = build_embed(
                     collected,
                     task_id=task_id,
@@ -755,6 +776,7 @@ class DiscordReportNotifier:
                     factory_run_id=factory_run_id,
                     run_id=run_id,
                     report_sha256=sha,
+                    report_context=context,
                 )
                 payload = {
                     'username': self.config.username,
@@ -772,6 +794,7 @@ class DiscordReportNotifier:
                         factory_run_id=factory_run_id,
                         run_id=run_id,
                         report_sha256=sha,
+                        report_context=context, report_inputs=inputs,
                     )
 
                 resp = post_webhook(
@@ -826,6 +849,7 @@ def stored_report(store: Store, task_id: str, request_id: str) -> dict:
         'evidence_id': obs['obs_id'], 'report': dict(body if isinstance(body, dict) else {}, **values),
         'report_message_id': envelope.get('id'),
         'report_artifact_id': artifact_id, 'report_sha256': sha,
+        'report_message_id': envelope.get('id') if isinstance(envelope, dict) else None,
     }
 
 

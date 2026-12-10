@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 
 from .lab_manager import verdict_of
+from .lab_report_context import build_context, markdown_context
 
 UNKNOWN = 'unavailable'
 SENDER_MARKER = '<!-- factory-lab-readable/1 -->'
@@ -313,6 +314,7 @@ def render(report, package, files, receipt=None, native_response=None):
         count = len(package.get('contract', {}).get('document', {}).get('workload', {}).get('requests', []))
         lines.append(f"The contract specifies {count} workload request{'s' if count != 1 else ''}. "
                      f"Runner state {code(run.get('state', UNKNOWN))}.")
+    lines += ['', markdown_context(build_context(report, package, files))]
     lines += ['', '## 2. Setup and execution', '', *_details(report, package, run)]
     if not package:
         lines.append('Sealed package and runner attachments were not supplied to this view.')
@@ -370,7 +372,7 @@ def render(report, package, files, receipt=None, native_response=None):
     else:
         lines += [f"The Manager recorded **valid={str(receipt['valid']).lower()}** for the returned JSON and attachments. "
                   f"Its experimental verdict was **{receipt['report']['verdict']}**. Validation problems: {literal(receipt['problems'])}.",
-                  f"Mailbox message {code(receipt['report_message_id'])}. Evidence record {code(receipt['evidence_id'])}.",
+                  f"Mailbox message {code(receipt.get('report_message_id') or UNKNOWN)}. Evidence record {code(receipt['evidence_id'])}.",
                   f"Official JSON SHA-256 {code(receipt['report_sha256'])}. [Manager receipt](receipt.json).",
                   'This receipt establishes Manager validation. Further release or Studio acceptance is unconfirmed.']
     if receipt is None:

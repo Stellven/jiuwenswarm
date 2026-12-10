@@ -1,13 +1,14 @@
 # SOL-001 — Optional SOL-ExecBench in M2 Lab
 
 ## Identity
-Revision 1, 2026-12-10. Parent: [TASKS](../TASKS.md). Executor: Codex and delegated
+Revision 2, 2026-12-10. Parent: [TASKS](../TASKS.md). Executor: Codex and delegated
 runner/integration/environment collaborators. User requested a GitHub branch,
 implementation, real tiny GPU evaluation and actual Discord delivery.
 Base: M2 `0f66958132a4cdc63dd1787fb0bfbbe273e696e6`; branch `M2-SOL-Bench`.
 Scope is the bounded Lab journey; no master-PRD changes or unrelated deployment.
 Affected code: `deploy/lab_agent/sol_execbench.py`, `lab_loop_manager.py`,
-`spark_command_adapter.py`, focused tests, live qualification utility and docs.
+`spark_command_adapter.py`, focused tests, live qualification utility and docs. Follow-up scope includes shared report context,
+Discord summaries and Markdown rendering with their focused checks.
 
 ## Spec Kit registry
 One feature directory: `docs/code/Missions/M2-SOL-BENCH/SOL-001/`.
@@ -41,3 +42,12 @@ Verification: V01 runner, V02 package/report boundary, V03 live journey.
 ## Changes and unresolved decisions
 Initial feature authorized by user 2026-12-10. Exact available GPU dependencies and
 Discord destination are discovered during preparation; conclusions go in tasks.md.
+
+## Revision 2: report subject and coverage
+User requires future reports to identify what was tested (LLM, engine, hardware)
+and which benchmarks/cases ran. Read the sealed package and stored evidence;
+share an allowlisted context between Markdown and Discord. Preserve requested
+versus observed identity and failed/not-run/unknown coverage. Do not publish
+raw prompts, host paths, environment values or credentials in the new fields.
+No wire-schema change, altered report digest, or claim of RSI delivery. The live
+qualification also reads back the Discord message and its Markdown contents.

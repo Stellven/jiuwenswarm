@@ -180,7 +180,43 @@ def main(argv=None):
         text = json.dumps(safe_message)
         if message.get("id") != message_id or run["request_id"] not in text or "SOL-ExecBench" not in text:
             raise RuntimeError("The observed Discord message is missing the SOL request report")
+        fields = {f.get("name"): f.get("value", "") for e in message.get("embeds", [])
+                  for f in e.get("fields", [])}
+        subject = fields.get("Test target", "")
+        coverage = fields.get("Benchmarks / Test cases", "")
+        expected_labels = [request.get("model_id"), request.get("engine_id")]
+        definition_name = expected["definition"]["name"]
+        hardware = (sol.get("environment") or {}).get("hardware")
+        expected_cases = [definition_name, f"workloads={len(expected['workloads'])}"]
+        for workload in expected["workloads"]:
+            expected_cases.append(workload["uuid"])
+            expected_cases += [f"{key}={value:g}" for key, value in workload.get("axes", {}).items()
+                               if isinstance(value, (int, float)) and not isinstance(value, bool)]
+        if (not subject or not coverage or not hardware or hardware not in subject
+                or any(label and label not in subject for label in expected_labels)
+                or "SOL-ExecBench" not in coverage or any(value not in coverage for value in expected_cases)):
+            raise RuntimeError("Discord subject, hardware or test coverage is missing expected identities")
+        attachment = next((a for a in message.get("attachments", [])
+                           if a.get("filename") == receipt.get("attachment_name")), None)
+        if not attachment:
+            raise RuntimeError("Discord Markdown attachment is missing")
+        attachment_url = attachment.get("url", "")
+        parsed = urllib.parse.urlsplit(attachment_url)
+        if parsed.scheme != "https" or parsed.hostname not in {"cdn.discordapp.com", "media.discordapp.net"}:
+            raise RuntimeError("Discord returned an unexpected attachment location")
+        req = urllib.request.Request(attachment_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            markdown = response.read(2 * 1024 * 1024 + 1)
+        if len(markdown) > 2 * 1024 * 1024 or len(markdown) != attachment.get("size"):
+            raise RuntimeError("Discord attachment size differs from its receipt")
+        report_text = markdown.decode("utf-8")
+        if any(label and label not in report_text for label in
+               [*expected_labels, hardware, *expected_cases, "Test target", "Benchmarks and test cases",
+                "## 2. Setup and execution", collected["report_message_id"]]):
+            raise RuntimeError("Discord Markdown is missing the subject or benchmark coverage")
+        (directory / "discord-report.md").write_bytes(markdown)
         evidence["discord_message_verified"] = True
+        evidence["discord_report_context_verified"] = True
         if not run["report_valid"] or run["outcome"] != "completed" or sol["status"] != "completed" or sol.get("passed") is not True:
             raise RuntimeError("Report returned, but the real inference/SOL qualification did not pass")
         evidence["status"] = "passed"

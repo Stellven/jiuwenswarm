@@ -1,5 +1,5 @@
 # Plan — SOL-001
-TASK: [SOL-001](TASK.md); [spec](spec.md), revision 1, 2026-12-10.
+TASK: [SOL-001](TASK.md); [spec](spec.md), revision 2, 2026-12-10.
 Branch `M2-SOL-Bench`; existing M2 Factory package/mailbox/report contracts.
 
 ## Summary and technical context
@@ -45,3 +45,14 @@ digests and notification receipt. CPU mocks cannot satisfy V03.
 ## Unresolved runtime prerequisites
 GB10 dependency compatibility and Discord configuration are checked during setup;
 blocked checks remain BLOCKED while independent work continues.
+
+## Revision 2 implementation and verification
+B04 extracts a safe shared display context from sealed contracts and retained
+attachments (`lab_report_context.py`). Discord uses the same context as the
+normal and fallback Markdown renderers. Restore the stored mailbox message ID
+so complete reports do not silently fall back to the minimal renderer.
+V04: targeted context and Store-to-webhook checks plus existing report/notification
+regressions; verify subject/case provenance, incomplete evidence, redaction,
+rendering limits and unchanged deduplication. V03: one new tiny real GPU request
+through the updated test Manager, automatic Discord delivery, and GET verification
+of the message and Markdown contents. Existing production services remain intact.

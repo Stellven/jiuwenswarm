@@ -1,6 +1,6 @@
 # Specification — SOL-001
 TASK: [SOL-001](TASK.md); parent: [register](../TASKS.md).
-Revision 1, 2026-12-10; branch `M2-SOL-Bench`; status: specified, not verified.
+Revision 2, 2026-12-10; branch `M2-SOL-Bench`; status: specified, not verified.
 Input: user-authorized minimal real Lab journey, existing Factory handoff contracts.
 
 ## User scenario and edge cases
@@ -26,3 +26,8 @@ be explicit; exercising a sample does not establish generated-engine optimizatio
 Agreement: [SOL-IF-001@r1](TASK.md#interface-sol-if-001r1).
 No model-provider API is required. Existing local model assets may be reused.
 This task owns system verification only for the requested Lab path.
+
+## Added acceptance at revision 2
+| AC | Requirement/source | Observable result | Verification |
+| --- | --- | --- | --- |
+| AC-005 | User follow-up: identify subject and tests in every readable report | Discord and Markdown show model/engine/hardware and benchmark/case coverage from retained evidence; unknowns explicit; no requested-only test labeled executed; source artifacts unchanged | V04/V03 |
