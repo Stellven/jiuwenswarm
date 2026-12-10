@@ -414,6 +414,7 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
         tools=tools,
         max_iterations=iterations,
         agent_id=agent_id,
+        retry_transport=True,
     )
     bounded_query = compact_text_payload(query, max_bytes=16384) if role == 'scheduler' else query
     return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
@@ -507,6 +508,8 @@ async def _run(request, mcp_path, role, events, settings):
 
 async def runtime_stream(request, mcp_path, *, role):
     """Adapt native Jiuwen execution events to the Factory's existing turn recorder."""
+    from .transport import TRANSIENT_TRANSPORT, TransientTransportError
+
     try:
         settings = model_api_settings(role, request.params.get('model_name'))
     except ValueError as exc:
@@ -524,7 +527,8 @@ async def runtime_stream(request, mcp_path, *, role):
             cause = exc
             while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
                 cause = cause.exceptions[0]
-            events.put_nowait(dict(event_type='chat.error', code='TURN_FAILED',
+            code = TRANSIENT_TRANSPORT if isinstance(cause, TransientTransportError) else 'TURN_FAILED'
+            events.put_nowait(dict(event_type='chat.error', code=code,
                                    detail=f'{type(cause).__name__}: {cause}'[:500]))
         finally:
             events.put_nowait(None)
