@@ -7,11 +7,15 @@ import { fileURLToPath } from 'node:url';
 import { projectStatus } from './status.mjs';
 import { readPlannerDiff } from './planner-diff.mjs';
 import { readRunEvidence } from './run-evidence.mjs';
+import { InvestigationFeed } from './investigations.mjs';
 
 const base = '/factory-cockpit/';
 const home = base + 'rsi.html';
 const assets = new Map([
   [home, 'text/html; charset=utf-8'],
+  [base + 'investigations.html', 'text/html; charset=utf-8'],
+  [base + 'investigations.js', 'text/javascript; charset=utf-8'],
+  [base + 'investigations.css', 'text/css; charset=utf-8'],
   [base + 'cockpit.js', 'text/javascript; charset=utf-8'],
   [base + 'cockpit.css', 'text/css; charset=utf-8'],
   [base + 'fonts/geist.css', 'text/css; charset=utf-8'],
@@ -116,6 +120,7 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
   if (typeof stateDir !== 'string' || !isAbsolute(stateDir)) throw new Error('Set RSI_OPERATIONS_DIR to an absolute path.');
   if (operatorToken && !tokenPattern.test(operatorToken)) throw new Error('RSI_OPERATOR_TOKEN must contain 64 lowercase hexadecimal characters.');
   const operatorSecret = operatorToken ? Buffer.from(operatorToken, 'hex') : null;
+  const investigations = new InvestigationFeed(stateDir);
   const server = createServer(async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
@@ -163,6 +168,14 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
       response.end();
       return;
     }
+    const thread = /^\/operator\/investigations(?:\/([a-f0-9]{64}))?$/.exec(pathname);
+    if (thread) {
+      if (!authorized) return send(response,403,{error:'Operator access is required.'});
+      try {
+        const data=investigations.read(thread[1]);
+        return data ? send(response,200,data) : send(response,404,{error:'Investigation not found.'});
+      } catch { return send(response,503,{error:'Investigation journal unavailable.'}); }
+    }
     const admission = /^\/operator\/planner-diff\/([a-f0-9]{64})$/.exec(pathname);
     if (admission) {
       if (!authorized) return send(response,403,{error:'Operator access is required.'});
@@ -208,6 +221,7 @@ export function createCockpitServer({ stateDir, operatorToken, controlScript = o
     }
   });
   server.requestTimeout = 15000;
+  server.on('close',()=>investigations.close());
   server.headersTimeout = 10000;
   return server;
 }
