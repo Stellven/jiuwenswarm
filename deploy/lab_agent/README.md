@@ -358,6 +358,14 @@ intent without making webhook calls. A separate worker sends the validated store
 report; the collection response includes a `pending` notification receipt, and
 `GET /v1/runs/<run_id>` shows its current delivery status for legacy experiments.
 
+Each notification and its Markdown report include **Test target** (model,
+engine and hardware) and **Benchmarks / Test cases** (workloads, bounded settings
+and recorded outcomes). These views use the sealed package and retained evidence,
+distinguish requested settings from runner observations, and show unknowns
+explicitly for older or incomplete reports. The new context omits raw prompts,
+local paths, environment values and source code. SOL entries describe the
+submitted standalone kernel and its selected workloads separately from inference.
+
 Keep the Discord webhook URL outside Git (mode `0600` file or environment
 variable):
 

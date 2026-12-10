@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -11,10 +12,12 @@ import time
 
 from .lab_discord import DiscordReportNotifier, redact_webhook_url, stored_report
 from .store import FactoryError, NotFound, Store
+from .lab_mailbox import canonical
 
 
 def notification_authorized(store: Store, task_id: str, request_id: str) -> bool:
     """Use the same persisted admission for Manager and standalone collection."""
+    forwarded = None
     state_path = store.home.parent / 'manager-runs.json'
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -23,13 +26,31 @@ def notification_authorized(store: Store, task_id: str, request_id: str) -> bool
         runs = state.get('runs', {})
         if not all(isinstance(r, dict) for r in runs.values()):
             raise ValueError('Invalid persisted notification admission')
+        custody = state.get('req_custody', {})
+        if not isinstance(custody, dict):
+            raise ValueError('Invalid persisted notification admission')
+        forwarded = custody.get(request_id)
+        if forwarded is not None and not isinstance(forwarded, dict):
+            raise ValueError('Invalid persisted notification admission')
         matches = [r for r in runs.values() if r.get('task_id') == task_id]
-        if matches:
+        # Exact authenticated forwarded custody takes precedence over unrelated
+        # legacy runs of the same task; it is verified against the sealed package below.
+        if matches and not (forwarded and forwarded.get('_forwarded_notification_authorized') is True):
             return all(r.get('_notification_authorized') is True for r in matches)
     # Ordinary Factory requests have trusted local publication records. Generated
     # legacy gateway packages additionally require the persisted admission above.
     request = store.read(task_id, request_id + ':request')['values']
     package = json.loads(store.artifact_bytes(task_id, 'lab-package:' + request['package_id']))
+    if forwarded is not None:
+        # Only the authenticated gateway PUT writes this flag. Bind it to the
+        # exact published request/package; historical custody is not authority.
+        return (forwarded.get('_forwarded_notification_authorized') is True
+                and forwarded.get('published') is True
+                and forwarded.get('task_id') == task_id
+                and forwarded.get('request_id') == request_id
+                and forwarded.get('package_id') == request['package_id']
+                and forwarded.get('package_sha256') ==
+                hashlib.sha256(canonical(package).encode('utf-8')).hexdigest())
     return not any('factory.lab-loop' in (part.get('extensions') or {}) for part in (
         package.get('lab_task', {}), package.get('contract', {}).get('document', {}),
     ))

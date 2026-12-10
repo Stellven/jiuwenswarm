@@ -522,21 +522,27 @@ def make_synthetic_ifbench_bundle(
         prof_dir = bundle_dir / 'runs' / prof_id
         (prof_dir / 'nsys').mkdir(parents=True, exist_ok=True)
         (prof_dir / 'manifest.json').write_text(
-            json.dumps({'run_id': prof_id, 'set': 'profile', 'profiler': {'tool': 'Nsight Systems'}}),
+            json.dumps({**manifest, 'run_id': prof_id, 'set': 'profile', 'profiler': {'tool': 'Nsight Systems'}}),
             encoding='utf-8',
         )
         (prof_dir / 'config.toml').write_text('[profile]\nnsys = "nsys"\n', encoding='utf-8')
         (prof_dir / 'report.json').write_text(
-            json.dumps({'run_id': prof_id, 'status': 'completed', 'comparable': False, 'benchmarks': []}),
+            json.dumps({'run_id': prof_id, 'status': 'completed', 'comparable': False, 'benchmarks': [],
+                        'profile': [{'label': 'first', 'ok': True, 't0': 1.0, 't_first': 2.0,
+                                     't_last': 3.0, 't1': 4.0, 'tokens': 16}]}),
             encoding='utf-8',
         )
         (prof_dir / 'telemetry.jsonl').write_text(
             '\n'.join(json.dumps(r) for r in profile_records) + '\n', encoding='utf-8'
         )
         (prof_dir / 'nsys' / 'profile.nsys-rep').write_bytes(b'synthetic-nsys-rep')
-        (prof_dir / 'nsys' / 'profile.sqlite').write_bytes(b'synthetic-nsys-sqlite')
+        import sqlite3
+        with sqlite3.connect(prof_dir / 'nsys' / 'profile.sqlite') as db:
+            db.execute('CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INTEGER, end INTEGER)')
+            db.execute('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (1, 2)')
         (prof_dir / 'nsys' / 'profile_summary.json').write_text(
-            json.dumps({'clock': 'TARGET_INFO_SESSION_START_TIME', 'windows': [{'id': 'prefill'}, {'id': 'decode'}]}),
+            json.dumps({'clock': 'TARGET_INFO_SESSION_START_TIME',
+                        'windows': {'first prefill': {'kernels': 1}, 'first decode': {'kernels': 1}}}),
             encoding='utf-8',
         )
         handoff_runs.append({

@@ -34,6 +34,11 @@ import urllib.error
 import urllib.request
 import uuid
 
+# CommandAdapter also invokes this file directly, from a request working directory.
+# Resolve sibling Lab modules from this checkout rather than requiring PYTHONPATH.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 
 NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_MODEL", "LLAMA_ARG_SHARD", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO",
@@ -137,7 +142,8 @@ def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -
     has_ext_n_predict = loop_ext.get("n_predict") is not None
 
     workload = contract_doc.get("workload") if isinstance(contract_doc.get("workload"), dict) else {}
-    raw_requests = [r for r in (workload.get("requests") or []) if isinstance(r, dict)]
+    raw_requests = [r for r in (workload.get("requests") or []) if isinstance(r, dict)
+                    and not (isinstance(r.get("params"), dict) and r["params"].get("benchmark") == "sol_execbench")]
     req_by_id: dict[str, dict] = {}
     workload_ids: list[str] = []
     for idx, req in enumerate(raw_requests):
@@ -147,8 +153,9 @@ def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -
             workload_ids.append(rid)
 
     ordered_ids: list[str] = []
+    from deploy.lab_agent.sol_lab import is_sol_test
     for test in (lab_task.get("tests") or []):
-        if not isinstance(test, dict):
+        if not isinstance(test, dict) or is_sol_test(test):
             continue
         for rid in (test.get("requests") or []):
             if rid is not None and str(rid) not in ordered_ids:
@@ -1839,6 +1846,7 @@ def main() -> int:
             bundle_dir=Path(ifb_ext["bundle"]) if ifb_ext.get("bundle") else None,
             config_path=Path(ifb_ext["config"]) if ifb_ext.get("config") else None,
             set_name=ifb_ext.get("set", "compact"),
+            profile_set_name=ifb_ext.get("profile_set"),
         )
         return 0
 
@@ -2224,7 +2232,10 @@ def main() -> int:
     native_checks_skipped = native_source and not smoke_ran
     check_verdict = "not_run" if native_checks_skipped else ("fail" if failure_reasons else "pass")
 
+    from deploy.lab_agent.sol_lab import is_sol_test
     for test in lab_task.get("tests", []):
+        if is_sol_test(test):
+            continue
         test_id = test["id"]
         arms = test.get("arms") or ["candidate"]
         if arms:
@@ -2233,12 +2244,17 @@ def main() -> int:
         if compiled_delivery and "check" in test and test_id not in compiled_skips:
             not_run.append({"test_id": test_id, "reason": f"unsupported_check: no runner is bound to {test['check']!r}"})
         if "check" in test and not compiled_delivery:
+            verdict = check_verdict
+            if test["check"] != "smoke":
+                verdict = "not_run"
+                not_run.append({"test_id": test_id, "reason":
+                                f"The native Spark inference adapter does not implement check {test['check']}"})
             for arm in arms:
                 checks.append({
                     "test_id": test_id,
                     "check": test["check"],
                     "arm": arm,
-                    "verdict": check_verdict,
+                    "verdict": verdict,
                 })
         for metric in test.get("measure", []):
             test_run = compiled_runs.get(test_id) or {}
@@ -2466,6 +2482,21 @@ def main() -> int:
             encoding="utf-8",
         )
 
+    sol_summary = ""
+    sol_spec = extensions.get("factory.sol-execbench")
+    if sol_spec is not None:
+        from deploy.lab_agent.sol_lab import execute as execute_sol
+        sol = execute_sol(sol_spec, out_dir / "sol-execbench", files_dir, lab_task)
+        results.extend(sol["results"])
+        checks.extend(sol["checks"])
+        not_run.extend(sol["not_run"])
+        measurement_records.extend(sol["measurements"])
+        limits.extend(sol["limits"])
+        if sol["failed"]:
+            failure_reasons.append(sol["result"].get("reason") or "SOL-ExecBench correctness/evaluation failed")
+        sol_summary = ", " + sol["summary"]
+        post_gpu, ended_at = gpu_telemetry(), utc_now()
+
     outcome = "failed" if failure_reasons else ("partial" if not_run else "completed")
     mode_label = exec_meta.get("execution_mode", "local_llama_server")
     peak_val = exec_meta.get("peak_memory_bytes") or (live_data["peak_memory"][0] if live_data.get("peak_memory") else None)
@@ -2486,6 +2517,7 @@ def main() -> int:
         summary_text = (f"Live {target_profile} {mode_label} run {completion} on {socket.gethostname()}: "
                         f"decode={decode_summary}, {'client_ttft' if stream else 'ttft'}={ttft_summary}{peak_str}{diag_suffix}")
 
+    summary_text += sol_summary
     phys_device_id = resolve_physical_device_id(target_profile)
     baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
     env_parts = [mode_label, socket.gethostname(), exec_meta.get("image_id", "")[:19] if exec_meta.get("image_id") else None]

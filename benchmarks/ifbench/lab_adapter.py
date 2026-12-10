@@ -14,13 +14,21 @@ fields are filled in by ``LabAgent.report``) plus attachments under
 from __future__ import annotations
 
 import argparse
+import copy
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
+import re
+import shlex
+import shutil
+import subprocess
+import zipfile
 from pathlib import Path
 import statistics
+import sqlite3
 from typing import Any
 
 from . import __version__
@@ -142,6 +150,20 @@ def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | Non
         ) if v is not None),
         None,
     )
+    # A chat benchmark's logical input size excludes the server-side template.
+    # Keep the tool's prompt size separate from the exact rendered engine usage.
+    perf_tool_prompt_tokens = next((v for v in (
+        _positive_int(ifb_perf.get('prompt_tokens')),
+        _positive_int(perf_params.get('prompt_tokens')),
+        perf_prompt_tokens,
+    ) if v is not None), None)
+    perf_rendered_prompt_tokens = next((v for v in (
+        _positive_int(ifb_perf.get('rendered_prompt_tokens')),
+        _positive_int(perf_expect.get('rendered_prompt_tokens')),
+        _positive_int(perf_params.get('rendered_prompt_tokens')),
+    ) if v is not None), None)
+    if perf_rendered_prompt_tokens is not None:
+        perf_prompt_tokens = perf_rendered_prompt_tokens
     perf_output_tokens = next(
         (v for v in (
             _positive_int(ifb_perf.get('output_tokens')),
@@ -174,6 +196,8 @@ def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | Non
     perf_temperature = float(perf_temp_raw) if _finite_number(perf_temp_raw) else 0.0
     perf_tol_raw = ifb_perf.get('prompt_token_tolerance', perf_expect.get('input_tokens_tolerance', 0))
     perf_tolerance = int(perf_tol_raw) if (not isinstance(perf_tol_raw, bool) and isinstance(perf_tol_raw, int) and perf_tol_raw >= 0) else 0
+    if perf_rendered_prompt_tokens is not None:
+        perf_tolerance = 0  # An explicitly pinned rendered count is exact.
     if 'require_cache_prompt_false' in ifb_perf:
         perf_req_cache_false = bool(ifb_perf['require_cache_prompt_false'])
     elif 'cache_prompt' in perf_params:
@@ -331,6 +355,21 @@ def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | Non
     ruler_mode = ruler_gate_cfg.get('mode') if ruler_gate_cfg.get('mode') in {'all', 'mean'} else ('all' if is_muse else 'mean')
     trunc_gate_cfg = ifb_gates.get('zero_truncation_gate') if isinstance(ifb_gates.get('zero_truncation_gate'), dict) else {}
     trunc_max_pct = _nonneg_number(trunc_gate_cfg.get('max_percent'))
+    # None retains legacy rev4 evidence. An explicit but invalid scope is []:
+    # it must never be rescued by an unrelated summary or a partial workload.
+    trunc_requests = None
+    trunc_tests = [test for test in (ifb.get('tests') or [])
+                   if isinstance(test, dict) and test.get('check') == 'zero_truncation_gate']
+    if any('requests' in test for test in trunc_tests):
+        scopes = [test.get('requests') for test in trunc_tests]
+        quality_ids = [gsm_req_id, ruler_req_id, det_req_id]
+        valid = all(isinstance(scope, list) and scope
+                    and all(isinstance(name, str) and name for name in scope)
+                    and len(set(scope)) == len(scope)
+                    and all(quality_ids.count(name) == 1
+                            and sum(row['id'] == name for row in requests_list) == 1 for name in scope)
+                    for scope in scopes)
+        trunc_requests = sorted(scopes[0]) if valid and all(set(scope) == set(scopes[0]) for scope in scopes) else []
     det_non_muse_default = 1.0 if equivalence in {'byte_identical_output', 'bit_exact_tokens'} else None
 
     # --- Memory budget ---
@@ -375,10 +414,13 @@ def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | Non
         'is_muse': is_muse,
         'contract_id': cid,
         'allowed_sets': allowed_sets,
+        'truncation_requests': trunc_requests,
         'performance': {
             'request_id': perf_req_id,
             'request_ids': perf_request_ids,
             'prompt_tokens': perf_prompt_tokens,
+            'tool_prompt_tokens': perf_tool_prompt_tokens,
+            'rendered_prompt_tokens': perf_rendered_prompt_tokens,
             'output_tokens': perf_output_tokens,
             'max_tokens': perf_max_tokens,
             'repeats': perf_repeats,
@@ -398,6 +440,7 @@ def _contract_policy(contract_doc: dict[str, Any] | None, contract_id: str | Non
             'request_id': ruler_req_id,
             'tasks': ruler_tasks,
             'max_tokens': ruler_max_tokens,
+            'max_seq_len': _positive_int(ifb_ruler.get('max_seq_len')) or _positive_int(ruler_params.get('max_seq_len')),
             'min_input_tokens': ruler_min_in,
             'max_input_tokens': ruler_max_in,
             'stop': ruler_stop,
@@ -546,7 +589,92 @@ def _performance_window(run_dir: Path, benchmark: dict[str, Any], policy: dict[s
         prefill_seconds = sum(row['timings']['prompt_ms'] / 1000 for row in group)
         if _finite_number(prefill_seconds) and prefill_seconds > 0:
             out['aggregate_engine_prefill_tok_s'] = sum(row['timings']['prompt_n'] for row in group) / prefill_seconds
+    out['tool_metrics'] = _benchy_metrics(run_dir, benchmark, perf_cfg, len(group))
     return out
+
+
+
+def _benchy_metrics(run_dir, benchmark, perf_cfg, count):
+    """Read actual llama-benchy 0.4 samples after the request window is verified."""
+    path = run_dir / 'bench' / str(benchmark.get('benchmark')) / 'result.json'
+    try:
+        data = _read_json(path)
+        rows = data.get('benchmarks') or []
+        if data.get('version') != '0.4.0' or len(rows) != 1:
+            return {}
+        row = rows[0]
+        expected = {'prompt_size': perf_cfg.get('tool_prompt_tokens', perf_cfg['prompt_tokens']), 'response_size': perf_cfg['output_tokens'],
+                    'context_size': 0, 'concurrency': 1}
+        if row.get('is_context_prefill_phase') is not False or any(
+                type(row.get(key)) is not int or row[key] != value for key, value in expected.items() if value is not None):
+            return {}
+        metrics = {}
+        for name, field in [('llama_benchy_prefill_tok_s', 'pp_throughput'),
+                            ('llama_benchy_decode_tok_s', 'tg_throughput'),
+                            ('llama_benchy_ttft_ms', 'e2e_ttft')]:
+            summary = row.get(field) or {}
+            values = summary.get('values')
+            if (not isinstance(values, list) or len(values) != count
+                    or not all(_finite_number(value) and value > 0 for value in values)
+                    or not _finite_number(summary.get('mean'))
+                    or not math.isclose(statistics.mean(values), summary['mean'], rel_tol=1e-8, abs_tol=1e-9)):
+                return {}
+            metrics[name] = {'value': summary['mean'], 'samples': values, 'statistic': 'mean',
+                             'request': benchmark['benchmark']}
+        return metrics
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def _profile_complete(run, report):
+    """A declaration of completion cannot substitute for a captured CUDA trace."""
+    if (not isinstance(report, dict) or report.get('status') != 'completed'
+            or report.get('comparable') is not False):
+        return False
+    trace, database, summary_path = (run / 'nsys' / name for name in
+                                     ('profile.nsys-rep', 'profile.sqlite', 'profile_summary.json'))
+    try:
+        if any(path.is_symlink() or not path.is_file() or path.stat().st_size == 0
+               for path in (trace, database, summary_path)):
+            return False
+        with database.open('rb') as stream:
+            if stream.read(16) != b'SQLite format 3\0':
+                return False
+        with sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True) as db:
+            if not db.execute('SELECT 1 FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE end > start LIMIT 1').fetchone():
+                return False
+        summary = _read_json(summary_path)
+        windows = summary.get('windows') or {}
+        if (not isinstance(windows, dict) or summary.get('clock') not in
+                {'TARGET_INFO_SESSION_START_TIME', 'server launch time (approximate)'}):
+            return False
+        requests = report.get('profile')
+        if not isinstance(requests, list) or not requests:
+            return False
+        labels = set()
+        for row in requests:
+            if not isinstance(row, dict) or row.get('ok') is not True:
+                return False
+            label = row.get('label')
+            times = [row.get(key) for key in ('t0', 't_first', 't_last', 't1')]
+            if (not isinstance(label, str) or not label.strip() or label in labels
+                    or not all(_finite_number(value) for value in times)
+                    or not 0 < times[0] < times[1] <= times[2] <= times[3]
+                    or type(row.get('tokens')) is not int or row['tokens'] < 1
+                    or (row['tokens'] > 1 and times[2] <= times[1])):
+                return False
+            labels.add(label)
+            # profile.analyze names each measured interval "<request> <phase>".
+            # A one-token response may have no post-first-token decode interval.
+            phases = ['prefill'] + (['decode'] if times[2] > times[1] else [])
+            for phase in phases:
+                window = windows.get(f'{label} {phase}')
+                if (not isinstance(window, dict) or not _finite_number(window.get('kernels'))
+                        or window['kernels'] <= 0):
+                    return False
+        return True
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return False
 
 
 def _quality_window(run_dir: Path, benchmark: dict[str, Any], kind: str, policy: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -658,12 +786,26 @@ def _quality_window(run_dir: Path, benchmark: dict[str, Any], kind: str, policy:
             return {**benchmark, 'scores': {f'{task} selected_sample_match': scores[f'{task} selected_sample_match']
                                            for task in sorted(observed)}}
 
-        # General (non-Muse) RULER validation driven by contract / tool scores.
+        # Native lm-eval RULER reports one 0..1 metric per sequence length;
+        # unselected lengths are -1. Only the contract's explicit length is used.
+        native_length = cfg.get('max_seq_len')
+        metric = str(native_length) if native_length is not None else 'selected_sample_match'
+        suffix = ' ' + metric
         task_names = list(expected_tasks) if expected_tasks is not None else sorted(
-            k[:-len(' selected_sample_match')]
-            for k in raw_scores
-            if k.endswith(' selected_sample_match')
+            k[:-len(suffix)] for k in raw_scores if k.endswith(suffix)
         )
+        if native_length is not None:
+            result_files = list((run_dir / 'bench' / name).rglob('results_*.json'))
+            if len(result_files) != 1:
+                return {}
+            native_result = _read_json(result_files[0])
+            counts = native_result.get('n-samples') or {}
+            for task in task_names:
+                count = counts.get(task) or {}
+                value = (native_result.get('results', {}).get(task) or {}).get(metric + ',none')
+                if (not _finite_number(count.get('effective')) or count['effective'] != 1
+                        or not _finite_number(value) or not 0 <= value <= 1):
+                    return {}
         if not task_names or len(group) != len(task_names):
             return {}
         for row in group:
@@ -675,7 +817,7 @@ def _quality_window(run_dir: Path, benchmark: dict[str, Any], kind: str, policy:
                 return {}
         recorded_tokens: list[int | float] = []
         for task in task_names:
-            if not score(f'{task} selected_sample_match'):
+            if not score(f'{task} {metric}'):
                 return {}
             if not allow_trunc and f'{task} truncated' in raw_scores and raw_scores[f'{task} truncated'] != 0:
                 return {}
@@ -686,7 +828,7 @@ def _quality_window(run_dir: Path, benchmark: dict[str, Any], kind: str, policy:
                 recorded_tokens.append(tok)
         if recorded_tokens and sorted(recorded_tokens) != sorted(row['input_tokens'] for row in group):
             return {}
-        return {**benchmark, 'scores': {f'{task} selected_sample_match': scores[f'{task} selected_sample_match']
+        return {**benchmark, 'scores': {f'{task} {metric}': scores[f'{task} {metric}']
                                        for task in sorted(task_names)}}
 
     # kind == 'determinism'
@@ -760,7 +902,7 @@ def _standard_selection(bundle_dir: Path, handoff: dict[str, Any], policy: dict[
             continue
         eligible_runs.add(run_id)
         for benchmark in report.get('benchmarks') or []:
-            if not isinstance(benchmark, dict) or benchmark.get('outcome') != 'ok':
+            if not isinstance(benchmark, dict):
                 continue
             name = benchmark.get('benchmark')
             if not isinstance(name, str):
@@ -768,22 +910,60 @@ def _standard_selection(bundle_dir: Path, handoff: dict[str, Any], policy: dict[
             if name in quality_names:
                 kind = quality_names[name]
                 benchmarks.setdefault(kind, []).append((run_dir, benchmark, name))
-            elif (name in perf_ids
-                  or (name.startswith('llama_benchy') and not name.endswith(('_warmup', '_probe')))):
+            elif (benchmark.get('outcome') == 'ok' and (name in perf_ids
+                  or (name.startswith('llama_benchy') and not name.endswith(('_warmup', '_probe'))))):
                 performance_windows.append((run_dir, benchmark))
     # Repeated sources cannot be assigned an unambiguous workload by name alone.
     selected_benchmarks = {}
+    validated_windows = {}
     for kind, rows in benchmarks.items():
         if len(rows) != 1:
             continue
         run_dir, bench, bench_name = rows[0]
+        if bench.get('outcome') != 'ok':
+            continue
         validated = _quality_window(run_dir, bench, kind, pol)
         if validated:
             selected_benchmarks[bench_name] = validated
+            validated_windows[bench_name] = (run_dir, bench)
     selection: dict[str, Any] = {'benchmarks': selected_benchmarks}
+    truncation = _formal_truncation(validated_windows, pol.get('truncation_requests'))
+    if truncation:
+        selection['truncation'] = truncation
     if len(performance_windows) == 1:
         selection['performance'] = _performance_window(*performance_windows[0], pol)
     return selection, eligible_runs
+
+
+def _formal_truncation(windows: dict[str, tuple[Path, dict[str, Any]]], scope: list[str] | None) -> dict[str, Any]:
+    """Count only complete, unambiguous contract-selected quality windows."""
+    if not scope or any(name not in windows for name in scope):
+        return {}
+    seen: set[str] = set()
+    count = length = 0
+    evidence = []
+    for name in scope:
+        run_dir, benchmark = windows[name]
+        rows = [json.loads(line) for line in (run_dir / 'requests.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        group = [row for row in rows if benchmark['t_start'] <= row['t_send_unix'] <= benchmark['t_end']]
+        other_windows = [row for row in _read_json(run_dir / 'report.json').get('benchmarks', [])
+                         if isinstance(row, dict) and row != benchmark
+                         and _finite_number(row.get('t_start')) and _finite_number(row.get('t_end'))]
+        for row in group:
+            request_id = row.get('request_id')
+            if (not isinstance(request_id, str) or not request_id or request_id in seen
+                    or sum(item.get('request_id') == request_id for item in rows) != 1
+                    or row.get('finish_reason') not in {'stop', 'length'}
+                    or any(other['t_start'] <= row['t_send_unix'] <= other['t_end'] for other in other_windows)):
+                return {}
+            seen.add(request_id)
+            count += 1
+            length += row['finish_reason'] == 'length'
+        evidence.append(f'runs/{run_dir.name}/requests.jsonl')
+    if not count:
+        return {}
+    return {'requests': count, 'length': length, 'percent': 100.0 * length / count,
+            'workloads': scope, 'evidence': sorted(set(evidence))}
 
 
 def _extract_bundle_metrics(
@@ -820,6 +1000,7 @@ def _extract_bundle_metrics(
 
     perf = selection.get('performance') or {}
     perf_request = perf.get('request') or pol['performance']['request_id'] or 'pp512_tg32'
+    metrics.update(perf.get('tool_metrics') or {})
     reqs = perf.get('requests') or []
     if isinstance(reqs, list) and reqs:
         for metric, field, factor in (
@@ -866,7 +1047,8 @@ def _extract_bundle_metrics(
     ruler_entry = benches.get(ruler_req) or benches.get('ruler_sample') or {}
     ruler_used_req = ruler_req if ruler_req in benches else ('ruler_sample' if 'ruler_sample' in benches else ruler_req)
     ruler = ruler_entry.get('scores') or {}
-    ruler_values = [v for k, v in ruler.items() if k.endswith('selected_sample_match')]
+    ruler_suffix = ' ' + str(pol['ruler']['max_seq_len']) if pol['ruler'].get('max_seq_len') else ' selected_sample_match'
+    ruler_values = [v for k, v in ruler.items() if k.endswith(ruler_suffix)]
     if ruler_values and all(_finite_number(value) for value in ruler_values):
         ruler_scores = [float(value) for value in ruler_values]
         mean_r = float(statistics.mean(ruler_scores))
@@ -980,17 +1162,21 @@ def _extract_bundle_metrics(
             'detail': f'gpu_working_set={gpu_ws} GiB (max_gpu={max_desc}), mem_available_min=unavailable (not constrained)',
         }
 
-    trunc = measured(rev4_summary, 'L1.truncation_rate')
-    if isinstance(trunc, dict):
-        selected = trunc.get('selected')
+    if pol['truncation_requests'] is not None:
+        # Use the raw, validated standard windows even when a curated selection
+        # or a legacy summary is also present. Missing evidence stays not_run.
+        selected_total = standard_selection.get('truncation')
+    else:
+        trunc = measured(rev4_summary, 'L1.truncation_rate')
+        selected = trunc.get('selected') if isinstance(trunc, dict) else None
         selected_total = selected.get('total') if isinstance(selected, dict) else None
-        if isinstance(selected_total, dict) and _finite_number(selected_total.get('percent')):
-            pct = float(selected_total['percent'])
-            max_pct = gates['truncation_max_percent']
-            checks['zero_truncation_gate'] = {
-                'verdict': 'pass' if pct <= max_pct else 'fail',
-                'detail': f'selected formal truncation={selected_total.get("length", 0)}/{selected_total.get("requests", 0)} ({pct:.2f}%, max={max_pct:.2f}%)',
-            }
+    if isinstance(selected_total, dict) and _finite_number(selected_total.get('percent')):
+        pct = float(selected_total['percent'])
+        max_pct = gates['truncation_max_percent']
+        checks['zero_truncation_gate'] = {
+            'verdict': 'pass' if pct <= max_pct else 'fail',
+            'detail': f'selected formal truncation={selected_total.get("length", 0)}/{selected_total.get("requests", 0)} ({pct:.2f}%, max={max_pct:.2f}%)',
+        }
 
     disc = measured(coverage, 'L2.disconnect_recovery')
     if isinstance(disc, dict) and isinstance(disc.get('passed'), bool):
@@ -1010,6 +1196,35 @@ def _extract_bundle_metrics(
                     'value': float(bounds[1]), 'samples': [float(value) for value in bounds],
                     'statistic': 'max', 'request': perf_request,
                 }
+
+    # A single-arm capture is evidence, not a model-to-model probability comparison.
+    captures = []
+    for rid in sorted(eligible_runs):
+        run = bundle_dir / 'runs' / rid
+        run_report = _read_json(run / 'report.json')
+        token_run = next((row for row in run_report.get('benchmarks', []) if row.get('benchmark') == 'token_probs'), None)
+        path = run / 'token_probs.jsonl'
+        if token_run is None or not path.is_file():
+            continue
+        rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        valid = []
+        for row in rows:
+            top = row.get('top_logprobs') if isinstance(row, dict) else None
+            valid.append(isinstance(top, list) and bool(top) and not row.get('error') and all(
+                isinstance(position, dict) and bool(position)
+                and all(isinstance(token, str) and _finite_number(value) for token, value in position.items())
+                for position in top))
+        captures.append((token_run, rows, valid))
+    if len(captures) == 1:
+        token_run, rows, valid = captures[0]
+        token_request = next((row for row in ((contract_doc or {}).get('workload') or {}).get('requests', [])
+                              if row.get('id') == 'token_probs'), {})
+        params = token_request.get('params') or {}
+        expected = _positive_int(params.get('n_prompts')) or _positive_int(params.get('prompts'))
+        complete = bool(rows) and all(valid) and token_run.get('outcome') == 'ok' and (expected is None or len(rows) == expected)
+        metrics['token_probs_recorded'] = {'value': sum(valid), 'samples': [sum(valid)], 'statistic': 'single', 'request': 'token_probs'}
+        checks['token_probs_capture_gate'] = {'verdict': 'pass' if complete else 'fail', 'request': 'token_probs',
+            'detail': f'Valid probability captures: {sum(valid)}/{len(rows)}; independent capture only, no cross-model comparison.'}
 
     profile_runs = [
         row for row in (handoff.get('runs') or [])
@@ -1031,7 +1246,8 @@ def _extract_bundle_metrics(
             profiler = manifest.get('profiler')
             if (row.get('status') == 'completed' and row.get('comparable') is False
                     and profile_report.get('status') == 'completed' and profile_report.get('comparable') is False
-                    and isinstance(profiler, dict) and profiler.get('tool') == 'Nsight Systems'):
+                    and isinstance(profiler, dict) and profiler.get('tool') == 'Nsight Systems'
+                    and _profile_complete(run, profile_report)):
                 completed_profiles.append(row)
         checks['nsys_profile_gate'] = {
             'verdict': 'pass' if completed_profiles else 'fail',
@@ -1420,8 +1636,8 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
         raise ValueError(f'{arm}: admission identity differs from the package')
     formal = 0
     for row in _read_json(bundle / 'handoff.json').get('runs', []):
-        if (row.get('status') != 'completed' or row.get('comparable') is not True
-                or row.get('profiler_attached') is not False):
+        profiled = row.get('profiler_attached') is True
+        if row.get('status') != 'completed' or (not profiled and row.get('comparable') is not True):
             continue
         rid = row.get('run_id')
         run = (bundle / 'runs' / str(rid)).resolve()
@@ -1429,10 +1645,15 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
             raise ValueError('Unsafe run identity path')
         manifest = _read_json(run / 'manifest.json')
         report = _read_json(run / 'report.json')
-        if (report.get('status') != 'completed' or report.get('comparable') is not True
-                or report.get('profile') is not None or manifest.get('profiler')):
+        if report.get('status') != 'completed':
             continue
-        formal += 1
+        if profiled:
+            if report.get('comparable') is not False or not manifest.get('profiler'):
+                raise ValueError(f'{arm}: profile identity has inconsistent execution semantics')
+        elif report.get('comparable') is not True or report.get('profile') is not None or manifest.get('profiler'):
+            continue
+        else:
+            formal += 1
         engine = manifest.get('engine') or {}
         if not isinstance(engine, dict):
             raise ValueError(f'{arm}: missing engine identity')
@@ -1485,6 +1706,166 @@ def _validate_bundle_identity(package: dict[str, Any], arm: str, bundle: Path,
         raise ValueError(f'{arm}: curated bundle has no eligible run proving subject identity')
 
 
+
+@contextmanager
+def _sealed_launch_environment(package, config_path):
+    """Apply the sealed single-arm launch environment while the runner owns it."""
+    release = (package.get('release') or {}).get('document') or {}
+    launch = (release.get('launch') or {}).get('arms') or {}
+    arms = list(package['lab_task']['arms'])
+    env = {}
+    if release:
+        if len(arms) != 1 or arms[0] not in launch:
+            raise ValueError('Live ifbench requires the sealed single-arm launch')
+        env = launch[arms[0]].get('env') or {}
+        if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str)
+                                            or '\0' in k + v or '=' in k for k, v in env.items()):
+            raise ValueError('Invalid sealed launch environment')
+    previous = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    try:
+        expected = ((release.get('engine') or {}).get('executable') or {}).get('sha256')
+        if expected:
+            from .run import load
+            from .bundle import digest
+            command = load(config_path)['server']['command']
+            argv = shlex.split(command) if isinstance(command, str) else command
+            executable = shutil.which(argv[0]) if argv else None
+            if not executable or not Path(executable).is_file() or digest(Path(executable)) != expected:
+                raise ValueError('Configured ifbench executable differs from the sealed release')
+        yield hashlib.sha256(_canonical_json(env).encode()).hexdigest()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _evidence_zip(bundles, target):
+    """Return only bounded regular evidence files; never follow external links."""
+    maximum = int(os.environ.get('FACTORY_LAB_IFBENCH_EVIDENCE_MAX_BYTES', str(256 << 20)))
+    entries, total = [], 0
+    for arm, root in bundles.items():
+        root = root.resolve()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', arm):
+            raise ValueError('Unsafe evidence arm name')
+        for path in sorted(root.rglob('*')):
+            if path.is_symlink() or not path.resolve().is_relative_to(root):
+                raise ValueError('ifbench evidence contains an unsafe link')
+            if path.is_file():
+                total += path.stat().st_size
+                if total > maximum:
+                    raise ValueError('ifbench evidence exceeds the host attachment budget')
+                entries.append((path, arm + '/' + path.relative_to(root).as_posix()))
+    # Source archives may normalize mtimes to the Unix epoch, before ZIP's range.
+    with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+        for path, name in entries:
+            archive.write(path, name)
+
+
+def _execution_plan(bundles, package, live, launch_env_sha256=None):
+    """Compact allowlisted identities and actual tool outcomes, never commands or prompts."""
+    doc = package['contract']['document']
+    extension = (doc.get('extensions') or {}).get('factory.ifbench') or {}
+    plan = {'schema': 'factory.lab-execution/1', 'package_id': package.get('package_id'),
+            'contract_sha256': package.get('contract', {}).get('sha256'),
+            'evidence_mode': 'live' if live else 'imported',
+            'execution_mode': extension.get('execution_mode', 'ifbench_server'),
+            'launch_env_sha256': launch_env_sha256, 'subjects': [], 'benchmarks': []}
+    gpu = None
+    if live:
+        try:
+            gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                                          text=True, timeout=5).strip()[:160]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    requests = {row['id']: row.get('params') or {} for row in (doc.get('workload') or {}).get('requests', [])}
+    numeric = {'prompt_tokens', 'rendered_prompt_tokens', 'n_predict', 'max_tokens', 'repeats', 'runs', 'questions',
+               'sample_count', 'context', 'max_seq_len', 'num_prompts'}
+    for arm, root in bundles.items():
+        for entry in _read_json(root / 'handoff.json').get('runs', []):
+            rid = entry.get('run_id')
+            if not isinstance(rid, str) or Path(rid).name != rid:
+                raise ValueError('Unsafe execution-plan run identity')
+            run = root / 'runs' / rid
+            manifest, report = _read_json(run / 'manifest.json'), _read_json(run / 'report.json')
+            engine, environment = manifest.get('engine') or {}, manifest.get('environment') or {}
+            hashes = (manifest.get('checkpoint') or {}).get('sha256') or {}
+            plan['subjects'].append({'arm': arm, 'run_id': rid, 'source': 'runner-reported manifest',
+                'model_files': [{'name': str(name).replace('\\', '/').rsplit('/', 1)[-1], 'sha256': value}
+                                for name, value in hashes.items()],
+                'engine': {key: engine.get(key) for key in ('name', 'image', 'executable_sha256')},
+                'hardware': {'gpu': environment.get('gpu') or gpu, 'driver': environment.get('driver'),
+                             'arch': environment.get('arch')}})
+            evidence = f'ifbench-evidence.zip#{arm}/runs/{rid}/'
+            raw_path = run / 'requests.jsonl'
+            raw = [_read for line in raw_path.read_text(encoding='utf-8').splitlines() if line.strip()
+                   if isinstance((_read := json.loads(line)), dict)] if raw_path.is_file() else []
+            for row in report.get('benchmarks') or []:
+                name = row.get('benchmark')
+                command = row.get('command') or ''
+                try:
+                    argv = shlex.split(command)
+                except ValueError:
+                    argv = []
+                executable = Path(argv[0]).name if argv else None
+                if executable in ('llama-benchy', 'lm-eval', 'infer-check'):
+                    tool = executable
+                elif any(Path(arg).name == 'infer_check_launcher.py' for arg in argv):
+                    tool = 'infer-check'
+                elif any(Path(arg).name == 'compact_workloads.py' for arg in argv):
+                    tool = 'compact_workloads:' + ('ruler' if 'ruler' in argv else 'performance')
+                elif name == 'token_probs':
+                    tool = 'ifbench token probabilities'
+                else:
+                    tool = 'unknown'
+                start, end = row.get('t_start'), row.get('t_end')
+                captured = [r for r in raw if _finite_number(start) and _finite_number(end)
+                            and _finite_number(r.get('t_send_unix')) and start <= r['t_send_unix'] <= end]
+                if name == 'token_probs' and (run / 'token_probs.jsonl').is_file():
+                    captured = [json.loads(line) for line in (run / 'token_probs.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+                plan['benchmarks'].append({'arm': arm, 'run_id': rid, 'benchmark': name, 'tool': tool,
+                    'status': row.get('outcome', 'unknown'), 'sample_count': len(captured) if captured else None,
+                    'diagnostic_only': bool(manifest.get('profiler')), 'evidence': evidence + 'report.json',
+                    'requested_parameters': {key: value for key, value in requests.get(name, {}).items()
+                                             if key in numeric and _finite_number(value)}})
+            if manifest.get('profiler'):
+                complete = (report.get('status') == 'completed' and report.get('comparable') is False
+                            and _profile_complete(run, report))
+                plan['benchmarks'].append({'arm': arm, 'run_id': rid, 'benchmark': 'nsys_profile',
+                    'tool': 'Nsight Systems', 'status': 'completed' if complete else 'unavailable',
+                    'sample_count': len(report.get('profile') or []), 'diagnostic_only': True,
+                    'evidence': evidence + 'nsys/profile.nsys-rep'})
+    return plan
+
+
+def _measurement_record(report, plan, sol_measurements):
+    rows = []
+    terms = {'engine_decode_tok_s': 'decode_rate', 'engine_prefill_tok_s': 'prefill_rate',
+             'client_ttft_ms': 'ttft', 'llama_benchy_decode_tok_s': 'decode_rate',
+             'llama_benchy_prefill_tok_s': 'prefill_rate', 'llama_benchy_ttft_ms': 'ttft'}
+    for index, row in enumerate(report['results']):
+        if row['metric'] == 'sol_kernel_latency_ms':
+            continue
+        samples = row.get('samples') or [row['value']]
+        rows.append({'test_id': row['test_id'], 'arm': row['arm'], 'workload': row.get('request'),
+                     'original_metric': row['metric'], 'unified_metric': terms.get(row['metric'], row['metric']),
+                     'value': row['value'], 'unit': row.get('unit'), 'aggregation': row.get('statistic'),
+                     'sample_count': len(samples), 'samples': samples, 'measurement_status': 'measured',
+                     'timing_source': 'llama_benchy_official' if row['metric'].startswith('llama_benchy_') else 'ifbench_verified_bundle',
+                     'boundary': 'ifbench_unprofiled_tool_window', 'memory_pool': None,
+                     'report_pointer': f'/body/results/{index}'})
+    rows.extend(sol_measurements)
+    subject = next(iter(plan['subjects']), {})
+    files = subject.get('model_files') or []
+    hardware = subject.get('hardware') or {}
+    return {'schema': 'factory.lab-measurement-record/1',
+            'run_context': {'model': ','.join(row['name'] for row in files) or None,
+                            'hardware': hardware.get('gpu'), 'environment': plan['execution_mode'],
+                            'outcome': report['outcome']}, 'measurements': rows}
+
+
 def run_command_adapter(
     package_path: Path,
     output_dir: Path,
@@ -1496,11 +1877,21 @@ def run_command_adapter(
     arm_rev4_dirs: dict[str, Path] | None = None,
     config_path: Path | None = None,
     set_name: str = 'compact',
+    profile_set_name: str | None = None,
 ) -> dict[str, Any]:
     """Execute the CommandAdapter contract: read package, write report.json + files/."""
     package = _read_json(package_path)
+    contract_doc = package['contract']['document']
+    extensions = contract_doc.get('extensions') or {}
+    sol_spec = extensions.get('factory.sol-execbench')
+    ifb_ext = extensions.get('factory.ifbench') or {}
+    profile_set_name = profile_set_name or ifb_ext.get('profile_set')
+    combined = sol_spec is not None or profile_set_name is not None
     control_plan = (package['lab_task'].get('extensions') or {}).get('factory.lab-control')
     allowed_deliverables = {'ifbench_summary.json', 'report.json'}
+    if combined:
+        allowed_deliverables.update({'ifbench-evidence.zip', 'evaluation-plan.json', 'measurement-record.json',
+                                     'sol-execbench.json', 'sol-execbench-evidence.zip'})
     if isinstance(control_plan, dict):
         allowed_deliverables.add('control-evidence.json')
     wanted_files = (package['lab_task'].get('deliverables') or {}).get('files') or []
@@ -1529,6 +1920,15 @@ def run_command_adapter(
             'or a contract declaring extensions.factory.ifbench'
         )
     policy = _contract_policy(contract_doc, contract_id)
+    if sol_spec is not None:
+        from deploy.lab_agent.sol_lab import normalize_submission, is_sol_test
+        sol_spec = normalize_submission(sol_spec)
+        if len(task_arms) != 1:
+            raise ValueError('SOL-ExecBench requires exactly one submitted arm')
+        if any(test.get('arms') != task_arms for test in package['lab_task']['tests'] if is_sol_test(test)):
+            raise ValueError('SOL tests differ from the submitted arm')
+    if profile_set_name and (config_path is None or bundle_dir is not None or bundles):
+        raise ValueError('A requested profile_set requires a live ifbench config without imported bundles')
     if config_path is not None:
         if not isinstance(set_name, str) or not set_name.strip():
             raise ValueError('Live lab adapter requires a nonempty --set name')
@@ -1540,6 +1940,19 @@ def run_command_adapter(
                 f'Live lab adapter set {set_name!r} is not allowed by contract; allowed sets: '
                 + ', '.join(sorted(allowed_sets))
             )
+    if config_path is not None and ifb_ext.get('config_sha256'):
+        from .bundle import digest
+        if digest(Path(config_path)) != ifb_ext['config_sha256']:
+            raise ValueError('ifbench config differs from its sealed digest')
+    if profile_set_name:
+        from .run import load
+        cfg = load(config_path)
+        selected = cfg.get('sets') or {}
+        if (profile_set_name == set_name or selected.get(profile_set_name, {}).get('profile') is not True
+                or selected.get(set_name, {}).get('profile')):
+            raise ValueError('profile_set must select a separate profiling pass after an unprofiled set')
+        if policy['allowed_sets'] is not None and profile_set_name not in policy['allowed_sets']:
+            raise ValueError('profile_set is not allowed by the sealed contract')
     if bundles and (bundle_dir is not None or config_path is not None or rev4_dir is not None):
         raise ValueError('Use either per-arm bundles/supplements or single-arm --bundle/--config/--rev4')
     unknown = (set(bundles) | set(supplements)) - set(task_arms)
@@ -1567,15 +1980,19 @@ def run_command_adapter(
     out = Path(output_dir)
     files_dir = out / 'files'
 
-    if not bundles and bundle_dir is None and config_path is not None:
+    live = not bundles and bundle_dir is None and config_path is not None
+    launch_env_sha256 = None
+    if live:
         from .bundle import pack
         from .run import run as run_ifbench
         from .engine import execution_budget
         run_root = out / 'ifbench-runs'
         run_root.mkdir(parents=True, exist_ok=True)
         budget = (package['lab_task'].get('constraints') or {}).get('wall_clock_s', 6 * 3600)
-        with execution_budget(budget):
+        with _sealed_launch_environment(package, config_path) as launch_env_sha256, execution_budget(budget):
             run_ifbench(str(config_path), set_name, str(run_root))
+            if profile_set_name:
+                run_ifbench(str(config_path), profile_set_name, str(run_root))
             run_dirs = sorted(p for p in run_root.iterdir() if p.is_dir() and not p.name.startswith('.'))
             packed = pack([str(p) for p in run_dirs], str(out / 'ifbench-bundle'), scope='lab-agent command run')
         bundle_dir = Path(packed['bundle'])
@@ -1599,7 +2016,39 @@ def run_command_adapter(
         )
         for arm, path in bundles.items()
     }
-    report = build_lab_report(package, extracted_by_arm=extracted_by_arm)
+    report_package = copy.deepcopy(package)
+    if sol_spec is not None:
+        report_package['lab_task']['tests'] = [test for test in package['lab_task']['tests'] if not is_sol_test(test)]
+    report = build_lab_report(report_package, extracted_by_arm=extracted_by_arm)
+    files_dir.mkdir(parents=True, exist_ok=True)
+    if combined:
+        plan = _execution_plan(bundles, package, live, launch_env_sha256)
+        _evidence_zip(bundles, files_dir / 'ifbench-evidence.zip')
+        sol_measurements = []
+        if sol_spec is not None:
+            from deploy.lab_agent.sol_lab import execute
+            sol = execute(sol_spec, out / 'sol-execbench', files_dir, package['lab_task'])
+            for field in ('results', 'checks', 'not_run', 'limits'):
+                report[field].extend(sol[field])
+            sol_measurements = sol['measurements']
+            report['summary'] += '; ' + sol['summary']
+            result = sol['result']
+            plan['benchmarks'].append({'arm': task_arms[0], 'benchmark': 'SOL-ExecBench', 'tool': 'sol-execbench',
+                'status': result.get('status'), 'workload_count': len(sol_spec['workloads']),
+                'definition': sol_spec['definition']['name'], 'solution': sol_spec['solution']['name'],
+                'diagnostic_only': False, 'scope': 'standalone_kernel', 'evidence': 'sol-execbench.json'})
+        if any(check.get('verdict') == 'fail' for check in report['checks']):
+            report['outcome'] = 'failed'
+        elif report['not_run'] or any(check.get('verdict') == 'not_run' for check in report['checks']):
+            report['outcome'] = 'partial'
+        report['summary'] = f"Combined Lab outcome={report['outcome']}; " + report['summary']
+        for section in report.get('sections', {}):
+            report['sections'][section] = report['summary']
+        report.setdefault('limits', []).append('Nsight profiling is a separate diagnostic pass; its timings are excluded from speed metrics.')
+        report['setup']['ended_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        (files_dir / 'evaluation-plan.json').write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
+        record = _measurement_record(report, plan, sol_measurements)
+        (files_dir / 'measurement-record.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
 
     # Write requested deliverable files (or default summary attachment)
     summary_payload = {
@@ -1625,6 +2074,8 @@ def run_command_adapter(
     )
     files_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
+        if name not in {'report.json', 'control-evidence.json', 'ifbench_summary.json'}:
+            continue  # Written above by the corresponding evaluator/evidence producer.
         if name == 'report.json':
             payload = report
         elif name == 'control-evidence.json' and control_evidence is not None:
@@ -1683,6 +2134,7 @@ def main(argv: list[str] | None = None) -> int:
                         help='ifbench TOML config for live execution mode')
     parser.add_argument('--set', dest='set_name', default=os.environ.get('IFBENCH_SET', 'compact'),
                         help='ifbench config set name for live execution mode')
+    parser.add_argument('--profile-set', dest='profile_set_name', help='Separate profiling set in the same sealed config')
     args = parser.parse_args(argv)
     try:
         run_command_adapter(
@@ -1695,6 +2147,7 @@ def main(argv: list[str] | None = None) -> int:
             arm_rev4_dirs=_arm_paths('IFBENCH_ARM_REV4_DIRS', args.arm_rev4),
             config_path=args.config,
             set_name=args.set_name,
+            profile_set_name=args.profile_set_name,
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

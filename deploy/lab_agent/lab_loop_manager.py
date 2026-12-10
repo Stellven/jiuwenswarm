@@ -1694,7 +1694,7 @@ class NSparkLabManager:
             result["completed_experiments"] = completed_runs[:50]
         return result
 
-    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
+    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict, sol_execbench=None) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
         stream_enabled = bool(lab_loop_ext.get("stream", False))
@@ -1759,6 +1759,9 @@ class NSparkLabManager:
             "execution": {"by": "lab_agent"},
             "extensions": {"factory.lab-loop": lab_loop_ext},
         }
+        if sol_execbench is not None:
+            from deploy.lab_agent.sol_lab import add_contract_tests
+            add_contract_tests(contract_doc, sol_execbench)
         cpath = self.contracts_dir / f"{contract_id}.json"
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
@@ -1785,6 +1788,9 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
+        if "sol_execbench" in payload:
+            from deploy.lab_agent.sol_lab import normalize_submission
+            payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
         diagnostic_tests = self._normalize_diagnostic_tests(payload)
         default_purpose = "diagnostic_profiling" if diagnostic_tests else "fast_screening"
         purpose = payload.get("purpose", default_purpose)
@@ -1878,7 +1884,7 @@ class NSparkLabManager:
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
-        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
+        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
         try:
             task = store.get_task(task_id)
         except NotFound:
@@ -1933,6 +1939,9 @@ class NSparkLabManager:
             lab_task_id=f"{task_id}-lab",
             purpose=f"{purpose}: {proposal_id}",
         )
+        if payload.get("sol_execbench") is not None:
+            from deploy.lab_agent.sol_lab import add_lab_tests
+            add_lab_tests(draft["lab_task"], payload["sol_execbench"])
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
         composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))
@@ -2044,6 +2053,61 @@ class NSparkLabManager:
                     self._update_run(run_id, state="failed", summary=str(exc))
             self._stop.wait(1)
 
+    def _collect_forwarded_reports(self):
+        """Collect authenticated native deliveries sharing the Factory Store.
+
+        Historical custody alone never grants notification authority. The normal
+        LabManager verifies the sealed package and immutable send receipt.
+        """
+        with self._lock:
+            records = [dict(row) for row in self.req_custody.values()
+                       if row.get("_forwarded_notification_authorized") is True and row.get("published")
+                       and not row.get("forwarded_collection_complete")]
+        for row in records:
+            rid, task_id, target_id = row["request_id"], row.get("task_id"), row["target_id"]
+            try:
+                with Store(self.factory_home) as store:
+                    store.get_task(task_id)
+                    registration = self.discord_outbox.register(
+                        task_id, rid, authorized=True, target_id=target_id, factory_run_id=row.get("run_id"))
+                    with self._lock:
+                        self.req_custody[rid]["forwarded_notification"] = registration
+                        if registration.get("status") not in ("pending", "sent", "already_sent", "disabled"):
+                            self.req_custody[rid].update(
+                                forwarded_collection_complete=False,
+                                forwarded_collection_error=registration.get("reason") or registration.get("error")
+                                or "notification_registration_incomplete")
+                            self._save_state()
+                            continue
+                        self._save_state()
+                    collected = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox").report(
+                        task_id, rid, expected_node_id=row.get("node_id"))
+                if collected["state"] == "reported":
+                    self.index.index_request(task_id, rid)
+                    self.discord_outbox.wake()
+                elif collected["state"] in TERMINAL:
+                    self.discord_outbox.cancel(task_id, rid)
+                else:
+                    continue
+                with self._lock:
+                    self.req_custody[rid].update(
+                        forwarded_collection_complete=True,
+                        forwarded_report_state=collected["state"])
+                    self.req_custody[rid].pop("forwarded_collection_error", None)
+                    self._save_state()
+            except NotFound:
+                # The Actor may still be committing its receipt after HTTP publication.
+                continue
+            except Exception as exc:
+                with self._lock:
+                    self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
+                    self._save_state()
+
+    def _work_forwarded_reports(self):
+        while not self._stop.is_set():
+            self._collect_forwarded_reports()
+            self._stop.wait(1.0)
+
     def start(self):
         for record in list(self.runs.values()):
             if record.get("request_id") and record.get("_notification_authorized"):
@@ -2060,6 +2124,7 @@ class NSparkLabManager:
             pass
         for publish in (True, False):
             threading.Thread(target=self._work_experiments, args=(publish,), daemon=True).start()
+        threading.Thread(target=self._work_forwarded_reports, daemon=True).start()
 
     def close(self):
         self._stop.set()
@@ -3206,6 +3271,11 @@ def make_handler(manager: NSparkLabManager):
                     else:
                         tid = manager._select_target_for_package(pkg, check_readiness=True)
                 manager._bind_request_custody(request_id, tid, pkg, published=False)
+                # The package PUT has passed Factory authentication. Persist authority
+                # before forwarding so a restart cannot lose notification intent.
+                with manager._lock:
+                    manager.req_custody[request_id]["_forwarded_notification_authorized"] = True
+                    manager._save_state()
                 self._proxy_stream(tid, "factory", method, path_and_query, preloaded_body=raw)
                 return
 
