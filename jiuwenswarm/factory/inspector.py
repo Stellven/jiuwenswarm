@@ -104,7 +104,13 @@ class Inspector:
         subpath = inputs.get('subpath', '.')
         if not isinstance(subpath, str) or Path(subpath).is_absolute():
             raise ValueError('subpath must be relative')
-        source = (root / subpath).resolve()
+        relative = Path(subpath)
+        parts = relative.parts
+        # A repeated basename is redundant only if it names no entry, including a dangling symlink.
+        # Keep parent components on the original path so normalization cannot change their meaning.
+        if parts[:1] == (root.name,) and '..' not in parts and not os.path.lexists(root / root.name):
+            relative = Path(*parts[1:])
+        source = (root / relative).resolve()
         if not source.is_relative_to(root) or not source.is_dir():
             raise ValueError('source must remain in workspace')
         def git(*args):
