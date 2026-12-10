@@ -104,6 +104,26 @@ DEFAULT_MIMO_SLOTS = (
     SlotSpec('serving_spec', ('tools/server/**', 'src/llama-batch.*', 'common/speculative.*')),
 )
 
+DEFAULT_GRANITE_HYBRID_SLOTS = (
+    SlotSpec('compute_intra', ('ggml/src/ggml-cpu/arch/x86/quants.c', 'ggml/src/ggml-cpu/vec.cpp')),
+    SlotSpec('rust_kernel', ('rust/bluezone_granite_kernels/**', 'ggml/src/ggml-cpu/CMakeLists.txt',
+                             'ggml/src/ggml-cpu/ops.cpp')),
+    SlotSpec('compute_inter', ('src/models/granite-hybrid.cpp', 'src/models/mamba-base.cpp',
+                               'src/llama-graph.cpp')),
+    SlotSpec('residency_data', ('src/llama-memory-hybrid.cpp', 'src/llama-memory-recurrent.cpp',
+                                'src/llama-context.cpp')),
+    SlotSpec('serving_spec', ('tools/server/**', 'common/speculative.*')),
+)
+
+
+@dataclass(frozen=True)
+class StackedMatrixSpec:
+    """A Gen-2+ matrix rebased onto a Lab-selected winning candidate commit."""
+
+    base_commit: str
+    parent_choices: Mapping[str, str]
+    slots: tuple[SlotSpec, ...]
+
 
 def _intersect(left, right, repeat, compatible):
     """Test two glob languages by visiting pairs of pattern positions."""
@@ -429,3 +449,111 @@ def plan_exploration_batch(
                 if len(batch) == max_combos:
                     return batch
     return batch
+
+
+def rebase_matrix_on_winner(
+    winner_commit: str,
+    parent_choices: Mapping[str, str],
+    new_slots: Sequence[SlotSpec],
+    *,
+    locked_slots: Sequence[SlotSpec] = (),
+) -> StackedMatrixSpec:
+    """Prepare a Gen-2+ disjoint matrix stacked on top of a Lab-selected winner commit.
+
+    Validates disjointness across new_slots, and if locked_slots are provided, verifies
+    that new_slots do not overlap any locked slot's owned paths unless a merge_hook is set.
+    """
+    if not isinstance(winner_commit, str) or not winner_commit.strip():
+        raise ValueError('winner_commit must be a non-empty git commit hash')
+    validate_slot_disjointness(new_slots)
+    if locked_slots:
+        locked_names = {slot.name for slot in locked_slots}
+        new_names = {slot.name for slot in new_slots}
+        overlap_names = sorted(locked_names & new_names)
+        if overlap_names:
+            raise ValueError(f'Locked slots cannot be redefined in new_slots: {", ".join(overlap_names)}')
+        validate_slot_disjointness([*locked_slots, *new_slots])
+    return StackedMatrixSpec(
+        base_commit=winner_commit.strip(),
+        parent_choices=dict(parent_choices),
+        slots=tuple(sorted(new_slots, key=lambda slot: slot.name)),
+    )
+
+
+def _serialize_combo_entry(combo: VariantCombo, compiled_receipts: Mapping[str, Mapping] | None) -> dict:
+    env_flags = _merge_fields(combo.selections, 'env_flags')
+    launch_flags = _merge_fields(combo.selections, 'launch_flags')
+    active_parts = [f'{slot.name}={opt.name}' for slot, opt in combo.selections if opt.name != 'stock']
+    label = '+'.join(opt.name for _, opt in combo.selections if opt.name != 'stock') or 'stock'
+    entry = {
+        'label': label,
+        'active_slots': active_parts,
+        'choices': combo.choices,
+        'env_flags': env_flags,
+        'launch_flags': launch_flags,
+        'order': len(active_parts),
+    }
+    if compiled_receipts and label in compiled_receipts:
+        entry['compiled_receipt'] = dict(compiled_receipts[label])
+    return entry
+
+
+def export_screening_handoff(
+    output_path: Path | str,
+    *,
+    campaign_id: str,
+    model_id: str,
+    model_sha256: str,
+    base_commit: str,
+    slots: Sequence[SlotSpec],
+    tier1_combos: Sequence[VariantCombo],
+    tier2_combos: Sequence[VariantCombo] = (),
+    compiled_receipts: Mapping[str, Mapping] | None = None,
+    parent_winner: Mapping | None = None,
+) -> dict:
+    """Emit a canonical Lab handoff manifest with Tier-1 main effects and Tier-2 combinations."""
+    validate_slot_disjointness(slots)
+    slot_rows = []
+    for slot in sorted(slots, key=lambda s: s.name):
+        slot_rows.append({
+            'name': slot.name,
+            'owned_paths': list(slot.owned_paths),
+            'options': [
+                {
+                    'name': opt.name,
+                    'patch_sha256': opt.patch_sha256 or (hashlib.sha256(opt.patch).hexdigest() if opt.patch else None),
+                    'env_flags': dict(opt.env_flags),
+                    'launch_flags': dict(opt.launch_flags),
+                    'tactic_ids': list(opt.tactic_ids),
+                }
+                for opt in slot.options
+            ],
+        })
+    payload = {
+        'schema': 'factory.lab-handoff-manifest/1',
+        'campaign_id': campaign_id,
+        'model_id': model_id,
+        'model_sha256': model_sha256,
+        'base_commit': base_commit,
+        'parent_winner': dict(parent_winner) if parent_winner else None,
+        'slots': slot_rows,
+        'screening_plan': {
+            'strategy': 'phase1_main_effects_then_phase2_topk_interactions',
+            'tier1_main_effects': [_serialize_combo_entry(c, compiled_receipts) for c in tier1_combos],
+            'tier2_combinations': [_serialize_combo_entry(c, compiled_receipts) for c in tier2_combos],
+        },
+        'summary': {
+            'slot_count': len(slot_rows),
+            'tier1_count': len(tier1_combos),
+            'tier2_count': len(tier2_combos),
+            'total_candidates': len(tier1_combos) + len(tier2_combos),
+        },
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    payload['manifest_sha256'] = digest
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+    tmp.replace(out)
+    return payload
