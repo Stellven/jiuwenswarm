@@ -16,14 +16,22 @@
   },
   "materials": {
     "method": {
-      "for": "actor",
+      "for": "both",
       "kind": "method"
     },
+    "skill": {
+      "for": "both",
+      "kind": "skill"
+    },
     "source_map": {
-      "for": "actor",
+      "for": "both",
       "kind": "reference"
     },
     "between_kernel_fuser": {
+      "for": "both",
+      "kind": "component"
+    },
+    "component": {
       "for": "both",
       "kind": "component"
     },

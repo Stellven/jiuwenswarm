@@ -350,6 +350,9 @@ def render(report, package, files, receipt=None, native_response=None):
                   f"- Checkpoint mounted {literal(raw.get('checkpoint_mounted'))}, loaded {literal(raw.get('checkpoint_loaded'))}. "
                   f"Cgroup observation {literal(raw.get('cgroup'))}."]
     _coverage(lines, report, package, native, raw if checks else {}, native_response)
+    for key, label in (('smoke', 'Smoke'), ('warmed_benchmark', 'Warmed benchmark')):
+        if section := report.get('sections', {}).get(key):
+            lines += ['', f'### {label}', '', section]
     lines += ['', '## 4. Raw evidence, deviations and errors', '']
     for ref in sorted(report['files'], key=lambda r: r['name']):
         if ref['name'] == 'report.md' and receipt is None:

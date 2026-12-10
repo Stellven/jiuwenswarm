@@ -1,0 +1,11 @@
+id: between_kernel_fuser
+version: '1.0'
+entities:
+  regions:
+    C_graph_fuse: Granite hybrid FFN graph epilogue
+quantities: {}
+slices:
+  granite_moe_fusion:
+    purpose: Fuse eligible shared-expert and residual epilogues while preserving the stock graph contract.
+    regions: [C_graph_fuse]
+    quantities: []

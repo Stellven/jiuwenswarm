@@ -1,6 +1,7 @@
 """Generate boundary cases around a vector-to-tile switch and compare kernel output with a reference."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 MMVQ_MAX_BATCH_SIZE = 8       # ggml/src/ggml-cuda/mmvq.cuh
@@ -36,8 +37,11 @@ def boundary_cases(block_elems=256, threshold=MMVQ_MAX_BATCH_SIZE, n_experts=8, 
 
 def nmse(reference, candidate):
     """Normalized mean squared error, the metric of the backend op tests."""
-    if len(reference) != len(candidate):
-        raise ValueError("length mismatch")
+    if not reference or len(reference) != len(candidate):
+        raise ValueError("empty tensor or length mismatch")
+    if any(type(value) not in (int, float) or not math.isfinite(value)
+           for tensor in (reference, candidate) for value in tensor):
+        raise ValueError("expected finite tensor elements")
     energy = sum(x * x for x in reference)
     error = sum((a - b) ** 2 for a, b in zip(reference, candidate))
     if energy == 0:
@@ -47,14 +51,20 @@ def nmse(reference, candidate):
 
 def compare(reference, candidate, limit=NMSE_LIMIT):
     """reference and candidate map a case id to a flat list of floats. Returns failing ids with their error."""
-    failures = {}
+    if not reference or not math.isfinite(limit) or limit < 0:
+        raise ValueError("expected nonempty reference coverage and a finite, nonnegative NMSE limit")
+    failures = {case_id: "unexpected" for case_id in candidate.keys() - reference.keys()}
     for case_id, expected in reference.items():
         if case_id not in candidate:
             failures[case_id] = "missing"
             continue
-        error = nmse(expected, candidate[case_id])
+        try:
+            error = nmse(expected, candidate[case_id])
+        except (OverflowError, TypeError, ValueError) as exc:
+            failures[case_id] = str(exc)
+            continue
         if not error <= limit:
-            failures[case_id] = error
+            failures[case_id] = error if math.isfinite(error) else "non-finite NMSE"
     return failures
 
 

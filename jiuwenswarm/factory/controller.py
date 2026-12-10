@@ -21,6 +21,7 @@ import uuid
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
+from .transport import TRANSIENT_TRANSPORT
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -146,8 +147,10 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
             env[key] = os.environ[key]
-    if 'FACTORY_BRIDGE_DIR' not in env and 'FACTORY_LLAMA_CROSS_ROOT' in os.environ:
-        env['FACTORY_LLAMA_CROSS_ROOT'] = os.environ['FACTORY_LLAMA_CROSS_ROOT']
+    if 'FACTORY_BRIDGE_DIR' not in env:
+        for key in ('FACTORY_LLAMA_CROSS_ROOT', 'FACTORY_SHARED_CMAKE_CACHE_DIR'):
+            if key in os.environ:
+                env[key] = os.environ[key]
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
     # verifiers that load tiny models) works from the agent's tools and the node checks they start.
     from .capped_run import user_bus_env
@@ -608,20 +611,23 @@ class Controller:
                         tokens = {key: observed.get(key) for key in ('input_tokens', 'output_tokens')}
                         tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
                     if kind in {'chat.error', 'error'}:
-                        outcome = 'stream_error'
                         self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
+                        outcome = TRANSIENT_TRANSPORT if turn_error == TRANSIENT_TRANSPORT else 'stream_error'
                         error_detail = str(scrub(payload.get('detail') or payload.get('message') or payload.get('error') or turn_error))[:500]
                 emit({'event': 'turn.end', 'turn': turn})
-                outcome = 'ok' if outcome != 'stream_error' else 'error'
+                outcome = {TRANSIENT_TRANSPORT: TRANSIENT_TRANSPORT, 'stream_error': 'error'}.get(outcome, 'ok')
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if (turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
+        if turn_error == TRANSIENT_TRANSPORT or (
+                turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
                 and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
             from .run_pause import pause
-            reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
+            reason = (f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
+                      if turn_error == TRANSIENT_TRANSPORT else
+                      f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})')
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
                                 code=turn_error, detail=error_detail))
@@ -706,9 +712,10 @@ class Controller:
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
-                if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
-                    _sched.auto_finalize_ready(self.store, task_id)
                 work = _sched.next_work(self.store, task_id)
+                if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
+                        self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
+                    work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
                     from .node_worker import worker_start_problem
                     if problem := worker_start_problem(self.home, work):
@@ -755,7 +762,7 @@ class Controller:
                         state['outcome'] = 'waiting'
                         self._save(task_id, state)
                         return self.status(task_id)
-                    await self.sleep(min(15, remaining['wall_clock_s']))
+                    await self.sleep(min(1, remaining['wall_clock_s']))
                     self._reconcile(task_id)
                     self._save(task_id, state)
                     if self._paused(task_id, state):  # the jobs keep running; the next run records them
@@ -1081,6 +1088,14 @@ class Controller:
             turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
             yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
             outcome = state['scheduler_outcomes'][key]
+            if outcome == TRANSIENT_TRANSPORT:
+                if attempt == 1:
+                    tries.pop(tag, None)
+                else:
+                    tries[tag] = attempt - 1
+                self._save(task_id, state)
+                pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
+                return
             # Only a completed finalize on the still-current brief owes this exact final.
             if (not check and outcome in {'missing_final', 'admitted', 'revised'}
                     and sched.brief_view(sched._graph(self.store, task_id), key) == turn['brief_sha256']
@@ -1126,9 +1141,11 @@ class Controller:
         from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
-        if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
-            sched.auto_finalize_ready(self.store, task_id)
-        all_pending = sched.next_work(self.store, task_id)['to_finalize']
+        work = sched.next_work(self.store, task_id)
+        if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+                self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
+            work = sched.next_work(self.store, task_id)
+        all_pending = work['to_finalize']
         pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
         max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
         if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:

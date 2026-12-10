@@ -134,6 +134,80 @@ These are preparation and deployment instructions. Docker access, image setup, s
 
 ## Operations and measurement boundaries
 
+### Paired greedy verification on Spark
+
+Enable the benchmark with the `factory.activation-parity-prefix` extension in
+the sealed format-2 contract. Set `env_gate` to the candidate's 0/1 environment
+switch, `marker` to a literal log fragment emitted by the exercised path,
+`baseline_image_id` to the stock image's locally staged OCI config digest
+(`sha256:…`), and `pack_sha256` to the release pack identity. The release
+supplies the candidate OCI image and the pack. Give its declared baseline and
+candidate arms the same launch settings, with the gate set to `1` on the
+candidate. Bind the baseline arm to a `stock` subject whose `identity.id` is
+the stock image digest. Bind the candidate arm to the release's
+`container_image` subject. Use `-m {pack}/<entrypoint> -np 1` and a
+read-only `/pack` mount.
+The runner launches a third instance of the candidate image with the gate set
+to `0`.
+
+For variants that report aggregate engagement at shutdown, set
+`activity_counter` to the counter name on the marker line and add
+`--no-warmup` to both launches. The counter must increase after readiness.
+The attachment attributes this evidence to the isolated arm and its two
+requests.
+
+Declare two `llama-server` requests in order, each with an inline `prompt`,
+`temperature: 0`, an explicit `seed` and `n_predict` between 2 and 256. The
+second prompt must extend the first in both text and token IDs. The protocol
+uses one sequential run and starts timing after readiness. Name
+`candidate_activation`, `candidate_opt_out`, `greedy_token_parity` and
+`exact_prefix_reuse` in the task to surface them as report checks. The
+`client_ttft_ms` metric has separate values for the fresh and extended request
+IDs. Request `warm_decode_tok_s` on the extended request and
+`bit_exact_parity` for the greedy pair. The evidence attachment
+`activation-parity-prefix.json` binds the streams and token IDs to the release,
+pack, arms and request IDs. It records typed diagnostics for missing hooks,
+unsupported requests and admission mismatches. Each engine run has its own log.
+
+For Run 2 acceptance, set `promote_warmed_on_smoke_pass: true` in the paired
+extension and budget four GPU launches. A passing smoke run automatically
+relaunches the admitted candidate with startup warmup and a 4096-token context.
+It measures three shared-prefix pairs with slot caching enabled and at least
+128 tokens of generation budget per turn. The runner erases slot 0 before each
+pair and uses the native reuse counter to verify the fresh and reused requests.
+The sealed report includes `smoke` and `warmed_benchmark` sections with median
+client TTFT, decode rate, server prefill rate and container cgroup peak memory.
+The evidence attachment includes per-request samples and the effective launch.
+
+The stock arm keeps its sealed `--n-cpu-moe` value. The candidate arm can set
+its own value or omit the flag to use dynamic expert placement, and the opt-out
+arm uses the same candidate arguments. When `workload.argv` is present, it
+pins the stock arguments.
+
+### Paired native verification on x86-64 Linux
+
+Use the `x86-64-cpu` Lab profile with the command adapter
+`python -m deploy.lab_agent.spark_command_adapter {package} {output} {payloads}`.
+Keep the Scheduler, Manager, Agent and staged GGUF pack on the same machine.
+Compose the compiled candidate as `factory.lab-package/2` using the
+`llama-cpu-runtime` assembly recipe and the paired format-2 contract. The
+release carries the executable and its companion libraries in a sealed
+`linux/amd64` layer. The Agent verifies and extracts that runtime for local
+execution. The executables must support the host Linux ABI.
+
+Set `FACTORY_LAB_STOCK_BINARY` to the local stock executable and put
+`sha256:<stock-executable-digest>` in the paired contract's
+`baseline_image_id` field. Set `FACTORY_LAB_NATIVE_BINARY` to use a local
+candidate executable that matches the sealed executable SHA-256. The
+`native_x86_64` value of `FACTORY_LAB_EXECUTION_MODE` also selects this path.
+Use the admitted pack and omit container resource limits in the launch.
+
+The Agent starts each instance on its own ephemeral loopback port. With
+`promote_warmed_on_smoke_pass: true`, it uses the same smoke and warmed
+benchmark settings described above and reports native peak RSS from
+`/proc/<pid>/status` as `process_rss_hwm`. The Agent retains combined process
+logs and reaps each instance after its turn.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing

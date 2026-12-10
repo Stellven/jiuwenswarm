@@ -308,8 +308,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         if worktrees:
             source = task['source']
             owned = c.home / 'agent-workspace' / source['subpath']
-            checkout, failure = node_worktree(host, task_id, key, owned, source['pre_integration_commit'],
-                                              c.home / 'node-worktrees')
+            checkout, failure = node_worktree(host, task_id, key, owned, source['pre_integration_commit'])
             if failure:
                 merge_failed[key] = dict(graph_rev=sched.next_work(host, task_id)['graph_rev'], record=failure['obs_id'])
                 _event(c, task_id, event='merge.conflict', node=key, record=failure['obs_id'])
@@ -518,10 +517,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 latest = max(c._snapshot(task_id)['decisions'], key=lambda d: d['rev'])
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
-            if (task.get('constraints') or {}).get('auto_finalize', c.scheduler is None) and sched.auto_finalize_ready(
-                    host, task_id, busy=busy, stuck=stuck):
-                state['idle_turns'] = 0
             work = sched.next_work(host, task_id)
+            if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+                    host, task_id, busy=busy, stuck=stuck, work=work):
+                state['idle_turns'] = 0
+                work = sched.next_work(host, task_id)
             for item in work.get('to_finalize', []):
                 key = item['node_id']
                 if key not in busy and key not in stuck and ('finalize', key) not in inflight:
@@ -600,7 +600,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 await c.sleep(min(5, remaining['wall_clock_s']))
                 continue
             if any(a['state'] in ACTIVE for a in c._snapshot(task_id)['attempts']):
-                await c.sleep(min(15, remaining['wall_clock_s']))
+                await c.sleep(min(1, remaining['wall_clock_s']))
                 c._save(task_id, state)
                 continue
             if await c._wait_for_cc(task_id, state, remaining['wall_clock_s'], work):

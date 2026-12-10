@@ -53,7 +53,7 @@ to factory.lab_manager, lab_agent, and the verifier downstream of deliver.
 Reply with one JSON object (a factory.plan-ir/1) and nothing else."""
 
 RULES = """How to decide (Task-Driven Decoupled Planning):
-1. Do NOT invent or pre-pin raw CC IDs via hints: steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead). When selection.open_means is true (an improve/open-means contract with no fixed changed parts in scope.parts), pick 1-2 concrete optimization means from selection.cc_resolution.open_means_candidates (preferring top-scored candidates that fit the model/engine misfit) and put their chosen node_type (or unit) in steps[*].parts on integrate steps—NEVER select observability-only capsules or unrelated weight-format converters for an improve objective. When selection.no_code_change is true (scope.parts has no changed engine parts and selection.open_means is false), do NOT select or bind any source-changing builder/converter capsules (weights.*, observability.*, engine.build_*, etc.) and do NOT emit integrate/merge/tune steps; design a pure build-and-delivery DAG (inspect_engine -> build_candidate -> deliver) using factory.* helpers.
+1. Use optional steps[*].cc_hints to suggest installed IDs from the Full CC Library for Scheduler consideration. Hints do not pin releases or stand in for changed parts. Steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead). When selection.open_means is true (an improve/open-means contract with no fixed changed parts in scope.parts), pick 1-2 concrete optimization means that fit the model/engine misfit and put their recommended node_type, unit, or exact eligible CC ID in steps[*].parts on integrate steps—NEVER select observability-only capsules or unrelated weight-format converters for an improve objective. When selection.no_code_change is true (scope.parts has no changed engine parts and selection.open_means is false), do NOT select or bind any source-changing builder/converter capsules (weights.*, observability.*, engine.build_*, etc.) and do NOT emit integrate/merge/tune steps; design a pure build-and-delivery DAG (inspect_engine -> build_candidate -> deliver) using factory.* helpers.
 2. Capability gap escalation: if any REQUIRED changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: Optional missing CCs in selection.optional_missing_capabilities are already skipped by the host with a warning — NEVER emit missing_capabilities or dead steps for optional_missing_capabilities; keep planning around the resolved CC bindings. Likewise, when selection.missing_capabilities is empty and either every required changed part is already resolved in selection.cc_resolution.part_to_capsule OR selection.open_means is true with non-empty selection.cc_resolution.open_means_candidates, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
 3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every chosen/resolved part or unit whose bound capsule has a hardware risk in selection.risks (do NOT add preflight entries for unchosen open_means_candidates). When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
 4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units converge onto a shared downstream build or deliver sink (never pick an option absent from selection.merge_options); omit when 0 or 1 diff unit OR when separate candidate branches deliver independently to their own terminal deliver nodes without converging. Declare a single combine step (id="combine", kind="merge") depending on the converging integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
@@ -62,9 +62,9 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - Write each objective as one sentence of up to 300 characters. Put detailed acceptance conditions in criteria.
    - Use parts to connect each resolved part in selection.cc_resolution.resolved (or chosen open_means_candidates node_type/unit when selection.open_means is true) to its execution step.
    - kind must be one of inspect, investigate, integrate, merge, build, tune, deliver.
-   - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at building and delivery. NEVER emit measure, accept, report, or decide steps, and NEVER add any benchmarking, paired-trial, smoke-test, or acceptance verification step after build or deliver. Leave all runtime benchmarking, baseline calibration (N-baseline), and acceptance verification (O4-O10) to factory.lab_manager, lab_agent, and the verifier after deliver hands off lab_request and contract.json.
+   - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at delivery. When selection.delivery.mode is source_only, deliver the checked source for custody without building a candidate image or requiring a lab report. For built delivery, leave runtime benchmarking, baseline calibration, and acceptance verification to factory.lab_manager, lab_agent, and the verifier. NEVER emit measure, accept, report, or decide steps.
    - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
-     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node (Lab builds the candidate image).
+     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
      * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
      * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
      * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
@@ -161,7 +161,9 @@ def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=Non
         document, plan, derivation, cc_resolution = outputs
     except plan_compile.CompileError as exc:
         return 'ir', exc.problems, [], None, None
-    norm_ir = ir if 'selected_capsules' in ir else plan_ir.resolve_ir(ir, selection, catalog=catalog)[0]
+    norm_ir = ir
+    if compiler_source is None or 'selected_capsules' not in ir:
+        norm_ir, _, _ = plan_ir.resolve_ir(ir, selection, catalog=catalog)
     compiled = dict(
         node_contracts=document,
         plan=plan,
@@ -932,18 +934,18 @@ def _delivery_routes_from_compiled(norm_ir: dict, compiled: dict, task_input: di
             for nid in anc
             if (by_id.get(nid) or {}).get('kind') == 'integrate'
         ]
+        route_mode = dinfo['mode']
+        if not dinfo['declared'] and not dinfo['source_only'] and any(
+            any(o['name'] == port and o['kind'] == 'diff' for o in by_id.get(producer, {}).get('outputs', []))
+            for producer, _, port in (inp['from'].partition('.') for inp in dnode.get('inputs', []))
+        ):
+            route_mode = 'source_only'
         routes.append({
             'deliver_node_id': did,
             'candidate_id': str(dstep.get('candidate_id') or arm_id or dnode.get('branch') or did),
             'arm': arm_id or None,
             'branch': dnode.get('branch'),
-            'delivery_mode': 'source_only' if dinfo['source_only'] else ('source_only' if any(
-                '.' in str(i.get('from', '')) and any(
-                    o['name'] == i['from'].partition('.')[2] and o['kind'] == 'diff'
-                    for o in (by_id.get(i['from'].partition('.')[0]) or {}).get('outputs', [])
-                )
-                for i in dnode.get('inputs', [])
-            ) else 'built'),
+            'delivery_mode': route_mode,
             'pack_id': pack_id or None,
             'pack_recipe': (pack_obj or {}).get('recipe') or pinfo['quant'] or None,
             'pack_manifest_sha256': (pack_obj or {}).get('manifest_sha256') or pinfo['manifest_sha256'],

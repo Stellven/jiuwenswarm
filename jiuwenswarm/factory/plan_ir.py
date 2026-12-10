@@ -23,6 +23,8 @@ Schema example (decoupled mode):
   ]
 }
 ```
+Steps may include ``cc_hints``, a list of installed CC IDs the Scheduler
+can consider. Hints do not resolve scope parts or create output obligations.
 Explicit ``selected_capsules`` and ``steps[*].capsules`` remain supported for
 deterministic benchmarks and replay compatibility.
 """
@@ -47,12 +49,14 @@ STEP_KINDS = {
     'inspect', 'investigate', 'integrate', 'merge', 'build', 'tune', 'deliver',
 }
 STEP_FIELDS = {
-    'id', 'kind', 'objective', 'depends_on', 'capsules',
+    'id', 'kind', 'objective', 'depends_on', 'capsules', 'cc_hints',
     'parts', 'needs', 'feature', 'branch', 'arm', 'pack', 'candidate_id',
     'limits', 'criteria', 'outputs', 'workspace',
 }
 ROUTE_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$')
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
+SOURCE_WORKBENCH = 'factory.source_workbench'
+SOURCE_WORKBENCH_CHECK = 'verify_change'
 PURE_BUILD_ALLOWED_CCS = frozenset({
     'factory.builder',
     'factory.lab_manager',
@@ -144,7 +148,7 @@ def _match_open_means_part(
     open_means_cands: list[dict],
     by_cap: dict[str, dict],
 ) -> str | None:
-    """Resolve one open-means step part/node_type/unit/capsule to a ranked open-means candidate."""
+    """Resolve an exact eligible CC ID or a semantic hint ranked for open means."""
     from .plan_select import _PART_DOMAIN_SYNONYMS
 
     skind = str(step.get('kind') or '')
@@ -162,13 +166,17 @@ def _match_open_means_part(
             return False
         return True
 
+    if _eligible({'capsule': part_clean}):
+        return part_clean
+    if '.' in part_clean:
+        return None  # An explicit CC ID must match exactly.
     pool = [oc for oc in open_means_cands if isinstance(oc, dict) and _eligible(oc)]
     if not pool:
         return None
 
-    # 1. Exact capsule or unit match
+    # 1. Exact unit match
     for oc in pool:
-        if part_clean == oc.get('capsule') or part_low == str(oc.get('unit') or '').lower():
+        if part_low == str(oc.get('unit') or '').lower():
             return oc['capsule']
 
     raw_needs = step.get('needs') if isinstance(step.get('needs'), list) else []
@@ -406,7 +414,15 @@ def resolve_ir(ir, selection, catalog=None):
                 if skind == 'build' and primaries and 'engine.precision_lab' in catalog_capsules:
                     helpers = ['engine.precision_lab']
                 bound = list(dict.fromkeys([*primaries, *helpers]))
-                step['capsules'] = bound
+            if skind == 'integrate' and step.get('workspace', 'write') == 'write':
+                workbench = catalog_capsules.get(SOURCE_WORKBENCH) or {}
+                if SOURCE_WORKBENCH_CHECK not in (workbench.get('checker') or []):
+                    problems.append(f'steps/{sid}: writable integration requires a usable '
+                                    f'{SOURCE_WORKBENCH}.{SOURCE_WORKBENCH_CHECK} checker')
+                elif SOURCE_WORKBENCH not in bound:
+                    bound.append(SOURCE_WORKBENCH)
+                    helpers.append(SOURCE_WORKBENCH)
+            step['capsules'] = bound
 
             if skind in {'integrate', 'build'} or (skind in {'inspect', 'investigate'} and (step.get('parts') or step.get('needs') or step.get('feature'))):
                 for cid in primaries:
@@ -630,14 +646,16 @@ def _validate_steps(steps_raw, catalog_capsules, selected, found, *, require_cap
         deps = step.get('depends_on')
         if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
             found.append(f'steps/{sid}/depends_on: must be a list of step ids')
-        if 'capsules' in step or require_capsules:
-            caps = step.get('capsules')
+        for field in ('capsules', 'cc_hints'):
+            if field not in step and (field != 'capsules' or not require_capsules):
+                continue
+            caps = step.get(field)
             if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
-                found.append(f'steps/{sid}/capsules: must be a list of CC Library capsule ids')
+                found.append(f'steps/{sid}/{field}: must be a list of CC Library capsule ids')
             else:
                 for cid in caps:
                     if cid not in catalog_capsules:
-                        found.append(f'steps/{sid}/capsules: unknown CC Library capsule {cid!r}')
+                        found.append(f'steps/{sid}/{field}: unknown CC Library capsule {cid!r}')
         if 'parts' in step:
             pts = step['parts']
             if not isinstance(pts, list) or not all(isinstance(p, str) and p.strip() for p in pts):
@@ -957,23 +975,23 @@ def problems(ir, selection, catalog=None):
                 found.append(
                     f'steps: contract delivery requires {min_d}..{max_d} terminal deliver step(s), got {len(deliver_steps)}'
                 )
-            if delivery.get('mode') == 'source_only':
-                for step in steps_raw:
-                    if not isinstance(step, dict) or step.get('kind') != 'build':
-                        continue
-                    scaps = step.get('capsules') or []
-                    is_tool_compiler = any(
-                        cid in catalog_capsules
-                        and not catalog_capsules[cid].get('builder')
-                        and catalog_capsules[cid].get('realizable')
-                        for cid in scaps
-                        if isinstance(cid, str)
+        if delivery.get('mode') == 'source_only':
+            for step in steps_raw:
+                if not isinstance(step, dict) or step.get('kind') != 'build':
+                    continue
+                scaps = step.get('capsules') or []
+                is_tool_compiler = any(
+                    cid in catalog_capsules
+                    and not catalog_capsules[cid].get('builder')
+                    and catalog_capsules[cid].get('realizable')
+                    for cid in scaps
+                    if isinstance(cid, str)
+                )
+                if not is_tool_compiler:
+                    found.append(
+                        f'steps/{step.get("id", "?")}: build step is disallowed when delivery.mode is source_only '
+                        f'(deliver source directly for custody)'
                     )
-                    if not is_tool_compiler:
-                        found.append(
-                            f'steps/{step.get("id", "?")}: build step is disallowed when delivery.mode is source_only '
-                            f'(deliver source diff directly; Lab owns image compilation)'
-                        )
 
         seen_deliver_arms: set[str] = set()
         seen_deliver_packs: set[str] = set()

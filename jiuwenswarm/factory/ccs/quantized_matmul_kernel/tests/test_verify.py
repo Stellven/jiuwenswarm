@@ -20,6 +20,7 @@ PREFIX = "quantized_matmul_kernel"
 NEW_FILE = "ggml/src/ggml-cuda/qmm-switch.cuh"
 EXISTING = "ggml/src/ggml-cuda/mmvq.cu"
 PROTECTED = "ggml/src/ggml-cuda/vecdotq.cuh"
+ARM_KERNEL = "ggml/src/ggml-cpu/arch/arm/quants.c"
 GOOD_GATE = 'gate != nullptr && std::strcmp(gate, "1") == 0'
 
 
@@ -156,11 +157,63 @@ class VerifyTest(unittest.TestCase):
         self.assert_status(output, "git_apply_check", "pass")
         self.assert_status(output, "new_files_syntax", "skipped")
 
+    def test_arm_offload_scope_and_c_gate(self):
+        path = self.checkout / ARM_KERNEL
+        path.parent.mkdir(parents=True)
+        path.write_text("int stock_arm_kernel;\n")
+        self.git("add", ARM_KERNEL)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "ARM base")
+        path.write_text(
+            'void init_arm_kernel(void) {\n'
+            '    const char *gate = getenv("LLAMA_QMM_SWITCH");\n'
+            '    const bool enabled = gate != NULL && strcmp(gate, "1") == 0;\n'
+            '    if (!gate) return;\n'
+            '    if (!enabled) {\n'
+            '        GGML_LOG_INFO("quantized_matmul_kernel: inactive (fixture)");\n'
+            '        return;\n'
+            '    }\n'
+            '    GGML_LOG_INFO("quantized_matmul_kernel: active");\n'
+            '    GGML_LOG_INFO("quantized_matmul_kernel: stats calls=1 vector_path=1 tile_path=0 fallback_path=0 switch_changed=0");\n'
+            '}\n'
+        )
+        output = verify(self.inputs(target="arm64_cpu"))
+        self.assertTrue(output["done"], output)
+        self.assert_status(output, "arm_kernel_path", "pass")
+        self.assert_status(output, "gate_unset_silence", "pass")
+        self.assert_status(verify(self.inputs()), "allowed_paths", "fail")
+
     def test_commented_marker_is_missing(self):
         output = verify(self.inputs("commented-marker.diff"))
         self.assertFalse(output["done"])
         self.assert_status(output, "activation_markers", "fail")
         self.assertIn(f"{PREFIX}: inactive (", self.get_check(output, "activation_markers")["detail"])
+
+    def test_x86_dot_product_scope_and_activation_marker(self):
+        name = "ggml/src/ggml-cpu/arch/x86/quants.c"
+        source = self.checkout / name
+        source.parent.mkdir(parents=True)
+        source.write_text("int stock_x86_kernel;\n")
+        self.git("add", name)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "x86 base")
+        marker = "quantized_matmul_kernel: x86 dot active"
+        source.write_text(
+            'void dispatch(void) {\n'
+            '    const char *gate = getenv("LLAMA_QMM_SWITCH");\n'
+            '    if (gate) {\n'
+            f'        GGML_LOG("{marker}");\n'
+            '    }\n'
+            '}\n'
+        )
+        inputs = self.inputs(target="x86_64_cpu", markers=[marker])
+        output = verify(inputs)
+        self.assertTrue(output["done"], output)
+        self.assert_status(output, "x86_kernel_path", "pass")
+        self.assert_status(output, "native_gate_behavior", "info")
+        self.assertFalse(verify(self.inputs())["done"])
+        (self.checkout / PROTECTED).write_text("int touched_protected;\n")
+        self.assert_status(verify(inputs), "protected_paths", "fail")
         self.assert_status(output, "git_apply_check", "pass")
 
     def test_missing_marker_and_stats_field(self):

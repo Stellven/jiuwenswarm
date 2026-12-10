@@ -16,6 +16,7 @@ from . import plan_checks
 from . import plan_ir
 from . import requirements as req
 from . import tla_graph
+from .node_contract import default_node_review
 from .plan_select import interference, merge_options, unit_components
 
 PLANNER = 'factory.ai_planner'
@@ -415,6 +416,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
     raw_steps = _expand_merge_steps(list(norm_ir['steps']), norm_ir, units, cap_to_unit, catalog=catalog)
     ordered_steps, eff_deps = _toposort_with_priority(raw_steps, list(norm_ir.get('priority') or []), cap_to_unit, capsules)
+    cc_hints = {step['id']: step.get('cc_hints', []) for step in ordered_steps}
 
     risks = {r['capsule']: r['detail'] for r in selection['risks']}
     preflight = {p['unit']: p for p in norm_ir.get('preflight', []) if p['add']}
@@ -652,6 +654,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
         helpful = list(dict.fromkeys(c for c in helpful if c in capsules))
         eligible = [c for c in helpful if capsules[c]['checker'] is not None][:24]
+        helpful = list(dict.fromkeys([*cc_hints.get(key, []), *helpful]))
         if not eligible and (capsules.get('factory.source_workbench') or {}).get('checker') is not None:
             eligible = ['factory.source_workbench']
         ccs = {}
@@ -682,7 +685,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 ws_override=ws_override,
             ),
             work=dict(helpful_ccs=helpful[:12], eligible_ccs=eligible),
-            ccs=list(ccs.values()), verifier=dict(review=True), hands_to='',
+            ccs=list(ccs.values()), verifier=dict(review=default_node_review(kind, outputs, evidence)), hands_to='',
             slots=[dict(id='bind', at='ccs', kind='ccs',
                         **{'from': 'Choose from work.eligible_ccs using the catalog and prior node evidence.'})],
             briefing=dict(summary=_clip(objective)[:300]),
@@ -1278,6 +1281,18 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                          criteria=[_clip(step['objective'])])
                     for o in (raw_outs or [{}])
                 ]
+            if (ws_ovr or WORKSPACE[skind]) == 'write':
+                diff_outputs = [out for out in outputs if out['kind'] == 'diff']
+                if not diff_outputs:
+                    # The workbench attests a diff. Other requested outputs keep their own checks.
+                    name = _unique_in_name('change', {out['name'] for out in outputs}, sid)
+                    diff_outputs = [dict(name=name, kind='diff', criteria=[_clip(step['objective'])])]
+                    outputs.extend(diff_outputs)
+                checks.extend(
+                    dict(output=out['name'], tool=f'{plan_ir.SOURCE_WORKBENCH}.{plan_ir.SOURCE_WORKBENCH_CHECK}',
+                         stage='native CC execution')
+                    for out in diff_outputs
+                )
             diff_units_covered[sid] = sorted(set(covered))
             entry = node(
                 sid, 'integrate', 'integrate', step['objective'], preds, inputs, outputs, checks,
@@ -1691,12 +1706,13 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             if deliver_mode == 'source_diff_direct':
                 pack_id_note = f' pack={pinfo["pack_id"]}' if pinfo['pack_id'] else ''
                 pack_note = f' plus weight-pack ref(s) [{", ".join(pack_refs)}]' if pack_refs else ''
+                lab_action = 'Lab records local source custody.' if dinfo['source_only'] else 'Lab builds the candidate image.'
                 deliver_priority = [
                     _clip(step['objective']),
                     (
                         f'Delivers source diff ({src_node}.{src_port}) against pinned base {base_repo}@{full_rev}'
                         f'{pack_id_note}{pack_note} on {target_profile} across arms [{", ".join(arm_names)}]{arm_clause}; '
-                        f'Lab builds the candidate image.'
+                        f'{lab_action}'
                     ),
                 ]
             elif deliver_mode == 'pack_route_direct':

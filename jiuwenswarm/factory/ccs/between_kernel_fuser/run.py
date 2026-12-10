@@ -1,78 +1,83 @@
 #!/usr/bin/env python3
-"""Native CC runner for backend.build_between_kernel_fuser (uSmith-inspired GB10 optimization CC)."""
+"""Native CC runner for selective Spark and Granite graph fusion."""
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[4]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jiuwenswarm.factory.cc_mimo_tools import dispatch_actor_tool, local_patch_check
+from jiuwenswarm.factory.cc_mimo_tools import (
+    _strip_c_comments_and_strings, added_c_source, check_opt_in_source, dispatch_actor_tool, local_patch_check,
+    snapshot_diff,
+)
 
-DOMAIN_HOOK_PATTERNS = ['ggml_cuda_op_rms_norm', 'ggml_cuda_op_rope', 'ggml_cuda_op_silu', 'ggml_cuda_op_mul_mat_id', 'ggml_cuda_op_argsort', 'build_moe_ffn']
+DOMAIN_HOOK_PATTERNS = (
+    'ggml_cuda_can_fuse',
+    'GGML_OP_RMS_NORM',
+    'GGML_OP_ROPE',
+    'GGML_OP_GLU',
+    'ggml_cuda_op_swiglu',
+    'build_moe_ffn',
+    'build_layer_ffn',
+    'LLAMA_GRANITE_MOE_SHEXP',
+    'LLAMA_GRANITE_RES_SCALE',
+    'cudaTriggerProgrammaticLaunchCompletion',
+    'cudaGridDependencySynchronize',
+)
 ENV_GATE = 'LLAMA_KERNEL_FUSE'
 MARKER_PREFIX = 'between_kernel_fuser'
 
 
-def _added_code(checkout: str, base_commit: str | None) -> tuple[str, list[str]]:
-    args = ['git', '--no-optional-locks', '-C', checkout, 'diff', '--unified=0']
-    if base_commit:
-        args.append(base_commit)
-    diff = subprocess.run(args, capture_output=True, text=True, check=False).stdout
-    added_lines = []
-    files = []
-    for line in diff.splitlines():
-        if line.startswith('+++ b/'):
-            files.append(line[6:].strip())
-        elif line.startswith('+') and not line.startswith('+++'):
-            added_lines.append(line[1:])
-    return '\n'.join(added_lines), files
-
-
 def verify(inputs: dict) -> dict:
-    checkout = str(inputs['checkout'])
-    base_commit = inputs.get('base_commit')
-    patch = local_patch_check(checkout, base_commit=base_commit)
+    checkout = inputs['checkout']
+    patch = local_patch_check(checkout, base_commit=inputs.get('base_commit'))
     checks = [
         dict(name='local_patch_check', status='pass' if patch['passed'] else 'fail',
-             detail=dict(paths=patch['paths'], issues=patch['issues'], warnings=patch['warnings'])),
+             detail=dict(paths=patch['paths'][:12], issues=patch['issues'][:4], warnings=patch['warnings'][:4])),
     ]
-    added, files = _added_code(checkout, base_commit)
-    if not files:
-        checks.append(dict(name='non_empty_diff', status='fail', detail='No modified source files found'))
+    if not patch['passed']:
+        return dict(done=False, checks=checks)
+    try:
+        candidate = snapshot_diff(checkout, base=patch['base_commit'])
+        if sha256(candidate).hexdigest() != patch['diff_sha256']:
+            raise ValueError('Checkout changed during verification')
+    except (OSError, ValueError) as exc:
+        checks.append(dict(name='candidate_diff', status='fail', detail=str(exc)))
         return dict(done=False, checks=checks)
 
-    has_gate = ENV_GATE in added
-    checks.append(dict(
-        name='opt_in_env_gate',
-        status='pass' if has_gate else 'fail',
-        detail=f'Required opt-in gate {ENV_GATE} ' + ('found' if has_gate else 'missing in added lines'),
-    ))
+    added = added_c_source(candidate)
+    checks.extend(check_opt_in_source(added, ENV_GATE, MARKER_PREFIX))
+    code = _strip_c_comments_and_strings(added)
+    fusion_patterns = re.findall(r'\bggml_cuda_can_fuse\s*\([^;{}]*\{([^{}]*)\}', code)
+    expert_ops = [re.findall(r'\bGGML_OP_MUL_MAT_ID\b', pattern) for pattern in fusion_patterns]
+    mixed_pattern = any(experts and re.search(r'\bGGML_OP_FLASH_ATTN(?:_EXT)?\b', pattern)
+                        for experts, pattern in zip(expert_ops, fusion_patterns))
+    multi_projection = any(len(experts) >= 3 for experts in expert_ops)
+    touched = {Path(path).stem.lower() for path in patch['paths']}
+    attention = sorted(name for name in touched if re.match(r'(?:fattn|flash[_-]?attn)', name))
+    expert = sorted(name for name in touched if re.match(r'(?:mmvq|mmq|mmid|mmvf|mmf)(?:$|[-_])', name))
+    checks.extend([
+        dict(name='anti_megakernel_guard', status='fail' if attention or mixed_pattern else 'pass',
+             detail=dict(attention_kernel_edits=attention, mixed_attention_expert_pattern=mixed_pattern)),
+        dict(name='anti_persistent_expert_gemm_guard', status='fail' if expert or multi_projection else 'pass',
+             detail=dict(expert_kernel_edits=expert, three_or_more_expert_matmuls=multi_projection)),
+    ])
+    pdl_calls = ('cudaTriggerProgrammaticLaunchCompletion', 'cudaGridDependencySynchronize')
+    pdl_launch = ('cudaLaunchAttributeProgrammaticStreamSerialization', 'cudaGraphDependencyTypeProgrammatic')
+    pdl_sites = [symbol for symbol in (*pdl_calls, *pdl_launch) if re.search(rf'\b{symbol}\b', code)]
+    if pdl_sites:
+        paired = all(symbol in pdl_sites for symbol in pdl_calls) and any(symbol in pdl_sites for symbol in pdl_launch)
+        checks.append(dict(name='pdl_launch_contract', status='pass' if paired else 'fail',
+                           detail={'found': pdl_sites, 'required_calls': list(pdl_calls),
+                                   'required_one_of': list(pdl_launch)}))
 
-    marker_re = re.compile(rf'(?:LLAMA_LOG_INFO|GGML_LOG_INFO|LOG_INF)\s*\([^;]*{re.escape(MARKER_PREFIX)}:\s*active')
-    has_marker = bool(marker_re.search(added))
-    checks.append(dict(
-        name='activation_marker_lv3',
-        status='pass' if has_marker else 'fail',
-        detail=f'Required -lv 3 marker "{MARKER_PREFIX}: active" ' + ('found' if has_marker else 'missing'),
-    ))
-
-    touches_attn = any('fattn' in f.lower() or 'flash_attn' in f.lower() for f in files)
-    touches_moe = any('mmvq' in f.lower() or 'mmq' in f.lower() or 'mmid' in f.lower() for f in files)
-    megakernel_risk = touches_attn and touches_moe
-    checks.append(dict(
-        name='anti_megakernel_guard',
-        status='fail' if megakernel_risk else 'pass',
-        detail='Diff touches both FlashAttention and MoE matmul kernels (uSmith +244us megakernel regression risk)' if megakernel_risk else 'Selective fusion scope OK (no Attention+MoE megakernel)',
-    ))
-
-    done = all(c['status'] == 'pass' for c in checks)
-    return dict(done=done, checks=checks)
+    return dict(done=all(check['status'] != 'fail' for check in checks), checks=checks)
 
 
 def main() -> None:
@@ -80,17 +85,18 @@ def main() -> None:
     cap = packet.get('capability')
     inputs = packet.get('inputs') or {}
     if cap in {'locate_hooks', 'local_patch_check'}:
-        reply = dispatch_actor_tool(
-            packet,
-            default_patterns=DOMAIN_HOOK_PATTERNS,
-        )
+        reply = dispatch_actor_tool(cap, inputs, domain_patterns=DOMAIN_HOOK_PATTERNS)
         print(json.dumps(reply))
         return
     if cap == 'verify':
-        out = verify(inputs)
-        print(json.dumps(dict(state='succeeded' if out['done'] else 'failed', outputs=out)))
-        return
-    print(json.dumps(dict(state='failed', error=f'Unknown capability: {cap}')))
+        try:
+            print(json.dumps(dict(outcome='ok', outputs=verify(inputs))))
+            return
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            error = dict(code='INVALID_INPUT', message=str(exc))
+    else:
+        error = dict(code='INVALID_INPUT', message=f'Unknown capability: {cap}')
+    print(json.dumps(dict(outcome='error', error=error)))
 
 
 if __name__ == '__main__':

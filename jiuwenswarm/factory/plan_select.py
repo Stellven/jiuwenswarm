@@ -1,4 +1,4 @@
-"""What the planner may choose from for a single TaskInput: eligible capsules, features,
+"""Ranked recommendations for a single TaskInput: eligible capsules, features,
 interference, hardware risks, and merge options.
 
 Everything here is computed deterministically by the host from the TaskInput and the
@@ -46,7 +46,7 @@ _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
     'memory-planning': {'workspace', 'allocator', 'workspace_allocator'},
     'draft-proposal': {'speculative', 'decoder', 'speculative_decoder'},
     'draft-verification': {'speculative', 'decoder', 'speculative_decoder'},
-    'layer-compute': {'matmul', 'kernel', 'repack', 'quantized_matmul_kernel', 'cpu_weight_repack'},
+    'layer-compute': {'matmul', 'kernel', 'repack', 'quantized_matmul_kernel', 'cpu_weight_repack', 'rust_custom_engine_workbench', 'between_kernel_fuser', 'rust', 'mamba2'},
     'cuda-decode': {'quantized', 'matmul', 'kernel', 'quantized_matmul_kernel', 'iq2_xs', 'cuda'},
 }
 
@@ -778,7 +778,7 @@ def _policy_contradictions(task_input: dict, allowed: set[str], changed_parts: l
 
 
 def context(task_input, catalog=None):
-    """Everything the planner may choose from for one TaskInput, selected strictly from the task."""
+    """Task-derived matching and ranking. Advisory CC hints use the full installed catalog."""
     catalog = catalog or plan_catalog.load()
     engine = req.engine_info(task_input)
     model = req.model_info(task_input)

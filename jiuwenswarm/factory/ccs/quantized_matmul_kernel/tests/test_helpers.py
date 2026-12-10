@@ -88,6 +88,11 @@ class HelpersTest(unittest.TestCase):
         failing = ss.compare({"a": [1.0, 2.0], "b": [1.0]}, {"a": [1.0, 2.1]})
         self.assertEqual(set(failing), {"a", "b"})
         self.assertEqual(failing["b"], "missing")
+        self.assertEqual(ss.compare({"a": [1.0]}, {"a": [1.0], "extra": [0.0]}), {"extra": "unexpected"})
+        self.assertIn("finite", ss.compare({"a": [1.0]}, {"a": [float("nan")]})["a"])
+        self.assertIn("length", ss.compare({"a": [1.0]}, {"a": [1.0, 0.0]})["a"])
+        with self.assertRaises(ValueError):
+            ss.compare({}, {})
 
     def test_domain_cli_compare_exit_status(self):
         ref, good, bad = (self.scratch / n for n in ("ref.json", "good.json", "bad.json"))

@@ -1632,6 +1632,29 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert rt_receipt["report_sha256"] == col["report_sha256"]
         assert rt_receipt["valid"] is True
 
+        from jiuwenswarm.factory import final_binding, lab_compiled_delivery
+
+        task_id, node_id = pkg_a["origin"]["task_id"], pkg_a["origin"]["node_id"]
+        binding = dict(node_id=node_id, digest="dispatch", final_digest="final")
+        monkeypatch.setattr(final_binding, "frozen_binding", lambda *_: binding)
+        monkeypatch.setattr(final_binding, "require_binding_current", lambda *_: None)
+        custody = dict(kind="lab_compiled_custody", obs_id=req_id + ":request",
+                       values=dict(request_id=req_id, delivery=dict(node_id=node_id, dispatch="dispatch",
+                                                                   final_digest="final", custody=True)),
+                       source_artifacts=["lab-package:" + pkg_a["package_id"]])
+        with Store(restarted_mgr.factory_home) as store:
+            task = store.get_task(task_id)
+            node = {"node_id": node_id}
+            report_id = agent_req_id + ":report"
+            checked = lab_compiled_delivery.checked_report(store, task, node, custody, pkg_a, report_id)
+            assert checked["agent_request_id"] == agent_req_id
+            assert checked["evidence_ids"] == [report_id]
+            assert checked["release_digest"] == rt_receipt["release_digest"]
+            assert checked["report_sha256"] == col["report_sha256"]
+            other_custody = dict(custody, obs_id="other:request", values=dict(custody["values"], request_id="other"))
+            with pytest.raises(ValueError, match="current request and engine"):
+                lab_compiled_delivery.checked_report(store, task, node, other_custody, pkg_a, report_id)
+
         repeat_status, repeat = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
         assert repeat_status == 200 and repeat["agent_request_id"] == agent_req_id
         missing.rename(saved)

@@ -1,6 +1,6 @@
 cc: '2'
 id: backend.build_quantized_matmul_kernel
-version: 1.0.9
+version: 1.1.0
 materials:
   guide:
     path: GUIDE.md
@@ -59,6 +59,10 @@ capabilities:
       capsule-specific invariants and syntax of supported new units. Return staged
       findings.
     takes:
+      target:
+        kind: text
+        optional: true
+        description: cuda (default), arm64_cpu for Grace CPU offload, or x86_64_cpu for the native x86 dot-product path.
       activation_policy:
         kind: text
         optional: true

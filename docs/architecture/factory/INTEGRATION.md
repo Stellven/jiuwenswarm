@@ -104,6 +104,14 @@ A pasted four-file bundle is re-proven for rehearsal. A bare graph needs the
 companion contract, plan, and task files.
 
 Planner selection and capability requests inform the preliminary contracts.
+Plan IR steps can use `cc_hints` to suggest installed capsules. The compiler
+carries these into the node's advisory `work.helpful_ccs`. After dispatch,
+`scheduler.admit_extra_capsules` can add actor capabilities from installed
+capsules within the task grants and node authority ceiling. The store records
+the reason, pinned release and permitted capabilities for the current dispatch.
+The next actor session receives the supplemental kit. Output responsibility
+and acceptance still follow the dispatched final contract.
+
 The scheduler resolves the eligible releases when it admits a final and pins
 their content at dispatch. The capsule checkers and independent node verifier
 decide acceptance from execution evidence. Scheduler capsule recovery uses a

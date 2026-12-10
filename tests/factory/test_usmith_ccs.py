@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from jiuwenswarm.ccv2.ccv2 import Host
+
 from jiuwenswarm.factory import cc_roster, scheduler
 
 CCS_ROOT = Path(__file__).resolve().parents[2] / 'jiuwenswarm' / 'factory' / 'ccs'
@@ -34,84 +36,111 @@ def _invoke(folder: str, capability: str, inputs: dict) -> dict:
     return json.loads(proc.stdout)
 
 
-def test_all_four_usmith_ccs_registered_in_catalog_and_mimo_spark_roster():
+def test_usmith_and_new_specialists_registered_in_catalog_and_mimo_spark_roster():
     known = scheduler.catalog()
     expected = (
         'backend.build_cuda_graph_pipeline',
         'backend.build_between_kernel_fuser',
         'engine.build_speculative_verify',
         'eval.profile_critical_path',
+        'engine.rust_custom_engine_workbench',
+        'backend.cross_gpu_lamport_p2p',
     )
     for cc_id in expected:
         assert cc_id in known, f'{cc_id} missing from scheduler.catalog()'
         assert cc_roster.is_default_allowed(cc_id, profile='mimo_spark'), f'{cc_id} pruned by mimo_spark roster'
+    active = scheduler.catalog(profile='mimo_spark')
+    assert all(cc_id in active for cc_id in expected)
 
 
-def test_cuda_graph_pipeline_cc_verify_and_device_sync_guard(tmp_path):
+def test_cuda_graph_pipeline_cc_verify_and_replay_guards(tmp_path, monkeypatch):
     repo = tmp_path / 'llama'
-    (repo / 'ggml/src/ggml-cuda').mkdir(parents=True)
-    _git(repo, 'init', '-q')
     target = repo / 'ggml/src/ggml-cuda/ggml-cuda.cu'
+    target.parent.mkdir(parents=True)
+    _git(repo, 'init', '-q')
     target.write_text('void ggml_backend_cuda_graph_compute() {}\n', encoding='utf-8')
     _git(repo, 'add', '.')
     _git(repo, 'commit', '-qm', 'base')
-    base = _git(repo, 'rev-parse', 'HEAD')
+    inputs = dict(checkout=str(repo), base_commit=_git(repo, 'rev-parse', 'HEAD'))
 
-    # Clean gated patch passes
-    target.write_text(
+    candidate = (
         'void ggml_backend_cuda_graph_compute() {\n'
-        '    if (getenv("LLAMA_CUDA_GRAPH_PIPELINE")) {\n'
+        '    static const char *gate = getenv("LLAMA_CUDA_GRAPH_PIPELINE");\n'
+        '    if (gate && strcmp(gate, "1") == 0) {\n'
+        '        // cudaStreamSynchronize(stream);\n'
         '        GGML_LOG_INFO("cuda_graph_pipeline: active\\n");\n'
         '    }\n'
-        '}\n',
-        encoding='utf-8',
+        '}\n'
     )
-    ok = _invoke('cuda_graph_pipeline', 'verify', dict(checkout=str(repo), base_commit=base))
-    assert ok['state'] == 'succeeded' and ok['outputs']['done'] is True, ok
+    target.write_text(candidate, encoding='utf-8')
 
-    # Blocking cudaDeviceSynchronize() is rejected
-    target.write_text(
-        'void ggml_backend_cuda_graph_compute() {\n'
-        '    if (getenv("LLAMA_CUDA_GRAPH_PIPELINE")) {\n'
-        '        GGML_LOG_INFO("cuda_graph_pipeline: active\\n");\n'
-        '        cudaDeviceSynchronize();\n'
-        '    }\n'
-        '}\n',
-        encoding='utf-8',
-    )
-    bad = _invoke('cuda_graph_pipeline', 'verify', dict(checkout=str(repo), base_commit=base))
-    assert bad['state'] == 'failed' and bad['outputs']['done'] is False
-    assert any(c['name'] == 'no_blocking_device_sync' and c['status'] == 'fail' for c in bad['outputs']['checks'])
+    monkeypatch.setenv('PYTHONPATH', str(CCS_ROOT.parents[2]))
+    host = Host(tmp_path / 'host', session_grants=['workspace.read', 'process.exec'])
+    capsule = CCS_ROOT / 'cuda_graph_pipeline'
+    for capability in ('locate_hooks', 'local_patch_check', 'verify'):
+        args = dict(checkout=str(repo)) if capability == 'locate_hooks' else inputs
+        receipt = host.run(capsule, capability, args)
+        assert receipt['state'] == 'succeeded', receipt
+    assert receipt['outputs']['done']
+    assert receipt['outputs']['checks'][-1]['status'] == 'skipped'
+
+    for replays, syncs, expected in ((0, 0, False), (3, 1, False), (3, 0, True)):
+        evidence = dict(graph_replays=replays, decode_host_syncs=syncs)
+        reply = _invoke('cuda_graph_pipeline', 'verify', dict(inputs, replay_evidence=evidence))
+        assert reply['outputs']['done'] is expected, reply
+
+    for api, check in (
+        ('cudaDeviceSynchronize()', 'no_blocking_device_sync'),
+        ('cudaStreamSynchronize(stream)', 'no_new_stream_sync'),
+    ):
+        target.write_text(candidate.replace('// cudaStreamSynchronize(stream)', api), encoding='utf-8')
+        bad = _invoke('cuda_graph_pipeline', 'verify', inputs)['outputs']
+        assert not bad['done']
+        assert any(c['name'] == check and c['status'] == 'fail' for c in bad['checks'])
 
 
-def test_between_kernel_fuser_cc_anti_megakernel_guard(tmp_path):
+def test_between_kernel_fuser_cc_negative_result_guards(tmp_path):
     repo = tmp_path / 'llama'
-    (repo / 'ggml/src/ggml-cuda').mkdir(parents=True)
+    cuda = repo / 'ggml/src/ggml-cuda'
+    cuda.mkdir(parents=True)
     _git(repo, 'init', '-q')
-    norm = repo / 'ggml/src/ggml-cuda/norm.cu'
-    fattn = repo / 'ggml/src/ggml-cuda/fattn.cu'
-    mmvq = repo / 'ggml/src/ggml-cuda/mmvq.cu'
-    for f in (norm, fattn, mmvq):
-        f.write_text('// base\n', encoding='utf-8')
+    norm = cuda / 'norm.cu'
+    norm.write_text('// base\n', encoding='utf-8')
     _git(repo, 'add', '.')
     _git(repo, 'commit', '-qm', 'base')
-    base = _git(repo, 'rev-parse', 'HEAD')
-
-    # Selective norm fusion passes
-    norm.write_text(
-        '// fused rms+rope\n'
-        'void fuse() { if (getenv("LLAMA_KERNEL_FUSE")) { GGML_LOG_INFO("between_kernel_fuser: active\\n"); } }\n',
-        encoding='utf-8',
+    inputs = dict(checkout=str(repo), base_commit=_git(repo, 'rev-parse', 'HEAD'))
+    candidate = (
+        'void fuse() {\n'
+        '    static const char *gate = getenv("LLAMA_KERNEL_FUSE");\n'
+        '    if (gate && strcmp(gate, "1") == 0) {\n'
+        '        GGML_LOG_INFO("between_kernel_fuser: active\\n");\n'
+        '    }\n'
+        '}\n'
     )
-    ok = _invoke('between_kernel_fuser', 'verify', dict(checkout=str(repo), base_commit=base))
-    assert ok['state'] == 'succeeded' and ok['outputs']['done'] is True, ok
+    norm.write_text(candidate, encoding='utf-8')
+    assert _invoke('between_kernel_fuser', 'verify', inputs)['outputs']['done']
 
-    # Touching both fattn.cu and mmvq.cu triggers anti-megakernel guard
-    fattn.write_text('// attn megakernel\n', encoding='utf-8')
-    mmvq.write_text('// moe megakernel\n', encoding='utf-8')
-    bad = _invoke('between_kernel_fuser', 'verify', dict(checkout=str(repo), base_commit=base))
-    assert bad['state'] == 'failed'
-    assert any(c['name'] == 'anti_megakernel_guard' and c['status'] == 'fail' for c in bad['outputs']['checks'])
+    for filename, check in (
+        ('fattn.cu', 'anti_megakernel_guard'),
+        ('mmvq.cu', 'anti_persistent_expert_gemm_guard'),
+    ):
+        added = cuda / filename
+        added.write_text('// Untracked source is still part of the candidate.\n', encoding='utf-8')
+        bad = _invoke('between_kernel_fuser', 'verify', inputs)['outputs']
+        assert not bad['done']
+        assert any(c['name'] == check and c['status'] == 'fail' for c in bad['checks'])
+        added.unlink()
+
+    norm.write_text(candidate + 'void producer() { cudaTriggerProgrammaticLaunchCompletion(); }\n',
+                    encoding='utf-8')
+    bad = _invoke('between_kernel_fuser', 'verify', inputs)['outputs']
+    assert any(c['name'] == 'pdl_launch_contract' and c['status'] == 'fail' for c in bad['checks'])
+
+    norm.write_text(candidate + 'void match() {\n'
+                    '    ggml_cuda_can_fuse(cgraph, i, {GGML_OP_FLASH_ATTN_EXT, GGML_OP_MUL_MAT_ID}, {});\n'
+                    '}\n', encoding='utf-8')
+    bad = _invoke('between_kernel_fuser', 'verify', inputs)['outputs']
+    assert any(c['name'] == 'anti_megakernel_guard' and c['status'] == 'fail' for c in bad['checks'])
 
 
 def test_speculative_verify_and_profile_critical_path_ccs(tmp_path):

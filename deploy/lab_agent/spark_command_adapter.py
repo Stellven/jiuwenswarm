@@ -12,16 +12,18 @@ Supports:
    - Unconditionally collects logs and deletes container in finally (verified via docker inspect)
 3) Live GB10 GPU local llama-server inference fallback with unconditional process teardown.
 4) Native source builds with a node-configured model. Use --preflight before claiming work.
+5) Native x86-64 CPU execution of sealed runtime files or operator-provided executables.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import http.client
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -29,6 +31,8 @@ import socket
 import statistics
 import subprocess
 import sys
+import tarfile
+from tempfile import TemporaryDirectory
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +49,7 @@ NATIVE_MODEL_ENV_OVERRIDES = frozenset({
     "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_PRESET",
     "LLAMA_ARG_MMPROJ", "LLAMA_ARG_MMPROJ_URL", "LLAMA_ARG_MODEL_DRAFT", "LLAMA_ARG_HF_REPO_DRAFT",
 })
+PAIRED_VERIFICATION_EXTENSION = "factory.activation-parity-prefix"
 
 MAX_PINNED_PROMPT_BYTES = 1 << 20
 PINNED_REQUEST_PARAMS = frozenset({
@@ -984,7 +989,8 @@ def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> t
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with http.open(req, timeout=timeout) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
@@ -1014,7 +1020,7 @@ def _read_container_cgroup_peak_memory(container_id: str) -> tuple[int | None, s
         pass
     try:
         out = subprocess.check_output(
-            ["docker", "exec", container_id, "sh", "-c", "cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory.current 2>/dev/null"],
+            ["docker", "exec", container_id, "cat", "/sys/fs/cgroup/memory.peak"],
             text=True,
             timeout=5,
         ).strip()
@@ -1055,16 +1061,7 @@ def _read_proc_vmhwm(pid: int) -> tuple[int | None, str]:
 
 
 def _wait_for_server(port: int, check_alive) -> None:
-    deadline = time.monotonic() + 180.0
-    while time.monotonic() < deadline:
-        check_alive()
-        try:
-            status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
-            if status == 200 and body.get("status") == "ok":
-                return
-        except Exception:
-            time.sleep(0.5)
-    raise RuntimeError("llama-server did not become healthy within 180s")
+    await_server(port, check_alive)
 
 
 def benchmark_server(
@@ -1346,6 +1343,20 @@ def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launc
     return live
 
 
+def await_server(port: int, check_alive) -> None:
+    deadline = time.monotonic() + 180.0
+    while time.monotonic() < deadline:
+        check_alive()
+        try:
+            status, body = http_json(f"http://127.0.0.1:{port}/health", timeout=2.0)
+            if status == 200 and body.get("status") == "ok":
+                return
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError("llama-server did not become healthy within 180s")
+
+
 def ensure_oci_image_loaded(release_doc: dict) -> tuple[str, str]:
     from jiuwenswarm.factory.blobstore import BlobStore
     from jiuwenswarm.factory.release import load_oci, oci_view
@@ -1421,8 +1432,10 @@ def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf:
         raise ValueError(f"The admitted pack entrypoint {name!r} is missing or does not match the sealed model") from exc
 
 
-def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int, port: int) -> tuple[list[str], list[str], list[str], dict]:
-    """Build container mounts (-v), env (-e), and server argv from release.pack + release.launch."""
+def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
+                         arm_name=None, env_override=None,
+                         warmed_context: int | None = None, native=False) -> tuple[list[str], list[str], list[str], dict]:
+    """Resolve the release's model, environment and server arguments."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
     pack = release_doc.get("pack")
@@ -1430,10 +1443,9 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
 
     launch = release_doc.get("launch") or {}
     arms = launch.get("arms") if isinstance(launch, dict) else None
-    arm_name = None
     arm_spec = None
     if isinstance(arms, dict) and arms:
-        arm_name = "candidate" if "candidate" in arms else next(iter(arms))
+        arm_name = arm_name or ("candidate" if "candidate" in arms else next(iter(arms)))
         arm_spec = arms[arm_name]
 
     pack_mount_target = "/pack"
@@ -1442,13 +1454,13 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
             if isinstance(m, dict) and m.get("role") == "pack" and isinstance(m.get("target"), str):
                 pack_mount_target = m["target"]
                 break
-        for k, v in (arm_spec.get("env") or {}).items():
+        for k, v in {**(arm_spec.get("env") or {}), **(env_override or {})}.items():
             if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                 env_flags.extend(["-e", f"{k}={v}"])
 
     if pack_dir is not None:
         mounts_flags.extend(["-v", f"{pack_dir}:{pack_mount_target}:ro"])
-    else:
+    elif fallback_model_path is not None:
         mounts_flags.extend(["-v", f"{fallback_model_path.parent}:/models:ro"])
 
     # Build server argv from launch.arms[arm].argv if provided, normalizing host & port to loopback
@@ -1460,12 +1472,24 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
     i = 0
     while i < len(raw_argv):
         tok = str(raw_argv[i])
-        if tok in ("--host", "--port"):
-            i += 2
+        option, equal, _ = tok.partition("=")
+        if option in ("--host", "--port") or (native and option in (
+            "-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe", "--device", "-dev",
+            "-ts", "--tensor-split", "-sm", "--split-mode", "-mg", "--main-gpu",
+            "-lv", "--verbosity", "--log-verbosity", "--slot-save-path",
+        )):
+            i += 1 if equal else 2
             continue
-        if tok.startswith(("--host=", "--port=")):
+        if native and option in ("--cpu-moe", "-cmoe"):
             i += 1
             continue
+        if warmed_context is not None:
+            if option in ("-c", "--ctx-size"):
+                i += 1 if equal else 2
+                continue
+            if option in ("--warmup", "--no-warmup", "--slots", "--no-slots"):
+                i += 1
+                continue
         if "{pack}" in tok:
             if pack_dir is None:
                 raise ValueError("The launch refers to a pack but the sealed release declares none")
@@ -1487,16 +1511,34 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path, ngl: int,
         _check_pack_model(pack, pack_dir, first, require_gguf=not model_args)
         pack_prefix = pack_mount_target.rstrip("/") + "/"
         for model in model_args:
+            if native and not model.startswith(pack_prefix):
+                raise ValueError("The native launch must use a model from the admitted pack")
             if model.startswith(pack_prefix) and model[len(pack_prefix):] != first:
                 _check_pack_model(pack, pack_dir, model[len(pack_prefix):])
         if not model_args:
             cleaned_argv[:0] = ["-m", pack_prefix + first]
     elif not model_args:
-        cleaned_argv[:0] = ["-m", f"/models/{fallback_model_path.name}"]
+        if fallback_model_path is None:
+            raise ValueError("No admitted pack or local GGUF model was supplied")
+        model = str(fallback_model_path.resolve()) if native else f"/models/{fallback_model_path.name}"
+        cleaned_argv[:0] = ["-m", model]
 
     if not raw_argv:
-        cleaned_argv.extend(["-ngl", str(ngl), "-c", "2048", "-np", "1"])
+        if not native:
+            cleaned_argv.extend(["-ngl", str(ngl)])
+        cleaned_argv.extend(["-c", str(warmed_context or 2048), "-np", "1"])
+    if warmed_context is not None:
+        if raw_argv:
+            cleaned_argv.extend(["-c", str(warmed_context)])
+        cleaned_argv.extend(["--warmup", "--slots"])
 
+    if native:
+        if pack_dir is not None:
+            pack_prefix = pack_mount_target.rstrip("/") + "/"
+            cleaned_argv = [arg.replace(pack_prefix, str(pack_dir) + "/") for arg in cleaned_argv]
+        if not any(token.partition("=")[0] in ("-c", "--ctx-size") for token in cleaned_argv):
+            cleaned_argv.extend(["-c", "2048"])
+        cleaned_argv.extend(["-lv", "3"])
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
         "pack_dir_mounted": str(pack_dir) if pack_dir is not None else None,
@@ -1522,12 +1564,17 @@ def _missing_runtime_library(error: str, log_path: Path) -> str | None:
 def run_docker_oci_engine(
     release_doc: dict,
     request_id: str,
-    model_path: Path,
+    model_path: Path | None,
     prompts: list[str],
     n_predict: int,
     ngl: int,
     log_path: Path,
     *,
+    arm_name=None,
+    env_override=None,
+    pinned_image=None,
+    benchmark=None,
+    warmed_context: int | None = None,
     pinned_requests: list[dict] | None = None,
     stream: bool = False,
     diagnostic_tests: list[dict] | None = None,
@@ -1535,8 +1582,19 @@ def run_docker_oci_engine(
     request_plans: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     port = free_port()
-    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(release_doc, model_path, ngl, port)
-    image_ref, load_status = ensure_oci_image_loaded(release_doc)
+    mounts_flags, env_flags, server_argv, launch_meta = _resolve_launch_spec(
+        release_doc, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
+        warmed_context=warmed_context)
+    if pinned_image is None:
+        image_ref, load_status = ensure_oci_image_loaded(release_doc)
+    else:
+        image_ref, load_status = pinned_image, "pinned_in_docker"
+    limits = ((release_doc.get("launch") or {}).get("arms") or {}).get(arm_name, {}).get("limits") or {}
+    limit_flags = []
+    if "memory_bytes" in limits:
+        limit_flags.extend(["--memory", str(limits["memory_bytes"]), "--memory-swap", str(limits["memory_bytes"])])
+    if "cpus" in limits:
+        limit_flags.extend(["--cpus", str(limits["cpus"])])
     safe_req = re.sub(r"[^A-Za-z0-9_.-]", "-", request_id)[:48]
     cname = f"labloop-{safe_req}"
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
@@ -1547,6 +1605,7 @@ def run_docker_oci_engine(
         "--label", f"org.jiuwenswarm.lab.run_id={request_id}",
         "--device", "nvidia.com/gpu=all",
         "--network", "host",
+        *limit_flags,
         *mounts_flags,
         *env_flags,
         image_ref,
@@ -1559,6 +1618,11 @@ def run_docker_oci_engine(
         raise RuntimeError(f"docker run failed: {started.stderr.strip()[:300]}")
 
     container_id = started.stdout.strip()
+
+    def read_logs():
+        logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True, timeout=15, check=True)
+        return logs.stdout, logs.stderr
+
     try:
         def check_alive():
             st = subprocess.run(
@@ -1570,20 +1634,18 @@ def run_docker_oci_engine(
             if st.returncode != 0 or not st.stdout.strip().startswith("true"):
                 raise RuntimeError(f"Container {cname} exited early: {st.stdout.strip()} {st.stderr.strip()}")
 
-        if pinned_requests is not None:
-            live = _benchmark_pinned_server(port, pinned_requests, check_alive, launched)
+        if benchmark is not None or pinned_requests is not None:
+            if benchmark is not None:
+                live = benchmark(port, check_alive, read_logs)
+            else:
+                live = _benchmark_pinned_server(port, pinned_requests, check_alive, launched)
             peak_mem_bytes, peak_mem_boundary = _read_container_cgroup_peak_memory(container_id)
             if peak_mem_bytes is not None:
                 live["peak_memory"] = [peak_mem_bytes]
         else:
             live = benchmark_server(
-                port,
-                prompts,
-                n_predict,
-                check_alive,
-                stream=stream,
-                diagnostic_tests=diagnostic_tests,
-                context=context,
+                port, prompts, n_predict, check_alive,
+                stream=stream, diagnostic_tests=diagnostic_tests, context=context,
                 request_plans=request_plans,
                 snapshot_baseline_memory=lambda: _read_container_cgroup_peak_memory(container_id),
             )
@@ -1604,16 +1666,24 @@ def run_docker_oci_engine(
             **launch_meta,
         }
     finally:
-        logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True, timeout=15)
-        log_path.write_text((logs.stdout or "") + "\n" + (logs.stderr or ""), encoding="utf-8")
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
-        verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
-        if verify.returncode == 0:
-            raise RuntimeError(f"Container teardown verification failed for {cname}")
+        try:
+            try:
+                if benchmark is not None:
+                    # Give native runtimes a chance to emit their final counters.
+                    subprocess.run(["docker", "stop", "--time", "10", cname], capture_output=True, timeout=20, check=True)
+            finally:
+                stdout, stderr = read_logs()
+                log_path.write_text(stdout + "\n" + stderr, encoding="utf-8")
+        finally:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30)
+            verify = subprocess.run(["docker", "inspect", cname], capture_output=True, timeout=10)
+            if verify.returncode == 0:
+                raise RuntimeError(f"Container teardown verification failed for {cname}")
 
 
 def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id: str, model_path: Path,
-                             ngl: int, files_dir: Path, min_decode_tps) -> tuple[dict, dict, list[str], dict]:
+                             ngl: int, files_dir: Path, min_decode_tps, *,
+                             native_x86: bool = False) -> tuple[dict, dict, list[str], dict]:
     """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
     task = package["lab_task"]
     origin = package.get("origin") or {}
@@ -1621,7 +1691,7 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
     runs = {}
     unavailable = {}
     failures = []
-    meta = {"execution_mode": "docker_oci", "compiled_tests": {}}
+    meta = {"execution_mode": "native_x86_64" if native_x86 else "docker_oci", "compiled_tests": {}}
     tasks = task.get("tests", [])
     pins = pin_envelope.get("tests") if isinstance(pin_envelope, dict) else None
     if (not origin.get("v2_request_id") or not origin.get("v2_package_id")
@@ -1663,8 +1733,16 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
             failures.append(f"{test_id}: {reason}")
             continue
         try:
-            live, execution = run_docker_oci_engine(release_doc, request_id, model_path, [], 0, ngl, log_path,
-                                                    pinned_requests=prepared)
+            if native_x86:
+                with TemporaryDirectory(prefix="lab-runtime-", dir=files_dir.parent) as directory:
+                    binary = _native_candidate(release_doc, Path(directory))
+                    live, execution = run_native_x86_engine(
+                        release_doc, request_id, model_path, [], 0, 0, log_path,
+                        binaries={None: binary}, pinned_requests=prepared,
+                    )
+            else:
+                live, execution = run_docker_oci_engine(release_doc, request_id, model_path, [], 0, ngl, log_path,
+                                                        pinned_requests=prepared)
             if set(live.get("requests", {})) != {request["id"] for request in prepared}:
                 raise RuntimeError("The benchmark did not return the sealed requests")
             for spec in prepared:
@@ -1718,35 +1796,164 @@ def run_local_llama_server(
         "-c", str(context),
         "-np", "1", *extra,
     ]
-    log_fp = log_path.open("w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, stdout=log_fp, stderr=subprocess.STDOUT, env=env)
-    try:
-        def check_alive():
-            if proc.poll() is not None:
-                raise RuntimeError(f"llama-server exited early with code {proc.returncode}")
-        live = benchmark_server(
-            port,
-            prompts,
-            n_predict,
-            check_alive,
-            stream=stream,
-            diagnostic_tests=diagnostic_tests,
-            context=context,
-            request_plans=request_plans,
-            snapshot_baseline_memory=lambda: _read_proc_vmhwm(proc.pid),
+    def benchmark(port, alive, _logs, snapshot):
+        return benchmark_server(
+            port, prompts, n_predict, alive,
+            stream=stream, diagnostic_tests=diagnostic_tests, context=context,
+            request_plans=request_plans, snapshot_baseline_memory=snapshot,
         )
-        live["model"] = str(model_path)
-        live["binary"] = str(llama_bin)
-        return live
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
+
+    live, _, _ = _run_llama_process(cmd, port, log_path, env, benchmark)
+    live.update(model=str(model_path), binary=str(llama_bin))
+    return live
+
+
+def _run_llama_process(argv, port, log_path, env, benchmark):
+    def read_logs():
+        return (log_path.read_text(encoding="utf-8", errors="replace"),)
+
+    with log_path.open("wb") as log:
+        with subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env) as process:
+            def check_alive():
+                if process.poll() is not None:
+                    raise RuntimeError(f"llama-server exited early with code {process.returncode}")
+
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        log_fp.close()
+                live = benchmark(port, check_alive, read_logs, lambda: _read_proc_vmhwm(process.pid))
+                check_alive()
+                peak, _ = _read_proc_vmhwm(process.pid)
+                return live, process.pid, peak
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+
+def _checked_binary(path, expected=None):
+    if not path:
+        raise ValueError("No local native llama-server executable was supplied")
+    binary = Path(path).expanduser().resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"Native llama-server is not an executable file: {binary}")
+    with binary.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected is not None and actual != expected:
+        raise ValueError(f"Native llama-server SHA-256 mismatch: {binary}")
+    return binary, actual
+
+
+def _native_candidate(document, directory, fallback=None):
+    from jiuwenswarm.factory.blobstore import BlobStore
+
+    engine = document.get("engine") or {}
+    platform = engine.get("platform") or {}
+    if platform and (platform.get("os"), platform.get("architecture")) != ("linux", "amd64"):
+        raise ValueError("Native x86-64 requires a linux/amd64 release")
+    if (engine.get("requires") or {}).get("cuda"):
+        raise ValueError("Native x86-64 requires a CPU engine")
+    executable = engine.get("executable") or {}
+    expected = executable.get("sha256")
+    if direct := os.environ.get("FACTORY_LAB_NATIVE_BINARY"):
+        return _checked_binary(direct, expected)
+    if not engine:
+        return _checked_binary(fallback or os.environ.get("FACTORY_LAB_STOCK_BINARY"))
+    if not executable.get("path") or not expected:
+        raise ValueError("The release does not pin its native executable path and SHA-256")
+
+    # The compiled delivery puts the executable and runtime libraries in one OCI
+    # layer. Copy regular siblings into a private directory without extracting a rootfs.
+    wanted = PurePosixPath(executable["path"].lstrip("/"))
+    store = BlobStore(os.environ.get("FACTORY_LAB_BLOB_CACHE") or "~/.jiuwenswarm-factory/lab-blobs")
+    for layer in reversed(engine.get("layers") or []):
+        sha = layer["digest"].removeprefix("sha256:")
+        if not store.verify(sha, layer["size"]):
+            raise ValueError("A native runtime layer differs from the sealed release")
+        try:
+            with tarfile.open(store.path(sha), "r:*") as archive:
+                files = {}
+                for member in archive:
+                    path = PurePosixPath(member.name.lstrip("/"))
+                    if path.parent != wanted.parent:
+                        continue
+                    if path.name in files:
+                        raise ValueError("Duplicate file in the native runtime directory")
+                    files[path.name] = member
+                if wanted.name not in files:
+                    if ".wh." + wanted.name in files or ".wh..wh..opq" in files:
+                        break
+                    continue
+                for name, member in files.items():
+                    if member.isfile() and not name.startswith(".wh."):
+                        with archive.extractfile(member) as source, (directory / name).open("xb") as dest:
+                            shutil.copyfileobj(source, dest)
+                binary = directory / wanted.name
+                binary.chmod(0o700)
+                return _checked_binary(binary, expected)
+        except tarfile.TarError as exc:
+            raise ValueError("Could not unpack the sealed native runtime layer") from exc
+    raise ValueError("The sealed executable is unavailable. Supply FACTORY_LAB_NATIVE_BINARY for a reference release")
+
+
+def prepare_native_pair(document, baseline_id, *, directory):
+    stock = os.environ.get("FACTORY_LAB_STOCK_BINARY")
+    if not stock:
+        raise ValueError("Paired native verification requires FACTORY_LAB_STOCK_BINARY")
+    baseline = _checked_binary(stock, baseline_id.removeprefix("sha256:"))
+    candidate = _native_candidate(document, directory)
+    if baseline[1] == candidate[1]:
+        raise ValueError("Stock and candidate must identify distinct native executables")
+    return partial(run_native_x86_engine, binaries={baseline_id: baseline, None: candidate})
+
+
+def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, ngl, log_path, *,
+                          binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
+                          warmed_context=None, pinned_requests=None, stream=False,
+                          diagnostic_tests=None, context=2048, request_plans=None):
+    port = free_port()
+    arms = (document.get("launch") or {}).get("arms") or {}
+    arm_name = arm_name or ("candidate" if "candidate" in arms else next(iter(arms), None))
+    if arms.get(arm_name, {}).get("limits"):
+        raise ValueError("Native x86-64 launch does not support container resource limits")
+    _, env_flags, args, meta = _resolve_launch_spec(
+        document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
+        warmed_context=warmed_context, native=True)
+    binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
+    env.update(flag.split("=", 1) for flag in env_flags[1::2])
+    env["LD_LIBRARY_PATH"] = str(binary.parent)
+    launched = time.monotonic()
+
+    def measure(port, alive, logs, snapshot):
+        if benchmark is not None:
+            return benchmark(port, alive, logs)
+        if pinned_requests is not None:
+            return _benchmark_pinned_server(port, pinned_requests, alive, launched)
+        return benchmark_server(
+            port, prompts, n_predict, alive,
+            stream=stream, diagnostic_tests=diagnostic_tests, context=context,
+            request_plans=request_plans, snapshot_baseline_memory=snapshot,
+        )
+
+    if warmed_context is None:
+        live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure)
+    else:
+        # Pinned llama-server enables all slot actions, including erase, only with a save directory.
+        with TemporaryDirectory(prefix=".slot-cache-", dir=log_path.parent) as directory:
+            args.extend(["--slot-save-path", directory])
+            live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure)
+    if "peak_memory_boundary" in live:
+        peak = next(iter(live.get("peak_memory", [])), None)
+    elif peak is not None:
+        live["peak_memory"] = [peak]
+    return live, dict(meta, execution_mode="native_x86_64", executable_sha256=sha, pid=pid, port=port,
+                      teardown="reaped", peak_memory_bytes=peak,
+                      peak_memory_boundary=live.get("peak_memory_boundary",
+                                                    "process_rss_hwm" if peak is not None else "unavailable"))
 
 
 def native_source_context(package: dict) -> int:
@@ -1786,6 +1993,9 @@ def preflight(package_path: Path) -> int:
     except (OSError, ValueError):
         print("Could not read the Lab package for preflight", file=sys.stderr)
         return 2
+    if PAIRED_VERIFICATION_EXTENSION in (package["contract"]["document"].get("extensions") or {}):
+        # The command validates this benchmark after the worker stages the admission.
+        return 0
     try:
         subject = native_source_subject(package)
         if subject is not None:
@@ -1829,10 +2039,25 @@ def main() -> int:
     files_dir = out_dir / "files"
     files_dir.mkdir(parents=True, exist_ok=True)
 
+    from jiuwenswarm.factory.lab_agent import lab_profile
+    from jiuwenswarm.factory.targets import uses_native_x86
+
     package = json.loads(pkg_path.read_text(encoding="utf-8"))
     contract_doc = package["contract"]["document"]
     lab_task = package["lab_task"]
     extensions = contract_doc.get("extensions") or {}
+    engine = ((package.get("release") or {}).get("document") or {}).get("engine")
+    target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package) or "spark-gb10"
+    native_x86 = uses_native_x86(target_profile, engine)
+
+    if PAIRED_VERIFICATION_EXTENSION in extensions:
+        from deploy.lab_agent.activation_parity_prefix import run
+
+        with TemporaryDirectory(prefix="lab-runtime-", dir=out_dir) as directory:
+            prepare = partial(prepare_native_pair, directory=Path(directory)) if native_x86 else None
+            run(package, pkg_path.parent.name, out_dir, await_server, run_docker_oci_engine, ensure_oci_image_loaded,
+                prepare_native=prepare)
+        return 0
     compiled_delivery = bool((package.get("origin") or {}).get("v2_request_id")
                              or "factory.lab-package-v2" in (lab_task.get("extensions") or {}))
 
@@ -1854,8 +2079,6 @@ def main() -> int:
     llama_bin = Path(loop_ext.get("llama_server") or os.environ.get("FACTORY_LAB_STOCK_LLAMA_SERVER")
                      or "~/llama.cpp/build/bin/llama-server").expanduser()
     model_name = None
-    target_profile = (os.environ.get("FACTORY_LAB_PROFILE") or (lab_task.get("constraints") or {}).get("lab_profile")
-                      or (contract_doc.get("target") or {}).get("profile") or "spark-gb10")
     request_plans = [] if compiled_delivery else _resolve_request_plans(contract_doc, lab_task, loop_ext)
     if compiled_delivery:
         n_predict = 0
@@ -1879,7 +2102,7 @@ def main() -> int:
     request_id = pkg_path.parent.name
 
     started_at = utc_now()
-    pre_gpu = gpu_telemetry()
+    pre_gpu = {"status": "unavailable", "reason": "CPU execution"} if native_x86 else gpu_telemetry()
     server_log = files_dir / "llama-server.log"
 
     results = []
@@ -1910,7 +2133,7 @@ def main() -> int:
     smoke_ran = False
     if compiled_delivery:
         compiled_runs, compiled_skips, failure_reasons, exec_meta = _evaluate_compiled_tests(
-            package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps
+            package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps, native_x86=native_x86
         )
         exec_meta["release_digest"] = (release_wrapper or {}).get("digest")
         model_name = exec_meta.get("pack_dir_mounted")
@@ -1967,7 +2190,7 @@ def main() -> int:
                 active_llama_bin,
                 prompts,
                 n_predict,
-                ngl,
+                0 if native_x86 else ngl,
                 server_log,
                 context=context,
                 extra=model.launch_args,
@@ -1997,7 +2220,19 @@ def main() -> int:
         exec_meta = {"execution_mode": "simulated_failure", "stream": stream}
     else:
         try:
-            if has_oci_engine:
+            if native_x86:
+                with TemporaryDirectory(prefix="lab-runtime-", dir=out_dir) as directory:
+                    document = release_doc or {}
+                    fallback = os.environ.get("FACTORY_LAB_STOCK_BINARY") or llama_bin
+                    binary = _native_candidate(document, Path(directory), fallback)
+                    live_data, exec_meta = run_native_x86_engine(
+                        document, request_id, model_path, prompts, n_predict, 0, server_log, binaries={None: binary},
+                        stream=stream, diagnostic_tests=server_diagnostics, context=context,
+                        request_plans=request_plans)
+                    if release_wrapper:
+                        exec_meta["release_digest"] = release_wrapper.get("digest")
+                    model_name = exec_meta.get("pack_dir_mounted") or model_name
+            elif has_oci_engine:
                 exec_meta["execution_mode"] = "docker_oci"
                 live_data, exec_meta = run_docker_oci_engine(
                     release_doc,
@@ -2073,7 +2308,7 @@ def main() -> int:
     if diagnostics_results:
         live_data["diagnostics"] = diagnostics_results
 
-    post_gpu = gpu_telemetry()
+    post_gpu = pre_gpu if native_x86 else gpu_telemetry()
     ended_at = utc_now()
 
     metrics_cfg = (contract_doc.get("measurement") or {}).get("metrics") or {}
@@ -2097,6 +2332,7 @@ def main() -> int:
         "container_cgroup_memory_current": "container_cgroup_v2",
         "container_cgroup_docker_stats": "docker_stats",
         "host_process_vmhwm": "proc_status_vmhwm",
+        "process_rss_hwm": "proc_status_vmhwm",
     }.get(peak_boundary)
     def _ttft_semantics_for(sources: list[str], req_stream: bool) -> dict:
         if sources and all(s == "client_stream_first_token" for s in sources):

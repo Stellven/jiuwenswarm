@@ -24,6 +24,8 @@ import json
 import os
 import time
 
+from .transport import TRANSIENT_TRANSPORT
+
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
 NODE_CAPABILITIES = {'builder.submit': ('builder', 'submit', 'build'),
@@ -36,13 +38,14 @@ WORKSPACE_EFFECTS = {'none': set(), 'read': {'workspace.read'}, 'write': {'works
 
 
 FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
+EXTRA_CAPSULES_KIND = 'scheduler_extra_capsules'
 # Host records of the scheduler (written with host_run; an agent cannot write host_run, so readers require it):
 TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
 MISSING_FINAL_REASON = 'scheduler finished successfully without recording a final'
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error', 'missing_final')
+                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT)
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -679,6 +682,81 @@ def effective_contract(host, task_id, graph_node, contracts, task=None):
     raise ContractUnavailable(f'Node {graph_node["node_id"]} has no current scheduler final for pin {pin}')
 
 
+def extra_capsules(host, binding):
+    """Supplemental actor releases admitted for this exact dispatch."""
+    return {cc: pin for _, record, _ in _host_records(host, binding['task_id'], EXTRA_CAPSULES_KIND)
+            if record['node_id'] == binding['node_id'] and record['binding'] == binding['digest']
+            for cc, pin in record['capsules'].items()}
+
+
+def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
+    """Attach installed actor capabilities to a dispatched node for its next actor session."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from . import plan_catalog
+    from .cc_roles import release_kit
+    from .node_check import _require_active_release
+    from .scheduler_actions import require_running
+    from .taskgraph import dispatch_precondition
+
+    if not isinstance(extra_cc_ids, (list, tuple)) or not extra_cc_ids or not all(
+        isinstance(cc, str) and cc.strip() for cc in extra_cc_ids
+    ):
+        raise ValueError('Extra capsules must be a nonempty list of installed CC IDs')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000:
+        raise ValueError('Extra capsule admission needs a reason of at most 4000 characters')
+
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = getattr(store, '_store', store)
+    resolver = _final_binding()
+    with host._transaction():
+        require_running(host, task_id)
+        dispatch_precondition(host, task_id, node_id)
+        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        task = host.get_task(task_id)
+        if problems := _owner_problems(host, task, task_id, node):
+            raise ValueError('; '.join(problems))
+        binding = resolver.frozen_binding(host, task_id, node_id)
+        if binding is None:
+            raise ValueError(f'Node {node_id} needs a frozen dispatch before admitting extra capsules')
+        resolver.require_binding_current(host, task_id, node_id, binding)
+        final = resolver.require_final(host, task_id, node_id, purpose='capsule admission')['final']
+        existing = extra_capsules(host, binding)
+        additions = [cc for cc in dict.fromkeys(extra_cc_ids) if cc not in binding['releases'] and cc not in existing]
+        if not additions:
+            return {}
+
+        installed = plan_catalog.reload(capsule_roots({}))['capsules']
+        capsules = Host(host.home / 'ccstore')
+        allowed = set(task.get('allowed_effects', []))
+        admitted = {}
+        for cc in additions:
+            if cc not in installed:
+                raise ValueError(f'Unknown installed capsule {cc!r}')
+            release = capsules.prepare(installed[cc]['path'])
+            declaration, bundle = capsules.release(release)
+            if declaration['id'] != cc:
+                raise ValueError(f'Installed release {release} does not belong to {cc}')
+            caps = []
+            for capability in release_kit(declaration, bundle, 'actor')['capabilities']:
+                effects = set(declaration['capabilities'][capability].get('changes', []))
+                if not effects <= allowed:
+                    continue
+                try:
+                    check_ceiling(final, cc, capability, effects=effects)
+                    _require_active_release(release, capability)
+                except ValueError:
+                    continue
+                caps.append(capability)
+            if not caps:
+                raise ValueError(f'{cc} has no active actor capabilities within task and node authority')
+            admitted[cc] = dict(release=release, capabilities=caps)
+        return host_record(host, task_id, EXTRA_CAPSULES_KIND,
+                           dict(node_id=node_id, binding=binding['digest'], capsules=admitted, reason=reason),
+                           by='scheduler', module=__name__,
+                           limitations='Supplemental actor capabilities for this dispatch generation.')
+
+
 def actor_kits(host, binding):
     """Return only actor-visible materials and capabilities from the dispatch releases."""
     from jiuwenswarm.ccv2.ccv2 import Host
@@ -687,13 +765,15 @@ def actor_kits(host, binding):
     from .scheduler_actions import selected_capsules
     bound = {cc: pin['release'] for cc, pin in binding['releases'].items()}
     selected = selected_capsules(host, binding['task_id'], binding['node_id'], bound_releases=bound)
+    extras = extra_capsules(host, binding)
+    bound.update({cc: pin['release'] for cc, pin in extras.items()})
     capsules = Host(host.home / 'ccstore')
     kits = {}
     for cc, release in bound.items():
         declaration, bundle = capsules.release(release)
         kit = release_kit(declaration, bundle, 'actor')
         # Material names are read through the actor MCP under the same release pin.
-        qualification = selected.get(cc)
+        qualification = extras.get(cc) or selected.get(cc)
         caps = kit['capabilities']
         if qualification:
             caps = [cap for cap in caps if cap in qualification['capabilities']]
@@ -713,31 +793,23 @@ def capsule_roots(selected):
             ccs_root(), ccs_root() / 'expert_streaming' / 'components']
 
 
-_CATALOG_CACHE = {}
-
-
 def clear_catalog_cache():
-    _CATALOG_CACHE.clear()
+    from .cc_declaration import clear_declaration_cache
+    clear_declaration_cache()
 
 
 def catalog(*, profile=None, include_nested=False):
-    """Summary of installed capsules for the scheduler brief (cached in-process).
+    """Read the live capsule inventory for the scheduler brief.
 
     Drops legacy nested ``*/components/*/cc.yaml`` sub-capsules by default and supports
     active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
     """
-    import copy
     import yaml
     from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
 
     root = ccs_root()
-    cache_key = (str(root.resolve()), profile, bool(include_nested))
-    cached = _CATALOG_CACHE.get(cache_key)
-    if cached is not None:
-        return copy.deepcopy(cached)
-
     found = {}
     paths = set(root.glob('*/cc.yaml'))
     if include_nested:
@@ -763,7 +835,6 @@ def catalog(*, profile=None, include_nested=False):
     if profile:
         from . import cc_roster
         found = cc_roster.filter_catalog(found, profile=profile)
-    _CATALOG_CACHE[cache_key] = copy.deepcopy(found)
     return found
 
 
@@ -1023,6 +1094,7 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
+    from .scheduler_agent import TRANSPORT_EXHAUSTED
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
@@ -1031,6 +1103,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
     refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
     detail = dict(proposals=len(mine), refusals=len(refusals))
+    if returncode == TRANSPORT_EXHAUSTED:
+        detail['failure_classification'] = TRANSIENT_TRANSPORT
     for refusal in refusals:
         if refusal.get('outcome') == 'host_error' and refusal.get('turn_id') in (None, issued['turn_id']):
             return 'host_error', dict(detail, proposal_digest=refusal.get('proposal_digest'), problems=refusal['problems'])
@@ -1052,6 +1126,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
+    if returncode == TRANSPORT_EXHAUSTED:
+        return TRANSIENT_TRANSPORT, detail
     if refusals:
         last = refusals[-1]
         outcome = last.get('outcome') if last.get('outcome') in TURN_OUTCOMES else 'refused'
@@ -1231,7 +1307,7 @@ def _repeated(host, task_id, earlier, identity):
     return False
 
 
-def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *, turn=None):
+def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *, turn=None, automatic=False):
     """Admit or refuse a proposed final node contract. Control code: it never edits the proposal.
 
     Inside one transaction it rechecks the run state (operator hold, run pause, the owner's contract pin), the
@@ -1283,6 +1359,8 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
         if attempts_used(host, task_id, node_id) >= cap:
             owner.append(f'node {node_id} has used its {cap} attempts (constraints.scheduler.max_node_attempts)')
         identity = {}
+        if automatic and (node.get('checks_after') or node.get('reopen') or 'retry_from' in node):
+            return dict(admitted=False, node_id=node_id, outcome='revision_needed')
         if owner:
             found, outcome = owner + stale, 'owner_decision_needed'
         elif stale:
@@ -1301,14 +1379,27 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                                                planner_advice=planner_binding_advice(host, task, prelim))
                     except Exception as exc:  # match the host-error handling of the preliminary comparison
                         found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
+            if not found and automatic:
+                found = _automatic_binding_problems(final, known)
             if not found:
                 identity = _attempt_identity(host, task, graph, node, prelim, final, known)
+                if automatic:
+                    from .node_check import _require_active_release
+                    from .node_contract import checker_tools
+
+                    for _, tool in checker_tools(final):
+                        cc, _, capability = tool['tool'].rpartition('.')
+                        _require_active_release(identity['cc_releases'][cc], capability)
+                    if not unfinished and any(item.get('pending') for item in identity['inputs'].values()):
+                        found = ['The ready node has unresolved input evidence']
         if not found and not unfinished:
             if _repeated(host, task_id, earlier, identity) and not node.get('checks_after'):
                 found = ['an identical final contract (same contract, inputs and capsule releases) already ran for '
                          f'{node.get("node_contract") or node_id} without completing; something must change']
         now = time.time()
         if found:
+            if automatic:
+                return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
             _refuse(host, task_id, node, dict(by=by, problems=found, outcome=outcome, proposal_digest=final_digest,
                                               rationale=rationale if isinstance(rationale, str) else None,
                                               turn_id=turn_id, spec_gap=final is None), now)
@@ -1331,14 +1422,28 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                 graph_rev=view['rev'], bound_ccs=[entry['cc'] for entry in final['ccs']])
 
 
-def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
+def _automatic_binding_problems(final, known):
+    capability = (final.get('work') or {}).get('capability')
+    if not capability:
+        return []
+    cc, _, name = capability.rpartition('.')
+    info = known.get(cc, {})
+    role = info.get('capability_roles', {}).get(name)
+    if (cc not in {entry['cc'] for entry in final['ccs']}
+            or name not in info.get('capabilities', ()) or role not in (None, 'actor', 'both')):
+        return [f'{capability} is not an actor capability of the bound release']
+    return []
+
+
+def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=(), work=None):
     """SC-05: Deterministically finalize ready nodes with zero scheduler LLM turns."""
     from .node_finalize import deterministic_final
     from .taskgraph import plan_get
 
     host = getattr(store, '_store', store)
     task = host.get_task(task_id)
-    work = next_work(host, task_id)
+    if work is None:
+        work = next_work(host, task_id)
     candidates = work.get('to_finalize') or []
     if not candidates:
         return []
@@ -1359,13 +1464,14 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
         prelim = preliminary_for(task, node, contracts)
         if not prelim:
             continue
-        proposed = deterministic_final(host, task, graph, node, prelim, known, contracts=contracts)
-        if proposed is None:
-            continue
         try:
+            selected = selected_catalog(host, task_id, key)
+            proposed = deterministic_final(prelim, node, known.keys() | selected.keys())
+            if proposed is None:
+                continue
             res = finalize(host, task_id, key, proposed,
                            rationale='Deterministic ready-node binding (SC-05, zero model turns)',
-                           by='scheduler-deterministic', turn=None)
+                           by='scheduler-deterministic', automatic=True)
             if isinstance(res, dict) and res.get('admitted'):
                 finalized.append(key)
             else:

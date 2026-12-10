@@ -36,3 +36,7 @@ Manager's receipt checks for successful artifact-only model cases.
 [Recovery and image identity checks](../../../../specs/lab-control-v04/tasks.md#rejected-reports-and-image-identity-after-restart)
 cover invalid Spark reports, trusted cleanup reconciliation and the image
 binding used to validate a later run of the same version.
+
+The December 9 single-machine x86-64 Lab request extends LAB-IF-003 with
+native execution of a retained Scheduler build through compiled package
+custody and the shared paired verification flow.
