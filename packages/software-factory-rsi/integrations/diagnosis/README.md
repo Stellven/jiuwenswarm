@@ -21,6 +21,10 @@ For example, an M2 result reported as `client_ttft_ms` searches for `client ttft
 
 ## Retrieval
 
+Automatic operations diagnosis also searches this index once the request is eligible for a model call. It builds a query from the symptom or Lab question, available metric names and hardware/model context. On a repair retry it includes the original claim and latest failure. Set `RSI_CORPUS_PATH` on the orchestrator to use an independent version 1 SQLite index. Leaving it unset uses the shipped manifests.
+
+The diagnosis prompt carries a `corpus` section alongside local `repair_history` and `memory`. Each reference includes its source, scope and limitations. The controller retains the supplied section as an immutable artifact linked to the invocation and finding. The lowest-ranked references are omitted first under a tight allowance. An empty search or unavailable index lets diagnosis proceed with local evidence.
+
 The lookup reuses the inference corpus's SQLite FTS5 term matching, BM25 weights, title preference and three-result limit. It derives search terms from the selected metric identifier and removes standalone unit tokens. `--focus "expert placement"` prefers those terms in the titles of matching corpus findings. The output includes the query and focus so a reader can reproduce the ranking. No matches yields an empty list and the original cited measurement. Retrieval does not establish a baseline, assign a cause, or start an experiment.
 
 By default the reader indexes the four curated JSON manifests in memory. They contain 89 records from 44 sources and 223 measurements. To use an independently maintained version 1 index, pass `--corpus /path/to/corpus.sqlite`. It opens read-only. A missing or incompatible index raises an error.

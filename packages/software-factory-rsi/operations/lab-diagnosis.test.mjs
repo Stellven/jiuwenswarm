@@ -146,7 +146,10 @@ test('MiMo Lab request is approved in Manual mode and produces one linked findin
   assert.equal(saved.format,'text/markdown');
   assert.equal(saved.markdown,'## Finding\nCandidate decode was higher in three measurements. Reproduce the placement.');
   assert.equal(result.report_sha256,digest);assert.equal(result.request_id,request);
-  assert.deepEqual(c.store.resolve(result.ref).refs,[c.store.events({type:'lab_diagnosis_requested'})[0].payload.source_ref]);
+  const [labRef,corpusRef]=c.store.resolve(result.ref).refs;
+  assert.deepEqual(labRef,c.store.events({type:'lab_diagnosis_requested'})[0].payload.source_ref);
+  assert.equal(c.store.resolve(corpusRef).payload.artifact_type,'rsi_diagnosis_corpus');
+  assert.deepEqual(c.store.resolve(corpusRef).refs,[labRef]);
   assert.equal(c.status().budget.spent.tokens,43);
   assert.deepEqual(Object.keys(c.status().opportunityOpenings??{}),openings);
 });
