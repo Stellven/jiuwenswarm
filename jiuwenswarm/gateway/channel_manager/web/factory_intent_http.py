@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
+import contextlib
 from dataclasses import dataclass
 import json
 from pathlib import Path, PureWindowsPath
@@ -163,14 +165,15 @@ def _normalize_verification(status: dict[str, Any], record: Any) -> dict[str, An
     return status
 
 
-def _read_json(path: Path) -> Any:
+def _read_json(path: Path) -> dict[str, Any] | None:
     text = _read_text(path)
     if text is None:
         return None
     try:
-        return json.loads(text)
+        doc = json.loads(text)
     except ValueError:
         return None
+    return doc if isinstance(doc, dict) else None
 
 
 def _stage0_guard(fn, scrub=None):
@@ -290,6 +293,54 @@ class FactoryIntentService:
     def stage0_confirm(self, session_id: str, payload: Any) -> dict[str, Any]:
         return _stage0_guard(lambda: self.stage0_store.confirm(session_id, payload), self._scrub)
 
+    async def _to_thread_http(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(500, self.public(str(exc) or type(exc).__name__)[:400]) from None
+
+    async def _run_reserved_async(
+        self,
+        prepare_fn: Callable[[Path, threading.Event, Callable[[], bool]], Any],
+        launch_fn: Callable[[str, Path, Any], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if self.active:
+            raise HTTPException(409, 'An intent compilation run is already in progress')
+        intent_id = intent_compiler.new_intent_id()
+        directory = self.root / intent_id
+        # Atomically reserve single-run slot before offloading staging off the event loop.
+        self.active[intent_id] = asyncio.get_running_loop().create_future()
+        cleanup_lock = threading.Lock()
+        cancelled = threading.Event()
+        prep_done = False
+        launched = False
+
+        def commit_prep() -> bool:
+            nonlocal prep_done
+            with cleanup_lock:
+                if cancelled.is_set():
+                    return False
+                prep_done = True
+                return True
+
+        try:
+            prepared = await self._to_thread_http(prepare_fn, directory, cancelled, commit_prep)
+            if prepared is None:
+                raise asyncio.CancelledError()
+            result = await launch_fn(intent_id, directory, prepared)
+            launched = True
+            return result
+        finally:
+            if not launched:
+                with cleanup_lock:
+                    cancelled.set()
+                    should_rm = prep_done
+                if should_rm:
+                    shutil.rmtree(directory, ignore_errors=True)
+                self.active.pop(intent_id, None)
+
     def _launch_compile(
         self,
         intent_id: str,
@@ -304,7 +355,7 @@ class FactoryIntentService:
         task_dir: Path | None = None,
         code_dir: dict[str, Any] | None = None,
         staged: dict[str, list[dict[str, Any]]],
-    ) -> None:
+    ) -> asyncio.Task[Any]:
         async def _runner():
             try:
                 await intent_compiler.compile_intent(
@@ -329,67 +380,97 @@ class FactoryIntentService:
             finally:
                 self.active.pop(intent_id, None)
 
-        self.active[intent_id] = asyncio.get_running_loop().create_task(_runner())
+        task = asyncio.get_running_loop().create_task(_runner())
+        self.active[intent_id] = task
+        return task
 
     async def stage0_compile(self, session_id: str, payload: Any) -> dict[str, Any]:
         if payload is None:
             payload = {}
         if not isinstance(payload, dict):
             raise HTTPException(400, 'Expected JSON object')
-        if self.active:
-            raise HTTPException(409, 'An intent compilation run is already in progress')
 
-        code_dir, uploads = _parse_code_dir_and_uploads(payload)
-        intent_id = intent_compiler.new_intent_id()
-        directory = self.root / intent_id
-        # Reserve the active slot before yielding to the worker thread to prevent concurrent start races.
-        placeholder: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self.active[intent_id] = placeholder
-        cancelled = threading.Event()
-        launched = False
-
-        def _prepare() -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+        def _prepare(
+            directory: Path,
+            cancelled: threading.Event,
+            commit_prep: Callable[[], bool],
+        ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, list[dict[str, Any]]]] | None:
             if cancelled.is_set():
-                return {}, {}
+                return None
+            code_dir, uploads = _parse_code_dir_and_uploads(payload)
+            if cancelled.is_set():
+                return None
             directory.mkdir(parents=True, exist_ok=False)
             try:
-                handoff = _stage0_guard(lambda: self.stage0_store.prepare_compile_handoff(session_id, directory), self._scrub)
+                handoff = _stage0_guard(
+                    lambda: self.stage0_store.prepare_compile_handoff(session_id, directory), self._scrub,
+                )
                 if cancelled.is_set():
                     shutil.rmtree(directory, ignore_errors=True)
-                    return {}, {}
+                    return None
                 staged = _write_uploads(directory, uploads)
                 if cancelled.is_set():
                     shutil.rmtree(directory, ignore_errors=True)
-                    return {}, {}
+                    return None
                 self._run(directory).update(
                     state='pending', created=time.time(), stage0_session_id=session_id,
                 )
-                self.stage0_store.mark_compiled(session_id, intent_id)
-                return handoff, staged
-            except Exception:
+                if not commit_prep():
+                    shutil.rmtree(directory, ignore_errors=True)
+                    return None
+                return handoff, code_dir, staged
+            except BaseException:
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
 
-        try:
-            try:
-                handoff, staged = await asyncio.to_thread(_prepare)
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(500, self.public(str(exc) or type(exc).__name__)[:400]) from None
+        async def _launch(intent_id: str, directory: Path, prepared: Any) -> dict[str, Any]:
+            handoff, code_dir, staged = prepared
+            mark_lock = threading.Lock()
+            mark_cancelled = False
+            mark_committed = False
+            prev_compiled_id: str | None = None
 
-            self._launch_compile(
-                intent_id, directory, handoff['task_input'],
-                slug=handoff['slug'], target=handoff['target_id'],
-                repo=handoff['repo'], revision=handoff['revision'],
-                ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
-            )
-            launched = True
-            return self.public({'id': intent_id, 'stage0_session_id': session_id, 'spec_id': handoff['target_id']})
-        finally:
-            if not launched:
-                cancelled.set()
-                self.active.pop(intent_id, None)
+            def _commit_mark() -> bool:
+                nonlocal mark_committed, prev_compiled_id
+                with mark_lock:
+                    if mark_cancelled:
+                        return False
+                    prev = self.stage0_store.mark_compiled(session_id, intent_id)
+                    mark_committed = True
+                    prev_compiled_id = prev if isinstance(prev, str) else None
+                    return True
+
+            def _rollback_mark() -> None:
+                nonlocal mark_cancelled
+                with mark_lock:
+                    mark_cancelled = True
+                    did_commit, restore_id = mark_committed, prev_compiled_id
+                if did_commit:
+                    self.stage0_store.unmark_compiled(
+                        session_id, intent_id, restore_intent_id=restore_id,
+                    )
+
+            try:
+                if not await self._to_thread_http(_commit_mark):
+                    raise asyncio.CancelledError()
+                response = self.public({
+                    'id': intent_id,
+                    'stage0_session_id': session_id,
+                    'spec_id': handoff['target_id'],
+                })
+                self._launch_compile(
+                    intent_id, directory, handoff['task_input'],
+                    slug=handoff['slug'], target=handoff['target_id'],
+                    repo=handoff['repo'], revision=handoff['revision'],
+                    ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
+                )
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(asyncio.to_thread(_rollback_mark))
+                raise
+            return response
+
+        return await self._run_reserved_async(_prepare, _launch)
 
     def listing(self) -> dict[str, Any]:
         runs = []
@@ -443,7 +524,9 @@ class FactoryIntentService:
             except yaml.YAMLError:
                 pass  # Grounding may still be writing its packet.
         summary = _workspace_summary(resources)
-        notes = record.get('resource_notes', {})
+        notes = record.get('resource_notes')
+        if not isinstance(notes, dict):
+            notes = {}
         for entry in [*summary.get('documents', []), *summary.get('datasets', []), summary.get('code_dir', {})]:
             if entry.get('id') in notes:
                 entry.setdefault('note', notes[entry['id']])
@@ -478,12 +561,15 @@ class FactoryIntentService:
             raise HTTPException(404, 'Verified contract.yaml not available')
         return contract
 
-    def start(self, payload: Any) -> dict[str, Any]:
-        if not isinstance(payload, dict):
-            raise HTTPException(400, 'Expected JSON object')
-        if self.active:
-            raise HTTPException(409, 'An intent compilation run is already in progress')
-
+    def _prepare_start(
+        self,
+        payload: dict[str, Any],
+        directory: Path,
+        cancelled: threading.Event,
+        commit_prep: Callable[[], bool],
+    ) -> dict[str, Any] | None:
+        if cancelled.is_set():
+            return None
         preset_id = payload.get('preset_id')
         text = payload.get('text')
         input_json = payload.get('input_json')
@@ -507,17 +593,36 @@ class FactoryIntentService:
             raise HTTPException(400, 'Invalid intent preset ID')
         if not (preset_id or task_dir or isinstance(input_json, dict) or (isinstance(text, str) and text.strip())):
             raise HTTPException(400, 'Expected non-empty text, input_json, preset_id or task_dir')
+        if cancelled.is_set():
+            return None
 
-        intent_id = intent_compiler.new_intent_id()
-        directory = self.root / intent_id
         directory.mkdir(parents=True, exist_ok=False)
         try:
             staged = _write_uploads(directory, uploads)
-        except Exception:
-            shutil.rmtree(directory)
+            if cancelled.is_set():
+                shutil.rmtree(directory, ignore_errors=True)
+                return None
+            self._run(directory).update(state='pending', created=time.time())
+            if not commit_prep():
+                shutil.rmtree(directory, ignore_errors=True)
+                return None
+            return {
+                'preset_id': preset_id,
+                'source_input': input_json if isinstance(input_json, dict) else text,
+                'slug': str(slug) if slug else None,
+                'target': str(target) if target else None,
+                'repo': str(repo) if repo else None,
+                'revision': str(revision) if revision else None,
+                'task_dir': task_dir,
+                'code_dir': code_dir,
+                'staged': staged,
+            }
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
             raise
-        self._run(directory).update(state='pending', created=time.time())
 
+    def _launch_start(self, intent_id: str, directory: Path, prep: dict[str, Any]) -> dict[str, Any]:
+        preset_id = prep['preset_id']
         if preset_id:
             async def go_preset():
                 try:
@@ -538,28 +643,35 @@ class FactoryIntentService:
             self.active[intent_id] = asyncio.get_running_loop().create_task(go_preset())
             return {'id': intent_id}
 
-        source_input = input_json if isinstance(input_json, dict) else text
         self._launch_compile(
-            intent_id, directory, source_input,
-            slug=str(slug) if slug else None, target=str(target) if target else None,
-            repo=str(repo) if repo else None, revision=str(revision) if revision else None,
-            ontology_dir=self.ontology_dir, task_dir=task_dir, code_dir=code_dir, staged=staged,
+            intent_id, directory, prep['source_input'],
+            slug=prep['slug'], target=prep['target'],
+            repo=prep['repo'], revision=prep['revision'],
+            ontology_dir=self.ontology_dir, task_dir=prep['task_dir'],
+            code_dir=prep['code_dir'], staged=prep['staged'],
         )
         return {'id': intent_id}
+
+    async def start_async(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'Expected JSON object')
+
+        async def _launch(intent_id: str, directory: Path, prep: dict[str, Any]) -> dict[str, Any]:
+            return self._launch_start(intent_id, directory, prep)
+
+        return await self._run_reserved_async(
+            lambda directory, cancelled, commit_prep: self._prepare_start(
+                payload, directory, cancelled, commit_prep,
+            ),
+            _launch,
+        )
 
 
 def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = None) -> FactoryIntentService:
     from . import production_studio
     production_studio.attach(app)
     service = service or FactoryIntentService()
-
-    async def call(fn, *args):
-        try:
-            return await asyncio.to_thread(fn, *args)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(500, service.public(str(exc) or type(exc).__name__)[:400]) from None
+    call = service._to_thread_http
 
     @app.get(PREFIX + '/environment')
     async def environment():
@@ -635,7 +747,7 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
     async def start(request: Request):
         check_origin(request)
         payload = await _read_upload_body(request)
-        return service.start(payload)
+        return await service.start_async(payload)
 
     app.state.factory_intent_service = service
     return service

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -155,21 +156,28 @@ def validate_repositories(
 
 
 def _write(path: Path, value: Any) -> None:
-    """Atomically replace ``path``; Windows refuses the replace while a reader holds the file open."""
+    """Atomically replace ``path`` with UTF-8 LF text; cleans temp file on any error."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f'{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp')
     text = value if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False) + '\n'
-    tmp.write_text(text, encoding='utf-8')
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            with _RUN_FILE_LOCK:
-                tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == _REPLACE_ATTEMPTS - 1:
+    replaced = False
+    try:
+        with tmp.open('w', encoding='utf-8', newline='\n') as fh:
+            fh.write(text)
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                with _RUN_FILE_LOCK:
+                    os.replace(tmp, path)
+                replaced = True
+                return
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(0.01)
 
 
 def failure_excerpt(text: str, limit: int = 1500) -> str:
@@ -196,7 +204,7 @@ def read_run_text(path: Path) -> str | None:
             if attempt == _REPLACE_ATTEMPTS - 1:
                 return None
             time.sleep(0.01)
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
     return None
 
@@ -634,7 +642,15 @@ def materialize_preset(
                 shutil.copy2(src, run.directory / fname)
         # Rewrite meta.json ontology path to local vendored ontology
         meta_path = run.directory / 'meta.json'
-        meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {'request_id': preset_id}
+        meta: dict[str, Any] = {'request_id': preset_id}
+        if meta_path.is_file():
+            try:
+                loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except (ValueError, OSError) as exc:
+                return run.fail(f'Preset meta.json is invalid JSON: {run.scrub(str(exc))}', phase='verify', task_id=preset_id)
+            if not isinstance(loaded_meta, dict):
+                return run.fail('Preset meta.json must be a JSON object', phase='verify', task_id=preset_id)
+            meta = loaded_meta
         meta['ontology'] = str(onto)
         _write(meta_path, meta)
 
@@ -1173,11 +1189,25 @@ async def compile_intent(
         err = failure_excerpt(run.scrub(raw_err))
         return run.fail(f'Grounding failed: {err}', phase='grounding', task_id=slug)
 
-    meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except (ValueError, OSError) as exc:
+            return run.fail(f'Grounding produced invalid meta.json: {run.scrub(str(exc))}', phase='grounding', task_id=slug)
+        if not isinstance(loaded_meta, dict):
+            return run.fail('Grounding produced non-object meta.json', phase='grounding', task_id=slug)
+        meta = loaded_meta
     target = meta.get('target') or target or DEFAULT_TARGET
     request_id = str(meta.get('request_id') or slug or 'intent-request')
-    ground_text = ground_path.read_text(encoding='utf-8')
-    ground_doc = yaml.safe_load(ground_text) or {}
+    try:
+        ground_text = ground_path.read_text(encoding='utf-8')
+        raw_ground = yaml.safe_load(ground_text)
+    except (yaml.YAMLError, ValueError, OSError) as exc:
+        return run.fail(f'Grounding produced invalid ground.yaml: {run.scrub(str(exc))}', phase='grounding', task_id=request_id)
+    if raw_ground is not None and not isinstance(raw_ground, dict):
+        return run.fail('Grounding produced non-mapping ground.yaml', phase='grounding', task_id=request_id)
+    ground_doc = raw_ground or {}
     ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
     run.emit(
         'intent.grounded',
@@ -1404,7 +1434,13 @@ async def compile_intent(
 
         # The compiler's own checks decide whether the contract is valid. Planner intake is a
         # downstream view of the same contract: record it for the handoff, never retry or discard on it.
-        contract_doc = yaml.safe_load(con_p.read_text(encoding='utf-8')) or {}
+        try:
+            raw_contract = yaml.safe_load(con_p.read_text(encoding='utf-8'))
+        except (yaml.YAMLError, ValueError, OSError) as exc:
+            return run.fail(f'Verified contract.yaml is unreadable: {run.scrub(str(exc))}', phase='verify', task_id=request_id)
+        if raw_contract is not None and not isinstance(raw_contract, dict):
+            return run.fail('Verified contract.yaml must be a YAML mapping', phase='verify', task_id=request_id)
+        contract_doc = raw_contract or {}
         planner_probs = req.problems(contract_doc)
         record['planner_intake'] = {'round': number, 'accepted': not planner_probs, 'problems': planner_probs}
 
