@@ -373,7 +373,9 @@ async function review(c,request,guide,{model,authenticate,directory,investigate,
       prompt.capabilities=diagnosisCapabilities;
       prompt.qa_available=Boolean(qaRoute);
       prompt.case_id=request.case_id??digest([c.factoryId,request.run_id,request.key]);
-      prompt.evidence_refs=contextRefs;
+      // The prompt advertises the case's original handles. Dispatch receipts add
+      // their own newly created memory and corpus artifact IDs later.
+      prompt.evidence_refs=[...contextRefs];
       prompt.task=prompt.task.replace('Use no tools and make no changes.','Make no changes.').replace('No tools or changes.','Make no changes.');
     }
     let input=JSON.stringify(prompt);
