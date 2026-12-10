@@ -766,8 +766,11 @@ class Host:
                 missing_checkers = [check for check in checks if not callable(self.checkers.get(check))]
                 require(not missing_checkers, 'CHECKER_UNAVAILABLE', 'Required checkers unavailable: ' + str(missing_checkers))
             require(set(inputs) <= set(cap['takes']), 'INVALID_INPUT', 'Unknown input ports')
-            missing = [p for p, t in cap['takes'].items() if not port(t, decl['defs'])['optional'] and p not in inputs]
-            require(not missing, 'INVALID_INPUT', f'Missing input ports: {missing}')
+            required = [name for name, spec in cap['takes'].items() if not port(spec, decl['defs'])['optional']]
+            missing = [name for name in required if name not in inputs]
+            require(not missing, 'INVALID_INPUT',
+                    f'Missing input ports: {missing}. Required input ports: {required}. '
+                    f'Provided input keys: {sorted(inputs)}.')
             staged = deepcopy(inputs)
             outdir, indir = attempt / 'out', attempt / 'in'
             outdir.mkdir()
