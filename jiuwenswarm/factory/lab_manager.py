@@ -725,7 +725,7 @@ class LabManager:
             raise ValueError('The successful build receipt does not name a retained OCI layout')
         profile = request.get('target')
         executable = oci.get('executable_path')
-        if not executable and (profile, request.get('build_target')) == ('spark-gb10', 'llama-server'):
+        if not executable and profile in {'spark-gb10', 'x86-64-cpu'} and request.get('build_target') == 'llama-server':
             executable = '/opt/llamacpp/llama-server'
         if (receipt.get('request_fingerprint') != attempt['fingerprint'] or receipt.get('target') != profile
                 or profile not in PROFILES or not DIGEST.fullmatch(image_id or '')

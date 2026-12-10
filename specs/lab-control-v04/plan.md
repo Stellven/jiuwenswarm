@@ -37,3 +37,11 @@ assertions or upstream files are changed to accommodate the host.
 Review diff names/stat against origin/M2, whitespace, exact runtime counts and
 limitations. Native tasks records actual outcomes. Production storage and
 restart/lease recovery are host adapter decisions pending Saurav.
+
+B05 and V07 cover AC-007 through LAB-IF-003. The Manager seals the compiled
+archive and assembles the AMD64 release. The Agent verifies either the locally
+staged layer or the direct candidate path and launches the stock, candidate,
+opt-out and promoted warmed processes through the shared verifier. The
+requested pytest selection exercises the package and returned evidence with
+real local subprocesses serving mock llama-server responses, alongside the
+existing warmed, paired and offline reliability regressions.

@@ -510,12 +510,14 @@ def load_oci(view, tag=None):
 
 
 def admit(document, digest, store, *, profile=None, request_id=None, package_id=None, contract_sha256=None,
-          lab=None, verify=False, docker=None, recipes=None):
+          lab=None, verify=False, docker=None, recipes=None, native_binary=None):
     """Check a release against a verified blob cache; return a ``factory.admission/1`` receipt.
 
     Nothing is loaded or started here. ``verify`` rehashes every cached blob (default: trust the
     hash taken on receipt). ``docker`` is a callable like ``_docker_image`` used to resolve an
     engine named only by digest (default: the local Docker, when present).
+    For a native reference release, ``native_binary`` supplies the local path
+    whose bytes must match the sealed executable digest.
     """
     store = store if isinstance(store, BlobStore) else BlobStore(store)
     problems = []
@@ -565,8 +567,8 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
             if arch and arch != wanted['architecture']:
                 problems.append(f'engine/platform: {arch} cannot run on {profile} ({wanted["architecture"]})')
             for key in ('cuda', 'sm'):
-                if requires.get(key) and str(requires[key]) != wanted[key]:
-                    problems.append(f'engine/requires/{key}: {requires[key]} is not {profile} ({wanted[key]})')
+                if requires.get(key) and str(requires[key]) != wanted.get(key):
+                    problems.append(f'engine/requires/{key}: {requires[key]} is not {profile} ({wanted.get(key)})')
         image = dict(manifest_digest=(engine.get('manifest') or {}).get('digest'),
                      config_digest=(engine.get('config') or {}).get('digest'), platform=engine.get('platform'))
         if engine.get('layers'):
@@ -594,6 +596,18 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
                 else:
                     receipt['executable_sha256'] = found
             image['delivery'] = 'blobs'
+        elif native_binary is not None:
+            executable = (engine.get('executable') or {}).get('sha256')
+            try:
+                with open_payload(payload_path(native_binary)) as stream:
+                    actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            except (OSError, ValueError):
+                actual = None
+            if not executable or actual != executable:
+                problems.append('engine/executable: the local native binary must match the sealed SHA-256')
+            else:
+                receipt['executable_sha256'] = actual
+                image.update(delivery='native_binary', resolved=True)
         else:
             inspect = docker or _docker_image
             local = None

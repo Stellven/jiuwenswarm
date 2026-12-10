@@ -35,6 +35,12 @@ For LAB-IF-003, an exact teardown question can also receive a verified
 Spark cannot establish cleanup. The latter keeps the run reservation in
 quarantine until the host verifies recovery of that physical target.
 
+The December 9 follow-up adds single-machine `x86-64-cpu` compiled delivery
+and paired command execution to LAB-IF-003. The candidate is bound to the
+sealed executable SHA-256 and the stock binary to the paired contract's
+stock identity. The same report carries smoke and warmed evidence, with
+native memory measured at the process RSS high-water mark.
+
 The v0.4 browser fixture starts two CPU probe requests and displays selected
 fields from LAB-IF-003. It verifies the Manager's stored attachments and custody
 before publishing the receipt fields to the browser.

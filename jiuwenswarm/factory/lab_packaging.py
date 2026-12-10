@@ -1148,6 +1148,14 @@ class SourceDeliveryPipeline:
                 expected_sha256=ce["archive"]["sha256"],
                 expected_size=int(ce["archive"]["size"]),
             )
+            if rec["target_profile"] == "x86-64-cpu":
+                manifest = verified_archive["manifest"]
+                executable = verified_archive["executable"]
+                if (manifest.get("target"), manifest.get("platform"), PurePosixPath(executable["path"]).name) != (
+                    "x86-64-cpu", "linux/amd64", "llama-server"
+                ) or executable["sha256"] != (builder_receipt_doc.get("executable") or {}).get("sha256"):
+                    raise StageError("compilation", "native_executable_mismatch",
+                                     "The compiled x86-64 executable differs from its target or Builder receipt")
             # Only NOW advance source_materialization & compilation to completed!
             self._mark_stage(
                 request_id,
@@ -1232,7 +1240,7 @@ class SourceDeliveryPipeline:
                 for t in (rec.get("tests") or [])
             ]
             has_profiled_pass = any(bool(t.get("profiled")) for t in (rec.get("tests") or []))
-            oci_root = Path(oci_output_dir) if oci_output_dir is not None else (self.state_file.parent / "oci-images" / request_id)
+            oci_root = Path(oci_output_dir) if oci_output_dir is not None else (self.state_path.parent / "oci-images" / request_id)
             oci_built = build_oci_image_from_archive(
                 archive_path=archive_path,
                 verified_archive=verified_archive,
@@ -1278,6 +1286,17 @@ class SourceDeliveryPipeline:
                     "mounts": [dict(pack_mount)] if pack_sec else [],
                 }
             }
+            if fixture := _native_paired_fixture(rec):
+                from .lab_manager import PAIRED_VERIFICATION_EXTENSION
+
+                stock, extension = fixture
+                if not pack_sec or release_mod.pack_identity(pack_sec)["sha256"] != extension["pack_sha256"]:
+                    raise StageError("image_assembly", "native_model_mismatch",
+                                     f"The model pack differs from {PAIRED_VERIFICATION_EXTENSION}")
+                candidate = launch_arms[arm["id"]]
+                workload = rec["contract"]["document"]["workload"]
+                launch_arms[stock] = dict(candidate, argv=workload.get("argv") or candidate["argv"],
+                                          env={**candidate["env"], extension["env_gate"]: "0"})
             launch_sec = release_mod.launch_section(launch_arms)
             contract_sec = {"id": rec["contract"]["id"], "sha256": rec["contract"]["sha256"]}
             release_doc, release_digest = release_mod.make(
@@ -1471,6 +1490,9 @@ def build_oci_image_from_archive(
     os_name = str(platform_spec.get("os") or "linux")
     arch = str(platform_spec.get("architecture") or "arm64")
     platform_str = f"{os_name}/{arch}"
+    if target_profile == "x86-64-cpu" and platform_str != "linux/amd64":
+        raise StageError("image_assembly", "native_platform_mismatch",
+                         "The x86-64 CPU assembly recipe must use linux/amd64")
 
     # 1. Extract verified archive members and package them into a deterministic POSIX tar layer.
     archive_bytes: dict[str, bytes] = {}
@@ -1631,6 +1653,10 @@ def build_oci_image_from_archive(
     os.replace(staging, out_dir)
 
     requires = dict(spec.get("requires") or {})
+    if target_profile == "x86-64-cpu" and requires.get("profile") == "cpu-linux":
+        # Preserve the digest of the registered recipe while binding its legacy CPU
+        # profile alias to the Scheduler target in the assembled release.
+        requires["profile"] = target_profile
     if target_profile and "profile" not in requires:
         requires["profile"] = target_profile
     engine_sec, sources = release_mod.engine_section(
@@ -1649,6 +1675,20 @@ def build_oci_image_from_archive(
         "config_digest": config_digest,
         "layer_digest": layer_digest,
     }
+
+
+def _native_paired_fixture(rec):
+    from .lab_manager import PAIRED_VERIFICATION_EXTENSION
+
+    contract = rec["contract"].get("document") or {}
+    extension = (contract.get("extensions") or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    if rec["target_profile"] != "x86-64-cpu" or extension is None:
+        return None
+    roles = {arm["role"]: arm["id"] for arm in contract.get("arms", [])}
+    if set(roles) != {"baseline", "candidate"} or rec["arm"]["id"] != roles["candidate"]:
+        raise StageError("image_assembly", "native_pair_requires_candidate",
+                         "Paired native execution requires a compiled candidate and a pinned stock arm")
+    return roles["baseline"], extension
 
 
 def build_v2_execution_package(
@@ -1723,6 +1763,39 @@ def build_v2_execution_package(
             },
         },
     }
+    if fixture := _native_paired_fixture(rec):
+        from .contract_v2 import arms_for
+
+        stock, extension = fixture
+        stock_spec = release_doc["launch"]["arms"][stock]
+        stock_subject = f"engine-{stock}"
+        lab_task["subjects"][stock_subject] = dict(kind="stock", identity=dict(id=extension["baseline_image_id"]))
+        lab_task["arms"][stock] = dict(subject=stock_subject, args=stock_spec["argv"], env=stock_spec["env"])
+        lab_task["subjects"][subject_name]["identity"]["id"] = image_digest
+        for test in m2_tests:
+            test["measure"] = [metric for metric in test.get("measure", ())
+                               if metric not in {"warm_decode_tok_s", "bit_exact_parity"}]
+            test["arms"] = [stock, arm_id]
+        check_tests = [
+            dict(id=check["id"], check=check["id"], arms=arms_for(contract_doc, check["applies_to"]))
+            for check in contract_doc["correctness"]["checks"]
+        ]
+        # Shared-prefix throughput and token parity have narrower sample sets.
+        metrics = [
+            dict(id=f"measure-{metric}", measure=[metric], arms=[arm_id], requests=requests)
+            for metric, requests in (
+                ("warm_decode_tok_s", contract_requests[-1:]),
+                ("bit_exact_parity", contract_requests),
+            ) if metric in contract_metrics
+        ]
+        paired_tests = {test["id"]: test for test in check_tests + metrics}
+        for test in m2_tests:
+            if test.get("measure"):
+                paired_tests.setdefault(test["id"], test)
+        lab_task["tests"] = list(paired_tests.values())
+        lab_task["deliverables"] = dict(raw_samples=True, sections=["setup", "results", "deviations"])
+        if extension.get("promote_warmed_on_smoke_pass"):
+            lab_task["deliverables"]["sections"] += ["smoke", "warmed_benchmark"]
     exec_pkg = {
         "schema": "factory.lab-package/1",
         "origin": {

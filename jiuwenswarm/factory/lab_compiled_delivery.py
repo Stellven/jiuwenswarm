@@ -84,6 +84,9 @@ def _check_archive(archive_path, receipt, source, profile, target):
         if (len(names) != len(set(names)) or set(names) != {'manifest.json', *files}
                 or any(not item.isfile() for item in members)):
             raise ValueError('The compiled archive members differ from its manifest')
+        with bundle.extractfile(path) as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != files[path]:
+                raise ValueError('The compiled engine executable bytes differ from the manifest SHA-256')
 
 
 def subject_attempt(store, task_id, subject):

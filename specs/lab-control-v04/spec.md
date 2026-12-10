@@ -14,6 +14,10 @@ Sources and allocation: [TASKS](../../docs/code/Missions/LAB-CONTROL-V04/TASKS.m
   resources; raw evidence cannot evict before a real SHA-256 ingest ACK.
 - AC-006: real local mailbox and HTTP/command-adapter loops and all requested
   upstream lab/pipeline regression tests pass without upstream core edits.
+- AC-007: an admitted `linux/amd64` Scheduler executable can complete the
+  paired Lab smoke and warmed benchmark in local x86-64 Linux subprocesses.
+  Executable mismatches block launch. Reports retain the activation logs and
+  process peak RSS, and every started subprocess is reaped.
 
 Non-goals: production GPU performance/threshold validation, host route wiring,
 real Spark execution, final storage selection or signed-off team agreements.

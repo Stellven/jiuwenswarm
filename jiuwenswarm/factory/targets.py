@@ -1,9 +1,17 @@
 """Explicit hardware identities shared by requests, labels and admission."""
+import os
+
 PROFILES = {
     'x86-64-cpu': {'architecture': 'amd64'},
     'jetson-orin': {'architecture': 'arm64', 'cuda': '12.6', 'sm': '87'},
     'spark-gb10': {'architecture': 'arm64', 'cuda': '13', 'sm': '121'},
 }
+
+def uses_native_x86(profile, engine=None):
+    platform = (engine or {}).get('platform') or {}
+    return (profile == 'x86-64-cpu' or os.environ.get('FACTORY_LAB_EXECUTION_MODE') == 'native_x86_64'
+            or (platform.get('os') == 'linux' and platform.get('architecture') == 'amd64'
+                and bool(os.environ.get('FACTORY_LAB_NATIVE_BINARY'))))
 
 def profile(target):
     name = target.get('profile') if isinstance(target, dict) else target
