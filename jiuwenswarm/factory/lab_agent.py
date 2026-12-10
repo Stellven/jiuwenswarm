@@ -511,8 +511,12 @@ class QueueAdapter:
                 for arm in test['arms']:
                     ref, build = image(arm)
                     admission = manager.admit(task_id, ref, build)
+                    subject = package['subjects'][lab_task['arms'][arm]['subject']]
+                    capsule = subject['identity'].get('capsule_execution')
+                    options = dict(node_id=package['origin'].get('node_id'), capsule=capsule) if capsule is not None else {}
                     attempt = manager.submit_run(task_id, admission['admission_id'], contract_id,
-                                                 dict(env=lab_task['arms'][arm].get('env', {})), f'{request_id}:{test["id"]}:{arm}')
+                                                 dict(env=lab_task['arms'][arm].get('env', {})),
+                                                 f'{request_id}:{test["id"]}:{arm}', **options)
                     submitted.append(dict(test=test['id'], arm=arm, attempt_id=attempt['attempt_id'], mode='run'))
             return submitted
         finally:
@@ -603,6 +607,8 @@ class QueueAdapter:
             return None
         if 'submitted' not in state:
             try:
+                if package.get('release') and any('capsule_execution' in s['identity'] for s in package['subjects'].values()):
+                    state['admission'] = agent.admission(request_id) or agent.admit(request_id)
                 state['submitted'] = self.submit(request_id, package)
             except Exception as exc:
                 return agent.fail(request_id, f'submission failed: {type(exc).__name__}: {str(exc)[:300]}')
@@ -614,6 +620,8 @@ class QueueAdapter:
             return None
         with tempfile.TemporaryDirectory(prefix='factory-scratch-') as scratch:
             report, files = self.build_report(package, polled, scratch)
+            if state.get('admission'):
+                report['admission'] = state['admission']
             return agent.report(request_id, report, files)
 
 

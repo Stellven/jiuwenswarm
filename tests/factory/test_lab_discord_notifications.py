@@ -674,11 +674,11 @@ def notification_lab(tmp_path, monkeypatch):
             server.server_close()
 
 
-def _ready_notification_report(lab, tmp_path, task_id, *, trusted=True):
+def _ready_notification_report(lab, tmp_path, task_id, *, trusted=True, verdict='pass'):
     manager = lab.manager
     with Store(manager.factory_home) as store:
         _, request_id = _make_contract_and_package(store, task_id, manager._mailbox('spark-01', 'factory'), tmp_path)
-    _submit_fixture_report(RemoteMailbox(lab.mailbox_url, token='ltok'), request_id, tmp_path)
+    _submit_fixture_report(RemoteMailbox(lab.mailbox_url, token='ltok'), request_id, tmp_path, verdict=verdict)
     record = dict(run_id='run-' + task_id, factory_run_id='factory-' + task_id, task_id=task_id,
                   target_id='spark-01', request_id=request_id, state='requested', created_at='fixture',
                   _instructions={'auto_request_diagnosis': False})
@@ -705,6 +705,7 @@ def _wait_for_notification(outbox, task_id, request_id, timeout=5):
     {'timeout_s': 'SUPER_SECRET_TOKEN_XYZ'},
     {'timeout_s': float('nan')},
     {'webhook_url_file': ['SUPER_SECRET_TOKEN_XYZ']},
+    {'webhook_url_file': '~codex-no-such-notification-user/SUPER_SECRET_TOKEN_XYZ'},
 ])
 def test_invalid_optional_settings_do_not_stop_manager(notification_lab, tmp_path, capsys, bad_settings):
     lab = notification_lab
@@ -896,3 +897,135 @@ def test_worker_exit_after_send_recovers_without_duplicate(notification_lab, tmp
     assert restarted.discord_outbox.process_pending() == []  # The unfinished lease is still held.
     assert restarted.discord_outbox.process_pending(now=time.time() + 70)[0]['status'] == 'already_sent'
     assert len(lab.state['received']) == 1
+
+
+@pytest.mark.parametrize('other_channel', [False, True])
+@pytest.mark.parametrize('verdict', ['pass', 'fail'])
+def test_workers_preserve_intended_destination_and_policy(notification_lab, tmp_path, other_channel, verdict):
+    lab = notification_lab
+    lab.manager.discord.config.notify_on = 'approved'
+    record = _ready_notification_report(lab, tmp_path, 'bound-destination', verdict=verdict)
+    lab.manager._collect_experiment(record)
+    url, server, state = _start_mock_discord()
+    try:
+        cfg = DiscordWebhookConfig.from_sources(
+            webhook_url=url if other_channel else lab.hook_file.read_text(), notify_on='all', allow_local=True, env={})
+        other = DiscordNotificationOutbox(DiscordReportNotifier(cfg, state_file=lab.manager.discord.state_file),
+                                         lab.manager.factory_home)
+        assert other.register(record['task_id'], record['request_id'])['reason'] == 'destination_policy_mismatch'
+        assert other.process_pending() == []
+        assert state['received'] == lab.state['received'] == []
+        receipts = lab.manager.discord_outbox.process_pending()
+        assert receipts[0]['status'] == ('sent' if verdict == 'pass' else 'skipped')
+        assert len(lab.state['received']) == (1 if verdict == 'pass' else 0)
+        assert state['received'] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_collector_recovers_intent_after_outbox_database_lock(notification_lab, tmp_path):
+    import sqlite3
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'locked-registration')
+    with lab.manager.discord_outbox._connect():
+        pass
+    lock = sqlite3.connect(lab.manager.discord_outbox.path, isolation_level=None)
+    lock.execute('BEGIN IMMEDIATE')
+    logs = []
+    try:
+        with Store(lab.manager.factory_home) as store:
+            collector = LabManager(store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox')
+            collect_pending(store, manager=collector, notifier=lab.manager.discord, log=logs.append)
+            assert store.read(record['task_id'], record['request_id'] + ':report')['values']['valid']
+            assert store.read(record['task_id'], record['request_id'] + ':discord-intent')['values']['authorized']
+        assert logs[0]['discord'] == 'pending'
+        assert lab.state['received'] == []
+    finally:
+        lock.rollback()
+        lock.close()
+    # No Manager.start/recollection: recovery uses only the saved intent and report.
+    restarted = NSparkLabManager(lab.config_path)
+    assert restarted.discord_outbox.process_pending()[0]['status'] == 'sent'
+    assert restarted.discord_outbox.process_pending() == []
+    assert len(lab.state['received']) == 1
+
+
+def test_standalone_collector_preserves_legacy_admission(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'legacy-collector', trusted=False)
+    assert lab.manager._register_discord_experiment(record)['reason'] == 'untrusted_legacy_admission'
+    with Store(lab.manager.factory_home) as store:
+        collector = LabManager(store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox')
+        collect_pending(store, manager=collector, notifier=lab.manager.discord, log=lambda _: None)
+        assert store.read(record['task_id'], record['request_id'] + ':report')['values']['valid']
+    restarted = NSparkLabManager(lab.config_path)
+    assert restarted.discord_outbox.process_pending() == []
+    assert lab.state['received'] == []
+
+
+def test_collector_retries_if_intent_itself_cannot_be_persisted(notification_lab, tmp_path, monkeypatch):
+    import sqlite3
+    from jiuwenswarm.factory.store import NotFound
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'intent-write-failure')
+    append = Store.append_observation
+
+    def unavailable(store, task_id, observation):
+        if observation['kind'] == 'lab_discord_intent':
+            raise sqlite3.OperationalError('database is locked')
+        return append(store, task_id, observation)
+
+    with Store(lab.manager.factory_home) as store:
+        collector = LabManager(store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox')
+        with monkeypatch.context() as patch:
+            patch.setattr(Store, 'append_observation', unavailable)
+            collect_pending(store, manager=collector, notifier=lab.manager.discord, log=lambda _: None)
+        with pytest.raises(NotFound):
+            store.read(record['task_id'], record['request_id'] + ':report')
+        collect_pending(store, manager=collector, notifier=lab.manager.discord, log=lambda _: None)
+        assert store.read(record['task_id'], record['request_id'] + ':report')['values']['valid']
+    assert lab.manager.discord_outbox.process_pending()[0]['status'] == 'sent'
+    assert len(lab.state['received']) == 1
+
+
+def test_stored_receipt_renders_complete_markdown(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'full-markdown')
+    lab.manager._collect_experiment(record)
+    assert lab.manager.discord_outbox.process_pending()[0]['status'] == 'sent'
+    posted = lab.state['received'][0]
+    _, attachment = _parse_multipart(posted['content_type'], posted['body'])
+    markdown = attachment[1].decode('utf-8')
+    with Store(lab.manager.factory_home) as store:
+        envelope = json.loads(store.artifact_bytes(record['task_id'], record['request_id'] + ':report.json'))
+    assert '## 4. Raw evidence, deviations and errors' in markdown
+    assert 'Mailbox message' in markdown and envelope['id'] in markdown
+    assert 'samples' in markdown
+
+
+def test_explicit_notifications_deduplicate_per_destination(tmp_path):
+    url1, server1, state1 = _start_mock_discord()
+    url2, server2, state2 = _start_mock_discord()
+    try:
+        for url in (url1, url2):
+            cfg = DiscordWebhookConfig.from_sources(webhook_url=url, allow_local=True, env={})
+            notifier = DiscordReportNotifier(cfg, state_file=tmp_path / 'receipts.json')
+            assert notifier.notify_report(_sample_collected(), task_id='t')['status'] == 'sent'
+            assert notifier.notify_report(_sample_collected(), task_id='t')['status'] == 'already_sent'
+        assert len(state1['received']) == len(state2['received']) == 1
+    finally:
+        for server in (server1, server2):
+            server.shutdown()
+            server.server_close()
+
+
+def test_unbound_legacy_queue_is_not_assigned_to_current_channel(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_notification_report(lab, tmp_path, 'old-unbound-queue')
+    with lab.manager.discord_outbox._connect() as db:
+        db.execute('INSERT INTO notifications(task_id, request_id, context) VALUES (?, ?, ?)',
+                   (record['task_id'], record['request_id'], '{}'))
+    lab.manager._collect_experiment(record)
+    assert lab.manager.discord_outbox.process_pending() == []
+    assert lab.state['received'] == []

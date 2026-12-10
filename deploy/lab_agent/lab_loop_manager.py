@@ -2049,7 +2049,7 @@ class NSparkLabManager:
         for record in self.deliveries.list_deliveries():
             request_id = record.get("agent_request_id")
             if request_id:
-                self.discord_outbox.register(record["task_id"], request_id, target_id=record.get("target_id"),
+                self.discord_outbox.register(record["task_id"], request_id, authorized=True, target_id=record.get("target_id"),
                                              factory_run_id=record.get("run_id"), run_id=record["request_id"])
         self.discord_outbox.start()
         try:
@@ -2666,10 +2666,6 @@ class NSparkLabManager:
         report_sha256 = hashlib.sha256(envelope_bytes).hexdigest()
 
         task_id = rec["task_id"]
-        discord_receipt = self.discord_outbox.register(
-            task_id, agent_req_id, target_id=target_id,
-            factory_run_id=rec.get("run_id"), run_id=request_id,
-        )
         with Store(self.factory_home) as store:
             try:
                 store.get_task(task_id)
@@ -2680,6 +2676,10 @@ class NSparkLabManager:
                     "contract_id": rec["contract"]["id"],
                     "constraints": {"contract_sha256": rec["contract"]["sha256"]},
                 })
+            discord_receipt = self.discord_outbox.register(
+                task_id, agent_req_id, authorized=True, target_id=target_id,
+                factory_run_id=rec.get("run_id"), run_id=request_id,
+            )
             pkg_art_id = f"lab-package:{exec_pkg['package_id']}"
             store.put_artifact(task_id, pkg_art_id, (canonical(exec_pkg) + "\n").encode("utf-8"), "application/json", None)
             report_art_id = f"{agent_req_id}:report.json"

@@ -58,6 +58,13 @@ def collect_pending(store, manager=None, log=print, notifier=None):
             # Persist intent before report() commits its observation. The worker can
             # recover after a crash in the gap between ingestion and this function returning.
             notification = outbox.register(task_id, request_id) if outbox and outbox.enabled else None
+            if notification and notification['status'] == 'failed':
+                # No durable intent exists yet (for example the report Store is
+                # locked). Leave this request eligible for the next collection
+                # pass instead of committing a report that can never be retried.
+                log(dict(task_id=task_id, request_id=request_id, error=notification.get('error'),
+                         discord='registration_pending'))
+                continue
             result = manager.report(task_id, request_id, expected_node_id=expected_node_id)
             if result['state'] not in TERMINAL:
                 continue

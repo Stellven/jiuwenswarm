@@ -10,6 +10,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -549,7 +550,7 @@ class DiscordWebhookConfig:
         """Optional service configuration must never prevent Lab startup."""
         try:
             return cls.from_sources(**sources)
-        except (OSError, ValueError, TypeError, OverflowError):
+        except (OSError, ValueError, TypeError, OverflowError, RuntimeError):
             # Do not echo invalid values: a misplaced secret need not look like a URL.
             diagnostic = ('Discord notifications disabled: invalid or unreadable optional configuration; '
                           'check webhook_url_file, notify_on and timeout_s')
@@ -628,6 +629,16 @@ class DiscordReportNotifier:
     def enabled(self) -> bool:
         return bool(self.config.enabled and self.config.webhook_url)
 
+    @property
+    def destination_id(self) -> str:
+        # Persist a fingerprint, never a webhook credential.
+        return hashlib.sha256((self.config.webhook_url or '').encode()).hexdigest()
+
+    @property
+    def delivery_key(self) -> str:
+        settings = [self.destination_id, self.config.notify_on, self.config.attach_markdown, self.config.username]
+        return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
     def status_summary(self, *, include_redacted_url: bool = False) -> dict:
         summary = {
             'enabled': self.enabled,
@@ -698,9 +709,8 @@ class DiscordReportNotifier:
             finally:
                 os.close(fd)
 
-    @staticmethod
-    def _receipt_key(task_id: str, request_id: str, report_sha256: str) -> str:
-        return f'{task_id}:{request_id}:{report_sha256}'
+    def _receipt_key(self, task_id: str, request_id: str, report_sha256: str) -> str:
+        return f'{self.destination_id}:{task_id}:{request_id}:{report_sha256}'
 
     def notify_report(
         self,
@@ -781,6 +791,7 @@ class DiscordReportNotifier:
                     'http_status': resp.get('http_status'),
                     'message_id': resp.get('message_id'),
                     'channel_id': resp.get('channel_id'),
+                    'destination_id': self.destination_id,
                     'attachment_name': attachment[0] if attachment else None,
                 }
                 self._sent[key] = receipt
@@ -813,6 +824,7 @@ def stored_report(store: Store, task_id: str, request_id: str) -> dict:
         'request_id': request_id, 'state': 'reported', 'published': True,
         'valid': bool(values.get('valid')), 'problems': list(values.get('problems') or []),
         'evidence_id': obs['obs_id'], 'report': dict(body if isinstance(body, dict) else {}, **values),
+        'report_message_id': envelope.get('id'),
         'report_artifact_id': artifact_id, 'report_sha256': sha,
     }
 

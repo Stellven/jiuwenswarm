@@ -245,3 +245,17 @@ In Autonomous mode, an eligible diagnosis of an enrolled run can produce a struc
 When a diagnosis identifies a needed change but lacks the capsule ID, the orchestrator saves the finding and dispatches a read-only QA lookup under the active allowance. QA can inspect operation names, capsule IDs and release evidence from the enrolled Factory node. An existing-capsule repair needs a verified ID and parent release. A new-capsule proposal needs evidence of the missing capability and an available ID. Direct fixes retain the diagnosis patch and its enrolled parent.
 
 The operator cockpit shows lookup progress under **Capsule lookup**. A temporary receiver failure schedules another attempt with backoff. If the evidence is ambiguous, RSI keeps the request pending and checks for updated inventory before spending tokens on another QA call. Other capsule submissions can proceed while QA works. The original request resumes automatically when the checks pass.
+
+### Durable repair cases
+
+An enrolled repair retains the original finding, claim, success criterion and next actor in the controller journal. A route can pin a consumer check in its `success` field. For example, a numeric result can use this shape (supply the actual digest when enrolling).
+
+```json
+{"kind":"node","operation":"evaluate","inputs_sha256":"<SHA-256 of fresh CCv2 inputs>","output_path":["result","max_abs_error"],"expected":1}
+```
+
+Compute the input digest with Python's `hashlib.sha256(jiuwenswarm.ccv2.ccv2.encoded(inputs)).hexdigest()`. This preserves integer precision and the JSON representation of floats. Factory registration leaves the case open. The enrolled host checks the CCv2 call ledger against the requesting node, its dispatch, registration, child release, operation, input digest and expected output. Historical acknowledgements on a matching enrolled route can restart receipt collection. Routes without a machine-checkable criterion retain an open case.
+
+For a performance claim, enroll `kind: "lab"` with the sealed `contract_sha256`, `test_id`, `workload` (or null), `metric`, `unit`, `baseline_arm`, `candidate_arm` and nonnegative `minimum_gain` in that unit. For named indirect proposals, the case records the parent release from Scheduler's admitted request. The Factory queue can attest paired `decode_ms_per_token` cells for image-backed CCv2 operations. Enroll each subject's immutable image and exact capsule command as described in the [Lab Manager guide](../../../jiuwenswarm/factory/ccs/lab_manager/LAB-MANAGER.md#measuring-an-image-backed-capsule-repair). Each arm must trace to its own native worker result and Manager evaluation under the requesting node. A benchmark without those links leaves the case waiting for Lab. A regression, no improvement, or insufficient gain returns the comparison to diagnosis.
+
+With the operations directory and enrollment configured, run `node operations/orchestrator.mjs repair-cases` to see the durable state. `repair-poll` processes outstanding receipts once. The daemon does this during its normal tick even after the token allowance runs out. To stop a case, pass `{"case_id":"…","reason":"…"}` on stdin to `repair-stop`. For a diagnosis awaiting more evidence, pass `{"case_id":"…","ref":{"id":"…","sha256":"…"},"reason":"…"}` to `repair-evidence`. Diagnosis consumes the new evidence under the existing allowance and approval controls.

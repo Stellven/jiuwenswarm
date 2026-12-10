@@ -10,7 +10,29 @@ import threading
 import time
 
 from .lab_discord import DiscordReportNotifier, redact_webhook_url, stored_report
-from .store import NotFound, Store
+from .store import FactoryError, NotFound, Store
+
+
+def notification_authorized(store: Store, task_id: str, request_id: str) -> bool:
+    """Use the same persisted admission for Manager and standalone collection."""
+    state_path = store.home.parent / 'manager-runs.json'
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        if not isinstance(state, dict) or not isinstance(state.get('runs', {}), dict):
+            raise ValueError('Invalid persisted notification admission')
+        runs = state.get('runs', {})
+        if not all(isinstance(r, dict) for r in runs.values()):
+            raise ValueError('Invalid persisted notification admission')
+        matches = [r for r in runs.values() if r.get('task_id') == task_id]
+        if matches:
+            return all(r.get('_notification_authorized') is True for r in matches)
+    # Ordinary Factory requests have trusted local publication records. Generated
+    # legacy gateway packages additionally require the persisted admission above.
+    request = store.read(task_id, request_id + ':request')['values']
+    package = json.loads(store.artifact_bytes(task_id, 'lab-package:' + request['package_id']))
+    return not any('factory.lab-loop' in (part.get('extensions') or {}) for part in (
+        package.get('lab_task', {}), package.get('contract', {}).get('document', {}),
+    ))
 
 
 class DiscordNotificationOutbox:
@@ -46,6 +68,12 @@ class DiscordNotificationOutbox:
                 state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
                 available_at REAL NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0,
                 receipt TEXT, PRIMARY KEY (task_id, request_id))''')
+            if 'delivery_key' not in {r['name'] for r in db.execute('PRAGMA table_info(notifications)')}:
+                try:
+                    db.execute("ALTER TABLE notifications ADD COLUMN delivery_key TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    if 'delivery_key' not in {r['name'] for r in db.execute('PRAGMA table_info(notifications)')}:
+                        raise
             yield db
         finally:
             db.close()
@@ -54,23 +82,61 @@ class DiscordNotificationOutbox:
     def _error(exc):
         return {'status': 'failed', 'error': redact_webhook_url(str(exc))}
 
-    def register(self, task_id: str, request_id: str, **context) -> dict:
+    def register(self, task_id: str, request_id: str, *, authorized: bool | None = None, **context) -> dict:
         """Persist trusted request identity before any report is ingested; no HTTP calls."""
         if not self.enabled:
             return {'status': 'disabled'}
         try:
-            with self._connect() as db:
-                db.execute('INSERT OR IGNORE INTO notifications(task_id, request_id, context) VALUES (?, ?, ?)',
-                           (task_id, request_id, json.dumps(context)))
-                row = db.execute('SELECT * FROM notifications WHERE task_id=? AND request_id=?',
-                                 (task_id, request_id)).fetchone()
+            with Store(self.home) as store:
+                if authorized is False or (authorized is None and not notification_authorized(store, task_id, request_id)):
+                    return {'status': 'skipped', 'reason': 'untrusted_legacy_admission'}
+                obs_id = request_id + ':discord-intent'
+                try:
+                    intent = store.read(task_id, obs_id)['values']
+                except NotFound:
+                    intent = dict(request_id=request_id, delivery_key=self.notifier.delivery_key,
+                                  context=context, authorized=True)
+                    try:
+                        store.append_observation(task_id, dict(obs_id=obs_id, kind='lab_discord_intent', values=intent,
+                            limitations='Authorized notification intent; delivery is not yet acknowledged.'))
+                    except ValueError:
+                        intent = store.read(task_id, obs_id)['values']
+            if intent['delivery_key'] != self.notifier.delivery_key:
+                return {'status': 'skipped', 'reason': 'destination_policy_mismatch'}
+        except (FactoryError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            return self._error(exc)
+        # The authoritative intent is already in the report Store. A transient
+        # lock in the delivery database cannot discard it after report ingestion.
+        try:
+            row = self._enqueue(task_id, intent)
+            if row['delivery_key'] and row['delivery_key'] != self.notifier.delivery_key:
+                return {'status': 'skipped', 'reason': 'destination_policy_mismatch'}
             self.wake()
             return self._receipt(row)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            return self._error(exc)
+        except (OSError, sqlite3.Error) as exc:
+            self.wake()
+            return dict(self._error(exc), status='pending', task_id=task_id, request_id=request_id)
+
+    def _enqueue(self, task_id, intent):
+        with self._connect() as db:
+            db.execute('INSERT OR IGNORE INTO notifications(task_id, request_id, context, delivery_key) VALUES (?, ?, ?, ?)',
+                       (task_id, intent['request_id'], json.dumps(intent['context']), intent['delivery_key']))
+            return db.execute('SELECT * FROM notifications WHERE task_id=? AND request_id=?',
+                              (task_id, intent['request_id'])).fetchone()
+
+    def _reconcile(self):
+        with Store(self.home) as store:
+            rows = store._db.execute('SELECT task_id, "values" FROM observations WHERE kind=?',
+                                     ('lab_discord_intent',)).fetchall()
+        for row in rows:
+            intent = json.loads(row['values'])
+            if intent.get('authorized') is True and intent.get('delivery_key') == self.notifier.delivery_key:
+                self._enqueue(row['task_id'], intent)
 
     @staticmethod
     def _receipt(row) -> dict:
+        if not row['delivery_key']:
+            return {'status': 'blocked', 'reason': 'legacy_destination_unknown'}
         receipt = json.loads(row['receipt']) if row['receipt'] else {}
         if row['state'] == 'pending':
             return dict(receipt, status='pending', task_id=row['task_id'], request_id=row['request_id'],
@@ -82,8 +148,8 @@ class DiscordNotificationOutbox:
             return None
         try:
             with self._connect() as db:
-                row = db.execute('SELECT * FROM notifications WHERE task_id=? AND request_id=?',
-                                 (task_id, request_id)).fetchone()
+                row = db.execute('SELECT * FROM notifications WHERE task_id=? AND request_id=? AND delivery_key=?',
+                                 (task_id, request_id, self.notifier.delivery_key)).fetchone()
             return self._receipt(row) if row else None
         except (OSError, ValueError, sqlite3.Error) as exc:
             return self._error(exc)
@@ -93,8 +159,9 @@ class DiscordNotificationOutbox:
             return
         try:
             with self._connect() as db:
-                db.execute("UPDATE notifications SET state='done', receipt=? WHERE task_id=? AND request_id=?",
-                           (json.dumps({'status': 'skipped', 'reason': 'terminal_without_report'}), task_id, request_id))
+                db.execute("UPDATE notifications SET state='done', receipt=? WHERE task_id=? AND request_id=? AND delivery_key=?",
+                           (json.dumps({'status': 'skipped', 'reason': 'terminal_without_report'}), task_id, request_id,
+                            self.notifier.delivery_key))
         except (OSError, sqlite3.Error) as exc:
             print(f'Discord outbox: {self._error(exc)["error"]}', file=sys.stderr)
 
@@ -102,11 +169,12 @@ class DiscordNotificationOutbox:
         """One bounded worker pass. Persisted leases recover work after a worker exits."""
         if not self.enabled:
             return []
+        self._reconcile()
         current = time.time() if now is None else now
         with self._connect() as db:
-            rows = db.execute("SELECT * FROM notifications WHERE state='pending' AND available_at<=? "
+            rows = db.execute("SELECT * FROM notifications WHERE delivery_key=? AND state='pending' AND available_at<=? "
                               'AND lease_until<=? ORDER BY available_at, rowid LIMIT ?',
-                              (current, current, limit)).fetchall()
+                              (self.notifier.delivery_key, current, current, limit)).fetchall()
         receipts = []
         for row in rows:
             if self._stop.is_set():
