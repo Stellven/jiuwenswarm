@@ -1,0 +1,15 @@
+{
+  "format": "factory.pack-manifest/1",
+  "files": [
+    {
+      "name": "MiMo-MOPD-uniform-iq2-xs-00001-of-00002.gguf",
+      "bytes": 5948960,
+      "sha256": "7d38b45f8e70346d0d9d7d88862c1f9b76c655c330fad426889d4bf61b1e6df1"
+    },
+    {
+      "name": "MiMo-MOPD-uniform-iq2-xs-00002-of-00002.gguf",
+      "bytes": 94030305376,
+      "sha256": "2c90f3ac6f5d5cf7d7a8e46005e34e229b6051153252b57b3569c44998629384"
+    }
+  ]
+}
