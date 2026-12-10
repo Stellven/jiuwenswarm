@@ -25,7 +25,7 @@ You do **not** hand-copy ontology hashes, model profiles, platform specs, target
 Invoke from the repository root with `python -B system-ontology/compiler/intent_compile.py ...` (or `python -B compiler/intent_compile.py ...` from inside `system-ontology/`).
 
 ### Step 1 — Ground the request
-Run once (accepts `--task-dir <dir>` with `task.json` matching `references/task-input.schema.json`, `--input <file.json>` for `intent.task-input/1` / `factory.task-input/1` / native JSON, OR `--text "<plain English request>"`; optionally attach resources with repeatable `--doc`, `--dataset`, and `--code-dir`):
+Run once (accepts `--task-dir <dir>` with `task.json` matching `references/task-input.schema.json`, `--input <file.json>` for `intent.task-input/1` / `factory.task-input/1` / native JSON, OR `--text "<plain English request>"`; optionally attach resources with repeatable `--doc`, `--dataset`, `--code-dir`, `--pack`, `--reference-pack`, `--physical-target`, `--parent-commit`/`--parent-run`/`--parent-tree`/`--parent-engine-identity`/`--parent-report-ref`, `--stock-report-ref`, `--shared-stock-policy`, `--delivery-mode`, `--delivery-count`):
 ```bash
 python -B system-ontology/compiler/intent_compile.py ground --task-dir <task-dir> --out-dir <work-dir>
 # or:
@@ -102,7 +102,8 @@ Pick the `objective.kind` (`references/checks.yaml`) whose owed result matches t
 - **Mandatory `output_level`:** Every `engine_changed: true` contract (including 1-arm `enable`) MUST have 1 `form: invariant`, `from: {origin: output_level}` obligation; while `allowed_transformations` is `UNSET`, use `verdict: {withheld: U-allowed, until_then: report, rule_once_decided: ..., instrument: ...}`.
 - Every `verdict.rule` and every withheld verdict with `until_then: report` names a concrete instrument. Use the instrument need from the grounding packet for uncomputed quantities and budgets measured through them. Comparisons to a reference or baseline require `N-baseline` when comparable evidence is absent.
 - **Multi-arm `EVIDENCE`:** ALWAYS declare `arms` on every `EVIDENCE` obligation (you may split `EVIDENCE` so arms not needing `N-ranking` do not block on it), and include ALL observed requirements across `EVIDENCE.deliverable.verifies`.
-- **Multi-change optional solo arms:** When a multi-change optional `change` request asks for independent/alone activation, declare `reference`, `"off"`, `"on"`, PLUS one solo `on-<feature>` arm per changed node type:
+- **Multi-change optional solo arms:** When a multi-change optional `change` request asks for independent/alone activation **and `ground.yaml` does NOT specify `grounding.delivery`**, declare `reference`, `"off"`, `"on"`, PLUS one solo `on-<feature>` arm per changed node type:
+  - When `ground.yaml` specifies `grounding.delivery`, do **NOT** declare `"off"` or `on-<feature>` solo arms; use role-tagged arms per §4 instead.
   - Map each `on-*` arm 1-to-1 to its changed node type in the positive clause (before `;`/`without`/`while`) of its `settings`/activation statement;
   - Check each `on-*` arm with an activation bound against `"off"`. Include every solo arm and `"on"` in relative guards and `output_level`.
   - Never cite a new `telemetry` recorder as the instrument on arms where telemetry is OFF (split external wall-clock timers from recorder-only breakdown).
@@ -114,10 +115,12 @@ Pick the `objective.kind` (`references/checks.yaml`) whose owed result matches t
 - Quote YAML string values containing colons, key-value phrases, or special characters, including strings nested under `from` and `says`. Write `"wait_for_report false."`, `"off"`, and `"on"` as quoted strings.
 - Reference an `N-*` or `U-*` ID only when it appears verbatim in `ground.yaml` or you declare it under `extra_needs` or `extra_undecided`. When the user supplies a concrete value for an undecided target requirement, quote the request and use that value for the request-specific arm setting or obligation. Keep any target-wide verdict that still requires an owner decision withheld on the canonical target ID.
 
-### 4. Optional `delivery` (Multi-Delivery / Source-Only)
+### 4. Optional `delivery` (Multi-Delivery / Source-Only) & Grounded Campaign Arms
 - Emit top-level `delivery` in `decision.yaml` **only** when the user explicitly asks for multiple deliveries, candidate distinctness, or a `source_only` handoff; omit it for ordinary single built deliveries (never fabricate a count or emit `delivery: {}`).
 - Allowed fields: `min_deliveries` (`1..16`), `max_deliveries` (`1..16`, `min_deliveries <= max_deliveries`), `mode` (`source_only | built`), `distinct` (`boolean`).
 - Only when `delivery.mode: source_only` may `enable`/`change`/`improve` omit `BUILD`; then `EVIDENCE` depends directly on `SOURCE`/`IMPLEMENT`.
+- Whenever `ground.yaml` carries `grounding.delivery` (`min_deliveries`/`max_deliveries` or `delivery_mode`/`delivery_count`), you **MUST** use role-tagged `arms.list` entries: `role: stock` (plus `role: parent` when following an accepted parent run, or `role: cross_quant_reference` for Run 3) alongside exact `min_deliveries..max_deliveries` `role: candidate` arm(s) (matching staged pack count in Run 3). Do **NOT** emit legacy un-role-tagged `reference`/`"off"`/`"on"` or solo `on-*` arms on grounded-delivery contracts (`"off"` and every `on-*` arm count as separate candidate deliveries and fail admission); instead, declare default-on features and per-feature opt-outs in `objective.features` and `arms.recorded_settings`, and bind optional `OPT-OFF` / `OPT-ON` checks over `arms: [<candidate>, <stock_or_parent>]`.
+- Grounded multi-run campaigns (parent lineage, shared stock policies, or multi-pack comparisons) use `arms.list` with `role` (`stock | candidate | parent | cross_quant_reference`), `from` (lineage parent arm id), `pack` (staged/reference `pack_id`), and `is`, alongside optional `arms.stock_report_ref` / `arms.shared_stock_policy` and `objective.features` (`name`/`id`, `default_on`, `opt_out`/`flag`, `optional`, `description`). Grounded shard digests, manifests, physical target, and parent provenance are projected deterministically from `ground.yaml`/`request.json` and `assemble_core.py` sets `contract.disposition: resolved`.
 
 ---
 

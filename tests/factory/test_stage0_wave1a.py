@@ -239,7 +239,21 @@ def test_scrub_preserves_keys_and_ids_redacts_secrets_and_paths():
 
 
 def test_case0_zero_knowledge_zh_conflict_advisor_and_1step_lock(tmp_path: Path):
-    plan = so_stage0.build_stage0_plan(CASE0_ZH, onto_dir=ONTO_ROOT)
+    plan_amb = so_stage0.build_stage0_plan(CASE0_ZH, onto_dir=ONTO_ROOT)
+    assert plan_amb["schema"] == "stage0.plan/1"
+    assert plan_amb["state"] == "AWAIT_CONFIRMATION"
+    assert plan_amb["blocked_reason"] == "ambiguous_target"
+    assert plan_amb["questions"][0]["id"] == "select_target"
+    assert {o["id"] for o in plan_amb["questions"][0]["options"]} == {
+        "spec/mimo-mxfp4-on-dgx-spark/target",
+        "spec/mimo-uniform-iq2-xs-on-dgx-spark/target",
+    }
+
+    plan = so_stage0.build_stage0_plan(
+        CASE0_ZH,
+        onto_dir=ONTO_ROOT,
+        answers={"select_target": "spec/mimo-mxfp4-on-dgx-spark/target"},
+    )
     assert plan["schema"] == "stage0.plan/1"
     assert plan["state"] == "AWAIT_CONFIRMATION"
     assert 1 <= len(plan["questions"]) <= 5
@@ -258,7 +272,10 @@ def test_case0_zero_knowledge_zh_conflict_advisor_and_1step_lock(tmp_path: Path)
         so_stage0.lock_and_materialize(plan, tmp_path / "blocked", onto_dir=ONTO_ROOT)
     assert e_gate.value.code == "confirmation_gate_blocked"
 
-    ans = {q["id"]: q["recommended_option_id"] for q in plan["questions"]}
+    ans = {
+        "select_target": "spec/mimo-mxfp4-on-dgx-spark/target",
+        **{q["id"]: q["recommended_option_id"] for q in plan["questions"]},
+    }
     plan_ready = so_stage0.build_stage0_plan(CASE0_ZH, onto_dir=ONTO_ROOT, answers=ans, plan_id="s0-fixed")
     assert plan_ready["state"] == "READY_TO_LOCK"
     mat = so_stage0.lock_and_materialize(plan_ready, tmp_path / "c0 spaced dir", onto_dir=ONTO_ROOT)
@@ -362,7 +379,7 @@ def test_multi_pool_qwen_vram_misfit_and_muse_unset_preservation(tmp_path: Path)
     assert q_mat["overlay_check"]["ok"] is True
 
     # DGX Spark uses measured allocatable 127.25 decGB (118.51 GiB), NOT nominal 128 decGB (119.21 GiB)
-    p119 = so_stage0.build_stage0_plan("Improve MiMo on DGX Spark within 119 GiB", onto_dir=ONTO_ROOT)
+    p119 = so_stage0.build_stage0_plan("Improve MiMo MXFP4 on DGX Spark within 119 GiB", onto_dir=ONTO_ROOT)
     assert p119["system_facts"]["pool_capacity_bytes"] == 127_250_000_000
     assert any(q["kind"] == "infeasible_memory_budget" for q in p119["questions"])
 
@@ -492,7 +509,7 @@ def test_case4_adversarial_firewalls_unknown_models_and_strict_answers():
     assert any(i["field"] == "context_length" and i["value"] == 1000000 for i in acc_s)
 
     # Earlier lowercase "108 gib" does NOT shadow a valid deterministic "108 GiB"
-    p_shadow = so_stage0.build_stage0_plan("Note: not 108 gib; cap MiMo under 108 GiB on DGX Spark", onto_dir=ONTO_ROOT)
+    p_shadow = so_stage0.build_stage0_plan("Note: not 108 gib; cap MiMo MXFP4 under 108 GiB on DGX Spark", onto_dir=ONTO_ROOT)
     assert p_shadow["intent_choices"]["memory_limit"] == "108 GiB" and p_shadow["fields"]["memory_limit"]["quote"] == "108 GiB"
 
     # Untrusted llm_extractor alone cannot skip Advisor gate OR streaming UNSET gate
@@ -518,23 +535,23 @@ def test_case4_adversarial_firewalls_unknown_models_and_strict_answers():
     ], no_cap_facts)[0] is False
 
     # Negation guard + optional re- prefix + CJK-adjacent byte extraction + secondary unit_basis_1
-    p_neg = so_stage0.build_stage0_plan("Preserve exact weights, do not re-quantize; improve MiMo on DGX Spark", onto_dir=ONTO_ROOT)
+    p_neg = so_stage0.build_stage0_plan("Preserve exact weights, do not re-quantize; improve MiMo MXFP4 on DGX Spark", onto_dir=ONTO_ROOT)
     assert p_neg["intent_choices"]["mode"] == "improve" and p_neg["intent_choices"]["freedom"] == "runtime_strategy_only"
-    p_q = so_stage0.build_stage0_plan("Quantize MiMo to 4-bit and check non-regression on held-out prompts", onto_dir=ONTO_ROOT)
+    p_q = so_stage0.build_stage0_plan("Quantize MiMo MXFP4 to 4-bit and check non-regression on held-out prompts", onto_dir=ONTO_ROOT)
     assert p_q["intent_choices"]["mode"] == "adapt_quantize" and p_q["intent_choices"]["freedom"] == "weights_modifiable"
-    p_cjk_gb = so_stage0.build_stage0_plan("在DGX Spark上优化MiMo，内存限制在108GB以内", onto_dir=ONTO_ROOT)
+    p_cjk_gb = so_stage0.build_stage0_plan("在DGX Spark上优化MiMo MXFP4，内存限制在108GB以内", onto_dir=ONTO_ROOT)
     assert any(q["id"] == "unit_basis" for q in p_cjk_gb["questions"])
-    p_cjk_gib = so_stage0.build_stage0_plan("在DGX Spark上优化MiMo，内存不超过96GiB", onto_dir=ONTO_ROOT)
+    p_cjk_gib = so_stage0.build_stage0_plan("在DGX Spark上优化MiMo MXFP4，内存不超过96GiB", onto_dir=ONTO_ROOT)
     assert p_cjk_gib["intent_choices"]["memory_limit"] == "96 GiB"
     p_two_bare = so_stage0.build_stage0_plan(
-        "Model is 155 GB; improve MiMo on DGX Spark within 108 GB",
+        "Model is 155 GB; improve MiMo MXFP4 on DGX Spark within 108 GB",
         onto_dir=ONTO_ROOT,
         answers={"unit_basis": "155 GiB", "unit_basis_1": "108 GiB"},
     )
     assert p_two_bare["intent_choices"]["memory_limit"] == "108 GiB"
 
     # 4. Bare GB + strict answer validation + infeasible memory budget block
-    bg = so_stage0.build_stage0_plan("Improve MiMo within 108 GB", onto_dir=ONTO_ROOT)
+    bg = so_stage0.build_stage0_plan("Improve MiMo MXFP4 within 108 GB", onto_dir=ONTO_ROOT)
     assert {o["id"] for o in next(q for q in bg["questions"] if q["id"] == "unit_basis")["options"]} == {"108 GiB", "108 decGB"}
     for bad_ans in (
         {"unit_basis": ""},
@@ -545,10 +562,10 @@ def test_case4_adversarial_firewalls_unknown_models_and_strict_answers():
         {"advisor_strategy": "nonexistent-card"},
     ):
         with pytest.raises(so_stage0.Stage0ValidationError):
-            so_stage0.build_stage0_plan("Improve MiMo within 108 GB", onto_dir=ONTO_ROOT, answers=bad_ans)
+            so_stage0.build_stage0_plan("Improve MiMo MXFP4 within 108 GB", onto_dir=ONTO_ROOT, answers=bad_ans)
 
     # Infeasible 200 GiB cap raises blocking question during planning
-    bi = so_stage0.build_stage0_plan("Improve MiMo on DGX Spark within 200 GiB", onto_dir=ONTO_ROOT)
+    bi = so_stage0.build_stage0_plan("Improve MiMo MXFP4 on DGX Spark within 200 GiB", onto_dir=ONTO_ROOT)
     assert any(q["kind"] == "infeasible_memory_budget" for q in bi["questions"])
 
 
@@ -622,15 +639,21 @@ def test_http_targets_plan_confirm_hard_gate_ssh_and_compile(tmp_path: Path):
     with _client(spaced, invoke=mock_invoke) as client:
         tr = client.get(f"{PREFIX}/targets")
         assert tr.status_code == 200
-        assert {"spec/mimo-mxfp4-on-dgx-spark/target", "spec/muse-spark-open-on-dgx-spark/target", "spec/qwen-flash-on-pc/target"} <= {t["id"] for t in tr.json()["targets"]}
+        assert {
+            "spec/mimo-mxfp4-on-dgx-spark/target",
+            "spec/mimo-uniform-iq2-xs-on-dgx-spark/target",
+            "spec/muse-spark-open-on-dgx-spark/target",
+            "spec/qwen-flash-on-pc/target",
+        } <= {t["id"] for t in tr.json()["targets"]}
         assert str(spaced) not in tr.text
 
-        # Case 0 plan with git@ SSH URL survives redact.sanitize through confirm + lock
+        # Case 0 plan with git@ SSH URL survives redact.sanitize through disambiguation, confirm + lock
         ssh_url = "git@github.com:ggml-org/llama.cpp.git"
         p0 = client.post(f"{PREFIX}/stage0/plan", json={"text": CASE0_ZH, "repo": ssh_url}, headers=ORIGIN)
         assert p0.status_code == 200, p0.text
         s0 = p0.json()
         assert s0["stage0_plan"]["system_facts"]["engine"]["repository"] == ssh_url
+        assert s0["stage0_plan"]["blocked_reason"] == "ambiguous_target"
         assert client.get(f"{PREFIX}/stage0/{s0['id']}").status_code == 200
         assert client.post(f"{PREFIX}/stage0/{s0['id']}/compile", json={}, headers=ORIGIN).status_code == 409
         assert client.post(f"{PREFIX}/stage0/{s0['id']}/confirm", json={"answers": {}, "lock": True}, headers=ORIGIN).status_code == 409
@@ -638,7 +661,13 @@ def test_http_targets_plan_confirm_hard_gate_ssh_and_compile(tmp_path: Path):
         # Invalid answer returns 400 (not 409)
         assert client.post(f"{PREFIX}/stage0/{s0['id']}/confirm", json={"answers": {"unit_basis": "108 GB"}}, headers=ORIGIN).status_code == 400
 
-        ans0 = {q["id"]: q["recommended_option_id"] for q in s0["stage0_plan"]["questions"]}
+        disambig = client.post(
+            f"{PREFIX}/stage0/{s0['id']}/confirm",
+            json={"answers": {"select_target": "spec/mimo-mxfp4-on-dgx-spark/target"}},
+            headers=ORIGIN,
+        )
+        assert disambig.status_code == 200, disambig.text
+        ans0 = {q["id"]: q["recommended_option_id"] for q in disambig.json()["stage0_plan"]["questions"]}
         cf0 = client.post(f"{PREFIX}/stage0/{s0['id']}/confirm", json={"answers": ans0, "lock": True}, headers=ORIGIN)
         assert cf0.status_code == 200, cf0.text
         assert cf0.json()["locked"] is True
@@ -855,3 +884,136 @@ def test_stage0_plan_rejects_userinfo_tokens_and_hides_missing_repo_policy_path(
         mod._get_repo_policy()
     msg = str(exc_info.value)
     assert "secret_host_onto" not in msg and str(tmp_path) not in msg
+
+
+@pytest.mark.parametrize("stage0_entry", [False, True])
+def test_http_invalid_compile_options_leave_no_run(tmp_path, stage0_entry):
+    with _client(tmp_path) as client:
+        if stage0_entry:
+            plan = client.post(f"{PREFIX}/stage0/plan", json={"text": CASE3_SMOKE}, headers=ORIGIN)
+            assert plan.status_code == 200, plan.text
+            sid = plan.json()["id"]
+            lock = client.post(f"{PREFIX}/stage0/{sid}/confirm", json={"lock": True}, headers=ORIGIN)
+            assert lock.status_code == 200, lock.text
+            url, payload = f"{PREFIX}/stage0/{sid}/compile", {}
+        else:
+            url, payload = f"{PREFIX}/runs", {"text": CASE3_SMOKE}
+        before = set(tmp_path.rglob("*"))
+        for key, value in (
+            ("stock_report_ref", {"ref": "/etc/passwd"}),
+            ("packs", [{"recipe": "bpw25", "label": "FILE:///example/secret"}]),
+            ("physical_target", r"Z:\example\target"),
+            ("stock_report_ref", "{not-valid-json"),
+            ("shared_stock_policy", "[1, 2, 3]"),
+            ("parent_report_ref", '  {"ref": "use-an-object"}'),
+            ("packs", ['  {"recipe": "use-an-object"}']),
+            ("reference_pack", " [selection]"),
+        ):
+            resp = client.post(url, json={**payload, key: value}, headers=ORIGIN)
+            assert resp.status_code == 400, (key, resp.text)
+            assert set(tmp_path.rglob("*")) == before
+            assert not list(tmp_path.glob("intent-*/status.json"))
+
+
+@pytest.mark.parametrize("explicit", [None, "b" * 40])
+def test_stage0_revision_defaults_to_parent_at_lock(tmp_path, explicit):
+    parent = "a" * 40
+    plan = so_stage0.build_stage0_plan(
+        CASE3_SMOKE, onto_dir=ONTO_ROOT, compile_options={"parent_commit": parent},
+        hints={"engine_revision": explicit} if explicit else {},
+    )
+    assert plan["system_facts"]["engine"]["revision"] == (explicit or parent)
+    so_stage0.lock_and_materialize(plan, tmp_path, onto_dir=ONTO_ROOT)
+    task = json.loads((tmp_path / "task.json").read_text(encoding="utf-8"))
+    assert task["anchors"]["engine"]["revision"] == (explicit or parent)
+    assert task["compile_options"]["parent_commit"] == parent
+
+
+@pytest.mark.parametrize("stage0_entry", [False, True])
+def test_http_compile_options_survive_lock_launch_and_restart(tmp_path, stage0_entry):
+    text = CASE3_SMOKE.replace("MXFP4", "Uniform IQ2_XS")
+    revision = "a" * 40
+    options = {
+        "delivery_mode": "built", "delivery_count": 1,
+        "parent_commit": revision, "parent_run": "prior-run", "parent_tree": "b" * 40,
+        "parent_engine_identity": "previous-engine", "parent_report_ref": {"ref": "previous-report"},
+        "stock_report_ref": {"ref": "stock-report"}, "shared_stock_policy": {"mode": "reuse"},
+        "packs": [{"recipe": "bpw25", "arm": "candidate", "label": "Treatment B"}],
+        "reference_pack": {"pack_id": "uniform-iq2-xs", "arm": "reference", "label": "Reference A"},
+        "physical_target": "spark-node",
+    }
+    async def stop_after_ground(prompt, system):
+        raise RuntimeError("fixture stopped after grounding")
+
+    with _client(tmp_path, invoke=stop_after_ground) as client:
+        payload = {"text": text, "revision": revision, **options}
+        if stage0_entry:
+            payload.pop("physical_target")
+            confirm_ref = payload.pop("parent_report_ref")
+            plan = client.post(f"{PREFIX}/stage0/plan", json=payload, headers=ORIGIN)
+            assert plan.status_code == 200, plan.text
+            sid = plan.json()["id"]
+            locked = client.post(f"{PREFIX}/stage0/{sid}/confirm", json={"lock": True, "parent_report_ref": confirm_ref}, headers=ORIGIN)
+            assert locked.status_code == 200, locked.text
+            assert locked.json()["task_input"]["compile_options"] == {k: v for k, v in options.items() if k != "physical_target"}
+            url = f"{PREFIX}/stage0/{sid}/compile"
+            payload = {"physical_target": options["physical_target"]}
+        else:
+            url = f"{PREFIX}/runs"
+        before = set(tmp_path.iterdir())
+        for key, value in (("delivery_count", True), ("delivery_count", 1.0), ("delivery_count", "1"),
+                           ("delivery_count", 0), ("delivery_count", 17), ("delivery_mode", "invalid"),
+                           ("packs", [{"arm": "x"}]), ("stock_report_ref", [])):
+            resp = client.post(url, json={**payload, key: value}, headers=ORIGIN)
+            assert resp.status_code == 400 and set(tmp_path.iterdir()) == before
+        response = client.post(url, json=payload, headers=ORIGIN)
+        assert response.status_code == 202, response.text
+        rid = response.json()["id"]
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            detail = client.get(f"{PREFIX}/runs/{rid}").json()
+            if detail["status"]["state"] not in {"running", "pending"}:
+                break
+            time.sleep(0.1)
+        assert detail["ground_yaml"], detail["status"]
+        grounded = yaml.safe_load(detail["ground_yaml"])["grounding"]
+        assert grounded["physical_target"] == options["physical_target"]
+        assert grounded["delivery"]["mode"] == options["delivery_mode"]
+        assert grounded["delivery"]["max_deliveries"] == 1
+        for k in ("packs", "reference_pack"):
+            actual = grounded[k][0] if k == "packs" else grounded[k]
+            expected = options[k][0] if k == "packs" else options[k]
+            assert {key: actual[key] for key in expected} == expected
+        assert grounded["provenance"]["parent"] == {
+            "commit": revision, "run_id": "prior-run", "tree": "b" * 40, "engine_identity": "previous-engine",
+            "report_ref": options["parent_report_ref"],
+        }
+        assert grounded["measurement"] == {key: options[key] for key in ("stock_report_ref", "shared_stock_policy")}
+    with _client(tmp_path) as restarted:
+        det = restarted.get(f"{PREFIX}/runs/{rid}").json()
+        listing = restarted.get(f"{PREFIX}/runs").json()["runs"]
+        for status in (det["status"], next(r for r in listing if r["id"] == rid)):
+            assert {k: status[k] for k in options} == options
+        assert det["clarification"] is None
+
+
+def test_http_detail_reads_clarification_artifact(tmp_path):
+    rid = intent_compiler.new_intent_id()
+    run = intent_compiler.IntentRun(tmp_path / rid)
+    run.update(state="clarification_required", planner_compatible=False)
+    clarification = {"kind": "ambiguous_target", "ambiguous_fields": ["target"]}
+    intent_compiler._write(run.directory / "clarification.json", clarification)
+    with _client(tmp_path) as client:
+        assert client.get(f"{PREFIX}/runs/{rid}").json()["clarification"] == clarification
+
+def test_http_detail_rechecks_raw_contract_digest(tmp_path):
+    rid = intent_compiler.new_intent_id()
+    run = intent_compiler.IntentRun(tmp_path / rid)
+    run.update(state="succeeded", planner_compatible=True, contract_sha256="0" * 64)
+    src = ONTO_ROOT / "compiler" / "examples" / "muse-nvfp4-preload" / "contract.yaml"
+    shutil.copyfile(src, run.directory / "contract.yaml")
+    with _client(tmp_path) as client:
+        detail = client.get(f"{PREFIX}/runs/{rid}").json()
+        assert detail["planner_compatible"] is False and detail["planner_problems"] == []
+        assert [p["code"] for p in detail["grounding_problems"]] == ["digest_mismatch"]
+        assert client.get(f"{PREFIX}/runs/{rid}/contract.yaml").status_code == 404

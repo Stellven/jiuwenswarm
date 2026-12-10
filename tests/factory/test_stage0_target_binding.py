@@ -24,6 +24,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import so_binding  # type: ignore[import-not-found]
 import so_check  # type: ignore[import-not-found]
+import so_packs  # type: ignore[import-not-found]
 import so_security  # type: ignore[import-not-found]
 import so_stage0  # type: ignore[import-not-found]
 
@@ -37,6 +38,7 @@ ORIGIN = {"Origin": "http://testserver"}
 PREFIX = "/api/factory/intent"
 MUSE_TID = "spec/muse-spark-open-on-dgx-spark/target"
 MIMO_TID = "spec/mimo-mxfp4-on-dgx-spark/target"
+MIMO_IQ2_TID = "spec/mimo-uniform-iq2-xs-on-dgx-spark/target"
 QWEN_TID = "spec/qwen-flash-on-pc/target"
 CLARIFICATION_KEYS = {
     "disposition", "kind", "ambiguous_fields", "requested_models", "requested_packs",
@@ -44,6 +46,10 @@ CLARIFICATION_KEYS = {
 }
 IQ2_PROMPT = (
     "For MiMo-V2.6-Flash-MOPD Uniform IQ2_XS on DGX Spark, start from stock llama.cpp 9048bad8 "
+    "with the same weights and optimize inference throughput."
+)
+UNCAT_PACK_PROMPT = (
+    "For MiMo-V2.6-Flash-MOPD UD-IQ2_XXS on DGX Spark, start from stock llama.cpp 9048bad8 "
     "with the same weights and optimize inference throughput."
 )
 
@@ -93,56 +99,84 @@ def _build_multi_hw_ontology(dest: Path) -> Path:
     return dest
 
 
-def test_run1_uniform_iq2_xs_blocks_stage0_http_and_cli_fail_closed(tmp_path: Path):
-    # Stage-0 with Muse pin: blocked with model+pack mismatch, zero options, policy question emitted, lock refused.
-    p_pin = so_stage0.build_stage0_plan(IQ2_PROMPT, onto_dir=ONTO_ROOT, hints={"target": MUSE_TID})
-    assert p_pin["state"] == "AWAIT_CONFIRMATION"
-    assert p_pin["blocked_reason"] == "model_pack_mismatch"
+def test_run1_uniform_iq2_xs_resolves_and_uncataloged_packs_fail_closed(tmp_path: Path, binding_catalog):
+    # 1. Grounded Uniform IQ2_XS resolves cleanly across so_binding, Stage-0, HTTP, and CLI.
+    r_iq2 = so_binding.resolve_target_binding(IQ2_PROMPT, {}, {}, binding_catalog, default_target_id=MUSE_TID)
+    assert r_iq2.status == "resolved" and r_iq2.target is not None and r_iq2.target["id"] == MIMO_IQ2_TID
+    assert r_iq2.to_clarification() is None
+
+    p_iq2 = so_stage0.build_stage0_plan(IQ2_PROMPT, onto_dir=ONTO_ROOT, hints={})
+    assert p_iq2["system_facts"]["target"] == MIMO_IQ2_TID
+    assert p_iq2["system_facts"]["model"] == "model/mimo-v2.6-flash-mopd-uniform-iq2-xs"
+    assert p_iq2["system_facts"]["model_weight_bytes"] == 94_036_254_336
+    assert p_iq2["system_facts"]["misfits"] == []
+    assert p_iq2["blocked_reason"] not in ("model_pack_mismatch", "unknown_model", "ambiguous_target")
+
+    out_iq2 = tmp_path / "cli_iq2_ok"
+    proc_ok = _run_compiler(["ground", "--text", IQ2_PROMPT, "--out-dir", str(out_iq2)], tmp_path)
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    assert json.loads((out_iq2 / "meta.json").read_text(encoding="utf-8"))["target"] == MIMO_IQ2_TID
+
+    # Pinning Uniform IQ2_XS prompt to Muse or MiMo MXFP4 still fails closed and recommends MIMO_IQ2_TID.
+    for wrong_tid in (MUSE_TID, MIMO_TID):
+        p_wrong = so_stage0.build_stage0_plan(IQ2_PROMPT, onto_dir=ONTO_ROOT, hints={"target": wrong_tid})
+        assert p_wrong["blocked_reason"] == "model_pack_mismatch"
+        assert p_wrong["system_facts"]["target"] is None
+        assert p_wrong["questions"][0]["recommended_option_id"] == MIMO_IQ2_TID
+        out_w = tmp_path / f"cli_wrong_{wrong_tid.split('/')[1]}"
+        proc_w = _run_compiler(["ground", "--text", IQ2_PROMPT, "--target", wrong_tid, "--out-dir", str(out_w)], tmp_path)
+        assert proc_w.returncode == 2
+        assert not (out_w / "meta.json").exists() and not (out_w / "ground.yaml").exists()
+
+    # 2. Bare MiMo without pack is ambiguous and lists both MiMo Spark targets.
+    r_bare = so_binding.resolve_target_binding("MiMo-V2.6-Flash on DGX Spark", {}, {}, binding_catalog, default_target_id=MUSE_TID)
+    assert r_bare.status == "ambiguous" and r_bare.target is None
+    assert {b["target_id"] for b in r_bare.possible_bindings} == {MIMO_TID, MIMO_IQ2_TID}
+    assert all(b["exact_match"] for b in r_bare.possible_bindings)
+    clar_bare = r_bare.to_clarification()
+    assert clar_bare is not None and clar_bare["kind"] == "ambiguous_target"
+
+    # 3. Uncataloged pack (UD-IQ2_XXS on MiMo) stays fail-closed across Stage-0, HTTP, and CLI.
+    p_pin = so_stage0.build_stage0_plan(UNCAT_PACK_PROMPT, onto_dir=ONTO_ROOT, hints={"target": MUSE_TID})
+    assert p_pin["state"] == "AWAIT_CONFIRMATION" and p_pin["blocked_reason"] == "model_pack_mismatch"
     assert p_pin["system_facts"]["target"] is None
     q_pin = p_pin["questions"][0]
     assert q_pin["id"] == "select_target" and q_pin["kind"] == "model_pack_mismatch" and q_pin["blocking"] is True
-    assert q_pin["mismatched_target_id"] == MUSE_TID
+    assert q_pin["mismatched_target_id"] == MUSE_TID and q_pin["options"] == [] and q_pin["possible_bindings"]
     assert {"target", "subject.model", "subject.model.pack"} <= set(q_pin["ambiguous_fields"])
-    assert q_pin["options"] == [] and q_pin["possible_bindings"]
     assert any(oq["id"] == "OQ-external-model-hub-policy" for oq in p_pin["open_policy_questions"])
     with pytest.raises(so_stage0.Stage0ValidationError) as e_pin:
         so_stage0.lock_and_materialize(p_pin, tmp_path / "lock_pin", onto_dir=ONTO_ROOT)
     assert e_pin.value.code == "confirmation_gate_blocked"
 
-    # Stage-0 auto-select: blocked with pack_mismatch against MiMo MXFP4, policy question emitted.
-    p_auto = so_stage0.build_stage0_plan(IQ2_PROMPT, onto_dir=ONTO_ROOT, hints={})
-    assert p_auto["state"] == "AWAIT_CONFIRMATION"
-    assert p_auto["blocked_reason"] == "model_pack_mismatch"
+    p_auto = so_stage0.build_stage0_plan(UNCAT_PACK_PROMPT, onto_dir=ONTO_ROOT, hints={})
+    assert p_auto["state"] == "AWAIT_CONFIRMATION" and p_auto["blocked_reason"] == "model_pack_mismatch"
     assert p_auto["system_facts"]["target"] is None
     q_auto = p_auto["questions"][0]
-    assert q_auto["id"] == "select_target" and q_auto["kind"] == "model_pack_mismatch" and q_auto["mismatch_kind"] == "pack_mismatch"
-    assert q_auto["mismatched_target_id"] == MIMO_TID
-    assert {"target", "subject.model.pack"} <= set(q_auto["ambiguous_fields"])
-    assert "Uniform IQ2_XS" in (q_auto["requested_pack"] or "")
+    assert q_auto["kind"] == "model_pack_mismatch" and q_auto["mismatch_kind"] == "pack_mismatch"
+    assert "UD-IQ2_XXS" in (q_auto["requested_pack"] or "")
     assert any(oq["id"] == "OQ-external-model-hub-policy" for oq in p_auto["open_policy_questions"])
 
-    # Stage-0 HTTP: lock=True stays 409 even if caller forces mismatched select_target.
     with _client(tmp_path / "http_mm") as client:
-        r_plan = client.post(f"{PREFIX}/stage0/plan", json={"text": IQ2_PROMPT, "target": MUSE_TID}, headers=ORIGIN)
+        r_plan = client.post(f"{PREFIX}/stage0/plan", json={"text": UNCAT_PACK_PROMPT, "target": MUSE_TID}, headers=ORIGIN)
         assert r_plan.status_code == 200
         sid = r_plan.json()["id"]
         assert r_plan.json()["stage0_plan"]["blocked_reason"] == "model_pack_mismatch"
         assert client.post(f"{PREFIX}/stage0/{sid}/confirm", json={"lock": True}, headers=ORIGIN).status_code == 409
-        assert client.post(
-            f"{PREFIX}/stage0/{sid}/confirm",
-            json={"answers": {"select_target": MIMO_TID}, "lock": True},
-            headers=ORIGIN,
-        ).status_code == 409
+        for forced in (MIMO_TID, MIMO_IQ2_TID):
+            assert client.post(
+                f"{PREFIX}/stage0/{sid}/confirm",
+                json={"answers": {"select_target": forced}, "lock": True},
+                headers=ORIGIN,
+            ).status_code == 409
 
-    # CLI ground: exit 2, pure JSON clarification on stderr, zero meta.json or ground.yaml written.
-    for idx, extra in enumerate(([], ["--target", MUSE_TID], ["--target", MIMO_TID])):
+    for idx, extra in enumerate(([], ["--target", MUSE_TID], ["--target", MIMO_TID], ["--target", MIMO_IQ2_TID])):
         out_dir = tmp_path / f"cli_mm_{idx}"
-        proc = _run_compiler(["ground", "--text", IQ2_PROMPT, "--out-dir", str(out_dir), *extra], tmp_path)
+        proc = _run_compiler(["ground", "--text", UNCAT_PACK_PROMPT, "--out-dir", str(out_dir), *extra], tmp_path)
         assert proc.returncode == 2, (extra, proc.returncode, proc.stdout, proc.stderr)
         assert not (out_dir / "meta.json").exists() and not (out_dir / "ground.yaml").exists()
         payload = json.loads(proc.stderr)
-        assert CLARIFICATION_KEYS <= set(payload)
-        assert payload["disposition"] == "clarification"
+        assert CLARIFICATION_KEYS <= set(payload) and payload["disposition"] == "clarification"
         assert payload["ambiguous_fields"] and payload["possible_bindings"]
 
 
@@ -168,11 +202,12 @@ def test_run1_uniform_iq2_xs_blocks_stage0_http_and_cli_fail_closed(tmp_path: Pa
         ("Optimize qwen3.8 vl on PC", "model_pack_mismatch", "model_mismatch"),
         ("Optimize qwen coder on PC", "model_pack_mismatch", "model_mismatch"),
         ("improve mimo v2.6 max on dgx spark", "model_pack_mismatch", "model_mismatch"),
-        ("Optimize MiMo-V2.6-Flash Uniform IQ2_XS flash attention on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
-        ("Optimize MiMo-V2.6-Flash Uniform IQ2_XS KV cache residency on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
+        ("Optimize MiMo-V2.6-Flash UD-IQ2_XXS flash attention on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
+        ("Optimize MiMo-V2.6-Flash UD-IQ2_XXS KV cache residency on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
+        ("Optimize MiMo-V2.6-Flash UD-IQ2_XS on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
         ("Optimize Muse-Spark-Open MXFP4 flash attention on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
         ("Optimize MiMo-V2.6-Flash NVFP4 attention on DGX Spark", "model_pack_mismatch", "pack_mismatch"),
-        ("Improve KV cache of Uniform IQ2_XS on MiMo-V2.6-Flash", "model_pack_mismatch", "pack_mismatch"),
+        ("Improve KV cache of UD-IQ2_XXS on MiMo-V2.6-Flash", "model_pack_mismatch", "pack_mismatch"),
         ("Optimize MiMo-V2.6-Thinking inference on DGX Spark", "model_pack_mismatch", "model_mismatch"),
         ("Optimize Qwen2.5-72B-Instruct inference on PC", "model_pack_mismatch", "model_mismatch"),
         ("Optimize DeepSeek-V3 inference on DGX Spark", "unknown_model", "unknown_model"),
@@ -244,33 +279,37 @@ def test_vendor_prefixed_unknown_models_block_when_pinned_to_muse(stage0_catalog
         ("Convert MiMo MXFP4 to Q4_K_M on DGX Spark", MIMO_TID),
         ("在DGX Spark上将MiMo-V2.6-Flash MXFP4重新量化为Q4_K_M", MIMO_TID),
         ("Improve MiMo-V2.6-Flash MXFP4 with headroom-aware eviction on DGX Spark", MIMO_TID),
-        ("Improve MiMo reasoning latency on DGX Spark", MIMO_TID),
-        ("Benchmark MiMo thinking mode on DGX Spark", MIMO_TID),
+        ("Improve MiMo-V2.6-Flash Uniform IQ2_XS on DGX Spark", MIMO_IQ2_TID),
+        ("Optimize MiMo-V2.6-Flash Uniform IQ2_XS flash attention on DGX Spark", MIMO_IQ2_TID),
+        ("Optimize MiMo-V2.6-Flash Uniform IQ2_XS KV cache residency on DGX Spark", MIMO_IQ2_TID),
+        ("Improve KV cache of Uniform IQ2_XS on MiMo-V2.6-Flash", MIMO_IQ2_TID),
+        ("Improve MiMo reasoning latency with MXFP4 on DGX Spark", MIMO_TID),
+        ("Benchmark MiMo thinking mode with MXFP4 on DGX Spark", MIMO_TID),
         ("Optimize Muse reasoning throughput on DGX Spark", MUSE_TID),
         ("Optimize Muse flash attention on DGX Spark", MUSE_TID),
         ("Optimize Muse 816B flash attention on DGX Spark", MUSE_TID),
         ("optimize muse 816b flash attention on dgx spark", MUSE_TID),
         ("Optimize Muse 816B Flash Attention on DGX Spark", MUSE_TID),
-        ("Optimize MiMo-V2.6-Flash attention on DGX Spark", MIMO_TID),
-        ("Improve MiMo max throughput on DGX Spark", MIMO_TID),
-        ("Improve MiMo V2.6 max throughput on DGX Spark", MIMO_TID),
-        ("improve mimo v2.6 max throughput on dgx spark", MIMO_TID),
-        ("Improve mimo v2.6 max throughput on DGX Spark", MIMO_TID),
-        ("Improve MiMo V2.6 Flash max batch size on DGX Spark", MIMO_TID),
-        ("improve mimo v2.6 flash max batch size on dgx spark", MIMO_TID),
-        ("Improve MiMo-V2.6-Flash max batch size on DGX Spark", MIMO_TID),
-        ("Optimize MiMo-V2.6-Flash max throughput on DGX Spark", MIMO_TID),
-        ("mimo max throughput", MIMO_TID),
+        ("Optimize MiMo-V2.6-Flash attention with MXFP4 on DGX Spark", MIMO_TID),
+        ("Improve MiMo max throughput with MXFP4 on DGX Spark", MIMO_TID),
+        ("Improve MiMo V2.6 max throughput with MXFP4 on DGX Spark", MIMO_TID),
+        ("improve mimo v2.6 max throughput with mxfp4 on dgx spark", MIMO_TID),
+        ("Improve mimo v2.6 max throughput with MXFP4 on DGX Spark", MIMO_TID),
+        ("Improve MiMo V2.6 Flash max batch size with MXFP4 on DGX Spark", MIMO_TID),
+        ("improve mimo v2.6 flash max batch size with mxfp4 on dgx spark", MIMO_TID),
+        ("Improve MiMo-V2.6-Flash max batch size with MXFP4 on DGX Spark", MIMO_TID),
+        ("Optimize MiMo-V2.6-Flash max throughput with MXFP4 on DGX Spark", MIMO_TID),
+        ("mimo max throughput mxfp4", MIMO_TID),
         ("Optimize Qwen 3.8 max throughput on PC", QWEN_TID),
         ("optimize qwen 3.8 max throughput on pc", QWEN_TID),
-        ("Improve MiMo ultra-low latency on DGX Spark", MIMO_TID),
+        ("Improve MiMo ultra-low latency with MXFP4 on DGX Spark", MIMO_TID),
         ("Improve MiMo 4-bit MXFP4 on DGX Spark", MIMO_TID),
-        ("Run MiMo 2-GPU on DGX Spark", MIMO_TID),
-        ("Run MiMo 4 hours on DGX Spark", MIMO_TID),
-        ("Run MiMo 1.5 hours on DGX Spark", MIMO_TID),
-        ("Run MiMo 10 epochs on DGX Spark", MIMO_TID),
-        ("Optimize MiMo 16-token prompt on DGX Spark", MIMO_TID),
-        ("Make MiMo 2.0 times faster on DGX Spark", MIMO_TID),
+        ("Run MiMo 2-GPU with MXFP4 on DGX Spark", MIMO_TID),
+        ("Run MiMo 4 hours with MXFP4 on DGX Spark", MIMO_TID),
+        ("Run MiMo 1.5 hours with MXFP4 on DGX Spark", MIMO_TID),
+        ("Run MiMo 10 epochs with MXFP4 on DGX Spark", MIMO_TID),
+        ("Optimize MiMo 16-token prompt with MXFP4 on DGX Spark", MIMO_TID),
+        ("Make MiMo 2.0 times faster with MXFP4 on DGX Spark", MIMO_TID),
         ("Speed up Muse 0.5 seconds TTFT on DGX Spark", MUSE_TID),
         ("Improve MiMo-V2.6-Flash MXFP4 using hugetlb-2m pages on DGX Spark", MIMO_TID),
         ("Improve MiMo-V2.6-Flash MXFP4 with align-64b buffers on DGX Spark", MIMO_TID),
@@ -299,7 +338,7 @@ def test_redos_linear_time_and_target_resolution_invariant(binding_catalog):
         ("." * 50_000, "unknown"),
         ("-" * 50_000, "unknown"),
         ("a-" * 50_000, "unknown"),
-        ("mimo " * 50_000, "resolved"),
+        ("mimo " * 50_000, "ambiguous"),
         ("a-7b " * 50_000, "unknown"),
         ("mimo" + " 1.0" * 50_000, "mismatch"),
         ("gpt 1 " * 40_000, "unknown"),
@@ -432,8 +471,9 @@ def test_empty_mentions_unknown_model_and_multi_hw_mismatch_options(binding_cata
 
     # Valid catalog hints["model"] (including org-prefixed and spaced vendor titles) resolve cleanly without false positives.
     for hint_model, want_tid in (
-        ("MiMo-V2.6-Flash", MIMO_TID),
-        ("ggml-org/MiMo-V2.6-Flash-MOPD-GGUF", MIMO_TID),
+        ("MiMo-V2.6-Flash MXFP4", MIMO_TID),
+        ("MiMo-V2.6-Flash Uniform IQ2_XS", MIMO_IQ2_TID),
+        ("ggml-org/MiMo-V2.6-Flash-MOPD-GGUF MXFP4", MIMO_TID),
         ("Muse-Spark-Open", MUSE_TID),
         ("Qwen3.8-Flash", QWEN_TID),
         ("Meta Muse Spark Open", MUSE_TID),
@@ -441,6 +481,10 @@ def test_empty_mentions_unknown_model_and_multi_hw_mismatch_options(binding_cata
         r_valid = so_binding.resolve_target_binding("Optimize inference", {"model": hint_model}, {}, binding_catalog)
         assert r_valid.status == "resolved" and r_valid.target is not None and r_valid.target["id"] == want_tid
         assert r_valid.to_clarification() is None
+
+    r_mimo_bare = so_binding.resolve_target_binding("Optimize inference", {"model": "MiMo-V2.6-Flash"}, {}, binding_catalog)
+    assert r_mimo_bare.status == "ambiguous"
+    assert {b["target_id"] for b in r_mimo_bare.possible_bindings} == {MIMO_TID, MIMO_IQ2_TID}
 
     # Valid spaced catalog model hint pinned to wrong target still recommends the matching target.
     r_switch = so_binding.resolve_target_binding(
@@ -527,7 +571,7 @@ def test_cli_subprocess_ground_exact_unknown_structured_ambiguous_and_cjk(tmp_pa
     unk_clar = json.loads(p_unk.stderr)
     assert CLARIFICATION_KEYS <= set(unk_clar) and unk_clar["kind"] == "unknown_model"
 
-    # 2. factory.task-input/1 with subject.model pack mismatch fails closed.
+    # 2. factory.task-input/1: Uniform IQ2_XS resolves to MIMO_IQ2_TID; uncataloged UD-IQ2_XXS fails closed.
     factory_in = tmp_path / "factory_input.json"
     factory_in.write_text(json.dumps({
         "format": "factory.task-input/1",
@@ -536,11 +580,24 @@ def test_cli_subprocess_ground_exact_unknown_structured_ambiguous_and_cjk(tmp_pa
         "subject": {"model": {"name": "MiMo-V2.6-Flash", "pack": "Uniform IQ2_XS"}},
         "target": {"machine": "DGX Spark"},
     }), encoding="utf-8")
-    p_fac = _run_compiler(["ground", "--input", str(factory_in), "--out-dir", str(tmp_path / "out_fac")], tmp_path)
-    assert p_fac.returncode == 2
-    fac_clar = json.loads(p_fac.stderr)
+    out_fac_ok = tmp_path / "out_fac_ok"
+    p_fac = _run_compiler(["ground", "--input", str(factory_in), "--out-dir", str(out_fac_ok)], tmp_path)
+    assert p_fac.returncode == 0, p_fac.stdout + p_fac.stderr
+    assert json.loads((out_fac_ok / "meta.json").read_text(encoding="utf-8"))["target"] == MIMO_IQ2_TID
+
+    factory_bad = tmp_path / "factory_input_bad.json"
+    factory_bad.write_text(json.dumps({
+        "format": "factory.task-input/1",
+        "requirements_id": "req-ud-xxs",
+        "objective": "Optimize inference throughput on DGX Spark",
+        "subject": {"model": {"name": "MiMo-V2.6-Flash", "pack": "UD-IQ2_XXS"}},
+        "target": {"machine": "DGX Spark"},
+    }), encoding="utf-8")
+    p_fac_bad = _run_compiler(["ground", "--input", str(factory_bad), "--out-dir", str(tmp_path / "out_fac_bad")], tmp_path)
+    assert p_fac_bad.returncode == 2
+    fac_clar = json.loads(p_fac_bad.stderr)
     assert fac_clar["disposition"] == "clarification" and fac_clar["kind"] == "pack_mismatch"
-    assert not (tmp_path / "out_fac" / "meta.json").exists()
+    assert not (tmp_path / "out_fac_bad" / "meta.json").exists()
 
     # 3. intent.task-input/1 with mismatching pack inside intent.desired_outcomes fails closed.
     intent_in = tmp_path / "intent_input.json"
@@ -611,7 +668,7 @@ def test_cli_subprocess_ground_exact_unknown_structured_ambiguous_and_cjk(tmp_pa
         "format": "factory.task-input/1",
         "requirements_id": "req-attn-bleed",
         "objective": "Optimize Flash attention",
-        "subject": {"model": {"pack": "Uniform IQ2_XS"}},
+        "subject": {"model": {"pack": "UD-IQ2_XXS"}},
         "target": {"machine": "DGX Spark"},
     }), encoding="utf-8")
     p_attn = _run_compiler(["ground", "--input", str(attn_bleed_in), "--out-dir", str(tmp_path / "out_attn_bleed")], tmp_path)
@@ -677,8 +734,18 @@ def test_cli_subprocess_ground_exact_unknown_structured_ambiguous_and_cjk(tmp_pa
     assert mthink_clar["disposition"] == "clarification" and mthink_clar["kind"] == "model_mismatch"
     assert "MiMo V2.6 Thinking" in mthink_clar["requested_models"]
 
-    # 7. CJK prompt on Windows stderr without PYTHONIOENCODING does not raise UnicodeEncodeError.
-    cjk_prompt = "在DGX Spark上优化MiMo-V2.6-Flash Uniform IQ2_XS吞吐量"
+    # 7. CJK prompts: Uniform IQ2_XS resolves cleanly; uncataloged UD-IQ2_XXS fails closed without UnicodeEncodeError.
+    cjk_ok = "在DGX Spark上优化MiMo-V2.6-Flash Uniform IQ2_XS吞吐量"
+    out_cjk_ok = tmp_path / "out_cjk_ok"
+    p_cjk_ok = _run_compiler(
+        ["ground", "--text", cjk_ok, "--out-dir", str(out_cjk_ok)],
+        tmp_path,
+        env_overrides={"PYTHONIOENCODING": None},
+    )
+    assert p_cjk_ok.returncode == 0, p_cjk_ok.stderr
+    assert json.loads((out_cjk_ok / "meta.json").read_text(encoding="utf-8"))["target"] == MIMO_IQ2_TID
+
+    cjk_prompt = "在DGX Spark上优化MiMo-V2.6-Flash UD-IQ2_XXS吞吐量"
     p_cjk = _run_compiler(
         ["ground", "--text", cjk_prompt, "--out-dir", str(tmp_path / "out_cjk")],
         tmp_path,
@@ -775,3 +842,71 @@ def test_synthetic_vendor_prefixed_model_pack_modifiers_and_isolated_loader(monk
         assert set(sys.modules) == before_mods
     finally:
         monkeypatch.delitem(sys.modules, mod_key, raising=False)
+
+
+def test_so_packs_catalog_resolution_and_fail_closed_routes(tmp_path: Path):
+    # 1. Catalog loads isolated deep copies and resolves all four verified PR #202 packs + aliases.
+    cat1 = so_packs.load_pack_catalog()
+    cat1["packs"]["uniform-iq2-xs"]["physical_target"] = "MUTATED"
+    cat2 = so_packs.load_pack_catalog()
+    assert cat2["packs"]["uniform-iq2-xs"]["physical_target"] == "tpc-spark-001"
+    assert [p["pack_id"] for p in so_packs.list_packs(cat2)] == [
+        "bpw25", "headroom-down-iq3", "headroom-gate-up-mxfp4", "uniform-iq2-xs",
+    ]
+
+    iq2 = so_packs.resolve_pack("Uniform IQ2_XS", cat2)
+    assert iq2 is not None
+    assert iq2["pack_id"] == "uniform-iq2-xs"
+    assert iq2["quant"] == "Uniform IQ2_XS" and iq2["recipe"] == "uniform-iq2-xs"
+    assert iq2["physical_target"] == "tpc-spark-001"
+    assert iq2["total_bytes"] == 94_036_254_336
+    assert iq2["manifest_sha256"] == "ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c"
+    assert iq2["verified_pack_identity"] == "9ab7b33b10433cd246c2e93d8166a4be069deefada82126971bcdbf895cacc18"
+    assert iq2["staging_request"] == "labreq-7b5eaf25c449361298c13dc2"
+    assert iq2["smoke_request"] == "labreq-b8f7defe8bf3b86e776e7dce"
+    assert iq2["smoke_report_sha256"] == "e78ebac83717963e91b5c3f6f0475a81d4d540ed69c6875bf2d2a92710881696"
+    assert [f["name"] for f in iq2["files"]] == [
+        "MiMo-MOPD-uniform-iq2-xs-00001-of-00002.gguf",
+        "MiMo-MOPD-uniform-iq2-xs-00002-of-00002.gguf",
+    ]
+    assert [f["size"] for f in iq2["files"]] == [5_948_960, 94_030_305_376]
+
+    # Uncataloged or bare MXFP4 pack labels never alias to headroom-gate-up-mxfp4 or uniform-iq2-xs.
+    for unknown_lbl in ("", "   ", "UD-IQ2_XXS", "UD-IQ2_XS", "Q4_K_M", "NVFP4", "MXFP4", "nonexistent-pack"):
+        assert so_packs.resolve_pack(unknown_lbl, cat2) is None
+
+    # 2. Run 3 multi-pack route resolution succeeds with distinct staged packs + distinct Uniform IQ2_XS reference.
+    r3 = so_packs.resolve_pack_routes(
+        ["headroom-gate-up-mxfp4", "BPW2.5", "headroom-down-iq3"],
+        reference_label="Uniform IQ2_XS",
+        catalog=cat2,
+    )
+    assert r3["ok"] is True
+    assert [p["pack_id"] for p in r3["packs"]] == ["headroom-gate-up-mxfp4", "bpw25", "headroom-down-iq3"]
+    assert [p["total_bytes"] for p in r3["packs"]] == [109_639_064_992, 96_739_871_328, 99_874_725_280]
+    assert r3["reference_pack"]["pack_id"] == "uniform-iq2-xs"
+
+    # 3. Fail-closed checks: empty list, unknown pack, alias duplicate, reference collision, missing/corrupt digests.
+    assert so_packs.resolve_pack_routes([], catalog=cat2)["ok"] is False
+
+    r_unk = so_packs.resolve_pack_routes(["bpw25", "UD-IQ2_XXS"], catalog=cat2)
+    assert r_unk["ok"] is False and r_unk["clarification"]["kind"] == "unknown_pack"
+
+    r_dup = so_packs.resolve_pack_routes(["bpw25", "BPW2.5"], catalog=cat2)
+    assert r_dup["ok"] is False and r_dup["clarification"]["kind"] == "duplicate_pack"
+
+    r_col = so_packs.resolve_pack_routes(["bpw25", "uniform-iq2-xs"], reference_label="Uniform IQ2_XS", catalog=cat2)
+    assert r_col["ok"] is False and r_col["clarification"]["kind"] == "reference_pack_collision"
+
+    r_ref_unk = so_packs.resolve_pack_routes(["bpw25"], reference_label="UD-IQ2_XXS", catalog=cat2)
+    assert r_ref_unk["ok"] is False and r_ref_unk["clarification"]["kind"] == "unknown_pack"
+
+    bad_cat = so_packs.load_pack_catalog()
+    bad_cat["packs"]["bpw25"]["manifest"]["files"][0]["sha256"] = "not-a-digest"
+    assert so_packs.resolve_pack("bpw25", bad_cat) is None
+    r_bad = so_packs.resolve_pack_routes(["bpw25"], catalog=bad_cat)
+    assert r_bad["ok"] is False and r_bad["clarification"]["kind"] == "missing_pack_digests"
+
+    custom_path = tmp_path / "custom-packs.json"
+    custom_path.write_text(json.dumps(cat2), encoding="utf-8")
+    assert so_packs.resolve_pack("bpw25", so_packs.load_pack_catalog(custom_path))["pack_id"] == "bpw25"

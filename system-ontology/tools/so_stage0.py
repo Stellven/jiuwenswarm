@@ -32,6 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import so_advisor  # noqa: E402
+import so_packs
 import so_binding  # noqa: E402
 import so_catalog  # noqa: E402
 import so_check  # noqa: E402
@@ -591,6 +592,7 @@ def build_stage0_plan(
     onto_dir: pathlib.Path | None = None,
     slug: str | None = None,
     hints: dict[str, Any] | None = None,
+    compile_options: dict[str, Any] | None = None,
     docs: list[dict[str, Any]] | None = None,
     harness_toml: dict[str, str] | None = None,
     answers: dict[str, Any] | None = None,
@@ -616,13 +618,26 @@ def build_stage0_plan(
     ok_repo, repo_reason = so_security.validate_repository_url(eff_repo)
     if not ok_repo:
         raise Stage0ValidationError(repo_reason, path="hints.engine_repo", code="invalid_repository")
-    eff_rev = str(hints.get("engine_revision") or DEFAULT_ENGINE_REV).strip()
+    eff_rev = str(hints.get("engine_revision") or (compile_options or {}).get("parent_commit") or DEFAULT_ENGINE_REV).strip()
     ok_rev, rev_reason = so_security.validate_revision(eff_rev)
     if not ok_rev:
         raise Stage0ValidationError(rev_reason, path="hints.engine_revision", code="invalid_revision")
 
     catalog = catalog if catalog is not None else build_catalog_index(base_onto)
-    resolution = so_binding.resolve_target_binding(raw_text, hints, clean_answers, catalog)
+    binding_text = raw_text
+    if compile_options and ('packs' in compile_options or 'reference_pack' in compile_options):
+        packs_catalog = so_packs.load_pack_catalog()
+        routes = so_packs.resolve_pack_routes(compile_options.get('packs', []),
+                                              reference_label=compile_options.get('reference_pack'), catalog=packs_catalog)
+        if not routes['ok']:
+            issue = routes['clarification']
+            raise Stage0ValidationError(issue['detail'], path='packs', code=issue['kind'])
+        binding_text = so_packs.mask_pack_aliases_in_text(raw_text, routes['packs'], packs_catalog, routes['reference_pack'])
+        anchor = routes['reference_pack'] or routes['packs'][0]
+        target_id = packs_catalog['packs'][anchor['pack_id']].get('target_id')
+        if target_id:
+            hints.setdefault('target', target_id)
+    resolution = so_binding.resolve_target_binding(binding_text, hints, clean_answers, catalog)
     chosen_target = resolution.target
     harness_req = so_extract.pick_item(items, "harness_requested")
     harness = _select_harness(harness_toml, hints, catalog, harness_req, chosen_target)
@@ -761,6 +776,7 @@ def build_stage0_plan(
 
     q_thresh = None if clean_answers.get("quality_threshold") == "keep_unset" else clean_answers.get("quality_threshold")
     plan = {
+        **({"compile_options": copy.deepcopy(compile_options)} if compile_options else {}),
         "schema": "stage0.plan/1", "plan_id": pid, "slug": eff_slug, "raw_text": raw_text.strip(),
         "state": state, "state_history": history, "blocked_reason": blocked_reason,
         "system_facts": {

@@ -12,7 +12,34 @@
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
         "version": {"type": "integer", "minimum": 1},
-        "state": {"enum": ["draft", "accepted"]}
+        "state": {"enum": ["draft", "accepted", "resolved"]},
+        "disposition": {"enum": ["resolved", "clarification_required"]},
+        "digest": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "stock_revision": {"type": "string", "minLength": 4},
+        "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+        "parent_report_ref": {"$ref": "#/$defs/report_ref"},
+        "parent": {"$ref": "#/$defs/parent_provenance"},
+        "derived_from": {
+          "anyOf": [
+            {"type": "string", "minLength": 1},
+            {"$ref": "#/$defs/parent_provenance"},
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"type": "string", "minLength": 1},
+                  {"$ref": "#/$defs/parent_provenance"}
+                ]
+              }
+            }
+          ]
+        },
+        "shared_stock_policy": {"$ref": "#/$defs/shared_stock_policy"}
       }
     },
     "basis": {
@@ -65,7 +92,11 @@
           }
         },
         "because": {"type": "array", "items": {"$ref": "#/$defs/M"}},
-        "not_also": {"type": "object", "additionalProperties": false, "required": ["kind", "because"], "properties": {"kind": {"type": "string"}, "because": {"type": "string"}}}
+        "not_also": {"type": "object", "additionalProperties": false, "required": ["kind", "because"], "properties": {"kind": {"type": "string"}, "because": {"type": "string"}}},
+        "features": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/feature_item"}
+        }
       }
     },
     "subject": {
@@ -77,6 +108,7 @@
             "name": {"type": "string"},
             "repository": {"type": "string"},
             "revision": {"type": "string"},
+            "stock_revision": {"type": "string", "minLength": 4},
             "description_status": {"type": "string"},
             "local_workspace": {
               "type": "object", "additionalProperties": false, "required": ["resource_id", "dirty"],
@@ -93,7 +125,49 @@
           "properties": {
             "name": {"type": "string"},
             "description": {"type": "string"},
-            "checkpoint": {"type": "object", "additionalProperties": false, "required": ["value"], "properties": {"value": {"type": "string"}, "resolution": {"type": "string"}, "status": {"type": "string"}}},
+            "pack_id": {"type": "string", "minLength": 1},
+            "quant": {"type": "string", "minLength": 1},
+            "recipe": {"type": "string", "minLength": 1},
+            "pack_manifest_sha256": {"$ref": "#/$defs/sha256"},
+            "manifest_sha256": {"$ref": "#/$defs/sha256"},
+            "files": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"$ref": "#/$defs/pack_file"}
+            },
+            "packs": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"$ref": "#/$defs/pack_descriptor"}
+            },
+            "reference_pack": {"$ref": "#/$defs/pack_descriptor"},
+            "status": {"type": "string", "minLength": 1},
+            "resolution": {"type": "string", "minLength": 1},
+            "checkpoint": {
+              "anyOf": [
+                {"type": "string", "minLength": 1},
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["value"],
+                  "properties": {
+                    "value": {"type": "string"},
+                    "resolution": {"type": "string"},
+                    "status": {"type": "string"},
+                    "pack_id": {"type": "string", "minLength": 1},
+                    "quant": {"type": "string", "minLength": 1},
+                    "recipe": {"type": "string", "minLength": 1},
+                    "pack_manifest_sha256": {"$ref": "#/$defs/sha256"},
+                    "manifest_sha256": {"$ref": "#/$defs/sha256"},
+                    "files": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {"$ref": "#/$defs/pack_file"}
+                    }
+                  }
+                }
+              ]
+            },
             "profile": {
               "type": "object", "additionalProperties": false,
               "properties": {
@@ -126,6 +200,7 @@
           "type": "object", "additionalProperties": false, "required": ["name", "hardware", "environment", "platform"],
           "properties": {
             "name": {"type": "string"},
+            "physical_target": {"type": "string", "minLength": 1},
             "hardware": {"type": "string"},
             "environment": {"type": "string"},
             "platform": {
@@ -134,9 +209,11 @@
                 "arch": {"type": "string"},
                 "cpu_count": {"type": "integer", "minimum": 1},
                 "gpu": {"type": "string"},
-                "cuda": {"type": "string"},
+                "cuda": {"type": ["string", "number"]},
+                "sm": {"type": ["string", "number"]},
                 "gpu_driver": {"type": "string"},
                 "os": {"type": "string"},
+                "memory_gb": {"type": "number"},
                 "unified_memory": {"type": "boolean"},
                 "allocatable_pools": {
                   "type": "array", "minItems": 1,
@@ -279,6 +356,8 @@
               "role": {"enum": ["changed", "relied_on", "acted_through"]},
               "meaning": {"type": "string", "minLength": 8},
               "why": {"type": "string"},
+              "optional": {"type": "boolean"},
+              "required": {"type": "boolean"},
               "in_engine": {"type": "array", "items": {"type": "string"}},
               "change": {
                 "type": "object", "additionalProperties": false,
@@ -333,14 +412,24 @@
           "items": {
             "type": "object", "additionalProperties": false, "required": ["id", "is", "settings"],
             "properties": {
-              "id": {
-                "anyOf": [
-                  {"enum": ["reference", "changed", "off", "on", "delivered"]},
-                  {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
-                ]
-              },
+              "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+              "role": {"enum": ["stock", "candidate", "parent", "cross_quant_reference"]},
+              "from": {"type": "string", "minLength": 1},
+              "pack": {"type": "string", "minLength": 1},
+              "pack_id": {"type": "string", "minLength": 1},
               "is": {"type": "string"},
               "settings": {"type": "string"}
+            },
+            "if": {"not": {"required": ["role"]}},
+            "then": {
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {"enum": ["reference", "changed", "off", "on", "delivered"]},
+                    {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
+                  ]
+                }
+              }
             }
           }
         },
@@ -396,7 +485,9 @@
             {"type": "string"},
             {"type": "array", "minItems": 1, "items": {"type": "string"}}
           ]
-        }
+        },
+        "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+        "shared_stock_policy": {"$ref": "#/$defs/shared_stock_policy"}
       }
     },
     "execution_constraints": {
@@ -499,6 +590,104 @@
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "commit_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{7,64}$"},
+    "feature_item": {
+      "type": "object", "additionalProperties": false,
+      "anyOf": [{"required": ["id"]}, {"required": ["name"]}],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "default_on": {"type": "boolean"},
+        "opt_out": {"type": "string", "minLength": 1},
+        "flag": {"type": "string", "minLength": 1},
+        "optional": {"type": "boolean"},
+        "description": {"type": "string"}
+      }
+    },
+    "pack_file": {
+      "type": "object", "additionalProperties": false, "required": ["name", "sha256"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[^/\\\\]+$"},
+        "size": {"type": "integer", "minimum": 0},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "pack_descriptor": {
+      "type": "object", "additionalProperties": false, "required": ["pack_id"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "pack_id": {"type": "string", "minLength": 1},
+        "label": {"type": "string", "minLength": 1},
+        "recipe": {"type": "string", "minLength": 1},
+        "quant": {"type": "string", "minLength": 1},
+        "arm": {"type": "string", "minLength": 1},
+        "role": {"enum": ["stock", "candidate", "parent", "cross_quant_reference", "reference"]},
+        "is_reference": {"type": "boolean"},
+        "pack_manifest_sha256": {"$ref": "#/$defs/sha256"},
+        "manifest_sha256": {"$ref": "#/$defs/sha256"},
+        "staged_on": {"type": "string", "minLength": 1},
+        "physical_target": {"type": "string", "minLength": 1},
+        "files": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pack_file"}}
+      }
+    },
+    "report_ref": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "report_id": {"type": "string", "minLength": 1},
+            "request_id": {"type": "string", "minLength": 1},
+            "id": {"type": "string", "minLength": 1},
+            "ref": {"type": "string", "minLength": 1},
+            "run_ref": {"type": "string", "minLength": 1},
+            "digest": {"$ref": "#/$defs/sha256"},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "report_sha256": {"$ref": "#/$defs/sha256"},
+            "arm": {"type": "string", "minLength": 1},
+            "status": {"type": "string", "minLength": 1},
+            "note": {"type": "string"}
+          }
+        }
+      ]
+    },
+    "shared_stock_policy": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "mode": {"type": "string", "minLength": 1},
+            "reuse_compatible": {"type": "boolean"},
+            "measure_once_on_miss": {"type": "boolean"},
+            "owner": {"type": "string", "minLength": 1},
+            "stock_arm": {"type": "string", "minLength": 1},
+            "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+            "parent_arm": {"type": "string", "minLength": 1},
+            "parent_report_ref": {"$ref": "#/$defs/report_ref"},
+            "cross_quant_reference_arm": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
+    "parent_provenance": {
+      "type": "object", "additionalProperties": false, "minProperties": 1,
+      "properties": {
+        "commit": {"$ref": "#/$defs/commit_sha"},
+        "tree": {"$ref": "#/$defs/commit_sha"},
+        "source_digest": {"$ref": "#/$defs/sha256"},
+        "run_id": {"type": "string", "minLength": 1},
+        "arm_id": {"type": "string", "minLength": 1},
+        "arm": {"type": "string", "minLength": 1},
+        "engine_identity": {"type": "string", "minLength": 1},
+        "report_ref": {"$ref": "#/$defs/report_ref"},
+        "inherited_features": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "inherited_opt_outs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "required": {"type": "boolean"},
+        "stock_revision": {"type": "string", "minLength": 4}
+      }
+    },
     "res_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
     "U": {"type": "string", "pattern": "^U-[a-z0-9-]+$"},
     "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"},

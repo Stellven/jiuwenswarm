@@ -313,6 +313,13 @@ def _parse_docs(raw_docs: Any, so_security: Any) -> list[dict[str, Any]]:
     return docs
 
 
+def _parse_compile_options(payload, ontology_dir):
+    try:
+        return intent_compiler.compile_options(payload, ontology_dir)
+    except ValueError as exc:
+        raise Stage0Error(str(exc)) from None
+
+
 def _parse_request(
     payload: dict[str, Any],
     *,
@@ -392,7 +399,9 @@ def _parse_request(
     else:
         raise Stage0Error("answers must be a JSON object")
 
+    options = _parse_compile_options(payload, ontology_dir)
     return {
+        **({"compile_options": options} if options else {}),
         "raw_text": raw_text.strip(), "slug": slug, "hints": hints,
         "docs": docs, "harness_toml": harness_toml, "answers": answers_clean,
     }
@@ -487,7 +496,7 @@ class Stage0SessionStore:
             try:
                 plan = so_stage0.build_stage0_plan(
                     parsed["raw_text"], onto_dir=onto, slug=parsed["slug"],
-                    hints=parsed["hints"], docs=parsed["docs"], harness_toml=parsed["harness_toml"],
+                    hints=parsed["hints"], compile_options=parsed.get("compile_options"), docs=parsed["docs"], harness_toml=parsed["harness_toml"],
                     answers=parsed["answers"], plan_id=session_id,
                     llm_extractor=self.llm_extractor, advisor_invoke=self.advisor_invoke,
                 )
@@ -530,10 +539,14 @@ class Stage0SessionStore:
             prev = _read_json_safe(sdir / "session.json")
             stored_req = _read_json_safe(sdir / "request.json")
 
+            options = _parse_compile_options(payload, onto)
             new_answers = payload.get("answers")
             if new_answers is not None and not isinstance(new_answers, dict):
                 raise Stage0Error("answers must be a JSON object")
             if prev.get("locked"):
+                locked_options = stored_req.get("compile_options", {})
+                if any(locked_options.get(k) != v for k, v in options.items()):
+                    raise Stage0GateError("Locked Stage-0 compile options are immutable")
                 if new_answers or (isinstance(payload.get("text"), str) and payload["text"].strip()):
                     raise Stage0GateError("Locked Stage-0 plan is immutable; create a new plan session to revise")
                 return self._public(prev)
@@ -552,6 +565,8 @@ class Stage0SessionStore:
                 _raise_stage0_exc(exc, onto, scrubber=self._scrub)
 
             updated_req = dict(stored_req)
+            if options:
+                updated_req["compile_options"] = {**stored_req.get("compile_options", {}), **options}
             if payload.get("text") is not None:
                 if not isinstance(payload["text"], str):
                     raise Stage0Error("Expected string for 'text'")
@@ -567,7 +582,7 @@ class Stage0SessionStore:
                 catalog = so_stage0.build_catalog_index(onto)
                 plan = so_stage0.build_stage0_plan(
                     updated_req["raw_text"], onto_dir=onto, slug=updated_req.get("slug"),
-                    hints=updated_req.get("hints"), docs=updated_req.get("docs"),
+                    hints=updated_req.get("hints"), compile_options=updated_req.get("compile_options"), docs=updated_req.get("docs"),
                     harness_toml=updated_req.get("harness_toml"), answers=merged,
                     plan_id=session_id, llm_extractor=self.llm_extractor, advisor_invoke=self.advisor_invoke,
                     catalog=catalog,

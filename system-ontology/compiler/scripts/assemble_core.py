@@ -13,7 +13,14 @@ import re
 import jsonschema
 import yaml
 
-from check_core import delivery_problems
+from grounding_checks import (
+    delivery_problems,
+    extract_grounding_facts,
+    stock_evidence_description,
+    policy_report_ref,
+    norm_features,
+    norm_report_ref,
+)
 import ground_core as ground
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -163,12 +170,27 @@ def extract_execution_constraints(req):
     return exec_c or None
 
 
-def arm_is_text(arm_id):
+def arm_is_text(arm_id, arm=None):
+    if isinstance(arm, dict) and arm.get('role') and arm.get('is'):
+        return arm['is']
     if arm_id in CHECKS['arm_texts']:
         return CHECKS['arm_texts'][arm_id]
     if arm_id.startswith('on-'):
         return f'the engine with the changes built in and only the {arm_id[3:]} feature switched on'
+    if isinstance(arm, dict) and arm.get('role'):
+        pack_ref = arm.get('pack') or arm.get('pack_id')
+        suffix = f' on pack {pack_ref}' if pack_ref else ''
+        return f'{arm["role"]} arm ({arm_id}){suffix}'
     raise ValueError(f'unknown arm id: {arm_id}')
+
+
+def _load_ground_yaml(out_p, req_path):
+    for cand in (out_p.parent / 'ground.yaml', req_path.parent / 'ground.yaml'):
+        if cand.is_file():
+            doc = yaml.safe_load(cand.read_text(encoding='utf-8'))
+            if isinstance(doc, dict):
+                return doc
+    return None
 
 
 def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path, review_path=None):
@@ -244,6 +266,10 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     model_obj = ws.objects[target['given']['model']]
     hw = ws.objects[target['given']['hardware']]
     env_obj = ws.objects.get(target['given'].get('environment'))
+    grd_doc = _load_ground_yaml(out_p, req_path)
+    facts, g_errs = extract_grounding_facts(req, target, model_obj, hw, grd=grd_doc)
+    if g_errs:
+        return False, [f'[GROUNDING] {p}: {m}' for p, m in g_errs]
     ws_res = req.get('workspace_resources') or None
     code_dir = ws_res.get('code_dir') if isinstance(ws_res, dict) else None
     desc_status = (
@@ -258,6 +284,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'name': engine_name,
         'repository': req['source']['repository'],
         'revision': revision,
+        **({'stock_revision': facts['stock_revision']} if facts['stock_revision'] else {}),
         'description_status': desc_status,
     }
     if code_dir:
@@ -267,20 +294,26 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         engine_sec['local_workspace'] = lw
     model_prof = extract_model_profile(model_obj)
     tb = extract_target_boundary(target)
+    model_sec = {
+        'name': req['target']['model'],
+        'description': target['given']['model'],
+        'checkpoint': {k: cp[k] for k in ('value', 'resolution', 'status') if k in cp},
+        **({'profile': model_prof} if model_prof else {}),
+    }
+    for fk in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256', 'files', 'packs', 'reference_pack'):
+        if fk in facts['model']:
+            model_sec[fk] = facts['model'][fk]
+    machine_sec = {
+        'name': req['target']['hardware'],
+        **({'physical_target': facts['physical_target']} if facts['physical_target'] else {}),
+        'hardware': target['given']['hardware'],
+        'environment': target['given']['environment'],
+        'platform': extract_platform(hw, env_obj),
+    }
     subject = {
         'engine': engine_sec,
-        'model': {
-            'name': req['target']['model'],
-            'description': target['given']['model'],
-            'checkpoint': {k: cp[k] for k in ('value', 'resolution', 'status') if k in cp},
-            **({'profile': model_prof} if model_prof else {}),
-        },
-        'machine': {
-            'name': req['target']['hardware'],
-            'hardware': target['given']['hardware'],
-            'environment': target['given']['environment'],
-            'platform': extract_platform(hw, env_obj),
-        },
+        'model': model_sec,
+        'machine': machine_sec,
         **({'target_boundary': tb} if tb else {}),
     }
 
@@ -298,6 +331,14 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'request': req['description'],
         'in_target_terms': dec['objective']['in_target_terms'],
     }
+    if facts['features']:
+        objective['features'] = facts['features']
+    elif dec['objective'].get('features'):
+        dec_feats, df_errs = norm_features(dec['objective']['features'])
+        if df_errs:
+            return False, [f'[GROUNDING] {p}: {m}' for p, m in df_errs]
+        if dec_feats:
+            objective['features'] = dec_feats
     if chosen_because:
         objective['because'] = chosen_because
     if 'not_also' in dec['objective']:
@@ -329,7 +370,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         entry = {'node_type': p['node_type'], 'role': p['role']}
         if nt and 'summary' in nt:
             entry['meaning'] = nt['summary']
-        for k in ('why', 'change', 'stays'):
+        for k in ('why', 'change', 'stays', 'optional', 'required'):
             if k in p:
                 entry[k] = p[k]
         scope_parts.append(entry)
@@ -500,7 +541,13 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             entry['state'] = state
         observed[rid] = entry
 
-    arms = [{'id': a['id'], 'is': arm_is_text(a['id']), 'settings': a['settings']} for a in dec['arms']['list']]
+    arms = []
+    for a in dec['arms']['list']:
+        a_out = {'id': a['id'], 'is': arm_is_text(a['id'], a), 'settings': a['settings']}
+        for ak in ('role', 'from', 'pack', 'pack_id'):
+            if ak in a and a[ak]:
+                a_out[ak] = a[ak]
+        arms.append(a_out)
     ev_screen = ground.screen_evidence(ws, target, target_id, engine_name, revision, list(observed))
     comparable_ids = [e['evidence'] for e in ev_screen if not e['fails']]
     same_em = [e for e in ev_screen if 'engine' not in e['fails'] and 'machine' not in e['fails']]
@@ -534,6 +581,45 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
                 'settled_by': f'adding compliant {rid} accounting to the bench measurement tool',
             }
 
+    srr = facts['measurement'].get('stock_report_ref')
+    if dec['arms'].get('stock_report_ref') is not None:
+        decision_ref, errors = norm_report_ref(dec['arms']['stock_report_ref'])
+        if errors or srr is None or decision_ref != srr:
+            return False, ['[GROUNDING] /measurement/stock_report_ref: decision reference must match grounded facts']
+    ssp = facts['measurement'].get('shared_stock_policy') or dec['arms'].get('shared_stock_policy')
+
+    reference_evidence = comparable_ids or f'none comparable ({screened_summary})'
+    if srr is not None:
+        stock_evidence = stock_evidence_description(srr)
+        if ssp is None:
+            ssp = {
+                'mode': 'reuse_compatible_or_measure_once', 'reuse_compatible': True,
+                'measure_once_on_miss': True, 'owner': 'lab_manager',
+                'stock_report_ref': policy_report_ref(srr),
+            }
+            for idx, arm in enumerate(arms):
+                aid = arm['id']
+                role = arm.get('role')
+                if not role:
+                    name = aid.lower()
+                    if 'parent' in name or 'run1' in name:
+                        role = 'parent'
+                    elif 'stock' in name:
+                        role = 'stock'
+                    elif 'ref' in name or (idx == 0 and len(arms) > 1):
+                        role = 'reference'
+                if role in ('stock', 'baseline') or (role == 'reference' and 'cross_quant_reference_arm' not in ssp):
+                    ssp.setdefault('stock_arm', aid)
+                elif role in ('parent', 'cross_quant_reference'):
+                    ssp.setdefault(role + '_arm', aid)
+            parent_report = ((facts['provenance'].get('parent') or {}).get('report_ref')
+                             or facts['provenance'].get('parent_report_ref'))
+            if parent_report:
+                ssp['parent_report_ref'] = policy_report_ref(parent_report)
+        reference_evidence = comparable_ids or stock_evidence
+        auto_needs['N-baseline'].update(met=True, screened_summary=stock_evidence,
+                                        settled_by='stock report with shared stock policy')
+
     measurement = {
         'workload': {
             'from': f'{target_id}#contract.workload',
@@ -545,7 +631,9 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         **({'recorded_settings': dec['arms']['recorded_settings']} if dec['arms'].get('recorded_settings') else {}),
         'observed': observed,
         **({'not_observed': dec['not_observed']} if dec.get('not_observed') else {}),
-        'reference_evidence': comparable_ids if comparable_ids else f'none comparable ({screened_summary})',
+        'reference_evidence': reference_evidence,
+        **({'stock_report_ref': srr} if srr is not None else {}),
+        **({'shared_stock_policy': ssp} if ssp is not None else {}),
     }
 
     extra_u = {u['id']: u for u in dec.get('extra_undecided', [])}
@@ -659,10 +747,26 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         open_sec['target_defects'] = rel_defects
 
     exec_c = extract_execution_constraints(req)
+    prov_sec = dict(facts['provenance'])
+    delivery_sec = dict(dec['delivery']) if 'delivery' in dec else (dict(req['delivery']) if isinstance(req.get('delivery'), dict) and req['delivery'] else None)
+    if delivery_sec is not None:
+        d_errs = delivery_problems(delivery_sec)
+        if d_errs:
+            return False, [f'[DELIVERY] {p}: {m}' for p, m in d_errs]
+    has_grounded = (
+        any(facts[k] for k in ('physical_target', 'model', 'stock_revision', 'provenance', 'measurement', 'features'))
+        or bool(objective.get('features'))
+        or delivery_sec is not None
+        or any('role' in a for a in arms)
+    )
+    contract_meta = {'id': req_id, 'version': 1, 'state': 'draft'}
+    if has_grounded:
+        contract_meta.update(state='accepted', disposition='resolved')
     contract = {
         'schema': 'intent.contract/2',
-        'contract': {'id': req_id, 'version': 1, 'state': 'draft'},
+        'contract': contract_meta,
         'basis': basis,
+        **({'provenance': prov_sec} if prov_sec else {}),
         'objective': objective,
         'subject': subject,
         **({'workspace_resources': ws_res} if ws_res else {}),
@@ -671,7 +775,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'obligations': obligations,
         'measurement': measurement,
         **({'execution_constraints': exec_c} if exec_c else {}),
-        **({'delivery': dict(dec['delivery'])} if 'delivery' in dec else {}),
+        **({'delivery': delivery_sec} if delivery_sec is not None else {}),
         'open': open_sec,
     }
 

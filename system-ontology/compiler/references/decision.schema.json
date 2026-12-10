@@ -54,6 +54,10 @@
           "additionalProperties": false,
           "required": ["kind", "because"],
           "properties": {"kind": {"type": "string"}, "because": {"type": "string"}}
+        },
+        "features": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/feature_item"}
         }
       }
     },
@@ -73,6 +77,8 @@
               "node_type": {"type": "string"},
               "role": {"enum": ["changed", "relied_on"]},
               "why": {"type": "string"},
+              "optional": {"type": "boolean"},
+              "required": {"type": "boolean"},
               "change": {
                 "type": "object",
                 "additionalProperties": false,
@@ -129,18 +135,36 @@
             "additionalProperties": false,
             "required": ["id", "settings"],
             "properties": {
-              "id": {
-                "anyOf": [
-                  {"enum": ["reference", "changed", "off", "on", "delivered"]},
-                  {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
-                ]
-              },
+              "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+              "role": {"enum": ["stock", "candidate", "parent", "cross_quant_reference"]},
+              "from": {"type": "string", "minLength": 1},
+              "pack": {"type": "string", "minLength": 1},
+              "pack_id": {"type": "string", "minLength": 1},
+              "is": {"type": "string", "minLength": 3},
               "settings": {"type": "string", "minLength": 3}
+            },
+            "if": {"not": {"required": ["role"]}},
+            "then": {
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {"enum": ["reference", "changed", "off", "on", "delivered"]},
+                    {"type": "string", "pattern": "^on-[a-z0-9-]+$"}
+                  ]
+                }
+              }
             }
           }
         },
         "held_equal": {"type": "array", "items": {"type": "string"}},
-        "recorded_settings": {"type": "array", "items": {"type": "string"}}
+        "recorded_settings": {"type": "array", "items": {"type": "string"}},
+        "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+        "shared_stock_policy": {
+          "anyOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "object", "minProperties": 1}
+          ]
+        }
       }
     },
     "not_observed": {
@@ -167,6 +191,23 @@
         "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
         "mode": {"type": "string", "enum": ["source_only", "built"]},
         "distinct": {"type": "boolean"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stock_revision": {"type": "string", "minLength": 4},
+        "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+        "parent_report_ref": {"$ref": "#/$defs/report_ref"},
+        "parent": {"type": "object", "minProperties": 1},
+        "derived_from": {
+          "anyOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "object", "minProperties": 1},
+            {"type": "array", "items": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "object", "minProperties": 1}]}}
+          ]
+        }
       }
     },
     "extra_needs": {
@@ -219,6 +260,44 @@
     }
   },
   "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "feature_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [{"required": ["id"]}, {"required": ["name"]}],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "default_on": {"type": "boolean"},
+        "opt_out": {"type": "string", "minLength": 1},
+        "flag": {"type": "string", "minLength": 1},
+        "optional": {"type": "boolean"},
+        "description": {"type": "string"}
+      }
+    },
+    "report_ref": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "report_id": {"type": "string", "minLength": 1},
+            "request_id": {"type": "string", "minLength": 1},
+            "id": {"type": "string", "minLength": 1},
+            "ref": {"type": "string", "minLength": 1},
+            "run_ref": {"type": "string", "minLength": 1},
+            "digest": {"$ref": "#/$defs/sha256"},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "report_sha256": {"$ref": "#/$defs/sha256"},
+            "arm": {"type": "string", "minLength": 1},
+            "status": {"type": "string", "minLength": 1},
+            "note": {"type": "string"}
+          }
+        }
+      ]
+    },
     "U": {"type": "string", "pattern": "^U-[a-z0-9-]+$"},
     "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"},
     "O": {"type": "string", "pattern": "^O[0-9]+$"},
