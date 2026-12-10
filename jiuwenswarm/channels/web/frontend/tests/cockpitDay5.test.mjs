@@ -11,6 +11,7 @@ import {
   DIMENSION_ORDER,
   ROOFLINE_DERIVATIONS,
   buildCockpitArtifact,
+  computeDualLogLogRoofline,
   computeNormalizedRooflineGeometry,
   describeStepDetail,
   extractArmComparisonRows,
@@ -171,4 +172,71 @@ test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and T
     assert.equal(pt.localRoofPct, 100.0);
     assert.ok(pt.attainedPct <= pt.localRoofPct);
   }
+});
+
+test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below roof, TTFT above lower bound, matched arrows only, Pareto frontier)', () => {
+  const series = [
+    {
+      cycle: 1,
+      generation_label: 'Gen #25',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-mxfp4-baseline',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 2,
+      generation_label: 'Gen #28',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-warmed-bench-iq2xs',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 23.5, raw_value: 12.88, raw_display: '12.9 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 7.9, raw_value: 1284.39, raw_display: '1284.4 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.5, raw_display: '88.5 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 3,
+      generation_label: 'Gen #30',
+      tag: 'Factory Opt',
+      task_id: 'run1-7-sm121-iq2xs-e2e',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+  ];
+
+  const dual = computeDualLogLogRoofline(series);
+  assert.equal(dual.points.length, 3);
+  for (const pt of dual.points) {
+    // Left Throughput Roofline invariant: feasible results lie BELOW red curve (R <= min(I/I*, 1))
+    assert.ok(pt.decodeNormThr <= pt.decodeRoofThr + 1e-6, `Throughput must lie below roof: ${pt.decodeNormThr} <= ${pt.decodeRoofThr}`);
+    // Right TTFT Lower Bound invariant: feasible results lie ABOVE blue curve (T >= max(1, 1/(I/I*)))
+    assert.ok(pt.ttftNormLatency >= pt.ttftLowerBound - 1e-6, `TTFT must lie above lower bound: ${pt.ttftNormLatency} >= ${pt.ttftLowerBound}`);
+  }
+  // Matched arrows ONLY within same stratum (only iq2_xs has 2 points; mxfp4 has 1 -> 1 arrow total, never cross-stratum!)
+  assert.equal(dual.matchedArrows.length, 1);
+  assert.equal(dual.matchedArrows[0].stratum, 'iq2_xs');
+  assert.equal(dual.matchedArrows[0].from.point.generation_label, 'Gen #28');
+  assert.equal(dual.matchedArrows[0].to.point.generation_label, 'Gen #30');
+  // Gen #30 dominates Gen #25 and Gen #28 (faster decode AND lower peak memory) -> Pareto frontier
+  assert.equal(dual.points[2].isPareto, true);
+  assert.equal(dual.points[0].isPareto, false);
 });
