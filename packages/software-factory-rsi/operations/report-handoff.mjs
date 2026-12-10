@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {digest} from '../rsi/records/index.js';
 import {decideReport, reportDecisionSignature} from './report-decision.mjs';
+import {retainSingleArm} from './single-arm.mjs';
 
 const reader = fileURLToPath(new URL('./report_receipts.py', import.meta.url));
 const recheckMs = 60_000;
@@ -210,7 +211,10 @@ export class ReportHandoff {
     }
     const details = {...lineage,...decision};
     const decisionKey = 'decision/'+digest(pin===null ? [id,null,decision] : [id,pin]);
-    once('factory_report_decision',decisionKey,{factory_id:controller.factoryId,...lineage,receipt_ref:ref,decision});
+    store.transaction(()=>{
+      once('factory_report_decision',decisionKey,{factory_id:controller.factoryId,...lineage,receipt_ref:ref,decision});
+      for (const cell of decision.single_arm??[]) retainSingleArm(controller,lineage,cell);
+    });
     this.save(id,request,details,pin,now);
   }
 }

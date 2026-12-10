@@ -4,7 +4,13 @@ The PC hosts the deterministic Factory observer, the optional local LLM observer
 
 ## Lab Manager diagnosis requests
 
-Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. The file contains that read-only credential. These settings are optional for installations using only Factory report handoff.
+Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. This credential can read diagnosis requests and post report-linked advisories. Installations using only Factory report handoff can omit it.
+
+### Automatic single-arm investigations
+
+A finished, admitted single-arm report can open a read-only thread in **Investigations** when the primary governed measurement misses its contract goal or lacks a baseline and has no numeric goal. Authors can set a numeric goal at `measurement.metrics.<metric>.target` in the declared unit. RSI checks the metric definition, result and mandatory test checks, and uses the existing diagnosis token allowance.
+
+RSI posts a baseline request on the original Lab mailbox thread. An acknowledgement changes the cockpit status to **Waiting for Lab**. Lab can supply the measurement through ordinary Factory report ingestion from the same source, with the measured arm declared as `baseline` or `reference`. Automatic matching requires pinned model files, hardware profile, workload, protocol, test, metric boundary and comparable Lab setup. A matching receipt resumes the original case with both measurements and the earlier finding. Recording a baseline request spends no Spark allowance. Change sessions still need a separately qualified opportunity.
 
 After posting a report, the Lab can call `LabAgent.request_diagnosis` or use its existing Lab credential with the CLI:
 

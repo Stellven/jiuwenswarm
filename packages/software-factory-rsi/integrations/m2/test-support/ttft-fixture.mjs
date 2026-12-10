@@ -7,7 +7,7 @@ import { canonicalJSON, digest } from '../../../rsi/records/index.js';
 import { observeFactory } from '../observer.js';
 import { ttftMappingSchema } from '../ttft.js';
 
-function writeRun(home, sourceHome, task, { baseline = false, editReport, editPackage, metric, idemKey = 'first' } = {}) {
+export function writeRun(home, sourceHome, task, { baseline = false, editReport, editPackage, metric, envelope={}, idemKey = 'first' } = {}) {
   mkdirSync(home, { recursive: true });
   const db = new DatabaseSync(join(home, 'factory.sqlite'));
   try {
@@ -89,7 +89,7 @@ function writeRun(home, sourceHome, task, { baseline = false, editReport, editPa
     };
     editReport?.(body);
     const file = request_id + ':report.json';
-    const report_sha256 = put(file, { schema: 'factory.lab-message/1', type: 'report', sender: 'lab', request_id, body, files: [] });
+    const report_sha256 = put(file, { ...envelope, schema: 'factory.lab-message/1', type: 'report', sender: 'lab', request_id, body, files: [] });
     observation.run(task, request_id + ':report', 'lab_report',
       JSON.stringify({ ...body, release_digest, valid: true }), JSON.stringify([file]));
     const ref = id => ({ id, sha256: digest(id) });

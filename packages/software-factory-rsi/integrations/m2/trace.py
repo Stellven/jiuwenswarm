@@ -625,7 +625,16 @@ class Trace:
             # Supply the orchestrator with declarations from the verified package. Keep
             # the immutable observer receipt and its on-disk identity unchanged.
             measurement = contract_doc.get('measurement') or {}
+            model = (contract_doc.get('subject') or {}).get('model') or {}
+            files = model.get('files') or []
+            pinned_model = files and all(isinstance(f, dict) and re.fullmatch('[a-f0-9]{64}', f.get('sha256') or '') for f in files)
             out['comparison_plan'] = dict(
+                primary=measurement.get('primary'),
+                scope_sha256=document_digest(dict(target=target, model=model,
+                    engine=contract_doc['subject'].get('engine', {}).get('name'), inputs=contract_doc.get('inputs', {}),
+                    workload=contract_doc['workload'], protocol=measurement['protocol']))
+                if (isinstance(target, dict) and target.get('profile') and pinned_model and
+                    contract_doc.get('workload') and measurement.get('protocol')) else None,
                 arms=contract_doc.get('arms'), metrics=measurement.get('metrics'),
                 tests=[fields(test, 'id arms compare measure requests check') for test in lab_task.get('tests', [])])
         if report_row:

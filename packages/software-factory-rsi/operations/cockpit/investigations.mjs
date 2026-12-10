@@ -9,6 +9,7 @@ const text = value => safeMessage(value, []) ?? '';
 const sha = ref => /^[a-f0-9]{64}$/.test(ref?.sha256) ? ref.sha256 : null;
 const types = [
   'observer_diagnosis_requested','lab_diagnosis_requested','orchestration_proposal','orchestration_dispatch',
+  'signal_diagnosis_requested','signal_baseline_requested','signal_baseline_posted','signal_completed',
   'orchestration_result','orchestration_fix','orchestration_fix_decision','orchestration_reply',
   'orchestration_invalid','orchestration_reconcile','orchestration_repair_case','rsi_cc_lookup_result',
   'iteration_session_opened','iteration_attempt_phase','iteration_session_terminal','investigation_iteration_report'
@@ -99,13 +100,26 @@ export class InvestigationFeed {
       return;
     }
     let id=p.case_id??this.keys.get(p.key);
-    if (type.endsWith('_diagnosis_requested')) id=digest([this.factory,p.run_id,p.key]);
+    if (!id && type.endsWith('_diagnosis_requested')) id=digest([this.factory,p.run_id,p.key]);
     if (!id) return;
     if (p.key) this.keys.set(p.key,id);
     const t=this.thread(id,p.run_id,p.question??p.symptom??p.claim);
     if (type.endsWith('_diagnosis_requested')) {
-      add(t,type.startsWith('lab')?'Lab':'Observer',p.question??p.symptom,
-        p.quantity?[{label:text(p.quantity),body:text(p.measured+' vs baseline '+p.baseline+' '+p.unit)}]:[],p.source_ref);
+      const resumed=p.trigger==='baseline_received';
+      if (resumed) t.status='Diagnosis queued';
+      const comparison=p.trigger==='single_arm' ? (p.goal==null?' (baseline missing)':' vs target '+p.goal+' '+p.unit+' (baseline missing)'):
+        ' vs baseline '+p.baseline+' '+p.unit;
+      add(t,resumed||type.startsWith('lab')?'Lab':'Observer',p.question??p.symptom,
+        p.quantity?[{label:text(p.quantity),body:text(p.measured+' '+p.unit+comparison)}]:[],p.source_ref);
+    } else if (type==='signal_baseline_requested') {
+      t.status='Awaiting Lab delivery';
+      add(t,'Orchestrator',p.advisory,[],p.finding_ref);
+    } else if (type==='signal_baseline_posted') {
+      t.status='Waiting for Lab';
+      add(t,'Lab mailbox','Baseline request received · '+p.receipt);
+    } else if (type==='signal_completed') {
+      t.status='Diagnosis recorded';
+      add(t,'Orchestrator',p.message,[],p.ref);
     } else if (type==='orchestration_repair_case') {
       this.findings.set(sha(p.finding_ref),t);
       const details=[];

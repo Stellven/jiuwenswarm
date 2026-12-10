@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {artifact} from '../integrations/m2/assess.js';
 import {digest} from '../rsi/records/index.js';
+import {pendingBaselinePosts,confirmBaselinePost} from './single-arm.mjs';
 
 const eventId = key=>'lab-diagnosis/'+key;
 // decideReport attaches comparison_refs (possibly empty) only after it has verified
@@ -70,6 +71,7 @@ export class LabDiagnosisInbox {
     this.tokenFile=tokenFile;
     this.cursor='';
     this.messages=new Map();
+    this.postOffset=0;
     this.next=0;
     this.error=null;
   }
@@ -81,6 +83,21 @@ export class LabDiagnosisInbox {
       this.cursor=rows.length===4 ? rows.at(-1).id : '';
       const token=readFileSync(this.tokenFile,'utf8').trim();
       if (!token) throw Error('Empty RSI mailbox credential');
+      const pending=pendingBaselinePosts(c);
+      const start=this.postOffset%Math.max(1,pending.length);
+      const batch=[...pending.slice(start),...pending.slice(0,start)].slice(0,4);
+      this.postOffset=start+batch.length;
+      const posts=await Promise.allSettled(batch.map(async wait=>{
+        const body={diagnosis_key:wait.case_id,report_sha256:wait.report_sha256,run_id:wait.run_id,advisory:wait.advisory};
+        const res=await fetch(new URL('/v1/requests/'+wait.request_id+'/messages',this.url),{method:'POST',
+          headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(5000),
+          body:JSON.stringify({sender:'rsi',type:'diagnosis_advisory',body})});
+        if (!res.ok) throw Error('Lab baseline advisory returned HTTP '+res.status);
+        const m=await res.json();
+        if (m.request_id!==wait.request_id || m.sender!=='rsi' || m.type!=='diagnosis_advisory' ||
+            !/^rsi-\d{6}$/.test(m.id) || digest(m.body)!==digest(body)) throw Error('Lab baseline acknowledgement mismatch');
+        confirmBaselinePost(c,wait,m.id);
+      }));
       const results=await Promise.allSettled(rows.map(async row=>{
         const item=JSON.parse(row.details);
         if (!accepted(item) || !/^labreq-[a-f0-9]{24}$/.test(item.request_id)) return;
@@ -104,6 +121,8 @@ export class LabDiagnosisInbox {
         }
       }));
       if (results.some(r=>r.status==='rejected')) throw Error('Could not verify or read a Lab Manager diagnosis response');
+      const failed=posts.find(r=>r.status==='rejected');
+      if (failed) throw failed.reason;
       this.error=null;
     } catch (error) {
       this.error=error.code==='ENOENT'?'RSI mailbox credential unavailable':error.message;
