@@ -433,6 +433,10 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
     engine_meta = req.engine_info(task_input)
     engine_desc_status = engine_meta.get('description_status', '')
     engine_desc_stale = req.is_stale_description_status(engine_desc_status)
+    dinfo = req.delivery_info(task_input)
+    pinfo = req.pack_info(task_input)
+    prov_meta = req.provenance_info(task_input)
+    staged_pack_by_id = {p['pack_id']: p for p in pinfo['staged_packs'] if p.get('pack_id')}
     changed_parts_raw, relied_parts_raw, _ = req.scope_parts(task_input)
     pure_build = bool(selection.get('no_code_change')) or req.is_pure_build_or_delivery_task(task_input)
     part_takes_need: dict[str, str] = {}
@@ -590,6 +594,24 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         f"acted_through={acted_through['part_names']} ({acted_through['status'] or 'clean'}), "
         f"engine_description_status={engine_desc_status or 'unspecified'}",
     )
+    if dinfo['declared']:
+        derive(
+            'delivery',
+            'contract_delivery_policy',
+            f"mode={dinfo['mode']}, deliveries={dinfo['min_deliveries']}..{dinfo['max_deliveries']}, distinct={dinfo['distinct']}",
+        )
+    if prov_meta.get('stock_report_ref') or prov_meta.get('shared_stock_policy'):
+        ref_lbl = (prov_meta.get('stock_report_ref') or {}).get('ref') or (prov_meta.get('stock_report_ref') or {}).get('digest') or 'none'
+        policy_mode = (prov_meta.get('shared_stock_policy') or {}).get('mode') or 'default'
+        derive('provenance', 'stock_policy', f"stock_report_ref={ref_lbl}, shared_stock_policy={policy_mode} (Lab Manager owns reuse)")
+    if prov_meta.get('parent'):
+        p_obj = prov_meta['parent']
+        derive(
+            'provenance',
+            'parent_lineage',
+            f"parent_commit={p_obj.get('commit') or 'unset'}, stock_revision={prov_meta.get('stock_revision') or 'unset'}, "
+            f"parent_arm={p_obj.get('arm_id') or prov_meta['comparison_policy'].get('parent_arm') or 'unset'}",
+        )
 
     def authority(key, step_key, tools, ws_override=None):
         effects = {'process.exec'}
@@ -1201,7 +1223,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             diff_caps = [cid for cid in scaps if capsules[cid]['builder']]
             inputs = _attach_workspace_resources(
                 step,
-                _pull_inputs('integrate', preds, preferred_kinds=('evidence', 'diff')),
+                _pull_inputs('integrate', preds, preferred_kinds=('diff', 'evidence')),
             )
             sparts = {str(x) for x in (step.get('parts') or []) if str(x).strip()}
             outputs, checks, req_ids, covered = [], [], [], []
@@ -1286,9 +1308,18 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 for other in ordered_steps
             )
             is_final = not has_downstream_merge
+            default_on_requested = bool(
+                re.search(r'\b(?:enable[sd]?\s+all\s+\w+\s+by\s+default|default[-\s]?on|opt[-\s]?out)\b', task_obj_low)
+                or any(f.get('default_on') for f in prov_meta.get('features', []))
+            )
+            switch_rule = (
+                'Each component keeps its independent opt-out control while default-on behavior remains active when applicable.'
+                if default_on_requested
+                else 'Each component keeps its own switch and stays off by default; any one can be enabled alone.'
+            )
             merge_priority = [
                 f'Contains the changes of {", ".join(covered) or "upstream branches"} and nothing else.',
-                'Each component keeps its own switch and stays off by default; any one can be enabled alone.',
+                switch_rule,
             ]
             merge_detail = list(overlap)
             for s in stays:
@@ -1530,8 +1561,28 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 src_port = 'image' if pure_build else 'sources'
                 src_kind = 'image' if pure_build else 'source_bundle'
 
-            deliver_mode = 'source_diff_direct' if src_kind == 'diff' else 'packaged_build'
+            step_arm = str(step.get('arm') or '').strip()
+            step_pack_id = str(step.get('pack') or '').strip()
+            step_candidate_id = str(step.get('candidate_id') or step_arm or step.get('branch') or sid).strip()
+            route_pack = staged_pack_by_id.get(step_pack_id) if step_pack_id else None
+            if route_pack is None and step_arm:
+                route_pack = next((p for p in pinfo['staged_packs'] if p.get('arm') == step_arm), None)
+                if route_pack and not step_pack_id:
+                    step_pack_id = route_pack['pack_id']
+
+            if src_kind == 'diff':
+                deliver_mode = 'source_diff_direct'
+            elif pure_build and (route_pack is not None or pinfo['staged_packs']) and src_kind == 'evidence':
+                deliver_mode = 'pack_route_direct'
+            else:
+                deliver_mode = 'packaged_build'
             derive(sid, 'deliver_mode', f'{deliver_mode} ({src_node}.{src_port}:{src_kind})')
+            if step_arm or step_pack_id or step.get('candidate_id'):
+                derive(
+                    sid,
+                    'delivery_route',
+                    f'candidate={step_candidate_id}, arm={step_arm or "default"}, pack={step_pack_id or pinfo["pack_id"] or "default"}',
+                )
 
             if src_kind == 'image':
                 primary_in_name = 'image'
@@ -1614,30 +1665,75 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     break
 
             arm_names = [a.get('id') for a in meas['arms'] if a.get('id')]
+            comp_pol = prov_meta['comparison_policy']
+            stock_arm = comp_pol.get('stock_arm') or ''
+            parent_arm = comp_pol.get('parent_arm') or ''
+            xquant_ref_arm = comp_pol.get('cross_quant_reference_arm') or ''
             pack_refs = [
                 inp['from']
                 for inp in deliver_inputs
                 if inp['from'] != f'{src_node}.{src_port}'
                 and ('pack' in inp['name'] or 'pack' in inp['from'])
             ]
+            base_repo = engine_meta.get('repository') or engine_meta.get('name') or 'engine'
+            full_rev = str(engine_meta.get('revision') or revision)
+            arm_summary_parts = []
+            if step_arm:
+                arm_summary_parts.append(f'candidate_arm={step_arm}')
+            if stock_arm:
+                arm_summary_parts.append(f'stock_arm={stock_arm}')
+            if parent_arm:
+                arm_summary_parts.append(f'parent_arm={parent_arm}')
+            if xquant_ref_arm:
+                arm_summary_parts.append(f'reference_arm={xquant_ref_arm}')
+            arm_clause = f' ({", ".join(arm_summary_parts)})' if arm_summary_parts else ''
+
             if deliver_mode == 'source_diff_direct':
-                base_repo = engine_meta.get('repository') or engine_meta.get('name') or 'engine'
-                full_rev = str(engine_meta.get('revision') or revision)
+                pack_id_note = f' pack={pinfo["pack_id"]}' if pinfo['pack_id'] else ''
                 pack_note = f' plus weight-pack ref(s) [{", ".join(pack_refs)}]' if pack_refs else ''
                 deliver_priority = [
                     _clip(step['objective']),
                     (
                         f'Delivers source diff ({src_node}.{src_port}) against pinned base {base_repo}@{full_rev}'
-                        f'{pack_note} on {target_profile} across arms [{", ".join(arm_names)}]; '
+                        f'{pack_id_note}{pack_note} on {target_profile} across arms [{", ".join(arm_names)}]{arm_clause}; '
                         f'Lab builds the candidate image.'
+                    ),
+                ]
+            elif deliver_mode == 'pack_route_direct':
+                rp_id = (route_pack or {}).get('pack_id') or step_pack_id or pinfo['pack_id'] or model_name
+                rp_recipe = (route_pack or {}).get('recipe') or pinfo['quant'] or 'staged'
+                rp_sha = (route_pack or {}).get('manifest_sha256') or ''
+                ref_pack = pinfo.get('reference_pack') or {}
+                ref_label = ref_pack.get('pack_id') or ref_pack.get('recipe') or 'reference'
+                deliver_priority = [
+                    _clip(step['objective']),
+                    (
+                        f'Delivers pack route {rp_id} (recipe={rp_recipe}'
+                        f'{", manifest=" + rp_sha[:16] if rp_sha else ""}) reusing pinned engine {base_repo}@{full_rev} '
+                        f'without source-writing nodes on {target_profile}{arm_clause}; '
+                        f'keeps reference pack {ref_label} separate.'
                     ),
                 ]
             else:
                 deliver_priority = [
                     _clip(step['objective']),
-                    f'Delivers verified artifact ({src_node}.{src_port}) against pinned commit {revision} on {target_profile} across arms [{", ".join(arm_names)}].',
+                    f'Delivers verified artifact ({src_node}.{src_port}) against pinned commit {revision} on {target_profile} across arms [{", ".join(arm_names)}]{arm_clause}.',
                 ]
             deliver_detail: list[str] = []
+            if prov_meta.get('stock_report_ref') or prov_meta.get('shared_stock_policy'):
+                sref = prov_meta.get('stock_report_ref') or {}
+                spol = prov_meta.get('shared_stock_policy') or {}
+                deliver_detail.append(
+                    f"[stock_policy] shared_stock_policy={spol.get('mode', 'reuse_compatible_or_measure_once')}, "
+                    f"stock_report_ref={sref.get('ref') or sref.get('digest') or 'none'} (Lab Manager owns eligibility/reuse)."
+                )
+            if prov_meta.get('parent'):
+                p_obj = prov_meta['parent']
+                deliver_detail.append(
+                    f"[parent_provenance] parent_commit={p_obj.get('commit') or 'unset'}, "
+                    f"stock_revision={prov_meta.get('stock_revision') or 'unset'}, "
+                    f"parent_arm={parent_arm or 'unset'}."
+                )
             for item in obligations:
                 oid = str(item['id'])
                 if oid in withheld_by_id:
@@ -1668,10 +1764,15 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                     f"[resource_gate] Non-production workspace datasets [{blocked_tags}] cannot satisfy production delivery."
                 )
 
+            lab_req_port = 'lab_request'
+            if raw_outs:
+                custom_lr = next((o for o in raw_outs if isinstance(o, dict) and o.get('kind') == 'lab_request'), None)
+                if custom_lr and (custom_lr.get('name') or custom_lr.get('port')):
+                    lab_req_port = _slug_id(custom_lr.get('name') or custom_lr.get('port'))
             entry = node(
                 sid, 'deliver', 'deliver', step['objective'], preds,
                 deliver_inputs,
-                [dict(name='lab_request', kind='lab_request', criteria=_pack_criteria(deliver_priority, deliver_detail))],
+                [dict(name=lab_req_port, kind='lab_request', criteria=_pack_criteria(deliver_priority, deliver_detail))],
                 [], all_req_ids, scaps + HELPFUL['deliver'],
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
@@ -1693,12 +1794,23 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             cap = capsules.get(cid)
             if not cap or not cap.get('verifiers'):
                 continue
-            v0 = next((name for name in cap['verifiers'] if name in (cap['checker'] or [])), None)
-            if not v0:
+            checker_names = [name for name in cap['verifiers'] if name in (cap['checker'] or [])]
+            if not checker_names:
                 continue
-            needed = set(cap['capabilities'][v0]['changes'])
-            if cid in selected_reasons or needed <= (allowed & {'process.exec', 'workspace.read'}):
-                verifier_cap = f'{cid}.{v0}'
+            ro_allowed = allowed & {'process.exec', 'workspace.read'}
+            for vname in checker_names:
+                needed = set(cap['capabilities'][vname]['changes'])
+                if needed <= ro_allowed:
+                    verifier_cap = f'{cid}.{vname}'
+                    break
+            if verifier_cap:
+                break
+            for vname in checker_names:
+                needed = set(cap['capabilities'][vname]['changes'])
+                if cid in selected_reasons and needed <= allowed:
+                    verifier_cap = f'{cid}.{vname}'
+                    break
+            if verifier_cap:
                 break
 
         default_kind = 'diff' if skind == 'tune' else 'evidence'

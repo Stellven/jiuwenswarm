@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
@@ -55,6 +56,11 @@ def encoded(value):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def is_pinned_image(value):
+    return isinstance(value, str) and re.fullmatch(
+        r'(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}', value) is not None
 
 
 def file_sha(path):
@@ -278,11 +284,14 @@ def tree_files(root):
     return rows
 
 
-def release_manifest_bytes(declaration, rows):
+def release_manifest_bytes(declaration, rows, *, native_runner=None):
     files = [{key: row[key] for key in ('path', 'sha256', 'size')} for row in rows]
     files.sort(key=lambda row: row['path'].encode('utf-8'))
+    manifest = {'format': 'cc-release/2', 'declaration': declaration, 'files': files}
+    if native_runner is not None:
+        manifest['native_runner'] = native_runner
     try:
-        return rfc8785.dumps({'format': 'cc-release/2', 'declaration': declaration, 'files': files})
+        return rfc8785.dumps(manifest)
     except rfc8785.CanonicalizationError as error:
         raise CCError('INVALID_DECLARATION', str(error)) from error
 
@@ -354,9 +363,9 @@ class Host:
         """Seal current implementation bytes and invoke without manual digest plumbing."""
         return self.call(self.seal(bundle), capability, inputs, **options)
 
-    def prepare(self, bundle):
+    def prepare(self, bundle, *, native_runner=None):
         """Install a materialized bundle. Source-change builds are a separate step."""
-        return self.seal(bundle)
+        return self.seal(bundle, native_runner=native_runner)
 
     def describe(self, release):
         declaration, _ = self.release(release)
@@ -409,9 +418,27 @@ class Host:
         verdicts = [row['verdict'] for row in receipt['assessment']['checks']]
         receipt['assessment']['verdict'] = ('failed' if 'FAIL' in verdicts else 'inconclusive' if any(v != 'PASS' for v in verdicts) else 'passed')
 
-    def seal(self, bundle):
+    def seal(self, bundle, *, native_runner=None):
         bundle = Path(bundle).resolve()
+        source_release = None
+        if (bundle.name == 'bundle' and bundle.parent.parent.name == 'releases'
+                and re.fullmatch('[0-9a-f]{64}', bundle.parent.name)):
+            source_release = bundle.parent.name
+            stored = self.verified_manifest(bundle.parents[2], source_release).get('native_runner')
+            if stored is not None:
+                inherited = (stored['operation'], stored['image'])
+                require(native_runner in (None, inherited), 'RUNNER_CONFLICT',
+                        'Cannot change the execution policy of an installed release')
+                native_runner = inherited
         decl = load(bundle / 'cc.yaml', legacy=self.legacy)
+        rule = None
+        if native_runner is not None:
+            capability, image = native_runner
+            cap = decl['capabilities'].get(capability, {})
+            require(is_pinned_image(image) and capability not in service_entries(decl)
+                    and decl['bindings'].get(cap.get('using'), {}).get('kind') == 'native',
+                    'INVALID_BINDING', 'A native runner requires a callable native operation and pinned image')
+            rule = dict(operation=capability, image=image)
         rows = tree_files(bundle)
         included = {row['path'] for row in rows}
         def sealed_path(relative, missing='MISSING_MATERIAL'):
@@ -447,8 +474,10 @@ class Host:
                                else str(Path(executable).resolve())) if executable else None
             executables[name] = ({'path': executable_path, 'sha256': file_sha(executable)}
                                  if executable else {'unavailable': command})
-        canonical = release_manifest_bytes(decl, rows)
+        canonical = release_manifest_bytes(decl, rows, native_runner=rule)
         release = sha(canonical)
+        if source_release is not None:
+            require(release == source_release, 'DIGEST_MISMATCH', 'Installed release bytes or execution policy changed')
         destination = self.store / 'releases' / release
         if not destination.exists():
             destination.parent.mkdir(exist_ok=True)
@@ -462,32 +491,59 @@ class Host:
                 (stage / 'manifest.json').write_bytes(canonical)
                 try:
                     stage.rename(destination)
-                except FileExistsError:
+                except OSError as exc:
+                    if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not destination.is_dir():
+                        raise
                     shutil.rmtree(stage)
             except Exception:
                 shutil.rmtree(stage, ignore_errors=True)
                 raise
+        self.verified_manifest(self.store, release)
         local_binding = destination / ('binding-' + str(uuid.uuid4()) + '.tmp')
         local_binding.write_bytes(encoded({'executables': executables}))
         local_binding.replace(destination / 'binding.json')
         return release
 
+    def native_runner_for(self, release, capability):
+        """Only the policy authenticated by the requested release ID can select a runner."""
+        rule = self.verified_manifest(self.store, release).get('native_runner')
+        if rule is None:
+            return None
+        require(rule['operation'] == capability,
+                'DENIED', 'Release is restricted to its container-qualified operation and image')
+        return rule['image']
+
     def release(self, release):
         return self.verified_release(self.store, release, legacy=self.legacy)
 
     @staticmethod
-    def verified_release(store, release, *, legacy=False):
+    def verified_manifest(store, release):
         require(isinstance(release, str) and re.fullmatch('[0-9a-f]{64}', release), 'INVALID_RELEASE', str(release))
         root = store / 'releases' / release
+        require(not os.path.lexists(root / 'native-runner.json'), 'INVALID_RELEASE',
+                'Unsealed native runner metadata requires requalification')
         require((root / 'manifest.json').is_file(), 'MISSING_RELEASE', release)
         data = (root / 'manifest.json').read_bytes()
-        manifest = json.loads(data, object_pairs_hook=unique_json)
         try:
+            manifest = json.loads(data, object_pairs_hook=unique_json)
             canonical = rfc8785.dumps(manifest)
             validate_schema('messages.schema.json', manifest, 'release')
-        except (ValidationError, rfc8785.CanonicalizationError) as error:
+        except (ValidationError, json.JSONDecodeError, UnicodeDecodeError, rfc8785.CanonicalizationError) as error:
             raise CCError('INVALID_RELEASE', str(error)) from error
         require(sha(canonical) == release, 'DIGEST_MISMATCH', 'Release index changed')
+        if 'native_runner' in manifest:
+            rule = manifest['native_runner']
+            declaration = manifest['declaration']
+            cap = declaration.get('capabilities', {}).get(rule['operation'], {})
+            require(is_pinned_image(rule['image']) and rule['operation'] not in service_entries(declaration)
+                    and declaration.get('bindings', {}).get(cap.get('using'), {}).get('kind') == 'native',
+                    'INVALID_RELEASE', 'Invalid native runner binding in release index')
+        return manifest
+
+    @staticmethod
+    def verified_release(store, release, *, legacy=False):
+        manifest = Host.verified_manifest(store, release)
+        root = store / 'releases' / release
         bundle = root / 'bundle'
         require(normalize(manifest['declaration'], legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'Index declaration is not normalized')
         require(load(bundle/'cc.yaml', legacy=legacy) == manifest['declaration'], 'INVALID_RELEASE', 'cc.yaml and indexed declaration differ')
@@ -639,7 +695,8 @@ class Host:
         path.write_bytes(encoded(receipt))
         return receipt
 
-    def call(self, release, capability, inputs, key=None, grants=None, timeout=60, checks=(), require_checks=False):
+    def call(self, release, capability, inputs, key=None, grants=None, timeout=60, checks=(), require_checks=False,
+             *, native_runner_image=None):
         key = key or str(uuid.uuid4())
         require(isinstance(key, str) and bool(key) and len(key) <= 256, 'INVALID_KEY', 'Nonempty bounded invocation key required')
         require(isinstance(inputs, dict), 'INVALID_INPUT', 'inputs must be an object')
@@ -661,6 +718,9 @@ class Host:
         grants = self.grant_list(grants)
         bound_resources = deepcopy(self.resources)
         request = {'release': release, 'capability': capability, 'inputs': inputs, 'grants': sorted(set(grants)), 'resources': bound_resources, 'timeout': timeout}
+        if native_runner_image is not None:
+            require(is_pinned_image(native_runner_image), 'MUTABLE_BINDING', 'Native runner requires an immutable image')
+            request['native_runner_image'] = native_runner_image
         verification = {'checks': checks, 'required': require_checks}
         if checks:
             request['verification'] = verification
@@ -698,10 +758,20 @@ class Host:
         attempt.mkdir(parents=True)
         try:
             decl, bundle = self.release(release)
+            pinned_runner = self.native_runner_for(release, capability)
+            if pinned_runner is not None:
+                require(native_runner_image in (None, pinned_runner), 'DENIED', 'Qualified runner image differs')
+                native_runner_image = pinned_runner
             require(capability not in service_entries(decl), 'SERVICE_REQUIRES_START', 'Use start for this capability')
             require(capability in decl['capabilities'], 'UNKNOWN_CAPABILITY', capability)
             cap = decl['capabilities'][capability]
             binding = decl['bindings'][cap['using']]
+            if native_runner_image is not None:
+                require(binding['kind'] == 'native' and set(cap['changes']) <= {'process.exec'}
+                        and all(port(p, decl['defs'])['kind'] != 'handle'
+                                for p in (*cap['takes'].values(), *cap['gives'].values())),
+                        'DENIED', 'Native qualification runner cannot access host resources or additional effects')
+            container_image = native_runner_image or binding.get('image')
             receipt['effects']['declared'] = cap['changes']
             require(self.session_grants is None or set(grants) <= set(self.session_grants), 'DENIED', 'Call grants exceed session authorization')
             require(set(grants) <= set(cap['changes']), 'UNDECLARED_EFFECT', 'Grant exceeds selected capability effects')
@@ -753,6 +823,8 @@ class Host:
                                      'source_release': release, 'python': {'path': self.python, 'sha256': file_sha(self.python)},
                                      'workspace_before': workspace_before, 'verification': verification,
                                      'packages': sorted([d.metadata['Name'], d.version] for d in importlib.metadata.distributions() if d.metadata['Name'])}
+            if native_runner_image is not None:
+                receipt['provenance']['native_runner_image'] = native_runner_image
             if 'provenance' in decl:
                 receipt['provenance']['build_record'] = self.put_artifact(contained(bundle, decl['provenance']))
             (attempt / 'request.json').write_bytes(encoded(request))
@@ -765,7 +837,7 @@ class Host:
                 receipt['effects']['assurance'] = 'native_host_policy'
             else:
                 command = [arg.replace('{python}', self.python).replace('{bundle}', str(bundle)) for arg in binding['command']]
-                if binding['kind'] == 'native':
+                if binding['kind'] == 'native' and not container_image:
                     manifest = json.loads((bundle.parent / 'manifest.json').read_bytes())
                     executable = self.bound_executables(release, cap['using']).get(cap['using'])
                     require(executable is not None, 'UNSEALED_IMPLEMENTATION', 'Prepare this package on the current host to bind its executable')
@@ -776,7 +848,7 @@ class Host:
                            CC_OUTPUT_DIR=str(outdir), CC_BUNDLE_DIR=str(bundle),
                            PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1')
                 cwd = str(attempt)
-                if binding['kind'] == 'image':
+                if container_image:
                     receipt['effects']['assurance'] = 'container'
                     receipt['effects']['enforced'] += ['container_filesystem_mounts', 'container_capability_drop']
                     receipt['effects']['observation_limits'][0] = 'No process-level syscall audit; filesystem and network restrictions enforced by Docker'
@@ -797,18 +869,22 @@ class Host:
                         command += ['--mount', f'type=bind,src={resource["path"]},dst={mount}' + ('' if 'workspace.write' in grants else ',readonly')]
                         packet['resources'][handle]['path'] = mount
                     image_command = [a.replace('{bundle}', '/cc/bundle').replace('{python}', 'python') for a in binding['command']]
-                    command += ['-i', binding['image'], *image_command]
+                    if native_runner_image is not None:
+                        command += ['--pids-limit', '96', '--memory', '512m', '--cpus', '1',
+                                    '-e', 'CC_BUNDLE_DIR=/cc/bundle', '--entrypoint', image_command[0]]
+                        image_command = image_command[1:]
+                    command += ['-i', container_image, *image_command]
                 receipt['provenance']['command'] = command
                 dispatched = True
                 try:
                     process = subprocess.run(command, input=encoded(packet), stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env, timeout=timeout)
                 except subprocess.TimeoutExpired as e:
                     (attempt / 'stderr.log').write_bytes(e.stderr or b'')
-                    if binding['kind'] == 'image':
+                    if container_image:
                         stopped = subprocess.run(['docker', 'rm', '-f', 'cc-' + receipt['call']], capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
                         require(stopped.returncode == 0, 'EXECUTION_UNKNOWN', 'Container stop could not be confirmed')
                     # Native grandchildren may survive direct-process termination.
-                    raise CCError('EXECUTION_UNKNOWN' if binding['kind'] == 'native' else 'DEADLINE', 'Deadline reached; no automatic replay') from e
+                    raise CCError('DEADLINE' if container_image else 'EXECUTION_UNKNOWN', 'Deadline reached; no automatic replay') from e
                 (attempt / 'stdout.log').write_bytes(process.stdout)
                 (attempt / 'stderr.log').write_bytes(process.stderr)
                 try:

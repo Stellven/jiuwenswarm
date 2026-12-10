@@ -30,6 +30,7 @@ ARCH_ALIAS = {'aarch64': 'arm64', 'x86_64': 'amd64'}
 # Domain terminology equivalence (purely task semantics -> capability domain concepts, never pinning CC IDs)
 _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
     'residency-policy': {'residency', 'preload', 'preloader', 'preloaded', 'cache', 'ranking'},
+    'expert-cache': {'expert', 'weight', 'cache', 'expert_weight_cache'},
     'expert-fetch': {'fetch', 'predictor', 'predict', 'prediction', 'prefetch', 'warming', 'ahead'},
     'storage-reader': {'fill', 'demand_fill', 'pread', 'streaming'},
     'expert-source': {'host', 'store', 'expert_store'},
@@ -46,6 +47,7 @@ _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
     'draft-proposal': {'speculative', 'decoder', 'speculative_decoder'},
     'draft-verification': {'speculative', 'decoder', 'speculative_decoder'},
     'layer-compute': {'matmul', 'kernel', 'repack', 'quantized_matmul_kernel', 'cpu_weight_repack'},
+    'cuda-decode': {'quantized', 'matmul', 'kernel', 'quantized_matmul_kernel', 'iq2_xs', 'cuda'},
 }
 
 
@@ -631,7 +633,7 @@ def resolve_task_ccs(task_input: dict, catalog: dict, candidates: list[dict], re
             elif pname_low == 'residency-policy' and not need_preload and prof['offline_preload']:
                 capable = False
                 insufficient_reason = 'Implements offline N-ranking pre-generation preloading; task requests demand-only residency cache without N-ranking.'
-            elif not is_known_part and not (core_part_toks & prof['head_tokens']):
+            elif not is_known_part and not (core_part_toks & prof['identity_tokens']):
                 capable = False
                 insufficient_reason = _nearest_insufficiency(cap, prof, pname, need_preload=need_preload, rejected_reason=None)
             elif is_known_part and pname_low != 'task-objective' and not syn_head_hits:
@@ -791,7 +793,13 @@ def context(task_input, catalog=None):
     obligations = req.obligations_list(task_input)
     meas = req.measurement_info(task_input)
     open_data = req.open_info(task_input)
+    dinfo = req.delivery_info(task_input)
+    pinfo = req.pack_info(task_input)
+    prov = req.provenance_info(task_input)
+    digests = req.contract_digest(task_input)
     rev = engine['revision']
+    stock_rev = prov.get('stock_revision') or ''
+    has_parent_lineage = bool(prov.get('parent') and stock_rev)
     allowed = set(ec['allowed_effects'])
 
     query_parts = [
@@ -842,7 +850,8 @@ def context(task_input, catalog=None):
             rejected_by_cap[cid] = rej
             continue
         base = (spec.get('base') or {}).get('commit')
-        if not _revision_matches(base, rev):
+        rev_ok = _revision_matches(base, rev) or (has_parent_lineage and _revision_matches(base, stock_rev))
+        if not rev_ok:
             rej = dict(capsule=cid, rule='H2',
                        reason=f'built against {base[:9]}, the task pins {rev[:9]}')
             rejected.append(rej)
@@ -893,13 +902,22 @@ def context(task_input, catalog=None):
     return dict(
         format='factory.plan-selection/1',
         task_id=req.input_id(task_input),
+        contract_digest=digests['digest'],
         objective_kind=str(req.objective_info(task_input).get('kind') or '').strip().lower(),
         no_code_change=pure_build,
         open_means=req.is_open_means_task(task_input),
         engine_revision=rev,
+        stock_revision=stock_rev,
         engine_description_status=engine['description_status'],
         engine_description_stale=req.is_stale_description_status(engine['description_status']),
         target=target,
+        delivery=dinfo,
+        model_pack=pinfo,
+        provenance=prov,
+        comparison_policy=prov['comparison_policy'],
+        stock_report_ref=prov['stock_report_ref'],
+        shared_stock_policy=prov['shared_stock_policy'],
+        defaults_applied=list(dinfo['defaults_applied']),
         subject=dict(engine=engine, model=model, machine=target),
         changed_parts=[p.get('node_type') for p in changed_parts if p.get('node_type')],
         relied_on_parts=[p.get('node_type') for p in relied_on_parts if p.get('node_type')],

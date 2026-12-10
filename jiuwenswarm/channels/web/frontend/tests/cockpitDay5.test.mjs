@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   cockpitHref,
   readFactoryEntry,
+  readFactoryLocation,
 } from '../node_modules/.cache/cockpit-day5/softwareFactoryNav.mjs';
 import {
   DIMENSION_META,
@@ -91,4 +92,26 @@ test('Step Focus Spotlight detail, spark-target-spec artifact, and deep-link tra
 
   const step1Detail = describeStepDetail(1, null, { plan_id: 'plan-8821' }, null);
   assert.match(step1Detail, /deliver → Scheduler/);
+});
+
+test('readFactoryLocation resolves direct /software-factory paths straight into Cockpit while preserving hash precedence', () => {
+  assert.deepEqual(readFactoryLocation('', '/software-factory', ''), {
+    view: 'cockpit',
+    loop: 'overview',
+  });
+  assert.deepEqual(readFactoryLocation('', '/software-factory/', '?loop=benchmark&sub=decode'), {
+    view: 'cockpit',
+    loop: 'benchmark',
+    sub: 'decode',
+  });
+  assert.deepEqual(readFactoryLocation('', '/software-factory/planner/plan-99', ''), {
+    view: 'softwareFactory',
+    stage: 'planner',
+    planId: 'plan-99',
+  });
+  assert.deepEqual(readFactoryLocation('#factory/cockpit?loop=lab', '/software-factory', ''), {
+    view: 'cockpit',
+    loop: 'lab',
+  });
+  assert.equal(readFactoryLocation('', '/', ''), undefined);
 });

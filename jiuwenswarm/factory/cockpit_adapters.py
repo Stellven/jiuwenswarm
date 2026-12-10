@@ -18,7 +18,9 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tarfile
+import time
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
@@ -319,11 +321,110 @@ class FactoryLoopAdapter:
         planner_service: Any = None,
         scheduler_service: Any = None,
         factory_service: Any = None,
+        extra_store_dirs: list[str | Path] | None = None,
     ):
         self.intent_service = intent_service
         self.planner_service = planner_service
         self.scheduler_service = scheduler_service
         self.factory_service = factory_service
+        self._explicit_extra_store_dirs = (
+            [Path(p).expanduser() for p in extra_store_dirs if p]
+            if extra_store_dirs is not None else None
+        )
+
+    def _resolved_extra_store_dirs(self) -> list[Path]:
+        raw_roots: list[Path] = []
+        if self._explicit_extra_store_dirs is not None:
+            raw_roots.extend(self._explicit_extra_store_dirs)
+        env_raw = (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').strip()
+        if env_raw:
+            for seg in env_raw.split(os.pathsep):
+                seg = seg.strip()
+                if seg:
+                    raw_roots.append(Path(seg).expanduser())
+
+        discovered: list[Path] = []
+        seen: set[Path] = set()
+        for root in raw_roots:
+            try:
+                if not root.is_dir():
+                    continue
+                if (root / 'factory.sqlite').is_file():
+                    resolved = root.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        discovered.append(resolved)
+                    continue
+                # Scan up to 2 levels deep for CLI factory.sqlite stores (e.g. ~/studio-runs/<campaign>/<store>)
+                for pattern in ('*/factory.sqlite', '*/*/factory.sqlite'):
+                    for db_path in sorted(root.glob(pattern)):
+                        parent = db_path.parent.resolve()
+                        if parent not in seen:
+                            seen.add(parent)
+                            discovered.append(parent)
+            except OSError:
+                continue
+        return discovered
+
+    def _scan_external_store(self, folder: Path) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Read-only inspection of an external CLI Factory store (never writes or creates locks)."""
+        db_file = folder / 'factory.sqlite'
+        if not db_file.is_file():
+            return [], 0, [], []
+        runs: list[dict[str, Any]] = []
+        active_count = 0
+        deliveries: list[dict[str, Any]] = []
+        stored_lab: list[dict[str, Any]] = []
+        now = time.time()
+        try:
+            mtime = db_file.stat().st_mtime
+            wal_file = folder / 'factory.sqlite-wal'
+            if wal_file.is_file():
+                mtime = max(mtime, wal_file.stat().st_mtime)
+            recently_active = (now - mtime) <= 180.0
+        except OSError:
+            recently_active = False
+
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            con.row_factory = sqlite3.Row
+            try:
+                rows = con.execute(
+                    'SELECT task_id, objective, target, revision, evidence_cursor, created, contract_id '
+                    'FROM tasks ORDER BY rowid DESC LIMIT 12'
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return [], 0, [], []
+
+        for idx, row in enumerate(rows):
+            tid = str(row['task_id'] or '').strip()
+            if not tid:
+                continue
+            run_id = f'{folder.name}:{tid}'
+            is_active = bool(recently_active and idx == 0)
+            if is_active:
+                active_count += 1
+            created_ts = parse_timestamp(row['created'])
+            runs.append({
+                'run_id': run_id,
+                'task_id': tid,
+                'state': 'running' if is_active else 'completed',
+                'created_at': created_ts,
+                'created_at_iso': iso_utc(created_ts),
+                'target': str(row['target'] or '').strip('"'),
+                'objective': str(row['objective'] or '')[:180],
+                'revision': row['revision'],
+                'evidence_cursor': row['evidence_cursor'],
+                'contract_id': row['contract_id'],
+                'store_name': folder.name,
+                'source': 'external_factory_store',
+            })
+            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {})
+            deliveries.extend(run_dels)
+            stored_lab.extend(run_lab)
+        return runs, active_count, deliveries, stored_lab
 
     def _iter_scheduler_homes(self) -> list[tuple[str, Path, str, dict[str, Any]]]:
         if self.scheduler_service is None or not hasattr(self.scheduler_service, '_homes'):
@@ -579,6 +680,7 @@ class FactoryLoopAdapter:
             except Exception:  # noqa: BLE001
                 plans = []
 
+        seen_folders: set[Path] = set()
         if self.scheduler_service is not None:
             try:
                 res = self.scheduler_service.listing()
@@ -588,9 +690,28 @@ class FactoryLoopAdapter:
                 scheduler_runs = []
 
             for run_id, folder, task_id, meta in self._iter_scheduler_homes():
+                try:
+                    seen_folders.add(folder.resolve())
+                except OSError:
+                    pass
                 run_deliveries, run_lab = self._inspect_store_run(run_id, folder, task_id, meta)
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
+
+        # Also read-only scan any active external CLI Factory stores (e.g., ~/studio-runs, ~/lab-loop-m2/factory-home)
+        for ext_folder in self._resolved_extra_store_dirs():
+            if ext_folder in seen_folders:
+                continue
+            seen_folders.add(ext_folder)
+            ext_runs, ext_active, ext_dels, ext_lab = self._scan_external_store(ext_folder)
+            if ext_runs:
+                has_any_service = True
+                scheduler_runs.extend(ext_runs)
+                active_schedulers += ext_active
+                deliveries.extend(ext_dels)
+                stored_lab_requests.extend(ext_lab)
+
+        scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
 
         finished_plans = [p for p in plans if p.get('state') in {'succeeded', 'failed', 'rejected', 'awaiting_cc'}]
         succeeded_plans = [p for p in finished_plans if p.get('state') == 'succeeded']
@@ -901,17 +1022,24 @@ class LabBridgeAdapter:
         h_status, health = _http_json(url, 'GET', '/v1/health', headers=headers, timeout=self.timeout)
         if h_status != 200:
             raise BridgeHttpError(h_status, f'Lab server health check failed ({h_status})')
-        r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
-        if r_status != 200:
-            raise BridgeHttpError(r_status, f'Lab server /v1/requests failed ({r_status})')
 
         req_ids: list[str] = []
         seen_rids: set[str] = set()
-        for entry in (req_resp.get('requests') or []) if isinstance(req_resp, dict) else []:
-            rid = entry if isinstance(entry, str) else (entry.get('request_id') if isinstance(entry, dict) else None)
-            if isinstance(rid, str) and rid and rid not in seen_rids:
-                seen_rids.add(rid)
-                req_ids.append(rid)
+        requests_ok = False
+        requests_err_status: int | None = None
+        try:
+            r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
+            if r_status == 200 and isinstance(req_resp, dict):
+                requests_ok = True
+                for entry in req_resp.get('requests') or []:
+                    rid = entry if isinstance(entry, str) else (entry.get('request_id') if isinstance(entry, dict) else None)
+                    if isinstance(rid, str) and rid and rid not in seen_rids:
+                        seen_rids.add(rid)
+                        req_ids.append(rid)
+            else:
+                requests_err_status = r_status
+        except Exception:  # noqa: BLE001
+            requests_err_status = 502
 
         items: list[dict[str, Any]] = []
         for req_id in req_ids:
@@ -945,7 +1073,7 @@ class LabBridgeAdapter:
         health_dict = health if isinstance(health, dict) else {}
         gw_caps = {
             'health': True,
-            'requests': True,
+            'requests': requests_ok,
             'queue': False,
             'targets': False,
             'measurements': False,
@@ -1009,12 +1137,85 @@ class LabBridgeAdapter:
         except Exception:  # noqa: BLE001
             pass
 
+        # If /v1/requests failed AND no Lab Loop Manager read endpoints succeeded, surface the error.
+        if not requests_ok and not (gw_caps['targets'] or gw_caps['measurements'] or gw_caps['runs']):
+            raise BridgeHttpError(
+                requests_err_status or 502,
+                f'Lab server /v1/requests failed ({requests_err_status or 502})',
+            )
+
         # Enrich request summaries with :19220 manager run records & measurement-index rows when available
         meas_by_req: dict[str, list[dict[str, Any]]] = {}
         for row in measured_rows:
             rid = str(row.get('request_id') or '')
             if rid:
                 meas_by_req.setdefault(rid, []).append(row)
+
+        # Synthesize request summaries for :19220 runs/measurements absent from /v1/requests (e.g. read-only mode)
+        items_by_rid = {str(it['request_id']): it for it in items if it.get('request_id')}
+        extra_rids: list[str] = []
+        for rid in (*runs_by_req.keys(), *meas_by_req.keys()):
+            if rid and rid not in items_by_rid and rid not in extra_rids:
+                extra_rids.append(rid)
+        for rid in extra_rids:
+            mrun = runs_by_req.get(rid) or {}
+            mrows = meas_by_req.get(rid) or []
+            first_row = mrows[0] if mrows else {}
+            raw_state = str(mrun.get('state') or ('reported' if mrows else 'queued')).strip().lower()
+            outcome = mrun.get('outcome') or first_row.get('outcome')
+            report_valid = mrun.get('report_valid') if isinstance(mrun.get('report_valid'), bool) else (True if mrows else None)
+            ts = parse_timestamp(first_row.get('recorded_at') or mrun.get('updated_at') or mrun.get('created_at'))
+            diag_req = mrun.get('diagnosis_request')
+            diag_count = 1 if diag_req else 0
+            outcome_l = str(outcome or '').strip().lower()
+            verdict_val = (
+                'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+                else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
+                else outcome
+            )
+            valid_val = (
+                True if (report_valid is True and verdict_val == 'pass')
+                else False if (report_valid is False or verdict_val == 'fail')
+                else None
+            )
+            synth = {
+                'request_id': rid,
+                'task_id': mrun.get('task_id') or first_row.get('task_id'),
+                'run_id': mrun.get('factory_run_id') or first_row.get('factory_run_id') or mrun.get('run_id'),
+                'node_id': 'deliver',
+                'candidate_id': mrun.get('proposal_id') or mrun.get('hypothesis_id'),
+                'package_id': mrun.get('package_id'),
+                'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                'state': raw_state,
+                'message_count': len(mrows),
+                'open_questions': 0,
+                'invalid_count': 0,
+                'ignored_count': 0,
+                'accepted_by': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
+                'target_id': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
+                'hardware': str(first_row.get('hardware')) if first_row.get('hardware') else None,
+                'accepted_profile': str(first_row.get('target_profile')) if first_row.get('target_profile') else None,
+                'admission_ok': True if (mrows or raw_state == 'reported') else None,
+                'manager_verified': True if report_valid is True else None,
+                'diagnosis_count': diag_count,
+                'diagnosis_ids': [str(diag_req)] if isinstance(diag_req, str) and diag_req else [],
+                'latest_diagnosis_question': None,
+                'advisory_count': 0,
+                'advisories': [],
+                'outcome': str(outcome) if outcome else None,
+                'verdict': verdict_val,
+                'valid': valid_val,
+                'report_valid': report_valid,
+                'checks_summary': mrun.get('summary') if isinstance(mrun.get('summary'), str) else None,
+                'report_sha256': mrun.get('report_sha256') or first_row.get('report_sha256'),
+                'metrics': {},
+                'updated_at': ts,
+                'updated_at_iso': iso_utc(ts),
+                'source': 'lab_loop_manager',
+                'custody_available': False,
+            }
+            items.append(synth)
+            items_by_rid[rid] = synth
 
         candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target', ''}
         safe_unified_terms = {
@@ -1031,6 +1232,8 @@ class LabBridgeAdapter:
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
                     item['report_valid'] = mrun['report_valid']
+                if not item.get('report_sha256') and mrun.get('report_sha256'):
+                    item['report_sha256'] = str(mrun['report_sha256'])
             for row in meas_by_req.get(rid, []):
                 if not item.get('target_id') and row.get('target_id'):
                     item['target_id'] = str(row['target_id'])
@@ -1041,6 +1244,10 @@ class LabBridgeAdapter:
                     item['accepted_profile'] = str(row['target_profile'])
                 if not item.get('outcome') and row.get('outcome'):
                     item['outcome'] = str(row['outcome'])
+                if not item.get('release_digest') and (row.get('release_digest') or row.get('admitted_release_digest')):
+                    item['release_digest'] = str(row.get('release_digest') or row.get('admitted_release_digest'))
+                if not item.get('report_sha256') and row.get('report_sha256'):
+                    item['report_sha256'] = str(row['report_sha256'])
                 orig_m = str(row.get('original_metric') or '')
                 unif_m = str(row.get('unified_metric') or '')
                 arm = str(row.get('arm') or '').strip()
@@ -1313,6 +1520,122 @@ class LabBridgeAdapter:
                             pass
 
         if package is None and not messages and stored_report is None:
+            # Fallback to :19220 Lab Loop Manager read-only /v1/runs + /v1/measurements when mailbox token is absent
+            if url:
+                try:
+                    headers = self._remote_headers()
+                    _, rbody = _http_json(url, 'GET', '/v1/runs', headers=headers, timeout=self.timeout)
+                    _, mbody = _http_json(
+                        url, 'GET', '/v1/measurements?measurement_status=measured&limit=200',
+                        headers=headers, timeout=self.timeout,
+                    )
+                    mrun = next(
+                        (r for r in ((rbody or {}).get('runs') or []) if isinstance(r, dict) and r.get('request_id') == req_id),
+                        None,
+                    )
+                    mrows = [
+                        row for row in ((mbody or {}).get('measurements') or [])
+                        if isinstance(row, dict) and row.get('request_id') == req_id
+                    ]
+                    if mrun is not None or mrows:
+                        first_row = mrows[0] if mrows else {}
+                        mrun_d = mrun or {}
+                        outcome = mrun_d.get('outcome') or first_row.get('outcome')
+                        raw_state = str(mrun_d.get('state') or ('reported' if mrows else 'queued')).strip().lower()
+                        report_valid = (
+                            mrun_d.get('report_valid')
+                            if isinstance(mrun_d.get('report_valid'), bool)
+                            else (True if mrows else None)
+                        )
+                        outcome_l = str(outcome or '').strip().lower()
+                        verdict_val = (
+                            'pass' if outcome_l in {'completed', 'succeeded', 'passed', 'pass'}
+                            else 'fail' if outcome_l in {'failed', 'fail', 'blocked', 'error'} or raw_state == 'failed'
+                            else outcome
+                        )
+                        metrics_map: dict[str, Any] = {}
+                        results_list: list[dict[str, Any]] = []
+                        for row in mrows:
+                            val = row.get('value')
+                            orig_m = str(row.get('original_metric') or '')
+                            unif_m = str(row.get('unified_metric') or '')
+                            if isinstance(val, (int, float)):
+                                if orig_m:
+                                    metrics_map.setdefault(orig_m, float(val))
+                                if unif_m:
+                                    metrics_map.setdefault(unif_m, float(val))
+                            results_list.append({
+                                'metric': orig_m or unif_m,
+                                'unified_metric': unif_m,
+                                'value': val,
+                                'unit': row.get('unit'),
+                                'arm': row.get('arm'),
+                                'timing_source': row.get('timing_source'),
+                                'boundary': row.get('boundary'),
+                                'measurement_status': row.get('measurement_status'),
+                            })
+                        ts = parse_timestamp(first_row.get('recorded_at') or mrun_d.get('updated_at') or mrun_d.get('created_at'))
+                        return {
+                            'request_id': req_id,
+                            'task_id': mrun_d.get('task_id') or first_row.get('task_id'),
+                            'run_id': mrun_d.get('factory_run_id') or first_row.get('factory_run_id') or mrun_d.get('run_id'),
+                            'node_id': 'deliver',
+                            'candidate_id': mrun_d.get('proposal_id') or mrun_d.get('hypothesis_id'),
+                            'package_id': mrun_d.get('package_id'),
+                            'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                            'state': raw_state,
+                            'message_count': len(mrows),
+                            'open_questions': 0,
+                            'invalid_count': 0,
+                            'ignored_count': 0,
+                            'accepted_by': mrun_d.get('target_id') or first_row.get('target_id'),
+                            'target_id': mrun_d.get('target_id') or first_row.get('target_id'),
+                            'hardware': first_row.get('hardware'),
+                            'accepted_profile': first_row.get('target_profile'),
+                            'admission_ok': True if (mrows or raw_state == 'reported') else None,
+                            'manager_verified': True if report_valid is True else None,
+                            'diagnosis_count': 1 if mrun_d.get('diagnosis_request') else 0,
+                            'diagnosis_ids': [str(mrun_d['diagnosis_request'])] if isinstance(mrun_d.get('diagnosis_request'), str) else [],
+                            'latest_diagnosis_question': None,
+                            'advisory_count': 0,
+                            'advisories': [],
+                            'outcome': str(outcome) if outcome else None,
+                            'verdict': verdict_val,
+                            'valid': True if (report_valid is True and verdict_val == 'pass') else (False if verdict_val == 'fail' else None),
+                            'report_valid': report_valid,
+                            'checks_summary': mrun_d.get('summary') if isinstance(mrun_d.get('summary'), str) else None,
+                            'report_sha256': mrun_d.get('report_sha256') or first_row.get('report_sha256'),
+                            'metrics': metrics_map,
+                            'updated_at': ts,
+                            'updated_at_iso': iso_utc(ts),
+                            'source': 'lab_loop_manager',
+                            'custody_available': False,
+                            'status': CapabilityStatus.LIVE.value,
+                            'admission': None,
+                            'package': {
+                                'package_id': mrun_d.get('package_id'),
+                                'origin': {'task_id': mrun_d.get('task_id') or first_row.get('task_id')},
+                                'release_digest': first_row.get('release_digest') or first_row.get('admitted_release_digest'),
+                                'contract': {'id': mrun_d.get('contract_id'), 'sha256': mrun_d.get('contract_sha256')},
+                                'lab_task': {'purpose': mrun_d.get('purpose'), 'workload': first_row.get('workload')},
+                            },
+                            'messages': [],
+                            'invalid_messages': [],
+                            'diagnoses': [],
+                            'report': {
+                                'schema': 'factory.lab-report/1',
+                                'request_id': req_id,
+                                'outcome': outcome,
+                                'report_valid': report_valid,
+                                'target_id': mrun_d.get('target_id') or first_row.get('target_id'),
+                                'hardware': first_row.get('hardware'),
+                                'results': results_list,
+                                'files': first_row.get('supporting_files') or [],
+                            },
+                            'report_markdown': None,
+                        }
+                except Exception:  # noqa: BLE001
+                    pass
             return None
 
         thread = _bound_mailbox_thread(req_id, package, messages, invalid)
@@ -1702,9 +2025,168 @@ class RsiBridgeAdapter:
             merged['triage'] = triage
         return merged
 
+    def _read_handoff_items(self, ops_dir: Path | None) -> list[dict[str, Any]]:
+        """Read verified report handoff items read-only from orchestrator/report-handoff.sqlite."""
+        if ops_dir is None:
+            return []
+        db_file = ops_dir / 'orchestrator' / 'report-handoff.sqlite'
+        if not db_file.is_file():
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    'SELECT id, state, changed, details FROM items ORDER BY changed DESC LIMIT 100'
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return []
+
+        for row in rows:
+            item_id, state_val, changed_val, raw_details = row
+            details: dict[str, Any] = {}
+            if isinstance(raw_details, str) and raw_details.strip():
+                try:
+                    parsed = json.loads(raw_details)
+                    if isinstance(parsed, dict):
+                        details = parsed
+                except ValueError:
+                    pass
+            changed_ts: float | None = None
+            if isinstance(changed_val, (int, float)):
+                changed_ts = float(changed_val) / 1000.0 if float(changed_val) > 1e11 else float(changed_val)
+            else:
+                changed_ts = parse_timestamp(changed_val)
+            items.append({
+                'id': str(item_id),
+                'receipt_sha256': str(item_id).split('/', 1)[-1] if '/' in str(item_id) else str(item_id),
+                'state': str(state_val or 'observed'),
+                'decision': str(state_val or 'observed'),
+                'reason': details.get('reason'),
+                'updated_at': changed_ts,
+                'updated_at_iso': iso_utc(changed_ts),
+                'request_id': details.get('request_id'),
+                'run_id': details.get('run_id'),
+                'task_id': details.get('task_id'),
+                'package_id': details.get('package_id'),
+                'release_digest': details.get('release_digest'),
+                'report_sha256': details.get('report_sha256'),
+            })
+        return items
+
+    def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Read diagnosis requests/results & planner admissions read-only from controller/journal.sqlite."""
+        if ops_dir is None:
+            return [], []
+        db_file = ops_dir / 'controller' / 'journal.sqlite'
+        if not db_file.is_file():
+            return [], []
+        try:
+            con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    "SELECT seq, type, payload FROM events "
+                    "WHERE type IN ('lab_diagnosis_requested', 'lab_diagnosis_handled', 'orchestration_result', 'planner_factory_activation') "
+                    "ORDER BY seq ASC"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return [], []
+
+        by_key: dict[str, dict[str, Any]] = {}
+        admissions: list[dict[str, Any]] = []
+        for _seq, ev_type, raw_payload in rows:
+            try:
+                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            if ev_type == 'lab_diagnosis_requested':
+                key = str(payload.get('key') or payload.get('request_id') or f'seq-{_seq}')
+                by_key[key] = {
+                    'diagnosis_key': key,
+                    'status': 'requested',
+                    'request_id': payload.get('request_id'),
+                    'run_id': payload.get('run_id'),
+                    'report_sha256': payload.get('report_sha256'),
+                    'task_id': payload.get('task_id'),
+                    'summary': str(payload.get('question') or 'Lab diagnosis requested')[:280],
+                    'at': payload.get('at'),
+                    'updated_at': parse_timestamp(payload.get('at')),
+                }
+            elif ev_type in {'lab_diagnosis_handled', 'orchestration_result'}:
+                key = str(payload.get('key') or '')
+                msg = str(payload.get('message') or payload.get('finding') or '')
+                if key and key in by_key:
+                    by_key[key]['status'] = 'completed'
+                    if msg:
+                        by_key[key]['summary'] = msg[:280]
+                    if payload.get('at'):
+                        by_key[key]['at'] = payload.get('at')
+                        by_key[key]['updated_at'] = parse_timestamp(payload.get('at'))
+                elif key:
+                    by_key[key] = {
+                        'diagnosis_key': key,
+                        'status': 'completed',
+                        'request_id': payload.get('request_id'),
+                        'run_id': payload.get('run_id'),
+                        'report_sha256': payload.get('report_sha256'),
+                        'task_id': payload.get('task_id'),
+                        'summary': (msg or 'RSI diagnosis completed')[:280],
+                        'at': payload.get('at'),
+                        'updated_at': parse_timestamp(payload.get('at')),
+                    }
+            elif ev_type == 'planner_factory_activation' and payload.get('action') == 'admit':
+                ev = payload.get('evidence') if isinstance(payload.get('evidence'), dict) else {}
+                admissions.append({
+                    'action': 'admit',
+                    'version': str(ev.get('candidate_sha256') or payload.get('version') or ''),
+                    'attempt_id': ev.get('attempt_id'),
+                    'workload': ev.get('workload') or payload.get('workload'),
+                })
+
+        diagnoses = list(reversed(list(by_key.values())))
+        return diagnoses, admissions
+
+    @staticmethod
+    def _extract_diagnoses_from_status(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Extract public diagnosis & planner-admission timeline events from :19207 status.json."""
+        entries: list[dict[str, Any]] = []
+        for adm in payload.get('plannerAdmissions') or []:
+            if not isinstance(adm, dict):
+                continue
+            entries.append({
+                'diagnosis_key': f"planner-admission/{str(adm.get('version') or '')[:12]}",
+                'status': 'admitted',
+                'task_id': adm.get('workload'),
+                'summary': f"Admitted RSI planner gen {adm.get('generation', 1)} ({str(adm.get('version') or '')[:12]})",
+                'receipt_sha256': adm.get('receipt'),
+            })
+        orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
+        for idx, entry in enumerate(orch.get('logs') or []):
+            if not isinstance(entry, dict):
+                continue
+            msg = str(entry.get('message') or '')
+            if 'diagnos' not in msg.lower() and str(entry.get('stage') or '').lower() not in {'promote', 'change', 'critic'}:
+                continue
+            entries.append({
+                'diagnosis_key': str(entry.get('id') or f'rsi-log-{idx}'),
+                'status': str(entry.get('level') or entry.get('stage') or 'recorded').lower(),
+                'summary': msg,
+                'at': entry.get('at'),
+                'updated_at': parse_timestamp(entry.get('at')),
+            })
+        return entries
+
     def get_status(self) -> dict[str, Any]:
         url = self._resolved_url()
         token = self._resolved_token()
+        ops_dir = self._resolved_ops_dir()
         degraded_reason: str | None = None
 
         if url:
@@ -1713,15 +2195,31 @@ class RsiBridgeAdapter:
                 code, body = _http_json(url, 'GET', '/status.json', headers=headers, timeout=self.timeout)
                 if code == 200 and isinstance(body, dict):
                     summary = self._summarize_payload(body)
+                    handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
+                    journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                    status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(body)
+                    seen_dkeys: set[str] = set()
+                    diagnoses: list[dict[str, Any]] = []
+                    for dg in (*journal_diags, *status_diags):
+                        dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
+                        if dkey and dkey in seen_dkeys:
+                            continue
+                        if dkey:
+                            seen_dkeys.add(dkey)
+                        diagnoses.append(dg)
+                    summary_meta = {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}}
+                    if handoffs and not summary_meta.get('handoff_count'):
+                        summary_meta['handoff_count'] = len(handoffs)
                     return public_cockpit_value(
                         {
                             'status': CapabilityStatus.LIVE.value,
                             'source': 'rsi_cockpit_http',
                             'degraded_reason': None,
                             'operator_configured': bool(token),
-                            'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
-                            'report_handoffs': summary['report_handoffs'],
-                            'diagnoses': summary['diagnoses'],
+                            'summary': summary_meta,
+                            'report_handoffs': handoffs,
+                            'diagnoses': diagnoses,
+                            'admissions': journal_admissions,
                             'raw_status': body,
                         },
                         extra_secrets=self.secrets(),
@@ -1730,11 +2228,22 @@ class RsiBridgeAdapter:
             except Exception as exc:  # noqa: BLE001
                 degraded_reason = f'RSI cockpit unreachable: {type(exc).__name__}'
 
-        ops_dir = self._resolved_ops_dir()
         if ops_dir is not None:
             fallback_data = self._read_ops_fallback(ops_dir)
             if fallback_data is not None:
                 summary = self._summarize_payload(fallback_data)
+                handoffs = summary['report_handoffs'] or self._read_handoff_items(ops_dir)
+                journal_diags, journal_admissions = self._read_journal_events(ops_dir)
+                status_diags = summary['diagnoses'] or self._extract_diagnoses_from_status(fallback_data)
+                seen_dkeys2: set[str] = set()
+                diagnoses = []
+                for dg in (*journal_diags, *status_diags):
+                    dkey = str(dg.get('diagnosis_key') or dg.get('key') or '')
+                    if dkey and dkey in seen_dkeys2:
+                        continue
+                    if dkey:
+                        seen_dkeys2.add(dkey)
+                    diagnoses.append(dg)
                 return public_cockpit_value(
                     {
                         'status': CapabilityStatus.DEGRADED_FILE_FALLBACK.value,
@@ -1742,8 +2251,9 @@ class RsiBridgeAdapter:
                         'degraded_reason': degraded_reason or 'RSI HTTP offline; reading local view/*.json snapshots.',
                         'operator_configured': bool(token),
                         'summary': {k: v for k, v in summary.items() if k not in {'report_handoffs', 'diagnoses'}},
-                        'report_handoffs': summary['report_handoffs'],
-                        'diagnoses': summary['diagnoses'],
+                        'report_handoffs': handoffs,
+                        'diagnoses': diagnoses,
+                        'admissions': journal_admissions,
                         'raw_status': fallback_data,
                     },
                     extra_secrets=self.secrets(),

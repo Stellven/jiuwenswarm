@@ -1,0 +1,307 @@
+"""Tests for tokenless :19220 Lab Loop Manager ingestion and isolated Cockpit tailnet server."""
+from __future__ import annotations
+
+import http.server
+import json
+import sys
+import threading
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from jiuwenswarm.factory.cockpit_adapters import CockpitAggregator, FactoryLoopAdapter, LabBridgeAdapter, RsiBridgeAdapter
+
+DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
+if str(DEPLOY_FACTORY) not in sys.path:
+    sys.path.insert(0, str(DEPLOY_FACTORY))
+
+from cockpit_tailnet_server import create_cockpit_app  # noqa: E402
+
+
+def _start_mock_lab_gateway():
+    """Simulate real Bluezone :19220 Lab Loop Manager where /v1/requests requires Bearer auth
+    while /v1/health, /v1/targets, /v1/runs, and /v1/measurements are readable without a token.
+    """
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _send(self, code: int, payload: dict):
+            raw = json.dumps(payload).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split('?', 1)[0]
+            if path == '/v1/health':
+                self._send(200, {'status': 'ok', 'enabled_targets': ['tpc-spark-001'], 'total_targets': 2})
+            elif path == '/v1/requests':
+                self._send(401, {'error': 'A valid bearer token is required'})
+            elif path == '/v1/targets':
+                self._send(200, {
+                    'schema': 'lab-loop.targets/1',
+                    'targets': [{'target_id': 'tpc-spark-001', 'profile': 'spark-gb10', 'enabled': True, 'readiness': {'ready': True}}],
+                })
+            elif path == '/v1/runs':
+                self._send(200, {
+                    'runs': [{
+                        'run_id': 'labrun-001',
+                        'task_id': 'toronto-headroom-mxfp4',
+                        'factory_run_id': 'run-abc123',
+                        'target_id': 'tpc-spark-001',
+                        'proposal_id': 'prop-01',
+                        'package_id': 'labpkg-001',
+                        'request_id': 'labreq-bluezone-001',
+                        'state': 'reported',
+                        'created_at': '2026-12-09T06:00:00+00:00',
+                        'report_sha256': 'a' * 64,
+                        'report_valid': True,
+                        'outcome': 'completed',
+                    }],
+                })
+            elif path == '/v1/measurements':
+                self._send(200, {
+                    'schema': 'lab-loop.measurements/1',
+                    'count': 3,
+                    'measurements': [
+                        {
+                            'id': 'm1',
+                            'unified_metric': 'decode_rate',
+                            'original_metric': 'decode_tokens_per_second',
+                            'value': 42.5,
+                            'unit': 'tokens/s',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'hardware': 'tpc-spark-001/spark-gb10',
+                            'target_id': 'tpc-spark-001',
+                            'target_profile': 'spark-gb10',
+                            'release_digest': 'b' * 64,
+                            'outcome': 'completed',
+                            'factory_run_id': 'run-abc123',
+                            'task_id': 'toronto-headroom-mxfp4',
+                            'request_id': 'labreq-bluezone-001',
+                            'report_sha256': 'a' * 64,
+                            'recorded_at': '2026-12-09T06:06:45+00:00',
+                            'supporting_files': [{'name': 'measurement-record.json', 'sha256': 'c' * 64}],
+                        },
+                        {
+                            'id': 'm2',
+                            'unified_metric': 'ttft',
+                            'original_metric': 'ttft_ms',
+                            'value': 136.0,
+                            'unit': 'ms',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'hardware': 'tpc-spark-001/spark-gb10',
+                            'target_id': 'tpc-spark-001',
+                            'target_profile': 'spark-gb10',
+                            'release_digest': 'b' * 64,
+                            'outcome': 'completed',
+                            'factory_run_id': 'run-abc123',
+                            'task_id': 'toronto-headroom-mxfp4',
+                            'request_id': 'labreq-bluezone-001',
+                            'report_sha256': 'a' * 64,
+                            'recorded_at': '2026-12-09T06:06:45+00:00',
+                        },
+                        {
+                            'id': 'm3',
+                            'unified_metric': 'peak_memory',
+                            'original_metric': 'peak_memory',
+                            'value': 50115317760.0,
+                            'unit': 'bytes',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'hardware': 'tpc-spark-001/spark-gb10',
+                            'target_id': 'tpc-spark-001',
+                            'target_profile': 'spark-gb10',
+                            'release_digest': 'b' * 64,
+                            'outcome': 'completed',
+                            'factory_run_id': 'run-abc123',
+                            'task_id': 'toronto-headroom-mxfp4',
+                            'request_id': 'labreq-bluezone-001',
+                            'report_sha256': 'a' * 64,
+                            'recorded_at': '2026-12-09T06:06:45+00:00',
+                        },
+                    ],
+                })
+            else:
+                self._send(404, {'error': 'Not found'})
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f'http://127.0.0.1:{server.server_address[1]}'
+
+
+def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
+    server, base_url = _start_mock_lab_gateway()
+    try:
+        lab = LabBridgeAdapter(manager_url=base_url, token='')
+        data = lab.collect()
+        assert data['status'] == 'live'
+        assert data['gateway_capabilities']['requests'] is False
+        assert data['gateway_capabilities']['measurements'] is True
+        assert data['gateway_capabilities']['runs'] is True
+        assert data['gateway_capabilities']['targets'] is True
+        assert len(data['requests']) == 1
+
+        req = data['requests'][0]
+        assert req['request_id'] == 'labreq-bluezone-001'
+        assert req['target_id'] == 'tpc-spark-001'
+        assert req['hardware'] == 'tpc-spark-001/spark-gb10'
+        assert req['report_valid'] is True
+        assert req['outcome'] == 'completed'
+        assert req['metrics']['decode_tokens_per_second'] == 42.5
+        assert req['metrics']['ttft_ms'] == 136.0
+        assert req['metrics']['peak_memory'] == 50115317760.0
+
+        # Aggregator must turn the synthesized Lab measurement into a real Roofline benchmark point
+        agg = CockpitAggregator(
+            factory_adapter=FactoryLoopAdapter(),
+            lab_adapter=lab,
+            rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=Path('/nonexistent-rsi-dir')),
+        )
+        snap = agg.snapshot()
+        bench = snap['live_benchmark']
+        assert bench['measured_count'] == 1
+        pt = bench['series'][0]
+        assert pt['lab_request_id'] == 'labreq-bluezone-001'
+        assert pt['dimensions']['decode']['measured'] is True
+        assert pt['dimensions']['ttft']['measured'] is True
+        assert pt['dimensions']['mem']['measured'] is True
+        assert pt['dimensions']['mem']['raw_value'] == 46.67
+
+        # Detail drawer fallback works without a bearer token
+        detail = lab.get_request_detail('labreq-bluezone-001')
+        assert detail is not None
+        assert detail['request_id'] == 'labreq-bluezone-001'
+        assert detail['report']['schema'] == 'factory.lab-report/1'
+        assert len(detail['report']['results']) == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cockpit_tailnet_server_serves_spa_and_enforces_read_only(tmp_path: Path):
+    server, lab_url = _start_mock_lab_gateway()
+    try:
+        dist = tmp_path / 'dist'
+        dist.mkdir()
+        (dist / 'index.html').write_text('<!doctype html><html><body><div id="root">cockpit-spa</div></body></html>', encoding='utf-8')
+
+        app = create_cockpit_app(
+            dist_dir=dist,
+            studio_socket=None,
+            lab_url=lab_url,
+            rsi_url='',
+            rsi_ops_dir=tmp_path / 'missing-rsi',
+            read_only=True,
+        )
+        client = TestClient(app)
+
+        hz = client.get('/healthz')
+        assert hz.status_code == 200
+        assert hz.json()['read_only'] is True
+        assert hz.json()['dist_available'] is True
+
+        spa = client.get('/software-factory')
+        assert spa.status_code == 200
+        assert 'cockpit-spa' in spa.text
+
+        ov = client.get('/api/factory/cockpit/snapshot')
+        assert ov.status_code == 200
+        payload = ov.json()
+        assert payload['live_benchmark']['measured_count'] == 1
+        assert payload['kpi']['lab']['status'] == 'live'
+
+        blocked = client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'})
+        assert blocked.status_code == 403
+        assert 'read-only' in blocked.json()['detail']
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_path: Path):
+    import sqlite3
+
+    ops = tmp_path / 'rsi-ops'
+    (ops / 'orchestrator').mkdir(parents=True)
+    (ops / 'controller').mkdir(parents=True)
+    (ops / 'view').mkdir(parents=True)
+    (ops / 'view' / 'status.json').write_text(json.dumps({'at': '2026-12-09T20:00:00Z'}), encoding='utf-8')
+
+    handoff_db = ops / 'orchestrator' / 'report-handoff.sqlite'
+    con = sqlite3.connect(handoff_db)
+    con.execute('CREATE TABLE items (id TEXT, request_key TEXT, state TEXT, signature TEXT, details TEXT, changed INTEGER)')
+    con.execute(
+        'INSERT INTO items VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            'report/aaa',
+            'rk-1',
+            'needs_evidence',
+            'sig',
+            json.dumps({
+                'request_id': 'labreq-bluezone-001',
+                'run_id': 'run-abc123',
+                'task_id': 'toronto-headroom-mxfp4',
+                'report_sha256': 'a' * 64,
+                'reason': 'The sealed test does not identify an unambiguous baseline and candidate',
+            }),
+            1796796447734,
+        ),
+    )
+    con.commit()
+    con.close()
+
+    journal_db = ops / 'controller' / 'journal.sqlite'
+    jcon = sqlite3.connect(journal_db)
+    jcon.execute('CREATE TABLE events (seq INTEGER, id TEXT, type TEXT, payload TEXT, previous_hash TEXT, event_hash TEXT)')
+    jcon.execute(
+        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            1,
+            'ev-1',
+            'lab_diagnosis_requested',
+            json.dumps({
+                'key': 'diag-key-01',
+                'request_id': 'labreq-bluezone-001',
+                'run_id': 'run-abc123',
+                'report_sha256': 'a' * 64,
+                'question': 'Smoke gate failure on Spark GB10',
+            }),
+            '0',
+            '1',
+        ),
+    )
+    jcon.execute(
+        'INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)',
+        (
+            2,
+            'ev-2',
+            'orchestration_result',
+            json.dumps({
+                'key': 'diag-key-01',
+                'at': '2026-12-09T20:01:00Z',
+                'message': 'Root cause confirmed: candidate decode improved +45.8%',
+            }),
+            '1',
+            '2',
+        ),
+    )
+    jcon.commit()
+    jcon.close()
+
+    rsi = RsiBridgeAdapter(cockpit_url='', operations_dir=ops)
+    st = rsi.get_status()
+    assert len(st['report_handoffs']) == 1
+    assert st['report_handoffs'][0]['state'] == 'needs_evidence'
+    assert 'unambiguous baseline' in st['report_handoffs'][0]['reason']
+    assert len(st['diagnoses']) == 1
+    assert st['diagnoses'][0]['request_id'] == 'labreq-bluezone-001'
+    assert st['diagnoses'][0]['status'] == 'completed'
+    assert '+45.8%' in st['diagnoses'][0]['summary']
+
