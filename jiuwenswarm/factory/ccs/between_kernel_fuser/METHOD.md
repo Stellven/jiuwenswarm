@@ -1,9 +1,12 @@
-# Selective Between-Kernel Fusion & PDL (DGX Spark GB10 / sm_121)
+# Selective between-kernel fusion on DGX Spark GB10
 
-Adapted from uSmith (arXiv:2612.02898, Sec. 4.1-4.2):
-- Between-kernel boundary elimination drives >2x more decode speedup than single-kernel micro-tuning.
-- **Target safe adjacent fusions:** RMSNorm + RoPE, gate/up + SiLU activation, MoE router top-k + gather, dropping glue kernels.
-- **Negative results (DO NOT repeat):**
-  - Do NOT fuse full Attention + MoE into a single megakernel (+244 us icache/register spill regression).
-  - Do NOT fuse MoE GEMM1 + GEMM2 into one persistent kernel (+68 us regression vs. overlapping pair).
-- Guard behind LLAMA_KERNEL_FUSE=1 and emit GGML_LOG_INFO("between_kernel_fuser: active ...") at -lv 3.
+Use [µSmith §3.2, §4.1 and Appendices G–H](https://arxiv.org/html/2612.02898v1) to choose one measured producer–consumer boundary. Record the shape, storage layout, strides, consumers, last-use edges and the baseline time spent in compute, launch gaps or staging. Compare stock, patched with the gate disabled, and each enabled variant on the same build settings and decode workload. Time without profiling instrumentation after checking parity.
+
+- **RMSNorm + RoPE.** Start at the existing CUDA RMSNorm–MUL–RoPE patterns in [SOURCE-MAP.md](SOURCE-MAP.md). Compare the existing fused paths before proposing a new shape or removing a specific intermediate write. Preserve epsilon, scale, position IDs, RoPE layout and every view or store that has an external consumer.
+- **Gate/up + SiLU.** Start at the existing expert gate/up + GLU matchers. In the eligible SwiGLU arm, apply `SiLU(gate) * up` while the results are local. Preserve split versus packed gate/up order, expert IDs, biases, clamps, strides and the separate down projection. Fall back for extra consumers or unsupported variants.
+- **PDL on SM121.** Test a separate producer/consumer pair where the consumer has independent work such as aligned weight loads. Opt in using `cudaLaunchAttributeProgrammaticStreamSerialization` for the dependent stream launch or a programmatic CUDA graph edge. Have producer CTAs call `cudaTriggerProgrammaticLaunchCompletion` and consumer CTAs call `cudaGridDependencySynchronize` before their first dependent read. Preserve buffer lifetime until the real last use. Guard by supported toolkit and device, and use the completion-ordered path on fallback. Compare graph capture and uncaptured execution for the admitted shapes. Early launch alone supplies no producer-data correctness.
+- **L2 evict-first.** Try `__ldcs` for aligned, streaming, single-use weights whose traffic displaces high-reuse activations. Keep regular cached loads for reused data and misaligned/tail cases. Compare L2 traffic, spills, occupancy and step p50/p95 against the same path with ordinary loads. Keep this variant only if it improves the target workload.
+
+Keep full Attention and MoE separate, and keep expert GEMM1 and GEMM2 as separate launches. µSmith measured regressions of 244 µs for the GLM attention+MoE megakernel and 68 µs for persistent expert GEMM fusion in a DeepSeek case. These measurements motivate the scope guards on Spark.
+
+Use a null-safe literal `1` comparison for `LLAMA_KERNEL_FUSE` and emit `between_kernel_fuser: active` via INFO at `-lv 3` only on engagement. Run `verify` with the candidate's base commit. The static checks reject attention and expert-matmul kernel file edits and incomplete PDL source patterns. Inspect the candidate graph and a launch trace to confirm those stages remain separate even if the dispatch file changes. Compare pinned tensor outputs with declared tolerances, exact greedy tokens and enabled/fallback coverage before promoting a measured improvement.

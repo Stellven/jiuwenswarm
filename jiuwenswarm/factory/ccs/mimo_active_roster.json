@@ -19,6 +19,8 @@
         "engine.build_expert_residency_preloader",
         "backend.build_cuda_graph_pipeline",
         "backend.build_between_kernel_fuser",
+        "engine.rust_custom_engine_workbench",
+        "backend.cross_gpu_lamport_p2p",
         "engine.build_speculative_verify",
         "eval.profile_critical_path"
       ],

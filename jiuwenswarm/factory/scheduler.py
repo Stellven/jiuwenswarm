@@ -713,31 +713,23 @@ def capsule_roots(selected):
             ccs_root(), ccs_root() / 'expert_streaming' / 'components']
 
 
-_CATALOG_CACHE = {}
-
-
 def clear_catalog_cache():
-    _CATALOG_CACHE.clear()
+    from .cc_declaration import clear_declaration_cache
+    clear_declaration_cache()
 
 
 def catalog(*, profile=None, include_nested=False):
-    """Summary of installed capsules for the scheduler brief (cached in-process).
+    """Read the live capsule inventory for the scheduler brief.
 
     Drops legacy nested ``*/components/*/cc.yaml`` sub-capsules by default and supports
     active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
     """
-    import copy
     import yaml
     from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
 
     root = ccs_root()
-    cache_key = (str(root.resolve()), profile, bool(include_nested))
-    cached = _CATALOG_CACHE.get(cache_key)
-    if cached is not None:
-        return copy.deepcopy(cached)
-
     found = {}
     paths = set(root.glob('*/cc.yaml'))
     if include_nested:
@@ -763,7 +755,6 @@ def catalog(*, profile=None, include_nested=False):
     if profile:
         from . import cc_roster
         found = cc_roster.filter_catalog(found, profile=profile)
-    _CATALOG_CACHE[cache_key] = copy.deepcopy(found)
     return found
 
 

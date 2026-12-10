@@ -1,0 +1,127 @@
+cc: '2'
+id: engine.rust_custom_engine_workbench
+version: 1.1.0
+materials:
+  method:
+    path: METHOD.md
+  skill:
+    path: SKILL.md
+  checker:
+    path: CHECKER.md
+  references:
+    path: REFERENCES.md
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  preflight:
+    does: Inspect the Rust workspace, route selection and integration test entry points.
+    takes:
+      checkout:
+        kind: text
+        description: Root of the task-owned checkout.
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+      gate:
+        kind: json
+        schema:
+          type: object
+        description: Observed routes for unset, 0, 1 and an invalid environment value.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes:
+    - workspace.read
+  check_parity:
+    does: Compare tensors and greedy tokens with a pinned stock reference.
+    takes:
+      policy:
+        kind: json
+        schema:
+          type: object
+        description: Task-pinned digests, tolerances and required coverage.
+      evidence:
+        kind: json
+        schema:
+          type: object
+        description: Stock and candidate results for all pinned test cases.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes: []
+  verify:
+    does: Inspect the Rust workspace and verify gate selections, tensor parity and
+      greedy tokens.
+    takes:
+      checkout:
+        kind: text
+        description: Root of the task-owned checkout.
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+      gate:
+        kind: json
+        schema:
+          type: object
+        description: Observed routes for unset, 0, 1 and an invalid environment value.
+      policy:
+        kind: json
+        schema:
+          type: object
+        description: Task-pinned digests, tolerances and required coverage.
+      evidence:
+        kind: json
+        schema:
+          type: object
+        description: Stock and candidate results for all pinned test cases.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes:
+    - workspace.read
+defs:
+  done:
+    kind: json
+    schema:
+      type: boolean
+  checks:
+    kind: json
+    schema:
+      type: array
+      items:
+        type: object
+        required:
+        - name
+        - status
+        - stage
+        - detail
+        properties:
+          name:
+            type: string
+          status:
+            enum:
+            - pass
+            - fail
+          stage:
+            const: native CC execution
+          detail:
+            type: string

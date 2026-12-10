@@ -1,0 +1,78 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "between_kernel_fuser/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "aa75c5265fe122d2b68b2b629009efd6c11f1c8315b8fc2d7477be374a377fed",
+      "from_commit": "796520eb35ffd8ae2af0acaccfc0cdc2920c5cb1",
+      "to_version": "1.1.0",
+      "to_release": "47458ddfebd5cc6c354220f5cbfa2e784bd6ee26384605081bdc3772f6510b22",
+      "changed_files": [
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add pinned Run 2.1 kernel methods, candidate verification and Grace ARM64 offload coverage"
+    },
+    {
+      "path": "cuda_graph_pipeline/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "430c0d4925a9baf6d5165445c75164b48090ce0b426ed8eb8d9b4c23a9cef1f0",
+      "from_commit": "ab12805d65a1b8ccfafa6dee91c76d74f7fd90dc",
+      "to_version": "1.1.0",
+      "to_release": "d975947b9655d6f82e0dcba54a689348c70cfdf293d8324bd32eb310df4c2811",
+      "changed_files": [
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add pinned Run 2.1 kernel methods, candidate verification and Grace ARM64 offload coverage"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.9",
+      "from_release": "fefd53f0d1d953793dc5c035b99ed84cd3eaed6442acb9eea77ab36b30f1456d",
+      "from_commit": "d94e989ff8fd818c76186ccbe77a801604acdfa6",
+      "to_version": "1.1.0",
+      "to_release": "d48acc6c7076d8489fcc4b11da52f49f505d95dfc348ebd1ac5fa671ba1b72da",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/quantized_matmul_kernel/component.yaml",
+        "helpers/switch_sweep.py",
+        "helpers/verify_gate.py",
+        "run.py",
+        "tests/test_helpers.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add pinned Run 2.1 kernel methods, candidate verification and Grace ARM64 offload coverage"
+    },
+    {
+      "path": "rust_custom_engine_workbench/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "5275c481b1532dd3b7390f3cccf446b6dc3c99951b7313919a8ee408f4a1399f",
+      "from_commit": "2471d759641d90c839786a393c7551defecb3313",
+      "to_version": "1.1.0",
+      "to_release": "0a6c1a5afea0555efcc2566a07810b2dde473fed57d7f164c52ade3c8c7b2e38",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "cc.yaml",
+        "run.py",
+        "tests/test_rust_capsule.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add pinned Run 2.1 kernel methods, candidate verification and Grace ARM64 offload coverage"
+    }
+  ]
+}
