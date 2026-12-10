@@ -2,8 +2,9 @@ import {connect} from 'node:net';
 import {execFile} from 'node:child_process';
 import path from 'node:path';
 import {readFileSync} from 'node:fs';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {digest} from '../rsi/records/index.js';
+import {attachSubmission,forFinding,validateCriterion} from './repair-cases.mjs';
 import {currentCCResolution,invalidateCCLookup} from './cc-lookup-qa.mjs';
 import {ccRequestSkill,factorySubmit,submitCCRequest} from '../integrations/m2/cc-request.js';
 
@@ -28,6 +29,7 @@ export function routesFromFile(file) {
     if (route.patch_evidence && (!route.direct || typeof route.patch_evidence.path!=='string' ||
         !path.isAbsolute(route.patch_evidence.path) || !sha(route.patch_evidence.sha256)))
       throw Error('Markdown patch evidence requires an absolute file path and SHA-256');
+    if (route.success !== undefined) validateCriterion(route.success);
     runs.add(route.run_id);
   }
   return routes;
@@ -88,6 +90,19 @@ function exchange(packet) {
 const hostDelivery=(run_id,proposal,route_pin)=>exchange({run_id,proposal,route_pin});
 export const lookupCCs=(run_id,query={})=>exchange({run_id,lookup:query});
 
+export const lookupRepair=(route,proposal)=>exchange({run_id:route.run_id,route_pin:digest(route),repair_proposal:proposal});
+
+export function readRepairReceipts(route,proposal) {
+  return new Promise((resolve,reject)=>{
+    const reader=fileURLToPath(new URL('./repair_receipts.py',import.meta.url));
+    const child=execFile(route.python??'python3',['-B',reader],{timeout:10000,maxBuffer:65536,windowsHide:true},
+      (error,stdout)=>{if (error) return reject(Error('Factory repair receipts unavailable'));
+        try {resolve(JSON.parse(stdout));} catch(error) {reject(error);}});
+    child.stdin.on('error',error=>{if (error.code!=='EPIPE') reject(error);});
+    child.stdin.end(JSON.stringify({route,proposal}));
+  });
+}
+
 function readCatalog(route,query) {
   return new Promise((resolve,reject)=>{
     const child=execFile(route.python??'python3',['-B','-m','jiuwenswarm.factory.rsi_cc_lookup',
@@ -110,6 +125,7 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
   for (const row of pending.all(c.factoryId)) {
     if (!authorized()) return;
     const {factory_id,ref,run_id,resolution_ref}=JSON.parse(row.payload);
+    if (forFinding(c,ref)?.next==='stopped') continue;
     const done='cc-diagnosis-sent/'+ref.sha256;
     const route=routes.find(item=>item.run_id===run_id);
     const record=c.store.resolve(ref);
@@ -159,6 +175,7 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
       continue;
     }
     c.store.transaction(()=>{
+      attachSubmission(c,route,ref,result,resolution_ref);
       if (!c.store.db.prepare('SELECT 1 FROM events WHERE id=?').get(done))
         c.store.appendEvent('rsi_cc_diagnosis_submitted',{factory_id,run_id,ref,proposal_id:result.proposal_id},{id:done});
     });
@@ -181,6 +198,13 @@ export async function acceptPacket(routes,request,submit=factorySubmit,lookup=re
         digest(snapshot.query)!==digest(query)) throw Error('Factory capsule lookup destination differs');
     const result={...snapshot,run_id:route.run_id,route_pin:digest(route)};
     return {...result,inventory_sha256:digest(result)};
+  }
+  if (request?.repair_proposal !== undefined) {
+    if (!route || request.route_pin!==digest(route) || !nonempty(request.repair_proposal) ||
+        Object.keys(request).some(key=>!['run_id','route_pin','repair_proposal'].includes(key)))
+      throw Error('Repair receipt read outside the enrolled route');
+    const rows=await readRepairReceipts(route,request.repair_proposal);
+    return {route_pin:request.route_pin,proposal_id:request.repair_proposal,rows};
   }
   const p=request?.proposal;
   if (!route || request.route_pin!==digest(route) || !p || Object.hasOwn(p,'route_pin') || !p.rsi_finding_ref || p.finding_id!==route.finding_id ||

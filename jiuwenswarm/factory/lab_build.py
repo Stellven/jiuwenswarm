@@ -43,6 +43,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 SOURCE = 'factory.lab-source/1'
 BUILD = 'factory.lab-build/1'
@@ -146,22 +147,74 @@ def runtime_dockerfile(base, install, executable):
             f'WORKDIR {install}\nENTRYPOINT ["{install}/{executable}"]\n')
 
 
+def build_oci_layout(context, directory, platform_name, *, reproducible=False, timeout=1800):
+    """Export a Dockerfile build to an OCI layout, using a local image on the classic store."""
+    from .lab_payload import _docker
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    output = f'type=oci,dest={directory},tar=false'
+    args = ['docker', 'buildx', 'build', '--platform', platform_name, '--provenance=false', '--sbom=false']
+    if reproducible:
+        args.extend(['--build-arg', 'SOURCE_DATE_EPOCH=0'])
+        output += ',rewrite-timestamp=true'
+    done = _docker([*args, '--output', output, str(context)], timeout)
+    if not done.returncode:
+        return
+    error = done.stderr or done.stdout
+    if 'OCI exporter is not supported for the docker driver' not in error:
+        raise BuildError(f'OCI export failed: {error.strip()[-600:]}')
+    _export_classic_docker_layout(args, context, directory, timeout)
+
+
+def _export_classic_docker_layout(args, context, directory, timeout):
+    """Docker 29's classic store writes an OCI layout inside its image archive."""
+    from .lab_payload import _docker
+
+    tag = f'factory/lab-oci:{uuid.uuid4().hex}'
+    with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
+        archive_path = Path(scratch) / 'image.tar'
+        try:
+            for command in (
+                [*args, '--tag', tag, '--load', str(context)],
+                ['docker', 'image', 'save', '--output', str(archive_path), tag],
+            ):
+                done = _docker(command, timeout)
+                if done.returncode:
+                    raise BuildError(f'OCI export through Docker archive failed: {(done.stderr or done.stdout).strip()[-600:]}')
+            with tarfile.open(archive_path, 'r:') as archive:
+                for member in archive:
+                    name = member.name
+                    if name not in {'index.json', 'oci-layout'} and not re.fullmatch(r'blobs/sha256/[a-f0-9]{64}', name):
+                        continue
+                    if not member.isfile():
+                        raise BuildError(f'Docker image archive has an invalid OCI member {name!r}')
+                    dest = directory / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as stream, dest.open('wb') as output:
+                        shutil.copyfileobj(stream, output, 1 << 20)
+            if any(not (directory / name).is_file() for name in ('index.json', 'oci-layout')):
+                raise BuildError('Docker image archive does not contain an OCI layout')
+        finally:
+            try:
+                _docker(['docker', 'image', 'rm', tag], timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                # An engine outage during cleanup must preserve the original build failure.
+                pass
+
+
 def export_oci(tag, directory, platform_name='linux/arm64', timeout=1800):
     """Export a local image as an OCI image layout directory; return its engine identity.
 
     The layout is reused across exports, so blobs already in it (the base, unchanged layers) are
     kept. Returns manifest, config and layer digests with compressed sizes, and the platform.
     """
-    from .lab_payload import _docker
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
         context = Path(scratch)
         (context / 'Dockerfile').write_text(f'FROM {tag}\n')
-        done = _docker(['docker', 'buildx', 'build', '--platform', platform_name, '--provenance=false', '--sbom=false',
-                        '--output', f'type=oci,dest={directory},tar=false', str(context)], timeout)
-    if done.returncode:
-        raise BuildError(f'OCI export failed: {(done.stderr or done.stdout).strip()[-600:]}')
+        build_oci_layout(context, directory, platform_name, timeout=timeout)
     from .release import engine_section
     section, _ = engine_section(directory, platform_name)
     return section

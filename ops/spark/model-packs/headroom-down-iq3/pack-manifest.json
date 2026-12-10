@@ -1,0 +1,10 @@
+{
+  "format": "factory.pack-manifest/1",
+  "files": [
+    {
+      "name": "MiMo-MOPD-headroom-down-iq3.gguf",
+      "bytes": 99874725280,
+      "sha256": "cdfbb24674b05a8faccf50304686ccec46fd2d55897da4ce1141870c45595abe"
+    }
+  ]
+}

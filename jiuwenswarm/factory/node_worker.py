@@ -160,6 +160,14 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         }
 
     class ActorHost(Host):
+        def consumer_scope(self, release):
+            if node_id and not scheduler:
+                for cc, pin in selected.items():
+                    if pin['release'] == release and pin.get('registration') and bound.get(cc) == release:
+                        return dict(task_id=task_id, node_id=node_id, cc=cc, binding=pins['digest'],
+                                    registration=pin['registration'])
+            return None
+
         def describe(self, release):
             declared = super().describe(release)
             kit = kits[release]

@@ -1,5 +1,7 @@
 from dataclasses import replace
+import hashlib
 import json
+from pathlib import Path
 import sys
 from unittest.mock import Mock
 
@@ -280,6 +282,7 @@ def test_native_smoke_with_missing_measurement_returns_a_valid_partial_report(so
     assert report["checks"][0]["verdict"] == "pass"
     assert report["not_run"] == [{"test_id": "measure", "reason": "No samples captured for decode_tokens_per_second"}]
     assert "decode=unavailable" in report["summary"]
+    assert "partially completed" in report["summary"]
     report.update(schema="factory.lab-report/1", request_id="request", package_id="package",
                   lab_task_id="task", contract=contract, lab={"name": "lab", "kind": "command"}, files=[])
     assert report_problems(report, document) == []
@@ -313,6 +316,24 @@ def test_oci_uses_the_first_sealed_model_not_sorted_local_files(admitted_oci_pac
     assert mounts == ["-v", f"{second.parent}:/pack:ro"]
     assert argv[:2] == ["-m", f"/pack/{first.relative_to(second.parent).as_posix()}"]
     assert meta["pack_dir_mounted"] == str(second.parent)
+
+
+def test_oci_loader_failure_names_the_missing_dependency(source_package, tmp_path, monkeypatch):
+    release_file = tmp_path / "release.json"
+    release_file.write_text(json.dumps({"document": {"engine": {"manifest": {"digest": "fixture"}}}}))
+    monkeypatch.setenv("FACTORY_LAB_RELEASE", str(release_file))
+
+    def fail_oci(_release, _request, _model, _prompts, _n_predict, _ngl, log_path, **_kwargs):
+        log_path.write_text("llama-server: error while loading shared libraries: libfoo.so: "
+                            "cannot open shared object file: No such file or directory\n")
+        raise RuntimeError("Container exited early")
+
+    monkeypatch.setattr(adapter, "run_docker_oci_engine", fail_oci)
+    report, telemetry, _ = _run(source_package, tmp_path, monkeypatch, source=False)
+    assert report["outcome"] == "failed"
+    assert "missing runtime library libfoo.so" in report["summary"]
+    assert telemetry["execution"]["failure_reason"] == "missing_runtime_dependency"
+    assert telemetry["execution"]["missing_library"] == "libfoo.so"
 
 
 @pytest.mark.parametrize("problem", ["missing_view", "missing_entrypoint", "wrong_size", "wrong_release"])
@@ -374,3 +395,144 @@ def test_legacy_local_stock_model_and_binary_can_be_set_by_operator(source_packa
     report, _, _ = _run(source_package, tmp_path, monkeypatch, source=False)
     assert report["outcome"] == "completed"
     assert launch.call_args.args[:2] == (model, binary)
+
+
+@pytest.fixture
+def compiled_oci_requests(source_package, tmp_path, monkeypatch):
+    document, package_path = source_package
+    input_dir = tmp_path / "inputs" / "workload"
+    input_dir.mkdir(parents=True)
+    monkeypatch.setenv("FACTORY_LAB_INPUTS", str(input_dir.parent))
+    benchmark = {"ref": "llama-server", "sha256": hashlib.sha256(Path(adapter.__file__).read_bytes()).hexdigest()}
+    contract = {
+        "contract_id": "compiled-fixture", "schema": "factory.contract/2", "target": {"profile": "spark-gb10"},
+        "measurement": {"metrics": {"decode_rate": {"unit": "tokens/s"}}}, "inputs": {},
+        "workload": {"tool": "llama-server", "requests": []},
+    }
+    document["contract"] = {"id": "compiled-fixture", "document": contract, "sha256": "a" * 64}
+    document["package_id"] = "execution-package"
+    identity = {"v2_request_id": "compiled-intake", "v2_package_id": "compiled-package"}
+    document["origin"] = identity
+    document["subjects"] = {}
+    plan = document["lab_task"]
+    plan["lab_task_id"] = "compiled-run"
+    plan["tests"] = []
+    pinned_tests = []
+    assets = []
+    for key, prompt, tokens, repeats, profiled in (
+        ("short", "First fixed prompt", 4, 2, False),
+        ("long", "Second distinct fixed prompt", 9, 3, False),
+        ("profile", "Profile workload", 7, 7, True),
+    ):
+        ref = f"input-{key}"
+        asset = input_dir / ref
+        asset.write_text(prompt, encoding="utf-8")
+        digest = hashlib.sha256(asset.read_bytes()).hexdigest()
+        contract["inputs"][ref] = {"sha256": digest, "size": asset.stat().st_size, "media_type": "text/plain"}
+        assets.append({"name": ref, "sha256": digest, "size": asset.stat().st_size})
+        contract["workload"]["requests"].append({
+            "id": key, "input": ref, "params": {"n_predict": tokens, "seed": 7, "temperature": 0},
+        })
+        plan["tests"].append({"id": key, "arms": ["candidate"], "measure": ["decode_rate"], "requests": [key],
+                              "repeats": repeats})
+        pinned_tests.append({"id": key, "profiled": profiled, "workload": {"ref": ref, "sha256": digest},
+                             "benchmark": dict(benchmark), "repeats": repeats})
+    plan["extensions"] = {"factory.lab-package-v2": {**identity, "tests": pinned_tests}}
+    release_doc = {"engine": {"manifest": {"digest": "sha256:" + "f" * 64}}, "workload": {"assets": assets},
+                   "pack": {"first": "verified.gguf"}}
+    release_path = tmp_path / "release.json"
+    release_path.write_text(json.dumps({"document": release_doc, "digest": release.digest_of(release_doc)}))
+    monkeypatch.setenv("FACTORY_LAB_RELEASE", str(release_path))
+    package_path.write_text(json.dumps(document))
+    return source_package, input_dir
+
+
+def test_compiled_oci_tests_use_their_own_pinned_requests_and_repeats(compiled_oci_requests, tmp_path, monkeypatch):
+    package, _ = compiled_oci_requests
+    calls = []
+
+    def launch(_release, _request, _model, _prompts, _n_predict, _ngl, log_path, *, pinned_requests):
+        one, = pinned_requests
+        calls.append((one, log_path))
+        count, repeats = one["payload"]["n_predict"], one["repeats"]
+        return {"requests": {one["id"]: {"decode_tokens_per_second": [float(count)] * repeats,
+                                         "completions": [{"content": "answer"}] * repeats}}}, {
+            "execution_mode": "docker_oci",
+        }
+
+    monkeypatch.setattr(adapter, "run_docker_oci_engine", launch)
+    report, _, measurement = _run(package, tmp_path, monkeypatch, source=False)
+    resolved = [(row["id"], row["payload"]["prompt"], row["payload"]["n_predict"], row["repeats"]) for row, _ in calls]
+    assert resolved == [("short", "First fixed prompt", 4, 2), ("long", "Second distinct fixed prompt", 9, 3)]
+    assert calls[0][1] != calls[1][1]
+    assert [(row["test_id"], row["request"], row["samples"]) for row in report["results"]] == [
+        ("short", "short", [4.0, 4.0]), ("long", "long", [9.0, 9.0, 9.0]),
+    ]
+    skipped, = report["not_run"]
+    assert skipped["test_id"] == "profile" and "profil" in skipped["reason"].lower()
+    assert report["outcome"] == "partial"
+    assert {row["test_id"]: row["sample_count"] for row in measurement["measurements"]} == {
+        "short": 2, "long": 3, "profile": 0,
+    }
+
+
+@pytest.mark.parametrize("mismatch", ["workload", "benchmark"])
+def test_compiled_oci_refuses_a_digest_mismatch_without_launching_test(compiled_oci_requests, tmp_path, monkeypatch, mismatch):
+    package, input_dir = compiled_oci_requests
+    document, package_path = package
+    plan = document["lab_task"]
+    plan["tests"] = plan["tests"][:1]
+    extension = plan["extensions"]["factory.lab-package-v2"]
+    extension["tests"] = extension["tests"][:1]
+    if mismatch == "workload":
+        (input_dir / "input-short").write_text("Tampered prompt", encoding="utf-8")
+    else:
+        extension["tests"][0]["benchmark"]["sha256"] = "0" * 64
+    package_path.write_text(json.dumps(document))
+    launch = Mock()
+    monkeypatch.setattr(adapter, "run_docker_oci_engine", launch)
+    report, _, _ = _run(package, tmp_path, monkeypatch, source=False)
+    launch.assert_not_called()
+    assert report["results"] == []
+    assert report["outcome"] in ("partial", "failed")
+    skipped, = report["not_run"]
+    assert skipped["test_id"] == "short" and mismatch in skipped["reason"].lower()
+
+
+def test_pinned_benchmark_calls_every_request_and_repeat(monkeypatch):
+    seen = []
+    monkeypatch.setattr(adapter, "_wait_for_server", lambda *_: None)
+
+    def complete(port, payload):
+        assert port == 8179
+        seen.append(dict(payload))
+        return {"content": "answer", "tokens_evaluated": 3, "timings": {"predicted_per_second": len(seen)}}, None, 5
+
+    monkeypatch.setattr(adapter, "_pinned_completion", complete)
+    short = {"prompt": "same pinned short text", "n_predict": 2, "seed": 7, "temperature": 0}
+    long = {"prompt": "different sealed text", "n_predict": 3, "cache_prompt": False}
+    requests = [
+        {"id": "short", "payload": short, "expect": {"rendered_prompt_tokens": 3}, "repeats": 2},
+        {"id": "long", "payload": long, "expect": {}, "repeats": 3},
+    ]
+    live = adapter._benchmark_pinned_server(8179, requests, lambda: None, adapter.time.monotonic())
+    assert seen == [short, short, long, long, long]
+    assert live["requests"]["short"]["decode_tokens_per_second"] == [1, 2]
+    assert live["requests"]["long"]["decode_tokens_per_second"] == [3, 4, 5]
+    assert "client_ttft_ms" not in live["requests"]["short"]
+
+
+def test_compiled_oci_does_not_report_an_incomplete_sample_set(compiled_oci_requests, tmp_path, monkeypatch):
+    package, _ = compiled_oci_requests
+    launch = Mock(side_effect=[
+        ({"requests": {"short": {"decode_tokens_per_second": [4.0], "completions": [{"content": "ok"}] * 2}}}, {}),
+        ({"requests": {"long": {"decode_tokens_per_second": [9.0] * 3, "completions": [{"content": "ok"}] * 3}}}, {}),
+    ])
+    monkeypatch.setattr(adapter, "run_docker_oci_engine", launch)
+    report, _, _ = _run(package, tmp_path, monkeypatch, source=False)
+    assert report["outcome"] == "partial"
+    assert [row["test_id"] for row in report["results"]] == ["long"]
+    skipped = {row["test_id"]: row["reason"] for row in report["not_run"]}
+    assert skipped["short"].startswith("incomplete_pinned_measurement:")
+    raw = json.loads((tmp_path / "out" / "files" / "summary.json").read_text())
+    assert raw["live"]["compiled_tests"]["short"]["requests"]["short"]["decode_tokens_per_second"] == [4.0]

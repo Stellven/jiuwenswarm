@@ -17,7 +17,9 @@ Provides BOTH:
 2) High-level N-Spark Lab Manager Control API:
      GET  /v1/targets
      GET  /v1/runs  &  GET /v1/runs/<run_id>
-     POST /v1/experiments     (RSI -> Lab Manager: submit new inference engine experiment)
+     GET  /v1/experiments     (RSI -> Lab Manager: inspect active experiments & optional diagnostics)
+     GET  /v1/diagnostics     (RSI -> Lab Manager: inspect optional diagnostic tests catalog)
+     POST /v1/experiments     (RSI -> Lab Manager: submit new inference engine / standalone diagnostic run)
      POST /v1/investigations  (Lab Manager -> RSI: request report-linked diagnosis)
 """
 from __future__ import annotations
@@ -41,14 +43,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from weakref import WeakValueDictionary
 
 from jiuwenswarm.factory import release as release_mod
-from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir, pull as pull_blobs
+from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
 from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
 from jiuwenswarm.factory.lab_collect import record_terminal
 from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
+from jiuwenswarm.factory.lab_discord import DiscordReportNotifier, DiscordWebhookConfig
+from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for, request_published
 from jiuwenswarm.factory.lab_manager import (
@@ -431,6 +436,27 @@ SHARED_VOCABULARY = {
         "default_boundary": "client_request_to_first_token",
         "default_memory_pool": None,
     },
+    "total_request_duration_ms": {
+        "unified_term": "whole_request_latency",
+        "default_unit": "ms",
+        "default_timing_source": "client_request_wall_clock",
+        "default_boundary": "client_request_start_to_response_complete",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_ms": {
+        "unified_term": "server_prompt_eval_time",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_time": {
+        "unified_term": "server_prompt_eval_time",
+        "default_unit": "ms",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "server_prompt_eval_ms",
+        "default_memory_pool": None,
+    },
     "whole_request_latency": {
         "unified_term": "whole_request_latency",
         "default_unit": "ms",
@@ -443,6 +469,34 @@ SHARED_VOCABULARY = {
         "default_unit": "bytes",
         "default_timing_source": "container_cgroup_v2",
         "default_boundary": "container_cgroup_memory_peak",
+        "default_memory_pool": None,
+    },
+    "decode_rate_cv_pct": {
+        "unified_term": "decode_rate_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.predicted_per_second",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "client_ttft_cv_pct": {
+        "unified_term": "client_ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "client_stream_first_token",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "ttft_cv_pct": {
+        "unified_term": "ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "total_request_duration_cv_pct": {
+        "unified_term": "total_request_duration_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "client_request_wall_clock",
+        "default_boundary": "repeat_variance_cv_pct",
         "default_memory_pool": None,
     },
     "p99_tail_latency_ms": {
@@ -460,6 +514,86 @@ SHARED_VOCABULARY = {
         "default_memory_pool": None,
     },
 }
+
+# Optional standalone diagnostic tests (off by default; RSI discovers via GET /v1/experiments and runs via POST /v1/experiments).
+OPTIONAL_DIAGNOSTIC_TESTS: dict[str, dict] = {
+    "repeat_variance": {
+        "id": "repeat_variance",
+        "title": "Repeat Variance Probe",
+        "description": "Re-run the same prompt sequentially with cache_prompt=false to quantify decode, TTFT, and wall-clock variance (stdev / CV%).",
+        "default_enabled": False,
+        "default_params": {"repeats": 5, "n_predict": 32},
+        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "ttft_cv_pct", "total_request_duration_cv_pct"],
+        "requires_tools": [],
+    },
+    "long_context_probe": {
+        "id": "long_context_probe",
+        "title": "Long-Context Prefill & Decode Probe",
+        "description": "Evaluate prefill throughput, TTFT, and decode speed on a longer synthetic prompt bounded to the target context window.",
+        "default_enabled": False,
+        "default_params": {"target_prompt_words": 512, "n_predict": 32},
+        "metrics": [
+            "long_context_prefill_tokens_per_second",
+            "long_context_decode_tokens_per_second",
+            "long_context_client_ttft_ms",
+            "long_context_server_prompt_eval_ms",
+            "long_context_total_request_duration_ms",
+        ],
+        "requires_tools": [],
+    },
+    "prefill_sweep": {
+        "id": "prefill_sweep",
+        "title": "Prefill Prompt-Length Sweep",
+        "description": "Sweep multiple prompt depths with cache_prompt=false to map prefill throughput and TTFT scaling.",
+        "default_enabled": False,
+        "default_params": {"prompt_word_lengths": [64, 256, 512], "n_predict": 8},
+        "metrics": ["prefill_sweep_min_tps", "prefill_sweep_max_tps", "prefill_sweep_max_ttft_ms", "prefill_sweep_max_server_prompt_eval_ms"],
+        "requires_tools": [],
+    },
+    "nsys_profile": {
+        "id": "nsys_profile",
+        "title": "Nsight Systems Profile Capture",
+        "description": "Run a separate bounded nsys profile capture after the unprofiled speed run when nsys is installed on the target.",
+        "default_enabled": False,
+        "default_params": {"n_predict": 16},
+        "metrics": ["nsys_profile_duration_ms"],
+        "requires_tools": ["nsys"],
+    },
+}
+
+
+def _resolve_physical_device_id(
+    *,
+    run_ctx: dict,
+    telemetry: dict,
+    body: dict,
+    target_id: str,
+    target_profile: str,
+) -> str | None:
+    """Resolve one stable physical-device ID without falling back to routing names (target_id/target_profile)."""
+    setup_text = str((body.get("sections") or {}).get("setup") or "")
+    m_phys = re.search(r"\bphysical_device_id=([^\s,;]+)", setup_text)
+    for candidate in (
+        run_ctx.get("physical_device_id"),
+        run_ctx.get("hardware"),
+        telemetry.get("physical_device_id"),
+        telemetry.get("hardware"),
+        m_phys.group(1) if m_phys else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    host = telemetry.get("host")
+    if isinstance(host, str) and host.strip():
+        host_clean = host.strip()
+        return f"{host_clean}/{target_profile}" if target_profile else host_clean
+
+    m_host = re.search(r"\bhost=([^\s,;]+)", setup_text)
+    if m_host:
+        host_clean = m_host.group(1).strip()
+        return f"{host_clean}/{target_profile}" if target_profile else host_clean
+
+    return None
 
 
 def utc_now() -> str:
@@ -564,7 +698,6 @@ class MeasurementIndex:
         contract_doc = _package_contract_document(pkg)
         target_profile = ((contract_doc.get("target") or {}).get("profile")) or ((body.get("setup") or {}).get("profile")) or ""
         target_id = ((body.get("lab") or {}).get("name")) or ""
-        hardware = f"{target_id}/{target_profile}" if target_id and target_profile else (target_id or target_profile)
         protocol = json.dumps(((contract_doc.get("measurement") or {}).get("protocol")) or {}, sort_keys=True, separators=(",", ":"))
         baseline_arms = [a["id"] for a in (contract_doc.get("arms") or []) if isinstance(a, dict) and a.get("role") == "baseline"]
         baseline = ",".join(baseline_arms) if baseline_arms else None
@@ -610,6 +743,15 @@ class MeasurementIndex:
         semantics_map = telemetry.get("measurement_semantics") if isinstance(telemetry.get("measurement_semantics"), dict) else {}
         exec_info = telemetry.get("execution") if isinstance(telemetry.get("execution"), dict) else {}
         run_ctx = measurement_record.get("run_context") if isinstance(measurement_record.get("run_context"), dict) else {}
+        if run_ctx.get("target_profile"):
+            target_profile = str(run_ctx["target_profile"])
+        hardware = _resolve_physical_device_id(
+            run_ctx=run_ctx,
+            telemetry=telemetry,
+            body=body,
+            target_id=target_id,
+            target_profile=target_profile,
+        )
         model = run_ctx.get("model") or telemetry.get("model") or exec_info.get("pack_dir_mounted") or ((contract_doc.get("subject") or {}).get("model") or {}).get("name")
         env_parts = [exec_info.get("execution_mode"), telemetry.get("host"), exec_info.get("image_id", "")[:19] if exec_info.get("image_id") else None]
         environment = run_ctx.get("environment") or "|".join([p for p in env_parts if p]) or ((body.get("setup") or {}).get("runner")) or None
@@ -676,18 +818,20 @@ class MeasurementIndex:
                 test_id = str(rec.get("test_id") or "")
                 workload = rec.get("workload")
                 pointer = str(rec.get("report_pointer") or "")
-                samples_obj = None
+                samples_obj = rec.get("samples") if isinstance(rec.get("samples"), list) else None
                 if pointer.startswith("/body/results/"):
                     try:
                         r_idx = int(pointer.rsplit("/", 1)[-1])
                         if 0 <= r_idx < len(body_results) and isinstance(body_results[r_idx], dict):
-                            samples_obj = body_results[r_idx].get("samples")
+                            body_samples = body_results[r_idx].get("samples")
+                            if body_samples is not None:
+                                samples_obj = body_samples
                     except (ValueError, IndexError):
-                        samples_obj = None
+                        pass
                     row_id = hashlib.sha256(f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}".encode()).hexdigest()[:32]
                 else:
                     row_id = hashlib.sha256(
-                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
+                        f"{f_run_id}\0{request_id}\0{report_sha}\0{pointer}\0{test_id}\0{orig_metric}\0{arm}\0{workload or ''}".encode()
                     ).hexdigest()[:32]
                 _upsert_row(
                     row_id, unified, orig_metric, val, unit, timing_source, boundary, memory_pool,
@@ -798,6 +942,9 @@ class MeasurementIndex:
         if m_status:
             clauses.append("measurement_status = ?")
             args.append(m_status)
+        if params.get("physical_device_id") and not params.get("hardware"):
+            clauses.append("hardware = ?")
+            args.append(params["physical_device_id"])
         for col in (
             "timing_source", "boundary", "memory_pool", "aggregation", "arm", "workload",
             "model", "hardware", "target_id", "target_profile", "protocol", "baseline",
@@ -817,6 +964,7 @@ class MeasurementIndex:
         with self._lock, self._connect() as db:
             rows = [dict(r) for r in db.execute(sql, args).fetchall()]
         for r in rows:
+            r["physical_device_id"] = r.get("hardware")
             r["supporting_files"] = json.loads(r.pop("supporting_files_json"))
             raw_s = r.pop("samples_json")
             r["samples"] = json.loads(raw_s) if raw_s else None
@@ -843,6 +991,7 @@ class NSparkLabManager:
         self.factory_token_file = Path(self.config["factory_token_file"]).expanduser()
         self._lock = threading.RLock()
         self._retry_lock = threading.Lock()
+        self._v2_assembly_locks = WeakValueDictionary()
         self._rr_index = 0
         self._changed = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -875,6 +1024,18 @@ class NSparkLabManager:
         self.deliveries = SourceDeliveryPipeline(self.factory_home.parent / "source-deliveries.json")
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
+
+        raw_discord = self.config.get("discord")
+        discord_cfg = DiscordWebhookConfig.optional(
+            config_block=raw_discord,
+            config_dir=self.config_path.parent,
+            allow_local=isinstance(raw_discord, dict) and bool(raw_discord.get("allow_local", False)),
+        )
+        self.discord = DiscordReportNotifier(
+            discord_cfg,
+            state_file=self.factory_home / "discord-notifications.json",
+        )
+        self.discord_outbox = DiscordNotificationOutbox(self.discord, self.factory_home)
 
     def _load_state(self):
         if self.state_file.exists():
@@ -1436,9 +1597,127 @@ class NSparkLabManager:
             "targets": [self.probe_target(tid) for tid in self.targets_cfg],
         }
 
+    def optional_diagnostics_catalog(self) -> dict[str, dict]:
+        catalog = {k: dict(v) for k, v in OPTIONAL_DIAGNOSTIC_TESTS.items()}
+        custom = self.config.get("optional_diagnostics")
+        if isinstance(custom, dict):
+            for diag_id, spec in custom.items():
+                if isinstance(spec, dict):
+                    merged = dict(catalog.get(diag_id, {"id": diag_id, "default_enabled": False}))
+                    merged.update(spec)
+                    merged["id"] = str(diag_id)
+                    merged["default_enabled"] = False
+                    catalog[str(diag_id)] = merged
+        return catalog
+
+    def list_optional_diagnostics(self) -> list[dict]:
+        catalog = self.optional_diagnostics_catalog()
+        return [dict(catalog[k]) for k in catalog]
+
+    def _normalize_diagnostic_tests(self, payload: dict) -> list[dict]:
+        raw = payload.get("diagnostic_tests")
+        if raw is None:
+            raw = payload.get("diagnostics")
+        if raw is None:
+            lab_loop_ext = payload.get("lab_loop_ext")
+            if isinstance(lab_loop_ext, dict):
+                raw = lab_loop_ext.get("diagnostic_tests")
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise ValueError("diagnostic_tests must be a list of optional diagnostic IDs or {id, params} objects")
+        if len(raw) > 4:
+            raise ValueError("At most 4 optional diagnostic tests may be requested in one standalone run")
+
+        catalog = self.optional_diagnostics_catalog()
+        extra_params = payload.get("diagnostic_params")
+        if extra_params is not None and not isinstance(extra_params, dict):
+            raise ValueError("diagnostic_params must be a JSON object keyed by diagnostic test id")
+        extra_params = extra_params or {}
+
+        normalized: list[dict] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, str):
+                diag_id = item.strip()
+                item_params = {}
+            elif isinstance(item, dict):
+                diag_id = str(item.get("id") or "").strip()
+                raw_p = item.get("params")
+                if raw_p is not None and not isinstance(raw_p, dict):
+                    raise ValueError(f"diagnostic_tests[{diag_id!r}].params must be an object")
+                item_params = dict(raw_p or {})
+            else:
+                raise ValueError("Each diagnostic_tests entry must be a string id or {id, params} object")
+            if diag_id not in catalog:
+                raise ValueError(
+                    f"Unknown optional diagnostic test {diag_id!r}; available: {sorted(catalog.keys())}"
+                )
+            if diag_id in seen:
+                continue
+            seen.add(diag_id)
+            merged_params = dict(catalog[diag_id].get("default_params") or {})
+            if isinstance(extra_params.get(diag_id), dict):
+                merged_params.update(extra_params[diag_id])
+            merged_params.update(item_params)
+            normalized.append({"id": diag_id, "params": merged_params})
+        return normalized
+
+    def list_experiments(self, *, include_completed: bool = False, include_deliveries: bool = False) -> dict:
+        with self._lock:
+            all_runs = [self.run(run_id) for run_id in self.runs]
+        active_runs = sorted(
+            [r for r in all_runs if r and r.get("state") not in TERMINAL],
+            key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
+        )
+        result = {
+            "schema": "lab-loop.experiments/1",
+            "active_experiments": active_runs,
+            "active_count": len(active_runs),
+            "active_deliveries_authorized": bool(include_deliveries),
+            "optional_diagnostics": self.list_optional_diagnostics(),
+            "submit_endpoint": "POST /v1/experiments",
+        }
+        if include_deliveries:
+            queue_snapshot = self.list_delivery_queue()
+            result["active_deliveries"] = [
+                row for row in queue_snapshot.get("deliveries") or []
+                if row.get("state") not in TERMINAL
+            ]
+            result["unavailable_targets"] = list(queue_snapshot.get("unavailable_targets") or [])
+        if include_completed:
+            completed_runs = sorted(
+                [r for r in all_runs if r and r.get("state") in TERMINAL],
+                key=lambda r: (r.get("created_at") or "", r.get("run_id") or ""),
+                reverse=True,
+            )
+            result["completed_experiments"] = completed_runs[:50]
+        return result
+
     def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
+        stream_enabled = bool(lab_loop_ext.get("stream", False))
+        req_params: dict = {"n_predict": int(lab_loop_ext.get("n_predict", 32))}
+        if "stream" in lab_loop_ext:
+            req_params["stream"] = stream_enabled
+        if stream_enabled:
+            metrics = {
+                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
+                "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
+                "client_ttft_ms": {"unit": "ms", "better": "lower", "how": "Median client-observed latency from request start to first nonempty streamed token (unified: ttft)."},
+                "total_request_duration_ms": {"unit": "ms", "better": "lower", "how": "Median client wall-clock duration from request start to response completion (unified: whole_request_latency)."},
+                "server_prompt_eval_ms": {"unit": "ms", "better": "lower", "how": "Median server-reported prompt evaluation time timings.prompt_ms (unified: server_prompt_eval_time)."},
+                "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
+            }
+        else:
+            metrics = {
+                "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
+                "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
+                "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token (unified: ttft)."},
+                "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
+            }
+        req_id = f"short-{req_params['n_predict']}" if "n_predict" in lab_loop_ext and int(lab_loop_ext["n_predict"]) != 32 else "short-32"
         contract_doc = {
             "schema": "factory.contract/2",
             "contract_id": contract_id,
@@ -1460,7 +1739,7 @@ class NSparkLabManager:
                 "tool": lab_loop_ext.get("workload_tool", "lab_command_adapter"),
                 "argv": ["--live"],
                 "requests": [
-                    {"id": "short-32", "params": {"n_predict": int(lab_loop_ext.get("n_predict", 32))}},
+                    {"id": req_id, "params": req_params},
                 ],
             },
             "arms": [
@@ -1468,12 +1747,7 @@ class NSparkLabManager:
             ],
             "measurement": {
                 "primary": "decode_tokens_per_second",
-                "metrics": {
-                    "decode_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server decode rate after first token (unified: decode_rate)."},
-                    "prefill_tokens_per_second": {"unit": "tokens/s", "better": "higher", "how": "Median server prompt eval rate (unified: prefill_rate)."},
-                    "ttft_ms": {"unit": "ms", "better": "lower", "how": "Median prompt evaluation latency before first token (unified: ttft)."},
-                    "peak_memory": {"unit": "bytes", "better": "lower", "how": "Peak container cgroup memory usage in bytes (memory pool unspecified)."},
-                },
+                "metrics": metrics,
                 "protocol": {"repeats": 1, "order": "sequential"},
             },
             "correctness": {
@@ -1492,7 +1766,13 @@ class NSparkLabManager:
     def run(self, run_id):
         with self._lock:
             record = self.runs.get(run_id)
-            return {k: v for k, v in record.items() if not k.startswith("_")} if record else None
+            snapshot = {k: v for k, v in record.items() if not k.startswith("_")} if record else None
+            trusted = record and record.get("_notification_authorized")
+        if snapshot and trusted and snapshot.get("request_id"):
+            notification = self.discord_outbox.status(snapshot["task_id"], snapshot["request_id"])
+            if notification:
+                snapshot["discord_notification"] = notification
+        return snapshot
 
     def list_runs(self):
         with self._lock:
@@ -1505,7 +1785,9 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
-        purpose = payload.get("purpose", "fast_screening")
+        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        default_purpose = "diagnostic_profiling" if diagnostic_tests else "fast_screening"
+        purpose = payload.get("purpose", default_purpose)
         if purpose not in {"fast_screening", "diagnostic_profiling", "acceptance_validation"}:
             raise ValueError("Unknown experiment purpose")
         wait = payload.get("wait", True)
@@ -1569,9 +1851,11 @@ class NSparkLabManager:
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
                     proposal_id=payload.get("proposal_id") or run_id,
                     hypothesis_id=payload.get("hypothesis_id") or run_id,
+                    diagnostic_tests=[d["id"] for d in diagnostic_tests],
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
-                    outcome=None, summary=None, diagnosis_request=None, _instructions=instructions)
+                    outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
+                    _notification_authorized=True)
                 self._save_state()
                 self._changed.notify_all()
             if wait:
@@ -1584,12 +1868,15 @@ class NSparkLabManager:
         purpose, proposal_id, hypothesis_id = (record[k] for k in ("purpose", "proposal_id", "hypothesis_id"))
         lab_loop_ext = dict(payload.get("lab_loop_ext") or {})
         for key in (
-            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts",
-            "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
+            "simulate_failure", "failure_reason", "n_predict", "ngl", "prompts", "prompt",
+            "stream", "min_decode_tps", "model_path", "model_id", "model_ref", "llama_server",
             "context", "engine_id", "engine_revision", "workload_tool",
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
+        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        if diagnostic_tests:
+            lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
         try:
@@ -1681,9 +1968,18 @@ class NSparkLabManager:
             # collection to the independent collector.
             self._update_run(run_id, request_id=published_request_id, state="requested", error=None)
 
+    def _register_discord_experiment(self, record):
+        if not record.get("_notification_authorized"):
+            return {"status": "skipped", "reason": "untrusted_legacy_admission"}
+        return self.discord_outbox.register(
+            record["task_id"], record["request_id"], target_id=record["target_id"],
+            factory_run_id=record.get("factory_run_id"), run_id=record["run_id"],
+        )
+
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (
             record[k] for k in ("run_id", "task_id", "target_id", "request_id"))
+        discord_receipt = self._register_discord_experiment(record)
         with Store(self.factory_home) as store:
             mgr = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox")
             collected = mgr.report(task_id, request_id)
@@ -1693,6 +1989,7 @@ class NSparkLabManager:
                     if state in TERMINAL:
                         receipt = store.read(task_id, request_id + ":request")["values"]
                         record_terminal(mgr, task_id, receipt, collected)
+                        self.discord_outbox.cancel(task_id, request_id)
                     self._update_run(run_id, state=state, problems=collected.get("problems", []),
                                      summary=collected.get("note"), error=None)
                 return
@@ -1715,11 +2012,14 @@ class NSparkLabManager:
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
                 except (ValueError, MailboxError, OSError) as exc:
                     print(f"{run_id}: diagnosis unavailable: {exc}", file=sys.stderr)
+            if discord_receipt.get("status") == "failed":
+                print(f"{run_id}: discord registration failed: {discord_receipt.get('error')}", file=sys.stderr)
             self._update_run(run_id, state="reported", outcome=body.get("outcome"), summary=summary,
                              report_valid=valid, report_sha256=report_sha, problems=collected["problems"],
                              results=body.get("results", []), checks=body.get("checks", []),
                              files=body.get("files", []), indexed_measurements=indexed,
-                             diagnosis_request=diagnosis, error=None)
+                             diagnosis_request=diagnosis, discord_notification=discord_receipt, error=None)
+            self.discord_outbox.wake()
 
     def _work_experiments(self, publish):
         while not self._stop.is_set():
@@ -1745,6 +2045,15 @@ class NSparkLabManager:
             self._stop.wait(1)
 
     def start(self):
+        for record in list(self.runs.values()):
+            if record.get("request_id") and record.get("_notification_authorized"):
+                self._register_discord_experiment(record)
+        for record in self.deliveries.list_deliveries():
+            request_id = record.get("agent_request_id")
+            if request_id:
+                self.discord_outbox.register(record["task_id"], request_id, authorized=True, target_id=record.get("target_id"),
+                                             factory_run_id=record.get("run_id"), run_id=record["request_id"])
+        self.discord_outbox.start()
         try:
             self.reconcile_gateway_state()
         except Exception:
@@ -1754,6 +2063,7 @@ class NSparkLabManager:
 
     def close(self):
         self._stop.set()
+        self.discord_outbox.close()
 
     def inspect_request_custody(self, request_id: str) -> dict:
         """Inspect any retained Lab request (origin, last durable event, readiness, stages) (#135)."""
@@ -1984,14 +2294,22 @@ class NSparkLabManager:
         # Select target before creating a new custody record so invalid profile/unready targets
         # fail cleanly without leaving an orphan delivery ledger entry.
         existing_rec = self.deliveries.get(req_id)
+        reqs = {"profile": parsed["lab_profile"], "recipes": [], "models": []}
         if existing_rec is not None and existing_rec.get("target_id"):
             target_id = existing_rec["target_id"]
+        elif target_id := payload.get("target_id"):
+            if not isinstance(target_id, str):
+                raise ValueError("target_id must be a string")
+            ok, code, issues, status, details = self._check_target_eligibility(target_id, reqs)
+            if not ok:
+                raise TargetConfigError("; ".join(issues), code=code, target_id=target_id,
+                                        issues=issues, details=details, http_status=status)
         else:
-            target_id = payload.get("target_id") or self._select_target(
+            target_id = self._select_target(
                 profile=parsed["lab_profile"],
                 affinity=(parsed.get("extensions") or {}).get("target_affinity") or payload.get("target_affinity"),
                 team_id=(parsed.get("extensions") or {}).get("team_id") or payload.get("team_id"),
-                reqs={"profile": parsed["lab_profile"], "recipes": [], "models": []},
+                reqs=reqs,
                 check_readiness=True,
             )
 
@@ -2006,9 +2324,12 @@ class NSparkLabManager:
         # Open the v2 package on the bound target mailbox NOW so POST/PUT /v1/requests/<id>/blobs
         # resolves immediately (200) and authorizes archive, builder_receipt, pack_manifest, and shards.
         mb = self._mailbox(bound_target, "factory")
-        mb.open_request(request_id, package)
-        self._bind_request_custody(request_id, bound_target, package, published=False)
+        custody = self._bind_request_custody(request_id, bound_target, package, published=False)
+        if custody["target_id"] != bound_target:
+            bound_target = custody["target_id"]
+            mb = self._mailbox(bound_target, "factory")
         self.deliveries.set_target_binding(request_id, bound_target)
+        mb.open_request(request_id, package)
 
         if not payload.get("auto_prepare"):
             return {
@@ -2056,7 +2377,12 @@ class NSparkLabManager:
         """Verify uploaded v2 blobs, build a real loadable OCI image + factory.release/1,
         bind it to an Agent execution request, upload OCI blobs, and verify release.admit().
         """
-        payload = dict(payload or {})
+        with self._lock:
+            assembly_lock = self._v2_assembly_locks.setdefault(request_id, threading.Lock())
+        with assembly_lock:
+            return self._assemble_v2_delivery(request_id, dict(payload or {}))
+
+    def _assemble_v2_delivery(self, request_id: str, payload: dict) -> dict:
         rec = self.deliveries.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
@@ -2081,29 +2407,15 @@ class NSparkLabManager:
             local_override=payload.get("builder_receipt_path"),
         )
         model_spec = rec["model"]
-        pack_manifest_path: Path | None = None
-        if payload.get("pack_manifest_path") is not None:
+        try:
             pack_manifest_path = self._ensure_v2_blob_local(
                 mb, request_id,
                 {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
                 mgr_blobs,
                 local_override=payload.get("pack_manifest_path"),
             )
-        else:
-            # Pull uploaded pack-manifest.json from target mailbox if Factory already uploaded it.
-            try:
-                pack_manifest_path = self._ensure_v2_blob_local(
-                    mb, request_id,
-                    {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
-                    mgr_blobs,
-                    local_override=None,
-                )
-            except StageError:
-                pack_manifest_path = None
-
-        probe = self.probe_target(target_id)
-        caps = probe.get("capabilities") or {}
-        oci_hook_state: dict[str, Any] = {}
+        except StageError as exc:
+            raise StageError("model_readiness", "missing_pack_manifest", str(exc), details=exc.details) from exc
 
         def _bind_and_upload_oci(
             *,
@@ -2160,13 +2472,6 @@ class NSparkLabManager:
                     "Assembled OCI image failed release admission: " + "; ".join(admission.get("problems") or []),
                     details={"admission": admission},
                 )
-            oci_hook_state.update({
-                "agent_request_id": agent_req_id,
-                "release_doc": release_doc,
-                "release_digest": release_digest,
-                "exec_package": exec_package,
-                "oci_sources": oci_sources,
-            })
             return {
                 "agent_request_id": agent_req_id,
                 "admission_decision": admission["decision"],
@@ -2183,78 +2488,16 @@ class NSparkLabManager:
             oci_output_dir=self.factory_home / "oci-images" / request_id,
             on_release_built=_bind_and_upload_oci,
         )
-        model_pack = assembled.get("model_pack") or {
-            "model_id": model_spec["pack_manifest_sha256"][:16],
-            "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
-            "pack_manifest_size": model_spec.get("pack_manifest_size"),
-            "members": [],
-            "total_bytes": 0,
-            "delivery_mode": "staged",
-            "_local_paths": {},
-        }
-        agent_req_id = assembled.get("agent_request_id") or (self.deliveries.get(request_id) or {}).get("agent_request_id")
-
-        # Stage 4: Check Agent's pre-staged store first; on miss, verify/transfer only missing pack shards.
-        if model_pack.get("members") and agent_req_id:
-            missing_shards = mb.blobs_missing(agent_req_id, model_pack["members"])
-            if not missing_shards:
-                model_pack = dict(model_pack, delivery_mode="transfer_blobs")
-                readiness_result = self.deliveries.ensure_model_readiness(
-                    request_id,
-                    model_pack=model_pack,
-                    target_capabilities=caps,
-                    transfer_fn=lambda rid, members, paths: {
-                        "target_id": target_id,
-                        "request_id": agent_req_id,
-                        "total_members": len(members),
-                        "missing_count": 0,
-                        "reused_count": len(members),
-                        "bytes_transferred": 0,
-                        "already_verified_in_blobstore": True,
-                    },
-                )
-            else:
-                readiness_result = self.deliveries.ensure_model_readiness(
-                    request_id,
-                    model_pack=model_pack,
-                    target_capabilities=caps,
-                    transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(target_id, agent_req_id, members, paths),
-                )
-        else:
-            readiness_result = self.deliveries.ensure_model_readiness(
-                request_id,
-                model_pack=model_pack,
-                target_capabilities=caps,
-                transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(
-                    target_id, agent_req_id or rid, members, paths
-                ),
+        rec_now = self.deliveries.get(request_id)
+        agent_req_id = rec_now["agent_request_id"]
+        if rec_now["stages"]["runtime_evaluation"]["status"] == "pending":
+            release_blobs = self._v2_execution_blobs(rec_now, mb.package(agent_req_id))
+            readiness_result = self._prepare_v2_model(
+                request_id, target_id, agent_req_id, mb, release_blobs, assembled["model_pack"],
+                pack_manifest_path, payload.get("local_shard_paths"),
             )
-
-        # If all release blobs (OCI + pack) are now on the target, run full release.admit() (engine + pack + launch).
-        if oci_hook_state.get("release_doc") and agent_req_id:
-            r_doc = oci_hook_state["release_doc"]
-            r_dig = oci_hook_state["release_digest"]
-            e_pkg = oci_hook_state["exec_package"]
-            all_rel = release_mod.blobs(r_doc)
-            if not mb.blobs_missing(agent_req_id, all_rel):
-                verify_store = BlobStore(self.factory_home / "lab-blobs")
-                pull_blobs(mb, agent_req_id, all_rel, verify_store)
-                full_adm = release_mod.admit(
-                    r_doc,
-                    r_dig,
-                    verify_store,
-                    profile=rec["target_profile"],
-                    request_id=agent_req_id,
-                    package_id=e_pkg["package_id"],
-                    contract_sha256=rec["contract"]["sha256"],
-                )
-                if full_adm.get("decision") != "admitted":
-                    raise StageError(
-                        "image_assembly",
-                        "full_release_admission_rejected",
-                        "Assembled release (engine+pack) failed admission: " + "; ".join(full_adm.get("problems") or []),
-                        details={"admission": full_adm},
-                    )
+        else:
+            readiness_result = rec_now["stages"]["model_readiness"]["details"]
 
         dispatch_info = None
         if payload.get("publish"):
@@ -2276,6 +2519,57 @@ class NSparkLabManager:
             "delivery": rec_now,
         }
 
+    @staticmethod
+    def _v2_execution_blobs(record: dict, exec_package: dict) -> list[dict]:
+        """Bind the target package to the assembled release and exact manifest in custody."""
+        stored = record.get("release") or {}
+        release = exec_package.get("release") or {}
+        document = stored.get("document")
+        digest = stored.get("digest")
+        if (not isinstance(document, dict) or digest != record["assembly_receipt"]["release_digest"]
+                or release.get("digest") != digest or release.get("document") != document
+                or release_mod.digest_of(document) != digest):
+            raise StageError("image_assembly", "assembly_release_mismatch", "Target package differs from the assembled release")
+        pack = document.get("pack") or {}
+        manifest = pack.get("manifest") or {}
+        model = record["model"]
+        if (manifest.get("sha256") != model["pack_manifest_sha256"]
+                or manifest.get("size") != model["pack_manifest_size"] or not pack.get("members")):
+            raise StageError("model_readiness", "assembly_pack_mismatch", "Assembled release lacks the exact pinned model pack")
+        return release_mod.blobs(document)
+
+    def _prepare_v2_model(
+        self, request_id, target_id, agent_req_id, mb, release_blobs, model_pack, manifest_path, local_shard_paths,
+    ) -> dict:
+        model_blobs = [row for row in release_blobs if row["role"] in {"pack", "pack-manifest"}]
+        missing = {row["sha256"] for row in mb.blobs_missing(agent_req_id, model_blobs)}
+        manifest_sha = model_pack["pack_manifest_sha256"]
+        if not missing:
+            return self.deliveries.record_cached_model_readiness(
+                request_id, pack_manifest_sha256=manifest_sha, shard_count=len(model_pack["members"]),
+            )
+
+        paths = {**(model_pack.get("_local_paths") or {}), **(local_shard_paths or {}), manifest_sha: str(manifest_path)}
+        disk_free = (self.probe_target(target_id).get("capabilities") or {}).get("disk_free_bytes")
+
+        def transfer_missing(_rid, members, local_paths):
+            manifest = next(row for row in model_blobs if row["role"] == "pack-manifest")
+            manifest_bytes = mb.blob_upload(agent_req_id, manifest, manifest_path) if manifest_sha in missing else 0
+            result = self.transfer_model_pack_blobs(target_id, agent_req_id, members, local_paths)
+            if remaining := mb.blobs_missing(agent_req_id, model_blobs):
+                raise StageError("model_readiness", "target_release_blobs_missing", "Target is missing model blobs",
+                                 details={"missing": remaining})
+            return {**result, "transferred_bytes": result["transferred_bytes"] + manifest_bytes}
+
+        # Space checks apply to the missing bytes. Cache hits need no additional pack space.
+        missing_bytes = sum(row["size"] for row in model_blobs if row["sha256"] in missing)
+        return self.deliveries.ensure_model_readiness(
+            request_id,
+            model_pack=dict(model_pack, total_bytes=missing_bytes, _local_paths=paths),
+            target_capabilities={"disk_free_bytes": disk_free},
+            transfer_fn=transfer_missing,
+        )
+
     def dispatch_v2_delivery(self, request_id: str) -> dict:
         """Publish the assembled v2 execution package to the bound Lab Agent mailbox."""
         rec = self.deliveries.get(request_id)
@@ -2292,27 +2586,45 @@ class NSparkLabManager:
             )
         mb = self._mailbox(target_id, "factory")
         thread = mb.thread(agent_req_id)
-        if not request_published(thread):
+        published = request_published(thread)
+        if not published:
+            if rec["stages"]["image_assembly"]["status"] != "completed":
+                raise StageError("runtime_evaluation", "assembly_required_before_dispatch",
+                                 f"Request {request_id} must complete OCI assembly before dispatching to Lab Agent")
+            if not asm.get("runtime_base"):
+                raise StageError("runtime_evaluation", "runtime_base_required_before_dispatch",
+                                 f"Request {request_id} was assembled without a verified runtime base")
+            if rec["stages"]["model_readiness"]["status"] != "completed":
+                raise StageError("model_readiness", "model_readiness_required_before_dispatch",
+                                 f"Request {request_id} must verify its model pack before dispatching to Lab Agent")
             exec_pkg = mb.package(agent_req_id)
-            mb.post(
-                agent_req_id,
-                "factory",
-                "request",
-                {
-                    "package_id": exec_pkg["package_id"],
-                    "v2_request_id": request_id,
-                    "v2_package_id": rec["package_id"],
-                    "engine_id": rec["engine_id"],
-                    "release_digest": asm["release_digest"],
-                    "lab_profile": rec["target_profile"],
-                },
-            )
+            release_blobs = self._v2_execution_blobs(rec, exec_pkg)
+            if missing := mb.blobs_missing(agent_req_id, release_blobs):
+                raise StageError("model_readiness", "target_release_blobs_missing", "Target is missing release blobs",
+                                 details={"missing": missing})
+            message = {
+                "package_id": exec_pkg["package_id"],
+                "v2_request_id": request_id,
+                "v2_package_id": rec["package_id"],
+                "engine_id": rec["engine_id"],
+                "release_digest": asm["release_digest"],
+                "lab_profile": rec["target_profile"],
+            }
+            try:
+                mb.post(agent_req_id, "factory", "request", message)
+            except MailboxError:
+                # Another send may have won the race, or the response may have been lost.
+                posted = mb.latest(agent_req_id, "request")
+                if not posted or posted.get("body") != message:
+                    raise
         with self._lock:
-            if agent_req_id in self.req_custody:
-                self.req_custody[agent_req_id]["published"] = True
-                self.req_custody[agent_req_id]["updated_at"] = utc_now()
+            custody = self.req_custody.get(agent_req_id)
+            if custody is not None and not custody.get("published"):
+                custody["published"] = True
+                custody["updated_at"] = utc_now()
                 self._save_state()
-        self.deliveries.record_runtime_dispatch(request_id, target_id=target_id, mailbox_request_id=agent_req_id)
+        if not published or rec["stages"]["runtime_evaluation"]["status"] == "pending":
+            self.deliveries.record_runtime_dispatch(request_id, target_id=target_id, mailbox_request_id=agent_req_id)
         return {
             "request_id": request_id,
             "agent_request_id": agent_req_id,
@@ -2368,6 +2680,10 @@ class NSparkLabManager:
                     "contract_id": rec["contract"]["id"],
                     "constraints": {"contract_sha256": rec["contract"]["sha256"]},
                 })
+            discord_receipt = self.discord_outbox.register(
+                task_id, agent_req_id, authorized=True, target_id=target_id,
+                factory_run_id=rec.get("run_id"), run_id=request_id,
+            )
             pkg_art_id = f"lab-package:{exec_pkg['package_id']}"
             store.put_artifact(task_id, pkg_art_id, (canonical(exec_pkg) + "\n").encode("utf-8"), "application/json", None)
             report_art_id = f"{agent_req_id}:report.json"
@@ -2408,6 +2724,8 @@ class NSparkLabManager:
             summary=str(body.get("summary") or f"verdict={verdict}"),
             problems=problems,
         )
+        discord_receipt = dict(discord_receipt, report_sha256=report_sha256)
+        self.discord_outbox.wake()
         return {
             "request_id": request_id,
             "agent_request_id": agent_req_id,
@@ -2420,6 +2738,7 @@ class NSparkLabManager:
             "report_sha256": report_sha256,
             "indexed_measurements": indexed_rows,
             "runtime_receipt": runtime_receipt,
+            "discord_notification": discord_receipt,
             "delivery": self.deliveries.get(request_id),
         }
 
@@ -2913,6 +3232,7 @@ def make_handler(manager: NSparkLabManager):
                             "enabled_targets": manager.enabled_target_ids(),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     else:
                         self._send_json(200, {
@@ -2923,6 +3243,7 @@ def make_handler(manager: NSparkLabManager):
                             "total_targets": len(manager.targets_cfg),
                             "targets_readiness": readiness_map,
                             "all_targets_ready": all_ready,
+                            "discord_notifications": manager.discord.status_summary(),
                         })
                     return
 
@@ -2988,6 +3309,21 @@ def make_handler(manager: NSparkLabManager):
                     if path == "/v1/runs":
                         self._send_json(200, {"runs": manager.list_runs()})
                         return
+                    if path == "/v1/experiments":
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        inc = (qs.get("include_completed", ["false"])[-1] or "").lower() in ("1", "true", "yes")
+                        role = manager.auth_role(self.headers.get("Authorization", ""))
+                        self._send_json(200, manager.list_experiments(
+                            include_completed=inc,
+                            include_deliveries=(role == "factory"),
+                        ))
+                        return
+                    if path == "/v1/diagnostics":
+                        self._send_json(200, {
+                            "schema": "lab-loop.diagnostics/1",
+                            "optional_diagnostics": manager.list_optional_diagnostics(),
+                        })
+                        return
                     if path == "/v1/retries":
                         orig = urllib.parse.parse_qs(parsed.query).get("original_request_id", [None])[-1]
                         self._send_json(200, {"retries": manager.list_retries(original_request_id=orig)})
@@ -2999,7 +3335,7 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 if method == "POST":
-                    if path in ("/v1/deliveries/source", "/v1/packages/v2") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
+                    if path in ("/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
                         role = manager.auth_role(self.headers.get("Authorization", ""))
                         if role != "factory":
                             self._send_json(

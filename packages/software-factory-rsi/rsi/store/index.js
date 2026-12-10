@@ -4,6 +4,14 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { canonicalJSON, digest, validateRecord, validateReference, deepFreeze } from '../records/index.js';
 import { ensure, RSIError } from '../core/errors.js';
+// Shared by the controller and read-only journal projections.
+export function resolveRecord(db,artifacts,ref) {
+  validateReference(ref); const row=db.prepare('SELECT sha256 FROM records WHERE id=?').get(ref.id);
+  ensure(row && row.sha256 === ref.sha256,'FORGED_REFERENCE','Reference not bound in immutable store',{ref});
+  let bytes; try { bytes=readFileSync(join(artifacts,ref.sha256+'.json'),'utf8'); } catch { throw new RSIError('MISSING_ARTIFACT','Artifact unavailable',{ref}); }
+  ensure(digest(bytes)===ref.sha256,'FORGED_REFERENCE','Artifact bytes do not match hash');
+  const record=validateRecord(JSON.parse(bytes)); ensure(record.id===ref.id,'FORGED_REFERENCE','Artifact id mismatch'); return deepFreeze(record);
+}
 export class Store {
   constructor(directory,{readOnly=false}={}) {
     this.directory = directory; this.artifacts = join(directory,'artifacts');
@@ -49,11 +57,7 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO records(id,sha256) VALUES(?,?)').run(ref.id,sha256); return deepFreeze(ref);
   }
   resolve(ref) {
-    validateReference(ref); const row=this.db.prepare('SELECT sha256 FROM records WHERE id=?').get(ref.id);
-    ensure(row && row.sha256 === ref.sha256,'FORGED_REFERENCE','Reference not bound in immutable store',{ref});
-    let bytes; try { bytes=readFileSync(join(this.artifacts,ref.sha256+'.json'),'utf8'); } catch { throw new RSIError('MISSING_ARTIFACT','Artifact unavailable',{ref}); }
-    ensure(digest(bytes)===ref.sha256,'FORGED_REFERENCE','Artifact bytes do not match hash');
-    const record=validateRecord(JSON.parse(bytes)); ensure(record.id===ref.id,'FORGED_REFERENCE','Artifact id mismatch'); return deepFreeze(record);
+    return resolveRecord(this.db,this.artifacts,ref);
   }
   appendEvent(type,payload,{id=randomUUID()}={}) {
     // Bind standalone appends to the current chain head under the same writer lock.

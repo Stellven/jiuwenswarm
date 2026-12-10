@@ -43,17 +43,46 @@ function journalEvidence(journal, currentRunId) {
   return entries;
 }
 
-function search(request, python, corpusPath) {
+function search(request, python, corpusPath, timeout) {
   const args = ['-I', '-B', '-X', 'utf8', script];
   if (corpusPath) args.push('--corpus', corpusPath);
   return new Promise((resolve, reject) => {
-    const child = execFile(python, args, { windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+    const child = execFile(python, args, { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
       if (err) return reject(err);
       try { resolve(JSON.parse(stdout)); } catch (error) { reject(error); }
     });
     child.stdin.on('error', reject);
     child.stdin.end(JSON.stringify(request));
   });
+}
+
+// The automatic diagnosis already carries the controller's target-scoped memory.
+// Only search the public reference index here. Keep the report and local history separate.
+export async function lookupSymptom({symptom, metrics, context}, {
+  corpusPath=process.env.RSI_CORPUS_PATH, python=process.platform==='win32'?'python':'python3'
+}={}) {
+  const terms = text => (text.toLowerCase().match(/[\p{L}][\p{L}\p{N}]*/gu)??[])
+    .filter(term=>term.length>1 && term.length<=40 && !units.has(term));
+  const focus=[...new Set(terms(symptom))].slice(0,18).join(' ');
+  const query=[...new Set([...terms(focus),...terms(metrics),...terms(context)])].slice(0,36).join(' ');
+  const packet={query,focus,index:corpusPath?'configured SQLite index':'bundled manifests',status:'no_matches',findings:[]};
+  if (!query) return packet;
+  try {
+    const {corpus}=await search({query,target_terms:focus||query,memory:[]},python,corpusPath,5000);
+    for (const row of corpus) {
+      const {url,revision,sha256}=row.source;
+      packet.findings.push({id:row.id,title:row.title,finding:row.finding,
+        model:row.model,hardware:row.hardware,nodes:row.nodes,engine:row.engine,engine_revision:row.engine_revision,
+        quantization:row.quantization,workload:row.workload,
+        measurements:row.measurements.slice(0,4),measurement_count:row.measurements.length,
+        limitations:row.limitations,source:{url,revision,sha256,locator:row.locator}});
+    }
+    if (packet.findings.length) packet.status='matched';
+  } catch {
+    packet.status='unavailable';
+    packet.findings=[];
+  }
+  return packet;
 }
 
 /** Select a result from an adapter-verified report and cite it alongside the ranked prior evidence. */

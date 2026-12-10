@@ -71,6 +71,109 @@ def bundle(lab):
     return handle, root
 
 
+def test_scored_capsule_arms_follow_native_queue_execution(lab, tmp_path, worker):
+    """Real release sealing, queue, worker, ingestion and trace with fixture Docker/engine output."""
+    import runpy
+    import yaml
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory.lab_agent import LabAgent, QueueAdapter
+    from jiuwenswarm.factory.lab_mailbox import Mailbox
+    from jiuwenswarm.factory.lab_manager import LabManager
+
+    manager, build, _ = lab
+    store = manager.store
+    fixture = contract.load('fixture-v1')
+    fixture['arms'] = [dict(id='A', role='baseline'), dict(id='B', role='candidate')]
+    fixture['measurement'] = dict(metrics=dict(decode_ms_per_token=dict(unit='ms/token', better='lower')))
+    contract.atomic_json(fixture.path, fixture)
+    # Model the fixed launcher's recorded image and actual argv on the disposable fixture.
+    image_b = 'sha256:' + 'b' * 64
+    docker = Path(os.environ['FACTORY_DOCKER'])
+    docker.write_text('#!' + sys.executable + '\nimport sys,json\n'
+                      'tags={"fixture:engine": "sha256:"+"a"*64,"fixture:B": "sha256:"+"b"*64}\n'
+                      'if sys.argv[1:3]==["image","inspect"]: print(json.dumps([dict(Id=tags.get(sys.argv[3],sys.argv[3]), '
+                      'Architecture="arm64", Config=dict(Labels={"campaign.target.profile":"jetson-orin"}))]))\n')
+    with Path(os.environ['FACTORY_OM_RUN']).open('a') as fake:
+        fake.write('import json\np=root/"result.json"\nr=json.loads(p.read_text())\n'
+                   'r.update(image=sys.argv[2], argv=sys.argv[4:])\np.write_text(json.dumps(r))\n'
+                   'if sys.argv[2].endswith("b"*64):\n'
+                   ' p=root/"stderr.txt"\n p.write_text(p.read_text().replace("747.88 ms", "600.00 ms"))\n')
+    host = Host(store.home / 'ccstore')
+    declaration = dict(cc='2', id='example.queue-engine', capabilities={
+        'infer': dict(does='Run the contracted engine', takes={}, gives={})})
+    tool, args = fixture['workload']['tool'], fixture['workload']['argv']
+    subjects, releases = {}, {}
+    for arm, version, image in [('A', '1.0.0', IMAGE), ('B', '1.0.1', image_b)]:
+        bundle_dir = tmp_path / arm
+        bundle_dir.mkdir()
+        def seal(command):
+            declaration.update(version=version, bindings=dict(default=dict(kind='image', image=image, command=command)))
+            (bundle_dir / 'cc.yaml').write_text(yaml.safe_dump(declaration))
+            return host.seal(bundle_dir)
+        if arm == 'A':
+            wrong = dict(release=seal([tool, *args]), operation='infer')
+            with pytest.raises(ValueError, match='command differs'):
+                manager.submit_run('t', admit(lab)['admission_id'], 'fixture-v1', {}, 'wrong-command',
+                                   node_id='consumer', capsule=wrong)
+        else:
+            build = store.create_attempt('t', dict(kind='build', idem_key='second', fingerprint='b', request={}))
+            build_id = build['attempt_id']
+            store.put_artifact('t', build_id + ':receipt', json.dumps(dict(image_id=image)).encode(), 'application/json', build_id)
+            store.transition_attempt('t', build_id, 'running')
+            store.transition_attempt('t', build_id, 'succeeded')
+        releases[arm] = seal(['/app/' + tool, *args])
+        subjects[arm] = dict(kind='container_image', build_attempt_id=build['attempt_id'],
+                             identity=dict(id=image, tag='fixture:engine' if arm=='A' else 'fixture:B',
+                                           capsule_execution=dict(release=releases[arm], operation='infer')))
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    lab_manager = LabManager(store, mailbox, route='mailbox')
+    agent = LabAgent(mailbox, 'fixture-lab', 'operator')
+    pack = tmp_path / 'model.gguf'
+    release = lab_manager.release('t', contract_id='fixture-v1', pack_files=[str(pack)], shard_parts=False)['release_digest']
+    task = dict(schema='factory.lab-task/1', lab_task_id='engine-comparison', purpose='Measure both engine releases',
+                contract=dict(id='fixture-v1'), arms={arm: dict(subject=arm) for arm in subjects}, subjects=subjects,
+                tests=[dict(id='decode', arms=['A', 'B'], measure=['decode_ms_per_token'])])
+    pid = lab_manager.compose('t', task, node_id='consumer', release=release)['package_id']
+    rid = lab_manager.send('t', pid, 'paired')['request_id']
+    pkg = mailbox.package(rid)
+    queue = QueueAdapter(store.home, tmp_path / 'queue-state')
+    queue.step(agent, rid, pkg, mailbox.thread(rid))
+    queue.step(agent, rid, pkg, mailbox.thread(rid))
+    submitted = queue._state(rid)[1]['submitted']
+    worker()
+    for item in submitted:
+        assert until(manager.jobs, item['attempt_id'])['state'] == 'succeeded'
+    # Manager creates a fresh LabAgent for each poll, including after a restart.
+    queue.step(LabAgent(mailbox, 'fixture-lab', 'operator'), rid, pkg, mailbox.thread(rid))
+    assert lab_manager.report('t', rid)['valid']
+    reader = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                'packages/software-factory-rsi/integrations/m2/trace.py'))
+    run = reader['factory_run_id'](str(store.home), 't')
+    record, = reader['trace_run'](store.home, run, str(store.home), True)['requests']
+    cells = record['report']['results']
+    assert [cell['value'] for cell in cells] == [747.88, 600.0]
+    if shutil.which('node'):
+        operation = Path(__file__).resolve().parents[2] / 'packages/software-factory-rsi/operations/report-comparison.mjs'
+        comparison = subprocess.run(['node', '--input-type=module', '-e',
+            'import {compareSealedArms} from ' + json.dumps(operation.as_uri()) + ';'
+            'let input="";for await(const chunk of process.stdin) input+=chunk;'
+            'console.log(JSON.stringify(compareSealedArms(JSON.parse(input))));'],
+            input=json.dumps(record), text=True, capture_output=True, check=True)
+        pair, = json.loads(comparison.stdout)['comparisons']
+        assert pair['effect'] == 'improved'
+        assert [pair[role]['capsule_execution']['release'] for role in ('baseline', 'candidate')] == list(releases.values())
+    proofs = [cell['capsule_execution'] for cell in cells]
+    assert [pin['release'] for pin in proofs] == list(releases.values())
+    assert all(pin['node_id'] == 'consumer' and pin['worker_result']['verification'] == 'sha256' for pin in proofs)
+    assert proofs[0]['attempt_id'] != proofs[1]['attempt_id'] and proofs[0]['execution_sha256'] != proofs[1]['execution_sha256']
+    # A different reported value cannot borrow the successful native measurement.
+    cells[1].pop('capsule_execution')
+    cells[1]['value'] = 0.1
+    trace = reader['Trace'](store._db, store.home, 't', True)
+    trace.queue_capsule_cell(record, 'consumer', 'decode', 'B', submitted[1]['attempt_id'])
+    assert 'capsule_execution' not in cells[1]
+
+
 def test_admit_bad_digest(lab):
     manager, build, path = lab
     data=json.loads(path.read_text()); data[0]['Id']='sha256:'+'b'*64; path.write_text(json.dumps(data))

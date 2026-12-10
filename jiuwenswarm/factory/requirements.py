@@ -1276,10 +1276,97 @@ _UNRESOLVED_STATES = frozenset({
     'clarification', 'clarification_required', 'needs_clarification',
     'unresolved', 'ambiguous', 'blocked', 'rejected', 'conflict', 'mismatch',
 })
-_GROUNDING_ABOUT_TOKENS = frozenset({
+_GROUNDING_PATH_RE = re.compile(
+    r'^(?:'
+    r'subject\.(?:model|machine|engine)(?:\.[a-z0-9_]+)*|'
+    r'provenance\.parent(?:\.[a-z0-9_]+)*|'
+    r'parent(?:\.[a-z0-9_]+)*|'
+    r'model\.(?:name|id|pack|pack_id|checkpoint|quant|quantization|recipe|files|shards)|'
+    r'machine\.(?:name|physical_target|host|node|site|location|hardware|profile)|'
+    r'engine\.(?:name|revision|repository|source)'
+    r')$',
+    re.IGNORECASE,
+)
+_BARE_GROUNDING_KEYS = frozenset({
+    'model', 'model_id', 'model_name', 'checkpoint', 'pack', 'pack_id',
+    'quant', 'quantization', 'recipe', 'physical_target', 'target_machine',
+    'target_hardware', 'target_profile', 'machine', 'host', 'engine_revision',
+    'revision', 'parent', 'parent_commit', 'parent_source',
+})
+_GROUNDING_NOUN_TOKENS = frozenset({
     'model', 'checkpoint', 'pack', 'quant', 'quantization', 'recipe',
     'machine', 'target', 'physical_target', 'spark', 'host', 'revision', 'parent',
 })
+_GROUNDING_BINDING_QUALIFIERS = frozenset({
+    'binding', 'bindings', 'selection', 'identity', 'pin', 'pinned', 'grounding',
+    'choice', 'variant', 'shard', 'shards', 'digest', 'digests', 'commit',
+    'revision', 'checkpoint', 'pack', 'quant', 'quantization', 'recipe',
+    'physical_target', 'machine', 'hardware', 'profile', 'host', 'node', 'site',
+})
+_DEFERRED_EXEC_TOKENS = frozenset({
+    'build', 'builds', 'building', 'evaluation', 'eval', 'measure', 'measurement',
+    'measurements', 'benchmark', 'benchmarking', 'streaming', 'interface',
+    'workload', 'schedule', 'scheduling', 'verdict', 'verdicts', 'threshold',
+    'repeat', 'repeats', 'timeout', 'packaging', 'container', 'service',
+    'metric', 'metrics', 'telemetry', 'report', 'reporting', 'smoke', 'soak',
+    'policy', 'opt', 'switch', 'flag', 'budget', 'arbitration', 'eviction',
+    'cap', 'quality', 'context', 'decode', 'ttft', 'latency', 'memory',
+    'throughput', 'transformations', 'allowed_transformations',
+})
+
+
+def _is_grounding_about_ref(raw_ref: str) -> bool:
+    """True iff an ``open.undecided`` ``about``/``field`` entry names an unresolved model/pack/target/revision binding.
+
+    Deferred execution items such as ``target build``, ``Spark evaluation``, or ``interface.streaming``
+    are explicitly excluded so source-only handoffs with pinned subjects are not falsely refused (#146).
+    """
+    cleaned = str(raw_ref or '').strip().lower()
+    if not cleaned:
+        return False
+    if _GROUNDING_PATH_RE.fullmatch(cleaned):
+        return True
+    if cleaned in _BARE_GROUNDING_KEYS:
+        return True
+    # Dotted non-subject paths (e.g. interface.streaming, contract.allowed_transformations) are not subject grounding.
+    if '.' in cleaned and ' ' not in cleaned:
+        return False
+    tokens = set(re.findall(r'[a-z0-9_]+', cleaned))
+    if not tokens or (tokens & _DEFERRED_EXEC_TOKENS):
+        return False
+    nouns = tokens & _GROUNDING_NOUN_TOKENS
+    if not nouns:
+        return False
+    # Require a binding/identity qualifier (or >=2 distinct grounding nouns like "model pack" / "physical spark host")
+    qualifiers = tokens & _GROUNDING_BINDING_QUALIFIERS
+    return bool(qualifiers - nouns) or len(nouns) >= 2
+
+
+def _undecided_grounding_refs(item: dict) -> list[str]:
+    """Return matching grounding references inside one ``open.undecided`` entry, or [] when non-grounding/resolved."""
+    if not isinstance(item, dict):
+        return []
+    status = str(item.get('status') or '').strip().lower()
+    if status in {'resolved', 'decided', 'closed', 'waived'}:
+        return []
+    refs: list[str] = []
+    field_val = item.get('field')
+    if isinstance(field_val, str) and field_val.strip():
+        refs.append(field_val.strip())
+    about = item.get('about')
+    if isinstance(about, list):
+        refs.extend(str(x).strip() for x in about if str(x).strip())
+    elif isinstance(about, str) and about.strip():
+        refs.append(about.strip())
+    if refs:
+        return [r for r in refs if _is_grounding_about_ref(r)]
+    # Fallback to id only when neither about nor field is supplied
+    uid = str(item.get('id') or '').strip()
+    if uid:
+        uid_norm = re.sub(r'^u[-_]', '', uid, flags=re.IGNORECASE).replace('-', ' ')
+        if _is_grounding_about_ref(uid_norm):
+            return [uid]
+    return []
 _MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('mimo', re.compile(r'\bmimo(?:[-_\s]v?\d+(?:\.\d+)?)?\b', re.IGNORECASE)),
     ('muse', re.compile(r'\bmuse(?:[-_\s]spark)?\b', re.IGNORECASE)),
@@ -1410,16 +1497,14 @@ def grounding_problems(
     op = open_info(document)
     for item in op['undecided']:
         uid = str(item.get('id') or 'undecided')
-        about = item.get('about')
-        about_items = [str(x).lower() for x in about] if isinstance(about, list) else ([str(about).lower()] if about else [])
-        about_blob = ' '.join([uid.lower(), *about_items, str(item.get('field') or '').lower()])
-        if any(re.search(rf'\b{re.escape(tok)}\b', about_blob) for tok in _GROUNDING_ABOUT_TOKENS):
+        matched_refs = _undecided_grounding_refs(item)
+        if matched_refs:
             _refuse(
                 'unresolved_grounding_binding',
                 f'open.undecided.{uid}',
                 'resolved model/pack/target/revision binding',
-                about_items or uid,
-                f'Unresolved grounding decision {uid!r} ({about_items or uid}) blocks Planner admission until resolved.',
+                matched_refs,
+                f'Unresolved grounding decision {uid!r} ({matched_refs}) blocks Planner admission until resolved.',
             )
 
     subject = document.get('subject') if isinstance(document.get('subject'), dict) else {}
