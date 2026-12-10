@@ -668,6 +668,9 @@ class Host:
             require(not errors, 'INVALID_OUTPUT' if output else 'INVALID_INPUT', errors[0].message if errors else '')
         return value
 
+    def consumer_scope(self, release):
+        return None
+
     def status(self, key):
         with self.db() as db:
             row = db.execute('SELECT receipt FROM calls WHERE key=?', (key,)).fetchone()
@@ -721,6 +724,9 @@ class Host:
         verification = {'checks': checks, 'required': require_checks}
         if checks:
             request['verification'] = verification
+        scope = self.consumer_scope(release)
+        if scope:
+            request['consumer_scope'] = scope
         try:
             fingerprint = sha(encoded(request))
         except (TypeError, ValueError) as e:
@@ -731,12 +737,20 @@ class Host:
                    'effects': {'declared': [], 'granted': sorted(set(grants)), 'observed': [], 'assurance': 'trusted_local',
                                'enforced': ['selected_capability', 'grant_admission', 'artifact_integrity', 'workspace_lease'],
                                'observation_limits': ['No OS-wide effect monitoring in trusted-local mode', 'Dependency directories/caches excluded from file snapshots; host-interpreter package versions recorded; child runtimes need their own evidence', 'Workspace Git HEAD/index and ordinary file modes recorded; no implied publication authorization']}, 'diagnostics': []}
+        if scope:
+            receipt['consumer_scope'] = scope
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             existing = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (key,)).fetchone()
             if existing:
-                require(existing[0] == fingerprint, 'KEY_CONFLICT', 'Same key cannot change the bound request')
-                return json.loads(existing[1])
+                previous = json.loads(existing[1])
+                matches = existing[0] == fingerprint
+                if not matches and scope and 'consumer_scope' not in previous:
+                    # Older callers bound all request fields except the consumer scope.
+                    unscoped = {k: v for k, v in request.items() if k != 'consumer_scope'}
+                    matches = existing[0] == sha(encoded(unscoped))
+                require(matches, 'KEY_CONFLICT', 'Same key cannot change the bound request')
+                return previous
             db.execute('INSERT INTO calls VALUES (?,?,?)', (key, fingerprint, json.dumps(receipt)))
         workspace_before = {}
         dispatched = False

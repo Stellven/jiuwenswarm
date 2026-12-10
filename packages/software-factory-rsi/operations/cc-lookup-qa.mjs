@@ -1,5 +1,7 @@
 import {createRecord,digest} from '../rsi/records/index.js';
 
+import {forFinding,lookupProgress} from './repair-cases.mjs';
+
 const work=new WeakMap();
 const observed=new WeakMap();
 const probeInterval=60000;
@@ -23,6 +25,7 @@ function record(c,kind,content,refs=[]) {
 function progress(c,task,status,message,extra={}) {
   const data={factory_id:c.factoryId,key:task.key,run_id:task.run_id,ref:task.ref,status,message,at:new Date(c.now()).toISOString(),...extra};
   c.store.appendEvent('rsi_cc_lookup_state',data);
+  lookupProgress(c,task,status,message,extra);
   const previous=last(c,'orchestration_cc_lookup',task.key);
   if (previous?.status!==status || previous?.message!==message || previous?.inventory_sha256!==extra.inventory_sha256)
     c.store.appendEvent('orchestration_cc_lookup',data);
@@ -30,6 +33,7 @@ function progress(c,task,status,message,extra={}) {
 
 export function notifyCCLookup(c,run_id,ref,intent) {
   const task={factory_id:c.factoryId,key:ref.sha256,run_id,ref,route_pin:intent.route_pin};
+  if (forFinding(c,ref)?.next==='stopped') return;
   const id='cc-lookup-request/'+task.key;
   if (event(c,id)) return;
   c.store.appendEvent('rsi_cc_lookup_requested',task,{id});
@@ -235,6 +239,7 @@ async function processOne(c,routes,services) {
   const rows=c.store.db.prepare("SELECT payload FROM events WHERE type='rsi_cc_lookup_requested' AND json_extract(payload,'$.factory_id')=? ORDER BY seq").all(c.factoryId);
   for (const row of rows) {
     const task=JSON.parse(row.payload);
+    if (forFinding(c,task.ref)?.next==='stopped') continue;
     const prior=last(c,'rsi_cc_lookup_state',task.key);
     if (prior?.status==='resolved' || prior?.next_at>c.now() || (observed.get(c)?.get(task.key)??0)>c.now()) continue;
     const route=routes.find(r=>r.run_id===task.run_id && digest(r)===task.route_pin);

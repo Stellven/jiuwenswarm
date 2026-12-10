@@ -44,6 +44,21 @@ class HostTests(unittest.TestCase):
         with self.assertRaises(CCError):
             self.host.call(release, 'echo', {'value': 2}, key='repeat')
 
+    def test_consumer_scope_preserves_existing_unscoped_key_without_attestation(self):
+        release = self.seal()
+        old = self.host.call(release, 'echo', {'value': 1}, key='old-key')
+        self.assertNotIn('consumer_scope', old)
+        with patch.object(self.host, 'consumer_scope', return_value={'node_id': 'node-A'}):
+            self.assertEqual(self.host.call(release, 'echo', {'value': 1}, key='old-key'), old)
+            with self.assertRaisesRegex(CCError, 'Same key'):
+                self.host.call(release, 'echo', {'value': 2}, key='old-key')
+            scoped = self.host.call(release, 'echo', {'value': 1}, key='new-key')
+            self.assertEqual(scoped['consumer_scope'], {'node_id': 'node-A'})
+        with patch.object(self.host, 'consumer_scope', return_value={'node_id': 'node-B'}):
+            with self.assertRaisesRegex(CCError, 'Same key'):
+                self.host.call(release, 'echo', {'value': 1}, key='new-key')
+        self.assertEqual(self.host.status('old-key'), old)
+
     def test_configured_python_preserves_venv_and_explicit_override(self):
         import venv
         environment = self.root / 'venv'
