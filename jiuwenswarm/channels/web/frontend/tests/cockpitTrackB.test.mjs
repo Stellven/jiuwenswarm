@@ -121,6 +121,9 @@ test('Track B nav badge and artifact payload mapping work cleanly offline and on
   assert.ok(exec.e2eTtftReductionPct > 95);
   assert.ok(exec.wallReductionPct > 50);
   assert.ok(exec.memoryHeadroomPct > 80);
+  assert.ok(exec.baselineEffectiveTps > 10 && exec.currentEffectiveTps > exec.baselineEffectiveTps);
+  assert.ok(exec.effectiveTpsGainPct > 100);
+  assert.ok(exec.decodeJitterPct >= 0 && exec.decodeJitterPct < 5);
   assert.equal(exec.decodeMaxTps, 38.0);
   assert.equal(exec.currentWinsCount, 4);
 });
