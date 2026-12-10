@@ -1,0 +1,43 @@
+# SOL-001 — Optional SOL-ExecBench in M2 Lab
+
+## Identity
+Revision 1, 2026-12-10. Parent: [TASKS](../TASKS.md). Executor: Codex and delegated
+runner/integration/environment collaborators. User requested a GitHub branch,
+implementation, real tiny GPU evaluation and actual Discord delivery.
+Base: M2 `0f66958132a4cdc63dd1787fb0bfbbe273e696e6`; branch `M2-SOL-Bench`.
+Scope is the bounded Lab journey; no master-PRD changes or unrelated deployment.
+Affected code: `deploy/lab_agent/sol_execbench.py`, `lab_loop_manager.py`,
+`spark_command_adapter.py`, focused tests, live qualification utility and docs.
+
+## Spec Kit registry
+One feature directory: `docs/code/Missions/M2-SOL-BENCH/SOL-001/`.
+[spec.md](spec.md) owns acceptance, [plan.md](plan.md) design/procedures,
+[tasks.md](tasks.md) progress, `evidence/` actual retained runs.
+
+## Dependencies
+Existing Factory contract/package/report and authenticated HTTP mailbox are
+consumed unchanged. Runtime requires a host-enabled pinned SOL evaluator,
+compatible CUDA GPU, idle physical measurement slot, and Discord configuration.
+Missing GPU/Discord does not block independent implementation or unit checks.
+
+## Interface SOL-IF-001@r1
+Provider/consumer: SOL-001 Manager → SOL-001 Agent runner → existing report collector.
+Input: optional `sol_execbench` JSON containing bounded inline official definition,
+workloads and submitted solution source content. No caller-supplied executable,
+host file path or shell command. Normalize/validate and seal under contract
+extension `factory.sol-execbench`; canonical input digest binds received results.
+Host controls interpreter and opt-in. At most two workloads and bounded timeout.
+Output: independent per-workload correctness and latency (ms), input digest,
+evaluator/environment identity and raw official traces as SHA-addressed attachments.
+GB10 measurements carry no official B200 SOL score or engine-speedup claim.
+States: completed only for valid complete official results; failure/unavailability
+is retained explicitly and cannot satisfy a requested correctness check.
+Timeout/cancellation must stop child processes. Existing request IDs, retries,
+report custody and notification deduplication are retained. No request installs
+dependencies or modifies the host runtime. Existing requests without SOL unchanged.
+Source validation and runner in `deploy/lab_agent/sol_execbench.py` implement this IF.
+Verification: V01 runner, V02 package/report boundary, V03 live journey.
+
+## Changes and unresolved decisions
+Initial feature authorized by user 2026-12-10. Exact available GPU dependencies and
+Discord destination are discovered during preparation; conclusions go in tasks.md.

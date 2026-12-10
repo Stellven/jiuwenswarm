@@ -1,0 +1,29 @@
+# M2-SOL-BENCH task register
+
+## Identity and source baselines
+Revision 1, 2026-12-10. Coordinator/executor: Codex at Pengyu's request.
+Source: user request in this chat to branch from M2, add a very small real
+SOL-ExecBench evaluation to the Manager/Agent path, and verify a Discord report.
+This bounded feature does not change the master PRD or claim whole-M2 acceptance.
+Architecture: `docs/architecture/factory/INTEGRATION.md`, “Lab manager → lab agent → back”,
+at M2 `0f66958132a4cdc63dd1787fb0bfbbe273e696e6`, SHA256 `e86154e65871774e7eda7b935121e30932ec74047b7816511012652b2de321c6`.
+Branch: `M2-SOL-Bench`. Candidate/evidence: [native tasks](SOL-001/tasks.md).
+
+## Task register and source coverage
+| Task | Scope/source allocation | Executor | Dependencies | Native directory |
+| --- | --- | --- | --- | --- |
+| [SOL-001](SOL-001/TASK.md) | Entire requested feature and its integrated live journey; AC-001–004 | Codex | Existing M2 package/report/mailbox/Discord interfaces; GPU runtime | SOL-001/ |
+
+## Interface index
+SOL-IF-001@r1 is owned by [SOL-001](SOL-001/TASK.md#interface-sol-if-001r1).
+It connects Manager input, sealed package, and the optional Agent runner.
+
+## System verification entry
+The same bounded task owns runner, connected-boundary, and cross-host live
+verification. See [plan](SOL-001/plan.md) and [results](SOL-001/tasks.md).
+Excluded: full SOL leaderboard, engine optimization, full-model quality claims,
+production service replacement, and unrelated M2 subsystem qualification.
+
+## Open inputs
+GB10 compatibility and an available Discord destination are runtime prerequisites
+to be checked, not assumed successes. No other product-source changes.

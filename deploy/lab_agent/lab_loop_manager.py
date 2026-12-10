@@ -1692,7 +1692,7 @@ class NSparkLabManager:
             result["completed_experiments"] = completed_runs[:50]
         return result
 
-    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
+    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict, sol_execbench=None) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
         stream_enabled = bool(lab_loop_ext.get("stream", False))
@@ -1757,6 +1757,9 @@ class NSparkLabManager:
             "execution": {"by": "lab_agent"},
             "extensions": {"factory.lab-loop": lab_loop_ext},
         }
+        if sol_execbench is not None:
+            from deploy.lab_agent.sol_lab import add_contract_tests
+            add_contract_tests(contract_doc, sol_execbench)
         cpath = self.contracts_dir / f"{contract_id}.json"
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
@@ -1783,6 +1786,9 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
+        if "sol_execbench" in payload:
+            from deploy.lab_agent.sol_lab import normalize_submission
+            payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
         diagnostic_tests = self._normalize_diagnostic_tests(payload)
         default_purpose = "diagnostic_profiling" if diagnostic_tests else "fast_screening"
         purpose = payload.get("purpose", default_purpose)
@@ -1876,7 +1882,7 @@ class NSparkLabManager:
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
-        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
+        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
         try:
             task = store.get_task(task_id)
         except NotFound:
@@ -1931,6 +1937,9 @@ class NSparkLabManager:
             lab_task_id=f"{task_id}-lab",
             purpose=f"{purpose}: {proposal_id}",
         )
+        if payload.get("sol_execbench") is not None:
+            from deploy.lab_agent.sol_lab import add_lab_tests
+            add_lab_tests(draft["lab_task"], payload["sol_execbench"])
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
         composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))
