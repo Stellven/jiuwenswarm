@@ -1,0 +1,165 @@
+"""Verify the standalone report against producer output and legacy wave evidence."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from jiuwenswarm.factory.engineering_report import render_engineering_report
+from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, export_sealed_wave_bundle, plan_dimensional_wave
+
+
+def write_json(directory, filename, value):
+    directory.mkdir(exist_ok=True, parents=True)
+    (directory / filename).write_text(json.dumps(value), encoding="utf-8")
+
+
+def render(tmp_path, *runs, **kwargs):
+    outputs = render_engineering_report(
+        runs, output_html=tmp_path / "out/report.html", output_md=tmp_path / "out/report.md", **kwargs,
+    )
+    return tuple(path.read_text(encoding="utf-8") for path in outputs)
+
+
+def test_mixed_wave_pipeline_and_pruning(tmp_path):
+    wave = tmp_path / "sealed"
+    shape = {"C": 2, "D": 2, "R": 1}
+    slots = (
+        SlotSpec("C_kernel", (), (SlotOption("stock"), SlotOption("fuse")), dimension="C"),
+        SlotSpec("D_pack", (), (SlotOption("stock"),
+                                SlotOption("Q2_K", prediction_inputs={"pack": {"id": "Q2_K"}})), dimension="D"),
+    )
+    export_sealed_wave_bundle(
+        wave, campaign_id="followup", target_profile="bluezone-sm89",
+        dimension_shape=shape, parent_winner=None, combos=plan_dimensional_wave(slots, dimension_shape=shape),
+        model_packs={"Q2_K": {"quant": "Q2_K", "active_weight_gb_per_token": [0.4, 0.45]}},
+    )
+    write_json(wave, "intent.json", {
+        "objective": "Measure fused decode", "parent_wave": "discovery",
+        "actors": [{"slot": "C_kernel", "cc": "backend.fuse@1.2.0", "allowed_files": ["src/kernel.cpp"]}],
+    })
+    write_json(wave, "planner_handoff.json", {"slots": ["C_kernel", "D_pack"], "disjointness_verified": True})
+    write_json(wave, "plan.json", {
+        "format": "factory.plan/1", "nodes": [
+            {"node_id": "inspect", "depends_on": []},
+            {"node_id": "deliver", "depends_on": ["inspect"]},
+        ],
+    })
+    write_json(wave, "verification.json", {"passed": True})
+    write_json(wave, "pruned-candidates.json", [
+        {"candidate_id": "incompatible", "missing_traits": ["R:graphs"],
+         "conflicting_traits": ["R:graphs_off"], "reason": "Gate precondition failed"},
+    ])
+    write_json(wave, "tactics_ledger.json", {"records": [
+        {"kind": "tactic_record", "values": {
+            "tactic_id": "ngram-cache M6", "outcome": "regressed",
+            "lesson": "−41% and parity failed", "matrix_options": {"R_spec": "ngram-cache"},
+        }},
+        {"tactic_id": "winning-tactic", "outcome": "winner"},
+    ]})
+    write_json(wave, "sealed-leaderboard.json", {"results": [
+        {"id": "stock", "quant": "Q4_K_M", "fresh_decode_mean": 300, "vram_peak_mib": 4900, "stage1_ok": True},
+        {"id": "Q2_K", "fresh_decode_mean": 325, "vram_peak_mib": 3100, "fresh_ttft_mean_ms": 41,
+         "stage1_markers_ok": True, "parity_vs_quant_stock": True, "markers_found": {"fuse: active": True},
+         "speedup_vs_same_quant": 1.07, "ci95_vs_same_quant": [1.05, 1.09]},
+    ]})
+    discovery = tmp_path / "legacy"
+    write_json(discovery, "learning-leaderboard.json", {"campaign_id": "discovery", "results": [
+        {"id": "q4k_graphs_off", "quant": "Q4_K_M", "fresh_decode_mean": 242, "vram_peak_mib": 4800,
+         "speedup_fresh_vs_q4": .819, "ci95_fresh_vs_q4": [.81, .83],
+         "greedy_parity_vs_quant_stock": True, "env": {"GGML_CUDA_DISABLE_GRAPHS": "1"}},
+        {"id": "faster_but_wrong", "quant": "Q2_K", "fresh_decode_mean": 350, "vram_peak_mib": 3000,
+         "greedy_parity_vs_quant_stock": False, "stage1_ok": False},
+    ]})
+    html, md = render(tmp_path, discovery, wave, wave / ".")
+    for output in (html, md.replace("\\", "")):
+        assert "TLC Verified" in output
+        assert "backend.fuse@1.2.0" in output
+        assert "src/kernel.cpp" in output
+        assert "2 × 2 × 1 = 4" in output
+        assert "1.070× [1.050, 1.090]× vs same-quant stock" in output
+        assert "36.7%" in output
+        assert "66.7%" in output and "2/3 reported · 1 unreported" in output
+        assert "2 measured waves" in output and "325.00" in output
+        assert "requires_traits" in output and "conflicts_with_traits" in output
+        assert "Gate precondition failed" in output and "R:graphs_off" in output
+        assert "ngram-cache M6" in output and "−41% and parity failed" in output
+        assert "Lab observation" in output and "-18.1%" in output
+        assert "fuse: active (seen)" in output and "CUDA graphs off" in output
+        assert "winning-tactic" not in output
+    assert "| followup | 2 × 2 × 1 = 4 | 1 | 2 | 2 | TLC Verified |" in md
+    assert "| Deliveries evaluated | 4 |" in md
+    assert "| followup | Q2\\_K | 325.00 | 3,100 |" in md
+    assert "| Q2\\_K | Q2\\_K | 130.0–146.2 | 18%–20% | artifact estimate |" in md
+    assert md.count("```mermaid") == 2 and "n0 --> n1" in md
+    assert 'id="taskgraph-1"' in html and "6 of 6 deliveries" in html
+    assert 'data-parity="Fail" data-stage1="Fail"' in html
+    assert 'data-quant="Q2_K"' in html and 'data-filter="wave"' in html
+
+
+def test_offline_svg_frontier_and_supplied_roofline(tmp_path):
+    run = tmp_path / "run"
+    write_json(run, "results-leaderboard.json", {"results": [
+        {"id": "low_memory", "quant": "Q2_K", "fresh_decode_mean": 200, "vram_peak_mib": 3000},
+        {"id": "high_speed", "quant": "Q4_K_M", "fresh_decode_mean": 300, "vram_peak_mib": 4000},
+        {"id": "same_point", "fresh_decode_mean": 300, "vram_peak_mib": 4000},
+        {"id": "dominated", "fresh_decode_mean": 250, "vram_peak_mib": 4500},
+        {"id": "failed", "fresh_decode_mean": 800, "vram_peak_mib": 1000, "parity_vs_stock": False},
+        {"id": "missing_vram", "fresh_decode_mean": 280},
+    ]})
+    html, md = render(tmp_path, run, active_weight_gb_per_token={"Q4_K_M": 0.7})
+    charts = {svg.attrib["id"]: svg for svg in map(ET.fromstring, re.findall(r"<svg\b.*?</svg>", html, re.S))}
+    assert {"architecture", "pareto-frontier", "roofline-bandwidth"} == charts.keys()
+    pareto = charts["pareto-frontier"]
+    assert len(pareto.findall("./polyline[@class='frontier']")) == 1
+    points = [node.text.split(" · ")[0] for node in pareto.findall("./circle[@class='pareto-point']/title")]
+    assert set(points) == {"low_memory", "high_speed", "same_point"}
+    assert pareto.find("./circle[@class='failed-point']/title").text.startswith("failed")
+    assert pareto.find("./circle[@class='point']/title").text.startswith("dominated")
+    gauge = charts["roofline-bandwidth"]
+    assert "736 GB/s RTX 4080 SUPER peak" in "".join(gauge.itertext())
+    assert "210.0–210.0 GB/s · 29%–29% of peak" in "".join(gauge.itertext())
+    assert "supplied estimate" in md
+    assert "https://" not in html and "<script src" not in html
+    assert 'id="matrix-search"' in html and "row.hidden" in html
+
+
+def test_comparison_only_cli_in_stdlib_environment(tmp_path):
+    run = tmp_path / "inputs"
+    write_json(run, "comparison-plan.json", {
+        "arms": [{"id": "stock", "role": "baseline"}, {"id": "<candidate>|", "role": "candidate"}],
+        "tests": [{"id": "decode", "compare": {"base": "stock", "candidate": "<candidate>|"}, "requests": ["decode"]}],
+    })
+    html_path, md_path = tmp_path / "a/report.html", tmp_path / "b/report.md"
+    result = subprocess.run([
+        sys.executable, "-S", "-m", "jiuwenswarm.factory.engineering_report",
+        "--run-dir", str(run), "--out-html", str(html_path), "--out-md", str(md_path),
+        "--title", "Wave <script>alert(1)</script>",
+    ], cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    html = html_path.read_text(encoding="utf-8")
+    md = md_path.read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html and "&lt;candidate&gt;|" in html
+    assert "&lt;candidate&gt;\\|" in md
+    assert "TLC unreported" in html and "2 of 2 deliveries" in html
+    assert "| Deliveries evaluated | 0 |" in md
+    assert "Active-weight traffic estimate unavailable" in html and "No frontier" in md
+
+
+def test_failed_tlc_and_malformed_artifact(tmp_path):
+    run = tmp_path / "run"
+    write_json(run, "planner_handoff.json", {
+        "graph": {"nodes": [{"node_id": "deliver", "depends_on": ["missing"]}],
+                  "verification": {"tlc": {"passed": False}}},
+        "disjointness_verified": True,
+    })
+    html, md = render(tmp_path, run)
+    assert "TLC failed" in html and "TLC failed" in md
+    assert "Graph layout unavailable" in html and "missing" in md
+    (run / "intent.json").write_text("{invalid!", encoding="utf-8")
+    with pytest.raises(ValueError, match="intent.json"):
+        render(tmp_path, run)
