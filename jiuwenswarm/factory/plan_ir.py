@@ -53,6 +53,8 @@ STEP_FIELDS = {
 }
 ROUTE_TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$')
 OUTPUT_KINDS = {'diff', 'source_bundle', 'image', 'lab_request', 'evidence'}
+SOURCE_WORKBENCH = 'factory.source_workbench'
+SOURCE_WORKBENCH_CHECK = 'verify_change'
 PURE_BUILD_ALLOWED_CCS = frozenset({
     'factory.builder',
     'factory.lab_manager',
@@ -406,7 +408,15 @@ def resolve_ir(ir, selection, catalog=None):
                 if skind == 'build' and primaries and 'engine.precision_lab' in catalog_capsules:
                     helpers = ['engine.precision_lab']
                 bound = list(dict.fromkeys([*primaries, *helpers]))
-                step['capsules'] = bound
+            if skind == 'integrate' and step.get('workspace', 'write') == 'write':
+                workbench = catalog_capsules.get(SOURCE_WORKBENCH) or {}
+                if SOURCE_WORKBENCH_CHECK not in (workbench.get('checker') or []):
+                    problems.append(f'steps/{sid}: writable integration requires a usable '
+                                    f'{SOURCE_WORKBENCH}.{SOURCE_WORKBENCH_CHECK} checker')
+                elif SOURCE_WORKBENCH not in bound:
+                    bound.append(SOURCE_WORKBENCH)
+                    helpers.append(SOURCE_WORKBENCH)
+            step['capsules'] = bound
 
             if skind in {'integrate', 'build'} or (skind in {'inspect', 'investigate'} and (step.get('parts') or step.get('needs') or step.get('feature'))):
                 for cid in primaries:
@@ -957,23 +967,23 @@ def problems(ir, selection, catalog=None):
                 found.append(
                     f'steps: contract delivery requires {min_d}..{max_d} terminal deliver step(s), got {len(deliver_steps)}'
                 )
-            if delivery.get('mode') == 'source_only':
-                for step in steps_raw:
-                    if not isinstance(step, dict) or step.get('kind') != 'build':
-                        continue
-                    scaps = step.get('capsules') or []
-                    is_tool_compiler = any(
-                        cid in catalog_capsules
-                        and not catalog_capsules[cid].get('builder')
-                        and catalog_capsules[cid].get('realizable')
-                        for cid in scaps
-                        if isinstance(cid, str)
+        if delivery.get('mode') == 'source_only':
+            for step in steps_raw:
+                if not isinstance(step, dict) or step.get('kind') != 'build':
+                    continue
+                scaps = step.get('capsules') or []
+                is_tool_compiler = any(
+                    cid in catalog_capsules
+                    and not catalog_capsules[cid].get('builder')
+                    and catalog_capsules[cid].get('realizable')
+                    for cid in scaps
+                    if isinstance(cid, str)
+                )
+                if not is_tool_compiler:
+                    found.append(
+                        f'steps/{step.get("id", "?")}: build step is disallowed when delivery.mode is source_only '
+                        f'(deliver source directly for custody)'
                     )
-                    if not is_tool_compiler:
-                        found.append(
-                            f'steps/{step.get("id", "?")}: build step is disallowed when delivery.mode is source_only '
-                            f'(deliver source diff directly; Lab owns image compilation)'
-                        )
 
         seen_deliver_arms: set[str] = set()
         seen_deliver_packs: set[str] = set()
