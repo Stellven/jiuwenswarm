@@ -450,6 +450,11 @@ class Builder:
                         return result
         # Compiler inputs belong to the isolated command, never the host worker's environment.
         env = dict({} if native else request['env'], FACTORY_HOME=str(self.store.home))
+        if native and not os.environ.get('FACTORY_BRIDGE_DIR'):
+            # Bridged builds inherit this operator setting from the host bridge.
+            from .native_cpu_engine import SHARED_CACHE_ENV
+            if cache := os.environ.get(SHARED_CACHE_ENV):
+                env[SHARED_CACHE_ENV] = str(Path(cache).expanduser().resolve())
         if binding:
             from .execution_binding import worker_environment
             env.update(worker_environment(binding))

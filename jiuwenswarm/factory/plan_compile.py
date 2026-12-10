@@ -16,6 +16,7 @@ from . import plan_checks
 from . import plan_ir
 from . import requirements as req
 from . import tla_graph
+from .node_contract import default_node_review
 from .plan_select import interference, merge_options, unit_components
 
 PLANNER = 'factory.ai_planner'
@@ -682,7 +683,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 ws_override=ws_override,
             ),
             work=dict(helpful_ccs=helpful[:12], eligible_ccs=eligible),
-            ccs=list(ccs.values()), verifier=dict(review=True), hands_to='',
+            ccs=list(ccs.values()), verifier=dict(review=default_node_review(kind, outputs, evidence)), hands_to='',
             slots=[dict(id='bind', at='ccs', kind='ccs',
                         **{'from': 'Choose from work.eligible_ccs using the catalog and prior node evidence.'})],
             briefing=dict(summary=_clip(objective)[:300]),

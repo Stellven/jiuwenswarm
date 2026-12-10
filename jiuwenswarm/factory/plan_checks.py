@@ -436,8 +436,9 @@ def _signature(node):
 
 
 def _verification_shape(node):
-    if 'verifier' in node:
-        review = node['verifier']['review']
+    if 'ccs' in node:
+        from .node_contract import node_review
+        review = node_review(node)
     else:
         review = any(row.get('review') for row in node.get('verifiers', []))
     return dict(review=review, tools=sorted((output, row['tool']) for output, row in _tool_rows(node)))

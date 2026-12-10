@@ -2,6 +2,7 @@
 
 import base64
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 from http.client import HTTPException
 import json
@@ -17,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
 from jiuwenswarm.factory import release
+from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.lab_manager import PAIRED_VERIFICATION_EXTENSION as EXTENSION, admission_problems, paired_stock_arm
 from jiuwenswarm.factory.lab_report_markdown import render
 from jiuwenswarm.factory.lab_source_models import RESERVED_ARGS
@@ -34,6 +36,7 @@ PROMOTE_WARMED = "promote_warmed_on_smoke_pass"
 WARMED_CONTEXT = 4096
 WARMED_MIN_PREDICT = 128
 WARMED_REPEATS = 3
+STOCK_WARMED_CACHE = "factory.lab-stock-warmed-cache/1"
 
 
 class VerificationError(ValueError):
@@ -538,10 +541,103 @@ def _warm_metrics(rows):
     return metrics
 
 
+def _warmed_requests(requests):
+    return [dict(request, params=dict(request["params"],
+                                     n_predict=max(WARMED_MIN_PREDICT, request["params"]["n_predict"])))
+            for request in requests]
+
+
+def _stock_warmed_identity(document, extension, stock_arm, requests, baseline):
+    pack = document["pack"]
+    return dict(
+        stock_binary_sha256=baseline["launch"]["executable_sha256"],
+        model_sha256=next(member["sha256"] for member in pack["members"] if member["name"] == pack["first"]),
+        pack_sha256=release.pack_identity(pack)["sha256"],
+        context=WARMED_CONTEXT,
+        prompt_panel_sha256=release.digest_of(requests),
+        request_ids=[row["id"] for row in requests],
+        n_predict={row["id"]: row["params"]["n_predict"] for row in _warmed_requests(requests)},
+        stock_launch_sha256=release.digest_of(document["launch"]["arms"][stock_arm]),
+        disabled_gate=extension["env_gate"], repeats=WARMED_REPEATS, host=socket.gethostname(),
+    )
+
+
+def _stock_cache_entries(path):
+    try:
+        document = json.loads(path.read_bytes())
+        if document["schema"] == STOCK_WARMED_CACHE and isinstance(document["entries"], dict):
+            return document["entries"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return {}
+
+
+def _verified_stock_warmed(stock, identity):
+    try:
+        launch = stock["launch"]
+        if not (
+            stock["status"] == "completed" and stock["startup_warmup"] is True
+            and stock["context"] == identity["context"] and stock["n_predict"] == identity["n_predict"]
+            and stock["repeats"] == len(stock["samples"]) == identity["repeats"]
+            and launch["execution_mode"] == "native_x86_64" and launch["teardown"] == "reaped"
+            and launch["executable_sha256"] == identity["stock_binary_sha256"]
+            and stock["peak_memory_boundary"] == "process_rss_hwm"
+            and type(stock["peak_memory_bytes"]) is int
+            and stock["peak_memory_bytes"] == launch["peak_memory_bytes"] > 0
+        ):
+            return False
+        fresh, extended = [], []
+        for sample in stock["samples"]:
+            reset = sample["slot_reset"]["response"]
+            if reset["id_slot"] != 0 or type(reset["n_erased"]) is not int or reset["n_erased"] < 0:
+                return False
+            first, second = (sample["requests"][name] for name in identity["request_ids"])
+            if any(row.get("diagnostic") for row in (first, second)) or not _prefix_reused(first, second):
+                return False
+            if any(row["wire_request"]["n_predict"] != identity["n_predict"][row["request_id"]]
+                   for row in (first, second)):
+                return False
+            fresh.append(first)
+            extended.append(second)
+        return all(stock[key] == (metrics := _warm_metrics(rows))
+                   and all(metric["sample_count"] == identity["repeats"] for metric in metrics.values())
+                   for key, rows in (("fresh", fresh), ("reused_prefix", extended)))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _load_stock_warmed(path, identity):
+    entry = _stock_cache_entries(path).get(release.digest_of(identity))
+    try:
+        receipt = entry["receipt"]
+        if (receipt["identity"] == identity and release.digest_of(receipt) == entry["sha256"]
+                and _verified_stock_warmed(receipt["stock"], identity)):
+            stock = dict(receipt["stock"])
+            stock["source_log"] = stock.pop("log")
+            return dict(stock, source_request_id=receipt["request_id"], receipt_sha256=entry["sha256"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _save_stock_warmed(path, identity, request_id, stock):
+    if not _verified_stock_warmed(stock, identity):
+        return
+    try:
+        receipt = dict(identity=identity, request_id=request_id, stock=stock)
+        entry = dict(receipt=receipt, sha256=release.digest_of(receipt))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_name(path.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _stock_cache_entries(path)
+            entries[release.digest_of(identity)] = entry
+            atomic_json(path, dict(schema=STOCK_WARMED_CACHE, entries=entries))
+    except (OSError, ValueError):
+        pass  # A cache write failure does not invalidate the live measurements.
+
+
 def _run_warmed(document, request_id, files, extension, arm, requests, record, await_server, launch, *, stock=False):
-    requests = [dict(request, params=dict(request["params"],
-                                         n_predict=max(WARMED_MIN_PREDICT, request["params"]["n_predict"])))
-                for request in requests]
+    requests = _warmed_requests(requests)
     log_path = files / ("llama-server-warmed-stock.log" if stock else "llama-server-warmed.log")
     record.update(arm=arm, context=WARMED_CONTEXT, repeats=WARMED_REPEATS, log=log_path.name,
                   startup_warmup=True, n_predict={request["id"]: request["params"]["n_predict"] for request in requests},
@@ -607,7 +703,9 @@ def _run_warmed(document, request_id, files, extension, arm, requests, record, a
 def _warmed_section(warmed):
     if "stock" in warmed:
         candidate = {key: value for key, value in warmed.items() if key != "stock"}
-        return f'Stock. {_warmed_section(warmed["stock"])} Candidate. {_warmed_section(candidate)}'
+        stock = warmed["stock"]
+        origin = f'Reused from Lab request {stock["source_request_id"]}. ' if warmed["stock_warmed_reused"] else ""
+        return f'Stock. {origin}{_warmed_section(stock)} Candidate. {_warmed_section(candidate)}'
     status = warmed["status"]
     if status == "not_run":
         return "Not run because smoke did not pass."
@@ -728,6 +826,8 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     if smoke:
         report["sections"].update(smoke=f'{smoke["status"].title()}. See {ARTIFACT} for activation and greedy parity.',
                                   warmed_benchmark=_warmed_section(warmed))
+        if "stock_warmed_reused" in warmed:
+            report["stock_warmed_reused"] = warmed["stock_warmed_reused"]
     files = output / "files"
     _write(files / "measurement-record.json", dict(schema="factory.lab-measurement-record/1", measurements=measurements,
            run_context=dict(model=(evidence.get("pack") or {}).get("first"), hardware=f"{host}/{profile}",
@@ -766,6 +866,7 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
     promote = isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
     smoke_start = time.monotonic_ns()
     native = prepare_native is not None
+    pending_stock = None
     try:
         extension, roles, requests = _fixture(package, native=native)
         evidence["fixture"] = extension
@@ -805,17 +906,30 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
         warmed = evidence["warmed_benchmark"] = dict(status="not_run")
         if smoke_passed:
             warm_start = time.monotonic_ns()
-            stock = {}
+            stock, reused = {}, False
             if native:
-                _run_warmed(document, request_id, files, extension, roles["baseline"], requests, stock,
-                            await_server, launch, stock=True)
+                cache = os.environ.get("FACTORY_LAB_STOCK_WARMED_CACHE")
+                if cache:
+                    cache_path = Path(cache).expanduser()
+                    identity = _stock_warmed_identity(document, extension, roles["baseline"], requests,
+                                                      evidence["arms"]["baseline"])
+                    if cached := _load_stock_warmed(cache_path, identity):
+                        stock, reused = cached, True
+                if not reused:
+                    _run_warmed(document, request_id, files, extension, roles["baseline"], requests, stock,
+                                await_server, launch, stock=True)
+                    stock["elapsed_ns"] = time.monotonic_ns() - warm_start
+                    if cache:
+                        pending_stock = (cache_path, identity, request_id, stock)
             candidate_start = time.monotonic_ns()
             _run_warmed(document, request_id, files, extension, roles["candidate"], requests, warmed,
                         await_server, launch)
             if native:
-                warmed["stock"] = dict(stock, elapsed_ns=candidate_start - warm_start)
+                warmed.update(stock=stock, stock_warmed_reused=reused)
             end = time.monotonic_ns()
             warmed["candidate_elapsed_ns"] = end - candidate_start
             warmed["elapsed_ns"] = end - warm_start
     _write(files / ARTIFACT, evidence)
     _write_report(package, output, evidence, roles, requests, proofs, paired, reuse, started)
+    if pending_stock:
+        _save_stock_warmed(*pending_stock)

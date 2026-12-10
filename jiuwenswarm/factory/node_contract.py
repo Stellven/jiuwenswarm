@@ -32,6 +32,29 @@ V1_CONVERSION_REQUIRED = (
 # Capsule evidence ladder, weakest first.
 STAGES = ('fixture', 'native CC execution', 'compile', 'runtime acceptance', 'hardware measurement')
 SCHEMA = Path(__file__).with_name('schemas') / 'node-contract-2.schema.json'
+# These ports have dedicated host checks. An evidence port can cite host records, but its
+# generic link check alone cannot establish that its criteria were met.
+HOST_VERIFIED_PORTS = ('source_bundle', 'image', 'lab_request', 'release')
+
+
+def default_node_review(kind, outputs, obligations=()):
+    return not (
+        kind in ('build', 'deliver') and isinstance(outputs, list) and outputs
+        and all(isinstance(out, dict) and out.get('kind') in HOST_VERIFIED_PORTS for out in outputs)
+        and isinstance(obligations, (tuple, list)) and 'semantic_assessment' not in obligations
+    )
+
+
+def with_default_verifier(node):
+    """Fill the host-only default in a validation view without changing the source contract."""
+    if isinstance(node, dict) and node.get('verifier', {}) == {} and not default_node_review(
+            node.get('kind'), node.get('outputs'), node.get('evidence_obligations') or ()):
+        return dict(node, verifier=dict(review=False))
+    return node
+
+
+def node_review(node):
+    return with_default_verifier(node).get('verifier', {}).get('review', True)
 
 
 def verifier_stage_problem(verifier):
@@ -204,10 +227,11 @@ def retained_checks(previous, proposed, node_id, *, planner_advice=False, revisi
                 path = checker_input_path(tool, output, key)
                 if path not in slots:
                     problems.append(f'{path}: new checker inputs come only through a slot')
-    if previous['verifier']['review'] and not proposed['verifier']['review']:
+    previous_review, proposed_review = node_review(previous), node_review(proposed)
+    if previous_review and not proposed_review:
         problems.append(f'{node_id}: the node verifier review must stay on')
-    if enforce_no_extra_review and not previous['verifier']['review']:
-        if proposed['verifier']['review']:
+    if enforce_no_extra_review and not previous_review:
+        if proposed_review:
             problems.append(f'{node_id}: host-verified exploratory/custody node must keep verifier.review false')
         if not any(s.get('at') == 'ccs' for s in (previous.get('slots') or [])):
             prev_ccs = {entry['cc'] for entry in previous.get('ccs', [])}
@@ -289,7 +313,7 @@ def cc_problems(node, roots=None):
             else:
                 folder = capsule_folder(cc, roots if roots is not None or not catalog else catalog[4])
                 decl = _declaration((folder / 'cc.yaml').read_bytes())
-            review_on = bool(node['verifier']['review'])
+            review_on = node_review(node)
             if checker['tools'] or review_on:
                 release_kit(decl, folder, 'checker', require_rules=review_on)
             roles = read_audience_roles(decl, folder)
@@ -351,6 +375,8 @@ def _validator():
 
 
 def _schema_problems(document):
+    if isinstance(document, dict) and isinstance(document.get('nodes'), list):
+        document = dict(document, nodes=[with_default_verifier(node) for node in document['nodes']])
     return [f"{'/'.join(map(str, e.absolute_path)) or '(document)'}: {e.message}"
             for e in sorted(_validator().iter_errors(document), key=lambda e: list(e.absolute_path))]
 
@@ -545,7 +571,8 @@ def node(document, node_id):
 def check_spec(node_contract):
     """Contract-owned evidence ports, part checks and node review for the task graph."""
     if 'ccs' in node_contract:
-        return {key: node_contract[key] for key in ('outputs', 'ccs', 'verifier')}
+        return dict(outputs=node_contract['outputs'], ccs=node_contract['ccs'],
+                    verifier=dict(review=node_review(node_contract)))
     kinds = {o['name']: o for o in node_contract['outputs']}
     outputs = []
     for verifier in node_contract['verifiers']:
@@ -580,7 +607,7 @@ def obligation_problems(node_contract, host_checked=()):
             continue
         if 'ccs' in node_contract:
             entries = [dict(verifier=row['tool']) for name, row in checker_tools(node_contract) if name == output['name']]
-            entries.append(dict(review=node_contract['verifier']['review']))
+            entries.append(dict(review=node_review(node_contract)))
         else:
             entries = [v for v in node_contract['verifiers'] if v['output'] == output['name']]
         reviewable = output['kind'] in ('diff', 'evidence')
