@@ -24,6 +24,8 @@ import json
 import os
 import time
 
+from .transport import TRANSIENT_TRANSPORT
+
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
 NODE_CAPABILITIES = {'builder.submit': ('builder', 'submit', 'build'),
@@ -42,7 +44,7 @@ MISSING_FINAL_REASON = 'scheduler finished successfully without recording a fina
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error', 'missing_final')
+                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT)
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -1014,6 +1016,7 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
+    from .scheduler_agent import TRANSPORT_EXHAUSTED
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
@@ -1022,6 +1025,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
     refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
     detail = dict(proposals=len(mine), refusals=len(refusals))
+    if returncode == TRANSPORT_EXHAUSTED:
+        detail['failure_classification'] = TRANSIENT_TRANSPORT
     for refusal in refusals:
         if refusal.get('outcome') == 'host_error' and refusal.get('turn_id') in (None, issued['turn_id']):
             return 'host_error', dict(detail, proposal_digest=refusal.get('proposal_digest'), problems=refusal['problems'])
@@ -1043,6 +1048,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
+    if returncode == TRANSPORT_EXHAUSTED:
+        return TRANSIENT_TRANSPORT, detail
     if refusals:
         last = refusals[-1]
         outcome = last.get('outcome') if last.get('outcome') in TURN_OUTCOMES else 'refused'

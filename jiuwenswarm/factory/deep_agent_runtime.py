@@ -20,6 +20,8 @@ from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
 
+from .transport import retry_model_call
+
 DEFAULT_MAX_TOOL_OUTPUT_BYTES = 8192
 SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
@@ -185,6 +187,12 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
                 msgs.append({'role': 'system', 'content': nudge})
 
 
+class _TransportRetryModel(Model):
+    async def invoke(self, *args, **kwargs):
+        invoke = super().invoke
+        return await retry_model_call(lambda: invoke(*args, **kwargs))
+
+
 def build_openai_model(
     api_key: str,
     base_url: str,
@@ -194,6 +202,7 @@ def build_openai_model(
     timeout: float | None = None,
     max_retries: int | None = None,
     use_shared_http_client: bool = True,
+    retry_transport: bool = False,
 ) -> Model:
     """Build an openjiuwen Model pointing strictly at an OpenAI-compatible completions endpoint."""
     client_kwargs: dict[str, Any] = dict(
@@ -202,16 +211,21 @@ def build_openai_model(
         api_key=api_key,
         api_base=base_url,
         verify_ssl=True,
-        use_shared_llm_http_client=use_shared_http_client,
+        # The SDK client cache keys on endpoint and credentials, without retry policy.
+        use_shared_llm_http_client=use_shared_http_client and not retry_transport,
     )
     if timeout is not None:
         client_kwargs['timeout'] = float(timeout)
-    if max_retries is not None:
+    if retry_transport:
+        # The Factory owns this retry budget, including connection and timeout failures.
+        client_kwargs['max_retries'] = 0
+    elif max_retries is not None:
         client_kwargs['max_retries'] = int(max_retries)
     req_kwargs: dict[str, Any] = dict(model=model_name)
     if temperature is not None:
         req_kwargs['temperature'] = float(temperature)
-    return Model(
+    model_type = _TransportRetryModel if retry_transport else Model
+    return model_type(
         model_client_config=ModelClientConfig(**client_kwargs),
         model_config=ModelRequestConfig(**req_kwargs),
     )
@@ -231,6 +245,7 @@ def build_factory_deep_agent(
     timeout: float | None = None,
     max_retries: int | None = None,
     use_shared_http_client: bool = True,
+    retry_transport: bool = False,
     max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
     agent_id: str | None = None,
     enable_task_planning: bool | None = None,
@@ -245,6 +260,7 @@ def build_factory_deep_agent(
         timeout=timeout,
         max_retries=max_retries,
         use_shared_http_client=use_shared_http_client,
+        retry_transport=retry_transport,
     )
     if max_iterations is None:
         if role == 'actor':
