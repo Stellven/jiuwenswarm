@@ -91,13 +91,13 @@ test('paired DeepAgent diagnosis of a missing baseline from identical case store
     mkdirSync(stateDir,{recursive:true});await backup(c.store.db,join(stateDir,'journal.sqlite'));cpSync(c.store.artifacts,join(stateDir,'artifacts'),{recursive:true});
     const store=new Store(stateDir),reader=new InvestigationFeed(dir);
     const toolAttempts=[];
-    let grant;
+    let grant,finalAnswer;
     try {
       process.env.RSI_DIAGNOSIS_RUNTIME=arm==='previous-runner'?'codex':'deepagent';
       const controller=new Controller({store,factoryId:factory_id,profile:c.profile,now:c.now});
       const started=Date.now();
       const options={...services};
-      if(arm!=='previous-runner') options.diagnosisModel=(action,read)=>{
+      if(arm!=='previous-runner') options.diagnosisModel=async(action,read)=>{
         grant={token_limit:action.tokenEstimate,context_limit:action.maxContext,timeout_ms:action.timeout};
         if (arm==='prompt-only') writeFileSync(join(proof,'initial-task.json'),action.input);
         const observedRead=async(name,argument)=>{
@@ -113,7 +113,9 @@ test('paired DeepAgent diagnosis of a missing baseline from identical case store
             throw error;
           }
         };
-        return runDeepAgent(action,observedRead,{tools:arm==='retrieval'});
+        const result=await runDeepAgent({...action,captureFinalAnswer:true},observedRead,{tools:arm==='retrieval'});
+        finalAnswer=result.finalAnswer;
+        return result;
       };
       const result=await tick(controller,'3',options);
       const transcript=reader.read(request.case_id);
@@ -126,7 +128,7 @@ test('paired DeepAgent diagnosis of a missing baseline from identical case store
       const summary=body?.summary??'';
       const row={arm,case_id:request.case_id,state:result.state,model:invocation?.model,seconds:(Date.now()-started)/1000,
         prompt_digest:dispatch?.input_sha256,preloaded_corpus:preload?.findings.map(f=>f.id),
-        proposal_id:proposalId,transcript,lookup,usage,metered_tokens:invocation?.completion?.usage,answer:body,
+        proposal_id:proposalId,transcript,lookup,usage,finalAnswer,metered_tokens:invocation?.completion?.usage,answer:body,
         score:{cited_prior:summary.includes(proposalId),explained_failure:/parent/i.test(summary)&&/benchmark|measur|qualif/i.test(summary),
           cited_corpus:[...(preload?.findings??[]),...lookup.flatMap(r=>r.data.findings??[])].some(f=>summary.includes(f.id)),
           requested_baseline:/baseline|reference.arm/i.test(summary),changes:store.events({type:'orchestration_fix'}).length+store.events({type:'rsi_cc_submitted'}).length}};
@@ -149,7 +151,7 @@ test('paired DeepAgent diagnosis of a missing baseline from identical case store
         }));
         const dispatch=store.events({type:'orchestration_dispatch'}).at(-1)?.payload;
         writeFileSync(join(proof,arm+'-failure.json'),JSON.stringify({arm,case_id:request.case_id,
-          causes,receipts,lookups,toolAttempts,grant,dispatch,confirmed_provider_calls:error.confirmedProviderCalls??[]},null,2));
+          causes,receipts,lookups,toolAttempts,grant,dispatch,finalAnswer,confirmed_provider_calls:error.confirmedProviderCalls??[]},null,2));
       } catch (artifactError) {
         t.diagnostic('Could not save '+arm+' failure evidence: '+artifactError.message);
       }

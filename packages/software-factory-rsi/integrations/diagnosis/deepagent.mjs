@@ -98,9 +98,10 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
             call.input_tokens<=0 || call.cached_input_tokens>call.input_tokens) return reject(Error('Invalid DeepAgent usage receipt.'));
         for(const key of Object.keys(usage)) usage[key]+=call[key];
       }
-      resolve({text:result.text,usage,providerCalls:result.calls});
+      resolve({text:result.text,usage,providerCalls:result.calls,...(action.captureFinalAnswer && {finalAnswer:result.final_answer})});
     });
-    send({role,input:action.input,case_id:action.caseId,tools,web_search:useWeb,public_search_terms:useWeb?publicSearchTerms:[],factory_qa:tools && factoryQA,rounds,token_limit:action.tokenEstimate,context_limit:action.maxContext,
+    send({role,input:action.input,case_id:action.caseId,signal_diagnosis:role==='diagnosis' && action.signalDiagnosis===true,
+      capture_final:action.captureFinalAnswer===true,tools,web_search:useWeb,public_search_terms:useWeb?publicSearchTerms:[],factory_qa:tools && factoryQA,rounds,token_limit:action.tokenEstimate,context_limit:action.maxContext,
       timeout_ms:action.timeout,output_limit:action.maxBuffer,model:action.modelId});
   });
 }

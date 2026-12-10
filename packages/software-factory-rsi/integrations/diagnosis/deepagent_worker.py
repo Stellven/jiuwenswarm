@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+from signal_answer import INSTRUCTION, SCHEMA, SignalAnswer, complete_signal
+
 # Keep library logs out of the host protocol.
 wire = os.fdopen(os.dup(sys.stdout.fileno()), 'w', buffering=1)
 os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -108,22 +110,37 @@ async def main(config):
         send(dict(type='result', text=text, calls=ledger['calls'], no_dispatch=ledger['started']==0))
         return
     meter = Usage(config)
-    text = await invoke(config, role, tools, instruction, key, url, model, meter)
+    signal = SignalAnswer(config['output_limit']) if config.get('signal_diagnosis') else None
+    debug = [] if config.get('capture_final') else None
+    if signal:
+        final_tool = LocalFunction(ToolCard(id='submit_signal_diagnosis', name='submit_signal_diagnosis',
+            description='Record the completed read-only diagnosis in the signal response format.',
+            input_params=SCHEMA), signal.submit)
+        tools.append(final_tool)
+        instruction += '\n' + INSTRUCTION
+    text = await invoke(config, role, tools, instruction, key, url, model, meter, signal, debug)
     if not meter.calls or len(meter.calls) != meter.started:
         raise RuntimeError('Incomplete provider receipts')
-    send(dict(type='result', text=text if len(text.encode()) <= config['output_limit'] else '', calls=meter.calls))
+    result = dict(type='result', text=text if len(text.encode()) <= config['output_limit'] else '', calls=meter.calls)
+    if debug is not None:
+        result['final_answer'] = dict(source=signal.source if signal else 'answer', attempts=debug)
+    send(result)
 
 
-async def invoke(config, role, tools, instruction, key, url, model, meter=None):
+async def invoke(config, role, tools, instruction, key, url, model, meter=None, signal=None, debug=None):
     agent, _ = build_factory_deep_agent(role=role, api_key=key, base_url=url, model_name=model,
         tools=tools, system_prompt=instruction, max_iterations=config['rounds'], soft_budget=config['rounds'],
         max_retries=0, use_shared_http_client=False)
     if meter is not None:
         agent.add_rail(meter)
+    if signal:
+        async def ask(query):
+            return await agent.invoke(dict(query=query, conversation_id=config['case_id']))
+        return await complete_signal(signal, config['input'], ask, meter, debug)
     try:
-        result = await agent.invoke(dict(query=config['input'], conversation_id=config['case_id']))
-        if result.get('result_type') == 'answer' and isinstance(result.get('output'), str):
-            text = result['output'].strip()
+        reply = await agent.invoke(dict(query=config['input'], conversation_id=config['case_id']))
+        if reply.get('result_type') == 'answer' and isinstance(reply.get('output'), str):
+            text = reply['output'].strip()
             if text.startswith('```json\n') and text.endswith('```'):
                 text = text[8:-3].strip()
             return text if len(text.encode()) <= config['output_limit'] else ''
