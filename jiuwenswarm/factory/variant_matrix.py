@@ -20,7 +20,7 @@ from .redact import sanitize
 
 @dataclass(frozen=True)
 class SlotOption:
-    """A choice sealed as immutable git format-patch bytes.
+    """A choice carrying a sealed git format-patch, runtime flags, or both.
 
     Runtime arguments are keyed by switch so contradictory settings can be rejected.
     prediction_inputs supplies optional predict_candidate keyword arguments, including pack.
@@ -287,14 +287,16 @@ def compose_variant_tree(base_repo, base_ref, combo: VariantCombo, worktree_dir)
             if option.name == 'stock':
                 continue
             if not option.patch:
-                raise ValueError('Non-stock option has no sealed patch')
+                if not (option.env_flags or option.launch_flags):
+                    raise ValueError('Non-stock option requires a sealed patch or runtime flags')
+                continue
             before = _rev(path, 'HEAD')
             applied = _git(path, 'am', '--no-3way', '--no-utf8', '--committer-date-is-author-date',
                            data=option.patch, check=False)
             if applied.returncode:
                 hook = slot.merge_hook or next(
                     (earlier.merge_hook for earlier, choice in selections if earlier.name < slot.name
-                     and choice.name != 'stock' and earlier.merge_hook is not None
+                     and choice.patch and earlier.merge_hook is not None
                      and any(_paths_overlap(a, b) for a in earlier.owned_paths for b in slot.owned_paths)),
                     None,
                 )
