@@ -13,6 +13,7 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import threading
 import time
 from typing import Any
 
@@ -20,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 import yaml
 
-from jiuwenswarm.factory import footage, intent_compiler, requirements as req
+from jiuwenswarm.factory import footage, intent_compiler, requirements as req, stage0
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import check_origin, read_json_body
 
 PREFIX = '/api/factory/intent'
@@ -172,10 +173,51 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+def _stage0_guard(fn, scrub=None):
+    clean = (lambda msg: str(scrub(msg))) if scrub is not None else str
+    try:
+        return fn()
+    except stage0.Stage0NotFoundError as exc:
+        raise HTTPException(404, clean(str(exc))) from None
+    except stage0.Stage0GateError as exc:
+        raise HTTPException(409, clean(str(exc))) from None
+    except stage0.Stage0Error as exc:
+        raise HTTPException(400, clean(str(exc))) from None
+
+
+def _parse_code_dir_and_uploads(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, list[Upload]]:
+    code_dir = None
+    raw = _optional(payload.get('code_dir'))
+    if raw is not None:
+        item = raw if isinstance(raw, dict) else {'path': raw}
+        path = _local_directory(item.get('path'), 'code_dir')
+        rid = intent_compiler.resource_id('code-' + path.name, 'code')
+        code_dir = dict(path=str(path), **_metadata(item, 'code-dir', rid))
+    uploads = _uploads(payload)
+    if code_dir and any(u.spec['id'] == code_dir['id'] for u in uploads):
+        raise HTTPException(400, 'Duplicate resource ID')
+    return code_dir, uploads
+
+
+def _write_uploads(directory: Path, uploads: list[Upload]) -> dict[str, list[dict[str, Any]]]:
+    staged: dict[str, list[dict[str, Any]]] = {'docs': [], 'datasets': []}
+    for upload in uploads:
+        parent = directory / 'uploads' / upload.group
+        parent.mkdir(parents=True, exist_ok=True)
+        dest = (parent / upload.filename).resolve()
+        if dest.parent != parent or not dest.is_relative_to(directory):
+            raise HTTPException(400, 'Invalid upload destination')
+        with dest.open('xb') as f:
+            f.write(upload.data)
+        staged[upload.group].append(dict(upload.spec, path=str(dest)))
+    return staged
+
+
 class FactoryIntentService:
     """Serve Stage 1 Intent Compiler runs under ``root``."""
 
-    def __init__(self, root: str | Path | None = None, *, ontology_dir: str | Path | None = None, invoke=None):
+    def __init__(self, root: str | Path | None = None, *, ontology_dir: str | Path | None = None, invoke=None,
+                 advisor_invoke=None, llm_extractor=None):
         raw_root = Path(root).expanduser() if root else intent_compiler.default_root()
         raw_onto = Path(ontology_dir).expanduser() if ontology_dir else intent_compiler.ontology_root()
         self.root = raw_root.resolve()
@@ -183,7 +225,14 @@ class FactoryIntentService:
         self._roots = (self.root, raw_root, self.ontology_dir, raw_onto)
         self._scrub = intent_compiler.make_scrubber(self._roots, ontology_dir=self.ontology_dir)
         self.invoke = invoke
-        self.active: dict[str, asyncio.Task] = {}
+        self.active: dict[str, asyncio.Future[Any]] = {}
+        self.stage0_store = stage0.Stage0SessionStore(
+            self.root,
+            ontology_dir=self.ontology_dir,
+            roots=self._roots,
+            advisor_invoke=advisor_invoke,
+            llm_extractor=llm_extractor,
+        )
 
     def public(self, value: Any) -> Any:
         return self._scrub(value)
@@ -228,6 +277,119 @@ class FactoryIntentService:
 
     def presets(self) -> dict[str, Any]:
         return self.public({'presets': intent_compiler.presets(ontology_dir=self.ontology_dir)})
+
+    def targets(self) -> dict[str, Any]:
+        return stage0.list_targets(ontology_dir=self.ontology_dir, scrubber=self._scrub)
+
+    def stage0_plan(self, payload: Any) -> dict[str, Any]:
+        return _stage0_guard(lambda: self.stage0_store.create_plan(payload), self._scrub)
+
+    def stage0_detail(self, session_id: str) -> dict[str, Any]:
+        return _stage0_guard(lambda: self.stage0_store.get(session_id), self._scrub)
+
+    def stage0_confirm(self, session_id: str, payload: Any) -> dict[str, Any]:
+        return _stage0_guard(lambda: self.stage0_store.confirm(session_id, payload), self._scrub)
+
+    def _launch_compile(
+        self,
+        intent_id: str,
+        directory: Path,
+        source_input: Any,
+        *,
+        slug: str | None,
+        target: str | None,
+        repo: str | None,
+        revision: str | None,
+        ontology_dir: Path,
+        task_dir: Path | None = None,
+        code_dir: dict[str, Any] | None = None,
+        staged: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        async def _runner():
+            try:
+                await intent_compiler.compile_intent(
+                    source_input,
+                    directory,
+                    slug=slug,
+                    target=target,
+                    repo=repo,
+                    revision=revision,
+                    ontology_dir=ontology_dir,
+                    invoke=self.invoke,
+                    task_dir=task_dir,
+                    code_dir=code_dir,
+                    roots=self._roots,
+                    **staged,
+                )
+            except Exception as exc:
+                fallback_run = self._run(directory, task_dir, code_dir['path'] if code_dir else None, ontology_dir)
+                fallback_run.update(
+                    state='failed', error=fallback_run.scrub(str(exc))[:400], finished=time.time(),
+                )
+            finally:
+                self.active.pop(intent_id, None)
+
+        self.active[intent_id] = asyncio.get_running_loop().create_task(_runner())
+
+    async def stage0_compile(self, session_id: str, payload: Any) -> dict[str, Any]:
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise HTTPException(400, 'Expected JSON object')
+        if self.active:
+            raise HTTPException(409, 'An intent compilation run is already in progress')
+
+        code_dir, uploads = _parse_code_dir_and_uploads(payload)
+        intent_id = intent_compiler.new_intent_id()
+        directory = self.root / intent_id
+        # Reserve the active slot before yielding to the worker thread to prevent concurrent start races.
+        placeholder: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self.active[intent_id] = placeholder
+        cancelled = threading.Event()
+        launched = False
+
+        def _prepare() -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+            if cancelled.is_set():
+                return {}, {}
+            directory.mkdir(parents=True, exist_ok=False)
+            try:
+                handoff = _stage0_guard(lambda: self.stage0_store.prepare_compile_handoff(session_id, directory), self._scrub)
+                if cancelled.is_set():
+                    shutil.rmtree(directory, ignore_errors=True)
+                    return {}, {}
+                staged = _write_uploads(directory, uploads)
+                if cancelled.is_set():
+                    shutil.rmtree(directory, ignore_errors=True)
+                    return {}, {}
+                self._run(directory).update(
+                    state='pending', created=time.time(), stage0_session_id=session_id,
+                )
+                self.stage0_store.mark_compiled(session_id, intent_id)
+                return handoff, staged
+            except Exception:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
+
+        try:
+            try:
+                handoff, staged = await asyncio.to_thread(_prepare)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(500, self.public(str(exc) or type(exc).__name__)[:400]) from None
+
+            self._launch_compile(
+                intent_id, directory, handoff['task_input'],
+                slug=handoff['slug'], target=handoff['target_id'],
+                repo=handoff['repo'], revision=handoff['revision'],
+                ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
+            )
+            launched = True
+            return self.public({'id': intent_id, 'stage0_session_id': session_id, 'spec_id': handoff['target_id']})
+        finally:
+            if not launched:
+                cancelled.set()
+                self.active.pop(intent_id, None)
 
     def listing(self) -> dict[str, Any]:
         runs = []
@@ -301,6 +463,7 @@ class FactoryIntentService:
             'planner_compatible': bool(contract_yaml) and len(planner_problems) == 0,
             'footage_available': (directory / 'footage.jsonl').is_file(),
             'record': record or None,
+            'stage0': _read_json(directory / 'stage0' / 'summary.json'),
         }) | {'contract_yaml': contract_yaml}
 
     def footage(self, intent_id: str) -> dict[str, Any]:
@@ -337,16 +500,7 @@ class FactoryIntentService:
 
         task_dir_value = _optional(payload.get('task_dir'))
         task_dir = _local_directory(task_dir_value, 'task_dir') if task_dir_value is not None else None
-        code_dir = None
-        raw = _optional(payload.get('code_dir'))
-        if raw is not None:
-            item = raw if isinstance(raw, dict) else {'path': raw}
-            path = _local_directory(item.get('path'), 'code_dir')
-            rid = intent_compiler.resource_id('code-' + path.name, 'code')
-            code_dir = dict(path=str(path), **_metadata(item, 'code-dir', rid))
-        uploads = _uploads(payload)
-        if code_dir and any(u.spec['id'] == code_dir['id'] for u in uploads):
-            raise HTTPException(400, 'Duplicate resource ID')
+        code_dir, uploads = _parse_code_dir_and_uploads(payload)
         if preset_id and (uploads or code_dir or task_dir):
             raise HTTPException(400, 'Workspace resources require custom compilation')
         if preset_id and (not isinstance(preset_id, str) or not intent_compiler.RESOURCE_ID.fullmatch(preset_id)):
@@ -357,17 +511,8 @@ class FactoryIntentService:
         intent_id = intent_compiler.new_intent_id()
         directory = self.root / intent_id
         directory.mkdir(parents=True, exist_ok=False)
-        staged = {'docs': [], 'datasets': []}
         try:
-            for upload in uploads:
-                parent = directory / 'uploads' / upload.group
-                parent.mkdir(parents=True, exist_ok=True)
-                dest = (parent / upload.filename).resolve()
-                if dest.parent != parent or not dest.is_relative_to(directory):
-                    raise HTTPException(400, 'Invalid upload destination')
-                with dest.open('xb') as f:
-                    f.write(upload.data)
-                staged[upload.group].append(dict(upload.spec, path=str(dest)))
+            staged = _write_uploads(directory, uploads)
         except Exception:
             shutil.rmtree(directory)
             raise
@@ -394,32 +539,12 @@ class FactoryIntentService:
             return {'id': intent_id}
 
         source_input = input_json if isinstance(input_json, dict) else text
-
-        async def go_compile():
-            try:
-                await intent_compiler.compile_intent(
-                    source_input,
-                    directory,
-                    slug=str(slug) if slug else None,
-                    target=str(target) if target else None,
-                    repo=str(repo) if repo else None,
-                    revision=str(revision) if revision else None,
-                    ontology_dir=self.ontology_dir,
-                    invoke=self.invoke,
-                    task_dir=task_dir,
-                    code_dir=code_dir,
-                    roots=self._roots,
-                    **staged,
-                )
-            except Exception as exc:
-                fallback_run = self._run(directory, task_dir, code_dir['path'] if code_dir else None)
-                fallback_run.update(
-                    state='failed', error=fallback_run.scrub(str(exc))[:400], finished=time.time(),
-                )
-            finally:
-                self.active.pop(intent_id, None)
-
-        self.active[intent_id] = asyncio.get_running_loop().create_task(go_compile())
+        self._launch_compile(
+            intent_id, directory, source_input,
+            slug=str(slug) if slug else None, target=str(target) if target else None,
+            repo=str(repo) if repo else None, revision=str(revision) if revision else None,
+            ontology_dir=self.ontology_dir, task_dir=task_dir, code_dir=code_dir, staged=staged,
+        )
         return {'id': intent_id}
 
 
@@ -443,6 +568,40 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
     @app.get(PREFIX + '/presets')
     async def presets():
         return await call(service.presets)
+
+    async def _read_upload_body(request: Request):
+        try:
+            return await read_json_body(request, max_bytes=TOTAL_LIMIT * 6 + 1024 * 1024)
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                raise HTTPException(400, 'Upload request exceeds size limit') from None
+            raise
+
+    @app.get(PREFIX + '/targets')
+    async def targets():
+        return await call(service.targets)
+
+    @app.post(PREFIX + '/stage0/plan')
+    async def stage0_plan(request: Request):
+        check_origin(request)
+        payload = await read_json_body(request, max_bytes=4 * 1024 * 1024)
+        return await call(service.stage0_plan, payload)
+
+    @app.get(PREFIX + '/stage0/{session_id}')
+    async def stage0_detail(session_id: str):
+        return await call(service.stage0_detail, session_id)
+
+    @app.post(PREFIX + '/stage0/{session_id}/confirm')
+    async def stage0_confirm(session_id: str, request: Request):
+        check_origin(request)
+        payload = await read_json_body(request, max_bytes=2 * 1024 * 1024)
+        return await call(service.stage0_confirm, session_id, payload)
+
+    @app.post(PREFIX + '/stage0/{session_id}/compile', status_code=202)
+    async def stage0_compile(session_id: str, request: Request):
+        check_origin(request)
+        payload = await _read_upload_body(request)
+        return await service.stage0_compile(session_id, payload)
 
     @app.get(PREFIX + '/runs')
     async def listing():
@@ -475,12 +634,7 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
     @app.post(PREFIX + '/runs', status_code=202)
     async def start(request: Request):
         check_origin(request)
-        try:
-            payload = await read_json_body(request, max_bytes=TOTAL_LIMIT * 6 + 1024 * 1024)
-        except HTTPException as exc:
-            if exc.status_code == 413:
-                raise HTTPException(400, 'Upload request exceeds size limit') from None
-            raise
+        payload = await _read_upload_body(request)
         return service.start(payload)
 
     app.state.factory_intent_service = service
