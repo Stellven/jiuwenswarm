@@ -415,6 +415,58 @@ def _transfer(manager, task_id, request_id, release, archive, receipt):
     return result
 
 
+def checked_report(store, task, node, custody, sealed, report_id):
+    """Link a locally collected execution report to the current compiled delivery."""
+    from .final_binding import frozen_binding, require_binding_current
+    from .lab_manager import matches_custody_receipt, return_problems, verdict_of
+
+    task_id, node_id = task['task_id'], node['node_id']
+    binding = frozen_binding(store, task_id, node_id)
+    if not binding or not matches_custody_receipt(custody, binding):
+        raise ValueError('The compiled Lab request belongs to another delivery dispatch')
+    require_binding_current(store, task_id, node_id, binding)
+    if not isinstance(report_id, str) or not report_id.endswith(':report'):
+        raise ValueError('The compiled Lab request requires its collected execution report')
+
+    request_id = custody['values']['request_id']
+    engine_id = sealed['compiled_engine']['archive']['sha256']
+    report = store.read(task_id, report_id)
+    values = report['values']
+    agent_request_id = values.get('request_id')
+    if (report.get('kind') != 'lab_report' or report_id != f'{agent_request_id}:report'
+            or (values.get('v2_request_id'), values.get('engine_id')) != (request_id, engine_id)
+            or (values.get('valid'), values.get('verdict'), values.get('outcome')) != (True, 'pass', 'completed')):
+        raise ValueError('The compiled Lab report must pass for the current request and engine')
+
+    execution_id = 'lab-package:' + values['package_id']
+    execution = json.loads(store.artifact_bytes(task_id, execution_id))
+    provenance = execution['origin']
+    expected_origin = dict(sealed['origin'], v2_request_id=request_id, v2_package_id=sealed['package_id'])
+    if (any(provenance.get(key) != value for key, value in expected_origin.items())
+            or execution['contract']['sha256'] != sealed['contract']['sha256']
+            or execution['lab_task']['extensions']['factory.lab-package-v2']['engine_id'] != engine_id):
+        raise ValueError('The execution package does not match the sealed compiled delivery')
+
+    message_id = f'{agent_request_id}:report.json'
+    if message_id not in report['source_artifacts']:
+        raise ValueError('The compiled Lab report must cite its sealed report message')
+    message_bytes = store.artifact_bytes(task_id, message_id)
+    message = json.loads(message_bytes)
+    if return_problems(message['body'], execution, agent_request_id, message['files']) or verdict_of(message['body']) != 'pass':
+        raise ValueError('The compiled Lab report message does not pass for its execution package')
+    for ref in message['files']:
+        artifact_id = f'{agent_request_id}:file:{ref["sha256"][:16]}:{ref["name"]}'
+        artifact = store.read_artifact(task_id, artifact_id)
+        if artifact_id not in report['source_artifacts'] or descriptor(artifact) != descriptor(ref):
+            raise ValueError('The compiled Lab report attachment differs from its sealed reference')
+
+    return dict(request_id=request_id, agent_request_id=agent_request_id, package_id=sealed['package_id'],
+                contract_sha256=sealed['contract']['sha256'], release_digest=execution['release']['digest'],
+                tests=[test['id'] for test in execution['lab_task']['tests']], evidence_ids=[report_id],
+                report_sha256=hashlib.sha256(message_bytes).hexdigest(), report_files=message['files'],
+                artifacts=[*custody['source_artifacts'], execution_id, *report['source_artifacts']])
+
+
 def custody_status(store, task_id, request_id):
     try:
         custody = json.loads(store.artifact_bytes(task_id, request_id + ':compiled-custody'))

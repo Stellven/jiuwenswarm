@@ -36,10 +36,13 @@ args = sys.argv[1:]
 gate = os.environ.get({gate!r})
 assert Path(args[args.index('-m') + 1]).read_bytes().startswith(b'GGUF')
 assert args[args.index('--host') + 1] == '127.0.0.1'
+assert args.count('-lv') == 1 and not any(arg.startswith('--verbosity') for arg in args)
 assert args[args.index('-lv') + 1] == '3'
 port = int(args[args.index('--port') + 1])
 assert port not in (5175, 19220)
 print('started', os.getpid(), 'gate', gate, flush=True)
+if gate == '1' and os.environ.get('TEST_NATIVE_STARTUP_MARKER'):
+    print({marker!r}, file=sys.stderr, flush=True)
 def stop(*_args):
     print('terminated', os.getpid(), file=sys.stderr, flush=True)
     sys.exit(0)
@@ -62,6 +65,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/tokenize':
             self.reply({{'tokens': list(range(1, len(payload['content'].split()) + 1))}})
         elif self.path == '/slots/0?action=erase':
+            assert Path(args[args.index('--slot-save-path') + 1]).is_dir()
             self.reply({{'id_slot': 0, 'n_erased': Handler.cached}})
             Handler.cached = 0
         elif self.path == '/completion':
@@ -69,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
             if '--warmup' in args:
                 assert payload['n_predict'] >= 128
                 assert args[args.index('-c') + 1] == '4096'
-            if gate == '1':
+            if gate == '1' and not os.environ.get('TEST_NATIVE_STARTUP_MARKER'):
                 print({marker!r}, file=sys.stderr, flush=True)
                 if os.environ.get('TEST_NATIVE_HTTP_FAILURE'):
                     self.send_error(500)
@@ -104,7 +108,11 @@ def native_delivery(promotion, tmp_path, monkeypatch):
     package, _, work = promotion
     contract = package["contract"]["document"]
     contract["target"]["profile"] = "x86-64-cpu"
+    contract["limits"]["gpu_launches"] = 5
     contract["correctness"]["reference"] = {"arm": "stock"}
+    contract["correctness"]["checks"].append(
+        dict(id="source_prepared", does="Prepare candidate source in the scheduler.", applies_to=["variant"])
+    )
     source = dict(commit="a" * 40, tree="b" * 40)
     binaries = tmp_path / "build"
     binaries.mkdir()
@@ -137,10 +145,11 @@ def native_delivery(promotion, tmp_path, monkeypatch):
         assembly_recipe={key: recipe[key] for key in ("ref", "sha256")},
         model=dict(pack_manifest_sha256=sha(pack_manifest.read_bytes()), pack_manifest_size=pack_manifest.stat().st_size),
         arm=dict(id="variant", args=["-m", "{pack}/model.gguf", "-np", "1", "-c", "2048",
-                                     "--no-warmup", "--no-slots", "--n-cpu-moe=4", "-ngl", "99"],
+                                     "--no-warmup", "--no-slots", "--n-cpu-moe=4", "-ngl", "99", "--verbosity=4"],
                  env={GATE: "1"}),
-        tests=[dict(id="paired", profiled=False, repeats=1, workload=dict(ref="prompt", sha256="c" * 64),
-                    benchmark=dict(ref="paired", sha256="d" * 64))],
+        tests=[dict(id=test, profiled=False, repeats=1, workload=dict(ref="prompt", sha256="c" * 64),
+                    benchmark=dict(ref="paired", sha256="d" * 64))
+               for test in (*sorted(paired.CHECKS), "paired")],
     )
     record = dict(status="success", source=source, target="x86-64-cpu", platform="linux/amd64", flags=[],
                   toolchain={}, executable=dict(path=str(candidate), sha256=candidate_sha),
@@ -188,6 +197,7 @@ def native_delivery(promotion, tmp_path, monkeypatch):
         on_release_built=bind_release,
     )
     engine = executable_package["release"]["document"]["engine"]
+    assert {test["check"] for test in executable_package["lab_task"]["tests"] if "check" in test} == paired.CHECKS
     assert engine["platform"] == {"os": "linux", "architecture": "amd64"}
     assert engine["executable"]["sha256"] == assembled["assembly_receipt"]["executable"]["sha256"] == candidate_sha
     monkeypatch.setenv("FACTORY_LAB_STOCK_BINARY", str(stock))
@@ -198,7 +208,7 @@ def native_delivery(promotion, tmp_path, monkeypatch):
     return executable_package, work, candidate, stock
 
 
-@pytest.mark.parametrize("delivery", ["sealed", "direct", "reference", "mismatched", "http_error"])
+@pytest.mark.parametrize("delivery", ["sealed", "direct", "reference", "mismatched", "http_error", "startup_marker"])
 def test_native_compiled_package_and_paired_execution(native_delivery, monkeypatch, delivery):
     package, work, candidate, stock = native_delivery
 
@@ -220,6 +230,8 @@ def test_native_compiled_package_and_paired_execution(native_delivery, monkeypat
         monkeypatch.setenv("FACTORY_LAB_NATIVE_BINARY", str(stock))
     if delivery == "http_error":
         monkeypatch.setenv("TEST_NATIVE_HTTP_FAILURE", "1")
+    if delivery == "startup_marker":
+        monkeypatch.setenv("TEST_NATIVE_STARTUP_MARKER", "1")
     lab = LabAgent(SimpleNamespace(package=lambda _: package, latest=lambda *_: {}),
                    name="local-mock", kind="command", cache=Path(os.environ["FACTORY_LAB_BLOB_CACHE"]))
     admission = lab.admit(REQUEST, verify=True)
@@ -257,20 +269,31 @@ def test_native_compiled_package_and_paired_execution(native_delivery, monkeypat
         assert verdict_of(report) == "pass"
         assert evidence["smoke"]["status"] == "passed"
         assert all(proof["verdict"] == "pass" for proof in evidence["checks"].values())
+        if delivery == "startup_marker":
+            observed = evidence["arms"]["candidate"]
+            assert len(observed["startup_marker_lines"]) == 1
+            assert not any(row["activation_marker"] for row in observed["requests"].values())
         assert warmed["status"] == "completed"
         assert warmed["peak_memory_boundary"] == "process_rss_hwm"
         assert warmed["peak_memory_bytes"] > 0
         assert "Peak process RSS" in report["sections"]["warmed_benchmark"]
-        launch = warmed["launch"]
-        assert "--warmup" in launch["effective_argv"] and "--no-warmup" not in launch["effective_argv"]
-        assert launch["executable_sha256"] == sha(candidate.read_bytes())
-        assert len(warmed["samples"]) == 3
-        for pair in warmed["samples"]:
-            assert all(row["wire_request"]["cache_prompt"] is True and row["wire_request"]["n_predict"] >= 128
-                       for row in pair["requests"].values())
+        assert warmed["elapsed_ns"] >= warmed["candidate_elapsed_ns"] > 0
+        assert evidence["smoke"]["elapsed_ns"] > 0
+        for arm, binary in ((warmed, candidate), (warmed["stock"], stock)):
+            assert arm["status"] == "completed"
+            assert arm["peak_memory_boundary"] == "process_rss_hwm"
+            launch = arm["launch"]
+            assert "--warmup" in launch["effective_argv"] and "--no-warmup" not in launch["effective_argv"]
+            slot_path = Path(launch["effective_argv"][launch["effective_argv"].index("--slot-save-path") + 1])
+            assert slot_path.parent == output / "files" and not slot_path.exists()
+            assert launch["executable_sha256"] == sha(binary.read_bytes())
+            assert len(arm["samples"]) == 3
+            for pair in arm["samples"]:
+                assert all(row["wire_request"]["cache_prompt"] is True and row["wire_request"]["n_predict"] >= 128
+                           for row in pair["requests"].values())
 
     logs = sorted(name for name in files if name.endswith(".log"))
-    assert len(logs) == (3 if delivery == "http_error" else 4)
+    assert len(logs) == (3 if delivery == "http_error" else 5)
     for name in logs:
         log = files[name].read_text()
         pid = int(log.splitlines()[0].split()[1])

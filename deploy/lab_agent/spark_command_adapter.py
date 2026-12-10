@@ -331,6 +331,7 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         if option in ("--host", "--port") or (native and option in (
             "-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe", "--device", "-dev",
             "-ts", "--tensor-split", "-sm", "--split-mode", "-mg", "--main-gpu",
+            "-lv", "--verbosity", "--log-verbosity", "--slot-save-path",
         )):
             i += 1 if equal else 2
             continue
@@ -647,7 +648,13 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         def benchmark(port, alive, _logs):
             return benchmark_server(port, prompts, n_predict, alive)
 
-    live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, benchmark)
+    if warmed_context is None:
+        live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, benchmark)
+    else:
+        # Pinned llama-server enables all slot actions, including erase, only with a save directory.
+        with TemporaryDirectory(prefix=".slot-cache-", dir=log_path.parent) as directory:
+            args.extend(["--slot-save-path", directory])
+            live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, benchmark)
     if peak is not None:
         live["peak_memory"] = [peak]
     return live, dict(meta, execution_mode="native_x86_64", executable_sha256=sha, pid=pid, port=port,

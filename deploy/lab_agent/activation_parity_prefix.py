@@ -51,7 +51,7 @@ def _token_ids(value):
     return isinstance(value, list) and bool(value) and all(type(token) is int and token >= 0 for token in value)
 
 
-def _fixture(package):
+def _fixture(package, *, native=False):
     contract = package["contract"]["document"]
     extension = contract["extensions"][EXTENSION]
     required = {
@@ -87,7 +87,9 @@ def _fixture(package):
              and not any(protocol.get(key) for key in ("discard_first_request", "confidence", "quiet"))
              and protocol.get("cold_load", "not_recorded") == "not_recorded",
              "The paired fixture measures one sequential pass after readiness")
-    launches = 4 if extension.get(PROMOTE_WARMED) else 3
+    launches = 3
+    if extension.get(PROMOTE_WARMED):
+        launches += 2 if native else 1
     _require(contract.get("limits", {}).get("gpu_launches", launches) >= launches
              and task.get("constraints", {}).get("max_gpu_launches", launches) >= launches,
              f"The paired fixture requires a budget of {launches} isolated launches")
@@ -410,6 +412,9 @@ def _proofs(arms, requests):
                      and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     else:
         activated = any(marker is True for marker in on_markers)
+        if candidate_run.get("startup_marker_lines"):
+            activated = (not candidate_run.get("diagnostic")
+                         and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     stock_marker = arms.get("baseline", {}).get("marker_in_full_log")
     off_marker = arms.get("opt_out", {}).get("marker_in_full_log")
     reuse = {}
@@ -496,7 +501,7 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
         def benchmark(port, check_alive, read_logs):
             await_server(port, check_alive)
             record["ready"] = True
-            if counter:
+            if counter or prepare_native is not None:
                 record["startup_marker_lines"] = _marker_lines("\n".join(read_logs()), extension["marker"])
             _exercise(port, requests, record, extension["marker"], read_logs)
             return {}
@@ -533,12 +538,12 @@ def _warm_metrics(rows):
     return metrics
 
 
-def _run_warmed(document, request_id, files, extension, candidate, requests, record, await_server, launch):
+def _run_warmed(document, request_id, files, extension, arm, requests, record, await_server, launch, *, stock=False):
     requests = [dict(request, params=dict(request["params"],
                                          n_predict=max(WARMED_MIN_PREDICT, request["params"]["n_predict"])))
                 for request in requests]
-    log_path = files / "llama-server-warmed.log"
-    record.update(arm=candidate, context=WARMED_CONTEXT, repeats=WARMED_REPEATS, log=log_path.name,
+    log_path = files / ("llama-server-warmed-stock.log" if stock else "llama-server-warmed.log")
+    record.update(arm=arm, context=WARMED_CONTEXT, repeats=WARMED_REPEATS, log=log_path.name,
                   startup_warmup=True, n_predict={request["id"]: request["params"]["n_predict"] for request in requests},
                   samples=[])
     fresh_rows, reused_rows = [], []
@@ -573,8 +578,9 @@ def _run_warmed(document, request_id, files, extension, candidate, requests, rec
 
     try:
         _, record["launch"] = launch(document, request_id, None, [], 0, 0, log_path,
-                                     arm_name=candidate, env_override={extension["env_gate"]: "1"},
-                                     pinned_image=document["engine"]["config"]["digest"],
+                                     arm_name=arm, env_override={extension["env_gate"]: "0" if stock else "1"},
+                                     pinned_image=(extension["baseline_image_id"] if stock else
+                                                   document["engine"]["config"]["digest"]),
                                      benchmark=benchmark, warmed_context=WARMED_CONTEXT)
     except VerificationError as exc:
         record.update(status="failed", diagnostic=exc.diagnostic)
@@ -599,6 +605,9 @@ def _run_warmed(document, request_id, files, extension, candidate, requests, rec
 
 
 def _warmed_section(warmed):
+    if "stock" in warmed:
+        candidate = {key: value for key, value in warmed.items() if key != "stock"}
+        return f'Stock. {_warmed_section(warmed["stock"])} Candidate. {_warmed_section(candidate)}'
     status = warmed["status"]
     if status == "not_run":
         return "Not run because smoke did not pass."
@@ -695,12 +704,15 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
         outcome = "partial"
     if smoke := evidence.get("smoke"):
         warmed = evidence["warmed_benchmark"]
-        if smoke["status"] == "failed" or warmed["status"] == "failed":
+        warmed_arms = [warmed]
+        if "stock" in warmed:
+            warmed_arms.append(warmed["stock"])
+        if smoke["status"] == "failed" or any(row["status"] == "failed" for row in warmed_arms):
             outcome = "failed"
-        elif warmed["status"] == "partial":
+        elif any(row["status"] == "partial" for row in warmed_arms):
             outcome = "partial"
-        if warmed["status"] in {"partial", "failed"}:
-            codes.append(warmed.get("diagnostic", {}).get("code", "warmed_measurements_incomplete"))
+        codes.extend(row.get("diagnostic", {}).get("code", "warmed_measurements_incomplete")
+                     for row in warmed_arms if row["status"] in {"partial", "failed"})
     summary = f"Paired greedy verification {outcome}."
     if codes:
         summary += " " + ", ".join(dict.fromkeys(codes)) + "."
@@ -752,8 +764,10 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
     roles, requests, proofs, paired, reuse = {}, [], {}, {}, {}
     settings = package["contract"]["document"].get("extensions", {}).get(EXTENSION)
     promote = isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
+    smoke_start = time.monotonic_ns()
+    native = prepare_native is not None
     try:
-        extension, roles, requests = _fixture(package)
+        extension, roles, requests = _fixture(package, native=native)
         evidence["fixture"] = extension
         document, launch = _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server,
                                      launch, load_image, prepare_native)
@@ -777,19 +791,31 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
         evidence["diagnostic"] = dict(code="engine_preparation_failed", recipient="lab_manager", message=str(exc))
     evidence.update(checks=proofs, parity_by_request=paired, exact_prefix_reuse_by_arm=reuse)
     if promote:
+        required = CHECKS if native else ("candidate_activation", "greedy_token_parity")
         smoke_passed = (
             "diagnostic" not in evidence
-            and all(proofs.get(check, {}).get("verdict") == "pass"
-                    for check in ("candidate_activation", "greedy_token_parity"))
+            and all(proofs.get(check, {}).get("verdict") == "pass" for check in required)
             and proofs["candidate_opt_out"]["verdict"] != "fail"
             and all(arm.get("ready") and "diagnostic" not in arm
                     and all(row.get("complete") and "diagnostic" not in row for row in arm["requests"].values())
                     for arm in evidence["arms"].values())
         )
-        evidence["smoke"] = dict(status="passed" if smoke_passed else "failed")
+        evidence["smoke"] = dict(status="passed" if smoke_passed else "failed",
+                                 elapsed_ns=time.monotonic_ns() - smoke_start)
         warmed = evidence["warmed_benchmark"] = dict(status="not_run")
         if smoke_passed:
+            warm_start = time.monotonic_ns()
+            stock = {}
+            if native:
+                _run_warmed(document, request_id, files, extension, roles["baseline"], requests, stock,
+                            await_server, launch, stock=True)
+            candidate_start = time.monotonic_ns()
             _run_warmed(document, request_id, files, extension, roles["candidate"], requests, warmed,
                         await_server, launch)
+            if native:
+                warmed["stock"] = dict(stock, elapsed_ns=candidate_start - warm_start)
+            end = time.monotonic_ns()
+            warmed["candidate_elapsed_ns"] = end - candidate_start
+            warmed["elapsed_ns"] = end - warm_start
     _write(files / ARTIFACT, evidence)
     _write_report(package, output, evidence, roles, requests, proofs, paired, reuse, started)

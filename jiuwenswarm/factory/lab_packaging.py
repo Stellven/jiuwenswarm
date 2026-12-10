@@ -1776,9 +1776,12 @@ def build_v2_execution_package(
             test["measure"] = [metric for metric in test.get("measure", ())
                                if metric not in {"warm_decode_tok_s", "bit_exact_parity"}]
             test["arms"] = [stock, arm_id]
+        correctness_checks = contract_doc["correctness"]["checks"]
+        requested_ids = {test["id"] for test in m2_tests}
+        explicit_checks = [check for check in correctness_checks if check["id"] in requested_ids]
         check_tests = [
             dict(id=check["id"], check=check["id"], arms=arms_for(contract_doc, check["applies_to"]))
-            for check in contract_doc["correctness"]["checks"]
+            for check in explicit_checks or correctness_checks
         ]
         # Shared-prefix throughput and token parity have narrower sample sets.
         metrics = [

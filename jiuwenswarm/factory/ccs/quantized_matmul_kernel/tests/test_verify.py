@@ -188,6 +188,32 @@ class VerifyTest(unittest.TestCase):
         self.assertFalse(output["done"])
         self.assert_status(output, "activation_markers", "fail")
         self.assertIn(f"{PREFIX}: inactive (", self.get_check(output, "activation_markers")["detail"])
+
+    def test_x86_dot_product_scope_and_activation_marker(self):
+        name = "ggml/src/ggml-cpu/arch/x86/quants.c"
+        source = self.checkout / name
+        source.parent.mkdir(parents=True)
+        source.write_text("int stock_x86_kernel;\n")
+        self.git("add", name)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "x86 base")
+        marker = "quantized_matmul_kernel: x86 dot active"
+        source.write_text(
+            'void dispatch(void) {\n'
+            '    const char *gate = getenv("LLAMA_QMM_SWITCH");\n'
+            '    if (gate) {\n'
+            f'        GGML_LOG("{marker}");\n'
+            '    }\n'
+            '}\n'
+        )
+        inputs = self.inputs(target="x86_64_cpu", markers=[marker])
+        output = verify(inputs)
+        self.assertTrue(output["done"], output)
+        self.assert_status(output, "x86_kernel_path", "pass")
+        self.assert_status(output, "native_gate_behavior", "info")
+        self.assertFalse(verify(self.inputs())["done"])
+        (self.checkout / PROTECTED).write_text("int touched_protected;\n")
+        self.assert_status(verify(inputs), "protected_paths", "fail")
         self.assert_status(output, "git_apply_check", "pass")
 
     def test_missing_marker_and_stats_field(self):
