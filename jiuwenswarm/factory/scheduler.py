@@ -1231,7 +1231,7 @@ def _repeated(host, task_id, earlier, identity):
     return False
 
 
-def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *, turn=None):
+def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *, turn=None, automatic=False):
     """Admit or refuse a proposed final node contract. Control code: it never edits the proposal.
 
     Inside one transaction it rechecks the run state (operator hold, run pause, the owner's contract pin), the
@@ -1283,6 +1283,8 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
         if attempts_used(host, task_id, node_id) >= cap:
             owner.append(f'node {node_id} has used its {cap} attempts (constraints.scheduler.max_node_attempts)')
         identity = {}
+        if automatic and (node.get('checks_after') or node.get('reopen') or 'retry_from' in node):
+            return dict(admitted=False, node_id=node_id, outcome='revision_needed')
         if owner:
             found, outcome = owner + stale, 'owner_decision_needed'
         elif stale:
@@ -1301,14 +1303,27 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                                                planner_advice=planner_binding_advice(host, task, prelim))
                     except Exception as exc:  # match the host-error handling of the preliminary comparison
                         found, outcome = [f'{type(exc).__name__}: {exc}'], 'host_error'
+            if not found and automatic:
+                found = _automatic_binding_problems(final, known)
             if not found:
                 identity = _attempt_identity(host, task, graph, node, prelim, final, known)
+                if automatic:
+                    from .node_check import _require_active_release
+                    from .node_contract import checker_tools
+
+                    for _, tool in checker_tools(final):
+                        cc, _, capability = tool['tool'].rpartition('.')
+                        _require_active_release(identity['cc_releases'][cc], capability)
+                    if not unfinished and any(item.get('pending') for item in identity['inputs'].values()):
+                        found = ['The ready node has unresolved input evidence']
         if not found and not unfinished:
             if _repeated(host, task_id, earlier, identity) and not node.get('checks_after'):
                 found = ['an identical final contract (same contract, inputs and capsule releases) already ran for '
                          f'{node.get("node_contract") or node_id} without completing; something must change']
         now = time.time()
         if found:
+            if automatic:
+                return dict(admitted=False, node_id=node_id, problems=found, outcome=outcome)
             _refuse(host, task_id, node, dict(by=by, problems=found, outcome=outcome, proposal_digest=final_digest,
                                               rationale=rationale if isinstance(rationale, str) else None,
                                               turn_id=turn_id, spec_gap=final is None), now)
@@ -1331,14 +1346,28 @@ def finalize(store, task_id, node_id, final, rationale, by='scheduler-agent', *,
                 graph_rev=view['rev'], bound_ccs=[entry['cc'] for entry in final['ccs']])
 
 
-def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
+def _automatic_binding_problems(final, known):
+    capability = (final.get('work') or {}).get('capability')
+    if not capability:
+        return []
+    cc, _, name = capability.rpartition('.')
+    info = known.get(cc, {})
+    role = info.get('capability_roles', {}).get(name)
+    if (cc not in {entry['cc'] for entry in final['ccs']}
+            or name not in info.get('capabilities', ()) or role not in (None, 'actor', 'both')):
+        return [f'{capability} is not an actor capability of the bound release']
+    return []
+
+
+def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=(), work=None):
     """SC-05: Deterministically finalize ready nodes with zero scheduler LLM turns."""
     from .node_finalize import deterministic_final
     from .taskgraph import plan_get
 
     host = getattr(store, '_store', store)
     task = host.get_task(task_id)
-    work = next_work(host, task_id)
+    if work is None:
+        work = next_work(host, task_id)
     candidates = work.get('to_finalize') or []
     if not candidates:
         return []
@@ -1359,13 +1388,14 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=()):
         prelim = preliminary_for(task, node, contracts)
         if not prelim:
             continue
-        proposed = deterministic_final(host, task, graph, node, prelim, known, contracts=contracts)
-        if proposed is None:
-            continue
         try:
+            selected = selected_catalog(host, task_id, key)
+            proposed = deterministic_final(prelim, node, known.keys() | selected.keys())
+            if proposed is None:
+                continue
             res = finalize(host, task_id, key, proposed,
                            rationale='Deterministic ready-node binding (SC-05, zero model turns)',
-                           by='scheduler-deterministic', turn=None)
+                           by='scheduler-deterministic', automatic=True)
             if isinstance(res, dict) and res.get('admitted'):
                 finalized.append(key)
             else:

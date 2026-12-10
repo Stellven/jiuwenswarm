@@ -1,11 +1,15 @@
 """Build an immutable llama.cpp checkout into a standalone CPU or Spark application."""
 from __future__ import annotations
 
+from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
+import stat
 import subprocess
 import tarfile
 import time
@@ -66,15 +70,71 @@ def _cross_settings(cross, compile_env):
 
 
 
-def build(request, out):
+def _cache_profile(request, flags, toolchain, compile_env, launcher):
+    from .native_sandbox import SYSTEM_PATH
+
+    commands = ['cmake', 'make', 'ld', 'as', compile_env.get('CC', 'cc'),
+                compile_env.get('CXX', 'c++'), launcher]
+    tools = {}
+    for command in filter(None, commands):
+        # Explicit compiler flags remain in the environment identity below.
+        if command.split() and (path := shutil.which(command.split()[0], path=SYSTEM_PATH)):
+            tools[path] = _sha(Path(path))
+    profile = dict(flags=flags, toolchain=toolchain, binaries=tools, env=compile_env,
+                   cross=request.get('cross_toolchain'), target=request.get('target'),
+                   recipe=request.get('recipe_sha256'), worker=request.get('engine_sha256'))
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
+def _source_stamps(source, index, previous):
+    """Preserve mtimes for an unchanged checkout layout and regular file type."""
+    entries = {}
+    for line in index.split('\0'):
+        if line:
+            identity, name = line.split('\t', 1)
+            entries[name] = identity
+    compatible = entries.keys() == previous.keys()
+    if compatible:
+        for name, identity in entries.items():
+            old = previous[name][0]
+            mode = identity.split()[0]
+            if old != identity and (old.split()[0] != mode or mode not in {'100644', '100755'}
+                                    or Path(name).name == '.gitattributes'):
+                compatible = False
+                break
+
+    stamps = {}
+    for name, identity in entries.items():
+        mtime = None
+        if identity.startswith(('100644 ', '100755 ')):
+            path = source / name
+            file = path.lstat()
+            if not stat.S_ISREG(file.st_mode):
+                raise ValueError('Build snapshot contains an unexpected file type')
+            mtime = file.st_mtime_ns
+            if compatible and previous[name][0] == identity:
+                mtime = previous[name][1]
+                os.utime(path, ns=(file.st_atime_ns, mtime), follow_symlinks=False)
+        stamps[name] = [identity, mtime]
+    return stamps, compatible
+
+
+def build(request, out, *, cache_root=None):
     out.mkdir(parents=True, exist_ok=True)
     record = dict(status='failed', delivery='native', source=dict(request['source']),
                   seconds={}, toolchain={}, jobs=0, flags=list(FLAGS))
     source = out / 'source'
-    directory = out / 'cmake'
+    local_output = out / 'cmake'
+    directory = local_output
+    compiler_cache = None
+    launcher = None
+    from . import native_sandbox
+    build_path = native_sandbox.BUILD_MOUNT
+    source_path = native_sandbox.SOURCE_MOUNT
     checkout = request['source']
     started = time.monotonic()
-    compile_env = request.get('env', {})
+    compile_env = {key: value for key, value in request.get('env', {}).items()
+                   if key in native_sandbox.COMPILE_ENV}
     cross = request.get('cross_toolchain')
     toolchain_env, readonly = {}, ()
 
@@ -84,7 +144,8 @@ def build(request, out):
         env = {'PATH': os.defpath, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
         if isolated:
             args = native_sandbox.command(args, source, directory, compile_env, readonly=readonly,
-                                          toolchain_env=toolchain_env)
+                                          toolchain_env=toolchain_env, stable_paths=True,
+                                          compiler_cache=compiler_cache, launcher=launcher)
             env = {}
         with (out / f'{phase}.log').open('w') as log:
             done = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE if capture else log,
@@ -96,8 +157,7 @@ def build(request, out):
             raise ValueError(f'{phase} failed with status {done.returncode}')
         return done.stdout.strip() if capture else None
 
-    from . import native_sandbox
-
+    stack = ExitStack()
     try:
         if platform.machine() not in {'x86_64', 'amd64'}:
             raise ValueError('x86-64 CPU compilation requires an x86-64 worker')
@@ -125,18 +185,72 @@ def build(request, out):
             record['toolchain']['cross_cxx'] = run(
                 'cross-cxx-version', [toolchain_env['CROSS_TOOLCHAIN_BIN'] + '/aarch64-linux-gnu-g++', '--version'],
                 capture=True, isolated=True).splitlines()[0]
-        run('configure', ['cmake', '-S', str(source), '-B', str(directory), *record['flags']], isolated=True)
-        run('compile', ['cmake', '--build', str(directory), '--target', 'llama-server', '--parallel', str(jobs)],
+        manifest = None
+        stamps = {}
+        record['cache'] = dict(launcher=None, incremental_hit=False, clean_fallback=False)
+        if cache_root is not None:
+            launcher = next((name for name in ('ccache', 'sccache')
+                             if shutil.which(name, path=native_sandbox.SYSTEM_PATH)), None)
+        if launcher or (cache_root is not None and request.get('incremental')):
+            profile = _cache_profile(request, record['flags'], record['toolchain'], compile_env, launcher)
+            cache = cache_root / profile
+            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if launcher:
+                compiler_cache = cache / launcher
+                compiler_cache.mkdir(exist_ok=True, mode=0o700)
+            record['cache'].update(launcher=launcher, profile=profile)
+            if request.get('incremental'):
+                lock = stack.enter_context((cache / 'cmake.lock').open('a'))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass  # A concurrent build can proceed in its private directory.
+                else:
+                    directory = cache / 'cmake'
+                    manifest = cache / 'source-stamps.json'
+                    try:
+                        previous = json.loads(manifest.read_text())
+                    except (FileNotFoundError, ValueError):
+                        previous = {}
+                    manifest.unlink(missing_ok=True)  # Interrupted and failed builds cannot seed the next one.
+                    index = run('source-index', ['git', '-C', str(source), 'ls-files', '--stage', '-z'], capture=True)
+                    stamps, compatible = _source_stamps(source, index, previous)
+                    hit = compatible and directory.is_dir()
+                    if not hit and directory.exists():
+                        shutil.rmtree(directory)
+                    if hit:
+                        # CMake can leave obsolete libraries after changes to the target graph.
+                        bin_dir = directory / 'bin'
+                        if bin_dir.is_symlink():
+                            bin_dir.unlink()
+                        elif bin_dir.exists():
+                            shutil.rmtree(bin_dir)
+                    record['cache']['incremental_hit'] = hit
+        launcher_flags = [f'-DCMAKE_{lang}_COMPILER_LAUNCHER={launcher}'
+                          for lang in ('C', 'CXX', 'CUDA')] if launcher else []
+        configure = ['cmake', '-S', str(source_path), '-B', str(build_path), *record['flags'], *launcher_flags]
+        try:
+            run('configure', configure, isolated=True)
+        except ValueError:
+            if manifest is None:
+                raise
+            record['cache'].update(incremental_hit=False, clean_fallback=True)
+            (out / 'configure.log').rename(out / 'configure-incremental.log')
+            record['seconds']['configure-incremental'] = record['seconds']['configure']
+            directory = local_output
+            manifest = None
+            run('configure', configure, isolated=True)
+        run('compile', ['cmake', '--build', str(build_path), '--target', 'llama-server', '--parallel', str(jobs)],
             isolated=True)
         executable = directory / 'bin/llama-server'
         native_sandbox.output_file(executable, directory)
-        header = run('verify-elf', ['readelf', '-h', str(executable)], capture=True, isolated=True)
+        header = run('verify-elf', ['readelf', '-h', str(build_path / 'bin/llama-server')], capture=True, isolated=True)
         machine = 'AArch64' if cross else 'Advanced Micro Devices X86-64'
         if machine not in header:
             raise ValueError(f'The compiled binary does not have the {machine} ABI')
         if cross:
             images = run('verify-cuda', [toolchain_env['CUDA_TOOLKIT_ROOT'] + '/bin/cuobjdump', '--list-elf',
-                                        str(executable.parent / 'libggml-cuda.so')], capture=True, isolated=True)
+                                        str(build_path / 'bin/libggml-cuda.so')], capture=True, isolated=True)
             if 'sm_121' not in images:
                 raise ValueError('The compiled CUDA library does not contain SM121 code')
             from .lab_build import SPARK_RUNTIME
@@ -145,12 +259,24 @@ def build(request, out):
         members = [executable, *sorted(executable.parent.glob('*.so*'))]
         files = {}
         for member in members:
-            with native_sandbox.output_file(member, directory).open('rb') as stream:
-                files[member.name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            verified = native_sandbox.output_file(member, directory)
+            if directory != local_output:
+                sealed = local_output / 'bin' / member.name
+                sealed.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(verified, sealed)
+                verified = sealed
+            files[member.name] = _sha(verified)
+        executable = local_output / 'bin/llama-server'
+        if manifest is not None:
+            pending = manifest.with_suffix('.tmp')
+            pending.write_text(json.dumps(stamps))
+            pending.replace(manifest)
         record.update(status='success', failure_stage=None, runtime_files=files,
                       executable={'path': str(executable), 'sha256': files[executable.name]})
     except (OSError, ValueError) as exc:
         record['error'] = str(exc)
+    finally:
+        stack.close()
     record['build_wall_seconds'] = time.monotonic() - started
     return record
 

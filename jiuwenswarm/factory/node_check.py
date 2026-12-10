@@ -496,10 +496,12 @@ def closure_checks(host, task_id, patch):
         cited = set(node['evidence_ids']) | set(change.get('evidence_ids', []))
         spec = effective_spec(host.get_task(task_id), node) or {'outputs': []}
         if 'ccs' in spec:
-            for part in signoffs(host, task_id, node).values():
-                if part['obs_id'] in cited and part['passed']:
-                    for check in part['measurements']:
-                        if check.get('fresh_verdict'):
+            parts, verdict, _ = _decision_state(host, task_id, node)
+            decisions = [verdict] if _is_deterministic_only(spec) else parts.values()
+            for decision in decisions:
+                if decision and decision['obs_id'] in cited and decision['passed']:
+                    for check in decision['measurements']:
+                        if check.get('fresh_verdict') and check['obs_id'] not in results:
                             results[check['obs_id']] = NodeChecks(host)._recheck(task_id, check)
             continue
         for entry in outputs_of(spec):
@@ -1529,6 +1531,8 @@ def _decision_state(host, task_id, node):
 
 
 def _matching_signoffs(request, parts):
+    if request.get('reviewer') == 'host:deterministic':
+        return True  # This verdict records and validates its own complete measurements.
     return (all(row['passed'] for row in parts.values())
             and request['signoffs'] == {cc: row['obs_id'] for cc, row in parts.items()})
 
@@ -2159,6 +2163,7 @@ class NodeChecks:
     def _start_decision(self, task, node, context, selector, candidates, claim, background):
         from .final_binding import freeze_binding
         spec = context['check']
+        deterministic_only = _is_deterministic_only(spec)
         if node.get('check') != spec:
             raise CheckError('The graph check differs from its node contract')
         parts = {'cc:' + c['cc']: c for c in spec['ccs']}
@@ -2173,7 +2178,18 @@ class NodeChecks:
             required = {o['name'] for o in outputs.values() if o.get('required', True)}
             required.update(o for c in parts.values() for o in c['outputs'])
             allowed = outputs.keys()
-            tool_outputs = set()
+            tool_outputs = {entry['name'] for entry in tool_entries(spec)} if deterministic_only else set()
+            if deterministic_only:
+                ports = {}
+                for entry in tool_entries(spec):
+                    if candidates.get(entry['name'], {}).get('verifier_inputs'):
+                        verifier = self._prepare_verifier(entry, binding['releases'])
+                        capability, _ = self._capability_spec(verifier)
+                        ports.setdefault(entry['name'], set()).update(capability['takes'])
+                for name, accepted in ports.items():
+                    supplied = candidates[name]['verifier_inputs']
+                    if not isinstance(supplied, dict) or supplied.keys() - accepted:
+                        raise CheckError(f'{name}: verifier_inputs must name inputs of a contracted checker tool')
         else:
             required = allowed = set(parts[selector]['outputs'])
             _, staged = _staged_document(task)
@@ -2220,26 +2236,20 @@ class NodeChecks:
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
                                        {name: snapshot[1] for name, snapshot in snapshots.items()})
-        deterministic_only = _is_deterministic_only(spec)
         signed = {}
-        if selector == 'node':
+        if selector == 'node' and not deterministic_only:
             latest = signoffs(self.store, task_id, node)
-            if deterministic_only:
-                for cc_id, part in latest.items():
-                    if part and part.get('passed') and part.get('obs_id'):
-                        signed[cc_id] = part['obs_id']
-            else:
-                for cc in spec['ccs']:
-                    part = latest.get(cc['cc'])
-                    if (not part or not part['passed'] or part['binding'] != binding['digest'] or
-                            any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
-                        raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
-                    signed[cc['cc']] = part['obs_id']
-        reviewer = self.reviewer
+            for cc in spec['ccs']:
+                part = latest.get(cc['cc'])
+                if (not part or not part['passed'] or part['binding'] != binding['digest'] or
+                        any(part['candidates'][name] != digests[name] for name in cc['outputs'])):
+                    raise CheckError(f'{cc["cc"]} needs a passing sign-off for this candidate before the node verdict')
+                signed[cc['cc']] = part['obs_id']
         role = 'node_verifier' if selector == 'node' else 'checker'
         if deterministic_only:
             reviewer_id = 'host:deterministic'
         else:
+            reviewer = self.reviewer
             if reviewer is None:
                 raise ExecutionError(f'No {role} reviewer configured for {selector}')
             reviewer_id = reviewer.identity
@@ -2308,6 +2318,7 @@ class NodeChecks:
     def _deterministic_node_check(self, task, node, context, binding, req, values, subjects):
         """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
         task_id = task['task_id']
+        values.update(session_id=uuid.uuid4().hex, decided_by='host', deterministic=True)
         for out in context['check']['outputs']:
             name = out['name']
             if name not in subjects:
@@ -2319,47 +2330,48 @@ class NodeChecks:
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
             if not row['passed']:
-                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
-                                             likely_cause='work', severity='blocker'))
+                self._deterministic_failure(values, row, name)
+                return
         spec = context['check']
         selector = req['output']
-        if selector == 'node':
-            signed = signoffs(self.store, task_id, node)
-            if not _matching_signoffs(req, signed):
-                raise SupersededDecision('A CC sign-off changed after the node verdict was reserved')
-            for name, subject in subjects.items():
-                require_signed_candidate(name, req, signed, subject)
-        else:
+        if selector != 'node':
             cc_id = selector.removeprefix('cc:')
             spec = dict(spec, ccs=[cc for cc in spec['ccs'] if cc['cc'] == cc_id])
-            signed = {}
         for entry in tool_entries(spec):
             name = entry['name']
             if name not in subjects:
-                continue
-            owner, _ = _split(entry['verifier'])
-            if any(row['passed'] and row['entry'] == entry and not row.get('fresh_verdict')
-                   for row in signed.get(owner, {}).get('measurements', ())):
                 continue
             inputs = dict(req['subjects'][name]['inputs'])
             if supplied := inputs.get('verifier_inputs'):
                 verifier = self._prepare_verifier(entry, binding['releases'])
                 capability, _ = self._capability_spec(verifier)
                 inputs['verifier_inputs'] = {k: v for k, v in supplied.items() if k in capability['takes']}
-            measure = self._measure(task, node, context, entry, **inputs)
-            row = self._measurement(task_id, measure)
+            row = self._measurement(task_id, self._measure(task, node, context, entry, **inputs))
             values['measurements'].append(row)
+            if row['kind'] == 'diff' and (row['head'], row['diff_sha256']) != (
+                    subjects[name]['head'], subjects[name]['diff_sha256']):
+                raise ExecutionError(f'{name}: {entry["verifier"]} checked a different patch than the reserved candidate')
             if not row['passed']:
-                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
-                                             likely_cause='work', severity='blocker'))
-        values['session_id'] = uuid.uuid4().hex
-        values['decided_by'] = 'host'
-        values['deterministic'] = True
-        if values['issues']:
-            values.update(passed=False, outcome='fail',
-                          reason='Deterministic check failed: ' + str(values['issues'][0].get('what', 'failed'))[:300])
-        else:
-            values.update(passed=True, outcome='pass', reason='passed (deterministic host check)')
+                self._deterministic_failure(values, row, name)
+                return
+
+        if selector == 'node':
+            entries = dict(outputs=[row['entry'] for row in values['measurements']])
+            rows = {(r['output'], r['entry'].get('verifier')): r for r in values['measurements']}
+            decided = {key: rows[entry['name'], entry.get('verifier')]
+                       for key, entry in selectable_entries(entries).items()}
+            if problems := obligation_results(context, entries, decided):
+                values['issues'].extend(dict(what=problem, severity='blocker', likely_cause='contract',
+                                             evidence=context['digest']) for problem in problems)
+                values.update(outcome='fail', reason=problems[0])
+                return
+        values.update(passed=True, outcome='pass', reason='passed (deterministic host check)')
+
+    @staticmethod
+    def _deterministic_failure(values, row, name):
+        values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
+                                     likely_cause='work', severity='blocker'))
+        values.update(outcome=row['outcome'], reason=row['reason'], decided_by='host')
 
     def _judge(self, req, task_id, node_id, selector):
         from .final_binding import binding_record, require_binding_current, require_final
@@ -2368,6 +2380,7 @@ class NodeChecks:
         values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
                       measurements=[], session_id=None, agent_reply=None)
         artifacts = []
+        invoked_reviewer = False
         try:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
@@ -2375,8 +2388,8 @@ class NodeChecks:
             task = self.store.get_task(task_id)
             context = require_final(self.store, task_id, node_id, purpose='node checks')
             deterministic_only = _is_deterministic_only(context['check']) and req.get('reviewer') == 'host:deterministic'
-            reviewer = self.reviewer
             if not deterministic_only:
+                reviewer = self.reviewer
                 if reviewer is None:
                     raise ExecutionError(f'No reviewer configured for {selector}')
                 if not req['reviewer'] or reviewer.identity != req['reviewer']:
@@ -2422,6 +2435,7 @@ class NodeChecks:
                         values['packet_sha256'] = _sha(packet)
                     inconclusive = None
                     try:
+                        invoked_reviewer = True
                         reply, passed = _role_decision(reviewer, role, packet, workspace)
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
@@ -2464,17 +2478,21 @@ class NodeChecks:
         except Exception as exc:  # Classify error_kind so Scheduler only retries transient transport failures.
             values.update(passed=False, outcome='error', error_kind=_classify_error_kind(exc),
                           reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
-        try:
-            from . import telemetry
-            telemetry.emit_reviewer_call(
-                self.store.home, task_id, node_id=node_id, selector=selector, role=role,
-                reviewer=values.get('reviewer'), outcome=values.get('outcome'),
-                passed=bool(values.get('passed')), decided_by=values.get('decided_by', 'reviewer'),
-                duration_ms=int((time.monotonic() - started_mono) * 1000),
-                error_kind=values.get('error_kind'),
-            )
-        except Exception:
-            pass
+        if invoked_reviewer:
+            try:
+                from . import telemetry
+                telemetry.emit_reviewer_call(
+                    self.store.home, task_id, node_id=node_id, selector=selector, role=role,
+                    reviewer=values.get('reviewer'), outcome=values.get('outcome'),
+                    passed=bool(values.get('passed')), decided_by=values.get('decided_by', 'reviewer'),
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    error_kind=values.get('error_kind'),
+                    session_id=values['session_id'],
+                )
+            except Exception:
+                pass
+        else:
+            values['decided_by'] = 'host'
         return self._record(task_id, node_id, values, artifacts)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
@@ -2525,9 +2543,6 @@ class NodeChecks:
                     subject['delivery'] = dict(delivery, measurement=measured['obs_id'])
                     subject['delivery']['report'] = [review_record(self.store.read(task['task_id'], report_id))
                                                      for report_id in delivery.get('evidence_ids', [])]
-        artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
-        traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
-                                 {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()))
         for name in req['subjects'].keys() - set(cc['outputs']):
             out = next(o for o in context['check']['outputs'] if o['name'] == name)
             measured = self._measure(task, node, context, out, **req['subjects'][name]['inputs'])
@@ -2568,6 +2583,9 @@ class NodeChecks:
                 values['findings'].append(dict(output=name, tool=tool, what=row['reason'],
                                                evidence=row['obs_id'], checks=_tool_feedback(_repair_rows(checks))))
                 return None
+        artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
+        traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
+                                 {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()))
         kit_files = workspace / 'checker'
         kit_files.mkdir()
         for path in kit['materials'].values():
@@ -2751,7 +2769,6 @@ class NodeChecks:
                 {cc: c['obs_id'] for cc, c in signed.items()} != req['signoffs']):
             raise SupersededDecision('A CC sign-off changed after the node verdict was reserved')
         results = {}
-        linked = self._review_subject_artifacts(task_id, subjects)
         submitted = {r['artifact_id'] for subject in subjects.values()
                      for r in subject.get('records', []) if 'artifact_id' in r}
         for out in context['check']['outputs']:
@@ -2762,6 +2779,9 @@ class NodeChecks:
             measure = self._measure(task, node, context, out, **inputs)
             row = self._measurement(task['task_id'], measure)
             values['measurements'].append(row)
+            if not row['passed']:
+                self._deterministic_failure(values, row, name)
+                return None
             results[name] = {k: row[k] for k in ('passed', 'reason', 'found', 'obs_id', 'source_artifacts') if k in row}
             if out['kind'] == 'diff':
                 ancestry = _source_ancestry(self.store, task_id, node['node_id'], inputs['checkout'], row['head'])
@@ -2769,9 +2789,7 @@ class NodeChecks:
                     results[name]['source_ancestry'] = ancestry
             if out['kind'] == 'image' and row['passed']:
                 self._attach_build_evidence(values, name, row)
-            if not row['passed']:
-                values['issues'].append(dict(output=name, what=row['reason'], evidence=row['obs_id'],
-                                             likely_cause='work', severity='blocker'))
+        linked = self._review_subject_artifacts(task_id, subjects)
         all_measures = [m for part in signed.values() for m in part['measurements']]
         for measurement in all_measures:
             aid = (measurement.get('verifier') or {}).get('sealed_artifact')
@@ -2793,7 +2811,8 @@ class NodeChecks:
             values['issues'].append(dict(what=problem, severity='blocker', likely_cause='contract',
                                          evidence=context['digest']))
         if values['issues']:
-            values.update(outcome='fail', reason='A required host check failed')
+            values.update(outcome='fail', reason=problems[0])
+            return None
         final = context['final']
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})

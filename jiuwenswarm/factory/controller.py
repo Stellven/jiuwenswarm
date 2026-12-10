@@ -706,9 +706,10 @@ class Controller:
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
-                if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
-                    _sched.auto_finalize_ready(self.store, task_id)
                 work = _sched.next_work(self.store, task_id)
+                if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
+                        self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
+                    work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
                     from .node_worker import worker_start_problem
                     if problem := worker_start_problem(self.home, work):
@@ -755,7 +756,7 @@ class Controller:
                         state['outcome'] = 'waiting'
                         self._save(task_id, state)
                         return self.status(task_id)
-                    await self.sleep(min(15, remaining['wall_clock_s']))
+                    await self.sleep(min(1, remaining['wall_clock_s']))
                     self._reconcile(task_id)
                     self._save(task_id, state)
                     if self._paused(task_id, state):  # the jobs keep running; the next run records them
@@ -1126,9 +1127,11 @@ class Controller:
         from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
-        if (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None):
-            sched.auto_finalize_ready(self.store, task_id)
-        all_pending = sched.next_work(self.store, task_id)['to_finalize']
+        work = sched.next_work(self.store, task_id)
+        if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+                self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
+            work = sched.next_work(self.store, task_id)
+        all_pending = work['to_finalize']
         pending = [i for i in all_pending if i['node_id'] not in state.get('parallel_stuck', {})]
         max_nodes, _, _ = parallel.settings(self.store.get_task(task_id))
         if len(pending) > 1 and max_nodes > 1 and self.scheduler is None:

@@ -646,109 +646,29 @@ def draft_final(prelim):
     return final
 
 
-def deterministic_final(host, task, graph, node, prelim, known, *, contracts=None):
-    """SC-05: Deterministically finalize a ready node with zero LLM turns when unambiguous.
-
-    Returns a validated final node contract dict, or None to defer to the LLM scheduler
-    (for example when non-CC dynamic slots, unfixed bounds, unresolved upstream inputs,
-    or post-failure reopenings require model judgment).
-    """
-    if not isinstance(prelim, dict):
-        return None
-    if node.get('checks_after') or node.get('reopen'):
-        return None
-    if any(s.get('at') != 'ccs' for s in (prelim.get('slots') or [])):
-        return None
-    if prelim.get('bounds'):
+def deterministic_final(prelim, node, known):
+    """Draft fixed Planner bindings or an unambiguous legacy binding."""
+    if not isinstance(prelim, dict) or node.get('checks_after') or node.get('reopen') or 'retry_from' in node:
         return None
 
     from . import cc_roster
-    from .contract import load_for_task
-    from .node_contract import dispatched_catalog
-    from .scheduler import (
-        _contracts,
-        _resolve,
-        capsule_roots,
-        planner_binding_advice,
-        proposal_problems,
-        selected_catalog,
-    )
-
-    resolved_inputs = _resolve(host, task, prelim, graph.get('nodes', []), node)
-    if any(isinstance(v, dict) and v.get('pending') for v in resolved_inputs.values()):
-        return None
-
-    selected = selected_catalog(host, task['task_id'], node['node_id'])
-    node_known = dict(known)
-    node_known.update({cc: dict(pin, purpose='Qualified capsule returned for this node') for cc, pin in selected.items()})
 
     final = draft_final(prelim)
-    constraints = task.get('constraints') or {}
-    exploratory = bool(
-        constraints.get('lab_delivery') == 'custody'
-        or constraints.get('exploratory_source_delivery')
-        or constraints.get('actor_only_source_delivery')
-    )
-    if exploratory and (prelim.get('verifier') or {}).get('review') is not True:
-        final['verifier'] = dict(final.get('verifier') or {}, review=False)
-
-    if not final.get('ccs'):
-        work = prelim.get('work') or {}
-        candidates = []
-        cap = work.get('capability')
-        if isinstance(cap, str) and '.' in cap:
-            cc_prefix = cap.rpartition('.')[0]
-            if cc_prefix in node_known:
-                candidates.append(cc_prefix)
-        if not candidates:
-            eligible = [c for c in (work.get('eligible_ccs') or []) if c in node_known]
-            if len(eligible) == 1:
-                candidates = eligible
-            elif len(eligible) > 1:
-                return None
-        if not candidates:
-            defaults = [c for c in cc_roster.default_ccs_for_kind(node.get('kind', '')) if c in node_known]
-            if len(defaults) == 1:
-                candidates = defaults
-        if not candidates:
-            return None
-        outputs = [o['name'] for o in (final.get('outputs') or []) if o.get('required', True)] or [
-            o['name'] for o in (final.get('outputs') or [])
-        ]
-        if not outputs:
-            return None
-        final['ccs'] = [dict(cc=cc_id, outputs=outputs, checker=dict(tools=[])) for cc_id in candidates]
-
-    # Ensure every bound CC is present in known catalog.
-    if any(entry.get('cc') not in node_known for entry in (final.get('ccs') or [])):
+    if final.get('ccs'):
+        return final if all(entry['cc'] in known for entry in final['ccs']) else None
+    if node['kind'] in {'integrate', 'build'} or prelim.get('bounds') or any(
+            slot['at'] != 'ccs' for slot in prelim.get('slots', ())):
         return None
 
-    doc = contracts if contracts is not None else _contracts(host, task)
-    try:
-        contract = load_for_task(task, task['contract_id']) if doc and task.get('contract_id') else None
-        with dispatched_catalog(host, task['task_id'], capsule_roots(selected),
-                                candidate=(prelim['node_id'], selected) if selected else None):
-            if shape_problems(final):
-                return None
-            problems = proposal_problems(
-                contract,
-                doc,
-                prelim,
-                final,
-                node_known,
-                task,
-                planner_advice=planner_binding_advice(host, task, prelim),
-            )
-    except Exception as exc:
-        from . import telemetry
-        telemetry.emit(
-            host.home,
-            'scheduler.auto_finalize_error',
-            task['task_id'],
-            node_id=node['node_id'],
-            error=f'{type(exc).__name__}: {exc}',
-        )
+    work = prelim.get('work') or {}
+    capability = work.get('capability', '')
+    if capability:
+        candidates = [capability.rpartition('.')[0]]
+    else:
+        candidates = work.get('eligible_ccs') or cc_roster.default_ccs_for_kind(node['kind'])
+    if len(candidates) != 1 or candidates[0] not in known:
         return None
-    if problems:
-        return None
+    outputs = [out['name'] for out in final['outputs'] if out.get('required', True)]
+    outputs = outputs or [out['name'] for out in final['outputs']]
+    final['ccs'] = [dict(cc=candidates[0], outputs=outputs, checker=dict(tools=[]))]
     return final
