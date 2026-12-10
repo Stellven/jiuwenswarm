@@ -5,11 +5,15 @@ with zero changes to Lab Agent (spark_command_adapter.py).
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import ThreadingHTTPServer
+import io
 import json
 from pathlib import Path
+import struct
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -26,9 +30,10 @@ if str(DEPLOY_DIR) not in sys.path:
 
 import lab_loop_manager as llm  # noqa: E402
 from jiuwenswarm.factory import contract_v2  # noqa: E402
+from jiuwenswarm.factory import lab_packaging  # noqa: E402
 from jiuwenswarm.factory import release as release_mod  # noqa: E402
 from jiuwenswarm.factory.lab_agent import LabAgent  # noqa: E402
-from jiuwenswarm.factory.lab_http import RemoteMailbox, serve  # noqa: E402
+from jiuwenswarm.factory.lab_http import RemoteError, RemoteMailbox, serve  # noqa: E402
 from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for  # noqa: E402
 from jiuwenswarm.factory.lab_manager import LabManager, package_run_id  # noqa: E402
 from jiuwenswarm.factory.lab_packaging import (  # noqa: E402
@@ -47,6 +52,79 @@ if not hasattr(os, "O_DIRECTORY"):
 FACTORY_TOKEN = "factory-secret-token"
 LAB_TOKEN = "lab-secret-token"
 RSI_TOKEN = "rsi-secret-token"
+
+
+def _fixture_arm64_elf(payload: bytes) -> bytes:
+    identity = b"\x7fELF\x02\x01\x01" + bytes(9)
+    return struct.pack("<16sHHIQQQIHHHHHH", identity, 3, 183, 1, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0) + payload
+
+
+def _fixture_oci_layer(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for name, content in sorted(files.items()):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            tar.addfile(member, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def offline_oci_export(monkeypatch):
+    """Replace BuildKit only. Exercise the gateway, OCI blobs and Agent without a registry."""
+    base_layer = _fixture_oci_layer({"lib/fixture-runtime-base": b"pinned test base"})
+    base_digest = "sha256:" + hashlib.sha256(base_layer).hexdigest()
+    calls = []
+
+    def export(context, directory, platform_name, *, reproducible):
+        spec = lab_packaging.ASSEMBLY_RECIPES["llama-spark-runtime"]
+        assert platform_name == "linux/arm64" and reproducible is True
+        dockerfile = (Path(context) / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        base = next(line.split()[-1] for line in dockerfile if line.startswith("FROM "))
+        assert base == spec["runtime_base"] and "@sha256:" in base
+        entrypoint = next(json.loads(line.removeprefix("ENTRYPOINT "))
+                          for line in dockerfile if line.startswith("ENTRYPOINT "))
+        rootfs = Path(context) / "rootfs"
+        overlay = {path.relative_to(rootfs).as_posix(): path.read_bytes()
+                   for path in rootfs.rglob("*") if path.is_file()}
+        assert entrypoint[0].removeprefix("/") in overlay
+        if os.name != "nt":
+            assert (rootfs / entrypoint[0].removeprefix("/")).stat().st_mode & 0o111
+        tools_path = spec["tools_mount"]["target"].strip("/") + "/assembly-manifest.json"
+        tools = json.loads(overlay[tools_path])
+        assert tools["runtime_base"] == base
+        assert tools["pinned_tools"]
+        assert all({"test_id", "workload", "benchmark", "repeats"} <= test.keys() for test in tools["pinned_tools"])
+        destination = Path(directory)
+        blobs = destination / "blobs" / "sha256"
+        blobs.mkdir(parents=True)
+
+        def write_blob(data, media_type):
+            sha = hashlib.sha256(data).hexdigest()
+            (blobs / sha).write_bytes(data)
+            return {"digest": "sha256:" + sha, "size": len(data), "mediaType": media_type}
+
+        def write_document(document, media_type):
+            return write_blob(canonical(document).encode("utf-8"), media_type)
+
+        layer_type = "application/vnd.oci.image.layer.v1.tar"
+        layers = [write_blob(base_layer, layer_type), write_blob(_fixture_oci_layer(overlay), layer_type)]
+        config = write_document({
+            **spec["platform"],
+            "config": {"Entrypoint": entrypoint, "Env": ["FIXTURE_INHERITED_BASE=1"]},
+            "rootfs": {"type": "layers", "diff_ids": [layer["digest"] for layer in layers]},
+        }, release_mod.MEDIA["oci-config"])
+        manifest = write_document({
+            "schemaVersion": 2, "mediaType": release_mod.MEDIA["oci-manifest"], "config": config, "layers": layers,
+        }, release_mod.MEDIA["oci-manifest"])
+        (destination / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}', encoding="utf-8")
+        (destination / "index.json").write_text(canonical({
+            "schemaVersion": 2, "manifests": [{**manifest, "platform": spec["platform"]}],
+        }), encoding="utf-8")
+        calls.append([layer["digest"] for layer in layers])
+
+    monkeypatch.setattr(lab_packaging, "build_oci_layout", export)
+    return base_digest, calls
 
 
 def _http_json(method: str, url: str, body: dict | None = None, token: str | None = None) -> tuple[int, dict]:
@@ -891,25 +969,21 @@ def test_sibling_isolation_and_auto_prepare_model_pack_transfer(tmp_path):
 # ---------------------------------------------------------------------------
 # 6. Finalized factory.lab-package/2 + factory.compiled-engine/1 + assembly_recipe + factory.pack-manifest/1
 # ---------------------------------------------------------------------------
-def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_path):
-    import io
-    import tarfile
+def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_path, offline_oci_export):
     from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
 
     target_srv, target_url, target_mb = _start_target_mailbox(tmp_path, "spark-v2")
 
-    # Build a real binary tarball with factory.compiled-engine/1 manifest.json
-    bin_bytes = b"\x7fELF-FAKE-ARM64-LLAMA-SERVER-BINARY" * 64
-    lib_bytes = b"\x7fELF-FAKE-ARM64-LIBGGML-SO" * 64
+    # Use synthetic ELF headers for the offline archive fixture.
+    bin_bytes = _fixture_arm64_elf(b"LLAMA-SERVER-BINARY" * 64)
+    lib_bytes = _fixture_arm64_elf(b"LIBGGML-SO" * 64)
     bin_sha = hashlib.sha256(bin_bytes).hexdigest()
     lib_sha = hashlib.sha256(lib_bytes).hexdigest()
     ce_manifest = {
         "schema": "factory.compiled-engine/1",
         "executable": "llama-server",
-        "files": [
-            {"path": "bin/llama-server", "sha256": bin_sha, "size": len(bin_bytes)},
-            {"path": "lib/libggml.so", "sha256": lib_sha, "size": len(lib_bytes)},
-        ],
+        # The retained Builder archive names binaries by basename inside the manifest.
+        "files": {"llama-server": bin_sha, "libggml.so": lib_sha},
     }
     ce_manifest_bytes = json.dumps(ce_manifest, sort_keys=True).encode("utf-8")
     archive_path = tmp_path / "compiled-engine.tar"
@@ -917,7 +991,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         for name, data in (
             ("manifest.json", ce_manifest_bytes),
             ("bin/llama-server", bin_bytes),
-            ("lib/libggml.so", lib_bytes),
+            ("bin/libggml.so", lib_bytes),
         ):
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
@@ -937,10 +1011,14 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     # Build two model packs: (A) pre-staged hit pack, (B) non-pre-staged miss pack with 2 shards
     staged_manifest_path = tmp_path / "staged-pack-manifest.json"
     staged_shard_bytes = b"STAGED-SHARD-BYTES" * 64
+    staged_shard_path = tmp_path / "mimo-iq2-xs.gguf"
+    staged_shard_path.write_bytes(staged_shard_bytes)
+    staged_shard_sha = hashlib.sha256(staged_shard_bytes).hexdigest()
+    target_mb.blobs.put_file(staged_shard_path, staged_shard_sha)
     staged_manifest_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
         "model_id": "mimo-iq2-xs",
-        "files": [{"name": "mimo-iq2-xs.gguf", "sha256": hashlib.sha256(staged_shard_bytes).hexdigest(), "bytes": len(staged_shard_bytes), "role": "shard"}],
+        "files": [{"name": staged_shard_path.name, "sha256": staged_shard_sha, "bytes": len(staged_shard_bytes), "role": "shard"}],
     }).encode("utf-8")
     staged_manifest_path.write_bytes(staged_manifest_bytes)
     staged_manifest_sha = hashlib.sha256(staged_manifest_bytes).hexdigest()
@@ -951,6 +1029,11 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     miss_shard2.write_bytes(b"MISS-PACK-SHARD-2" * 128)
     miss_s1_sha = hashlib.sha256(miss_shard1.read_bytes()).hexdigest()
     miss_s2_sha = hashlib.sha256(miss_shard2.read_bytes()).hexdigest()
+    tokenizer_name = "assets/tokenizer.json"
+    tokenizer_path = tmp_path / "new-pack-tokenizer.json"
+    tokenizer_bytes = b'{"model":"lab-tokenizer"}'
+    tokenizer_path.write_bytes(tokenizer_bytes)
+    tokenizer_sha = hashlib.sha256(tokenizer_bytes).hexdigest()
     miss_manifest_path = tmp_path / "miss-pack-manifest.json"
     miss_manifest_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
@@ -958,6 +1041,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         "files": [
             {"name": miss_shard1.name, "sha256": miss_s1_sha, "bytes": miss_shard1.stat().st_size, "role": "shard"},
             {"name": miss_shard2.name, "sha256": miss_s2_sha, "bytes": miss_shard2.stat().st_size, "role": "shard"},
+            {"name": tokenizer_name, "sha256": tokenizer_sha, "bytes": len(tokenizer_bytes), "role": "tokenizer"},
         ],
     }).encode("utf-8")
     miss_manifest_path.write_bytes(miss_manifest_bytes)
@@ -1059,13 +1143,14 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         assert res_hit["assembly_receipt"]["container_entrypoint"] == "/opt/llamacpp/llama-server"
         assert res_hit["assembly_receipt"]["image_digest"].startswith("sha256:")
         assert res_hit["assembly_receipt"]["admission_decision"] == "admitted"
+        _, exports = offline_oci_export
+        assert res_hit["assembly_receipt"]["oci_layer_digests"] == exports[0]
         assert Path(res_hit["assembly_receipt"]["oci_layout_dir"], "oci-layout").is_file()
         assert Path(res_hit["assembly_receipt"]["oci_layout_dir"], "index.json").is_file()
         assert res_hit["model_readiness"]["mode"] == "staged"
         assert res_hit["model_readiness"]["transferred_bytes"] == 0
 
-        # Case 2: Non-pre-staged pack with optional source_ref -> verify factory.pack-manifest/1 FIRST,
-        # pre-seed shard1 on Agent, verify Lab Manager transfers ONLY missing shard2 via /blobs!
+        # Case 2: The Agent already holds the first shard. Transfer the second shard and tokenizer before publication.
         target_mb.blobs.put_file(miss_shard1, miss_s1_sha)
         pkg_miss = make_v2_pkg(
             miss_manifest_sha,
@@ -1079,20 +1164,26 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 "package": pkg_miss,
                 "delivery_key": "v2-miss-key",
                 "auto_prepare": True,
+                "publish": True,
                 "archive_path": str(archive_path),
                 "builder_receipt_path": str(builder_receipt_path),
                 "pack_manifest_path": str(miss_manifest_path),
-                "local_shard_paths": {miss_s1_sha: str(miss_shard1), miss_s2_sha: str(miss_shard2)},
+                "local_shard_paths": {miss_s2_sha: str(miss_shard2), tokenizer_sha: str(tokenizer_path)},
             },
             token=FACTORY_TOKEN,
         )
-        assert st_miss == 200
+        assert st_miss == 200, res_miss
         assert res_miss["model_readiness"]["mode"] == "transferred_blobs"
         assert res_miss["model_readiness"]["reused_shards"] == 1
-        assert res_miss["model_readiness"]["uploaded_shards"] == 1
+        assert res_miss["model_readiness"]["transferred_bytes"] == miss_shard2.stat().st_size + len(tokenizer_bytes)
         assert target_mb.blobs.has(miss_s2_sha)
+        assert target_mb.blobs.has(tokenizer_sha)
         assert res_miss["target_bundle"]["model_pack"]["source_ref"] == "oci://registry.local/packs/mimo-bpw25"
         assert res_miss["target_bundle"]["model_pack"]["mount"] == {"role": "pack", "target": "/pack", "readonly": True}
+        assert res_miss["dispatch"]["published"]
+        admission = LabAgent(target_mb, profile="spark-gb10").admit(res_miss["agent_request_id"])
+        assert admission["decision"] == "admitted", admission["problems"]
+        assert (Path(admission["pack"]["view"]) / tokenizer_name).read_bytes() == tokenizer_bytes
 
         # Case 3: Assembly recipe digest mismatch -> explicit 422 stage failure at image_assembly!
         pkg_bad_recipe = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), recipe_sha="0" * 64)
@@ -1123,22 +1214,23 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
 #    Gateway Restart -> Conflicting Retry (409) -> Agent Admit/Run/Report ->
 #    Manager Report Validation & Separate Correlated Runtime Receipt
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("contract_encoding", ["canonical_object", "raw_snapshot"])
 @pytest.mark.parametrize("discord_status", [200, 500])
-def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, discord_status):
-    import io
-    import tarfile
+def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, offline_oci_export, monkeypatch,
+                                                                    contract_encoding, discord_status):
     from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
 
     target_srv, target_url, target_mb = _start_target_mailbox(tmp_path, "spark-e2e-v2")
+    other_srv, other_url, other_mb = _start_target_mailbox(tmp_path, "spark-e2e-second")
 
     # 1. Prepare realistic compiled_engine.archive, builder_receipt, contract, and model pack.
-    bin_bytes = b"\x7fELF-ARM64-LLAMA-SERVER-V2-E2E" * 128
-    lib_bytes = b"\x7fELF-ARM64-LIBLLAMA-V2-E2E" * 64
+    bin_bytes = _fixture_arm64_elf(b"LLAMA-SERVER-V2-E2E" * 128)
+    lib_bytes = _fixture_arm64_elf(b"LIBLLAMA-V2-E2E" * 64)
     bin_sha = hashlib.sha256(bin_bytes).hexdigest()
     lib_sha = hashlib.sha256(lib_bytes).hexdigest()
     ce_manifest = {
         "schema": "factory.compiled-engine/1",
-        "executable": "llama-server",
+        "executable": "./bin/llama-server",
         "files": [
             {"path": "bin/llama-server", "sha256": bin_sha, "size": len(bin_bytes)},
             {"path": "lib/libllama.so", "sha256": lib_sha, "size": len(lib_bytes)},
@@ -1152,7 +1244,7 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
             ("bin/llama-server", bin_bytes),
             ("lib/libllama.so", lib_bytes),
         ):
-            info = tarfile.TarInfo(name=name)
+            info = tarfile.TarInfo(name=f"./{name}")
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
     archive_bytes = archive_path.read_bytes()
@@ -1173,6 +1265,9 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
     shard2.write_bytes(b"SHARD-2-WEIGHTS-V2" * 256)
     s1_sha = hashlib.sha256(shard1.read_bytes()).hexdigest()
     s2_sha = hashlib.sha256(shard2.read_bytes()).hexdigest()
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text('{"fixture": true}')
+    tokenizer_sha = hashlib.sha256(tokenizer.read_bytes()).hexdigest()
     pm_path = tmp_path / "pack-manifest.json"
     pm_bytes = json.dumps({
         "format": "factory.pack-manifest/1",
@@ -1180,6 +1275,7 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         "files": [
             {"name": shard1.name, "sha256": s1_sha, "bytes": shard1.stat().st_size, "role": "shard"},
             {"name": shard2.name, "sha256": s2_sha, "bytes": shard2.stat().st_size, "role": "shard"},
+            {"name": tokenizer.name, "sha256": tokenizer_sha, "bytes": tokenizer.stat().st_size, "role": "tokenizer"},
         ],
     }).encode("utf-8")
     pm_path.write_bytes(pm_bytes)
@@ -1190,6 +1286,11 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
     # The sender binds the original contract bytes even after canonical transport.
     contract_sha = cpath_sha
     recipe_def = assembly_recipe_definition("llama-spark-runtime")
+    expected_contract = json.loads(contract_doc)
+    if contract_encoding == "canonical_object":
+        expected_contract["workload"]["requests"].append({"id": "unrelated", "input": "another-prompt"})
+        contract_doc = expected_contract
+        contract_sha = hashlib.sha256(canonical(contract_doc).encode()).hexdigest()
 
     pkg_a_unsigned = {
         "schema": "factory.lab-package/2",
@@ -1228,10 +1329,12 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         },
     }
     # Use PR #171's exact full 64-hex `labpkg-<sha256>` package_id convention!
-    pkg_a = dict(pkg_a_unsigned, package_id="labpkg-" + hashlib.sha256(canonical(pkg_a_unsigned).encode("utf-8")).hexdigest())
+    wire = canonical(pkg_a_unsigned)
+    pkg_a = dict(json.loads(wire), package_id="labpkg-" + hashlib.sha256(wire.encode("utf-8")).hexdigest())
 
     # Pre-seed shard1 on target mailbox to prove missing-only upload negotiates ONLY shard2!
     target_mb.blobs.put_file(shard1, s1_sha)
+    target_mb.blobs.put_file(tokenizer, tokenizer_sha)
 
     gw_mgr, gw_srv, gw_url, cfg_path = _start_gateway(
         tmp_path,
@@ -1245,10 +1348,14 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
                 "capabilities": {
                     "recipes": ["llama-spark-runtime"],
                     "build_cache_ready": True,
-                    "disk_free_bytes": 200 * (1 << 30),
+                    "disk_free_bytes": 0,
                     "models": {},
                 },
-            }
+            },
+            {"target_id": "spark-e2e-second", "team_id": "team-a", "profile": "spark-gb10",
+             "enabled": True, "mailbox_url": other_url},
+            {"target_id": "wrong-profile", "team_id": "team-a", "profile": "cpu-linux",
+             "enabled": True, "mailbox_url": other_url},
         ],
     )
     discord_url, discord_srv, discord_state = _start_mock_discord({'statuses': [discord_status]})
@@ -1280,17 +1387,45 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         del missing_size_pkg["lab_task"]["model"]["pack_manifest_size"]
         missing_size_pkg = seal_lab_package_v2(missing_size_pkg)
         assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": missing_size_pkg}, token=FACTORY_TOKEN)[0] == 400
+        duplicate_tests_pkg = json.loads(json.dumps(pkg_a))
+        duplicate_tests_pkg["lab_task"]["tests"] *= 2
+        duplicate_tests_pkg = seal_lab_package_v2(duplicate_tests_pkg)
+        assert _http_json("POST", f"{gw_url}/v1/packages/v2", {"package": duplicate_tests_pkg}, token=FACTORY_TOKEN)[0] == 400
+        status, rejected = _http_json("POST", f"{gw_url}/v1/packages/v2",
+                                      {"package": pkg_a, "target_id": "wrong-profile"}, token=FACTORY_TOKEN)
+        assert status == 412 and rejected["code"] == "target_profile_mismatch"
         assert gw_mgr.deliveries.list_deliveries() == []
 
-        # Step C: Authenticated custody intake (plain submission, NO auto_prepare) (#1).
-        st_cust, cust = _http_json(
-            "POST",
-            f"{gw_url}/v1/packages/v2",
-            {"package": pkg_a, "delivery_key": "k-alpha"},
-            token=FACTORY_TOKEN,
-        )
+        # Bind the intended target before a retry can arrive during remote staging.
+        first_open = threading.Event()
+        allow_open = threading.Event()
+        original_open = RemoteMailbox.open_request
+
+        def pause_first_open(mailbox, request_id, package):
+            if package["package_id"] == pkg_a["package_id"] and not first_open.is_set():
+                first_open.set()
+                assert allow_open.wait(timeout=10)
+            return original_open(mailbox, request_id, package)
+
+        intake_url = f"{gw_url}/v1/packages/v2"
+        intake = {"package": pkg_a, "delivery_key": "k-alpha"}
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as workers:
+            patch.setattr(RemoteMailbox, "open_request", pause_first_open)
+            first = workers.submit(_http_json, "POST", intake_url, dict(intake, target_id="spark-e2e-v2"),
+                                   token=FACTORY_TOKEN)
+            try:
+                assert first_open.wait(timeout=10)
+                retry_status, retry_custody = _http_json("POST", intake_url, dict(intake, target_id="spark-e2e-second"),
+                                                         token=FACTORY_TOKEN)
+                assert retry_status == 200 and retry_custody["target_id"] == "spark-e2e-v2"
+            finally:
+                allow_open.set()
+            st_cust, cust = first.result()
         assert st_cust == 200
         req_id = cust["request_id"]
+        assert retry_custody["custody_receipt"] == cust["custody_receipt"]
+        with pytest.raises(ValueError, match="Unknown lab request"):
+            other_mb.package(req_id)
         assert cust["target_id"] == "spark-e2e-v2"
         assert cust["engine_id"] == archive_sha
         # Stages must NOT claim completion before blobs arrive!
@@ -1322,17 +1457,33 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         factory_mb.blob_upload(req_id, shard_descs[1], shard2)
         assert factory_mb.blobs_missing(req_id, shard_descs) == []
 
-        # Step E: Real OCI Image Assembly from uploaded blobs (#2) — produces real loadable OCI layout + release!
+        # Concurrent retries share one completed assembly receipt.
         assert _http_json("POST", f"{gw_url}/v1/packages/v2/{req_id}/assemble", {})[0] == 401
-        st_asm, asm = _http_json("POST", f"{gw_url}/v1/packages/v2/{req_id}/assemble", {}, token=FACTORY_TOKEN)
-        assert st_asm == 200, asm
+        assembly_url = f"{gw_url}/v1/packages/v2/{req_id}/assemble"
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            sends = [workers.submit(_http_json, "POST", assembly_url, {}, token=FACTORY_TOKEN) for _ in range(2)]
+            responses = [send.result() for send in sends]
+        assert [status for status, _ in responses] == [200, 200], responses
+        asm, replay = sorted((body for _, body in responses), key=lambda body: body["reused"])
+        assert (asm["reused"], replay["reused"]) == (False, True)
         asm_receipt = asm["assembly_receipt"]
+        assert replay["assembly_receipt"] == asm_receipt
         agent_req_id = asm["agent_request_id"]
         assert agent_req_id and agent_req_id != req_id
         assert asm_receipt["image_digest"].startswith("sha256:")
         assert asm_receipt["oci_config_digest"].startswith("sha256:")
-        assert len(asm_receipt["oci_layer_digests"]) == 1
+        assert asm_receipt["runtime_base"] == recipe_def["spec"]["runtime_base"]
+        base_digest, exports = offline_oci_export
+        assert len(exports) == 1
+        assert asm_receipt["oci_layer_digests"] == exports[0]
+        assert asm_receipt["oci_layer_digests"][0] == base_digest
+        assert target_mb.blobs.has(base_digest.removeprefix("sha256:"))
         assert asm_receipt["admission_decision"] == "admitted"
+        assert asm["model_readiness"]["mode"] == "staged"
+        assert asm["model_readiness"]["transferred_bytes"] == 0
+        manager_blobs = gw_mgr.factory_home / "lab-blobs" / "sha256"
+        assert not (manager_blobs / s1_sha).exists()
+        assert not (manager_blobs / s2_sha).exists()
         assert Path(asm_receipt["oci_layout_dir"], "oci-layout").is_file()
         assert Path(asm_receipt["oci_layout_dir"], "index.json").is_file()
         # Now source_materialization, compilation, image_assembly, and model_readiness are completed!
@@ -1386,9 +1537,39 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert st_get == 200
         assert preserved["candidate_id"] == "cand-alpha"
         assert preserved["assembly_receipt"]["image_digest"] == asm_receipt["image_digest"]
+        st_reasm, reasm = _http_json(
+            "POST", f"{restarted_url}/v1/packages/v2/{req_id}/assemble", {}, token=FACTORY_TOKEN,
+        )
+        assert st_reasm == 200, reasm
+        assert reasm["reused"] is True
+        assert reasm["agent_request_id"] == agent_req_id
+        assert reasm["assembly_receipt"] == asm_receipt
+        assert len(exports) == 1
 
-        # Step G: Dispatch assembled release to Lab Agent -> unmodified LabAgent admits real OCI image + /pack & reports!
-        st_disp, disp = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/dispatch", {}, token=FACTORY_TOKEN)
+        # A previously ready pack must still be complete before the Agent request is published.
+        dispatch_url = f"{restarted_url}/v1/packages/v2/{req_id}/dispatch"
+        missing = target_mb.blobs.path(s2_sha)
+        saved = tmp_path / "temporarily-unavailable-shard"
+        missing.rename(saved)
+        try:
+            blocked, failure = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
+            assert blocked == 422 and failure["code"] == "target_release_blobs_missing"
+            assert target_mb.latest(agent_req_id, "request") is None
+        finally:
+            saved.rename(missing)
+
+        # A lost publication response must reconcile with the exact committed request.
+        original_post = RemoteMailbox.post
+
+        def post_then_disconnect(mailbox, request_id, sender, kind, body=None, files=()):
+            result = original_post(mailbox, request_id, sender, kind, body, files)
+            if request_id == agent_req_id and sender == "factory" and kind == "request":
+                raise RemoteError("simulated lost publication response")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteMailbox, "post", post_then_disconnect)
+            st_disp, disp = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
         assert st_disp == 200
         assert disp["published"] is True
         assert disp["delivery"]["stages"]["runtime_evaluation"]["status"] == "running"
@@ -1406,12 +1587,20 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert admission["executable_sha256"] == bin_sha
         assert Path(admission["pack"]["view"], shard1.name).is_file()
         assert Path(admission["pack"]["view"], shard2.name).is_file()
+        assert Path(admission["pack"]["view"], tokenizer.name).is_file()
 
         # Verify Agent can materialize a real loadable OCI Image Layout view for `docker load`!
         exec_pkg = target_mb.package(agent_req_id)
+        assert exec_pkg["contract"]["document"] == expected_contract
+        assert exec_pkg["contract"]["sha256"] == contract_sha
+        handed_off = exec_pkg["lab_task"]
+        assert handed_off["tests"][0]["requests"] == ["pp512_tg32"]
+        assert handed_off["tests"][0]["measure"] == ["decode_rate", "ttft"]
+        assert handed_off["extensions"]["factory.lab-package-v2"]["tests"] == pkg_a["lab_task"]["tests"]
         agent_oci_view = release_mod.oci_view(agent.blob_store(), exec_pkg["release"]["document"]["engine"], "agent-load-check")
         assert (agent_oci_view / "oci-layout").is_file()
         assert (agent_oci_view / "index.json").is_file()
+        assert (agent_oci_view / "blobs" / "sha256" / base_digest.removeprefix("sha256:")).is_file()
 
         agent.accept(agent_req_id, note="admitted real OCI v2 image")
         agent.report(agent_req_id, {
@@ -1443,11 +1632,25 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert rt_receipt["report_sha256"] == col["report_sha256"]
         assert rt_receipt["valid"] is True
 
+        repeat_status, repeat = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
+        assert repeat_status == 200 and repeat["agent_request_id"] == agent_req_id
+        missing.rename(saved)
+        try:
+            retry_asm_status, retry_asm = _http_json(
+                "POST", f"{restarted_url}/v1/packages/v2/{req_id}/assemble", {}, token=FACTORY_TOKEN,
+            )
+        finally:
+            saved.rename(missing)
+        assert retry_asm_status == 200 and retry_asm["assembly_receipt"] == asm_receipt
+        assert retry_asm["delivery"]["current_stage"] == "runtime_evaluation"
+        publications = [message for message in target_mb.thread(agent_req_id)["messages"] if message["type"] == "request"]
+        assert len(publications) == 1
         st_final, final_deliv = _http_json("GET", f"{restarted_url}/v1/deliveries/{req_id}")
         assert st_final == 200
         for stage_name in ("source_materialization", "compilation", "image_assembly", "model_readiness", "runtime_evaluation"):
             assert final_deliv["stages"][stage_name]["status"] == "completed"
         assert final_deliv["assembly_receipt"]["image_digest"] == rt_receipt["build_image_digest"]
+        assert final_deliv["runtime_receipt"] == rt_receipt
 
         # Verify SQLite MeasurementIndex carries v2 engine_id, candidate_id, role, and pack_manifest_sha256!
         st_meas, meas = _http_json("GET", f"{restarted_url}/v1/measurements?task_id=task-e2e-v2-01")
@@ -1500,6 +1703,8 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         ]) == 0
         assert len(discord_state["received"]) == expected_posts
     finally:
+        other_srv.shutdown()
+        other_srv.server_close()
         discord_srv.shutdown()
         discord_srv.server_close()
         if restarted_srv is not None:

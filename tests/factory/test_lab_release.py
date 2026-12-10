@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-from jiuwenswarm.factory import lab_build, lab_http, release
+from jiuwenswarm.factory import lab_build, lab_http, lab_packaging, release
 from jiuwenswarm.factory.blobstore import BlobError, BlobStore, safe_relative
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_http import MailboxServer, RemoteError, RemoteMailbox
@@ -39,8 +39,8 @@ def server(tmp_path):
     httpd.server_close()
 
 
-def oci_layout(root, executable=EXECUTABLE, arch='arm64'):
-    """A one-layer OCI image layout holding /opt/llamacpp/llama-server."""
+def oci_layout(root, executable=EXECUTABLE, arch='arm64', base_layer=False):
+    """An OCI image layout holding /opt/llamacpp/llama-server."""
     if (root / 'index.json').is_file():
         return root  # an image is built once; gzip stamps the time, so a rebuild would be other bytes
     blobs = root / 'blobs' / 'sha256'
@@ -51,19 +51,23 @@ def oci_layout(root, executable=EXECUTABLE, arch='arm64'):
         (blobs / sha).write_bytes(data)
         return 'sha256:' + sha, len(data)
 
-    layer = io.BytesIO()
-    with tarfile.open(fileobj=layer, mode='w:gz') as tar:
-        info = tarfile.TarInfo('opt/llamacpp/llama-server')
-        info.size = len(executable)
-        tar.addfile(info, io.BytesIO(executable))
-    layer_digest, layer_size = put(layer.getvalue())
+    def layer(name, data):
+        contents = io.BytesIO()
+        with tarfile.open(fileobj=contents, mode='w:gz') as tar:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        digest, size = put(contents.getvalue())
+        return dict(mediaType='application/vnd.oci.image.layer.v1.tar+gzip', digest=digest, size=size)
+
+    layers = [layer('etc/runtime', b'fixture runtime')] if base_layer else []
+    layers.append(layer('opt/llamacpp/llama-server', executable))
     config = json.dumps(dict(architecture=arch, os='linux', config=dict(Entrypoint=['/opt/llamacpp/llama-server']),
-                             rootfs=dict(type='layers', diff_ids=['sha256:' + '0' * 64]))).encode()
+                             rootfs=dict(type='layers', diff_ids=['sha256:' + '0' * 64] * len(layers)))).encode()
     config_digest, config_size = put(config)
     manifest = json.dumps(dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json',
                                config=dict(mediaType='application/vnd.oci.image.config.v1+json', digest=config_digest, size=config_size),
-                               layers=[dict(mediaType='application/vnd.oci.image.layer.v1.tar+gzip', digest=layer_digest,
-                                            size=layer_size)])).encode()
+                               layers=layers)).encode()
     manifest_digest, manifest_size = put(manifest)
     (root / 'index.json').write_text(json.dumps(dict(schemaVersion=2, manifests=[dict(
         mediaType='application/vnd.oci.image.manifest.v1+json', digest=manifest_digest, size=manifest_size,
@@ -348,6 +352,57 @@ def test_pack_manifest_rejects_a_member_outside_the_pack_root(tmp_path):
         dict(name='nested/fixture.gguf', bytes=7, sha256=hashlib.sha256(b'fixture').hexdigest())])))
     with pytest.raises(ValueError, match='outside its authorized root'):
         release.pack_section(manifest=manifest)
+
+
+@pytest.mark.parametrize(('entries_key', 'size_key'), [('files', 'bytes'), ('members', 'size')])
+def test_agent_admits_manifest_tokenizers_and_sidecars(tmp_path, entries_key, size_key):
+    mailbox = Mailbox(tmp_path / 'mailbox')
+    models = [('weights.gguf', b'weights', 'shard'), ('tokenizer.json', b'tokenizer', 'tokenizer'),
+              ('model-config.json', b'model config', 'sidecar'), ('release-note.txt', b'note', 'sidecar')]
+    entries = []
+    for name, content, role in models:
+        path = tmp_path / name
+        path.write_bytes(content)
+        sha, size = mailbox.blobs.put_file(path)
+        entries.append(dict(name=name, sha256=sha, role=role, **{size_key: size}))
+
+    manifest = tmp_path / 'pack-manifest.json'
+    raw = json.dumps({'format': release.PACK_MANIFEST, entries_key: entries[:-1]}).encode()
+    manifest.write_bytes(raw)
+    manifest_sha, manifest_size = mailbox.blobs.put_file(manifest)
+    verified = lab_packaging.verify_pack_manifest_blob(raw, expected_sha256=manifest_sha, expected_size=manifest_size)
+    assert verified['format'] == 'files'
+    assert verified['first'] == 'weights.gguf'
+    assert [member['role'] for member in verified['members']] == ['shard', 'tokenizer', 'sidecar']
+    release_sidecar = dict(name='release-note.txt', size=entries[-1][size_key], sha256=entries[-1]['sha256'], role='sidecar')
+    document, digest = release.make(pack=dict(
+        format=verified['format'], first=verified['first'], bytes=verified['total_bytes'] + release_sidecar['size'],
+        members=[*verified['members'], release_sidecar],
+        manifest=dict(name=manifest.name, sha256=manifest_sha, size=manifest_size),
+    ))
+    request_id = request_id_for('task', 'package', 'manifest-members')
+    mailbox.open_request(request_id, dict(package_id='package', contract={'sha256': 'c' * 64},
+                                          release={'document': document, 'digest': digest}))
+    mailbox.post(request_id, 'factory', 'request')
+    receipt = LabAgent(mailbox, profile='spark-gb10').admit(request_id)
+    assert receipt['decision'] == 'admitted', receipt['problems']
+    assert (Path(receipt['pack']['view']) / 'tokenizer.json').read_bytes() == b'tokenizer'
+
+    legacy = dict(document, pack=dict(document['pack'], members=[
+        *(dict(row, role='shard') for row in verified['members']), release_sidecar,
+    ]))
+    assert release.admit(legacy, release.digest_of(legacy), mailbox.blobs)['decision'] == 'admitted'
+
+    # Even a release-only sidecar cannot replace a manifest-listed tokenizer with different bytes.
+    changed = dict(document, pack=dict(document['pack'], members=[
+        document['pack']['members'][0],
+        dict(document['pack']['members'][1], sha256=release_sidecar['sha256'], size=release_sidecar['size']),
+        *document['pack']['members'][2:],
+    ]))
+    changed['pack']['bytes'] = sum(row['size'] for row in changed['pack']['members'])
+    refused = release.admit(changed, release.digest_of(changed), mailbox.blobs)
+    assert refused['decision'] == 'refused'
+    assert 'pack/manifest: the pack manifest lists other files than the release' in refused['problems']
 
 
 def test_actor_release_keeps_workspace_scope_and_checks_the_path_at_upload(store, tmp_path, monkeypatch):

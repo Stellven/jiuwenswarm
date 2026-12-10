@@ -14,18 +14,19 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tarfile
+import tempfile
 import threading
 from typing import Any
 
 from .blobstore import BlobStore, hash_file
-from .lab_build import SPARK_RUNTIME, load_recipes
+from .lab_build import BuildError, SPARK_RUNTIME, build_oci_layout, load_recipes
+from .lab_compiled_abi import CompiledRuntimeError, compiled_profile_name, validate_compiled_runtime
 from .lab_mailbox import canonical, request_id_for, request_published
 from . import release as release_mod
 from . import targets as targets_mod
@@ -34,7 +35,6 @@ DELIVERY_SCHEMA = "factory.lab-source-delivery/1"
 TARGET_BUNDLE_SCHEMA = "factory.lab-target-bundle/1"
 PACKAGE_V2_SCHEMA = "factory.lab-package/2"
 COMPILED_ENGINE_SCHEMA = "factory.compiled-engine/1"
-PACK_MANIFEST_SCHEMA = "factory.pack-manifest/1"
 ASSEMBLY_RECEIPT_SCHEMA = "factory.lab-assembly-receipt/1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -53,7 +53,7 @@ ASSEMBLY_RECIPES: dict[str, dict[str, Any]] = {
     "llama-cpu-runtime": {
         "schema": "factory.lab-assembly-recipe/1",
         "ref": "llama-cpu-runtime",
-        "runtime_base": "debian:bookworm-slim",
+        "runtime_base": "docker.io/library/debian@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f",
         "install_dir": "/opt/llamacpp",
         "platform": {"os": "linux", "architecture": "amd64"},
         "requires": {"profile": "cpu-linux"},
@@ -838,7 +838,12 @@ class SourceDeliveryPipeline:
                 )
                 self._mark_stage(request_id, "model_readiness", "failed", error_code=err.code, error=str(err), details=err.details)
                 raise err
-            transfer_stats = transfer_fn(request_id, members, local_paths)
+            try:
+                transfer_stats = transfer_fn(request_id, members, local_paths)
+            except StageError as exc:
+                self._mark_stage(request_id, "model_readiness", "blocked", error_code=exc.code,
+                                 error=str(exc), details=exc.details)
+                raise
             result = {
                 "ready": True,
                 "mode": "transferred_blobs",
@@ -860,16 +865,36 @@ class SourceDeliveryPipeline:
         self._mark_stage(request_id, "model_readiness", "blocked", error_code=err.code, error=str(err), details=err.details)
         raise err
 
+    def record_cached_model_readiness(self, request_id: str, *, pack_manifest_sha256: str, shard_count: int) -> dict:
+        """Record a target mailbox hit after the Manager verifies the sealed pack's blobs."""
+        result = {
+            "ready": True,
+            "mode": "staged",
+            "pack_manifest_sha256": pack_manifest_sha256,
+            "transferred_bytes": 0,
+            "uploaded_shards": 0,
+            "reused_shards": shard_count,
+        }
+        with self._lock:
+            stage = self._deliveries[request_id]["stages"]["model_readiness"]
+            if (stage["status"] == "completed" and stage["details"].get("ready")
+                    and stage["details"].get("pack_manifest_sha256") == pack_manifest_sha256):
+                return dict(stage["details"])
+            self._mark_stage(request_id, "model_readiness", "completed", details=result)
+            return result
+
     def record_runtime_dispatch(self, request_id: str, *, target_id: str, mailbox_request_id: str | None = None):
         with self._lock:
-            self._deliveries[request_id]["target_id"] = target_id
-            self._save()
-        self._mark_stage(
-            request_id,
-            "runtime_evaluation",
-            "running",
-            details={"target_id": target_id, "mailbox_request_id": mailbox_request_id or request_id},
-        )
+            delivery = self._deliveries[request_id]
+            if delivery["stages"]["runtime_evaluation"]["status"] != "pending":
+                return
+            delivery["target_id"] = target_id
+            self._mark_stage(
+                request_id,
+                "runtime_evaluation",
+                "running",
+                details={"target_id": target_id, "mailbox_request_id": mailbox_request_id or request_id},
+            )
 
     def record_runtime_outcome(
         self,
@@ -1116,13 +1141,17 @@ class SourceDeliveryPipeline:
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
         if rec.get("assembly_receipt") and rec["stages"]["image_assembly"]["status"] == "completed":
+            receipt = rec["assembly_receipt"]
+            if not receipt.get("runtime_base"):
+                raise StageError("image_assembly", "legacy_runtime_assembly",
+                                 "The historical receipt has no verified runtime base. Submit a new delivery key to assemble this package.")
             return {
                 "reused": True,
                 "request_id": request_id,
-                "assembly_receipt": rec["assembly_receipt"],
+                "assembly_receipt": receipt,
                 "target_bundle": rec["target_bundle"],
-                "model_pack": rec.get("_verified_model_pack"),
-                "release_digest": rec["assembly_receipt"].get("release_digest"),
+                "model_pack": {**rec["target_bundle"]["model_pack"], "_local_paths": dict(local_shard_paths or {})},
+                "release_digest": receipt.get("release_digest"),
                 "agent_request_id": rec.get("agent_request_id"),
             }
 
@@ -1140,7 +1169,10 @@ class SourceDeliveryPipeline:
                     "Builder receipt digest or size does not match package",
                     details={"expected": ce["builder_receipt"], "actual": {"sha256": br_sha, "size": br_size}},
                 )
-            builder_receipt_doc = json.loads(br_path.read_text(encoding="utf-8"))
+            try:
+                builder_receipt_doc = json.loads(br_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise StageError("compilation", "invalid_builder_receipt", "Builder receipt must be JSON") from exc
 
             # 2. Verify compiled_engine.archive binary tarball & factory.compiled-engine/1 manifest.json.
             verified_archive = verify_compiled_engine_archive(
@@ -1148,7 +1180,6 @@ class SourceDeliveryPipeline:
                 expected_sha256=ce["archive"]["sha256"],
                 expected_size=int(ce["archive"]["size"]),
             )
-            # Only NOW advance source_materialization & compilation to completed!
             self._mark_stage(
                 request_id,
                 "source_materialization",
@@ -1164,6 +1195,19 @@ class SourceDeliveryPipeline:
                     "verified": True,
                 },
             )
+            recipe_ref = rec["assembly_recipe"]["ref"]
+            recipe_sha = rec["assembly_recipe"]["sha256"]
+            resolved_recipe = assembly_recipe_definition(
+                recipe_ref,
+                expected_sha256=recipe_sha,
+                authorized_recipe_doc=authorized_recipe_doc,
+            )
+            try:
+                validate_compiled_runtime(verified_archive, builder_receipt_doc, resolved_recipe,
+                                          rec["target_profile"], archive_path)
+            except CompiledRuntimeError as exc:
+                raise StageError("compilation", exc.code, str(exc), details=exc.details) from exc
+
             self._mark_stage(
                 request_id,
                 "compilation",
@@ -1179,15 +1223,6 @@ class SourceDeliveryPipeline:
             )
 
             self._mark_stage(request_id, "image_assembly", "running")
-
-            # 3. Resolve & pin lab_task.assembly_recipe.{ref, sha256}.
-            recipe_ref = rec["assembly_recipe"]["ref"]
-            recipe_sha = rec["assembly_recipe"]["sha256"]
-            resolved_recipe = assembly_recipe_definition(
-                recipe_ref,
-                expected_sha256=recipe_sha,
-                authorized_recipe_doc=authorized_recipe_doc,
-            )
 
             # 4. Verify factory.pack-manifest/1 first (if bytes/path supplied) so Lab Manager
             #    authorizes and negotiates only missing blobs using manifest digests & sizes.
@@ -1253,15 +1288,7 @@ class SourceDeliveryPipeline:
                     "format": verified_pack["format"],
                     "first": verified_pack["first"],
                     "bytes": int(verified_pack["total_bytes"]),
-                    "members": [
-                        {
-                            "name": m["name"],
-                            "sha256": m["sha256"],
-                            "size": int(m["size"]),
-                            "role": m.get("role") if m.get("role") in ("shard", "sidecar", "tokenizer") else "shard",
-                        }
-                        for m in verified_pack["members"]
-                    ],
+                    "members": verified_pack["members"],
                 }
                 if verified_pack.get("pack_manifest_sha256") and verified_pack.get("pack_manifest_size"):
                     pack_sec["manifest"] = {
@@ -1358,6 +1385,7 @@ class SourceDeliveryPipeline:
                 "executable": verified_archive["executable"],
                 "container_entrypoint": container_entrypoint,
                 "image_digest": image_digest,
+                "runtime_base": oci_built["runtime_base"],
                 "oci_config_digest": engine_sec["config"]["digest"],
                 "oci_layer_digests": [l["digest"] for l in engine_sec["layers"]],
                 "oci_layout_dir": str(oci_built["oci_layout_dir"]),
@@ -1380,12 +1408,7 @@ class SourceDeliveryPipeline:
                 self._deliveries[request_id]["release"] = {"digest": release_digest, "document": release_doc}
                 if hook_result.get("agent_request_id"):
                     self._deliveries[request_id]["agent_request_id"] = hook_result["agent_request_id"]
-                self._save()
-            self._mark_stage(
-                request_id,
-                "image_assembly",
-                "completed",
-                details={
+                self._mark_stage(request_id, "image_assembly", "completed", details={
                     "image_digest": image_digest,
                     "oci_config_digest": engine_sec["config"]["digest"],
                     "oci_layer_digests": [l["digest"] for l in engine_sec["layers"]],
@@ -1398,8 +1421,7 @@ class SourceDeliveryPipeline:
                     "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
                     "pack_member_count": len(verified_pack["members"]),
                     "admission_decision": assembly_receipt["admission_decision"],
-                },
-            )
+                })
             return {
                 "reused": False,
                 "request_id": request_id,
@@ -1443,6 +1465,38 @@ def seal_lab_package_v2(package: dict) -> dict:
     return sealed
 
 
+def _runtime_path(value: str, field: str) -> str:
+    posix = PurePosixPath(value) if isinstance(value, str) else None
+    if (posix is None or not re.fullmatch(r"/[a-zA-Z0-9._/-]+", value)
+            or str(posix) != value or ".." in posix.parts or value.startswith("//")):
+        raise StageError("image_assembly", "invalid_runtime_path", f"Invalid recipe path for {field}", details={"field": field})
+    return value
+
+
+def _stage_compiled_files(archive_path, verified_archive, rootfs, install_dir):
+    executable = verified_archive["executable"]["path"]
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        members_by_path = {_safe_tar_path(member.name): member for member in archive.getmembers() if member.isfile()}
+        for entry in verified_archive["files"]:
+            name = entry["path"]
+            if name == executable:
+                dest_name = PurePosixPath(name).name
+            elif name.startswith("bin/"):
+                dest_name = name.removeprefix("bin/")
+            else:
+                dest_name = name
+            dest = rootfs / install_dir.lstrip("/") / dest_name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            member = members_by_path.get(name)
+            if member is None or member.size != entry["size"]:
+                raise StageError("image_assembly", "archive_member_changed", f"Archive member was changed: {name}")
+            with archive.extractfile(member) as stream, dest.open("xb") as output:
+                shutil.copyfileobj(stream, output, 1 << 20)
+            if hash_file(dest) != (entry["sha256"], entry["size"]):
+                raise StageError("image_assembly", "archive_member_changed", f"Archive member was changed: {name}")
+            dest.chmod(0o755 if name == executable or name.startswith("bin/") else 0o644)
+
+
 def build_oci_image_from_archive(
     *,
     archive_path: str | Path,
@@ -1452,203 +1506,116 @@ def build_oci_image_from_archive(
     pinned_tools: list[dict] | None = None,
     target_profile: str | None = None,
 ) -> dict:
-    """Build a real, deterministic, loadable OCI Image Layout from a verified compiled_engine.archive.
-
-    Produces a standards-compliant OCI Image Layout directory (`oci-layout`, `index.json`,
-    `blobs/sha256/<manifest,config,layer>`) containing the verified executable at
-    `<install_dir>/<exec_name>`, any companion shared libraries, and pinned tool metadata,
-    then parses it through M2's `release.engine_section()` so `release.admit()`,
-    `release.executable_in_layers()`, `release.oci_view()`, and `docker load` all validate
-    the exact OCI manifest, config, layer, and executable digest.
-    """
+    """Assemble verified binaries on the recipe's immutable runtime base."""
     spec = resolved_recipe["spec"]
-    install_dir = str(spec.get("install_dir") or "/opt/llamacpp").strip("/")
-    exec_rel = verified_archive["executable"]["path"]
-    exec_name = PurePosixPath(exec_rel).name
-    container_entrypoint = f"/{install_dir}/{exec_name}"
+    base = spec.get("runtime_base")
+    if not isinstance(base, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}", base):
+        raise StageError("image_assembly", "runtime_base_not_pinned",
+                         "The runtime base must be pinned by an OCI image digest",
+                         details={"field": "assembly_recipe.runtime_base"})
+    install_dir = _runtime_path(spec.get("install_dir", "/opt/llamacpp"), "install_dir")
+    tools_dir = _runtime_path((spec.get("tools_mount") or {}).get("target", "/opt/lab-tools"), "tools_mount.target")
+    exec_name = PurePosixPath(verified_archive["executable"]["path"]).name
+    entrypoint = f"{install_dir}/{exec_name}"
+    platform = spec.get("platform") or {}
+    os_name, arch = platform.get("os"), platform.get("architecture")
+    if os_name != "linux" or arch not in {"arm64", "amd64"}:
+        raise StageError("image_assembly", "unsupported_runtime_platform",
+                         "The assembly recipe must name linux/arm64 or linux/amd64")
+    platform_name = f"{os_name}/{arch}"
+    requires = dict(spec.get("requires") or {})
+    if target_profile:
+        recipe_profile = requires.get("profile")
+        if recipe_profile and compiled_profile_name(recipe_profile) != compiled_profile_name(target_profile):
+            raise StageError("image_assembly", "compiled_abi_mismatch", "The assembly recipe requires a different target profile",
+                             details={"field": "recipe.requires.profile", "expected": target_profile, "observed": recipe_profile})
+        # The recipe digest still binds the original profile. The release names the lab that will admit it.
+        requires["profile"] = target_profile
 
-    platform_spec = dict(spec.get("platform") or {"os": "linux", "architecture": "arm64"})
-    os_name = str(platform_spec.get("os") or "linux")
-    arch = str(platform_spec.get("architecture") or "arm64")
-    platform_str = f"{os_name}/{arch}"
-
-    # 1. Extract verified archive members and package them into a deterministic POSIX tar layer.
-    archive_bytes: dict[str, bytes] = {}
-    with tarfile.open(Path(archive_path).expanduser().resolve(), mode="r:*") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            rel = _safe_tar_path(member.name)
-            fp = tf.extractfile(member)
-            if fp is not None:
-                archive_bytes[rel] = fp.read()
-
-    # Content-derived deterministic timestamp so identical archive + recipe produce identical OCI digests.
-    mtime = 1700000000 + (int(verified_archive["archive_sha256"][:8], 16) % 10000000)
-
-    layer_entries: list[tuple[str, bytes, int]] = []
-    for entry in sorted(verified_archive["files"], key=lambda r: r["path"]):
-        rel = entry["path"]
-        raw = archive_bytes[rel]
-        if rel == exec_rel:
-            dest = f"{install_dir}/{exec_name}"
-            mode = 0o755
-        elif rel.startswith("bin/"):
-            dest = f"{install_dir}/{rel[4:]}"
-            mode = 0o755
-        else:
-            dest = f"{install_dir}/{rel}"
-            mode = 0o644
-        layer_entries.append((dest, raw, mode))
-
-    tools_meta = {
-        "schema": "factory.lab-assembly-tools/1",
-        "assembly_recipe": {"ref": resolved_recipe["ref"], "sha256": resolved_recipe["sha256"]},
-        "runtime_base": spec.get("runtime_base"),
-        "archive_sha256": verified_archive["archive_sha256"],
-        "executable": {"path": container_entrypoint, "sha256": verified_archive["executable"]["sha256"]},
-        "pinned_tools": list(pinned_tools or []),
-    }
-    tools_mount_dir = str((spec.get("tools_mount") or {}).get("target") or "/opt/lab-tools").strip("/")
-    layer_entries.append((f"{tools_mount_dir}/assembly-manifest.json", (canonical(tools_meta) + "\n").encode("utf-8"), 0o644))
-
-    layer_buf = io.BytesIO()
-    with tarfile.open(fileobj=layer_buf, mode="w", format=tarfile.PAX_FORMAT) as out_tar:
-        seen_dirs: set[str] = set()
-        for dest_path, raw_bytes, mode in sorted(layer_entries, key=lambda item: item[0]):
-            parts = PurePosixPath(dest_path).parts
-            for i in range(1, len(parts)):
-                d = "/".join(parts[:i])
-                if d not in seen_dirs:
-                    seen_dirs.add(d)
-                    dinfo = tarfile.TarInfo(name=d)
-                    dinfo.type = tarfile.DIRTYPE
-                    dinfo.mode = 0o755
-                    dinfo.mtime = mtime
-                    dinfo.uid = 0
-                    dinfo.gid = 0
-                    dinfo.uname = "root"
-                    dinfo.gname = "root"
-                    out_tar.addfile(dinfo)
-            finfo = tarfile.TarInfo(name=dest_path)
-            finfo.size = len(raw_bytes)
-            finfo.mode = mode
-            finfo.mtime = mtime
-            finfo.uid = 0
-            finfo.gid = 0
-            finfo.uname = "root"
-            finfo.gname = "root"
-            out_tar.addfile(finfo, io.BytesIO(raw_bytes))
-
-    layer_bytes = layer_buf.getvalue()
-    layer_sha = hashlib.sha256(layer_bytes).hexdigest()
-    layer_digest = f"sha256:{layer_sha}"
-
-    # 2. Build OCI Image Config JSON.
-    labels: dict[str, str] = {
+    labels = {
         "factory.assembly.recipe": resolved_recipe["ref"],
         "factory.assembly.recipe_sha256": resolved_recipe["sha256"],
         "factory.engine.archive_sha256": verified_archive["archive_sha256"],
+        "factory.assembly.runtime_base": base,
     }
-    if target_profile and target_profile in targets_mod.PROFILES:
+    if target_profile in targets_mod.PROFILES:
         labels.update(targets_mod.labels(target_profile))
     elif target_profile:
         labels["campaign.target.profile"] = target_profile
 
-    config_doc = {
-        "architecture": arch,
-        "os": os_name,
-        "config": {
-            "Entrypoint": [container_entrypoint],
-            "Env": [
-                f"PATH=/{install_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                f"LD_LIBRARY_PATH=/{install_dir}:/{install_dir}/lib",
-            ],
-            "Labels": labels,
-        },
-        "rootfs": {
-            "type": "layers",
-            "diff_ids": [layer_digest],
-        },
-        "history": [
-            {
-                "created_by": f"lab-manager assembly_recipe={resolved_recipe['ref']}@{resolved_recipe['sha256'][:16]}",
-            }
-        ],
-    }
-    config_bytes = canonical(config_doc).encode("utf-8")
-    config_sha = hashlib.sha256(config_bytes).hexdigest()
-    config_digest = f"sha256:{config_sha}"
-
-    # 3. Build OCI Image Manifest JSON.
-    manifest_doc = {
-        "schemaVersion": 2,
-        "mediaType": release_mod.MEDIA["oci-manifest"],
-        "config": {
-            "mediaType": release_mod.MEDIA["oci-config"],
-            "digest": config_digest,
-            "size": len(config_bytes),
-        },
-        "layers": [
-            {
-                "mediaType": "application/vnd.oci.image.layer.v1.tar",
-                "digest": layer_digest,
-                "size": len(layer_bytes),
-            }
-        ],
-    }
-    manifest_bytes = canonical(manifest_doc).encode("utf-8")
-    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-    manifest_digest = f"sha256:{manifest_sha}"
-
-    # 4. Write standard OCI Image Layout atomically into output_dir.
     out_dir = Path(output_dir).expanduser().resolve()
-    staging = out_dir.parent / f".oci-stage-{out_dir.name}-{manifest_sha[:12]}"
-    if staging.exists():
-        shutil.rmtree(staging)
-    blobs_dir = staging / "blobs" / "sha256"
-    blobs_dir.mkdir(parents=True, exist_ok=True)
-    (blobs_dir / layer_sha).write_bytes(layer_bytes)
-    (blobs_dir / config_sha).write_bytes(config_bytes)
-    (blobs_dir / manifest_sha).write_bytes(manifest_bytes)
-    (staging / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}', encoding="utf-8")
-    index_doc = {
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.index.v1+json",
-        "manifests": [
-            {
-                "mediaType": release_mod.MEDIA["oci-manifest"],
-                "digest": manifest_digest,
-                "size": len(manifest_bytes),
-                "platform": {"os": os_name, "architecture": arch},
-            }
-        ],
-    }
-    (staging / "index.json").write_text(canonical(index_doc), encoding="utf-8")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(staging, out_dir)
+    with tempfile.TemporaryDirectory(prefix=".compiled-oci-", dir=out_dir.parent) as temporary:
+        context = Path(temporary) / "context"
+        rootfs = context / "rootfs"
+        _stage_compiled_files(archive_path, verified_archive, rootfs, install_dir)
+        tools_manifest = rootfs / tools_dir.lstrip("/") / "assembly-manifest.json"
+        tools_manifest.parent.mkdir(parents=True, exist_ok=True)
+        tools_meta = {
+            "schema": "factory.lab-assembly-tools/1",
+            "assembly_recipe": {"ref": resolved_recipe["ref"], "sha256": resolved_recipe["sha256"]},
+            "runtime_base": base,
+            "archive_sha256": verified_archive["archive_sha256"],
+            "executable": {"path": entrypoint, "sha256": verified_archive["executable"]["sha256"]},
+            "pinned_tools": list(pinned_tools or []),
+        }
+        with tools_manifest.open("x", encoding="utf-8") as stream:
+            stream.write(canonical(tools_meta) + "\n")
+        for path in rootfs.rglob("*"):
+            os.utime(path, (0, 0))
+        os.utime(rootfs, (0, 0))
 
-    requires = dict(spec.get("requires") or {})
-    if target_profile and "profile" not in requires:
-        requires["profile"] = target_profile
-    engine_sec, sources = release_mod.engine_section(
-        oci_layout=out_dir,
-        platform=platform_str,
-        requires=requires or None,
-        entrypoint=[container_entrypoint],
-        executable={"path": container_entrypoint, "sha256": verified_archive["executable"]["sha256"]},
-    )
+        env = [
+            f"PATH={install_dir}:$PATH",
+            f"LD_LIBRARY_PATH={install_dir}:{install_dir}/lib" + "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}",
+        ]
+        dockerfile = [
+            f"FROM {base}", "USER root", "COPY rootfs/ /", f"WORKDIR {install_dir}",
+            *(f"ENV {value}" for value in env),
+            *(f"LABEL {key}={json.dumps(value)}" for key, value in sorted(labels.items())),
+            f"ENTRYPOINT {json.dumps([entrypoint])}",
+        ]
+        (context / "Dockerfile").write_text("\n".join(dockerfile) + "\n", encoding="utf-8")
+        layout = Path(temporary) / "layout"
+        try:
+            build_oci_layout(context, layout, platform_name, reproducible=True)
+        except (BuildError, OSError) as exc:
+            raise StageError("image_assembly", "runtime_image_build_failed", str(exc),
+                             details={"runtime_base": base, "platform": platform_name}) from exc
+        executable = {"path": entrypoint, "sha256": verified_archive["executable"]["sha256"]}
+        engine, sources = release_mod.engine_section(
+            layout, platform_name, requires or None, executable=executable,
+        )
+        if engine.get("entrypoint") != [entrypoint] or len(engine["layers"]) < 2:
+            raise StageError("image_assembly", "invalid_runtime_image",
+                             "The OCI image must include the runtime filesystem and use the compiled entrypoint")
+        if out_dir.exists():
+            retained, _ = release_mod.engine_section(out_dir, platform_name)
+            if retained["manifest"]["digest"] != engine["manifest"]["digest"]:
+                raise StageError("image_assembly", "assembly_output_conflict",
+                                 "The request already has a different assembled image")
+        else:
+            os.replace(layout, out_dir)
+        sources = {sha: out_dir / file.relative_to(layout) for sha, file in sources.items()}
     return {
         "oci_layout_dir": out_dir,
-        "container_entrypoint": container_entrypoint,
-        "engine_section": engine_sec,
+        "container_entrypoint": entrypoint,
+        "engine_section": engine,
         "sources": sources,
-        "manifest_digest": manifest_digest,
-        "config_digest": config_digest,
-        "layer_digest": layer_digest,
+        "manifest_digest": engine["manifest"]["digest"],
+        "config_digest": engine["config"]["digest"],
+        "layer_digest": engine["layers"][-1]["digest"],
+        "runtime_base": base,
     }
+
+
+def compiled_workload_requests(contract: dict, workload_ref: str) -> list[dict]:
+    """Return the ordered contract requests bound to the compiled test's workload input."""
+    return [
+        request for request in ((contract.get("workload") or {}).get("requests") or [])
+        if isinstance(request, dict) and isinstance(request.get("id"), str)
+        and request.get("input", request["id"]) == workload_ref
+    ]
 
 
 def build_v2_execution_package(
@@ -1662,15 +1629,19 @@ def build_v2_execution_package(
     """Build a real M2 factory.lab-package/1 execution package carrying the assembled factory.release/1."""
     from .lab_manager import contract_view
 
-    contract_doc = rec["contract"].get("document") if isinstance(rec["contract"].get("document"), dict) else {}
-    view = contract_view(contract_doc) if contract_doc else {"format": 2, "metrics": None, "requests": None, "target": rec["target_profile"]}
+    contract_doc = rec["contract"]["document"]
+    if isinstance(contract_doc, str):
+        # Deliveries accepted by older Managers can still hold the serialized contract.
+        contract_doc = json.loads(contract_doc)
+        if not isinstance(contract_doc, dict) or contract_doc.get("contract_id", rec["contract"]["id"]) != rec["contract"]["id"]:
+            raise ValueError("Retained contract document does not match its sealed identity")
+    view = contract_view(contract_doc) if contract_doc else {}
     arm = rec["arm"]
     arm_id = arm["id"]
     subject_name = f"engine-{arm_id}"
 
     # Map v2 tests into M2 lab-task/1 test entries so LabAgent + return_problems() validate reports seamlessly.
     contract_metrics = sorted((view.get("metrics") or {}).keys())
-    contract_requests = list(view.get("requests") or [])
     m2_tests = []
     for t in rec.get("tests") or []:
         t_entry: dict[str, Any] = {
@@ -1679,8 +1650,8 @@ def build_v2_execution_package(
         }
         if contract_metrics:
             t_entry["measure"] = contract_metrics
-        if contract_requests:
-            t_entry["requests"] = contract_requests
+        if requests := compiled_workload_requests(contract_doc, t["workload"]["ref"]):
+            t_entry["requests"] = [request["id"] for request in requests]
         if t.get("repeats"):
             t_entry["repeats"] = int(t["repeats"])
         m2_tests.append(t_entry)
@@ -1720,6 +1691,7 @@ def build_v2_execution_package(
                 "candidate_id": rec.get("candidate_id"),
                 "role": rec.get("role"),
                 "pack_manifest_sha256": (rec.get("model") or {}).get("pack_manifest_sha256"),
+                "tests": rec.get("tests") or [],
             },
         },
     }
@@ -1782,13 +1754,32 @@ def assembly_recipe_definition(
     return {"ref": ref, "sha256": actual_sha, "spec": doc}
 
 
+def _matches_registered_contract(document: str, expected_sha256: str) -> bool:
+    """Verify an original byte pin against a locally registered contract snapshot."""
+    from .contract import CONTRACTS
+    from .extensions import contract_dirs
+
+    # Canonical HTTP transport loses original layout and key order. Use the local
+    # snapshot's bytes for the file pin and compare its canonical content to the wire
+    # document. Revision files can share a contract ID, so select by digest.
+    for directory in (CONTRACTS, *contract_dirs()):
+        for path in Path(directory).glob("*.json"):
+            try:
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() == expected_sha256 and canonical(json.loads(raw)) == document:
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 def validate_lab_package_v2(package: dict) -> dict:
     """Validate finalized factory.lab-package/2, verifying full package seal and identity bindings.
 
     Verifies:
       - `package_id` matches the canonical SHA-256 of the package excluding `package_id`
         (`labpkg-<32-hex>`, `labpkg-<64-hex>`, or `<64-hex>`).
-      - `contract.sha256` matches the canonical digest of `contract.document`.
+      - `contract.sha256` binds the document canonically or to verified snapshot bytes.
       - `lab_task.model.pack_manifest_size` is present and a positive integer.
       - `compiled_engine.archive.sha256` is the canonical `engine_id`.
       - `arm.role` is optional (falls back to `contract.document.arms` when omitted).
@@ -1823,9 +1814,10 @@ def validate_lab_package_v2(package: dict) -> dict:
         for text in candidates:
             for variant in (text, text + "\n", text.replace("\n", "\r\n"), (text + "\n").replace("\n", "\r\n")):
                 allowed_contract_digests.add(hashlib.sha256(variant.encode("utf-8")).hexdigest())
-        if contract_sha not in allowed_contract_digests:
+        if contract_sha not in allowed_contract_digests and not _matches_registered_contract(candidates[0], contract_sha):
             raise ValueError(
-                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document"
+                f"contract.sha256 ({contract_sha[:16]}) does not match contract.document; "
+                "use the canonical JSON digest or provide the exact contract snapshot"
             )
     elif isinstance(contract_doc, str):
         c_raw = contract_doc.encode("utf-8")
@@ -1897,9 +1889,13 @@ def validate_lab_package_v2(package: dict) -> dict:
     tests = lt.get("tests")
     if not isinstance(tests, list) or not tests:
         raise ValueError("lab_task.tests must be a non-empty list")
+    test_ids = set()
     for idx, t in enumerate(tests):
         if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t["id"].strip():
             raise ValueError(f"lab_task.tests[{idx}] requires id")
+        if t["id"] in test_ids:
+            raise ValueError(f"lab_task.tests[{idx}].id is already declared")
+        test_ids.add(t["id"])
         if type(t.get("profiled")) is not bool:
             raise ValueError(f"lab_task.tests[{idx}].profiled must be a boolean")
         for ref_key in ("workload", "benchmark"):
@@ -1948,8 +1944,8 @@ def validate_lab_package_v2(package: dict) -> dict:
 
 
 def _safe_tar_path(name: str) -> str:
-    clean = PurePosixPath(name.lstrip("./") if name.startswith("./") else name)
-    if clean.is_absolute() or ".." in clean.parts or not str(clean) or str(clean) == ".":
+    clean = PurePosixPath(name)
+    if clean.is_absolute() or ".." in clean.parts or not clean.parts:
         raise StageError("image_assembly", "unsafe_archive_path", f"Unsafe path inside compiled archive: {name!r}")
     return clean.as_posix()
 
@@ -1984,14 +1980,16 @@ def verify_compiled_engine_archive(
                 if not member.isfile():
                     continue
                 rel = _safe_tar_path(member.name)
-                fp = tf.extractfile(member)
-                if fp is None:
-                    continue
-                raw = fp.read()
-                msha = hashlib.sha256(raw).hexdigest()
-                members_by_path[rel] = (msha, len(raw))
-                if rel == "manifest.json":
-                    manifest_doc = json.loads(raw.decode("utf-8"))
+                if rel in members_by_path:
+                    raise StageError("image_assembly", "duplicate_archive_member", f"Duplicate compiled archive member: {rel}")
+                with tf.extractfile(member) as fp:
+                    if rel == "manifest.json":
+                        raw = fp.read()
+                        manifest_doc = json.loads(raw.decode("utf-8"))
+                        msha = hashlib.sha256(raw).hexdigest()
+                    else:
+                        msha = hashlib.file_digest(fp, "sha256").hexdigest()
+                members_by_path[rel] = (msha, member.size)
     except StageError:
         raise
     except Exception as exc:
@@ -2028,9 +2026,14 @@ def verify_compiled_engine_archive(
     verified_files: dict[str, dict[str, Any]] = {}
     for entry in normalized_files:
         fpath = entry["path"]
+        # Early Builder archives keyed their manifest by basename and stored the files under bin/.
+        if "/" not in fpath and fpath not in members_by_path and f"bin/{fpath}" in members_by_path:
+            fpath = f"bin/{fpath}"
         actual = members_by_path.get(fpath)
         if actual is None:
             raise StageError("image_assembly", "missing_archive_member", f"Archive missing declared file {fpath!r}")
+        if fpath in verified_files:
+            raise StageError("image_assembly", "duplicate_archive_member", f"Compiled manifest lists {fpath} more than once")
         fsha, fsize = actual
         if fsha != entry["sha256"] or (entry["size"] is not None and fsize != int(entry["size"])):
             raise StageError(
@@ -2045,6 +2048,7 @@ def verify_compiled_engine_archive(
     exec_name = exec_decl.get("path") or exec_decl.get("name") if isinstance(exec_decl, dict) else str(exec_decl or "")
     if not exec_name:
         raise StageError("image_assembly", "missing_manifest_executable", "manifest.json does not name an executable")
+    exec_name = _safe_tar_path(exec_name)
     exec_entry = verified_files.get(exec_name)
     if exec_entry is None:
         # Resolve bare name (e.g. "llama-server") against verified files (e.g. "bin/llama-server").
@@ -2057,6 +2061,15 @@ def verify_compiled_engine_archive(
                 details={"executable": exec_name, "files": sorted(verified_files)},
             )
         exec_entry = matches[0]
+    if isinstance(exec_decl, dict):
+        for field in ("sha256", "size"):
+            if field in exec_decl and exec_decl[field] != exec_entry[field]:
+                raise StageError(
+                    "image_assembly", "archive_executable_digest_mismatch",
+                    f"Executable {field} differs from the verified archive member",
+                    details={"field": f"archive.manifest.executable.{field}",
+                             "expected": exec_entry[field], "observed": exec_decl[field]},
+                )
 
     return {
         "schema": COMPILED_ENGINE_SCHEMA,
@@ -2095,39 +2108,21 @@ def verify_pack_manifest_blob(
                 "actual": {"sha256": actual_sha, "size": actual_size},
             },
         )
-    doc = json.loads(raw.decode("utf-8"))
-    if not isinstance(doc, dict) or (doc.get("format") or doc.get("schema")) != PACK_MANIFEST_SCHEMA:
-        raise StageError(
-            "model_readiness",
-            "invalid_pack_manifest",
-            f"Expected pack manifest with format={PACK_MANIFEST_SCHEMA!r}",
-        )
-    entries = doc.get("files") or doc.get("members") or []
-    if not isinstance(entries, list) or not entries:
-        raise StageError("model_readiness", "invalid_pack_manifest", "Pack manifest lists no model files/shards")
-
-    members: list[dict[str, Any]] = []
-    total_bytes = 0
-    for row in entries:
-        raw_sz = row.get("bytes") if isinstance(row, dict) and row.get("bytes") is not None else (row.get("size") if isinstance(row, dict) else None)
-        if not isinstance(row, dict) or not row.get("name") or not row.get("sha256") or raw_sz is None:
-            raise StageError("model_readiness", "invalid_pack_manifest", "Each pack manifest file requires name, sha256, bytes/size")
-        _check_sha256(row["sha256"], "pack_manifest.file.sha256")
-        sz = int(raw_sz)
-        members.append({
-            "name": str(row["name"]),
-            "sha256": str(row["sha256"]),
-            "size": sz,
-            "role": str(row.get("role") or "shard"),
-        })
-        total_bytes += sz
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        members = release_mod.pack_manifest_members(doc)
+        first = doc.get("first") or members[0]["name"]
+        if first != members[0]["name"] or members[0]["role"] != "shard":
+            raise ValueError("The first pack manifest member must be the model shard to open")
+    except ValueError as exc:
+        raise StageError("model_readiness", "invalid_pack_manifest", str(exc)) from exc
 
     return {
-        "format": "gguf-split" if len(members) > 1 else "files",
+        "format": "gguf-split" if sum(m["role"] == "shard" for m in members) > 1 else "files",
         "pack_manifest_sha256": actual_sha,
         "pack_manifest_size": actual_size,
         "model_id": doc.get("model_id") or doc.get("model") or doc.get("name"),
-        "first": doc.get("first") or members[0]["name"],
+        "first": first,
         "members": members,
-        "total_bytes": total_bytes,
+        "total_bytes": sum(member["size"] for member in members),
     }
