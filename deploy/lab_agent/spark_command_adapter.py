@@ -641,7 +641,8 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
         warmed_context=warmed_context, native=True)
     binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
-    env = {key: value for key, value in os.environ.items() if not key.startswith("LLAMA_ARG_")}
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
     env.update(flag.split("=", 1) for flag in env_flags[1::2])
     env["LD_LIBRARY_PATH"] = str(binary.parent)
     if benchmark is None:

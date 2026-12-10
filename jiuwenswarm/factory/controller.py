@@ -147,8 +147,10 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
         if key in os.environ:
             env[key] = os.environ[key]
-    if 'FACTORY_BRIDGE_DIR' not in env and 'FACTORY_LLAMA_CROSS_ROOT' in os.environ:
-        env['FACTORY_LLAMA_CROSS_ROOT'] = os.environ['FACTORY_LLAMA_CROSS_ROOT']
+    if 'FACTORY_BRIDGE_DIR' not in env:
+        for key in ('FACTORY_LLAMA_CROSS_ROOT', 'FACTORY_SHARED_CMAKE_CACHE_DIR'):
+            if key in os.environ:
+                env[key] = os.environ[key]
     # The user's runtime dir and session bus, so systemd-run --user (the memory cap of capped runs and of capsule
     # verifiers that load tiny models) works from the agent's tools and the node checks they start.
     from .capped_run import user_bus_env

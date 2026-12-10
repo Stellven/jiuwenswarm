@@ -435,6 +435,7 @@ def build_agent_context(host, task, node, final=None):
     except Exception:
         pass
 
+    from .node_contract import node_review
     context = dict(
         callable_tools=callable_tools,
         prior_lessons=prior_lessons[:5],
@@ -447,7 +448,7 @@ def build_agent_context(host, task, node, final=None):
         branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),
         branch_id=node.get('node_id'),
         branch_objective=node.get('objective') or node.get('title'),
-        deterministic_verify=bool(final and not (final.get('verifier') or {}).get('review', True)),
+        deterministic_verify=bool(final and not node_review(final)),
     )
 
     if node.get('kind') == 'deliver' and task.get('task_id'):

@@ -21,6 +21,10 @@
     "limits"
   ],
   "properties": {
+    "stock_warmed_reused": {
+      "type": "boolean",
+      "description": "Whether this native Lab run reused a verified stock warmed measurement."
+    },
     "schema": {
       "const": "factory.lab-report/1"
     },

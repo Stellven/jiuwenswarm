@@ -51,7 +51,7 @@ import math
 from functools import lru_cache
 
 from .node_contract import (SCHEMA, V1_CONVERSION_REQUIRED, cc_problems,
-                            checker_tools, retained_checks)
+                            checker_tools, retained_checks, with_default_verifier)
 
 PRELIMINARY, FINAL = 'preliminary', 'final'
 IDENTITY = ('node_id', 'kind', 'objective', 'predecessors', 'inputs', 'hands_to', 'branch')
@@ -280,7 +280,8 @@ def shape_problems(final):
         return ['the final contract must be an object']
     if 'verifiers' in final:
         return [V1_CONVERSION_REQUIRED]
-    errors = sorted(_validator(SCHEMA).iter_errors(final), key=lambda e: [str(p) for p in e.absolute_path])
+    errors = sorted(_validator(SCHEMA).iter_errors(with_default_verifier(final)),
+                    key=lambda e: [str(p) for p in e.absolute_path])
     found = [(f'final {"/".join(map(str, e.absolute_path)) or "(contract)"}: {e.message}')[:300]
              for e in errors[:MAX_SHAPE_PROBLEMS]]
     found += [f'final {p}: numbers must be finite (no NaN or infinity)' for p in non_finite(final)[:MAX_SHAPE_PROBLEMS]]

@@ -125,7 +125,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']
-    deterministic_only = bool(final and 'ccs' in final and not (final.get('verifier') or {}).get('review', True))
+    from .node_contract import node_review
+    deterministic_only = bool(final and 'ccs' in final and not node_review(final))
     control = ({'factory.evidence', 'factory.node_check', 'factory.node_verifier'}
                if deterministic_only else
                {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'})

@@ -119,6 +119,9 @@ def _source_stamps(source, index, previous):
     return stamps, compatible
 
 
+SHARED_CACHE_ENV = 'FACTORY_SHARED_CMAKE_CACHE_DIR'
+
+
 def build(request, out, *, cache_root=None):
     out.mkdir(parents=True, exist_ok=True)
     record = dict(status='failed', delivery='native', source=dict(request['source']),
@@ -188,10 +191,15 @@ def build(request, out, *, cache_root=None):
         manifest = None
         stamps = {}
         record['cache'] = dict(launcher=None, incremental_hit=False, clean_fallback=False)
+        shared_cache = os.environ.get(SHARED_CACHE_ENV)
+        if shared_cache:
+            # An operator opts the builds using this root into the same cache trust boundary.
+            cache_root = Path(shared_cache).expanduser().resolve()
+        incremental = bool(shared_cache or request.get('incremental'))
         if cache_root is not None:
             launcher = next((name for name in ('ccache', 'sccache')
                              if shutil.which(name, path=native_sandbox.SYSTEM_PATH)), None)
-        if launcher or (cache_root is not None and request.get('incremental')):
+        if cache_root is not None and (launcher or incremental):
             profile = _cache_profile(request, record['flags'], record['toolchain'], compile_env, launcher)
             cache = cache_root / profile
             cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -199,7 +207,7 @@ def build(request, out, *, cache_root=None):
                 compiler_cache = cache / launcher
                 compiler_cache.mkdir(exist_ok=True, mode=0o700)
             record['cache'].update(launcher=launcher, profile=profile)
-            if request.get('incremental'):
+            if incremental:
                 lock = stack.enter_context((cache / 'cmake.lock').open('a'))
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
