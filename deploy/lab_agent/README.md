@@ -184,6 +184,30 @@ its own value or omit the flag to use dynamic expert placement, and the opt-out
 arm uses the same candidate arguments. When `workload.argv` is present, it
 pins the stock arguments.
 
+### Paired native verification on x86-64 Linux
+
+Use the `x86-64-cpu` Lab profile with the command adapter
+`python -m deploy.lab_agent.spark_command_adapter {package} {output} {payloads}`.
+Keep the Scheduler, Manager, Agent and staged GGUF pack on the same machine.
+Compose the compiled candidate as `factory.lab-package/2` using the
+`llama-cpu-runtime` assembly recipe and the paired format-2 contract. The
+release carries the executable and its companion libraries in a sealed
+`linux/amd64` layer. The Agent verifies and extracts that runtime for local
+execution. The executables must support the host Linux ABI.
+
+Set `FACTORY_LAB_STOCK_BINARY` to the local stock executable and put
+`sha256:<stock-executable-digest>` in the paired contract's
+`baseline_image_id` field. Set `FACTORY_LAB_NATIVE_BINARY` to use a local
+candidate executable that matches the sealed executable SHA-256. The
+`native_x86_64` value of `FACTORY_LAB_EXECUTION_MODE` also selects this path.
+Use the admitted pack and omit container resource limits in the launch.
+
+The Agent starts each instance on its own ephemeral loopback port. With
+`promote_warmed_on_smoke_pass: true`, it uses the same smoke and warmed
+benchmark settings described above and reports native peak RSS from
+`/proc/<pid>/status` as `process_rss_hwm`. The Agent retains combined process
+logs and reaps each instance after its turn.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing

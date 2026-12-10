@@ -62,9 +62,9 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
    - Write each objective as one sentence of up to 300 characters. Put detailed acceptance conditions in criteria.
    - Use parts to connect each resolved part in selection.cc_resolution.resolved (or chosen open_means_candidates node_type/unit when selection.open_means is true) to its execution step.
    - kind must be one of inspect, investigate, integrate, merge, build, tune, deliver.
-   - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at building and delivery. NEVER emit measure, accept, report, or decide steps, and NEVER add any benchmarking, paired-trial, smoke-test, or acceptance verification step after build or deliver. Leave all runtime benchmarking, baseline calibration (N-baseline), and acceptance verification (O4-O10) to factory.lab_manager, lab_agent, and the verifier after deliver hands off lab_request and contract.json.
+   - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at delivery. When selection.delivery.mode is source_only, deliver the checked source for custody without building a candidate image or requiring a lab report. For built delivery, leave runtime benchmarking, baseline calibration, and acceptance verification to factory.lab_manager, lab_agent, and the verifier. NEVER emit measure, accept, report, or decide steps.
    - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
-     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node (Lab builds the candidate image).
+     * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
      * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
      * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
      * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
@@ -161,7 +161,9 @@ def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=Non
         document, plan, derivation, cc_resolution = outputs
     except plan_compile.CompileError as exc:
         return 'ir', exc.problems, [], None, None
-    norm_ir = ir if 'selected_capsules' in ir else plan_ir.resolve_ir(ir, selection, catalog=catalog)[0]
+    norm_ir = ir
+    if compiler_source is None or 'selected_capsules' not in ir:
+        norm_ir, _, _ = plan_ir.resolve_ir(ir, selection, catalog=catalog)
     compiled = dict(
         node_contracts=document,
         plan=plan,
@@ -932,18 +934,18 @@ def _delivery_routes_from_compiled(norm_ir: dict, compiled: dict, task_input: di
             for nid in anc
             if (by_id.get(nid) or {}).get('kind') == 'integrate'
         ]
+        route_mode = dinfo['mode']
+        if not dinfo['declared'] and not dinfo['source_only'] and any(
+            any(o['name'] == port and o['kind'] == 'diff' for o in by_id.get(producer, {}).get('outputs', []))
+            for producer, _, port in (inp['from'].partition('.') for inp in dnode.get('inputs', []))
+        ):
+            route_mode = 'source_only'
         routes.append({
             'deliver_node_id': did,
             'candidate_id': str(dstep.get('candidate_id') or arm_id or dnode.get('branch') or did),
             'arm': arm_id or None,
             'branch': dnode.get('branch'),
-            'delivery_mode': 'source_only' if dinfo['source_only'] else ('source_only' if any(
-                '.' in str(i.get('from', '')) and any(
-                    o['name'] == i['from'].partition('.')[2] and o['kind'] == 'diff'
-                    for o in (by_id.get(i['from'].partition('.')[0]) or {}).get('outputs', [])
-                )
-                for i in dnode.get('inputs', [])
-            ) else 'built'),
+            'delivery_mode': route_mode,
             'pack_id': pack_id or None,
             'pack_recipe': (pack_obj or {}).get('recipe') or pinfo['quant'] or None,
             'pack_manifest_sha256': (pack_obj or {}).get('manifest_sha256') or pinfo['manifest_sha256'],

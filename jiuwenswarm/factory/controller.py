@@ -21,6 +21,7 @@ import uuid
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
+from .transport import TRANSIENT_TRANSPORT
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -608,20 +609,23 @@ class Controller:
                         tokens = {key: observed.get(key) for key in ('input_tokens', 'output_tokens')}
                         tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
                     if kind in {'chat.error', 'error'}:
-                        outcome = 'stream_error'
                         self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
+                        outcome = TRANSIENT_TRANSPORT if turn_error == TRANSIENT_TRANSPORT else 'stream_error'
                         error_detail = str(scrub(payload.get('detail') or payload.get('message') or payload.get('error') or turn_error))[:500]
                 emit({'event': 'turn.end', 'turn': turn})
-                outcome = 'ok' if outcome != 'stream_error' else 'error'
+                outcome = {TRANSIENT_TRANSPORT: TRANSIENT_TRANSPORT, 'stream_error': 'error'}.get(outcome, 'ok')
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if (turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
+        if turn_error == TRANSIENT_TRANSPORT or (
+                turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
                 and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
             from .run_pause import pause
-            reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
+            reason = (f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
+                      if turn_error == TRANSIENT_TRANSPORT else
+                      f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})')
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
                                 code=turn_error, detail=error_detail))
@@ -1082,6 +1086,14 @@ class Controller:
             turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
             yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
             outcome = state['scheduler_outcomes'][key]
+            if outcome == TRANSIENT_TRANSPORT:
+                if attempt == 1:
+                    tries.pop(tag, None)
+                else:
+                    tries[tag] = attempt - 1
+                self._save(task_id, state)
+                pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
+                return
             # Only a completed finalize on the still-current brief owes this exact final.
             if (not check and outcome in {'missing_final', 'admitted', 'revised'}
                     and sched.brief_view(sched._graph(self.store, task_id), key) == turn['brief_sha256']

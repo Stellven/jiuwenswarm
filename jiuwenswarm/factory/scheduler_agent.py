@@ -25,8 +25,8 @@ Each task has its own profile (``<home>/scheduler-agent/<task>``: workspace, cap
 ``mcp.toml``), so two runs in one factory home never share a task-specific configuration. The
 controller issues one turn token per turn (``scheduler.issue_turn``) and passes it as
 ``FACTORY_SCHEDULER_TURN``; admission rechecks it. The subprocess deadline is capped by the run's
-remaining wall-clock budget. Exit codes: 0 the turn completed, 124 it timed out, 1 it failed
-(transport or stream error).
+remaining wall-clock budget. Exit codes: 0 completed, 75 exhausted transport retries,
+124 timed out, 1 failed.
 """
 from __future__ import annotations
 
@@ -42,9 +42,12 @@ import sys
 import time
 import uuid
 
+from .transport import TRANSIENT_TRANSPORT
+
 ROOT = Path(__file__).resolve().parents[2]
 TURN_TIMEOUT_S = 900
 UNAVAILABLE = 69  # EX_UNAVAILABLE: the model API is not configured, so the turn never started
+TRANSPORT_EXHAUSTED = 75  # EX_TEMPFAIL: the model bridge retry budget is exhausted
 CAPSULES = Path(__file__).with_name('scheduler_ccs')
 
 
@@ -158,7 +161,7 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     name = payload.get('tool_call', {}).get('name', 'unknown')
                     calls[name] = calls.get(name, 0) + 1
                 if kind in {'chat.error', 'error'}:
-                    outcome = 'stream_error'
+                    outcome = TRANSIENT_TRANSPORT if payload.get('code') == TRANSIENT_TRANSPORT else 'stream_error'
                 usage = payload.get('usage') or payload.get('tokens')
                 if isinstance(usage, dict):
                     for uk, uv in usage.items():
@@ -175,7 +178,7 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                             emit({'event': 'turn.early_exit', 'reason': 'admitted', 'node_id': node_id})
                             break
             emit({'event': 'turn.end', 'node_id': node_id})
-            outcome = 'ok' if outcome != 'stream_error' else 'error'
+            outcome = {TRANSIENT_TRANSPORT: TRANSIENT_TRANSPORT, 'stream_error': 'error'}.get(outcome, 'ok')
     finally:
         telemetry_emit(Path(home).resolve(), 'scheduler.turn', task_id, node_id=node_id, attempt=attempt,
                        duration_ms=(clock() - started) * 1000, tool_calls=calls, tokens=tokens, outcome=outcome,
@@ -270,7 +273,7 @@ def main(argv=None):
     except asyncio.TimeoutError:
         outcome = 'timeout'
     print(json.dumps({'node_id': args.node, 'outcome': outcome}))
-    return 0 if outcome == 'ok' else 124 if outcome == 'timeout' else 1
+    return {'ok': 0, 'timeout': 124, TRANSIENT_TRANSPORT: TRANSPORT_EXHAUSTED}.get(outcome, 1)
 
 
 if __name__ == '__main__':

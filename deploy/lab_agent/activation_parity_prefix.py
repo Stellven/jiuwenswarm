@@ -1,4 +1,4 @@
-"""Paired greedy verification for an admitted Spark llama-server release."""
+"""Paired greedy verification for an admitted llama-server release."""
 
 import base64
 from datetime import datetime, timezone
@@ -51,14 +51,14 @@ def _token_ids(value):
     return isinstance(value, list) and bool(value) and all(type(token) is int and token >= 0 for token in value)
 
 
-def _fixture(package):
+def _fixture(package, *, native=False):
     contract = package["contract"]["document"]
     extension = contract["extensions"][EXTENSION]
     required = {
         "env_gate", "marker", "baseline_image_id", "pack_sha256",
     }
     _require(isinstance(extension, dict) and required <= set(extension) <= required | {"activity_counter", PROMOTE_WARMED},
-             "Expected a gate, activation marker, stock image config digest and pack digest")
+             "Expected a gate, activation marker, stock identity and pack digest")
     _require(all(isinstance(value, str) for key, value in extension.items() if key != PROMOTE_WARMED),
              "Expected string fixture settings")
     _require(type(extension.get(PROMOTE_WARMED, False)) is bool, f"Expected a boolean {PROMOTE_WARMED}")
@@ -66,7 +66,7 @@ def _fixture(package):
              and not extension["env_gate"].startswith("LLAMA_ARG_"), "Unsupported feature gate")
     _require(0 < len(extension["marker"]) <= 256 and extension["marker"].isprintable(),
              "Expected a single literal feature-path marker")
-    _require(re.fullmatch(r"sha256:[0-9a-f]{64}", extension["baseline_image_id"]), "Expected a stock OCI config digest")
+    _require(re.fullmatch(r"sha256:[0-9a-f]{64}", extension["baseline_image_id"]), "Expected a stock SHA-256 identity")
     _require(re.fullmatch(r"[0-9a-f]{64}", extension["pack_sha256"]), "Expected a pack SHA-256")
     _require("activity_counter" not in extension or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", extension["activity_counter"]),
              "Expected a single native activity counter name")
@@ -87,7 +87,9 @@ def _fixture(package):
              and not any(protocol.get(key) for key in ("discard_first_request", "confidence", "quiet"))
              and protocol.get("cold_load", "not_recorded") == "not_recorded",
              "The paired fixture measures one sequential pass after readiness")
-    launches = 4 if extension.get(PROMOTE_WARMED) else 3
+    launches = 3
+    if extension.get(PROMOTE_WARMED):
+        launches += 2 if native else 1
     _require(contract.get("limits", {}).get("gpu_launches", launches) >= launches
              and task.get("constraints", {}).get("max_gpu_launches", launches) >= launches,
              f"The paired fixture requires a budget of {launches} isolated launches")
@@ -257,7 +259,6 @@ def _admission(package, request_id, extension, roles):
     _require(observed == expected, "The sealed launch must pin the model and single slot", code)
     _require("activity_counter" not in extension or "--no-warmup" in argv,
              "A process-wide activity counter requires --no-warmup")
-    _require(extension["baseline_image_id"] != engine["config"]["digest"], "Stock and candidate must identify distinct images")
     return document, identity, receipt.get("admission_id")
 
 
@@ -411,6 +412,9 @@ def _proofs(arms, requests):
                      and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     else:
         activated = any(marker is True for marker in on_markers)
+        if candidate_run.get("startup_marker_lines"):
+            activated = (not candidate_run.get("diagnostic")
+                         and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     stock_marker = arms.get("baseline", {}).get("marker_in_full_log")
     off_marker = arms.get("opt_out", {}).get("marker_in_full_log")
     reuse = {}
@@ -465,16 +469,21 @@ def _activity_witnesses(counter, startup_lines, final_lines):
     return [line for line, value in samples(final_lines) if value > startup_value]
 
 
-def _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server, launch, load_image):
+def _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server, launch, load_image,
+              prepare_native):
     document, identity, admission_id = _admission(package, request_id, extension, roles)
     engine = document["engine"]
     candidate_image = engine["config"]["digest"]
     baseline_image = extension["baseline_image_id"]
     evidence.update(pack=identity, admission_id=admission_id, release_digest=package["release"]["digest"],
                     engine_manifest_digest=engine["manifest"]["digest"], launch_digest=document["launch"]["digest"])
-    _inspect_image(baseline_image)
-    load_image(document)
-    _inspect_image(candidate_image)
+    if prepare_native is not None:
+        launch = prepare_native(document, baseline_image)
+    else:
+        _require(baseline_image != candidate_image, "Stock and candidate must identify distinct images")
+        _inspect_image(baseline_image)
+        load_image(document)
+        _inspect_image(candidate_image)
 
     for role in ("baseline", "candidate", "opt_out"):
         baseline = role == "baseline"
@@ -492,7 +501,7 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
         def benchmark(port, check_alive, read_logs):
             await_server(port, check_alive)
             record["ready"] = True
-            if counter:
+            if counter or prepare_native is not None:
                 record["startup_marker_lines"] = _marker_lines("\n".join(read_logs()), extension["marker"])
             _exercise(port, requests, record, extension["marker"], read_logs)
             return {}
@@ -513,7 +522,7 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
             record["marker_in_full_log"] = bool(marker_lines)
             if counter and "startup_marker_lines" in record:
                 record["activity_witnesses"] = _activity_witnesses(counter, record["startup_marker_lines"], marker_lines)
-    return document
+    return document, launch
 
 
 def _warm_metrics(rows):
@@ -529,12 +538,12 @@ def _warm_metrics(rows):
     return metrics
 
 
-def _run_warmed(document, request_id, files, extension, candidate, requests, record, await_server, launch):
+def _run_warmed(document, request_id, files, extension, arm, requests, record, await_server, launch, *, stock=False):
     requests = [dict(request, params=dict(request["params"],
                                          n_predict=max(WARMED_MIN_PREDICT, request["params"]["n_predict"])))
                 for request in requests]
-    log_path = files / "llama-server-warmed.log"
-    record.update(arm=candidate, context=WARMED_CONTEXT, repeats=WARMED_REPEATS, log=log_path.name,
+    log_path = files / ("llama-server-warmed-stock.log" if stock else "llama-server-warmed.log")
+    record.update(arm=arm, context=WARMED_CONTEXT, repeats=WARMED_REPEATS, log=log_path.name,
                   startup_warmup=True, n_predict={request["id"]: request["params"]["n_predict"] for request in requests},
                   samples=[])
     fresh_rows, reused_rows = [], []
@@ -569,8 +578,9 @@ def _run_warmed(document, request_id, files, extension, candidate, requests, rec
 
     try:
         _, record["launch"] = launch(document, request_id, None, [], 0, 0, log_path,
-                                     arm_name=candidate, env_override={extension["env_gate"]: "1"},
-                                     pinned_image=document["engine"]["config"]["digest"],
+                                     arm_name=arm, env_override={extension["env_gate"]: "0" if stock else "1"},
+                                     pinned_image=(extension["baseline_image_id"] if stock else
+                                                   document["engine"]["config"]["digest"]),
                                      benchmark=benchmark, warmed_context=WARMED_CONTEXT)
     except VerificationError as exc:
         record.update(status="failed", diagnostic=exc.diagnostic)
@@ -583,7 +593,8 @@ def _run_warmed(document, request_id, files, extension, candidate, requests, rec
     record["fresh"] = _warm_metrics(fresh_rows)
     record["reused_prefix"] = _warm_metrics(reused_rows)
     boundary = record["launch"]["peak_memory_boundary"]
-    peak = record["launch"]["peak_memory_bytes"] if boundary == "container_cgroup_memory_peak" else None
+    peak = record["launch"]["peak_memory_bytes"] if boundary in (
+        "container_cgroup_memory_peak", "process_rss_hwm") else None
     record["peak_memory_bytes"] = peak
     record["peak_memory_boundary"] = boundary
     complete = peak is not None and all(
@@ -594,6 +605,9 @@ def _run_warmed(document, request_id, files, extension, candidate, requests, rec
 
 
 def _warmed_section(warmed):
+    if "stock" in warmed:
+        candidate = {key: value for key, value in warmed.items() if key != "stock"}
+        return f'Stock. {_warmed_section(warmed["stock"])} Candidate. {_warmed_section(candidate)}'
     status = warmed["status"]
     if status == "not_run":
         return "Not run because smoke did not pass."
@@ -609,7 +623,8 @@ def _warmed_section(warmed):
             values.append(f"{value:.2f} {unit}" if value is not None else f"{unit} unavailable")
         lines.append(f'{label} medians: {", ".join(values)}.')
     peak = warmed["peak_memory_bytes"]
-    lines.append(f"Peak container memory: {peak} bytes." if peak is not None else "Peak container memory unavailable.")
+    label = "Peak process RSS" if warmed["launch"].get("execution_mode") == "native_x86_64" else "Peak container memory"
+    lines.append(f"{label}: {peak} bytes." if peak is not None else f"{label} unavailable.")
     return " ".join(lines)
 
 
@@ -689,12 +704,15 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
         outcome = "partial"
     if smoke := evidence.get("smoke"):
         warmed = evidence["warmed_benchmark"]
-        if smoke["status"] == "failed" or warmed["status"] == "failed":
+        warmed_arms = [warmed]
+        if "stock" in warmed:
+            warmed_arms.append(warmed["stock"])
+        if smoke["status"] == "failed" or any(row["status"] == "failed" for row in warmed_arms):
             outcome = "failed"
-        elif warmed["status"] == "partial":
+        elif any(row["status"] == "partial" for row in warmed_arms):
             outcome = "partial"
-        if warmed["status"] in {"partial", "failed"}:
-            codes.append(warmed.get("diagnostic", {}).get("code", "warmed_measurements_incomplete"))
+        codes.extend(row.get("diagnostic", {}).get("code", "warmed_measurements_incomplete")
+                     for row in warmed_arms if row["status"] in {"partial", "failed"})
     summary = f"Paired greedy verification {outcome}."
     if codes:
         summary += " " + ", ".join(dict.fromkeys(codes)) + "."
@@ -713,7 +731,8 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     files = output / "files"
     _write(files / "measurement-record.json", dict(schema="factory.lab-measurement-record/1", measurements=measurements,
            run_context=dict(model=(evidence.get("pack") or {}).get("first"), hardware=f"{host}/{profile}",
-                            target_profile=profile, environment="docker_oci", protocol=contract.get("measurement", {}).get("protocol", {}),
+                            target_profile=profile, environment=evidence["execution_mode"],
+                            protocol=contract.get("measurement", {}).get("protocol", {}),
                             baseline=roles.get("baseline"), outcome=outcome)))
     references = []
     for path in sorted(files.iterdir()):
@@ -735,20 +754,23 @@ def _write(path, document):
     path.write_text(json.dumps(document, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def run(package, request_id, output, await_server, launch, load_image):
+def run(package, request_id, output, await_server, launch, load_image, *, prepare_native=None):
     started = datetime.now(timezone.utc).isoformat()
     files = output / "files"
     evidence = dict(schema="factory.lab-activation-parity-prefix/1", request_id=request_id,
                     package_id=package.get("package_id"), contract_sha256=package["contract"].get("sha256"),
-                    tests=package["lab_task"]["tests"], arms={})
+                    tests=package["lab_task"]["tests"], arms={},
+                    execution_mode="native_x86_64" if prepare_native is not None else "docker_oci")
     roles, requests, proofs, paired, reuse = {}, [], {}, {}, {}
     settings = package["contract"]["document"].get("extensions", {}).get(EXTENSION)
     promote = isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
+    smoke_start = time.monotonic_ns()
+    native = prepare_native is not None
     try:
-        extension, roles, requests = _fixture(package)
+        extension, roles, requests = _fixture(package, native=native)
         evidence["fixture"] = extension
-        document = _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server,
-                             launch, load_image)
+        document, launch = _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server,
+                                     launch, load_image, prepare_native)
         request_diagnostics = (row["diagnostic"] for arm in evidence["arms"].values()
                                for row in arm["requests"].values() if "diagnostic" in row)
         unsupported = next((item for item in request_diagnostics if item["recipient"] == "lab_manager"), None)
@@ -769,19 +791,31 @@ def run(package, request_id, output, await_server, launch, load_image):
         evidence["diagnostic"] = dict(code="engine_preparation_failed", recipient="lab_manager", message=str(exc))
     evidence.update(checks=proofs, parity_by_request=paired, exact_prefix_reuse_by_arm=reuse)
     if promote:
+        required = CHECKS if native else ("candidate_activation", "greedy_token_parity")
         smoke_passed = (
             "diagnostic" not in evidence
-            and all(proofs.get(check, {}).get("verdict") == "pass"
-                    for check in ("candidate_activation", "greedy_token_parity"))
+            and all(proofs.get(check, {}).get("verdict") == "pass" for check in required)
             and proofs["candidate_opt_out"]["verdict"] != "fail"
             and all(arm.get("ready") and "diagnostic" not in arm
                     and all(row.get("complete") and "diagnostic" not in row for row in arm["requests"].values())
                     for arm in evidence["arms"].values())
         )
-        evidence["smoke"] = dict(status="passed" if smoke_passed else "failed")
+        evidence["smoke"] = dict(status="passed" if smoke_passed else "failed",
+                                 elapsed_ns=time.monotonic_ns() - smoke_start)
         warmed = evidence["warmed_benchmark"] = dict(status="not_run")
         if smoke_passed:
+            warm_start = time.monotonic_ns()
+            stock = {}
+            if native:
+                _run_warmed(document, request_id, files, extension, roles["baseline"], requests, stock,
+                            await_server, launch, stock=True)
+            candidate_start = time.monotonic_ns()
             _run_warmed(document, request_id, files, extension, roles["candidate"], requests, warmed,
                         await_server, launch)
+            if native:
+                warmed["stock"] = dict(stock, elapsed_ns=candidate_start - warm_start)
+            end = time.monotonic_ns()
+            warmed["candidate_elapsed_ns"] = end - candidate_start
+            warmed["elapsed_ns"] = end - warm_start
     _write(files / ARTIFACT, evidence)
     _write_report(package, output, evidence, roles, requests, proofs, paired, reuse, started)

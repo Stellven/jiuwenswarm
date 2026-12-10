@@ -3767,6 +3767,9 @@ class NodeChecks:
         package_digest = package['contract']['sha256']
         if pinned and package_digest != pinned:
             raise CheckError('The lab request was sealed under a stale contract')
+        if sent['kind'] == 'lab_compiled_custody':
+            from .lab_compiled_delivery import checked_report
+            return checked_report(self.store, task, node, sent, package, refs.get('report_id'))
         from .muse_q2_pack import accepted_pack, check_package
         try:
             expected = accepted_pack(getattr(self.store, '_store', self.store), task,

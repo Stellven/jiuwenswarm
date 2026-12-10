@@ -1278,6 +1278,18 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                          criteria=[_clip(step['objective'])])
                     for o in (raw_outs or [{}])
                 ]
+            if (ws_ovr or WORKSPACE[skind]) == 'write':
+                diff_outputs = [out for out in outputs if out['kind'] == 'diff']
+                if not diff_outputs:
+                    # The workbench attests a diff. Other requested outputs keep their own checks.
+                    name = _unique_in_name('change', {out['name'] for out in outputs}, sid)
+                    diff_outputs = [dict(name=name, kind='diff', criteria=[_clip(step['objective'])])]
+                    outputs.extend(diff_outputs)
+                checks.extend(
+                    dict(output=out['name'], tool=f'{plan_ir.SOURCE_WORKBENCH}.{plan_ir.SOURCE_WORKBENCH_CHECK}',
+                         stage='native CC execution')
+                    for out in diff_outputs
+                )
             diff_units_covered[sid] = sorted(set(covered))
             entry = node(
                 sid, 'integrate', 'integrate', step['objective'], preds, inputs, outputs, checks,
@@ -1691,12 +1703,13 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
             if deliver_mode == 'source_diff_direct':
                 pack_id_note = f' pack={pinfo["pack_id"]}' if pinfo['pack_id'] else ''
                 pack_note = f' plus weight-pack ref(s) [{", ".join(pack_refs)}]' if pack_refs else ''
+                lab_action = 'Lab records local source custody.' if dinfo['source_only'] else 'Lab builds the candidate image.'
                 deliver_priority = [
                     _clip(step['objective']),
                     (
                         f'Delivers source diff ({src_node}.{src_port}) against pinned base {base_repo}@{full_rev}'
                         f'{pack_id_note}{pack_note} on {target_profile} across arms [{", ".join(arm_names)}]{arm_clause}; '
-                        f'Lab builds the candidate image.'
+                        f'{lab_action}'
                     ),
                 ]
             elif deliver_mode == 'pack_route_direct':
