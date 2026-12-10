@@ -103,12 +103,52 @@ def test_ifbench_workload_names_work_for_any_contract_and_missing_evidence_is_no
     assert 'SECRET' not in text and '/private' not in text
 
 
-def test_check_without_request_does_not_establish_per_workload_coverage():
+@pytest.mark.parametrize('verdict', ['pass', 'fail', 'not_run', 'not_applicable'])
+def test_aggregate_quality_check_shows_actual_result_for_each_requested_workload(verdict):
+    pkg = package()
+    workloads = ['gsm8k_sample', 'ruler_sample', 'infer_check_sample']
+    pkg['contract']['document']['workload']['requests'] = [{'id': rid} for rid in workloads]
+    pkg['lab_task']['tests'] = [{'id': 'quality-truncation', 'requests': workloads,
+                                 'check': 'zero_truncation_gate'}]
+    text = rendered({'checks': [{'test_id': 'quality-truncation', 'check': 'zero_truncation_gate',
+                                 'verdict': verdict}]}, pkg)
+    for family in ('GSM8K', 'RULER', 'infer-check'):
+        line = next(line for line in text.splitlines() if family + ':' in line)
+        assert f'covered by aggregate check zero_truncation_gate={verdict}' in line
+        assert 'measurements recorded' not in line
+    assert 'unknown; requested only' not in text
+    assert 'per-workload coverage unknown' not in text
+
+
+def test_aggregate_display_is_generic_and_missing_check_stays_unknown():
     pkg = package()
     pkg['lab_task']['tests'] = [{'id': 'multi', 'requests': ['one', 'two'], 'check': 'accuracy'}]
     text = rendered({'checks': [{'test_id': 'multi', 'check': 'accuracy', 'verdict': 'pass'}]}, pkg)
+    assert text.count('covered by aggregate check accuracy=pass') == 2
+    missing = rendered({}, pkg)
+    assert missing.count('unknown; requested only') == 2
+    assert 'covered by aggregate' not in missing
+
+
+def test_request_scoped_check_does_not_cover_other_workloads():
+    pkg = package()
+    pkg['lab_task']['tests'] = [{'id': 'multi', 'requests': ['one', 'two'], 'check': 'accuracy'}]
+    text = rendered({'checks': [{'test_id': 'multi', 'request': 'one', 'check': 'accuracy',
+                                 'verdict': 'pass'}]}, pkg)
+    one = next(line for line in text.splitlines() if 'workload=one;' in line)
+    two = next(line for line in text.splitlines() if 'workload=two;' in line)
+    assert 'check accuracy=pass' in one
+    assert 'unknown; requested only' in two
+    assert 'aggregate' not in text
+
+
+def test_check_outside_sealed_test_does_not_claim_aggregate_coverage():
+    pkg = package()
+    pkg['lab_task']['tests'] = [{'id': 'multi', 'requests': ['one', 'two'], 'check': 'accuracy'}]
+    text = rendered({'checks': [{'test_id': 'multi', 'check': 'different-check', 'verdict': 'pass'}]}, pkg)
     assert text.count('unknown; requested only') == 2
-    assert 'check accuracy=pass; per-workload coverage unknown' in text
+    assert 'covered by aggregate' not in text
+    assert 'check different-check=pass; workload scope not recorded' in text
 
 
 def sol_package():

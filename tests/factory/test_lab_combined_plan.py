@@ -137,7 +137,7 @@ def test_recovered_legacy_custody_does_not_grant_notification_authority(notifica
     lab.manager._collect_forwarded_reports()
 
 
-def test_notification_registration_failure_does_not_block_report_collection(notification_lab, tmp_path, monkeypatch):
+def test_notification_registration_failure_keeps_report_collectible_for_retry(notification_lab, tmp_path, monkeypatch):
     lab = notification_lab
     monkeypatch.setattr(lab.manager, "_select_target_for_package", lambda *a, **k: "spark-01")
     with Store(lab.manager.factory_home) as store:
@@ -147,7 +147,9 @@ def test_notification_registration_failure_does_not_block_report_collection(noti
     monkeypatch.setattr(lab.manager.discord_outbox, "register", lambda *a, **k: {"status": "failed"})
     lab.manager._collect_forwarded_reports()
     with Store(lab.manager.factory_home) as store:
-        assert store.read_artifact("retry-notify", rid + ":report.json")
+        from jiuwenswarm.factory.store import NotFound
+        with pytest.raises(NotFound):
+            store.read_artifact("retry-notify", rid + ":report.json")
     assert not lab.manager.req_custody[rid]["forwarded_collection_complete"]
     monkeypatch.setattr(lab.manager.discord_outbox, "register", register)
     lab.manager._collect_forwarded_reports()
@@ -161,3 +163,78 @@ def test_pinned_combined_budget_reaches_agent_constraints(tmp_path):
     doc["extensions"]["factory.ifbench"]["wall_clock_s"] = 5400
     assert draft(tmp_path, doc)["lab_task"]["constraints"]["wall_clock_s"] == 5400
 
+
+
+@pytest.mark.parametrize("kind", ["native_build", "artifact"])
+def test_combined_draft_preserves_compiled_v2_pins_and_run_authority(tmp_path, monkeypatch, kind):
+    from jiuwenswarm.factory.lab_mailbox import canonical, request_id_for
+    from jiuwenswarm.factory.lab_manager import package_run_id
+    from jiuwenswarm.factory.store import ScopeDenied
+    from test_lab_compiled_delivery import successful_build, sha
+
+    monkeypatch.delenv("FACTORY_NODE_ID", raising=False)
+    doc = contract()
+    pins = dict(
+        assembly_recipe=dict(ref="fixture-recipe", sha256="3" * 64),
+        model=dict(pack_manifest_sha256="4" * 64, pack_manifest_size=123,
+                   source_ref="pack-registry:cpu-fixture"),
+        arm=dict(id="candidate", args=[], env={}),
+        tests=[dict(id="compiled-evaluation", profiled=False,
+                    workload=dict(ref="performance", sha256="1" * 64),
+                    benchmark=dict(ref="fixture-benchmark", sha256="2" * 64), repeats=1)])
+    doc["extensions"]["factory.compiled-lab-task"] = copy.deepcopy(pins)
+    add_contract_tests(doc, submission())
+    path = tmp_path / "compiled-combined.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with Store(tmp_path / "factory") as store:
+        store.create_task(dict(task_id="compiled", objective="CPU compiled compatibility",
+                               contract_id=str(path), constraints={"lab_delivery": "custody"}))
+        attempt = successful_build(store, tmp_path, "a" * 40)
+        subject = dict(kind=kind, identity=dict(artifact_id=attempt + ":compiled-engine"), transfer="attach")
+        if kind == "native_build":
+            subject["build_attempt_id"] = attempt
+        manager = LabManager(store, RemoteMailbox("http://127.0.0.1:1", token="fixture"), route="mailbox")
+        draft = manager.draft_task("compiled", {"candidate": "archive"}, {"archive": subject})
+        assert draft["problems"] == []
+        rows = {row["id"]: row for row in draft["lab_task"]["tests"]}
+        assert rows["speed"]["requests"] == ["performance"]
+        assert rows["answers"]["check"] == "quality"
+        assert rows["sol-execbench-0"]["requests"] == ["sol-0"]
+        composed = manager.compose("compiled", draft["lab_task"], node_id="delivery")
+        package = json.loads(store.artifact_bytes("compiled", composed["artifact_id"]))
+        assert package["schema"] == "factory.lab-package/2"
+        assert package["lab_task"]["tests"] == pins["tests"]
+        assert package["lab_task"]["assembly_recipe"] == pins["assembly_recipe"]
+        assert package["lab_task"]["model"] == pins["model"]
+        assert package["compiled_engine"]["archive"]["sha256"] == store.read_artifact(
+            "compiled", attempt + ":compiled-engine")["sha256"]
+        sealed = json.loads(package["contract"]["document"])
+        for extension in ("factory.ifbench", "factory.sol-execbench", "factory.compiled-lab-task"):
+            assert sealed["extensions"][extension] == doc["extensions"][extension]
+        calls = []
+
+        def accept(mailbox, submitted, request_id, delivery_key):
+            calls.append((request_id, delivery_key))
+            assert submitted == package
+            return dict(request_id=request_id, custody_receipt=dict(
+                schema="factory.lab-custody-receipt/1", package_schema=package["schema"],
+                package_id=package["package_id"], payload_sha256=sha(canonical(package).encode()),
+                engine_id=composed["engine_id"], arm_id="candidate", role="candidate",
+                request_id=request_id, delivery_key=delivery_key, **package["origin"]))
+
+        monkeypatch.setattr(RemoteMailbox, "submit_compiled_package", accept)
+        monkeypatch.setattr(RemoteMailbox, "blobs_missing", lambda *a: [])
+        with pytest.raises(ScopeDenied, match="originating delivery node"):
+            manager.send("compiled", package["package_id"], "combined", actor_node="sibling")
+        assert calls == []
+        sent = manager.send("compiled", package["package_id"], "combined")
+        assert sent["state"] == "custody_acknowledged"
+        run_id = package_run_id(package)
+        assert sent["request_id"] == request_id_for("compiled", package["package_id"], "combined", run_id=run_id)
+        assert sent["request_id"] != request_id_for("compiled", package["package_id"], "combined", run_id="another-run")
+        assert calls == [(sent["request_id"], run_id + ":combined")]
+        assert manager.send("compiled", package["package_id"], "combined")["request_id"] == sent["request_id"]
+        assert len(calls) == 1
+        # Compiled intake stays custody-only; it must not claim GPU/report execution.
+        with pytest.raises(ValueError, match="only supports custody"):
+            manager.send("compiled", package["package_id"], "combined", wait_for_report=True)

@@ -282,6 +282,10 @@ def _benchmarks(report, package, contract, files):
         request_ids = list(dict.fromkeys(str(r) for r in request_ids))
         if not request_ids:
             request_ids = list(dict.fromkeys(str(r["request"]) for r in row_results if r.get("request"))) or [None]
+        # An unscoped check for the sealed multi-workload test is an aggregate
+        # result. Name that scope explicitly; it is not a per-workload verdict.
+        aggregate_checks = [r for r in row_checks if not r.get("request")
+                            and len(request_ids) > 1 and r.get("check") == test.get("check")]
         for rid in request_ids:
             req = requests.get(rid, {})
             if _obj(req.get("params")).get("benchmark") == "sol_execbench" and lines:
@@ -303,15 +307,19 @@ def _benchmarks(report, package, contract, files):
                 verdict = check.get("verdict")
                 verdict = verdict if verdict in ("pass", "fail", "not_run", "not_applicable") else "unknown"
                 status.append(f"check {_text(check.get('check'))}={verdict}")
+            for check in aggregate_checks[:4]:
+                verdict = check.get("verdict")
+                verdict = verdict if verdict in ("pass", "fail", "not_run", "not_applicable") else "unknown"
+                status.append(f"covered by aggregate check {_text(check.get('check'))}={verdict}")
             if any(str(row.get("test_id")) == tid for row in not_run):
                 status.append("not_run recorded (test has unavailable coverage)")
             details += "; runner-reported: " + (", ".join(status) if status else "unknown; requested only")
             lines.append(details)
         if len(request_ids) > 1:
-            for check in row_checks[:4]:
+            for check in [r for r in row_checks if not r.get("request") and r not in aggregate_checks][:4]:
                 verdict = check.get("verdict")
                 verdict = verdict if verdict in ("pass", "fail", "not_run", "not_applicable") else "unknown"
-                lines.append(f"Test {_text(tid)}; runner-reported check {_text(check.get('check'))}={verdict}; per-workload coverage unknown")
+                lines.append(f"Test {_text(tid)}; runner-reported check {_text(check.get('check'))}={verdict}; workload scope not recorded")
     return lines or [f"Benchmark/test cases: {UNKNOWN}"]
 
 

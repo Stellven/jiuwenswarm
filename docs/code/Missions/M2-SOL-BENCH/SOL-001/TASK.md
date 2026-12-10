@@ -67,3 +67,17 @@ configuration and subject, runs the selected benchmark set and a distinct profil
 set, then SOL after engine teardown. Raw traces and per-stage execution identity
 are retained; unavailable tests stay not_run, not smoke-derived passes. Existing
 contracts without these optional fields preserve their defaults.
+
+## Revision 4: latest M2 integration and forwarded notification repair
+User authorized committing the frozen candidate, synchronizing latest M2,
+repairing P0 forwarded admission and P2 aggregate report wording, adding P1
+compiled-package compatibility and local Linux HTTP verification, and pushing
+the branch for PR preparation. Integrated base: `2c2028f5` (includes #193/#201).
+Preserve exact request/package/node authority, destination-bound durable intents,
+recovery and deduplication. Only authenticated forwarded custody grants notification
+authority; skipped admission remains visible and retryable. No global legacy bypass.
+The prior candidate-05 code matches the normalized frozen manifest; tasks.md alone
+had an additional historical attempt-05 conclusion before the initial commit.
+No production deployment, real Discord delivery, GPU rerun or threshold relaxation
+is authorized in this revision. No dedicated SOL Issue was found in GitHub search;
+PR preparation must flag the pending Issue instead of inventing an Issue number.

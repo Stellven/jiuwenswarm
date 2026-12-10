@@ -74,8 +74,24 @@ Missing host configuration is `unavailable`, with an incomplete Lab report;
 incorrect results, missing traces or evaluator errors fail the requested SOL check.
 No failure becomes a zero latency or a success. Timeout and log limits terminate
 the evaluator subtree and retain bounded evidence. GPU clocks are not changed.
-The adapter currently rejects simultaneous delegated `factory.ifbench` + SOL
-requests explicitly; it supports the native/OCI inference paths.
+The adapter supports opt-in combined `factory.ifbench` + `factory.sol-execbench`
+requests, as well as the native/OCI inference paths. Seal explicit benchmark tests
+under `factory.ifbench.tests` to preserve each test's workloads, measurements and
+checks; Manager adds separate SOL tests for the single submitted arm. IFBench
+runs first, and SOL runs after inference engine teardown. Both stages retain
+their own evidence in one collected report; a failed quality check stays failed.
+
+For independent profiling, set `factory.ifbench.profile_set` to a different set
+in the same live configuration: the main set must be unprofiled and the profiling
+set must have `profile = true`. Both sets must be permitted by the sealed contract
+when `allowed_sets` is specified. A requested `profile_set` cannot be combined
+with imported bundles; `config_sha256`, when supplied, binds the configuration
+bytes. Profiling is a separate pass and cannot stand in for benchmark timings.
+
+Combined evaluation is explicitly requested, and SOL still requires the host's
+`FACTORY_LAB_SOL_ENABLED=1` opt-in. Measurements describe the local hardware,
+not an official B200 SOL score. The controlled sample qualification does not
+establish a security sandbox: submitted SOL code runs as trusted executable code.
 
 ## Reproduce the connected qualification
 

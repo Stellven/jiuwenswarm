@@ -850,7 +850,6 @@ def stored_report(store: Store, task_id: str, request_id: str) -> dict:
         'evidence_id': obs['obs_id'], 'report': dict(body if isinstance(body, dict) else {}, **values),
         'report_message_id': envelope.get('id'),
         'report_artifact_id': artifact_id, 'report_sha256': sha,
-        'report_message_id': envelope.get('id') if isinstance(envelope, dict) else None,
     }
 
 

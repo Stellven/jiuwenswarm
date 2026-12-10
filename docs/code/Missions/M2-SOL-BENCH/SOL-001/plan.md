@@ -76,3 +76,16 @@ Revision3 real-result compatibility: performance policy can separately pin
 rendered count is exact and does not inherit a logical-token tolerance. Nsight
 acceptance follows the analyzer's per-request prefill/decode window protocol and
 retains independent CUDA/clock/timing/comparability checks.
+
+## Revision 4 verification (V07)
+Run affected IFBench/SOL, Manager, report, Discord/outbox, compiled delivery and
+request binding tests on the latest M2 integration in a local Linux CPU container.
+Use Git-exported files (LF blobs) so byte-pinned JSON fixture hashes match Linux.
+The container has no external network and no GPU. HTTP E2E uses actual loopback
+Manager/mailbox/webhook servers with synthetic reports, real Bearer admission,
+Manager and standalone collector restart, persisted intent and one-send assertions.
+Hardware readiness and measurements are fixtures; this proves transport and
+recovery, not GPU performance or real Discord delivery. Keep attempt-05 GPU
+evidence separately historical, including the unchanged failed truncation gate.
+Compiled archive drafting retains #193's independently sealed tests; it does not
+translate v1 IFBench/SOL tests into a new compiled package-v2 execution path.

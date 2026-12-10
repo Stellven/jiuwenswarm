@@ -41,3 +41,9 @@ The selected existing core includes real llama-benchy, GSM8K (3 questions), RULE
 (2 cases), infer-check (1 prompt twice), token probabilities where supported, and
 Nsight Systems in a separate pass, plus the two accepted SOL workloads. Small
 sample correctness scores remain measurements, not claims of model-wide quality.
+
+## Revision 4 acceptance
+| AC | Requirement | Observable result | Verification |
+| --- | --- | --- | --- |
+| AC-008 | Authenticated native forwarding on #201 | factory.lab-loop request persists a destination-bound intent, queues and sends; absent/false/non-boolean authority is rejected; restart and standalone collection deduplicate; skips stay explicit and retryable | V07 |
+| AC-009 | #193 compatibility and accurate presentation | IFBench/SOL draft grouping coexists with compiled package-v2 pins, Actor/request/node binding; aggregate zero_truncation_gate reports its actual result without implying missing execution | V07 |

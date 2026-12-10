@@ -2059,7 +2059,7 @@ class NSparkLabManager:
         """
         with self._lock:
             records = [dict(row) for row in self.req_custody.values()
-                       if row.get("_forwarded_notification_authorized") and row.get("published")
+                       if row.get("_forwarded_notification_authorized") is True and row.get("published")
                        and not row.get("forwarded_collection_complete")]
         for row in records:
             rid, task_id, target_id = row["request_id"], row.get("task_id"), row["target_id"]
@@ -2067,8 +2067,19 @@ class NSparkLabManager:
                 with Store(self.factory_home) as store:
                     store.get_task(task_id)
                     registration = self.discord_outbox.register(
-                        task_id, rid, target_id=target_id, factory_run_id=row.get("run_id"))
-                    collected = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox").report(task_id, rid)
+                        task_id, rid, authorized=True, target_id=target_id, factory_run_id=row.get("run_id"))
+                    with self._lock:
+                        self.req_custody[rid]["forwarded_notification"] = registration
+                        if registration.get("status") not in ("pending", "sent", "already_sent", "disabled"):
+                            self.req_custody[rid].update(
+                                forwarded_collection_complete=False,
+                                forwarded_collection_error=registration.get("reason") or registration.get("error")
+                                or "notification_registration_incomplete")
+                            self._save_state()
+                            continue
+                        self._save_state()
+                    collected = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox").report(
+                        task_id, rid, expected_node_id=row.get("node_id"))
                 if collected["state"] == "reported":
                     self.index.index_request(task_id, rid)
                     self.discord_outbox.wake()
@@ -2078,7 +2089,7 @@ class NSparkLabManager:
                     continue
                 with self._lock:
                     self.req_custody[rid].update(
-                        forwarded_collection_complete=(collected["state"] != "reported" or registration.get("status") != "failed"),
+                        forwarded_collection_complete=True,
                         forwarded_report_state=collected["state"])
                     self.req_custody[rid].pop("forwarded_collection_error", None)
                     self._save_state()
