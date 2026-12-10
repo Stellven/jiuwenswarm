@@ -140,7 +140,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
   const {signature, review, standing} = await readReview(directory, report, source);
-  if (!review) return digest(['sealed-comparison/2', opportunityMetricPolicyPin, signature]);
+  if (!review) return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
@@ -153,7 +153,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest(['sealed-comparison/2', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 

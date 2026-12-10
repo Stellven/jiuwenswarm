@@ -37,7 +37,8 @@ export function compareSealedArms(request) {
               (row.arm === arm || row.arm == null));
             if (checks.length !== 1 || checks[0].verdict !== 'pass') throw Error('Missing mandatory Lab check for compared arm');
           }
-          return {arm, pointer:rows[0].report_pointer, value:measuredMetric(rows[0], semantics, {}, metric).value};
+          return {arm, pointer:rows[0].report_pointer, value:measuredMetric(rows[0], semantics, {}, metric).value,
+            ...(rows[0].capsule_execution && {capsule_execution:rows[0].capsule_execution})};
         };
         try {
           const baseline = read(base), treatment = read(candidate);

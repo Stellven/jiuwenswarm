@@ -683,8 +683,14 @@ class Host:
             db.execute('BEGIN IMMEDIATE')
             existing = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (key,)).fetchone()
             if existing:
-                require(existing[0] == fingerprint, 'KEY_CONFLICT', 'Same key cannot change the bound request')
-                return json.loads(existing[1])
+                previous = json.loads(existing[1])
+                matches = existing[0] == fingerprint
+                if not matches and scope and 'consumer_scope' not in previous:
+                    # Older callers bound all request fields except the consumer scope.
+                    unscoped = {k: v for k, v in request.items() if k != 'consumer_scope'}
+                    matches = existing[0] == sha(encoded(unscoped))
+                require(matches, 'KEY_CONFLICT', 'Same key cannot change the bound request')
+                return previous
             db.execute('INSERT INTO calls VALUES (?,?,?)', (key, fingerprint, json.dumps(receipt)))
         workspace_before = {}
         dispatched = False

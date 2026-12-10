@@ -73,7 +73,7 @@ class Manager:
             raise ValueError('Admission identity differs')
         return record
 
-    def submit_run(self, task_id, admission_id, contract_id, run_config, idem_key, role='candidate', node_id=None):
+    def submit_run(self, task_id, admission_id, contract_id, run_config, idem_key, role='candidate', node_id=None, *, capsule=None):
         # role is set only by the Manager (freeze_reference -> 'reference'); agents cannot pass it.
         if role not in {'candidate', 'reference'}:
             raise ValueError('role must be candidate or reference')
@@ -91,6 +91,8 @@ class Manager:
         if profile == 'strata-native' and contract.get('adapter') not in {'strata-v1','llama-server-v1'}:
             raise ValueError('strata-native profiling requires a Strata contract')
         if contract.get('adapter') in {'strata-v1','llama-server-v1'}:
+            if capsule is not None:
+                raise ValueError('This Lab adapter cannot attest a capsule command')
             from .strata_lab import submit
             return submit(self, task_id, admission, contract, run_config, idem_key, node_id)
         from .components import environment
@@ -99,6 +101,22 @@ class Manager:
         if run_config.get('argv_overrides') not in (None, {}, [], argv):
             raise ValueError('Scored workload argv is fixed; use a version+1 contract for changes')
         config = dict(admission=admission, contract=dict(contract), env=env, argv=argv, role=role)
+        if capsule is not None:
+            from jiuwenswarm.ccv2.ccv2 import Host
+            if not node_id or not isinstance(capsule, dict) or set(capsule) != {'release', 'operation'}:
+                raise ValueError('A capsule measurement requires the origin node, release and operation')
+            declaration, _ = Host.verified_release(self.store.home / 'ccstore', capsule['release'])
+            capability = declaration['capabilities'].get(capsule['operation'], {})
+            binding = declaration['bindings'].get(capability.get('using'), {})
+            tool = contract['workload']['tool']
+            if not tool or Path(tool).name != tool or tool in {'.', '..'}:
+                raise ValueError('Scored tool must be an image executable under /app')
+            command = ['/app/' + tool, *argv]
+            if (binding.get('kind') != 'image' or binding.get('image') != admission['image']['id']
+                    or binding.get('command') != command or any('{bundle}' in arg or '/cc/' in arg for arg in command)):
+                raise ValueError('Capsule image or command differs from the admitted Lab workload')
+            config['capsule_execution'] = dict(**capsule, cc=declaration['id'], image=binding['image'], command=command,
+                                               contract_sha256=hashlib.sha256(contract.path.read_bytes()).hexdigest())
         if node_id is not None:
             config['node_id'] = node_id
         if profile:

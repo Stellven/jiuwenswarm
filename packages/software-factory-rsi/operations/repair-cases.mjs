@@ -132,7 +132,7 @@ function receive(c,state,row,next,message) {
   const ref=c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,refs:[state.finding_ref,state.proposal_ref],
     producer:{role:'orchestrator',skills:[],models:[]},payload:{artifact_type:'rsi_repair_evidence',
       content:{case_id:state.case_id,proposal_id:state.proposal_id,task_id:state.task_id,node_id:state.node_id,receipt:row}}}));
-  return record(c,state,{next,message,evidence_ref:ref,...(row.kind==='registered' &&
+  return record(c,state,{next,message,evidence_ref:ref,...(row.kind==='scheduler_parent' && {parent_release:row.parent_release}),...(row.kind==='registered' &&
     {version:row.version,release:row.release,qualification:row.qualification})},[state.proposal_id,row.kind,row.ref]);
 }
 
@@ -144,13 +144,18 @@ function labResult(c,state) {
       const rec=c.store.resolve(ref),body=rec.payload.content;
       if (rec.factory_id!==c.factoryId || rec.visibility!=='development' || rec.payload.artifact_type!=='m2_sealed_arm_comparison' ||
           body.contract_sha256!==rule.contract_sha256 || body.admitted_release_digest!==item.release_digest ||
-          !state.parent_release || body.arm_identities?.[rule.candidate_arm]?.sha256!==state.release ||
-          body.arm_identities?.[rule.baseline_arm]?.sha256!==state.parent_release ||
+          !state.parent_release ||
           body.report_sha256!==item.report_sha256 || body.run_id!==state.run_id) continue;
       const cells=body.comparisons.filter(x=>x.test_id===rule.test_id && x.request===rule.workload && x.metric===rule.metric &&
         x.unit===rule.unit && x.baseline.arm===rule.baseline_arm && x.candidate.arm===rule.candidate_arm);
       if (cells.length!==1) continue;
-      const x=cells[0], gain=(x.candidate.value-x.baseline.value)*(x.direction==='higher'?1:-1);
+      const x=cells[0], base=x.baseline.capsule_execution, candidate=x.candidate.capsule_execution;
+      if (![base,candidate].every(pin=>pin && pin.cc===state.cc && pin.node_id===state.node_id &&
+          named(pin.operation) && named(pin.attempt_id) && pin.evaluation_id===pin.attempt_id+':evaluation' &&
+          pin.worker_result?.artifact_id===pin.attempt_id+':result.json' && hash(pin.worker_result.sha256) && hash(pin.execution_sha256)) ||
+          base.release!==state.parent_release || candidate.release!==state.release || base.operation!==candidate.operation ||
+          base.execution_sha256===candidate.execution_sha256 || base.attempt_id===candidate.attempt_id) continue;
+      const gain=(x.candidate.value-x.baseline.value)*(x.direction==='higher'?1:-1);
       return {kind:'lab',ref:ref.sha256,comparison_ref:ref,release:state.release,passed:x.effect==='improved' && gain>=rule.minimum_gain,
         reason:`${x.metric}: ${x.baseline.value} to ${x.candidate.value} ${x.unit} (required gain ${rule.minimum_gain})`};
     }
@@ -159,7 +164,7 @@ function labResult(c,state) {
 
 export async function pollRepair(c,state,route,lookup) {
   if (!route || digest(route)!==state.route_pin) return;
-  const packet=state.next==='lab'?null:await lookup(route,state.proposal_id);
+  const packet=state.next==='lab' && state.parent_release?null:await lookup(route,state.proposal_id);
   // A replacement controller will replay outstanding reads from the journal.
   if (!c.store.db.isOpen) return;
   if (packet && (packet.route_pin!==state.route_pin || packet.proposal_id!==state.proposal_id || !Array.isArray(packet.rows)))
@@ -171,6 +176,9 @@ export async function pollRepair(c,state,route,lookup) {
       if (typeof row.ref!=='string' || !row.ref) continue;
       if (row.kind==='admitted' && current.next==='scheduler')
         current=receive(c,current,row,'factory','Scheduler admitted the proposal');
+      if (row.kind==='scheduler_parent' && !current.parent_release && hash(row.parent_release) &&
+          ['factory','node','lab'].includes(current.next))
+        current=receive(c,current,row,current.next,current.message);
       if (row.kind==='failed' && ['factory','node'].includes(current.next))
         current=receive(c,current,row,'diagnosis',row.reason);
       if (row.kind==='registered' && current.next==='factory' && row.cc===current.cc && hash(row.release))

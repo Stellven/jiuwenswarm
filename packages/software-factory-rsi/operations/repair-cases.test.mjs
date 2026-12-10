@@ -17,9 +17,9 @@ const result={kind:'node',ref:'worker-1',node_id:'inspect',operation:'evaluate',
   release:child,expected:1,actual:1,passed:true,reason:'expected 1, observed 1'};
 const artifact=(c,type,content)=>c.store.put(createRecord({kind:'artifact',factory_id:c.factoryId,
   producer:{role:'orchestrator',skills:[],models:[]},payload:{artifact_type:type,content}}));
-function seed(c,route) {
+function seed(c,route,parentRelease=parent) {
   const ref=artifact(c,'rsi_diagnosis_advisory',{summary:'Precision lost in subtraction',cc_request:{why:'Count full error',cc}});
-  const proposal=artifact(c,'rsi_cc_proposal',{proposal:{cc,parent_release:parent,patch_sha256:digest('exact diff')}});
+  const proposal=artifact(c,'rsi_cc_proposal',{proposal:{cc,parent_release:parentRelease,patch_sha256:digest('exact diff')}});
   openRepair(c,route,ref);
   return attachSubmission(c,route,ref,{ref:proposal,proposal_id:'proposal-'+ref.sha256.slice(0,6)});
 }
@@ -81,7 +81,9 @@ test('performance case needs the enrolled paired Lab comparison on the parent an
   const {controller:c}=await fixture(t);
   const rule={kind:'lab',test_id:'latency',metric:'ttft',unit:'ms',baseline_arm:'base',candidate_arm:'child',
     workload:'batch',contract_sha256:digest('contract'),minimum_gain:2};
-  const route=routeFor('bench',rule), state=seed(c,route);
+  const route=routeFor('bench',rule);
+  delete route.direct;
+  const state=seed(c,route,null);
   const waiting=await apply(c,state,route,[admitted,registered,result]);
   assert.equal(waiting.next,'lab');
   const receipt={task_id:'task',factory_id:c.factoryId,run_id:'bench',release_digest:digest('Lab package'),report_sha256:digest('report')};
@@ -94,10 +96,26 @@ test('performance case needs the enrolled paired Lab comparison on the parent an
     c.store.appendEvent('factory_report_decision',{...receipt,decision:{status:'observed',comparison_refs:[ref]}});
     return ref;
   }
-  report({arm_identities:{base:{sha256:parent},child:{sha256:digest('another release')}}});
-  assert.equal((await apply(c,waiting,route,[])).next,'lab');
-  const ref=report({});
-  const closed=await apply(c,waiting,route,[]);
+  report({});
+  assert.equal(waiting.parent_release,null);
+  const scheduler={kind:'scheduler_parent',ref:admitted.ref,parent_release:parent};
+  const pinned=await apply(c,waiting,route,[admitted,scheduler,registered]);
+  assert.equal(pinned.parent_release,parent);
+  assert.equal(pinned.next,'lab');
+  assert.deepEqual(await apply(c,pinned,route,[admitted,scheduler,registered]),pinned);
+  const measured=(release,attempt_id)=>({cc,node_id:'inspect',release,operation:'infer',attempt_id,
+    evaluation_id:attempt_id+':evaluation',execution_sha256:digest(attempt_id),
+    worker_result:{artifact_id:attempt_id+':result.json',sha256:digest([attempt_id,'result'])}});
+  const base=measured(parent,'base-attempt'), candidate=measured(child,'child-attempt');
+  const emit=(first,second)=>report({comparisons:content.comparisons.map(x=>({...x,
+    baseline:{...x.baseline,capsule_execution:first},candidate:{...x.candidate,capsule_execution:second}}))});
+  for (const invalid of [{...candidate,release:parent},{...candidate,execution_sha256:base.execution_sha256},
+    {...candidate,attempt_id:base.attempt_id},{...candidate,worker_result:base.worker_result},{...candidate,node_id:'unrelated'},{...candidate,operation:'inspect'}]) {
+    emit(base,invalid);
+    assert.equal((await apply(c,pinned,route,[])).next,'lab');
+  }
+  const ref=emit(base,candidate);
+  const closed=await apply(c,pinned,route,[]);
   assert.equal(closed.next,'closed');
   assert.deepEqual(c.store.resolve(closed.evidence_ref).payload.content.receipt.comparison_ref,ref);
 });

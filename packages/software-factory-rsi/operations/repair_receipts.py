@@ -27,6 +27,9 @@ def receipts(route, proposal):
         return evidence
     rid = request['request_id']
     evidence.append(dict(kind='admitted', ref=rid))
+    parent = request['current_release']
+    if parent and parent['status'] == 'manifest_verified':
+        evidence.append(dict(kind='scheduler_parent', ref=rid, parent_release=parent['release_digest']))
     for job in trace['cc_factory_jobs']:
         result = job['result']
         if job['values'].get('request_id') == rid and result and result['values']['outcome'] != 'experimental_admitted':
