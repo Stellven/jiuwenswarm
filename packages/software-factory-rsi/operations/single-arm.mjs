@@ -22,6 +22,10 @@ export function singleArmMeasurements(request) {
     if (checks.length!==1 || checks[0].verdict!=='pass') return [];
   }
   const baseline=['baseline','reference'].includes(declared?.role);
+  // Run times identify the observation, while the remaining setup describes its conditions.
+  const comparisonSetup={...report.setup};
+  delete comparisonSetup.started_at;
+  delete comparisonSetup.ended_at;
   const results=[];
   for (const row of report.results) {
     if (row.arm!==arm || row.metric!==metric || row.unit!==semantics.unit) continue;
@@ -35,10 +39,10 @@ export function singleArmMeasurements(request) {
     const goal=Number.isFinite(definition.target)?definition.target:null;
     if (!baseline && goal!==null && (semantics.direction==='higher'?value>=goal:value<=goal)) continue;
     const scope=hash(plan.scope_sha256) && report.setup?.profile && report.setup.profile===request.lab_profile && report.lab?.name ? digest([
-      plan.scope_sha256,request.lab_profile,report.setup,report.lab,metric,definition.unit,definition.how??null,
+      plan.scope_sha256,request.lab_profile,comparisonSetup,report.lab,metric,definition.unit,definition.how??null,
       semantics.boundary,test.id,workload,report.admitted_pack_sha256??null,report.admitted_workload_sha256??null]) : null;
     results.push({role:baseline?'baseline':'observed',metric,unit:semantics.unit,goal,value,workload,
-      profile:request.lab_profile??null,test_id:test.id,arm,pointer:row.report_pointer,scope});
+      profile:request.lab_profile??null,...(report.setup && {setup:report.setup}),test_id:test.id,arm,pointer:row.report_pointer,scope});
   }
   return results;
 }

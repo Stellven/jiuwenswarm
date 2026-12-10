@@ -35,10 +35,13 @@ test('single-arm report asks the Lab and resumes the same chat in a new orchestr
   mkdirSync(home);mkdirSync(mailbox);mkdirSync(join(ops,'view'),{recursive:true});
   const python=process.env.RSI_REPORT_PYTHON??'python3';
   const observe=()=>observeFactory({factoryHome:home,workspace:observer,python,once:true});
+  const candidateTimes={started_at:'2026-12-09T12:00:00Z',ended_at:'2026-12-09T12:01:00Z'};
+  const referenceTimes={started_at:'2026-12-09T12:05:00Z',ended_at:'2026-12-09T12:06:00Z'};
   function measurement(baseline) {
     const arm=baseline?'A':'C3',task=baseline?'reference-task':'candidate-task';
     const dir=baseline?join(home,'sched-baseline'):home;
-    return writeRun(dir,dir,task,{baseline,metric,envelope:{id:'lab-000002',seq:2,at:'2026-12-09T12:00:00Z'},
+    const times=baseline?referenceTimes:candidateTimes;
+    return writeRun(dir,dir,task,{baseline,metric,envelope:{id:'lab-000002',seq:2,at:times.ended_at},
       editPackage(pkg) {
         const {lab_task,contract}=pkg;
         lab_task.arms={[arm]:lab_task.arms[arm]};lab_task.tests=lab_task.tests.slice(0,2);
@@ -47,7 +50,10 @@ test('single-arm report asks the Lab and resumes the same chat in a new orchestr
           arms:[{id:arm,role:baseline?'baseline':'candidate'}],measurement:{primary:metric.quantity,
             metrics:{[metric.quantity]:{unit:metric.unit,better:'higher',how:'server decode after first token',target:20}},protocol:{repeats:3}}};
         contract.sha256=digest(contract.document);
-      },editReport(body){body.checks=body.checks.slice(0,1);}
+      },editReport(body){
+        Object.assign(body.setup,times);
+        body.checks=body.checks.slice(0,1);
+      }
     });
   }
   const initial=measurement(false);
@@ -111,10 +117,15 @@ test('single-arm report asks the Lab and resumes the same chat in a new orchestr
   assert.equal(count('orchestration_dispatch'),2);assert.equal(count('signal_baseline_posted'),1);
   const response=c.store.events({type:'signal_diagnosis_requested'}).at(-1).payload;
   const evidence=c.store.resolve(response.source_ref).payload.content;
+  for (const field of ['started_at','ended_at']) {
+    assert.equal(evidence.original.setup[field],candidateTimes[field]);
+    assert.equal(evidence.baseline.setup[field],referenceTimes[field]);
+  }
   assert.equal(evidence.original.value,10);assert.equal(evidence.original.goal,20);assert.equal(evidence.baseline.value,20);
   assert.equal(evidence.baseline.report_sha256,reference.report_sha256);assert.ok(evidence.previous_finding);
   for(const type of ['orchestration_fix','rsi_cc_diagnosis_ready','rsi_cc_submitted','iteration_session_opened'])assert.equal(count(type),0);
   assert.equal(Object.keys(c.refresh().modelInvocations).length,2);
   save('verification',{case_id:waiting.id,first_pid:oldPid,restarted_pid:daemon.pid,original:initial,reference,
+    candidate_setup:evidence.original.setup,reference_setup:evidence.baseline.setup,
     model_calls:Object.values(c.status().modelInvocations).map(m=>({key:m.key,usage:m.completion.usage})),patches:0});
 });
