@@ -6,7 +6,102 @@ to Lab Manager) execute directly in host Python in milliseconds with zero model 
 """
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
+
+
+def plan_matrix_batch(slots, **exploration):
+    """Plan an opted-in batch from sealed Actor options and prior Lab measurements."""
+    from .variant_matrix import plan_exploration_batch
+
+    return plan_exploration_batch(slots, **exploration)
+
+
+def compose_matrix(base_repo, base_ref, combos, worktree_root, *, enqueue=None):
+    """Compose the planned batch and hand clean variants to the caller's native queue.
+
+    The host supplies enqueue(result, *, idem_key) to dispatch through its existing
+    admitted Builder/Lab workflow. The callback receives the committed checkout
+    and launch settings. It must use the variant key for replay in its queue
+    scope and retain the checkout until its consumer has captured the source.
+    A failed candidate is returned with its conflict receipt and is never queued.
+    """
+    from .variant_matrix import _rev, compose_variant_tree
+
+    combos = tuple(combos)
+    if not combos:
+        return []
+    base = _rev(base_repo, f'{base_ref}^{{commit}}')
+    root = Path(worktree_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    batch = []
+    # The reservation prevents concurrent batches from choosing the same name.
+    # Keep checkouts as direct children so Factory's worktree cleanup can find them.
+    with tempfile.TemporaryDirectory(prefix='matrix-', dir=root) as reservation:
+        prefix = Path(reservation).name
+        for index, combo in enumerate(combos):
+            result = compose_variant_tree(base_repo, base, combo, root / f'{prefix}-{index}')
+            batch.append(dict(
+                composition=result,
+                queued=enqueue(result, idem_key=result.variant_id) if enqueue is not None and result.ok else None,
+            ))
+    return batch
+
+
+def enqueue_matrix_build(host, task_id, node_id, request, result, *, idem_key):
+    """Dispatch a clean variant to an admitted Builder node using its usual limits.
+
+    Pass this as the enqueue callback (bound to the task, build node and build
+    request). Compose against the task's pinned source with worktree_root set to
+    parallel.worktree_root(host.home) / task_id. The build request supplies the
+    operator's normal toolchain inputs. Launch settings travel in the matrix
+    result for the subsequent Lab task, where the Lab contract validates them.
+    """
+    from . import scheduler
+    from .builder import Builder
+    from .parallel import _register, worktree_root
+    from .store import ScopeDenied
+    from .variant_matrix import _git, _rev
+
+    task = host.get_task(task_id)
+    if not {'workspace.write', 'process.exec'} <= set(task.get('allowed_effects', ())):
+        raise ScopeDenied('Matrix builds require workspace.write and process.exec')
+    if not result.ok or idem_key != result.variant_id or not node_id:
+        raise ValueError('Matrix build requires a clean, identified variant and a build node')
+    source = task['source']
+    owned = host.home / 'agent-workspace' / source['subpath']
+    path = result.worktree_dir
+    if (path.parent != worktree_root(host.home) / task_id
+            or result.base_commit != _rev(owned, f'{source["pre_integration_commit"]}^{{commit}}')
+            or _rev(path, 'HEAD^{tree}') != result.tree
+            or _rev(path, 'HEAD') != result.commit):
+        raise ValueError('Matrix build requires a committed worktree of the pinned task source')
+
+    def common_git_dir(checkout):
+        return _git(checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.decode().strip()
+
+    if common_git_dir(path) != common_git_dir(owned):
+        raise ScopeDenied('Matrix worktree must share the task-owned Git metadata')
+    key = f'matrix:{node_id}:{idem_key}'
+    build = dict(request, source=dict(path=str(path), commit=result.commit))
+    with scheduler.admitted(host, task_id, 'builder.submit', dict(node_id=node_id, request=build, idem_key=key)):
+        # Replay using the original source path because Builder fingerprints it.
+        previous = next((row for _, row, _ in scheduler._host_records(host, task_id, 'matrix_build_source')
+                         if row['key'] == key), None)
+        if previous:
+            if previous['tree'] != result.tree or previous['commit'] != result.commit:
+                raise ValueError('Retained matrix build differs from the composed variant')
+            build['source']['path'] = previous['path']
+            if path != Path(previous['path']):
+                _register(host.home, path, task_id, node_id)
+        else:
+            _register(host.home, path, task_id, node_id)
+            scheduler.host_record(host, task_id, 'matrix_build_source',
+                                  dict(key=key, path=str(path), tree=result.tree, commit=result.commit),
+                                  by='scheduler', module=__name__,
+                                  limitations='Source worktree reserved for Builder submission.')
+        return Builder(host).submit(task_id, build, key, node_id=node_id,
+                                    host_worktree=Path(build['source']['path']))
 
 
 def _archived_source_identity(host, task_id, measurement):
@@ -290,6 +385,7 @@ def build_agent_context(host, task, node, final=None):
     - branch_role: explicit hypothesis/differentiation for multi-delivery concurrent branches
     """
     from .controller import read_tasks
+    from .redact import sanitize
     from .scheduler import catalog
     from .tactics_ledger import list_tactics
     known = catalog()
@@ -344,7 +440,8 @@ def build_agent_context(host, task, node, final=None):
         prior_lessons=prior_lessons[:5],
         tactics_lessons=[
             dict(tactic_id=row.get('tactic_id'), outcome=row.get('outcome'),
-                 lesson=(row.get('lesson') or row.get('hypothesis') or '')[:500], obs_id=row.get('obs_id'))
+                 lesson=sanitize(str(row.get('lesson') or row.get('hypothesis') or ''))[:500],
+                 obs_id=row.get('obs_id'))
             for row in list_tactics(host, task_ids=ordered_allowed, limit=5)
         ],
         branch=(node['branch'].get('hypothesis') if isinstance(node.get('branch'), dict) else node.get('branch')),

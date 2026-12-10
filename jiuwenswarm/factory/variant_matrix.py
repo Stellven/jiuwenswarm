@@ -1,0 +1,431 @@
+"""Host-side composition and bounded experiments for sealed engine slot patches."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from functools import lru_cache
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+
+from . import perf_predictor, tactics_ledger
+from .redact import sanitize
+
+
+@dataclass(frozen=True)
+class SlotOption:
+    """A choice sealed as immutable git format-patch bytes.
+
+    Runtime arguments are keyed by switch so contradictory settings can be rejected.
+    prediction_inputs supplies optional predict_candidate keyword arguments, including pack.
+    """
+
+    name: str
+    patch: bytes = b''
+    patch_sha256: str | None = None
+    env_flags: Mapping[str, str] = field(default_factory=dict)
+    launch_flags: Mapping[str, str | None] = field(default_factory=dict)
+    prediction_inputs: Mapping = field(default_factory=dict)
+    tactic_ids: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name or not isinstance(self.patch, bytes):
+            raise ValueError('Slot options require a name and immutable patch bytes')
+        if self.name == 'stock' and self.patch:
+            raise ValueError('Stock cannot change the source tree')
+        if self.patch_sha256 is not None and self.patch_sha256 != hashlib.sha256(self.patch).hexdigest():
+            raise ValueError(f'Patch digest mismatch for {self.name}')
+        for field_name in ('env_flags', 'launch_flags'):
+            flags = getattr(self, field_name)
+            if not isinstance(flags, Mapping) or any(
+                not isinstance(key, str) or not key or '\0' in key or '=' in key
+                or not (isinstance(value, str) and '\0' not in value
+                        or field_name == 'launch_flags' and value is None)
+                for key, value in flags.items()
+            ):
+                raise ValueError(f'Invalid {field_name} for {self.name}')
+
+
+@dataclass(frozen=True)
+class SlotSpec:
+    """One component and its repo-relative globs. ** matches zero or more path components.
+
+    A trusted host merge_hook can handle an overlapping patch that git am cannot apply.
+    It receives a clean checkout at the pre-patch commit and the sealed patch bytes.
+    It must commit its resolution within this slot's owned paths.
+    """
+
+    name: str
+    owned_paths: tuple[str, ...]
+    options: tuple[SlotOption, ...] = (SlotOption('stock'),)
+    merge_hook: Callable[[Path, bytes], None] | None = None
+
+
+@dataclass(frozen=True)
+class VariantCombo:
+    """A complete selection, including stock options, in canonical slot order."""
+
+    selections: tuple[tuple[SlotSpec, SlotOption], ...]
+
+    @property
+    def choices(self) -> dict[str, str]:
+        return {slot.name: option.name for slot, option in self.selections}
+
+
+@dataclass(frozen=True)
+class CompositionResult:
+    variant_id: str
+    worktree_dir: Path
+    base_commit: str
+    env_flags: dict[str, str]
+    launch_flags: dict[str, str | None]
+    choices: dict[str, str]
+    commit: str | None = None
+    tree: str | None = None
+    conflict_receipt: dict | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.conflict_receipt is None
+
+
+DEFAULT_MIMO_SLOTS = (
+    SlotSpec('compute_intra', ('ggml/src/ggml-cuda/**', 'ggml/src/ggml-cpu/**')),
+    SlotSpec('compute_inter', ('src/llama-graph.*', 'src/llama-model.*', 'src/models/**')),
+    SlotSpec('rust_kernel', ('rust/**', 'crates/**')),
+    SlotSpec('residency_data', ('src/llama-context.*', 'src/llama-moe-cache.*',
+                                'src/llama-kv-cache*', 'src/llama-memory*')),
+    SlotSpec('serving_spec', ('tools/server/**', 'src/llama-batch.*', 'common/speculative.*')),
+)
+
+
+def _intersect(left, right, repeat, compatible):
+    """Test two glob languages by visiting pairs of pattern positions."""
+    pending = [(0, 0, False)]
+    seen = set()
+    while pending:
+        i, j, used = state = pending.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        if i == len(left) and j == len(right) and used:
+            return True
+        a = left[i] if i < len(left) else None
+        b = right[j] if j < len(right) else None
+        if a == repeat:
+            pending.append((i + 1, j, used))
+        if b == repeat:
+            pending.append((i, j + 1, used))
+        if a is not None and b is not None and compatible(a, b):
+            pending.append((i + (a != repeat), j + (b != repeat), True))
+    return False
+
+
+@lru_cache(maxsize=2048)
+def _component_overlap(left, right):
+    # A class/range only changes membership at its literal characters or range
+    # endpoints. Test those points and their neighbors, including non-ASCII.
+    points = {1, 46, 48}
+    for char in left + right:
+        points.update(range(max(1, ord(char) - 1), min(0x10ffff, ord(char) + 1) + 1))
+    alphabet = {chr(point) for point in points if point != ord('/')}
+    a, b = _glob_tokens(left), _glob_tokens(right)
+    return _intersect(a, b, '*', lambda x, y: any(
+        fnmatchcase(char, x) and fnmatchcase(char, y) for char in alphabet))
+
+
+def _glob_tokens(pattern):
+    tokens = []
+    i = 0
+    while i < len(pattern):
+        start = i
+        i += 1
+        if pattern[start] == '[':
+            cursor = i + (pattern[i:i + 1] == '!')
+            cursor += pattern[cursor:cursor + 1] == ']'
+            end = pattern.find(']', cursor)
+            if end != -1:
+                i = end + 1
+        tokens.append(pattern[start:i])
+    return tokens
+
+
+def _paths_overlap(left, right):
+    return _intersect(left.split('/'), right.split('/'), '**', _component_overlap)
+
+
+def validate_slot_disjointness(slots: Sequence[SlotSpec]) -> None:
+    """Raise ValueError on an ambiguous declaration before any paths are touched."""
+    ordered = sorted(slots, key=lambda slot: slot.name)
+    names = [slot.name for slot in ordered]
+    if len(names) != len(set(names)) or not all(names):
+        raise ValueError('Slot names must be nonempty and unique')
+    seen = []
+    for slot in ordered:
+        options = [option.name for option in slot.options]
+        if 'stock' not in options or len(options) != len(set(options)):
+            raise ValueError(f'{slot.name} requires unique options including stock')
+        if slot.merge_hook is not None and not callable(slot.merge_hook):
+            raise ValueError(f'{slot.name} merge hook must be callable')
+        if not slot.owned_paths or any(
+            '\0' in glob or any(part in {'', '.', '..'} for part in glob.split('/'))
+            for glob in slot.owned_paths
+        ):
+            raise ValueError(f'{slot.name} requires repo-relative owned_paths globs')
+        for other in seen:
+            if slot.merge_hook is not None or other.merge_hook is not None:
+                continue
+            for a in sorted(other.owned_paths):
+                for b in sorted(slot.owned_paths):
+                    if _paths_overlap(a, b):
+                        raise ValueError(f'Slots {other.name} ({a}) and {slot.name} ({b}) overlap')
+        seen.append(slot)
+
+
+def _merge_fields(selections, field_name):
+    merged = {}
+    for slot, option in selections:
+        for key, value in getattr(option, field_name).items():
+            if key in merged and merged[key] != value:
+                raise ValueError(f'{field_name} conflict for {key} at {slot.name}/{option.name}')
+            merged[key] = value
+    return dict(sorted(merged.items()))
+
+
+def _git(repo, *args, data=None, check=True):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+    return subprocess.run(
+        ['git', '-C', str(repo), '-c', 'core.hooksPath=/dev/null',
+         '-c', 'commit.gpgSign=false', '-c', 'am.threeWay=false',
+         '-c', 'core.fsmonitor=false', '-c', 'rerere.enabled=false', '-c', 'user.name=Factory Matrix',
+         '-c', 'user.email=factory-matrix@localhost', *args],
+        input=data, env=env, capture_output=True, check=check, timeout=120,
+    )
+
+
+def _rev(repo, expression):
+    return _git(repo, 'rev-parse', '--verify', '--end-of-options', expression).stdout.decode().strip()
+
+
+def _changed_paths(repo, start, end):
+    """Inspect every commit, including paths that a later mail in the series reverted."""
+    commits = _git(repo, 'rev-list', f'{start}..{end}').stdout.splitlines()
+    changed = set()
+    for commit in commits:
+        paths = _git(repo, 'diff-tree', '-m', '-r', '--no-commit-id', '--name-only',
+                     '--no-renames', '-z', commit.decode()).stdout
+        changed.update(path.decode(errors='surrogateescape') for path in paths.split(b'\0') if path)
+    return sorted(changed)
+
+
+def compose_variant_tree(base_repo, base_ref, combo: VariantCombo, worktree_dir) -> CompositionResult:
+    """Apply an ordered mail series per slot to a fresh detached worktree.
+
+    A failed composition removes only the worktree it created and returns the
+    failed stage and slot. Callers own successful worktrees through build intake.
+    """
+    selections = sorted(combo.selections, key=lambda item: item[0].name)
+    validate_slot_disjointness([slot for slot, _ in selections])
+    for slot, option in selections:
+        if option not in slot.options:
+            raise ValueError(f'{option.name} is not declared by {slot.name}')
+    path = Path(worktree_dir).absolute()
+    base = _rev(base_repo, f'{base_ref}^{{commit}}')
+    identity = [(slot.name, option.name, hashlib.sha256(option.patch).hexdigest(),
+                 dict(option.env_flags), dict(option.launch_flags))
+                for slot, option in selections]
+    env, launch = {}, {}
+    created = False
+    slot_name = option_name = None
+    stage = 'flags'
+    paths = []
+
+    def result(*, commit=None, tree=None, conflict=None):
+        payload = json.dumps([base, identity, env, launch, tree], sort_keys=True).encode()
+        variant_id = 'variant-' + hashlib.sha256(payload).hexdigest()
+        return CompositionResult(variant_id, path, base, env, launch, combo.choices, commit, tree, conflict)
+
+    try:
+        env = _merge_fields(selections, 'env_flags')
+        launch = _merge_fields(selections, 'launch_flags')
+        stage = 'worktree'
+        if path.exists() or path.is_symlink():
+            raise ValueError('Composition requires an unused worktree path')
+        _git(base_repo, 'worktree', 'add', '--detach', '--', str(path), base)
+        created = True
+        for slot, option in selections:
+            slot_name, option_name = slot.name, option.name
+            stage = 'apply'
+            paths = []
+            if option.name == 'stock':
+                continue
+            if not option.patch:
+                raise ValueError('Non-stock option has no sealed patch')
+            before = _rev(path, 'HEAD')
+            applied = _git(path, 'am', '--no-3way', '--no-utf8', '--committer-date-is-author-date',
+                           data=option.patch, check=False)
+            if applied.returncode:
+                hook = slot.merge_hook or next(
+                    (earlier.merge_hook for earlier, choice in selections if earlier.name < slot.name
+                     and choice.name != 'stock' and earlier.merge_hook is not None
+                     and any(_paths_overlap(a, b) for a in earlier.owned_paths for b in slot.owned_paths)),
+                    None,
+                )
+                if hook is None:
+                    raise ValueError(applied.stderr.decode(errors='replace').strip() or 'git am rejected the patch')
+                _git(path, 'am', '--abort')
+                stage = 'merge_hook'
+                try:
+                    hook(path, option.patch)
+                except Exception as exc:
+                    raise ValueError(f'Merge hook failed: {exc}') from exc
+            after = _rev(path, 'HEAD')
+            if (after == before or _git(path, 'merge-base', '--is-ancestor', before, after, check=False).returncode
+                    or _git(path, 'status', '--porcelain', '--untracked-files=all').stdout):
+                raise ValueError('Patch resolution must leave clean committed descendants')
+            stage = 'ownership'
+            paths = [name for name in _changed_paths(path, before, after)
+                     if not any(_path_matches(glob, name) for glob in slot.owned_paths)]
+            if paths:
+                raise ValueError('Patch touches paths outside the slot ownership')
+        return result(commit=_rev(path, 'HEAD'), tree=_rev(path, 'HEAD^{tree}'))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        conflict = dict(stage=stage, slot=slot_name, option=option_name,
+                        reason=sanitize(str(exc))[:1000], paths=paths)
+        if created:
+            try:
+                _git(base_repo, 'worktree', 'remove', '--force', '--', str(path))
+            except (OSError, subprocess.SubprocessError):
+                conflict['cleanup_failed'] = True
+        return result(conflict=conflict)
+
+
+def _path_matches(glob, name):
+    # Mark literal path components so a filename of "**" is still literal.
+    return _intersect(glob.split('/'), [(part,) for part in name.split('/')], '**',
+                      lambda pattern, part: fnmatchcase(part[0], pattern))
+
+
+def _prediction_inputs(combo):
+    inputs = {}
+    pack = {}
+    for _, option in combo.selections:
+        for key, value in option.prediction_inputs.items():
+            target, updates = (pack, value) if key == 'pack' else (inputs, {key: value})
+            for field_name, setting in updates.items():
+                if field_name in target and target[field_name] != setting:
+                    return None
+                target[field_name] = setting
+    return dict(inputs, pack=pack)
+
+
+def _score(row):
+    """Only verified, positive effects are eligible for interactions."""
+    gain = row.get('decode_gain_pct')
+    if (all(row.get(gate) is True for gate in ('parity_passed', 'ttft_passed', 'memory_passed'))
+            and type(gain) in (float, int) and math.isfinite(gain) and gain > 0):
+        return gain
+    return 0
+
+
+def plan_exploration_batch(
+    slots: Sequence[SlotSpec], *, tactics_store=None,
+    measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
+    max_combos: int = 16, phase: str = 'auto',
+) -> list[VariantCombo]:
+    """Return stock/ablations first, then a bounded, order-stratified interaction batch.
+
+    Stage 1 includes every admissible single option. max_combos caps Stage 2.
+    Stage 2 expects rows keyed by (slot name, option name) with decode_gain_pct
+    and explicit parity_passed, ttft_passed and memory_passed gate results.
+    """
+    if phase not in {'auto', 'main_effects', 'interactions'}:
+        raise ValueError('phase must be auto, main_effects or interactions')
+    if type(max_combos) is not int or max_combos < 0:
+        raise ValueError('max_combos must be a nonnegative integer')
+    validate_slot_disjointness(slots)
+    slots = sorted(slots, key=lambda slot: slot.name)
+    effects = measured_main_effects or {}
+    stock = {slot.name: next(option for option in slot.options if option.name == 'stock') for slot in slots}
+
+    def combination(changes):
+        return VariantCombo(tuple((slot, changes.get(slot.name, stock[slot.name])) for slot in slots))
+
+    baseline = combination({})
+    calibration = perf_predictor.latest_calibration(tactics_store)
+    base_inputs = _prediction_inputs(baseline)
+    if base_inputs is None:
+        raise ValueError('Conflicting stock predictor inputs')
+    base_prediction = perf_predictor.predict_candidate(calibration=calibration, **base_inputs)
+    tactics = tactics_ledger.matrix_negative_rules(tactics_store)
+
+    def admissible(combo):
+        try:
+            _merge_fields(combo.selections, 'env_flags')
+            _merge_fields(combo.selections, 'launch_flags')
+        except ValueError:
+            return False
+        inputs = _prediction_inputs(combo)
+        if inputs is None:
+            return False
+        links = {tactic for _, option in combo.selections for tactic in option.tactic_ids}
+        if tactics_ledger.matrix_blocked(tactics, combo.choices, inputs['pack'].get('id'), links):
+            return False
+        prediction = perf_predictor.predict_candidate(calibration=calibration, **inputs)
+        if not prediction['fits_ram']:
+            return False
+        speed, ttft = prediction['predicted_decode_tok_s'], prediction['predicted_ttft_s']
+        base_speed, base_ttft = base_prediction['predicted_decode_tok_s'], base_prediction['predicted_ttft_s']
+        return not (base_prediction['fits_ram'] and speed <= base_speed and ttft >= base_ttft
+                    and (speed < base_speed or ttft > base_ttft))
+
+    if phase == 'main_effects' or (phase == 'auto' and not effects):
+        batch = [baseline]  # always retain the control, even when prediction cannot explain it
+        for slot in slots:
+            for option in sorted(slot.options, key=lambda option: option.name):
+                if option.name != 'stock' and admissible(combo := combination({slot.name: option})):
+                    batch.append(combo)
+        return batch
+    if not max_combos:
+        return []
+
+    # Retain a bounded beam for each interaction order as slots are added.
+    # Memory and screening scale polynomially with slot count and batch size.
+    beam = {0: [(0, {})]}
+    for slot in slots:
+        winners = [(_score(effects.get((slot.name, option.name), {})), option)
+                   for option in slot.options if option.name != 'stock']
+        winners = sorted((item for item in winners if item[0] > 0),
+                         key=lambda item: (-item[0], item[1].name))[:max_combos]
+        expanded = defaultdict(list, {order: list(states) for order, states in beam.items()})
+        for order, states in beam.items():
+            for score, changes in states:
+                for gain, option in winners:
+                    selected = {**changes, slot.name: option}
+                    if admissible(combination(selected)):
+                        expanded[order + 1].append((score + gain, selected))
+        beam = {order: sorted(states, key=lambda item: (
+            -item[0], tuple((name, option.name) for name, option in item[1].items())
+        ))[:max_combos] for order, states in expanded.items()}
+
+    # Allocate early Lab slots to a stack and to low-order interactions before
+    # filling the remaining budget with alternatives at each order.
+    orders = sorted(order for order in beam if order >= 2)
+    if not orders:
+        return []
+    priority = [orders[-1], *orders[:-1]]
+    batch = []
+    for rank in range(max_combos):
+        for order in priority:
+            if rank < len(beam[order]):
+                batch.append(combination(beam[order][rank][1]))
+                if len(batch) == max_combos:
+                    return batch
+    return batch
