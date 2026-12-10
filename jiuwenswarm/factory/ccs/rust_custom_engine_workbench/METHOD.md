@@ -51,3 +51,13 @@ stock-versus-Rust run before making a performance claim.
 3. Select the new engine only with `AI4R_RUST_ENGINE=1`. Keep the reference adapter callable in the same deployment for other values. Execute the same parity contract on both engines. Extend the tensor checkpoints as ownership moves from the stock adapter to Rust/CUDA.
 
 Use `abs(candidate - reference) <= atol + rtol * abs(reference)` at every pinned tensor element and require identical greedy token IDs for all pinned decode steps. Check tensors before end-to-end generation so token agreement cannot conceal numerical drift. Keep architecture, source and run identities with the paired evidence. Time the candidate after it passes the correctness contract.
+
+### Run 4 on Bluezone x86-64 (`Granite-4.0-H-Tiny` Hybrid Mamba2 + MoE)
+
+For x86-64 AVX2/FMA/AVX-VNNI targets running `LLM_ARCH_GRANITE_HYBRID` (`src/models/granite-hybrid.cpp`, ~90% Mamba2 SSM layers + MoE FFN with shared experts), use the incremental `staticlib` track against `llama.cpp` `9048bad8` and target one or more measured FP32 hotspots in `ggml/src/ggml-cpu/ops.cpp`:
+
+- **Mamba2 1D depthwise convolution (`ggml_compute_forward_ssm_conv_f32`):** Stock `ops.cpp` runs a scalar `d_conv` dot loop (`nc == 4` for Granite-4.0-H-Tiny). Export a C-ABI `bluezone_granite_ssm_conv_f32(ir, nc, ncs, s, c, x)` specializing `nc == 4` with unrolled 4-way FMA accumulation and a generic fallback for other `nc`.
+- **Mamba2 recurrent state scan (`ggml_compute_forward_ssm_scan_f32`):** Export `bluezone_granite_ssm_scan_mamba2_row_f32(nc, d_a, x_dt, s0, b, c, s_out)` with 8-way unrolled `mul_add` state update (`state = s0 * dA + B * x_dt`) and `C` dot product (`d_state = 128`).
+- **RMSNorm + grouped `ssm_norm` (`ggml_compute_forward_rms_norm_f32`):** Export `bluezone_granite_rmsnorm_f32(n, x, w, y, eps)` supporting both unfused (`w == NULL`) and fused `GGML_RMS_NORM_FUSE_OP_MUL` paths.
+
+Build the Rust `staticlib` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) via CMake with `RUSTFLAGS="-C target-cpu=native"` and `--release --locked --offline` (reusing `CARGO_TARGET_DIR` when set). Gate dispatch strictly behind `AI4R_RUST_ENGINE=1`, emit one canonical activation marker to `stderr` via `std::call_once`, and fall back cleanly to stock when unset, `0`, or invalid. Verify every exported kernel with a standalone C bit-exactness harness (`max_abs_err <= 1e-5` against scalar C reference) before running paired Stock vs Candidate greedy-parity and warmed throughput checks in the Lab.

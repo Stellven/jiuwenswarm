@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "rust_custom_engine_workbench/cc.yaml",
+      "from_version": "1.1.0",
+      "from_release": "0a6c1a5afea0555efcc2566a07810b2dde473fed57d7f164c52ade3c8c7b2e38",
+      "from_commit": "18dd28763767f90af0df8c46c68af1067ae33e03",
+      "to_version": "1.2.0",
+      "to_release": "898fc2dcf2a736d870b3cf9cf57145a8f2346c00aa0500f95412538e40495801",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add Granite-4.0-H-Tiny x86-64 AVX2/FMA Mamba2 SSM + RMSNorm Rust staticlib track (v1.2.0)"
+    }
+  ]
+}
