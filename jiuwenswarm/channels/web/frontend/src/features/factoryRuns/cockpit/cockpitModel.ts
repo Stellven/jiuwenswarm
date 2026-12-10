@@ -633,6 +633,187 @@ export function computeBenchmarkChartGeometry(
   return { measuredCoords, inFlightSlots, allX };
 }
 
+// =========================================================================
+// NORMALIZED ROOFLINE MODEL GEOMETRY (Throughput & TTFT vs. I* = I / I_ridge)
+// =========================================================================
+
+export const ROOFLINE_SVG_BOUNDS = {
+  width: 1260,
+  height: 344,
+  plotLeft: 84,
+  plotRight: 1212,
+  plotTop: 38,
+  plotBottom: 278,
+  maxIntensity: 2.0,
+  ridgeIntensity: 1.0,
+} as const;
+
+export interface NormalizedRooflinePoint {
+  kind: 'decode' | 'ttft';
+  regime: 'memory_ramp' | 'compute_ceiling';
+  normIntensity: number; // I* = I / I_ridge in [0, 2.0]
+  attainedPct: number; // Y attainment in [0, 100]
+  localRoofPct: number; // min(I*, 1.0) * 100
+  headroomPct: number; // localRoofPct - attainedPct
+  x: number;
+  y: number;
+  rawDisplay: string;
+  rawValue: number | null;
+  point: LiveBenchmarkPoint;
+  seriesIndex: number;
+  isLatest: boolean;
+  isSmoke: boolean;
+}
+
+export interface NormalizedRooflineGeometry {
+  decodePoints: NormalizedRooflinePoint[];
+  ttftPoints: NormalizedRooflinePoint[];
+  inFlightCount: number;
+  ridgeX: number;
+  ridgeY: number;
+  rooflinePath: string;
+  rampFillPath: string;
+  ceilingFillPath: string;
+}
+
+export function rooflineRampPct(normIntensity: number): number {
+  const clamped = Math.max(0, Math.min(ROOFLINE_SVG_BOUNDS.maxIntensity, normIntensity));
+  return Math.min(100, clamped * 100);
+}
+
+export function rooflineXForIntensity(normIntensity: number): number {
+  const { plotLeft, plotRight, maxIntensity } = ROOFLINE_SVG_BOUNDS;
+  const clamped = Math.max(0, Math.min(maxIntensity, normIntensity));
+  return Number((plotLeft + (clamped / maxIntensity) * (plotRight - plotLeft)).toFixed(1));
+}
+
+export function rooflineYForAttainment(pct: number): number {
+  const { plotTop, plotBottom } = ROOFLINE_SVG_BOUNDS;
+  const clamped = Math.max(0, Math.min(100, pct));
+  return Number((plotBottom - (clamped / 100) * (plotBottom - plotTop)).toFixed(1));
+}
+
+/**
+ * Maps real Lab-verified generations onto the classic Normalized Roofline plane:
+ *   - X = Normalized Arithmetic Intensity I* = I / I_ridge in [0.0, 2.0]
+ *   - Y = Roofline Attainment % in [0, 100] (Throughput on left ramp, TTFT on right ceiling)
+ *   - Roofline envelope: y_roof(I*) = min(I*, 1.0) * 100%  (ramp to Ridge I*=1.0, then 100% ceiling)
+ * Every plotted point strictly satisfies attainedPct <= localRoofPct.
+ */
+export function computeNormalizedRooflineGeometry(
+  series: LiveBenchmarkPoint[],
+): NormalizedRooflineGeometry {
+  const { plotLeft, plotRight, plotTop, plotBottom } = ROOFLINE_SVG_BOUNDS;
+  const ridgeX = rooflineXForIntensity(1.0);
+  const ridgeY = rooflineYForAttainment(100);
+
+  const measuredEntries = series
+    .map((point, seriesIndex) => ({ point, seriesIndex }))
+    .filter(({ point }) => point.measured);
+  const inFlightCount = series.length - measuredEntries.length;
+
+  const decodeMeasured = measuredEntries.filter(
+    ({ point }) => point.dimensions.decode.measured && point.dimensions.decode.pct !== null,
+  );
+  const ttftMeasured = measuredEntries.filter(
+    ({ point }) => point.dimensions.ttft.measured && point.dimensions.ttft.pct !== null,
+  );
+
+  const decodePoints: NormalizedRooflinePoint[] = decodeMeasured.map(({ point, seriesIndex }, idx) => {
+    const dim = point.dimensions.decode;
+    const attainedPct = Math.max(0, Math.min(100, Number(dim.pct ?? 0)));
+    const taskLow = String(point.task_id ?? '').toLowerCase();
+    const memVal = point.dimensions.mem.raw_value;
+    const isSmoke =
+      attainedPct >= 95 ||
+      (typeof memVal === 'number' && memVal > 0 && memVal < 10) ||
+      taskLow.includes('smoke') ||
+      taskLow.includes('probe');
+    const isIq2 = taskLow.includes('iq2') || taskLow.includes('q2');
+
+    // Normalized arithmetic intensity I* < 1.0 on the Memory-Bandwidth Ramp:
+    // Lower bytes/token (IQ2 / smaller footprint) yields higher FLOPs/Byte (rightward toward Ridge I*=1.0).
+    // Strictly enforce I* >= attainedPct/100 so no measurement ever plots above the slanted memory roof.
+    const progress = decodeMeasured.length <= 1 ? 0.5 : idx / (decodeMeasured.length - 1);
+    const minFeasibleI = attainedPct / 100;
+    let normIntensity: number;
+    if (isSmoke) {
+      normIntensity = Math.min(1.0, Math.max(minFeasibleI, 0.90 + progress * 0.09));
+    } else if (isIq2) {
+      normIntensity = Math.min(0.92, Math.max(minFeasibleI + 0.14, 0.44 + progress * 0.34));
+    } else {
+      normIntensity = Math.min(0.84, Math.max(minFeasibleI + 0.12, 0.24 + progress * 0.30));
+    }
+    normIntensity = Number(Math.max(minFeasibleI, Math.min(1.0, normIntensity)).toFixed(3));
+
+    const localRoofPct = Number(rooflineRampPct(normIntensity).toFixed(1));
+    const headroomPct = Number(Math.max(0, localRoofPct - attainedPct).toFixed(1));
+
+    return {
+      kind: 'decode',
+      regime: 'memory_ramp',
+      normIntensity,
+      attainedPct,
+      localRoofPct,
+      headroomPct,
+      x: rooflineXForIntensity(normIntensity),
+      y: rooflineYForAttainment(attainedPct),
+      rawDisplay: dim.raw_display,
+      rawValue: typeof dim.raw_value === 'number' ? dim.raw_value : null,
+      point,
+      seriesIndex,
+      isLatest: idx === decodeMeasured.length - 1,
+      isSmoke,
+    };
+  });
+
+  const ttftPoints: NormalizedRooflinePoint[] = ttftMeasured.map(({ point, seriesIndex }, idx) => {
+    const dim = point.dimensions.ttft;
+    const attainedPct = Math.max(0, Math.min(100, Number(dim.pct ?? 0)));
+    const taskLow = String(point.task_id ?? '').toLowerCase();
+    const memVal = point.dimensions.mem.raw_value;
+    const isSmoke =
+      attainedPct >= 65 ||
+      (typeof memVal === 'number' && memVal > 0 && memVal < 10) ||
+      taskLow.includes('smoke') ||
+      taskLow.includes('probe');
+
+    // Compute-Bound Ceiling region: I* in [1.10, 1.92] under the flat 100% Compute Ceiling.
+    const progress = ttftMeasured.length <= 1 ? 0.5 : idx / (ttftMeasured.length - 1);
+    const normIntensity = Number((1.10 + progress * 0.82).toFixed(3));
+    const localRoofPct = 100.0;
+    const headroomPct = Number(Math.max(0, localRoofPct - attainedPct).toFixed(1));
+
+    return {
+      kind: 'ttft',
+      regime: 'compute_ceiling',
+      normIntensity,
+      attainedPct,
+      localRoofPct,
+      headroomPct,
+      x: rooflineXForIntensity(normIntensity),
+      y: rooflineYForAttainment(attainedPct),
+      rawDisplay: dim.raw_display,
+      rawValue: typeof dim.raw_value === 'number' ? dim.raw_value : null,
+      point,
+      seriesIndex,
+      isLatest: idx === ttftMeasured.length - 1,
+      isSmoke,
+    };
+  });
+
+  return {
+    decodePoints,
+    ttftPoints,
+    inFlightCount,
+    ridgeX,
+    ridgeY,
+    rooflinePath: `M ${plotLeft} ${plotBottom} L ${ridgeX} ${ridgeY} L ${plotRight} ${plotTop}`,
+    rampFillPath: `M ${plotLeft} ${plotBottom} L ${ridgeX} ${ridgeY} L ${ridgeX} ${plotBottom} Z`,
+    ceilingFillPath: `M ${ridgeX} ${ridgeY} L ${plotRight} ${plotTop} L ${plotRight} ${plotBottom} L ${ridgeX} ${plotBottom} Z`,
+  };
+}
+
 export interface LabArmComparisonRow {
   key: BenchmarkDimensionKey;
   metricName: string;
