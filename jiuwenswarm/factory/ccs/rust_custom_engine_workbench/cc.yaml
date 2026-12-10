@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.rust_custom_engine_workbench
-version: 1.2.0
+version: 1.2.1
 materials:
   method:
     path: METHOD.md
