@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native CC runner for backend.build_between_kernel_fuser (uSmith-inspired GB10 optimization CC)."""
+"""Native CC runner for selective Spark and Granite graph fusion."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -24,6 +24,9 @@ DOMAIN_HOOK_PATTERNS = (
     'GGML_OP_GLU',
     'ggml_cuda_op_swiglu',
     'build_moe_ffn',
+    'build_layer_ffn',
+    'LLAMA_GRANITE_MOE_SHEXP',
+    'LLAMA_GRANITE_RES_SCALE',
     'cudaTriggerProgrammaticLaunchCompletion',
     'cudaGridDependencySynchronize',
 )

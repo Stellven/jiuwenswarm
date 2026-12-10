@@ -66,6 +66,8 @@ class SlotOption:
 class SlotSpec:
     """One component and its repo-relative globs. ** matches zero or more path components.
 
+    An empty ownership tuple permits only options without source patches.
+
     A trusted host merge_hook can handle an overlapping patch that git am cannot apply.
     It receives a clean checkout at the pre-patch commit and the sealed patch bytes.
     It must commit its resolution within this slot's owned paths.
@@ -160,6 +162,16 @@ DEFAULT_GRANITE_HYBRID_SLOTS = (
     SlotSpec('serving_spec', ('tools/server/**', 'common/speculative.*')),
 )
 
+DEFAULT_GRANITE_GPU_SLOTS = (
+    SlotSpec('C_cuda_quant', ('ggml/src/ggml-cuda/hooks/cuda_mmvq_*.cuh',)),
+    SlotSpec('C_cuda_ssm', ('ggml/src/ggml-cuda/hooks/cuda_ssm_*.cuh',)),
+    SlotSpec('C_graph_fuse', ('src/models/hooks/granite_*.inc',)),
+    SlotSpec('D_hybrid_mem', ('src/hooks/hybrid_*.inc',)),
+    SlotSpec('D_pack', ()),
+    SlotSpec('R_spec', ()),
+    SlotSpec('R_gpu_runtime', ()),
+)
+
 
 @dataclass(frozen=True)
 class StackedMatrixSpec:
@@ -238,7 +250,9 @@ def validate_slot_disjointness(slots: Sequence[SlotSpec]) -> None:
             raise ValueError(f'{slot.name} requires unique options including stock')
         if slot.merge_hook is not None and not callable(slot.merge_hook):
             raise ValueError(f'{slot.name} merge hook must be callable')
-        if not slot.owned_paths or any(
+        if not slot.owned_paths and (slot.merge_hook is not None or any(option.patch for option in slot.options)):
+            raise ValueError(f'{slot.name} requires owned_paths for source patches or a merge hook')
+        if any(
             '\0' in glob or any(part in {'', '.', '..'} for part in glob.split('/'))
             for glob in slot.owned_paths
         ):

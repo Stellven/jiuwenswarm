@@ -1,4 +1,6 @@
-# Selective between-kernel fusion on DGX Spark GB10
+# Selective between-kernel fusion
+
+## DGX Spark GB10
 
 Use [µSmith §3.2, §4.1 and Appendices G–H](https://arxiv.org/html/2612.02898v1) to choose one measured producer–consumer boundary. Record the shape, storage layout, strides, consumers, last-use edges and the baseline time spent in compute, launch gaps or staging. Compare stock, patched with the gate disabled, and each enabled variant on the same build settings and decode workload. Time without profiling instrumentation after checking parity.
 
@@ -10,3 +12,14 @@ Use [µSmith §3.2, §4.1 and Appendices G–H](https://arxiv.org/html/2612.0289
 Keep full Attention and MoE separate, and keep expert GEMM1 and GEMM2 as separate launches. µSmith measured regressions of 244 µs for the GLM attention+MoE megakernel and 68 µs for persistent expert GEMM fusion in a DeepSeek case. These measurements motivate the scope guards on Spark.
 
 Use a null-safe literal `1` comparison for `LLAMA_KERNEL_FUSE` and emit `between_kernel_fuser: active` via INFO at `-lv 3` only on engagement. Run `verify` with the candidate's base commit. The static checks reject attention and expert-matmul kernel file edits and incomplete PDL source patterns. Inspect the candidate graph and a launch trace to confirm those stages remain separate even if the dispatch file changes. Compare pinned tensor outputs with declared tolerances, exact greedy tokens and enabled/fallback coverage before promoting a measured improvement.
+
+## Granite-4.0-H-Tiny on Bluezone SM89
+
+Start from the pinned `bluezone-granite-seams` commit supplied by the plan. Use `build_layer_ffn` in `src/models/granite-hybrid.cpp` to locate the routed MoE output, shared expert output and final FFN residual. Confine candidate edits to `src/models/hooks/granite_moe_shexp.inc` and `src/models/hooks/granite_res_scale.inc` in `C_graph_fuse`.
+
+- `LLAMA_GRANITE_MOE_SHEXP(ctx, moe_out, ffn_shexp)` can supply the result of the shared-expert add from the two completed expert branches. Preserve routing, selected expert order and weights, SwiGLU, the shared down projection and the existing callbacks. The dense FFN and MoE without shared weights stay on their stock paths.
+- `LLAMA_GRANITE_RES_SCALE(ctx, cur, ffn_inp, scale)` can supply the final epilogue result. Apply the residual scale to the FFN result before adding `ffn_inp`. Match the stock zero-scale convention, scalar conversion, rounding and addition order. Leave the pre-FFN residual and the logit scale intact.
+- Each hook can return `nullptr` for stock fallback. Reuse intermediate storage in place only after proving last use, compatible shape, strides, dtype, backend placement and freedom from aliases, views and callback consumers. Keep stock for unsupported layouts, scheduling splits, or any case where the proof is missing. Preserve the stock multiply-round-add behavior when the numerical gate requires it.
+- Gate both substitutions with `LLAMA_KERNEL_FUSE=1`. Emit the existing INFO marker only when an eligible substitution engages. Keep attention, Mamba2 and the expert projections as separate stages. Use the SM89 completion-ordered launch path.
+
+Compare the seam base, patched gate-off and patched gate-on runs on the same pinned Q2_K or Q4_K pack, workload and build configuration. Exercise shared-expert and residual-scale output tensors, exact greedy tokens, prefill and decode shapes, and at least one ineligible fallback. Use a graph or CUDA trace to show the eliminated launch or store. Measure unprofiled performance against the contract's gate and retain the build and Lab receipts.

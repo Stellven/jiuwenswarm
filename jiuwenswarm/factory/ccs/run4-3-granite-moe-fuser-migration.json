@@ -1,0 +1,26 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "between_kernel_fuser/cc.yaml",
+      "from_version": "1.1.0",
+      "from_release": "47458ddfebd5cc6c354220f5cbfa2e784bd6ee26384605081bdc3772f6510b22",
+      "from_commit": "18dd28763767f90af0df8c46c68af1067ae33e03",
+      "to_version": "1.2.0",
+      "to_release": "9b31aa68156d524122d9c16973c5b234834c63d8d76672891041fd4d99376fc4",
+      "changed_files": [
+        "METHOD.md",
+        "ONTOLOGY.yaml",
+        "SKILL.md",
+        "cc.yaml",
+        "components/between_kernel_fuser/component.yaml",
+        "components/between_kernel_fuser/target-profile.yaml",
+        "components/granite_moe_fusion/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add Granite-4.0-H-Tiny MoE + shared-expert + residual-scale fusion builder_spec (v1.2.0)"
+    }
+  ]
+}

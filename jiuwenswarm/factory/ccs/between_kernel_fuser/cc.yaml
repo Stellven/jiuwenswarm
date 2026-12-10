@@ -1,13 +1,17 @@
 cc: '2'
 id: backend.build_between_kernel_fuser
-version: 1.1.0
+version: 1.2.0
 materials:
   method:
     path: METHOD.md
+  skill:
+    path: SKILL.md
   source_map:
     path: SOURCE-MAP.md
   between_kernel_fuser:
-    path: components/between_kernel_fuser/component.yaml
+    path: components/between_kernel_fuser/target-profile.yaml
+  component:
+    path: components/granite_moe_fusion/component.yaml
   runner:
     path: run.py
   roles:

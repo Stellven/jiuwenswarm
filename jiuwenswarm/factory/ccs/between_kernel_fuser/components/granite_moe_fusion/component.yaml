@@ -1,0 +1,30 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: cae06799b961661097ed3e254a68d39ad52f9f58
+  pre_integration_commit: 9048bad8d6e3a0f9f1726e238e451181c7e02613
+change:
+  touches:
+    - src/models/hooks/granite_moe_shexp.inc
+    - src/models/hooks/granite_res_scale.inc
+configuration:
+  env:
+    LLAMA_KERNEL_FUSE: '1'
+  source: >-
+    Target Granite-4.0-H-Tiny and bluezone-sm89 (amd64, CUDA 12.8, SM89). Apply the
+    Granite track in METHOD.md to fuse the shared-expert merge and the final residual
+    scale/add where tensor ownership and backend placement permit in-place writes.
+    Keep routed and shared expert projections, attention and recurrent operations separate.
+engagement_checks:
+  - 'INFO at -lv 3 on eligible enabled substitution: between_kernel_fuser: active'
+correctness_obligations:
+  - Gate off or an ineligible hook must preserve the stock graph and emit no activation marker for that hook.
+  - Preserve expert routing, weights, shared expert output and stock residual scale order, including scale zero.
+  - Prove safe storage reuse from shape, dtype, strides, placement, aliases and graph last-use edges.
+  - Compare pinned tensors within contract tolerances and require exact greedy tokens against the seam base.
+rollback:
+  source: Set LLAMA_KERNEL_FUSE=0 or revert this candidate's graph hook changes.
+  image: Restore the pinned seam-base binary and launch environment.
+acceptance:
+  type: performance
+modifies_region: [C_graph_fuse]

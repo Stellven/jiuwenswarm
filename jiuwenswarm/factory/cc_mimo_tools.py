@@ -41,7 +41,7 @@ SKIP_DIRS: frozenset[str] = frozenset({
 MAX_SCAN_BYTES = 2 * 1024 * 1024
 MAX_PATCH_FILE_BYTES = 1024 * 1024  # 1 MiB
 C_LIKE_SUFFIXES: frozenset[str] = frozenset({
-    ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp",
+    ".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp", ".inc",
 })
 CONFLICT_START_RE = re.compile(r"^(<{7}|>{7})(\s|$)")
 CONFLICT_MID_RE = re.compile(r"^={7}$")

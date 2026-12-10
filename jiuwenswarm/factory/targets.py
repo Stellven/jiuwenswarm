@@ -3,6 +3,7 @@ import os
 
 PROFILES = {
     'x86-64-cpu': {'architecture': 'amd64'},
+    'bluezone-sm89': {'architecture': 'amd64', 'cuda': '12.8', 'sm': '89'},
     'jetson-orin': {'architecture': 'arm64', 'cuda': '12.6', 'sm': '87'},
     'spark-gb10': {'architecture': 'arm64', 'cuda': '13', 'sm': '121'},
 }

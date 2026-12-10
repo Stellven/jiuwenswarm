@@ -8,8 +8,9 @@ import subprocess
 
 import pytest
 
-from jiuwenswarm.factory import scheduler_direct, tactics_ledger
+from jiuwenswarm.factory import scheduler_direct, tactics_ledger, targets
 from jiuwenswarm.factory.variant_matrix import (
+    DEFAULT_GRANITE_GPU_SLOTS,
     DEFAULT_MIMO_SLOTS,
     SlotOption,
     SlotSpec,
@@ -42,6 +43,32 @@ def test_disjoint_recursive_globs_and_default_mimo_slots():
     validate_slot_disjointness(DEFAULT_MIMO_SLOTS)
     validate_slot_disjointness([slot('a', ('src/**/attn[0-2].cpp',)), slot('b', ('src/**/attn[3-9].cpp',))])
     validate_slot_disjointness([slot('a', ('src/*.h',)), slot('b', ('src/sub/*.h',))])
+
+
+def test_bluezone_granite_gpu_target_and_slots():
+    validate_slot_disjointness(DEFAULT_GRANITE_GPU_SLOTS)
+    slots = {spec.name: spec for spec in DEFAULT_GRANITE_GPU_SLOTS}
+    assert {name: spec.owned_paths for name, spec in slots.items()} == {
+        'C_cuda_quant': ('ggml/src/ggml-cuda/hooks/cuda_mmvq_*.cuh',),
+        'C_cuda_ssm': ('ggml/src/ggml-cuda/hooks/cuda_ssm_*.cuh',),
+        'C_graph_fuse': ('src/models/hooks/granite_*.inc',),
+        'D_hybrid_mem': ('src/hooks/hybrid_*.inc',),
+        'D_pack': (),
+        'R_spec': (),
+        'R_gpu_runtime': (),
+    }
+    assert all(spec.merge_hook is None for spec in slots.values())
+    runtime = slots['R_gpu_runtime']
+    with pytest.raises(ValueError, match='requires owned_paths'):
+        validate_slot_disjointness([replace(runtime, options=(*runtime.options, SlotOption('patched', b'patch')))])
+
+    assert targets.profile('bluezone-sm89') == 'bluezone-sm89'
+    assert targets.labels('bluezone-sm89') == {
+        'campaign.target.profile': 'bluezone-sm89',
+        'factory.target.architecture': 'amd64',
+        'factory.target.cuda': '12.8',
+        'factory.target.sm': '89',
+    }
 
 
 @pytest.mark.parametrize(('left', 'right'), [
