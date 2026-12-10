@@ -19,12 +19,14 @@ their criteria and verifiers, the capsules that help, and what is left of its li
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import json
 import os
 import time
 
 from .transport import TRANSIENT_TRANSPORT
+from .variant_matrix import parse_dimension_shape
 
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
@@ -52,6 +54,54 @@ DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.sta
 
 class ContractUnavailable(ValueError):
     """A task with node contracts whose contracts cannot be read or are invalid: nothing dispatches."""
+
+
+def matrix_wave_options(constraints):
+    """Read optional wave settings from intent or task execution constraints."""
+    options = {}
+    if not isinstance(constraints, Mapping):
+        return options
+    if 'dimension_shape' in constraints:
+        options['dimension_shape'] = parse_dimension_shape(constraints['dimension_shape'])
+    if 'parent_winner' in constraints:
+        parent = constraints['parent_winner']
+        if not isinstance(parent, Mapping) or any(
+            not isinstance(slot, str) or not slot or not isinstance(choice, str) or not choice
+            for slot, choice in parent.items()
+        ):
+            raise ValueError('parent_winner must map slot names to option names')
+        options['parent_winner'] = dict(parent)
+    return options
+
+
+def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None,
+                      max_combos=None, tactics_store=None, measured_main_effects=None,
+                      phase='auto', predictor=None):
+    """Plan the sealed options for a Factory task or compiled intent contract."""
+    from . import tactics_ledger, variant_matrix
+
+    task = task or {}
+    wave = matrix_wave_options(task.get('execution_constraints', task.get('constraints', task)))
+    if dimension_shape is not None:
+        wave['dimension_shape'] = dimension_shape
+    if parent_winner is not None:
+        wave['parent_winner'] = parent_winner
+    if wave:
+        if predictor is None and measured_main_effects:
+            def measured_rank(combo):
+                return sum(variant_matrix._score(measured_main_effects.get(choice, {}))
+                           for choice in combo.choices.items())
+
+            predictor = measured_rank
+        return variant_matrix.plan_dimensional_wave(
+            slots, **wave, max_combos=max_combos, predictor=predictor,
+            tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
+        )
+
+    return variant_matrix.plan_exploration_batch(
+        slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,
+        max_combos=16 if max_combos is None else max_combos, phase=phase,
+    )
 
 
 def _contracts(host, task):

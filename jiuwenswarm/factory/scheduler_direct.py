@@ -12,9 +12,9 @@ from pathlib import Path
 
 def plan_matrix_batch(slots, **exploration):
     """Plan an opted-in batch from sealed Actor options and prior Lab measurements."""
-    from .variant_matrix import plan_exploration_batch
+    from .scheduler import plan_matrix_batch
 
-    return plan_exploration_batch(slots, **exploration)
+    return plan_matrix_batch(slots, **exploration)
 
 
 def compose_matrix(base_repo, base_ref, combos, worktree_root, *, enqueue=None):

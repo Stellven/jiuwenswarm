@@ -120,6 +120,22 @@ again. An operator can author a final through the same admission as the
 scheduler agent. Its receipt records `by='operator'`. The web routes
 (`/api/factory/scheduler/*`) take a same-origin request or a client on the same machine.
 
+## Declarative matrix waves
+
+A structured Intent can set `execution_constraints.dimension_shape` to
+`"1x2x8"` or `{"C": 1, "D": 2, "R": 8}` and set
+`execution_constraints.parent_winner` to the previous winning combo's
+`choices` map. The Planner carries these fields into the Factory task's
+`constraints`. The Scheduler's matrix batch entry point uses the task and
+the sealed slot options to build the wave.
+
+Each width caps the number of legal selections for that dimension. A width
+of one pins the dimension to its winner choices, with stock filling any
+omitted slots. Keep the original source base and the winner's sealed
+options available so composition can reproduce its source patches and
+runtime flags. Trait conflicts and negative tactics can reduce the final
+count. A winner-only declaration defaults to a 16-combo limit.
+
 ## What the stand-ins are for
 
 The planner stand-in and the lab stand-ins exist so that the whole path runs today:

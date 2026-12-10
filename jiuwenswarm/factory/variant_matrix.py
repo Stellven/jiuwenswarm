@@ -8,13 +8,15 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import hashlib
+from itertools import product
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 
-from . import perf_predictor, tactics_ledger
+from . import perf_predictor, tactics_ledger as ledger
 from .redact import sanitize
 
 
@@ -77,6 +79,7 @@ class SlotSpec:
     owned_paths: tuple[str, ...]
     options: tuple[SlotOption, ...] = (SlotOption('stock'),)
     merge_hook: Callable[[Path, bytes], None] | None = None
+    dimension: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,21 +148,21 @@ class CompositionResult:
 DEFAULT_MIMO_SLOTS = (
     SlotSpec('compute_intra', ('ggml/src/ggml-cuda/**', 'ggml/src/ggml-cpu/**')),
     SlotSpec('compute_inter', ('src/llama-graph.*', 'src/llama-model.*', 'src/models/**')),
-    SlotSpec('rust_kernel', ('rust/**', 'crates/**')),
+    SlotSpec('rust_kernel', ('rust/**', 'crates/**'), dimension='C'),
     SlotSpec('residency_data', ('src/llama-context.*', 'src/llama-moe-cache.*',
-                                'src/llama-kv-cache*', 'src/llama-memory*')),
-    SlotSpec('serving_spec', ('tools/server/**', 'src/llama-batch.*', 'common/speculative.*')),
+                                'src/llama-kv-cache*', 'src/llama-memory*'), dimension='D'),
+    SlotSpec('serving_spec', ('tools/server/**', 'src/llama-batch.*', 'common/speculative.*'), dimension='R'),
 )
 
 DEFAULT_GRANITE_HYBRID_SLOTS = (
     SlotSpec('compute_intra', ('ggml/src/ggml-cpu/arch/x86/quants.c', 'ggml/src/ggml-cpu/vec.cpp')),
     SlotSpec('rust_kernel', ('rust/bluezone_granite_kernels/**', 'ggml/src/ggml-cpu/CMakeLists.txt',
-                             'ggml/src/ggml-cpu/ops.cpp')),
+                             'ggml/src/ggml-cpu/ops.cpp'), dimension='C'),
     SlotSpec('compute_inter', ('src/models/granite-hybrid.cpp', 'src/models/mamba-base.cpp',
                                'src/llama-graph.cpp')),
     SlotSpec('residency_data', ('src/llama-memory-hybrid.cpp', 'src/llama-memory-recurrent.cpp',
-                                'src/llama-context.cpp')),
-    SlotSpec('serving_spec', ('tools/server/**', 'common/speculative.*')),
+                                'src/llama-context.cpp'), dimension='D'),
+    SlotSpec('serving_spec', ('tools/server/**', 'common/speculative.*'), dimension='R'),
 )
 
 DEFAULT_GRANITE_GPU_SLOTS = (
@@ -407,6 +410,25 @@ def _prediction_inputs(combo):
     return dict(inputs, pack=pack)
 
 
+def _admissible_inputs(combo, rules, future_traits=None):
+    traits_ok = (validate_combo_traits(combo)[0] if future_traits is None
+                 else not _trait_problems(combo, future_traits))
+    if not traits_ok:
+        return None
+    try:
+        _merge_fields(combo.selections, 'env_flags')
+        _merge_fields(combo.selections, 'launch_flags')
+    except ValueError:
+        return None
+    inputs = _prediction_inputs(combo)
+    if inputs is None:
+        return None
+    links = {tactic for _, option in combo.selections for tactic in option.tactic_ids}
+    if ledger.matrix_blocked(rules, combo.choices, inputs['pack'].get('id'), links):
+        return None
+    return inputs
+
+
 def _score(row):
     """Only verified, positive effects are eligible for interactions."""
     gain = row.get('decode_gain_pct')
@@ -445,23 +467,11 @@ def plan_exploration_batch(
     if base_inputs is None:
         raise ValueError('Conflicting stock predictor inputs')
     base_prediction = perf_predictor.predict_candidate(calibration=calibration, **base_inputs)
-    tactics = tactics_ledger.matrix_negative_rules(tactics_store)
+    tactics = ledger.matrix_negative_rules(tactics_store)
 
     def admissible(combo, future_traits=None):
-        traits_ok = (not _trait_problems(combo, future_traits) if future_traits
-                     else validate_combo_traits(combo)[0])
-        if not traits_ok:
-            return False
-        try:
-            _merge_fields(combo.selections, 'env_flags')
-            _merge_fields(combo.selections, 'launch_flags')
-        except ValueError:
-            return False
-        inputs = _prediction_inputs(combo)
+        inputs = _admissible_inputs(combo, tactics, future_traits)
         if inputs is None:
-            return False
-        links = {tactic for _, option in combo.selections for tactic in option.tactic_ids}
-        if tactics_ledger.matrix_blocked(tactics, combo.choices, inputs['pack'].get('id'), links):
             return False
         prediction = perf_predictor.predict_candidate(calibration=calibration, **inputs)
         if not prediction['fits_ram']:
@@ -525,6 +535,145 @@ def plan_exploration_batch(
                 batch.append(combination(beam[order][rank][1]))
                 if len(batch) == max_combos:
                     return batch
+    return batch
+
+
+_DIMENSIONS = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
+
+
+def parse_dimension_shape(spec) -> dict[str, int]:
+    """Normalize a C/D/R shape with three positive integer widths."""
+    if isinstance(spec, str):
+        match = re.fullmatch(r'\s*(?:([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)|'
+                             r'([1-9][0-9]*)\s+([1-9][0-9]*)\s+([1-9][0-9]*))\s*', spec)
+        if match:
+            return dict(zip('CDR', map(int, filter(None, match.groups()))))
+    elif isinstance(spec, Mapping):
+        shape = {_DIMENSIONS.get(str(key).lower()): value for key, value in spec.items()}
+        if len(spec) == 3 and shape.keys() == set('CDR') and all(
+            type(width) is int and width > 0 for width in shape.values()
+        ):
+            return {key: shape[key] for key in 'CDR'}
+    raise ValueError('dimension_shape must specify positive integer widths for C, D and R')
+
+
+def _slot_dimension(slot):
+    def prefix(value):
+        return _DIMENSIONS.get(re.split(r'[:_.-]', value.lower(), maxsplit=1)[0])
+
+    explicit = getattr(slot, 'dimension', None)
+    if explicit is not None:
+        if dimension := _DIMENSIONS.get(str(explicit).lower()):
+            return dimension
+        raise ValueError(f'Invalid dimension for slot {slot.name}: {explicit}')
+    if dimension := prefix(slot.name):
+        return dimension
+    dimensions = {prefix(trait) for option in slot.options for trait in option.cdr_traits} - {None}
+    if len(dimensions) == 1:
+        return dimensions.pop()
+    raise ValueError(f'Slot {slot.name} needs an explicit C, D or R dimension')
+
+
+def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predictor):
+    """Keep a bounded beam per number of changes from the control."""
+    control = tuple((slot, baseline[slot.name]) for slot in slots)
+    if width == 1 or not slots:
+        return [control]  # Check fixed selections together with the completed product.
+
+    def rank(selections):
+        score = 0
+        if predictor is not None:
+            combo = VariantCombo(tuple(sorted((*fixed, *selections), key=lambda pair: pair[0].name)))
+            score = predictor(combo)
+        return -score, tuple(option.name for _, option in selections)
+
+    possible = future_traits.copy()
+    traits_after_slot = {}
+    for slot in reversed(slots):
+        traits_after_slot[slot.name] = possible.copy()
+        possible.update(trait for option in slot.options if option.name != 'stock' for trait in option.cdr_traits)
+
+    beam = {0: [()]}
+    for slot, control_option in control:
+        expanded = defaultdict(list)
+        for changes, states in beam.items():
+            for state in states:
+                for option in slot.options:
+                    candidate = (*state, (slot, option))
+                    combo = VariantCombo((*fixed, *candidate))
+                    if _admissible_inputs(combo, rules, traits_after_slot[slot.name]) is not None:
+                        expanded[changes + (option is not control_option)].append(candidate)
+        beam = {changes: sorted(states, key=rank)[:width] for changes, states in expanded.items()}
+
+    candidates = [(changes, state) for changes, states in beam.items() if changes for state in states]
+
+    def pool_rank(candidate):
+        changes, state = candidate
+        negative_score, names = rank(state)
+        return negative_score, changes, names
+
+    candidates.sort(key=pool_rank)
+    pool = beam.get(0, []).copy()
+    pool.extend(state for _, state in candidates[:width - len(pool)])
+    return pool
+
+
+def plan_dimensional_wave(
+    slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
+    parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
+    tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
+) -> list[VariantCombo]:
+    """Plan a bounded Cartesian wave from sealed options on the original source base.
+
+    The parent maps slot names to option names and replaces stock as the control.
+    Width-one dimensions keep their control selections. A winner-only request uses
+    the exploration batch's default limit of 16 unless a limit is supplied.
+    The ledger supplies negative rule rows. A predictor can score partial selections
+    within a dimension, with larger scores preferred.
+    """
+    if max_combos is not None and (type(max_combos) is not int or max_combos < 0):
+        raise ValueError('max_combos must be a nonnegative integer')
+    if dimension_shape is None:
+        max_combos = 16 if max_combos is None else max_combos
+        shape = dict.fromkeys('CDR', max_combos)
+    else:
+        shape = parse_dimension_shape(dimension_shape)
+
+    validate_slot_disjointness(slots)
+    ordered = sorted(slots, key=lambda slot: slot.name)
+    options = {slot.name: {option.name: option for option in slot.options} for slot in ordered}
+    if parent_winner is not None and (not isinstance(parent_winner, Mapping) or any(
+        slot not in options or not isinstance(choice, str) or choice not in options[slot]
+        for slot, choice in parent_winner.items()
+    )):
+        raise ValueError('parent_winner must name declared slots and options')
+    if max_combos == 0:
+        return []
+    parent = parent_winner or {}
+    baseline = {name: by_name[parent.get(name, 'stock')] for name, by_name in options.items()}
+    dimensions = {key: [] for key in 'CDR'}
+    for slot in ordered:
+        dimensions[_slot_dimension(slot)].append(slot)
+
+    fixed = tuple((slot, baseline[slot.name]) for key, group in dimensions.items()
+                  if shape[key] == 1 for slot in group)
+    varying_traits = {key: {trait for slot in group for option in slot.options
+                            if option.name != 'stock' for trait in option.cdr_traits}
+                      for key, group in dimensions.items() if shape[key] > 1}
+    rules = tuple(tactics_ledger or ())
+    pools = []
+    for key, group in dimensions.items():
+        future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
+        pools.append(_dimension_pool(group, baseline, shape[key], fixed, future, rules, predictor))
+
+    batch = []
+    for selections in product(*pools):
+        combo = VariantCombo(tuple(sorted((pair for dimension in selections for pair in dimension),
+                                          key=lambda pair: pair[0].name)))
+        if _admissible_inputs(combo, rules) is not None:
+            batch.append(combo)
+            if len(batch) == max_combos:
+                break
     return batch
 
 

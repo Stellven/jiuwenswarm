@@ -1400,6 +1400,8 @@ def _source_commit_info(engine: dict) -> tuple[str, bool]:
 
 def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model=None, *, intent_run_id=None, contract_digest=None):
     """Build the scheduler's task envelope, including the parallelism and resources assumed by TLC."""
+    from .scheduler import matrix_wave_options
+
     nodes = compiled['node_contracts']['nodes']
     comp_cc = next((entry['cc'] for node in nodes for entry in node.get('ccs', [])), None)
     if comp_cc is None:
@@ -1434,7 +1436,7 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
         **({'source_intent_id': str(intent_run_id), 'intent_run_id': str(intent_run_id)} if intent_run_id else {}),
     )
-    constraints: dict = dict(owned_checkout_only=True)
+    constraints: dict = dict(owned_checkout_only=True, **matrix_wave_options(task_input.get('execution_constraints')))
     if dinfo['source_only']:
         constraints['lab_delivery'] = 'custody'
     if dinfo['declared'] or dinfo['source_only']:
