@@ -416,6 +416,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
 
     raw_steps = _expand_merge_steps(list(norm_ir['steps']), norm_ir, units, cap_to_unit, catalog=catalog)
     ordered_steps, eff_deps = _toposort_with_priority(raw_steps, list(norm_ir.get('priority') or []), cap_to_unit, capsules)
+    cc_hints = {step['id']: step.get('cc_hints', []) for step in ordered_steps}
 
     risks = {r['capsule']: r['detail'] for r in selection['risks']}
     preflight = {p['unit']: p for p in norm_ir.get('preflight', []) if p['add']}
@@ -653,6 +654,7 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
         evidence = list(dict.fromkeys(EVIDENCE[step_key] + list(extra_evidence)))
         helpful = list(dict.fromkeys(c for c in helpful if c in capsules))
         eligible = [c for c in helpful if capsules[c]['checker'] is not None][:24]
+        helpful = list(dict.fromkeys([*cc_hints.get(key, []), *helpful]))
         if not eligible and (capsules.get('factory.source_workbench') or {}).get('checker') is not None:
             eligible = ['factory.source_workbench']
         ccs = {}

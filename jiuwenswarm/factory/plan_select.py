@@ -1,4 +1,4 @@
-"""What the planner may choose from for a single TaskInput: eligible capsules, features,
+"""Ranked recommendations for a single TaskInput: eligible capsules, features,
 interference, hardware risks, and merge options.
 
 Everything here is computed deterministically by the host from the TaskInput and the
@@ -778,7 +778,7 @@ def _policy_contradictions(task_input: dict, allowed: set[str], changed_parts: l
 
 
 def context(task_input, catalog=None):
-    """Everything the planner may choose from for one TaskInput, selected strictly from the task."""
+    """Task-derived matching and ranking. Advisory CC hints use the full installed catalog."""
     catalog = catalog or plan_catalog.load()
     engine = req.engine_info(task_input)
     model = req.model_info(task_input)

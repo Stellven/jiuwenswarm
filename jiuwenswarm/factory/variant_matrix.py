@@ -33,12 +33,22 @@ class SlotOption:
     launch_flags: Mapping[str, str | None] = field(default_factory=dict)
     prediction_inputs: Mapping = field(default_factory=dict)
     tactic_ids: tuple[str, ...] = ()
+    cdr_traits: tuple[str, ...] = ()
+    requires_traits: tuple[str, ...] = ()
+    conflicts_with_traits: tuple[str, ...] = ()
+    gate_policy: str = 'bit_exact'
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name or not isinstance(self.patch, bytes):
             raise ValueError('Slot options require a name and immutable patch bytes')
         if self.name == 'stock' and self.patch:
             raise ValueError('Stock cannot change the source tree')
+        if self.gate_policy not in ('bit_exact', 'quality_non_inferiority'):
+            raise ValueError(f'Invalid gate_policy for {self.name}')
+        for field_name in ('cdr_traits', 'requires_traits', 'conflicts_with_traits'):
+            traits = getattr(self, field_name)
+            if not isinstance(traits, tuple) or any(not isinstance(trait, str) or not trait for trait in traits):
+                raise ValueError(f'Invalid {field_name} for {self.name}')
         if self.patch_sha256 is not None and self.patch_sha256 != hashlib.sha256(self.patch).hexdigest():
             raise ValueError(f'Patch digest mismatch for {self.name}')
         for field_name in ('env_flags', 'launch_flags'):
@@ -76,6 +86,41 @@ class VariantCombo:
     @property
     def choices(self) -> dict[str, str]:
         return {slot.name: option.name for slot, option in self.selections}
+
+
+def _active_traits(combo: VariantCombo) -> set[str]:
+    return {trait for _, option in combo.selections if option.name != 'stock' for trait in option.cdr_traits}
+
+
+def _trait_problems(combo: VariantCombo, future_traits: set[str]) -> list[str]:
+    active_traits = _active_traits(combo)
+    problems = []
+    for slot, option in combo.selections:
+        if option.name == 'stock':
+            continue
+        missing = sorted(set(option.requires_traits) - active_traits - future_traits)
+        conflicts = sorted(active_traits.intersection(option.conflicts_with_traits))
+        if missing:
+            problems.append(f'{slot.name}={option.name} requires missing traits {missing}')
+        if conflicts:
+            problems.append(f'{slot.name}={option.name} conflicts with active traits {conflicts}')
+    return problems
+
+
+def validate_combo_traits(combo: VariantCombo) -> tuple[bool, list[str]]:
+    """Check the requirements and conflicts of the selected non-stock options."""
+    problems = _trait_problems(combo, set())
+    return not problems, problems
+
+
+def effective_gate_policy(combo: VariantCombo) -> str:
+    """Return the quality gate required by the selected options and their traits."""
+    if any(option.name != 'stock' and option.gate_policy == 'quality_non_inferiority'
+           for _, option in combo.selections):
+        return 'quality_non_inferiority'
+    if any(trait.startswith(('D:D1', 'D:D5', 'D:D8')) for trait in _active_traits(combo)):
+        return 'quality_non_inferiority'
+    return 'bit_exact'
 
 
 @dataclass(frozen=True)
@@ -388,7 +433,11 @@ def plan_exploration_batch(
     base_prediction = perf_predictor.predict_candidate(calibration=calibration, **base_inputs)
     tactics = tactics_ledger.matrix_negative_rules(tactics_store)
 
-    def admissible(combo):
+    def admissible(combo, future_traits=None):
+        traits_ok = (not _trait_problems(combo, future_traits) if future_traits
+                     else validate_combo_traits(combo)[0])
+        if not traits_ok:
+            return False
         try:
             _merge_fields(combo.selections, 'env_flags')
             _merge_fields(combo.selections, 'launch_flags')
@@ -420,18 +469,30 @@ def plan_exploration_batch(
 
     # Retain a bounded beam for each interaction order as slots are added.
     # Memory and screening scale polynomially with slot count and batch size.
-    beam = {0: [(0, {})]}
+    winners_by_slot = {}
     for slot in slots:
         winners = [(_score(effects.get((slot.name, option.name), {})), option)
                    for option in slot.options if option.name != 'stock']
-        winners = sorted((item for item in winners if item[0] > 0),
-                         key=lambda item: (-item[0], item[1].name))[:max_combos]
-        expanded = defaultdict(list, {order: list(states) for order, states in beam.items()})
+        winners_by_slot[slot.name] = sorted((item for item in winners if item[0] > 0),
+                                           key=lambda item: (-item[0], item[1].name))[:max_combos]
+    # A partial selection can still satisfy a requirement with a later slot.
+    future_traits = set()
+    traits_after_slot = {}
+    for slot in reversed(slots):
+        traits_after_slot[slot.name] = future_traits.copy()
+        future_traits.update(trait for _, option in winners_by_slot[slot.name] for trait in option.cdr_traits)
+
+    beam = {0: [(0, {})]}
+    for slot in slots:
+        future_traits = traits_after_slot[slot.name]
+        expanded = defaultdict(list)
         for order, states in beam.items():
             for score, changes in states:
-                for gain, option in winners:
+                if not _trait_problems(combination(changes), future_traits):
+                    expanded[order].append((score, changes))
+                for gain, option in winners_by_slot[slot.name]:
                     selected = {**changes, slot.name: option}
-                    if admissible(combination(selected)):
+                    if admissible(combination(selected), future_traits):
                         expanded[order + 1].append((score + gain, selected))
         beam = {order: sorted(states, key=lambda item: (
             -item[0], tuple((name, option.name) for name, option in item[1].items())
@@ -493,6 +554,8 @@ def _serialize_combo_entry(combo: VariantCombo, compiled_receipts: Mapping[str, 
         'choices': combo.choices,
         'env_flags': env_flags,
         'launch_flags': launch_flags,
+        'cdr_traits': sorted(_active_traits(combo)),
+        'gate_policy': effective_gate_policy(combo),
         'order': len(active_parts),
     }
     if compiled_receipts and label in compiled_receipts:

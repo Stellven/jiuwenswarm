@@ -38,6 +38,7 @@ WORKSPACE_EFFECTS = {'none': set(), 'read': {'workspace.read'}, 'write': {'works
 
 
 FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
+EXTRA_CAPSULES_KIND = 'scheduler_extra_capsules'
 # Host records of the scheduler (written with host_run; an agent cannot write host_run, so readers require it):
 TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
 MISSING_FINAL_REASON = 'scheduler finished successfully without recording a final'
@@ -681,6 +682,81 @@ def effective_contract(host, task_id, graph_node, contracts, task=None):
     raise ContractUnavailable(f'Node {graph_node["node_id"]} has no current scheduler final for pin {pin}')
 
 
+def extra_capsules(host, binding):
+    """Supplemental actor releases admitted for this exact dispatch."""
+    return {cc: pin for _, record, _ in _host_records(host, binding['task_id'], EXTRA_CAPSULES_KIND)
+            if record['node_id'] == binding['node_id'] and record['binding'] == binding['digest']
+            for cc, pin in record['capsules'].items()}
+
+
+def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
+    """Attach installed actor capabilities to a dispatched node for its next actor session."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from . import plan_catalog
+    from .cc_roles import release_kit
+    from .node_check import _require_active_release
+    from .scheduler_actions import require_running
+    from .taskgraph import dispatch_precondition
+
+    if not isinstance(extra_cc_ids, (list, tuple)) or not extra_cc_ids or not all(
+        isinstance(cc, str) and cc.strip() for cc in extra_cc_ids
+    ):
+        raise ValueError('Extra capsules must be a nonempty list of installed CC IDs')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000:
+        raise ValueError('Extra capsule admission needs a reason of at most 4000 characters')
+
+    if hasattr(store, '_check'):
+        store._check(task_id, write=True)
+    host = getattr(store, '_store', store)
+    resolver = _final_binding()
+    with host._transaction():
+        require_running(host, task_id)
+        dispatch_precondition(host, task_id, node_id)
+        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        task = host.get_task(task_id)
+        if problems := _owner_problems(host, task, task_id, node):
+            raise ValueError('; '.join(problems))
+        binding = resolver.frozen_binding(host, task_id, node_id)
+        if binding is None:
+            raise ValueError(f'Node {node_id} needs a frozen dispatch before admitting extra capsules')
+        resolver.require_binding_current(host, task_id, node_id, binding)
+        final = resolver.require_final(host, task_id, node_id, purpose='capsule admission')['final']
+        existing = extra_capsules(host, binding)
+        additions = [cc for cc in dict.fromkeys(extra_cc_ids) if cc not in binding['releases'] and cc not in existing]
+        if not additions:
+            return {}
+
+        installed = plan_catalog.reload(capsule_roots({}))['capsules']
+        capsules = Host(host.home / 'ccstore')
+        allowed = set(task.get('allowed_effects', []))
+        admitted = {}
+        for cc in additions:
+            if cc not in installed:
+                raise ValueError(f'Unknown installed capsule {cc!r}')
+            release = capsules.prepare(installed[cc]['path'])
+            declaration, bundle = capsules.release(release)
+            if declaration['id'] != cc:
+                raise ValueError(f'Installed release {release} does not belong to {cc}')
+            caps = []
+            for capability in release_kit(declaration, bundle, 'actor')['capabilities']:
+                effects = set(declaration['capabilities'][capability].get('changes', []))
+                if not effects <= allowed:
+                    continue
+                try:
+                    check_ceiling(final, cc, capability, effects=effects)
+                    _require_active_release(release, capability)
+                except ValueError:
+                    continue
+                caps.append(capability)
+            if not caps:
+                raise ValueError(f'{cc} has no active actor capabilities within task and node authority')
+            admitted[cc] = dict(release=release, capabilities=caps)
+        return host_record(host, task_id, EXTRA_CAPSULES_KIND,
+                           dict(node_id=node_id, binding=binding['digest'], capsules=admitted, reason=reason),
+                           by='scheduler', module=__name__,
+                           limitations='Supplemental actor capabilities for this dispatch generation.')
+
+
 def actor_kits(host, binding):
     """Return only actor-visible materials and capabilities from the dispatch releases."""
     from jiuwenswarm.ccv2.ccv2 import Host
@@ -689,13 +765,15 @@ def actor_kits(host, binding):
     from .scheduler_actions import selected_capsules
     bound = {cc: pin['release'] for cc, pin in binding['releases'].items()}
     selected = selected_capsules(host, binding['task_id'], binding['node_id'], bound_releases=bound)
+    extras = extra_capsules(host, binding)
+    bound.update({cc: pin['release'] for cc, pin in extras.items()})
     capsules = Host(host.home / 'ccstore')
     kits = {}
     for cc, release in bound.items():
         declaration, bundle = capsules.release(release)
         kit = release_kit(declaration, bundle, 'actor')
         # Material names are read through the actor MCP under the same release pin.
-        qualification = selected.get(cc)
+        qualification = extras.get(cc) or selected.get(cc)
         caps = kit['capabilities']
         if qualification:
             caps = [cap for cap in caps if cap in qualification['capabilities']]
