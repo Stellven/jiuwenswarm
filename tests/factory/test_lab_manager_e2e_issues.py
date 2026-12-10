@@ -11,10 +11,13 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
 import pytest
+
+from lab_discord_fixture import _parse_multipart, _start_mock_discord
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy" / "lab_agent"
@@ -1120,7 +1123,8 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
 #    Gateway Restart -> Conflicting Retry (409) -> Agent Admit/Run/Report ->
 #    Manager Report Validation & Separate Correlated Runtime Receipt
 # ---------------------------------------------------------------------------
-def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path):
+@pytest.mark.parametrize("discord_status", [200, 500])
+def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, discord_status):
     import io
     import tarfile
     from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
@@ -1247,6 +1251,12 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path):
             }
         ],
     )
+    discord_url, discord_srv, discord_state = _start_mock_discord({'statuses': [discord_status]})
+    hook_file = tmp_path / "discord-webhook.url"
+    hook_file.write_text(discord_url, encoding="utf-8")
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    config["discord"] = {"webhook_url_file": hook_file.name, "allow_local": True}
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
     restarted_srv = None
     try:
         # Step A: Auth enforcement BEFORE any custody write (#4).
@@ -1447,7 +1457,51 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path):
         assert all(r["candidate_id"] == "cand-alpha" for r in meas["measurements"])
         assert all(r["role"] == "candidate" for r in meas["measurements"])
         assert all(r["pack_manifest_sha256"] == pm_sha for r in meas["measurements"])
+
+        # Collection persists notification intent; only the independent worker sends it.
+        notification = col["discord_notification"]
+        assert notification["status"] == "pending"
+        assert notification["request_id"] == agent_req_id
+        assert notification["report_sha256"] == col["report_sha256"]
+        assert "SUPER_SECRET_TOKEN_XYZ" not in json.dumps(col)
+        assert discord_state["received"] == []
+        sent = restarted_mgr.discord_outbox.process_pending()
+        assert sent[0]["status"] == ("sent" if discord_status == 200 else "failed")
+        assert len(discord_state["received"]) == 1
+        posted = discord_state["received"][0]
+        payload, attachment = _parse_multipart(posted["content_type"], posted["body"])
+        embed = payload["embeds"][0]
+        assert "PASS" in embed["title"]
+        fields = {f["name"]: f["value"] for f in embed["fields"]}
+        assert fields["Report Valid"] == "true"
+        assert fields["Contract"] == "`mimo-v2-acceptance`"
+        assert agent_req_id in fields["Request ID"]
+        assert "52.4" in fields["Key Metrics"]
+        assert "run-e2e-v2-01" in fields["Lineage"]
+        assert attachment and b"decode_rate" in attachment[1]
+
+        # A failed webhook can be retried; a successful one is not duplicated.
+        st_again, again = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/collect", {}, token=FACTORY_TOKEN)
+        assert st_again == 200
+        assert again["discord_notification"]["status"] == ("sent" if discord_status == 200 else "pending")
+        recovered_mgr = llm.NSparkLabManager(cfg_path)
+        recovered_mgr.discord_outbox.process_pending(now=time.time() + 10)
+        expected_posts = 1 if discord_status == 200 else 2
+        assert len(discord_state["received"]) == expected_posts
+        recovered = recovered_mgr.collect_v2_delivery(req_id)
+        assert recovered["discord_notification"]["status"] == "sent"
+        assert recovered["valid"] and recovered["indexed_measurements"] == 2
+
+        # The operator CLI shares the Manager ledger, including after a restart.
+        from jiuwenswarm.factory.lab_discord import main as discord_cli_main
+        assert discord_cli_main([
+            "--home", str(recovered_mgr.factory_home), "--task-id", "task-e2e-v2-01",
+            "--request-id", agent_req_id, "--webhook-file", str(hook_file), "--allow-local",
+        ]) == 0
+        assert len(discord_state["received"]) == expected_posts
     finally:
+        discord_srv.shutdown()
+        discord_srv.server_close()
         if restarted_srv is not None:
             restarted_srv.shutdown()
             restarted_srv.server_close()

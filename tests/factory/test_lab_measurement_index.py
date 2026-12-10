@@ -112,6 +112,9 @@ def test_sqlite_measurement_index_shared_vocab_and_cgroup_pool_exclusion(tmp_pat
     assert row["sample_count"] == 1
     assert row["measurement_status"] == "measured"
     assert row["model"] == "qwen2.5-1.5b-instruct-q8_0.gguf"
+    assert row["hardware"] == "gn100-730a/spark-gb10"
+    assert row["physical_device_id"] == "gn100-730a/spark-gb10"
+    assert row["target_id"] == "tpc-spark-001"
     assert row["report_pointer"] == "/body/results/0"
     assert row["report_sha256"] == collected["report_sha256"]
     assert any(f["name"] == "spark-telemetry.json" for f in row["supporting_files"])
