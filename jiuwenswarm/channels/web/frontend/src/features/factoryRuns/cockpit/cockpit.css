@@ -705,6 +705,72 @@
   color: #92400e;
 }
 
+.ck-roofline-pair-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.ck-roofline-pane {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px 8px;
+}
+
+.ck-roofline-pane-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.ck-gates-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ck-gate-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--ck-border);
+  background: #f8fafc;
+  font-size: 10.6px;
+}
+
+.ck-gate-box.is-pass {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.ck-gate-box.is-fail {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.ck-gate-box.is-inconclusive {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+@media (max-width: 1080px) {
+  .ck-roofline-pair-grid {
+    grid-template-columns: 1fr;
+  }
+  .ck-gates-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .ck-kpi-card {
   background: var(--ck-surface);
   border: 1px solid var(--ck-border);

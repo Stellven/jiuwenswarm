@@ -23,17 +23,10 @@ export function CockpitKpiBar({
   const validTotal = snapshot?.kpi.ie_per_hour.total.valid_count ?? 0;
 
   const scorecard = snapshot?.live_benchmark.latest_scorecard;
-  const compositePct = scorecard?.composite_pct ?? null;
-  const headroomPct = scorecard?.headroom_pct ?? null;
-  const deltaPct = scorecard?.delta_pct ?? null;
-  const deltaStr =
-    compositePct === null
-      ? 'Awaiting Lab'
-      : deltaPct === null
-        ? 'Baseline'
-        : deltaPct >= 0
-          ? `↑ +${deltaPct.toFixed(1)}pt`
-          : `↓ ${deltaPct.toFixed(1)}pt`;
+  const decodeDim = scorecard?.dimensions.decode;
+  const ttftDim = scorecard?.dimensions.ttft;
+  const decodeMeasured = Boolean(decodeDim?.measured && decodeDim.pct !== null);
+  const ttftMeasured = Boolean(ttftDim?.measured);
 
   const labKpi = snapshot?.kpi.lab;
   const labBadge = capabilityBadgeMeta(labKpi?.status ?? 'degraded_offline');
@@ -73,38 +66,32 @@ export function CockpitKpiBar({
         </div>
       </button>
 
-      {/* 2. Benchmark vs Roofline */}
+      {/* 2. Primary Decode & TTFT Roofline (No Single Composite Score) */}
       <button
         type="button"
         className="ck-kpi-card is-clickable"
-        style={{ borderTop: '3px solid #0284c7' }}
+        style={{ borderTop: '3px solid #b91c1c' }}
         onClick={() => onNavigate('benchmark')}
         data-testid="kpi-card-roofline"
       >
         <div className="ck-kpi-top">
-          <span>BENCHMARK vs ROOFLINE</span>
-          <span className="ck-pill ck-pill-amber" style={{ padding: '1px 7px', fontSize: 9.5 }}>
-            {headroomPct !== null ? `${headroomPct.toFixed(1)}% HEADROOM` : 'AWAITING LAB'}
+          <span>ROOFLINE · DECODE &amp; TTFT</span>
+          <span className="ck-pill ck-pill-bench" style={{ padding: '1px 7px', fontSize: 9.5 }}>
+            {ttftMeasured && ttftDim ? `TTFT ${ttftDim.raw_display}` : 'AWAITING LAB'}
           </span>
         </div>
-        <div className="ck-kpi-val" style={{ color: '#0369a1' }}>
-          {compositePct !== null ? `${compositePct.toFixed(1)}%` : '—'}{' '}
-          <span
-            style={{
-              fontSize: 12,
-              fontWeight: 700,
-              color: deltaPct !== null && deltaPct < 0 ? '#dc2626' : '#059669',
-            }}
-          >
-            {deltaStr}
+        <div className="ck-kpi-val" style={{ color: '#991b1b' }}>
+          {decodeMeasured && decodeDim ? decodeDim.raw_display : '—'}{' '}
+          <span style={{ fontSize: 12, fontWeight: 700, color: '#64748b' }}>
+            {decodeMeasured && decodeDim && decodeDim.pct !== null
+              ? `(${(decodeDim.pct / 100).toFixed(2)}× roof)`
+              : 'Awaiting Lab'}
           </span>
         </div>
         <div className="ck-kpi-sub">
-          {scorecard?.measured_dimension_count
-            ? `${scorecard.measured_dimension_count}/5 Spark${repoFactoryPct !== null ? ` + Repo Factory ${repoFactoryPct.toFixed(0)}%` : ''} · Open Live Benchmarking →`
-            : repoFactoryPct !== null
-              ? `Repo Factory ${repoFactoryPct.toFixed(0)}% live · Open Live Benchmarking →`
-              : 'Reuses Lab report.json · Open Live Benchmarking →'}
+          {repoFactoryPct !== null
+            ? `Track B x86 ${repoFactoryPct.toFixed(0)}% DDR5 · Open Dual Log-Log Roofline →`
+            : 'Dual Log-Log Roofline + 4 Gates · Open Live Benchmarking →'}
         </div>
       </button>
 

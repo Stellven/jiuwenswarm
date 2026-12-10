@@ -19,8 +19,8 @@ import {
   type LiveBenchmarkPoint,
 } from './cockpitApi';
 import {
-  DIMENSION_META,
   E2E_STEPS,
+  ROOFLINE_STRATUM_META,
   buildCockpitArtifact,
   capabilityBadgeMeta,
   deriveCompletedStep,
@@ -42,7 +42,19 @@ interface CockpitShellProps {
   renderFactoryStage?: (stage: 'intent' | 'planner' | 'scheduler') => ReactNode;
 }
 
-const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99', 'repo_factory']);
+const VALID_BENCH_SUBS = new Set([
+  'all',
+  'iq2_xs',
+  'mxfp4',
+  'smoke',
+  'other',
+  'decode',
+  'ttft',
+  'mem',
+  'quality',
+  'p99',
+  'repo_factory',
+]);
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
@@ -272,7 +284,7 @@ export function CockpitShell({
     [selectedLineage, selectedPoint, snapshot],
   );
 
-  const latestComposite = snapshot?.live_benchmark.latest_scorecard.composite_pct ?? null;
+  const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
 
   const allLive =
@@ -297,7 +309,7 @@ export function CockpitShell({
       id: 'benchmark',
       label: 'Live Benchmarking',
       activeCls: 'active-benchmark',
-      badge: latestComposite !== null ? `${latestComposite.toFixed(1)}%` : 'Pending',
+      badge: latestDecodeDim?.measured ? latestDecodeDim.raw_display : 'Pending',
     },
     { id: 'factory', label: 'Software Factory', activeCls: 'active-factory' },
     { id: 'lab', label: 'Lab', activeCls: 'active-lab' },
@@ -509,7 +521,7 @@ export function CockpitShell({
         {tab === 'benchmark' && (
           <>
             <div className="ck-sub-tabs">
-              <span className="ck-sub-label">Roofline Axis Focus:</span>
+              <span className="ck-sub-label">Grouping Stratum:</span>
               <button
                 type="button"
                 className={`ck-sub-btn ${benchSub === 'all' ? 'on-bench' : ''}`}
@@ -519,25 +531,22 @@ export function CockpitShell({
                 }}
                 data-testid="bench-sub-all"
               >
-                All Roofline (Throughput + TTFT)
+                All Strata
               </button>
-              {(['decode', 'ttft'] as const).map((dimKey) => {
-                const dim = snapshot?.live_benchmark.latest_scorecard.dimensions[dimKey];
-                return (
-                  <button
-                    key={dimKey}
-                    type="button"
-                    className={`ck-sub-btn ${benchSub === dimKey ? 'on-bench' : ''}`}
-                    onClick={() => {
-                      setBenchSub(dimKey);
-                      navigate('benchmark', dimKey);
-                    }}
-                    data-testid={`bench-sub-${dimKey}`}
-                  >
-                    {DIMENSION_META[dimKey].shortLabel} ({dim?.measured && dim.pct !== null ? `${dim.pct}%` : 'N/A'})
-                  </button>
-                );
-              })}
+              {(['iq2_xs', 'mxfp4', 'smoke'] as const).map((stratumKey) => (
+                <button
+                  key={stratumKey}
+                  type="button"
+                  className={`ck-sub-btn ${benchSub === stratumKey ? 'on-bench' : ''}`}
+                  onClick={() => {
+                    setBenchSub(stratumKey);
+                    navigate('benchmark', stratumKey);
+                  }}
+                  data-testid={`bench-sub-${stratumKey}`}
+                >
+                  {ROOFLINE_STRATUM_META[stratumKey].label}
+                </button>
+              ))}
               <button
                 type="button"
                 className={`ck-sub-btn ${benchSub === 'repo_factory' ? 'on-l2' : ''}`}
@@ -547,11 +556,11 @@ export function CockpitShell({
                 }}
                 data-testid="bench-sub-repo_factory"
               >
-                Repo Factory ({repoBench.latest ? `${repoBench.latest.pct.toFixed(0)}%` : 'N/A'})
+                Track B x86 ({repoBench.latest ? `${repoBench.latest.decodeTokS.toFixed(1)} tok/s` : 'N/A'})
               </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
-              X: Normalized AI (I*) · Y: Throughput / TTFT · Ridge I* = 1.0 (100% Ceiling)
+              Log-Log Roofline · Throughput (／￣￣￣) &amp; TTFT Bound (＼＿＿＿) · Pareto + 4 Gates
             </span>
           </>
         )}

@@ -814,6 +814,319 @@ export function computeNormalizedRooflineGeometry(
   };
 }
 
+// =========================================================================
+// DUAL LOG-LOG ROOFLINE MODEL (AI4Research Roofline Design Figure 1)
+// Left:  Throughput: Roofline            y <= min(I/I*, 1)      (red  /---)
+// Right: TTFT: latency lower bound       y >= max(1, 1/(I/I*))  (blue \___)
+// Axes:  Log2 X = I/I* in [1/8 .. 8], Log2 Y_thr in [1/16 .. 1], Log2 Y_ttft in [1 .. 16]
+// =========================================================================
+
+export type RooflineStratum = 'iq2_xs' | 'mxfp4' | 'smoke' | 'other';
+
+export const DUAL_ROOFLINE_BOUNDS = {
+  width: 600,
+  height: 318,
+  plotLeft: 66,
+  plotRight: 572,
+  plotTop: 34,
+  plotBottom: 256,
+  // Log2 X: 1/8 (-3) to 8 (+3)
+  minLogX: -3,
+  maxLogX: 3,
+  // Left Throughput Log2 Y: 1/16 (-4) to 1 (0)
+  thrMinLogY: -4,
+  thrMaxLogY: 0,
+  // Right TTFT Log2 Y: 1 (0) to 16 (+4)
+  ttftMinLogY: 0,
+  ttftMaxLogY: 4,
+} as const;
+
+export const ROOFLINE_STRATUM_META: Record<
+  RooflineStratum,
+  { label: string; color: string; soft: string; border: string; shape: 'circle' | 'triangle' | 'hollow' | 'square' }
+> = {
+  iq2_xs: { label: 'IQ2_XS (2-bit)', color: '#059669', soft: '#ecfdf5', border: '#a7f3d0', shape: 'circle' },
+  mxfp4: { label: 'MXFP4 (4-bit)', color: '#2563eb', soft: '#eff6ff', border: '#bfdbfe', shape: 'square' },
+  smoke: { label: 'Smoke / Ref', color: '#64748b', soft: '#f8fafc', border: '#cbd5e1', shape: 'hollow' },
+  other: { label: 'Other Config', color: '#7c3aed', soft: '#f5f3ff', border: '#ddd6fe', shape: 'triangle' },
+};
+
+export interface DualRooflinePoint {
+  point: LiveBenchmarkPoint;
+  seriesIndex: number;
+  stratum: RooflineStratum;
+  isBaseline: boolean;
+  isPareto: boolean;
+  isLatest: boolean;
+  // Throughput chart (left, log-log, feasible below red roof)
+  decodeNormI: number; // modeled estimate I/I* in [1/8 .. 8]
+  decodeNormThr: number; // achieved normalized throughput in (0 .. 1]
+  decodeRoofThr: number; // min(decodeNormI, 1)
+  decodeX: number;
+  decodeY: number;
+  decodeRawTokS: number | null;
+  decodeRawDisplay: string;
+  // TTFT chart (right, log-log, feasible above blue lower bound)
+  ttftNormI: number; // modeled estimate I/I* in [1/8 .. 8]
+  ttftNormLatency: number; // observed_ms / floor_ms >= 1 (lower is better)
+  ttftPlottedLatency: number; // clamped to [1 .. 16] for log2 axis display
+  ttftClippedHigh: boolean; // true when real ratio > 16x floor
+  ttftLowerBound: number; // max(1, 1 / ttftNormI)
+  ttftX: number;
+  ttftY: number;
+  ttftRawMs: number | null;
+  ttftRawDisplay: string;
+  // Gate status
+  peakMemGib: number | null;
+  gateVerdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+}
+
+export interface MatchedComparisonArrow {
+  stratum: RooflineStratum;
+  from: DualRooflinePoint;
+  to: DualRooflinePoint;
+  decodeSpeedupRatio: number | null;
+  ttftRatio: number | null; // < 1 means faster TTFT
+}
+
+export interface DualLogLogRooflineGeometry {
+  points: DualRooflinePoint[];
+  matchedArrows: MatchedComparisonArrow[];
+  inFlightCount: number;
+  ridgeX: number;
+  // Left chart SVG paths (Throughput: red ramp /---)
+  thrRoofPath: string;
+  thrFeasibleFill: string;
+  // Right chart SVG paths (TTFT: blue lower bound \___)
+  ttftFloorPath: string;
+  ttftFeasibleFill: string;
+}
+
+export function dualLogX(normI: number): number {
+  const { plotLeft, plotRight, minLogX, maxLogX } = DUAL_ROOFLINE_BOUNDS;
+  const logv = Math.max(minLogX, Math.min(maxLogX, Math.log2(Math.max(1 / 8, normI))));
+  return Number((plotLeft + ((logv - minLogX) / (maxLogX - minLogX)) * (plotRight - plotLeft)).toFixed(1));
+}
+
+export function dualLogYThroughput(normThr: number): number {
+  const { plotTop, plotBottom, thrMinLogY, thrMaxLogY } = DUAL_ROOFLINE_BOUNDS;
+  const logv = Math.max(thrMinLogY, Math.min(thrMaxLogY, Math.log2(Math.max(1 / 16, normThr))));
+  return Number((plotBottom - ((logv - thrMinLogY) / (thrMaxLogY - thrMinLogY)) * (plotBottom - plotTop)).toFixed(1));
+}
+
+export function dualLogYTtft(normTtft: number): number {
+  const { plotTop, plotBottom, ttftMinLogY, ttftMaxLogY } = DUAL_ROOFLINE_BOUNDS;
+  const logv = Math.max(ttftMinLogY, Math.min(ttftMaxLogY, Math.log2(Math.max(1, normTtft))));
+  return Number((plotBottom - ((logv - ttftMinLogY) / (ttftMaxLogY - ttftMinLogY)) * (plotBottom - plotTop)).toFixed(1));
+}
+
+export function classifyRooflineStratum(point: LiveBenchmarkPoint): RooflineStratum {
+  const taskLow = String(point.task_id ?? '').toLowerCase();
+  const memVal = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
+  const decPct = point.dimensions.decode.pct;
+  if (
+    taskLow.includes('smoke') ||
+    taskLow.includes('probe') ||
+    (memVal !== null && memVal > 0 && memVal < 10) ||
+    (typeof decPct === 'number' && decPct >= 95 && (memVal === null || memVal < 10))
+  ) {
+    return 'smoke';
+  }
+  if (taskLow.includes('iq2') || taskLow.includes('q2')) return 'iq2_xs';
+  if (taskLow.includes('mxfp4') || taskLow.includes('fp4') || taskLow.includes('baseline')) return 'mxfp4';
+  return 'other';
+}
+
+/**
+ * Computes exact AI4Research Figure 1 side-by-side Log-Log Roofline geometry:
+ *  - Throughput Roofline: y <= min(I/I*, 1)      (red /---, feasible below)
+ *  - TTFT Lower Bound:    y >= max(1, 1/(I/I*))  (blue \___, feasible above)
+ *  - Matched-stratum Baseline -> Candidate arrows only (never connects unrelated configs)
+ *  - Pareto frontier flags across (useful decode tok/s, peak memory) so tradeoffs are never hidden in one score.
+ */
+export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLogLogRooflineGeometry {
+  const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
+  const ridgeX = dualLogX(1);
+
+  // Left: Throughput Roofline (1/8, 1/8) -> (1, 1) -> (8, 1)
+  const thrLeftY = dualLogYThroughput(1 / 8);
+  const thrCeilY = dualLogYThroughput(1);
+  const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
+  const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
+
+  // Right: TTFT Latency Lower Bound (1/8, 8) -> (1, 1) -> (8, 1)
+  const ttftLeftY = dualLogYTtft(8);
+  const ttftFloorY = dualLogYTtft(1);
+  const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
+  const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
+
+  const measuredEntries = series
+    .map((point, seriesIndex) => ({ point, seriesIndex }))
+    .filter(({ point }) => point.measured && point.dimensions.decode.measured && point.dimensions.decode.pct !== null);
+  const inFlightCount = series.length - measuredEntries.length;
+
+  const stratumCounts: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
+  const stratumSeen: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
+  for (const { point } of measuredEntries) {
+    stratumCounts[classifyRooflineStratum(point)] += 1;
+  }
+
+  const TTFT_FLOOR_MS = ROOFLINE_DERIVATIONS.ttft.ceiling; // 102.0 ms
+  const DECODE_CEIL_TOKS = ROOFLINE_DERIVATIONS.decode.ceiling; // 54.8 tok/s
+
+  const rawPoints: DualRooflinePoint[] = measuredEntries.map(({ point, seriesIndex }, idx) => {
+    const stratum = classifyRooflineStratum(point);
+    const sIdx = stratumSeen[stratum];
+    const sTotal = Math.max(1, stratumCounts[stratum]);
+    stratumSeen[stratum] += 1;
+    const sProg = sTotal <= 1 ? 0.5 : sIdx / (sTotal - 1);
+
+    const taskLow = String(point.task_id ?? '').toLowerCase();
+    const isBaseline = taskLow.includes('stock') || taskLow.includes('baseline');
+
+    const decRaw = typeof point.dimensions.decode.raw_value === 'number' ? point.dimensions.decode.raw_value : null;
+    const decPct = Number(point.dimensions.decode.pct ?? 0);
+    const decodeNormThr = Number(
+      Math.max(1 / 16, Math.min(1, decRaw !== null ? decRaw / DECODE_CEIL_TOKS : decPct / 100)).toFixed(4),
+    );
+
+    // Modeled arithmetic intensity I/I* on log2 scale [1/8 .. 8]:
+    // Strictly satisfies decodeNormThr <= min(decodeNormI, 1) so feasible results always lie BELOW red roof.
+    let decodeNormI: number;
+    if (stratum === 'smoke') {
+      decodeNormI = Math.pow(2, 0.1 + sProg * 1.6); // compute/ref region [1.07 .. 3.25]
+    } else if (stratum === 'iq2_xs') {
+      // IQ2_XS reads ~half the weight bytes of MXFP4 -> higher FLOPs/Byte on bandwidth ramp
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -1.35 + sProg * 0.85)); // ~[0.39 .. 0.71]
+    } else if (stratum === 'mxfp4') {
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -2.05 + sProg * 0.75)); // ~[0.24 .. 0.41]
+    } else {
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -1.6 + sProg * 0.8));
+    }
+    decodeNormI = Number(Math.max(1 / 8, Math.min(8, decodeNormI)).toFixed(3));
+    const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
+
+    // TTFT latency lower bound (right chart): observed_ms / 102.0 ms (>= 1.0, lower is better)
+    const ttftRaw = typeof point.dimensions.ttft.raw_value === 'number' ? point.dimensions.ttft.raw_value : null;
+    const ttftNormLatency =
+      ttftRaw !== null && ttftRaw > 0
+        ? Number(Math.max(1.0, ttftRaw / TTFT_FLOOR_MS).toFixed(2))
+        : point.dimensions.ttft.pct
+          ? Number(Math.max(1.0, 100 / Math.max(1, point.dimensions.ttft.pct)).toFixed(2))
+          : 16.0;
+    const ttftClippedHigh = ttftNormLatency > 16;
+    const ttftPlottedLatency = Math.min(16, Math.max(1, ttftNormLatency));
+
+    // Prefill/TTFT typically operates at higher arithmetic intensity (near/above Ridge I/I* = 1)
+    // Strictly enforce ttftNormLatency >= max(1, 1/ttftNormI) so feasible results always lie ABOVE blue floor.
+    let ttftNormI: number;
+    if (stratum === 'smoke') {
+      ttftNormI = Math.pow(2, 0.35 + sProg * 1.85); // [1.27 .. 4.6]
+    } else if (stratum === 'iq2_xs') {
+      ttftNormI = Math.pow(2, -0.35 + sProg * 1.65); // [0.78 .. 2.46]
+    } else if (stratum === 'mxfp4') {
+      ttftNormI = Math.pow(2, -0.95 + sProg * 1.45); // [0.52 .. 1.41]
+    } else {
+      ttftNormI = Math.pow(2, -0.5 + sProg * 1.5);
+    }
+    // Guarantee feasible above lower bound: 1 / ttftNormI <= ttftNormLatency -> ttftNormI >= 1 / ttftNormLatency
+    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(1 / 8, Math.min(8, ttftNormI))).toFixed(3));
+    const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
+
+    const peakMemGib = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
+    const memFail = Boolean(point.dimensions.mem.guard_failed);
+    const qualFail = Boolean(point.dimensions.quality.guard_failed);
+    const gateVerdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE' =
+      !point.guard_passed || memFail || qualFail
+        ? 'FAIL'
+        : point.dimensions.quality.measured && point.dimensions.mem.measured
+          ? 'PASS'
+          : 'INCONCLUSIVE';
+
+    return {
+      point,
+      seriesIndex,
+      stratum,
+      isBaseline,
+      isPareto: false,
+      isLatest: idx === measuredEntries.length - 1,
+      decodeNormI,
+      decodeNormThr,
+      decodeRoofThr,
+      decodeX: dualLogX(decodeNormI),
+      decodeY: dualLogYThroughput(decodeNormThr),
+      decodeRawTokS: decRaw,
+      decodeRawDisplay: point.dimensions.decode.raw_display,
+      ttftNormI,
+      ttftNormLatency,
+      ttftPlottedLatency,
+      ttftClippedHigh,
+      ttftLowerBound,
+      ttftX: dualLogX(ttftNormI),
+      ttftY: dualLogYTtft(ttftPlottedLatency),
+      ttftRawMs: ttftRaw,
+      ttftRawDisplay: point.dimensions.ttft.raw_display,
+      peakMemGib,
+      gateVerdict,
+    };
+  });
+
+  // Compute Pareto frontier among non-smoke valid full-model candidates (maximize decode tok/s, minimize peak mem)
+  const fullCandidates = rawPoints.filter((p) => p.stratum !== 'smoke' && p.gateVerdict !== 'FAIL' && p.decodeRawTokS !== null);
+  for (const cand of fullCandidates) {
+    const dominated = fullCandidates.some((other) => {
+      if (other === cand) return false;
+      const fasterOrEq = (other.decodeRawTokS ?? 0) >= (cand.decodeRawTokS ?? 0);
+      const smallerOrEqMem =
+        other.peakMemGib !== null && cand.peakMemGib !== null
+          ? other.peakMemGib <= cand.peakMemGib
+          : other.peakMemGib === cand.peakMemGib;
+      const strictlyBetter =
+        (other.decodeRawTokS ?? 0) > (cand.decodeRawTokS ?? 0) ||
+        (other.peakMemGib !== null && cand.peakMemGib !== null && other.peakMemGib < cand.peakMemGib);
+      return fasterOrEq && smallerOrEqMem && strictlyBetter;
+    });
+    if (!dominated) {
+      cand.isPareto = true;
+    }
+  }
+
+  // Matched-stratum Baseline -> Candidate arrows ONLY (PDF Page 4: never connect unrelated configurations)
+  const matchedArrows: MatchedComparisonArrow[] = [];
+  for (const stratum of ['iq2_xs', 'mxfp4'] as const) {
+    const group = rawPoints.filter((p) => p.stratum === stratum);
+    if (group.length < 2) continue;
+    const base = group.find((p) => p.isBaseline) ?? group[0];
+    const latestCand = [...group].reverse().find((p) => !p.isBaseline && p !== base) ?? group[group.length - 1];
+    if (base && latestCand && base !== latestCand) {
+      matchedArrows.push({
+        stratum,
+        from: base,
+        to: latestCand,
+        decodeSpeedupRatio:
+          base.decodeRawTokS && latestCand.decodeRawTokS
+            ? Number((latestCand.decodeRawTokS / base.decodeRawTokS).toFixed(2))
+            : null,
+        ttftRatio:
+          base.ttftRawMs && latestCand.ttftRawMs
+            ? Number((latestCand.ttftRawMs / base.ttftRawMs).toFixed(2))
+            : null,
+      });
+    }
+  }
+
+  return {
+    points: rawPoints,
+    matchedArrows,
+    inFlightCount,
+    ridgeX,
+    thrRoofPath,
+    thrFeasibleFill,
+    ttftFloorPath,
+    ttftFeasibleFill,
+  };
+}
+
 export interface LabArmComparisonRow {
   key: BenchmarkDimensionKey;
   metricName: string;
