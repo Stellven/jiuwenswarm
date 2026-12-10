@@ -90,7 +90,7 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
     child.once('close',async code=>{
       await chain;closed=true;clearTimeout(timer);
       if (error || code!==0 || !result || typeof result.text!=='string' || !Array.isArray(result.calls) ||
-          (!result.calls.length && !(role==='factory_qa' && result.no_dispatch===true && !partial.length)) || result.calls.length>rounds || (partial.length && JSON.stringify(result.calls)!==JSON.stringify(partial)))
+          (!result.calls.length && !(result.no_dispatch===true && !partial.length)) || result.calls.length>rounds || (partial.length && JSON.stringify(result.calls)!==JSON.stringify(partial)))
         return reject(Object.assign(error??Error('Missing complete DeepAgent receipt (exit '+code+', confirmed calls '+partial.length+').'),{confirmedProviderCalls:partial}));
       const usage={input_tokens:0,cached_input_tokens:0,output_tokens:0};
       for(const call of result.calls) {

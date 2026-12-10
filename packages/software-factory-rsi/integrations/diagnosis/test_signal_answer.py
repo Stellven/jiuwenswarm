@@ -1,7 +1,6 @@
 """Offline checks for the single-arm DeepAgent response format."""
 import json
 import unittest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from signal_answer import SignalAnswer, complete_signal
@@ -12,7 +11,7 @@ class SignalFinalTest(unittest.IsolatedAsyncioTestCase):
         self.final = {'finding': 'Release is unknown; /body/results/0 measured 10 tokens/s.',
                       'next_check': 'Ask Lab for a matched baseline.', 'proposed_fix': None}
         self.state = SignalAnswer(4096)
-        self.meter = SimpleNamespace(started=1, calls=[{}], rounds=5)
+        self.meter = dict(started=1, calls=[{}], rounds=5)
 
     async def test_typed_result_survives_sdk_wrap_up(self):
         async def ask(query):
@@ -34,7 +33,7 @@ class SignalFinalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.source, 'answer')
 
     async def test_invalid_fields_never_become_findings_or_create_an_extra_call_after_exhaustion(self):
-        self.meter.rounds = 1
+        self.meter['rounds'] = 1
         for payload in (dict(self.final, proposed_fix='patch'), dict(self.final, extra='publish'),
                         dict(self.final, next_check=' '), {'finding': self.final['finding']}):
             ask = AsyncMock(return_value={'result_type': 'answer', 'output': json.dumps(payload)})

@@ -63,7 +63,7 @@ async def complete_signal(answer, query, ask, meter, debug=None):
                               output_type=type(raw).__name__, raw_excerpt=preview[:1600]))
         if answer.text is None and reply.get('result_type') == 'answer':
             answer.accept_output(raw)
-        if answer.text is not None or meter.started >= meter.rounds or len(meter.calls) != meter.started:
+        if answer.text is not None or meter['started'] >= meter['rounds'] or len(meter['calls']) != meter['started']:
             break
         if attempt or reply.get('result_type') != 'answer' or not isinstance(raw, str) or not raw.strip():
             break

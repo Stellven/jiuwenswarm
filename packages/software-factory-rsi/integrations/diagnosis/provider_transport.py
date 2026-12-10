@@ -1,4 +1,4 @@
-"""Meter actual Factory QA completions across SDK retries and tool rounds."""
+"""Meter actual RSI agent completions across SDK retries and tool rounds."""
 import hmac
 import json
 import secrets
@@ -15,7 +15,7 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
     deadline = time.monotonic() + config['timeout_ms'] / 1000
     client_key = secrets.token_urlsafe(32)
     endpoint = base_url.rstrip('/') + '/chat/completions'
-    ledger = {'started': 0, 'calls': []}
+    ledger = {'started': 0, 'calls': [], 'rounds': config['rounds']}
     request_ids = set()
 
     class Handler(BaseHTTPRequestHandler):
@@ -39,7 +39,7 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
         def do_POST(self):
             if self.path != '/v1/chat/completions' or not hmac.compare_digest(
                     self.headers.get('Authorization', ''), 'Bearer ' + client_key):
-                return self.reject(403, 'Unknown QA route')
+                return self.reject(403, 'Unknown model route')
             try:
                 size = int(self.headers.get('Content-Length', 0))
                 if not 0 < size <= config['context_limit']:
@@ -48,7 +48,7 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
                 if payload['model'] != model or payload.get('stream'):
                     raise ValueError()
             except (KeyError, TypeError, ValueError):
-                return self.reject(400, 'Expected a bounded non-streaming QA request')
+                return self.reject(400, 'Expected a bounded non-streaming model request')
             calls = ledger['calls']
             spent = sum(r['input_tokens'] + r['output_tokens'] for r in calls)
             # A routed model can add its own instructions beyond the local request body.
@@ -56,7 +56,20 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
             remaining = deadline - time.monotonic()
             if (ledger['started'] != len(calls) or len(calls) >= config['rounds'] or remaining < 1
                     or spent + estimated_input + 2048 > config['token_limit'] or not authorized()):
-                return self.reject(403, 'QA allowance exhausted or awaiting receipt')
+                return self.reject(403, 'Model allowance exhausted or awaiting receipt')
+            # Leave the agent an opportunity to return an answer when another research round
+            # would consume the grant. The agent still supplies every substantive field.
+            if calls and (len(calls) + 1 == config['rounds']
+                          or spent + 2 * (estimated_input + 2048) > config['token_limit']):
+                final_tools = [t for t in payload.get('tools', [])
+                               if t.get('function', {}).get('name') == 'submit_signal_diagnosis']
+                if final_tools:
+                    payload['tools'] = final_tools
+                    payload['tool_choice'] = {'type': 'function', 'function': {'name': 'submit_signal_diagnosis'}}
+                else:
+                    payload.pop('tools', None)
+                    payload.pop('tool_choice', None)
+                payload['messages'].append({'role': 'system', 'content': 'Conclude this investigation now using the evidence already read. Return the requested final answer and identify any remaining uncertainty.'})
             ledger['started'] += 1
             try:
                 response = requests.post(endpoint, headers={'Authorization': 'Bearer ' + api_key},
@@ -75,7 +88,7 @@ def metered_provider(base_url, api_key, model, config, authorized, confirmed):
                 calls.append(receipt)
                 confirmed(len(calls), receipt)
             except (requests.RequestException, ValueError, KeyError, TypeError):
-                return self.reject(502, 'Upstream QA usage receipt unconfirmed')
+                return self.reject(502, 'Upstream model usage receipt unconfirmed')
             self.reply(200, data)
 
     with HTTPServer(('127.0.0.1', 0), Handler) as server:

@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import requests
 
-from qa_transport import metered_provider
+from provider_transport import metered_provider
 
 
 class ReceiptTest(unittest.TestCase):

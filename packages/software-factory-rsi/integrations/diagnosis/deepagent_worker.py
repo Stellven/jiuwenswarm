@@ -13,44 +13,13 @@ os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
-from openjiuwen.harness.rails.base import DeepAgentRail
+from provider_transport import metered_provider
 from jiuwenswarm.factory.agent_runtime import model_api_settings
 from jiuwenswarm.factory.deep_agent_runtime import build_factory_deep_agent
 
 
 def send(value):
     print(json.dumps(value, allow_nan=False), file=wire, flush=True)
-
-
-class Usage(DeepAgentRail):
-    def __init__(self, config):
-        super().__init__()
-        self.calls = []
-        self.started = 0
-        self.limit = config['token_limit']
-        self.context_limit = config['context_limit']
-        self.rounds = config['rounds']
-
-    async def before_model_call(self, ctx):
-        if len(self.calls) != self.started:
-            raise RuntimeError('Unreconciled previous model call')
-        messages = getattr(ctx.inputs, 'messages', [])
-        size = len(json.dumps(messages, default=str, ensure_ascii=False).encode())
-        spent = sum(c['input_tokens'] + c['output_tokens'] for c in self.calls)
-        send(dict(type='budget'))
-        if not json.loads(sys.stdin.readline()).get('authorized'):
-            raise RuntimeError('Diagnosis grant is no longer active')
-        if self.started >= self.rounds or size > self.context_limit or spent + size + 2048 > self.limit:
-            raise RuntimeError('Diagnosis allowance reached')
-        self.started += 1
-
-    async def after_model_call(self, ctx):
-        meta = getattr(getattr(ctx.inputs, 'response', None), 'usage_metadata', None)
-        if not meta or not meta.input_tokens:
-            raise RuntimeError('Missing provider usage')
-        self.calls.append(dict(input_tokens=meta.input_tokens, output_tokens=meta.output_tokens,
-                               cached_input_tokens=getattr(meta, 'cache_read_tokens', None) or 0))
-        send(dict(type='provider_usage',index=len(self.calls),usage=self.calls[-1]))
 
 
 def read_tool(name, description):
@@ -96,20 +65,6 @@ async def main(config):
         instruction = policy('factory-qa')
     else:
         raise ValueError('Unknown RSI agent role')
-    if config['role'] == 'factory_qa':
-        from qa_transport import metered_provider
-        def authorized():
-            send(dict(type='budget'))
-            return json.loads(sys.stdin.readline()).get('authorized') is True
-        def confirmed(index, receipt):
-            send(dict(type='provider_usage', index=index, usage=receipt))
-        with metered_provider(url, key, model, config, authorized, confirmed) as (local_key, local_url, ledger):
-            text = await invoke(config, role, tools, instruction, local_key, local_url, model)
-        if ledger['started'] != len(ledger['calls']):
-            raise RuntimeError('Incomplete Factory QA provider receipts')
-        send(dict(type='result', text=text, calls=ledger['calls'], no_dispatch=ledger['started']==0))
-        return
-    meter = Usage(config)
     signal = SignalAnswer(config['output_limit']) if config.get('signal_diagnosis') else None
     debug = [] if config.get('capture_final') else None
     if signal:
@@ -118,10 +73,18 @@ async def main(config):
             input_params=SCHEMA), signal.submit)
         tools.append(final_tool)
         instruction += '\n' + INSTRUCTION
-    text = await invoke(config, role, tools, instruction, key, url, model, meter, signal, debug)
-    if not meter.calls or len(meter.calls) != meter.started:
-        raise RuntimeError('Incomplete provider receipts')
-    result = dict(type='result', text=text if len(text.encode()) <= config['output_limit'] else '', calls=meter.calls)
+    def authorized():
+        send(dict(type='budget'))
+        return json.loads(sys.stdin.readline()).get('authorized') is True
+
+    def confirmed(index, receipt):
+        send(dict(type='provider_usage', index=index, usage=receipt))
+
+    with metered_provider(url, key, model, config, authorized, confirmed) as (local_key, local_url, ledger):
+        text = await invoke(config, role, tools, instruction, local_key, local_url, model, ledger, signal, debug)
+    if ledger['started'] != len(ledger['calls']):
+        raise RuntimeError('Incomplete upstream usage receipts')
+    result = dict(type='result', text=text, calls=ledger['calls'], no_dispatch=ledger['started']==0)
     if debug is not None:
         result['final_answer'] = dict(source=signal.source if signal else 'answer', attempts=debug)
     send(result)
@@ -131,8 +94,6 @@ async def invoke(config, role, tools, instruction, key, url, model, meter=None, 
     agent, _ = build_factory_deep_agent(role=role, api_key=key, base_url=url, model_name=model,
         tools=tools, system_prompt=instruction, max_iterations=config['rounds'], soft_budget=config['rounds'],
         max_retries=0, use_shared_http_client=False)
-    if meter is not None:
-        agent.add_rail(meter)
     if signal:
         async def ask(query):
             return await agent.invoke(dict(query=query, conversation_id=config['case_id']))
