@@ -38,3 +38,9 @@ User authorizes a regular E2E using a real Scheduler handoff, existing small-sam
 benchmarks plus SOL, separately captured profiling, and automatic Discord delivery.
 SOL-001 owns AC-006/007 and the existing Factory interfaces; production deployment
 and merging M2 remain excluded. Previous SOL-only evidence does not satisfy these ACs.
+
+## Revision 4 integration
+SOL-001 owns AC-008/009: latest M2 (#193/#201) compatibility, durable forwarded
+admission, aggregate report wording and local Linux HTTP recovery verification.
+Production services, real Discord messages, GPU reruns and relaxed thresholds
+are excluded from this integration revision. See SOL-001/tasks.md for PR preparation.

@@ -72,7 +72,7 @@ contracts without these optional fields preserve their defaults.
 User authorized committing the frozen candidate, synchronizing latest M2,
 repairing P0 forwarded admission and P2 aggregate report wording, adding P1
 compiled-package compatibility and local Linux HTTP verification, and pushing
-the branch for PR preparation. Integrated base: `2c2028f5` (includes #193/#201).
+the branch for PR preparation. Integrated base: `5f0be5e1` (includes #193/#201).
 Preserve exact request/package/node authority, destination-bound durable intents,
 recovery and deduplication. Only authenticated forwarded custody grants notification
 authority; skipped admission remains visible and retryable. No global legacy bypass.
