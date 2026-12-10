@@ -52,6 +52,12 @@ def call(operation, **values):
 
 def handle(packet, workspace, queue, jobq):
     operation = packet['operation']
+    if operation == 'builder_cross_toolchain':
+        from .native_cpu_engine import cross_inputs
+
+        if set(packet) != {'operation'}:
+            raise ValueError('The builder cross toolchain is selected by the host')
+        return dict(args=[operation], returncode=0, stdout=json.dumps(cross_inputs()), stderr='')
     if operation in {'construction_prepare','construction_resolve','construction_report'}:
         from .store import Store
         from .loop import FactoryLoop

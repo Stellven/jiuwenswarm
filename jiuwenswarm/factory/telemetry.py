@@ -288,7 +288,7 @@ def record(home, table, value, *, store=None):
         elif table == 'observations':
             obs_kind = value.get('kind')
             values = value.get('values') if isinstance(value.get('values'), dict) else {}
-            if obs_kind == 'lab_request' and store is not None:
+            if obs_kind in {'lab_request', 'lab_compiled_custody'} and store is not None:
                 if not isinstance(values.get('delivery'), dict) or values['delivery'].get('custody') is not True:
                     return
                 from .taskgraph import plan_get

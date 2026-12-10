@@ -781,13 +781,23 @@ def _contract_repin(host, task, key, graph, attempts):
         if (from_contract(candidate) or {}).get('staged_release') != staged:
             raise ValueError('A staged revision must preserve its factory, runtime and release connections')
         runtime = staged['runtime_stage'].split('.')[0]
-        delivery = next(n['node_id'] for n in old_nodes['nodes'] if n['kind'] == 'deliver')
+        by_id = {n['node_id']: n for n in old_nodes['nodes']}
+        ancestors = set()
+        stack = list((by_id.get(runtime) or {}).get('predecessors', []))
+        while stack:
+            nid = stack.pop()
+            if nid in ancestors:
+                continue
+            ancestors.add(nid)
+            stack.extend((by_id.get(nid) or {}).get('predecessors', []))
+        delivers = [n['node_id'] for n in old_nodes['nodes'] if n['kind'] == 'deliver']
+        branch_delivers = {nid for nid in delivers if nid in ancestors} or set(delivers)
         runtime_nodes = {n['node_id'] for n in graph['nodes'] if n.get('node_contract') == runtime}
         policy = candidate['extensions'].get(_runtime_checker_extension(candidate), {}).get('runtime_checker') or {}
         if policy.get('mode') == 'post-load':
             post_load = _post_load_repin(host, task, graph, attempts, previous, candidate, staged, policy)
         else:
-            if any(n['state'] == 'done' and n.get('node_contract') == delivery for n in graph['nodes']):
+            if any(n['state'] == 'done' and n.get('node_contract') in branch_delivers for n in graph['nodes']):
                 raise ValueError('Reopen the delivery node before repinning a staged contract')
             if any(attempt['kind'] in {'lab', 'model_run'} or attempt['request'].get('node_id') in runtime_nodes
                    for attempt in attempts):

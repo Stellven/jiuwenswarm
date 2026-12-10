@@ -44,7 +44,7 @@ _PRIORITY_FIELDS = (
     'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
     'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
     'request_id', 'package_id', 'attempt_id', 'call', 'key', 'release', 'capability',
-    'error', 'reason', 'objective', 'preliminary', 'draft_final', 'outputs', 'brief',
+    'result', 'error', 'reason', 'objective', 'preliminary', 'draft_final', 'outputs', 'brief',
     'assessment', 'findings', 'failures', 'problems', 'summary', 'missing', 'inputs',
     'actor_kits', 'eligible_ccs', 'criteria', 'node',
 )

@@ -474,6 +474,30 @@
       "old_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
       "new_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c",
       "initial_canonical_release": "f5917680d3c4cc907ea88ed4f3c72b4138c24492105e1ebb4c5df53cc5faab8c"
+    },
+    {
+      "path": "between_kernel_fuser/cc.yaml",
+      "old_release": "aa75c5265fe122d2b68b2b629009efd6c11f1c8315b8fc2d7477be374a377fed",
+      "new_release": "aa75c5265fe122d2b68b2b629009efd6c11f1c8315b8fc2d7477be374a377fed",
+      "initial_canonical_release": "aa75c5265fe122d2b68b2b629009efd6c11f1c8315b8fc2d7477be374a377fed"
+    },
+    {
+      "path": "cuda_graph_pipeline/cc.yaml",
+      "old_release": "430c0d4925a9baf6d5165445c75164b48090ce0b426ed8eb8d9b4c23a9cef1f0",
+      "new_release": "430c0d4925a9baf6d5165445c75164b48090ce0b426ed8eb8d9b4c23a9cef1f0",
+      "initial_canonical_release": "430c0d4925a9baf6d5165445c75164b48090ce0b426ed8eb8d9b4c23a9cef1f0"
+    },
+    {
+      "path": "profile_critical_path/cc.yaml",
+      "old_release": "3320d02fafc66879fd4671a3634144eb4f468bc9e8f9b9e10f36481849607ec4",
+      "new_release": "3320d02fafc66879fd4671a3634144eb4f468bc9e8f9b9e10f36481849607ec4",
+      "initial_canonical_release": "3320d02fafc66879fd4671a3634144eb4f468bc9e8f9b9e10f36481849607ec4"
+    },
+    {
+      "path": "speculative_verify/cc.yaml",
+      "old_release": "823ec6e4639fcfd41fee8a1fbd7c714157efe304114a2caf68ec2ac791e749a4",
+      "new_release": "823ec6e4639fcfd41fee8a1fbd7c714157efe304114a2caf68ec2ac791e749a4",
+      "initial_canonical_release": "823ec6e4639fcfd41fee8a1fbd7c714157efe304114a2caf68ec2ac791e749a4"
     }
   ],
   "new_packages": [

@@ -125,8 +125,11 @@ GATE_DECLARATION = (
 )
 
 
-def default_off(hunks, env_gate):
+def gate_matches(hunks, env_gate, policy):
     pattern = GATE_DECLARATION.replace("{gate}", re.escape(env_gate))
+    if policy == "default_on":
+        pattern = (pattern.replace(r"!=[ \t]*nullptr[ \t]*&&", r"==[ \t]*nullptr[ \t]*\|\|")
+                   .replace(r'"1"[ \t]*\)[ \t]*==', r'"0"[ \t]*\)[ \t]*!='))
     return any(re.search(pattern, hunk, re.MULTILINE) for hunk in hunks)
 
 
@@ -203,7 +206,7 @@ def missing_include(stderr):
 def syntax_check(scratch, checkout, paths, record):
     units = [name for name in paths if Path(name).suffix in SYNTAX_SUFFIXES]
     if not units:
-        record("new_files_syntax", "skipped", "No new C++ units or headers")
+        record("new_files_syntax", "info", "Not applicable: no new C++ units or headers")
         return
     compiler = shutil.which("g++")
     if compiler is None:
@@ -262,6 +265,9 @@ def verify(inputs):
         env_gate = inputs.get("env_gate", ENV_GATE)
         if env_gate != ENV_GATE:
             raise ValueError(f"env_gate must be {ENV_GATE}")
+        policy = inputs.get("activation_policy", "default_off")
+        if policy not in ("default_off", "default_on"):
+            raise ValueError("activation_policy must be default_off or default_on")
         requested = inputs.get("markers", [])
         if not isinstance(requested, list) or any(not isinstance(item, str) or not item for item in requested):
             raise ValueError("markers must be a list of nonempty strings")
@@ -298,9 +304,10 @@ def verify(inputs):
         record("git_apply_check", "fail", str(exc))
 
     hunks = list(added_hunks(patch))
-    has_gate = default_off(hunks, env_gate)
-    record("env_gate_default_off", "pass" if has_gate else "fail", env_gate)
-    record("gate_read_cached", *gate_reads(hunks, env_gate)) if has_gate else None
+    has_gate = gate_matches(hunks, env_gate, policy)
+    record(f"env_gate_{policy}", "pass" if has_gate else "fail", env_gate)
+    if has_gate:
+        record("gate_read_cached", *gate_reads(hunks, env_gate))
     missing = [marker for marker in markers if not added_marker(hunks, marker)]
     record("activation_markers", "fail" if missing else "pass", missing or list(markers))
     absent_fields = missing_stats_fields(hunks)
@@ -311,9 +318,10 @@ def verify(inputs):
             with tempfile.TemporaryDirectory(prefix="quantized_matmul_kernel-") as temp:
                 scratch = Path(temp)
                 new_paths = materialize(scratch, checkout, paths, patch, from_head=not patch_path)
-                record("gate_unset_silence", *gate_silence(
-                    patch, lambda path: read_source(scratch, path), env_gate, MARKER_PREFIX
-                ))
+                if policy == "default_off":
+                    record("gate_unset_silence", *gate_silence(
+                        patch, lambda path: read_source(scratch, path), env_gate, MARKER_PREFIX
+                    ))
                 inspect_patch(scratch, checkout, patch, new_paths, record)
                 syntax_check(scratch, checkout, new_paths, record)
         except (OSError, ValueError) as exc:

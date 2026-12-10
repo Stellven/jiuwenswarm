@@ -1,0 +1,20 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "993fbe639325543b06a68dc6d4770ae68ead634f5624e546acbac8aa7d232955",
+      "from_commit": "cc24eada9c0aa99441e9b380c4d709a1738cebfc",
+      "to_version": "1.0.6",
+      "to_release": "a61b11f7cacd5cc96190b854ae1e6039b7965ff685be12ff9f5de942df221213",
+      "changed_files": [
+        "cc.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Mark new-file syntax as inapplicable for candidate patches that edit existing source."
+    }
+  ]
+}

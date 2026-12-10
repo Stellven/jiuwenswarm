@@ -1812,10 +1812,6 @@ def validate_lab_package_v2(package: dict) -> dict:
     contract_sha = _check_sha256(contract.get("sha256"), "contract.sha256")
     contract_doc = contract.get("document")
     if isinstance(contract_doc, dict):
-        if contract_doc.get("contract_id") and contract_doc["contract_id"] != contract["id"]:
-            raise ValueError(
-                f"contract.id ({contract['id']!r}) differs from contract.document.contract_id ({contract_doc['contract_id']!r})"
-            )
         candidates = (
             canonical(contract_doc),
             json.dumps(contract_doc, indent=2),
@@ -1841,8 +1837,13 @@ def validate_lab_package_v2(package: dict) -> dict:
             raise ValueError(
                 f"contract.sha256 ({contract_sha[:16]}) does not match contract.document"
             )
-    else:
-        raise ValueError("contract.document must be a contract object or canonical string")
+        contract_doc = json.loads(contract_doc)
+    if not isinstance(contract_doc, dict):
+        raise ValueError("contract.document must be a contract object or encoded JSON object")
+    if contract_doc.get("contract_id") and contract_doc["contract_id"] != contract["id"]:
+        raise ValueError(
+            f"contract.id ({contract['id']!r}) differs from contract.document.contract_id ({contract_doc['contract_id']!r})"
+        )
 
     ce = package.get("compiled_engine")
     if not isinstance(ce, dict):
@@ -1929,7 +1930,7 @@ def validate_lab_package_v2(package: dict) -> dict:
         "package_id": pkg_id,
         "engine_id": engine_id,
         "origin": dict(origin),
-        "contract": dict(contract),
+        "contract": dict(contract, document=contract_doc),
         "compiled_engine": {
             "archive": {"sha256": ce["archive"]["sha256"], "size": int(ce["archive"]["size"])},
             "builder_receipt": {"sha256": ce["builder_receipt"]["sha256"], "size": int(ce["builder_receipt"]["size"])},

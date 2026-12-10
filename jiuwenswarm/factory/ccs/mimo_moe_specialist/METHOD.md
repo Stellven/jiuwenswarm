@@ -21,3 +21,9 @@ Use this specialist capsule when optimizing MiMo-V2.6-Flash MOPD decode performa
 ## Mandatory Opt-In Gate & Activation Marker
 - Guard all candidate changes behind LLAMA_MIMO_MOE_OPT=1 (default-off parity when unset).
 - Emit an explicit LLAMA_LOG_INFO("mimo_moe_specialist: active ...") startup/first-call marker visible at -lv 3 so Lab benchmarks can verify the new path actually executed.
+
+## Speculative Decode and Host-Free Pipeline Guidance (DGX Spark GB10)
+
+- Explore batched speculative verification to amortize expert weight reads across tokens.
+- Avoid per-token CPU/GPU synchronization so CUDA Graph replay can cover drafting, verification, and sampling.
+- Compare time to first token and decode latency against matched stock runs to detect trade-offs.

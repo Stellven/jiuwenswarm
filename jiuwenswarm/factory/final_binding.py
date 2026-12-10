@@ -250,6 +250,63 @@ def _releases(store, ccs, ccs_roots=None, pins=None):
     return out
 
 
+_RUN_IDENTITY_KEYS = frozenset({'task_id', 'node_id', 'generation', 'reopen', 'checks_after', 'record_id'})
+
+
+def _strip_run_identity(value):
+    if isinstance(value, dict):
+        return {k: _strip_run_identity(v) for k, v in value.items() if k not in _RUN_IDENTITY_KEYS}
+    if isinstance(value, list):
+        return [_strip_run_identity(item) for item in value]
+    return value
+
+
+def _output_digest_only(value):
+    if isinstance(value, dict):
+        if 'entries' in value:
+            return dict(
+                digests=[entry.get('digest') for entry in value['entries']],
+                stage_reached=value.get('stage_reached'),
+            )
+        return value.get('digest')
+    return value
+
+
+def _compat_digest(*, node, found, dependencies, inputs, source, contract_sha256, releases):
+    final = found.get('final') if isinstance(found, dict) else None
+    if isinstance(final, dict):
+        final_content_digest = _sha(_strip_run_identity(final))
+    elif isinstance(node.get('check'), dict):
+        final_content_digest = _sha(_strip_run_identity(node['check']))
+    else:
+        final_content_digest = found.get('digest') if isinstance(found, dict) else None
+    dep_digests = sorted(
+        (
+            dict(
+                node_contract=dep.get('node_contract'),
+                outputs={k: _output_digest_only(v) for k, v in sorted((dep.get('outputs') or {}).items())},
+            )
+            for dep in (dependencies or [])
+        ),
+        key=lambda item: (item['node_contract'] or '', json.dumps(item['outputs'], sort_keys=True)),
+    )
+    input_digests = {
+        name: dict(source=val.get('source'), digest=_output_digest_only(val))
+        for name, val in sorted((inputs or {}).items())
+        if isinstance(val, dict)
+    }
+    payload = dict(
+        operation=dict(kind=node.get('kind'), node_contract=node.get('node_contract')),
+        final_content_digest=final_content_digest,
+        dependency_output_digests=dep_digests,
+        input_digests=input_digests,
+        source_digest=source.get('digest') if isinstance(source, dict) else None,
+        contract_sha256=contract_sha256,
+        cc_releases={cc: pin.get('release') for cc, pin in sorted((releases or {}).items()) if isinstance(pin, dict)},
+    )
+    return _sha(payload)
+
+
 def output_digest(check):
     """The identity of an accepted output: what its passing check pinned (diff, head, records, host findings)."""
     if 'node_verdict' in check:
@@ -331,6 +388,10 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     if found.get('legacy') and 'ccs' in (found.get('final') or {}):
         binding['as_written'] = found['final']
     binding['digest'] = _sha(binding)
+    binding['compat_digest'] = _compat_digest(
+        node=node, found=found, dependencies=dependencies, inputs=inputs,
+        source=binding['source'], contract_sha256=binding['contract_sha256'], releases=releases,
+    )
     return binding
 
 

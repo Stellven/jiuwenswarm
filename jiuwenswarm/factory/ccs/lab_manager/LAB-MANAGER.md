@@ -13,6 +13,29 @@ Until a lab agent is set up, requests the factory's own lab queue can run (forma
 5. **Ask**: `ask` at any time, also after the report. Put what you want under `wants` (`files`, `metrics`, `tests`) when it is data the report may hold; a lab can answer those at once. Read the answer with `reply`.
 6. **Report**: `report` checks the report against the package and records it as `lab_report` evidence. Cite that evidence id in decisions. A report that fails the check is recorded with `valid: false` and its problems; do not use its numbers.
 
+## Compiled-engine delivery
+
+Builder archives always use `factory.lab-package/2`. Use `compose` with the delivery
+`node_id` and a pinned Lab task containing `lab_task_id`, `purpose`, `lab_profile`, `assembly_recipe`
+(ref and SHA-256), `model` (pack manifest SHA-256 and size, optional authorized source
+reference), one `arm` (ID, args, env and optional role), and ordered `tests` (ID,
+profiled, workload and benchmark ref/digest, repeats). Supply any task-specific fields
+in `extensions`. When the contract pins assembly recipe, model or ordered tests
+under `extensions["factory.compiled-lab-task"]`, use those exact values.
+A delivery with one compiled predecessor can infer the build attempt. Use
+`compiled_engine: {build_attempt_id: "<attempt>"}` to select one build explicitly.
+A Lab task with one archive subject and one arm uses the contract's compiled evaluation pins.
+If Factory hosts the pack bytes, pass the release digest from the
+`release` operation that sealed the pinned manifest and its contents.
+
+Send one package per engine and use the same package and key when retrying. The archive
+digest identifies the engine. Lab Manager acknowledges v2 custody before provisioning
+and verifies the pinned archive, build receipt and model pack. Its custody
+acknowledgement and the transfer state are returned separately. Compare roles across
+requests sharing the same Lab task ID. Compiled delivery can close a custody node
+once the receiver acknowledges the request and missing blobs are transferred.
+Report-bound compiled delivery requires receiver support for v2 report correlation.
+
 ## Lab task
 
 For a Builder result with a retained OCI image, pass `engine: {build_attempt_id: "<attempt>"}` to `release` from the delivery node. Use the build cited by a completed predecessor's accepted image output. The build receipt supplies the OCI image and executable identity. Add the pinned weights in `pack_files` and the per-arm settings in `launch`. Use `container_image` subjects that cite the same `build_attempt_id` and the receipt's image ID. Pass the resulting release digest to `compose` with the delivery node ID.

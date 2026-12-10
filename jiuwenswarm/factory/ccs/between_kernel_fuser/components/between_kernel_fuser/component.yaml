@@ -1,0 +1,19 @@
+schema: factory.component/1
+id: between_kernel_fuser
+cc: backend.build_between_kernel_fuser
+supported:
+  host:
+    name: dgx-spark-gb10
+    arch: aarch64
+    cuda_arch: sm_121
+    memory_gb: 128
+    bandwidth_gbs: 273
+configuration:
+  env_gate: LLAMA_KERNEL_FUSE
+  activation_marker: "between_kernel_fuser: active"
+  target_packs:
+    - uniform-iq2-xs
+    - selective-iq3-xxs-down
+    - q2k-gateup-iq2xs-down
+    - selective-mxfp4-gateup
+    - selective-mxfp4-down

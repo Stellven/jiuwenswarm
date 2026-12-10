@@ -360,6 +360,7 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
 
     result = asyncio.run(Controller(store=store, facade=actor).run(task_id))
     request_id, = calls
+    assert manager.mailbox.package(request_id)['schema'] == 'factory.lab-package/1'
     assert result['outcome'] == 'delivered' and plan_get(store, task_id)['nodes'][0]['state'] == 'done'
     events = telemetry.read_events(store.home, task_id)
     custody, = (event for event in events if event['event'] == 'lab.custody')
@@ -545,13 +546,12 @@ def test_the_checkout_must_still_hold_the_reviewed_work(pipeline):
     assert not result['passed'] and 'candidate changed during review' in result['reason']
 
 
-def test_a_diff_needs_a_real_check():
+def test_a_diff_allows_deterministic_host_check_without_review():
     from jiuwenswarm.factory.node_check import validate_spec
     document = tiny_nodes()
     document['nodes'][0]['verifier']['review'] = False
-    assert any('diff requires node verifier review' in p for p in node_contract.problems(document))
-    with pytest.raises(ValueError, match='diff requires node verifier review'):
-        validate_spec(node_contract.check_spec(document['nodes'][0]))
+    assert node_contract.problems(document) == []
+    assert validate_spec(node_contract.check_spec(document['nodes'][0])) is not None
 
 
 def test_advisory_is_refused_in_format_two():
@@ -747,3 +747,48 @@ def test_report_required_delivery_closes_on_current_request(store, contract_caps
     node, = plan_get(store, task_id)['nodes']
     assert not verify(newest, new_report['evidence_id'])['passed']
     assert pending_reports(store, task_id, [node]) == set()
+
+
+def test_custody_admission_rejects_added_semantic_review_and_extra_ccs():
+    from jiuwenswarm.factory.node_contract import retained_checks
+
+    prelim = {
+        'stage': 'preliminary',
+        'verifier': {'review': False},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+        'slots': [],
+    }
+    # Flipping review False -> True on a custody/exploratory node is rejected
+    flipped = {
+        'stage': 'final',
+        'verifier': {'review': True},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+    }
+    probs_flip = retained_checks(prelim, flipped, 'integrate_a', enforce_no_extra_review=True)
+    assert any('must keep verifier.review false' in p for p in probs_flip)
+
+    # Adding an extra unrequested CC on a custody/exploratory node is rejected
+    extra_cc = {
+        'stage': 'final',
+        'verifier': {'review': False},
+        'ccs': [
+            {'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}},
+            {'cc': 'factory.source_workbench', 'outputs': ['patch_a'], 'checker': {'tools': []}},
+        ],
+    }
+    probs_extra = retained_checks(prelim, extra_cc, 'integrate_a', enforce_no_extra_review=True)
+    assert any('cannot add extra CCs' in p for p in probs_extra)
+
+    # Preserving review=False and original CCs passes cleanly
+    clean = {
+        'stage': 'final',
+        'verifier': {'review': False},
+        'ccs': [{'cc': 'mimo.moe_specialist', 'outputs': ['patch_a'], 'checker': {'tools': []}}],
+    }
+    assert retained_checks(prelim, clean, 'integrate_a', enforce_no_extra_review=True) == []
+
+    # Mandatory review=True still cannot be turned off
+    mandatory = dict(prelim, verifier={'review': True})
+    weakened = dict(clean, verifier={'review': False})
+    probs_weak = retained_checks(mandatory, weakened, 'integrate_a', enforce_no_extra_review=True)
+    assert any('must stay on' in p for p in probs_weak)

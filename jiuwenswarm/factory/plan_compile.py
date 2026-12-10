@@ -1872,3 +1872,76 @@ def compile_to_tla(ir, selection, task_input, *, max_parallel=None, attempts=Non
         document, task_input, plan, max_parallel=max_parallel, attempts=attempts,
     )
     return graph_tla, document, plan, derivation
+
+
+def expand_multi_deliver_ir(ir: dict, delivery_count: int = 4, *, branch_labels: list[str] | None = None) -> dict:
+    """Fan out a single-delivery Plan IR into `delivery_count` independent parallel branches.
+
+    Preserves shared upstream read-only steps (e.g. `inspect`), duplicates the mutable
+    `integrate`/`tune`/`deliver` tail into disjoint branches `*_v1 .. *_vN` so
+    `compile_plan` produces `N` independent `deliver` sinks with `hands_to='lab_manager'`.
+    """
+    import copy
+
+    count = max(int(delivery_count), 1)
+    if count == 1 or not isinstance(ir, dict):
+        return copy.deepcopy(ir)
+    steps = list(ir.get('steps') or ())
+    deliver_steps = [s for s in steps if s.get('kind') == 'deliver']
+    if len(deliver_steps) != 1:
+        return copy.deepcopy(ir)
+
+    deliv = deliver_steps[0]
+    deliv_id = deliv['id']
+    # Partition into shared prefix (e.g. inspect/investigate) vs. per-branch mutable + deliver steps
+    branch_kinds = {'integrate', 'tune', 'build', 'deliver'}
+    shared = [s for s in steps if s.get('kind') not in branch_kinds]
+    per_branch = [s for s in steps if s.get('kind') in branch_kinds]
+    branch_ids = {s['id'] for s in per_branch}
+    labels = list(branch_labels or [f'v{i}' for i in range(1, count + 1)])
+
+    new_steps = [copy.deepcopy(s) for s in shared]
+    for idx in range(count):
+        tag = labels[idx] if idx < len(labels) else f'v{idx + 1}'
+        id_map = {old_id: f'{old_id}_{tag}' for old_id in branch_ids}
+        for s in per_branch:
+            cloned = copy.deepcopy(s)
+            cloned['id'] = id_map[s['id']]
+            cloned['depends_on'] = [id_map.get(dep, dep) for dep in (s.get('depends_on') or ())]
+            if cloned.get('objective'):
+                cloned['objective'] = f"[{tag}] {cloned['objective']}"[:300]
+            new_steps.append(cloned)
+
+    out = copy.deepcopy(ir)
+    out['steps'] = new_steps
+    for map_key in ('criteria', 'limits'):
+        mapping = out.get(map_key)
+        if isinstance(mapping, dict):
+            remapped = {}
+            for k, v in mapping.items():
+                if k in branch_ids:
+                    for idx in range(count):
+                        tag = labels[idx] if idx < len(labels) else f'v{idx + 1}'
+                        remapped[f'{k}_{tag}'] = copy.deepcopy(v)
+                else:
+                    remapped[k] = copy.deepcopy(v)
+            out[map_key] = remapped
+    return out
+
+
+def requested_delivery_count(task_input: dict | None) -> int:
+    """Return requested delivery cardinality from top-level `delivery` (#115) or `basis.delivery_count`."""
+    if not isinstance(task_input, dict):
+        return 1
+    delivery = task_input.get('delivery')
+    if isinstance(delivery, dict):
+        for key in ('max_deliveries', 'min_deliveries'):
+            val = delivery.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return val
+    basis = task_input.get('basis')
+    if isinstance(basis, dict):
+        val = basis.get('delivery_count')
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
+    return 1

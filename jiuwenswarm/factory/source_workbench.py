@@ -108,7 +108,7 @@ class Workbench:
             raise ScopeDenied('The node worktree must use task-owned Git metadata')
         self.root, self.git_dir = path, metadata
 
-    def git(self, *args, data=None, index=None):
+    def git(self, *args, data=None, index=None, binary=False, max_bytes=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_TERMINAL_PROMPT='0', GIT_PAGER='cat',
@@ -133,9 +133,10 @@ class Workbench:
             input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=20)
         if result.returncode:
             raise ValueError('Local Git operation failed: ' + result.stderr.decode(errors='replace')[:600])
-        if len(result.stdout) > 2 * MAX_FILE_BYTES:
+        limit = 2 * MAX_FILE_BYTES if max_bytes is None else max_bytes
+        if len(result.stdout) > limit:
             raise ValueError('Git response exceeds source workbench limit')
-        return result.stdout.decode('utf-8')
+        return result.stdout if binary else result.stdout.decode('utf-8')
 
     @contextmanager
     def parent(self, path, *, create=False):
@@ -276,9 +277,89 @@ class Workbench:
         return dict(commit=commit, parent=head, tree=tree, paths=paths,
                     status=self.git('status', '--porcelain', '--untracked-files=all'), pushed=False)
 
+    def verify_change(self, inputs=None):
+        """Verify working-tree edits and/or local commits against base_commit and return a reusable receipt."""
+        inputs = dict(inputs or {})
+        _fields(inputs, (), ('checkout', 'base_commit', 'diff_path'))
+        if inputs.get('checkout') is not None:
+            if Path(inputs['checkout']).resolve() != self.root.resolve():
+                raise ValueError('Candidate checkout differs from the task-owned workbench')
+        head = self.git('rev-parse', 'HEAD').strip()
+        task = self.store.get_task(self.task_id)
+        raw_base = inputs.get('base_commit')
+        if raw_base is None:
+            raw_base = (task.get('source') or {}).get('pre_integration_commit') or head
+        elif not isinstance(raw_base, str) or not raw_base.strip():
+            raise ValueError('base_commit must be a non-empty git commit')
+        else:
+            raw_base = raw_base.strip()
+        try:
+            base_commit = self.git('rev-parse', '--verify', f'{raw_base}^{{commit}}').strip()
+        except ValueError as exc:
+            raise ValueError(f'Invalid base_commit {raw_base!r}: {exc}') from None
+        try:
+            self.git('merge-base', '--is-ancestor', base_commit, head)
+        except ValueError:
+            raise ValueError(f'base_commit {base_commit} is not an ancestor of HEAD {head}') from None
+        with tempfile.TemporaryDirectory() as scratch:
+            index = Path(scratch) / 'index'
+            scratch_git = Path(scratch) / 'objects.git'
+            self.git('init', '--bare', '--quiet', str(scratch_git))
+            (scratch_git / 'objects/info/alternates').write_text(str(self.common_git_dir / 'objects') + '\n')
+            exclude_parts = []
+            seen_excludes = set()
+            for exclude_path in (self.common_git_dir / 'info' / 'exclude', self.git_dir / 'info' / 'exclude'):
+                resolved = exclude_path.resolve()
+                if resolved not in seen_excludes and exclude_path.is_file():
+                    seen_excludes.add(resolved)
+                    exclude_parts.append(exclude_path.read_text(encoding='utf-8', errors='replace'))
+            if exclude_parts:
+                (scratch_git / 'info').mkdir(parents=True, exist_ok=True)
+                (scratch_git / 'info' / 'exclude').write_text('\n'.join(exclude_parts), encoding='utf-8')
+
+            def git(*args, index_file=index, **kwargs):
+                return self.git('--git-dir', str(scratch_git), '--work-tree', str(self.root),
+                                *args, index=index_file, **kwargs)
+
+            if inputs.get('diff_path') is not None:
+                patch = Path(inputs['diff_path']).read_bytes()
+            else:
+                wt_index = Path(scratch) / 'index-wt'
+                git('read-tree', head, index_file=wt_index)
+                git('add', '-A', index_file=wt_index)
+                wt_tree = git('write-tree', index_file=wt_index).strip()
+                patch = git('diff', '--binary', '--full-index', '--no-renames', f'{base_commit}^{{tree}}', wt_tree,
+                            index_file=wt_index, binary=True, max_bytes=MAX_PATHS * MAX_FILE_BYTES * 2)
+            git('read-tree', base_commit)
+            if patch:
+                git('apply', '--cached', '--whitespace=nowarn', '-', data=patch)
+            paths = git('diff', '--cached', '--no-renames', '--name-only', '-z', base_commit)
+            paths = paths.split('\0')[:-1]
+            if not 0 < len(paths) <= MAX_PATHS:
+                raise ValueError(f'Expected 1 to {MAX_PATHS} changed workbench paths')
+            for path in paths:
+                _parts(path)
+                entry = git('ls-files', '--stage', '-z', '--', path)
+                if not entry:
+                    raise ValueError(f'{path}: deletion is outside the workbench write/edit operations')
+                mode, blob, _ = entry.split(' ', 2)
+                if mode not in ('100644', '100755') or int(git('cat-file', '-s', blob)) > MAX_FILE_BYTES:
+                    raise ValueError(f'{path} is not a bounded regular source file')
+                git('cat-file', 'blob', blob)  # Decodes the exact post-image as UTF-8.
+            head_tree = git('write-tree').strip()
+        return dict(
+            base_commit=base_commit,
+            head=head,
+            head_tree=head_tree,
+            diff_sha256=hashlib.sha256(patch).hexdigest(),
+            paths=paths,
+            file_count=len(paths),
+            patch_bytes=len(patch),
+        )
+
 
 def dispatch(store, task_id, operation, inputs):
-    if operation not in {'inspect', 'read', 'write', 'edit', 'localcommit'}:
+    if operation not in {'inspect', 'read', 'write', 'edit', 'localcommit', 'verify_change'}:
         raise ValueError('Unknown source workbench capability')
     workbench = Workbench(store, task_id)
     locks = workbench.store.home / 'source-workbench-locks'

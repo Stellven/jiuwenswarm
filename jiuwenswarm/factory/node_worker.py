@@ -125,7 +125,10 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']
-    control = {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'}
+    deterministic_only = bool(final and 'ccs' in final and not (final.get('verifier') or {}).get('review', True))
+    control = ({'factory.evidence', 'factory.node_check', 'factory.node_verifier'}
+               if deterministic_only else
+               {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'})
     host = Host(store_dir)
     releases = dict(bound)
     for root in roots:

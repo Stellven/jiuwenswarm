@@ -82,9 +82,35 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def request_id_for(task_id, package_id, idem_key):
-    """The mailbox identity of a particular Factory send, including resumed sends."""
-    return 'labreq-' + hashlib.sha256(f'{task_id}\0{package_id}\0{idem_key}'.encode()).hexdigest()[:24]
+def legacy_request_id_for(task_id, package_id, idem_key):
+    """M2-era mailbox identity derived from (task_id, package_id, idem_key)."""
+    if (not isinstance(task_id, str) or not task_id
+            or not isinstance(package_id, str) or not package_id
+            or not isinstance(idem_key, str) or not idem_key):
+        raise ValueError('task_id, package_id, and idem_key are required')
+    seed = f'{task_id}\0{package_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
+
+
+def request_id_for(task_id, package_id=None, idem_key=None, *, run_id=None):
+    """The mailbox identity of a particular Factory send.
+
+    When `run_id` is supplied, derives from (task_id, run_id, idem_key).
+    Without `run_id`, preserves M2's (task_id, package_id, idem_key) formula when
+    `package_id` is provided, or (task_id, idem_key) for 2-argument calls.
+    """
+    if idem_key is None:
+        idem_key = package_id
+        package_id = None
+    if not isinstance(task_id, str) or not task_id or not isinstance(idem_key, str) or not idem_key:
+        raise ValueError('task_id and idem_key are required')
+    if run_id:
+        seed = f'{task_id}\0{run_id}\0{idem_key}'
+    elif isinstance(package_id, str) and package_id:
+        seed = f'{task_id}\0{package_id}\0{idem_key}'
+    else:
+        seed = f'{task_id}\0{idem_key}'
+    return 'labreq-' + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
 def default_root(home=None):
@@ -314,6 +340,23 @@ class Mailbox:
         if not base.is_dir():
             return []
         return sorted(p.name for p in base.iterdir() if REQUEST_ID.fullmatch(p.name) and (p / 'package.json').is_file())
+
+    def queued_requests(self):
+        """Durable published, non-terminal requests in accepted/created order across restarts."""
+        found = []
+        for request_id in self.requests():
+            thread = self.thread(request_id)
+            if not request_published(thread) or thread['state'] in TERMINAL:
+                continue
+            posted = next(m for m in thread['messages'] if m['sender'] == 'factory' and m['type'] == 'request')
+            msg_path = self._dir(request_id) / 'messages' / f"{posted['id']}.json"
+            try:
+                mtime_ns = msg_path.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            found.append((posted['at'], mtime_ns, request_id))
+        found.sort()
+        return [request_id for _, _, request_id in found]
 
     @contextmanager
     def _queue_transaction(self):

@@ -6,6 +6,8 @@ Decide whether the actor built a correct quantized matmul dispatch switch for th
 
 ## Rules
 
+Apply the pinned activation policy reported by the native verifier. Rule 1 and the planted unset-logging fault describe `default_off`. For `default_on`, require the cached gate and trace the explicit `LLAMA_QMM_SWITCH=0` path for silence and stock dispatch. With the gate unset, verify the selected integration's eligibility and unchanged fallbacks against the node contract. Apply each rule at the admitted stage. Source-only custody requires source evidence and leaves binary execution, parity and timing to Lab.
+
 1. Freeze the source pin and actual placement, workload and flags. Trace gate-unset first use, error and teardown through helpers. Compare stock and unset output byte for byte and require a silent component prefix. A cached conditional and trivial owner initialization are permissible. Allocations, traversal, locks, hash work, counter access and logging on the unset path fail. Use a pinned stock build if the comparator executable is absent.
 
 2. Put optional, fallible work behind a no-throw boundary at its engine entry, including construction, helper calls, container growth and cleanup. Check null and status returns. Roll back partial state and charges, report the reason once and resume the stock path. Keep stock input errors observable. Inject failures at the component operation and verify continued stock output and usable state.

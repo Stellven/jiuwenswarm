@@ -198,7 +198,8 @@ def test_lossless_roundtrip_special_chars_and_zero_jvm_parser(tmp_path, monkeypa
     assert node_contract.problems(parsed['node_contracts']) == []
 
 
-def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downstream_consumes(tmp_path, capsys):
+def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downstream_consumes(
+        tmp_path, capsys, monkeypatch):
     """Official intent.contract/2 YAML uses TLC internally and emits verified JSON -> init/seed_plan/scheduler/HTTP/CLI."""
     muse = req.load(SHIPPED / 'muse-q2-ttft-v2.contract.yaml')
     ir_reply = json.dumps({
@@ -302,7 +303,10 @@ def test_end_to_end_synthesize_outputs_verified_json_with_internal_tlc_and_downs
     verify_json = json.loads(capsys.readouterr().out)
     assert verify_json['static']['problems'] == [] and verify_json['tla']['passed']
 
-    # HTTP detail returns verified JSON outputs cleanly (no graph.tla required)
+    # Exercise the fixture app without inheriting the host's managed Studio configuration.
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
+    monkeypatch.setattr(production_studio, 'settings', lambda: None)
     app = FastAPI()
     svc = factory_planner_http.FactoryPlannerService(root=tmp_path / 'plans')
     factory_planner_http.attach_planner_routes(app, service=svc)

@@ -1,0 +1,10 @@
+schema: factory.component/1
+id: profile_critical_path
+cc: eval.profile_critical_path
+supported:
+  host:
+    name: dgx-spark-gb10
+    arch: aarch64
+    cuda_arch: sm_121
+    memory_gb: 128
+    bandwidth_gbs: 273

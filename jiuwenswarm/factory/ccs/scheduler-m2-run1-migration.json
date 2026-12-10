@@ -1,0 +1,156 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "batch_layout_mapper/cc.yaml",
+      "from_version": "1.1.10",
+      "from_release": "2bf9b41183726f0d50a03556b5df23c432ec5aa2792c44f2ba5ccd572536b841",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.1.11",
+      "to_release": "ce4b3d9ef783250b144e4468080cb2cb5492d16a3aaa745599ff1bf8a6f55afa",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "checkpoint_reader/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "ad2946e4d6d65fdb900223e8084e936d3a79f9d95f7aad7b0c0328f317ecac5e",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.6",
+      "to_release": "d530b2f18f67170aa87b028fcf5553e718f606f661a43f5d4a37cd7f1ea57237",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "cpu_weight_repack/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "a19d24f39ad2c3d670b76b3efe775ce6a22c8b304f49db238c8ce56de7cbc549",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.6",
+      "to_release": "c26b7920780778d6b62066755caf6bf65cc734e9148f6a937a51d830a54dd403",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "expert_demand_predictor/cc.yaml",
+      "from_version": "1.2.7",
+      "from_release": "b8be05b23b8c0110d1f5b0c1d5a23a7850f0ef9bb020d51ab68f2f15359e9793",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.2.8",
+      "to_release": "6864dc49615f01e369a07f8e1888a0a78f1f1aff3e7d09746da7899f8d24d455",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "expert_fill/cc.yaml",
+      "from_version": "2.0.6",
+      "from_release": "1d3ba044e1c7cf62c0d513d448b19bd2e2e19807500b9e875f1f1d131a89145e",
+      "from_commit": "796520eb35ffd8ae2af0acaccfc0cdc2920c5cb1",
+      "to_version": "2.0.8",
+      "to_release": "26e58199ff4e5489958539475acda7b27b1769a7667f768ac4aefba7f35643f7",
+      "changed_files": [
+        "METHOD.md",
+        "VALIDATION.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/expert_fill/component.yaml",
+        "helpers/fill_rules.py",
+        "run.py",
+        "tests/test_fill_capabilities.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "expert_residency_preloader/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "3fa15125f9cf5f840d323e78ad0cc0e65cb5c7e47b79dc99e294da8cd3e6f1b7",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.6",
+      "to_release": "3e8c72f19bb194d65af4e128d6fd2b05a3e09ef5c56bab194939494d6035c418",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "expert_weight_cache/cc.yaml",
+      "from_version": "1.5.5",
+      "from_release": "14f218e838a576203ad8099c66e6fe1449beeb91814fdeacd3821e06439d463c",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.5.6",
+      "to_release": "b7a0ddb31fdc9ecee247051e645286dd20b7002db60e522b2b6b3e47cc6c1f44",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "prefix_state_cache/cc.yaml",
+      "from_version": "1.0.5",
+      "from_release": "159fcf9ed9a6702a17b1915f89f96af1aec5998e8aeeb9d0829013bccad83741",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.0.6",
+      "to_release": "cb8fe31ca85801cd3fc80bb4a94708e37a1260ba98fe2ad0d8c5bca9b178ae8b",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "quantized_matmul_kernel/cc.yaml",
+      "from_version": "1.0.6",
+      "from_release": "74240db1b9240db49fc476c7f7d6799e03adc00e55f306fd4438cca6eb0eb553",
+      "from_commit": "796520eb35ffd8ae2af0acaccfc0cdc2920c5cb1",
+      "to_version": "1.0.9",
+      "to_release": "fefd53f0d1d953793dc5c035b99ed84cd3eaed6442acb9eea77ab36b30f1456d",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "cc.yaml",
+        "cc_mimo_tools.py",
+        "components/quantized_matmul_kernel/component.yaml",
+        "run.py",
+        "tests/test_verify.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    },
+    {
+      "path": "weight_placement_planner/cc.yaml",
+      "from_version": "1.2.7",
+      "from_release": "27e607f15d35d2c448e7e94c8f09db1d7989a2e60be4eadbe8695ef731d547a3",
+      "from_commit": "17a58cdafd1bf6165166edcc93d1e2340cd43929",
+      "to_version": "1.2.8",
+      "to_release": "60b0e610c84bf8259dbb36a599b555d20e5e94d696f59b0e034881ae4c1487ce",
+      "changed_files": [
+        "cc.yaml",
+        "cc_mimo_tools.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Preserve default-on Run 1 checks and canonical candidate digests in sealed capsule bundles"
+    }
+  ]
+}

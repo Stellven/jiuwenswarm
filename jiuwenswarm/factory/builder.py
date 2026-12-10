@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .jobs import Jobs, KeyConflict, fingerprint
-from .store import encoded
+from .store import ScopeDenied, encoded
 
 from .config import ENGINE, RECIPE, JOBQ_BIN, BUILD_TIMEOUT
 # Explicit environment inputs affecting compilation. Credentials never enter receipts.
@@ -20,6 +20,72 @@ ENV_KEYS = {'PATH', 'LD_LIBRARY_PATH', 'BUILD_JOBS', 'CC', 'CXX', 'CUDAHOSTCXX',
             'CUDACXX', 'CUDA_HOME', 'CUDA_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS',
             'CCACHE_DIR', 'CCACHE_BASEDIR', 'CCACHE_COMPILERCHECK', 'CCACHE_NOHASHDIR',
             'FACTORY_BUILD_ENGINE', 'BASE_RUNTIME', 'FACTORY_NATIVE_BUILDER_IMAGE'}
+
+
+def work_fingerprint(request):
+    """Task- and node-agnostic fingerprint of build work (excludes node_id, task_id, idem_key, local paths)."""
+    payload = {
+        k: v for k, v in request.items()
+        if k not in {'node_id', 'task_id', 'idem_key', 'deadline_s', 'patch', 'native_cmake_cache'}
+    }
+    source = payload.get('source')
+    if isinstance(source, dict):
+        payload['source'] = {k: v for k, v in source.items() if k != 'path'}
+    dep = payload.get('dependency')
+    if isinstance(dep, dict):
+        payload['dependency'] = {k: v for k, v in dep.items() if k != 'path'}
+    return hashlib.sha256(encoded(payload).encode()).hexdigest()
+
+
+def _build_cache_key(request):
+    source = request.get('source')
+    if not isinstance(source, dict) or not source.get('tree') or not request.get('recipe_sha256'):
+        return None
+    from . import build_cache
+    deps = []
+    dep = request.get('dependency')
+    if isinstance(dep, dict) and dep.get('tree'):
+        deps.append(('dependency', dep['tree']))
+    flags = [f'{k}={v}' for k, v in sorted((request.get('env') or {}).items())]
+    if request.get('patch_sha256'):
+        flags.append(f'patch={request["patch_sha256"]}')
+    if request.get('build_target'):
+        flags.append(f'build_target={request["build_target"]}')
+    if request.get('delivery'):
+        flags.append(f'delivery={request["delivery"]}')
+    if request.get('verify_image'):
+        flags.append('verify_image=true')
+    if request.get('tag'):
+        flags.append(f'tag={request["tag"]}')
+    return build_cache.key_for(
+        source_tree=source['tree'],
+        recipe_sha256=request['recipe_sha256'],
+        flags=flags,
+        toolchain=request.get('engine_sha256'),
+        target_platform=request.get('target'),
+        deps=deps,
+        packaging=request.get('worker_sha256'),
+    )
+
+
+def latest_native_submission(store, task_id, node_id, generation):
+    """Resolve the latest accepted native submission, including a new key reusing old work."""
+    row = store._db.execute(
+        """SELECT a.* FROM attempts AS a
+           LEFT JOIN (
+               SELECT r.task_id, r.attempt_id, o.after_attempt, o.rowid AS reuse_order
+               FROM builder_reuse_keys AS r JOIN builder_reuse_order AS o USING (task_id, idem_key)
+           ) AS alias ON alias.task_id=a.task_id AND alias.attempt_id=a.attempt_id
+           WHERE a.task_id=? AND a.kind='build'
+             AND json_extract(a.request,'$.node_id')=?
+             AND (json_extract(a.request,'$.target')='x86-64-cpu'
+                  OR json_type(a.request,'$.cross_toolchain')='object')
+             AND json_extract(a.request,'$.dispatch_generation')=?
+           ORDER BY MAX(a.rowid, COALESCE(alias.after_attempt, 0)) DESC,
+                    alias.reuse_order DESC LIMIT 1""",
+        (task_id, node_id, generation),
+    ).fetchone()
+    return store._decode('attempts', row) if row is not None else None
 
 
 class Builder:
@@ -39,8 +105,16 @@ class Builder:
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
             raise ValueError('Invalid declared build target')
         delivery = request.get('delivery', 'image')
-        if delivery not in {'image', 'native'} or (delivery == 'native' and (target != 'spark-gb10' or build_target != 'llama-server')):
-            raise ValueError('Native delivery requires the Spark llama-server target')
+        compiled_cross = delivery == 'compiled' and target == 'spark-gb10' and build_target == 'llama-server'
+        if delivery == 'compiled' and not compiled_cross:
+            raise ValueError('Compiled delivery requires the Spark llama-server target')
+        if compiled_cross and set(request) & {'patch', 'dependency', 'native_cmake_cache', 'verify_image'}:
+            raise ValueError('Compiled Spark delivery requires the accepted source commit and operator cross toolchain')
+        if delivery not in {'image', 'native', 'compiled'} or (delivery == 'native' and
+                (target not in {'spark-gb10', 'x86-64-cpu'} or build_target != 'llama-server')):
+            raise ValueError('Native delivery requires a Spark or x86-64 CPU llama-server build')
+        if target == 'x86-64-cpu' and (delivery != 'native' or set(request) & {'patch', 'dependency', 'native_cmake_cache'}):
+            raise ValueError('The x86-64 CPU target requires a committed source-only llama-server build')
         verify_image = request.get('verify_image', False)
         if type(verify_image) is not bool or (verify_image and (target, build_target, delivery) != ('spark-gb10', 'llama-server', 'image')):
             raise ValueError('verify_image must be boolean and requires Spark llama-server image delivery when enabled')
@@ -82,7 +156,28 @@ class Builder:
             tag=request['tag'], deadline_s=deadline, env=env,
             engine_sha256=hashlib.sha256(engine.read_bytes()).hexdigest(),
             recipe_sha256=hashlib.sha256(recipe.read_bytes()).hexdigest())
+        if target == 'x86-64-cpu':
+            from . import native_cpu_engine
+            normalized.update(build_target=build_target, delivery='native',
+                              engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
+                              recipe_sha256=native_cpu_engine.recipe_sha256())
         if target == 'spark-gb10':
+            if deadline > 5400:
+                raise ValueError('Spark build deadline exceeds 90 minutes')
+            normalized['worker_sha256'] = hashlib.sha256(Path(__file__).with_name('build_job.py').read_bytes()).hexdigest()
+            normalized['lifecycle_sha256'] = hashlib.sha256(Path(__file__).with_name('lab_lifecycle.py').read_bytes()).hexdigest()
+        if compiled_cross:
+            from . import native_cpu_engine
+            if os.environ.get('FACTORY_BRIDGE_DIR'):
+                from .bridge import call
+
+                toolchain = json.loads(call('builder_cross_toolchain').stdout)
+            else:
+                toolchain = native_cpu_engine.cross_inputs()
+            normalized.update(build_target=build_target, delivery='native', cross_toolchain=toolchain,
+                              engine_sha256=hashlib.sha256(Path(native_cpu_engine.__file__).read_bytes()).hexdigest(),
+                              recipe_sha256=native_cpu_engine.recipe_sha256(toolchain))
+        elif target == 'spark-gb10':
             normalized['build_target'] = build_target
             if verify_image:
                 normalized['verify_image'] = True
@@ -95,10 +190,6 @@ class Builder:
                 normalized['native_cmake_cache_sha256'] = hashlib.sha256(cache.read_bytes()).hexdigest()
                 if archive := native_ui_archive(cache):
                     normalized['native_ui_archive_sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
-            normalized['worker_sha256'] = hashlib.sha256(Path(__file__).with_name('build_job.py').read_bytes()).hexdigest()
-            normalized['lifecycle_sha256'] = hashlib.sha256(Path(__file__).with_name('lab_lifecycle.py').read_bytes()).hexdigest()
-            if deadline > 5400:
-                raise ValueError('Spark build deadline exceeds 90 minutes')
             if request.get('patch'):
                 raise ValueError('Spark patch builds require a committed clean source revision')
             dependency = request.get('dependency') or {}
@@ -151,6 +242,16 @@ class Builder:
             request['execution_binding_id'] = binding['binding_id']
         if node_id is not None:
             request['node_id'] = node_id
+            if request.get('target') == 'x86-64-cpu' or request.get('cross_toolchain'):
+                from .scheduler import attempt_generation
+                from .taskgraph import plan_get
+
+                host = getattr(self.store, '_store', self.store)
+                graph = plan_get(host, task_id)
+                node = next((item for item in graph['nodes'] if item['node_id'] == node_id), None)
+                if node and node.get('final_contract'):
+                    request['dispatch_generation'] = hashlib.sha256(
+                        encoded(attempt_generation(host, task_id, node, graph)).encode()).hexdigest()
         # Stable request path and argv keep attempt identity out of its fingerprint.
         digest = hashlib.sha256(encoded(request).encode()).hexdigest()
         root = self.store.home / 'requests'
@@ -166,34 +267,190 @@ class Builder:
         argv = [os.environ.get('FACTORY_HOST_PYTHON', sys.executable), '-m', 'jiuwenswarm.factory.build_job', '--task', task_id,
                 '--attempt', '{attempt_id}', '--request', str(request_path)]
         fp = fingerprint('build', request, argv, 'build', request['deadline_s'])
-        # Reconcile matching jobs before deciding whether completed output can
-        # be reused. No caller needs to have polled their success previously.
-        candidates = self.store._db.execute("SELECT attempt_id FROM attempts WHERE task_id=? AND kind='build' AND fingerprint=?", (task_id, fp)).fetchall()
-        for candidate in candidates:
-            self.jobs.status(candidate['attempt_id'])
-        # Reuse is task-local and limited to observed successful output.
+        work_fp = work_fingerprint(request)
+        host = getattr(self.store, '_store', self.store)
+
+        native = request.get('delivery') == 'native'
+
+        def _matching_attempts():
+            found = {}
+            for att in host.find_attempts_by_fingerprint('build', fp, states=('succeeded', 'running', 'queued')):
+                found[att['attempt_id']] = att
+            for entry in host.find_reuse(work_fp, kind='build', states=('succeeded', 'running', 'queued')):
+                aid = entry['record_id']
+                if aid not in found:
+                    row = host._db.execute("SELECT * FROM attempts WHERE attempt_id=? AND kind='build'", (aid,)).fetchone()
+                    if row is not None:
+                        att = host._decode('attempts', row)
+                        if att['state'] in {'succeeded', 'running', 'queued'}:
+                            found[aid] = att
+            for row in host._db.execute(
+                "SELECT * FROM attempts WHERE kind='build' AND state IN ('succeeded', 'running', 'queued') ORDER BY rowid DESC"
+            ).fetchall():
+                aid = row['attempt_id']
+                if aid in found:
+                    continue
+                att = host._decode('attempts', row)
+                if work_fingerprint(att['request']) == work_fp:
+                    found[aid] = att
+            return [attempt for attempt in found.values() if not native or attempt['task_id'] == task_id]
+
+        # Reconcile matching jobs across tasks before deciding whether completed or in-flight work can be reused.
+        for candidate in _matching_attempts():
+            if candidate['state'] in {'queued', 'running'}:
+                self.jobs.status(candidate['attempt_id'])
+
+        from . import build_cache, telemetry
         with self.jobs.locked():
-            alias = self.store._db.execute('SELECT * FROM builder_reuse_keys WHERE task_id=? AND idem_key=?', (task_id, idem_key)).fetchone()
+            alias = host._db.execute('SELECT * FROM builder_reuse_keys WHERE task_id=? AND idem_key=?', (task_id, idem_key)).fetchone()
             if alias:
                 if alias['fingerprint'] != fp:
                     raise KeyConflict('Idempotency key names different inputs')
                 return self.jobs._get(alias['attempt_id'])
-            keyed = self.store._db.execute('SELECT fingerprint FROM attempts WHERE task_id=? AND idem_key=?', (task_id, idem_key)).fetchone()
+            keyed = host._db.execute('SELECT fingerprint FROM attempts WHERE task_id=? AND idem_key=?', (task_id, idem_key)).fetchone()
             if keyed and keyed['fingerprint'] != fp:
                 raise KeyConflict('Idempotency key names different inputs')
+            def _handle_for(source, *, build_key=None):
+                if source['task_id'] == task_id:
+                    handle = source
+                else:
+                    local_res = dict(
+                        work_fingerprint=work_fp,
+                        reused=True,
+                        shared_source_attempt_id=source['attempt_id'],
+                        shared_source_task_id=source['task_id'],
+                    )
+                    if build_key:
+                        local_res['build_cache_key'] = build_key
+                    local = host.create_attempt(task_id, dict(
+                        kind='build', idem_key=idem_key, fingerprint=fp, request=request, resources=local_res,
+                    ))
+                    local_aid = local['attempt_id']
+                    if source['state'] == 'succeeded':
+                        refs = []
+                        src_rec = source['attempt_id'] + ':receipt'
+                        if src_rec in (source.get('result_refs') or ()):
+                            try:
+                                rbytes = host.artifact_bytes(source['task_id'], src_rec)
+                                host.put_artifact(task_id, local_aid + ':receipt', rbytes, 'application/json', local_aid)
+                                refs = [local_aid + ':receipt']
+                            except Exception:
+                                pass
+                        host.transition_attempt(task_id, local_aid, 'running')
+                        handle = host.transition_attempt(task_id, local_aid, 'succeeded', result_refs=refs)
+                    elif source['state'] == 'running':
+                        handle = host.transition_attempt(task_id, local_aid, 'running')
+                    else:
+                        handle = local
+                with host._transaction():
+                    host._db.execute(
+                        'INSERT OR REPLACE INTO builder_reuse_keys VALUES (?,?,?,?)',
+                        (task_id, idem_key, fp, handle['attempt_id']),
+                    )
+                    if request.get('dispatch_generation'):
+                        # Order aliases and new attempts using the same attempt-row watermark.
+                        host._db.execute(
+                            'INSERT INTO builder_reuse_order SELECT ?, ?, MAX(rowid) FROM attempts WHERE task_id=?',
+                            (task_id, idem_key, task_id),
+                        )
+                return handle
+
             if not keyed:
-                rows = self.store._db.execute("SELECT * FROM attempts WHERE task_id=? AND kind='build' AND fingerprint=? AND state='succeeded'", (task_id, fp)).fetchall()
-                if rows:
-                    result = self.store._decode('attempts', rows[0])
-                    with self.store._transaction():
-                        self.store._db.execute('INSERT INTO builder_reuse_keys VALUES (?,?,?,?)',
-                            (task_id, idem_key, fp, result['attempt_id']))
-                    return result
-        env = dict(request['env'], FACTORY_HOME=str(self.store.home))
+                matches = _matching_attempts()
+                succeeded = [a for a in matches if a['state'] == 'succeeded']
+                succeeded.sort(key=lambda a: (a['task_id'] == task_id, a.get('ended') or 0), reverse=True)
+                if succeeded:
+                    source = succeeded[0]
+                    handle = _handle_for(source)
+                    host.record_reuse(
+                        work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
+                        metadata=dict(
+                            source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
+                            action='reuse_receipt', work_fingerprint=work_fp,
+                        ),
+                    )
+                    telemetry.emit_reuse(
+                        host.home, task_id, action='reuse_receipt', kind='build', compat_key=work_fp,
+                        node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
+                    )
+                    return handle
+                inflight = [a for a in matches if a['state'] in {'running', 'queued'}]
+                inflight.sort(key=lambda a: (a['state'] == 'running', a['task_id'] == task_id, a.get('started') or 0), reverse=True)
+                if inflight:
+                    source = inflight[0]
+                    handle = _handle_for(source)
+                    host.record_reuse(
+                        work_fp, 'build', task_id, node_id or '', handle['attempt_id'], handle['state'],
+                        metadata=dict(
+                            source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
+                            action='link_inflight', work_fingerprint=work_fp,
+                        ),
+                    )
+                    telemetry.emit_reuse(
+                        host.home, task_id, action='link_inflight', kind='build', compat_key=work_fp,
+                        node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
+                    )
+                    return handle
+                # Native artifacts and their receipts are owned by the compiling task.
+                cache_key = None if native else _build_cache_key(request)
+                if cache_key is not None:
+                    cached = build_cache.lookup(host, cache_key, by=f'{task_id}:{node_id or idem_key}')
+                    if isinstance(cached, dict):
+                        cached_aid = cached.get('attempt_id')
+                        if cached_aid:
+                            row = host._db.execute(
+                                "SELECT * FROM attempts WHERE attempt_id=? AND kind='build' AND state='succeeded'",
+                                (cached_aid,),
+                            ).fetchone()
+                            if row is not None:
+                                source = host._decode('attempts', row)
+                                handle = _handle_for(source, build_key=cache_key)
+                                host.record_reuse(
+                                    work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
+                                    metadata=dict(
+                                        source_task_id=source['task_id'], source_attempt_id=source['attempt_id'],
+                                        action='reuse_receipt', build_key=cache_key, work_fingerprint=work_fp,
+                                    ),
+                                )
+                                telemetry.emit_reuse(
+                                    host.home, task_id, action='reuse_receipt', kind='build', compat_key=work_fp,
+                                    node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
+                                )
+                                return handle
+                        attempt = host.create_attempt(task_id, dict(
+                            kind='build', idem_key=idem_key, fingerprint=fp, request=request,
+                            resources=dict(build_cache_key=cache_key, work_fingerprint=work_fp, reused=True),
+                        ))
+                        aid = attempt['attempt_id']
+                        receipt_payload = dict(cached, request_fingerprint=fp, work_fingerprint=work_fp,
+                                               reused=True, build_key=cache_key)
+                        receipt_bytes = json.dumps(receipt_payload, sort_keys=True).encode('utf-8')
+                        host.put_artifact(task_id, aid + ':receipt', receipt_bytes, 'application/json', aid)
+                        host.transition_attempt(task_id, aid, 'running')
+                        result = host.transition_attempt(task_id, aid, 'succeeded', result_refs=[aid + ':receipt'])
+                        host.record_reuse(
+                            work_fp, 'build', task_id, node_id or '', aid, 'succeeded',
+                            metadata=dict(
+                                source_task_id=task_id, source_attempt_id=aid,
+                                action='reuse_receipt', build_key=cache_key, work_fingerprint=work_fp,
+                            ),
+                        )
+                        telemetry.emit_reuse(
+                            host.home, task_id, action='reuse_receipt', kind='build', compat_key=work_fp,
+                            node_id=node_id, source_task_id=task_id, source_record_id=aid,
+                        )
+                        return result
+        # Compiler inputs belong to the isolated command, never the host worker's environment.
+        env = dict({} if native else request['env'], FACTORY_HOME=str(self.store.home))
         if binding:
             from .execution_binding import worker_environment
             env.update(worker_environment(binding))
-        return self.jobs.submit(task_id, 'build', request, idem_key, 'build', argv, request['deadline_s'], env)
+        submitted = self.jobs.submit(task_id, 'build', request, idem_key, 'build', argv, request['deadline_s'], env)
+        host.record_reuse(
+            work_fp, 'build', task_id, node_id or '', submitted['attempt_id'], submitted['state'],
+            metadata=dict(work_fingerprint=work_fp, fp=fp, target=request.get('target'), tag=request.get('tag')),
+        )
+        return submitted
 
     def inspect_checkout(self, attempt_id):
         """Measure the owned working tree after a successful build, without rerunning it."""
@@ -247,12 +504,51 @@ class Builder:
 
     def status(self, attempt_id):
         attempt = self.jobs._get(attempt_id)
+        src_aid = (attempt.get('resources') or {}).get('shared_source_attempt_id')
+        if src_aid:
+            if attempt['state'] in {'succeeded', 'failed', 'cancelled'}:
+                return attempt
+            host = getattr(self.store, '_store', self.store)
+            src = self.status(src_aid)
+            if src['state'] == 'running' and attempt['state'] == 'queued':
+                return host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+            if src['state'] == 'succeeded':
+                if attempt['state'] == 'queued':
+                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+                refs = []
+                src_rec = src_aid + ':receipt'
+                if src_rec in (src.get('result_refs') or ()):
+                    try:
+                        rbytes = host.artifact_bytes(src['task_id'], src_rec)
+                        host.put_artifact(attempt['task_id'], attempt_id + ':receipt', rbytes, 'application/json', attempt_id)
+                        refs = [attempt_id + ':receipt']
+                    except Exception:
+                        pass
+                return host.transition_attempt(attempt['task_id'], attempt_id, 'succeeded', result_refs=refs)
+            if src['state'] in {'failed', 'cancelled'}:
+                if attempt['state'] == 'queued' and src['state'] == 'failed':
+                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
+                return host.transition_attempt(attempt['task_id'], attempt_id, src['state'])
+            return attempt
         # A sealed successful build outlives the worker queue that compiled it.
         if attempt['state'] == 'succeeded' and attempt_id + ':receipt' in attempt['result_refs']:
             return attempt
-        return self.jobs.status(attempt_id)
+        updated = self.jobs.status(attempt_id)
+        if updated['kind'] == 'build' and updated['state'] == 'succeeded':
+            host = getattr(self.store, '_store', self.store)
+            req = updated.get('request') or {}
+            work_fp = work_fingerprint(req)
+            host.record_reuse(
+                work_fp, 'build', updated['task_id'], req.get('node_id') or '', updated['attempt_id'], 'succeeded',
+                metadata=dict(work_fingerprint=work_fp, fp=updated.get('fingerprint'),
+                              target=req.get('target'), tag=req.get('tag')),
+            )
+        return updated
 
     def cancel(self, attempt_id):
+        attempt = self.jobs._get(attempt_id)
+        if (attempt.get('resources') or {}).get('shared_source_attempt_id'):
+            raise ScopeDenied('Shared build can only be cancelled by its owning task')
         return self.jobs.cancel(attempt_id)
 
     def result(self, attempt_id):

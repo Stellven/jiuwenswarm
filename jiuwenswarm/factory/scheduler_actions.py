@@ -161,11 +161,32 @@ def latest_failure(host, task_id, node):
     if verdict and review_inconclusive(verdict):
         reviews['node'] = verdict
     if reviews:
-        for request, result, prior_errors in _error_retries(host, task_id, node, _graph(host, task_id), recover=False):
-            review = reviews.get(request['output'])
-            if result and review and result['obs_id'] == review['obs_id'] and prior_errors >= ERROR_RETRIES:
-                return dict(review, reason=f'Review remained inconclusive after {ERROR_RETRIES} retries: '
-                            + review['reason'])
+        # An inconclusive or missing-input review is a stable verdict: it goes to the actor or scheduler at once.
+        for review in reviews.values():
+            if review_inconclusive(review) or review.get('error_kind') == 'missing_input':
+                return dict(review, reason='Review was inconclusive: ' + review['reason'])
+    import hashlib
+
+    from .store import encoded
+    generation = attempt_generation(host, task_id, node)
+    binding = hashlib.sha256(encoded(generation).encode()).hexdigest()
+    from .builder import latest_native_submission
+
+    task_build = latest_native_submission(host, task_id, node['node_id'], binding)
+    if task_build and task_build['state'] == 'failed':
+        from .store import NotFound
+
+        try:
+            result = host.read(task_id, task_build['attempt_id'] + ':build-result')
+        except NotFound:
+            result = None
+        if result and result['values'].get('failure_stage') == 'compile':
+            diagnostic = result.get('error') or {}
+            error = diagnostic.get('summary') or next(
+                (line.strip() for line in diagnostic.get('detail', '').splitlines() if 'error:' in line), '')
+            reason = 'Compiler failed on the current candidate.'
+            return dict(result, output='compile', generation=generation,
+                        reason=reason + (f' {error[:440]}' if error else ' See retained compiler diagnostics.'))
     repair = fix_progress(host, task_id, node, final)
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
@@ -275,6 +296,12 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
                              graph['rev'], 0, scheduler=True)
             except ClosureBlocked:
                 continue  # Current checks can still fail a closure-time condition, such as a replaced lab request.
+            try:
+                from .scheduler import record_node_reuse
+                record_node_reuse(host, task_id, key, 'succeeded', evidence_ids[-1],
+                                  metadata={'evidence_ids': evidence_ids})
+            except Exception:
+                pass
             return key
     return None
 
@@ -393,7 +420,8 @@ def _lost_review(host, task_id, request, previous):
                               key=request['key'], generation=request['generation'], binding=request['binding'],
                               subjects=request.get('subjects', {}), candidates=request['candidates'],
                               signoffs=request.get('signoffs', {}))
-            details = {'retry_packet_missing': True} if not recoverable else {}
+            details = ({'retry_packet_missing': True, 'error_kind': 'stable_defect'} if not recoverable
+                   else {'error_kind': 'transient_transport'})
             return checks._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
                                   measurements=[], **details,
@@ -476,10 +504,15 @@ def retry_check_errors(host, task_id, busy=()):
             if not result or key in busy or _active(host, task_id, key):
                 waiting.add(key)
                 continue
-            if result.get('retry_packet_missing') or prior_errors >= ERROR_RETRIES:
-                if review_inconclusive(result):
-                    failed.add(result['obs_id'])
-                    continue
+            kind = result.get('error_kind')
+            if review_inconclusive(result) or kind == 'missing_input':
+                failed.add(result['obs_id'])  # a stable verdict: revise at once, zero retries
+                continue
+            if result.get('retry_packet_missing') or kind == 'stable_defect':
+                if _pause_check_error(host, task_id, key, request, result):
+                    return waiting | {key}, failed
+                continue
+            if prior_errors >= ERROR_RETRIES:  # transient transport errors stay bounded
                 if _pause_check_error(host, task_id, key, request, result):
                     return waiting | {key}, failed
                 continue
@@ -1454,3 +1487,78 @@ if __name__ == '__main__':
         parser.error('The specified home has no factory store')
     with Store(args.home) as host:
         print(json.dumps(cancel_cc_request(host, args.task_id, args.request_id, args.reason)))
+
+
+def lab_repair_brief(store, task_id, request_id, *, report_result=None):
+    """Build a bounded worker_brief from Lab-intake native build/link diagnostics."""
+    from .lab_report_custody import extract_lab_build_diagnostics
+
+    diag = extract_lab_build_diagnostics(store, task_id, request_id, report_result=report_result)
+    err_lines = '; '.join(diag['errors'][:5]) or diag['summary'] or f'Lab {diag["stage"]} failure'
+    files_hint = ', '.join(diag['files_mentioned'][:6]) or 'modified candidate files'
+    what_failed = f'Lab native {diag["stage"]} rejected {request_id}: {err_lines}'[:TEXT_MAX]
+    what_to_change = (
+        f'Fix the native {diag["stage"]} error in {files_hint} on a new revision without altering healthy sibling branches. '
+        f'Diagnostics: {err_lines}'
+    )[:TEXT_MAX]
+    return dict(
+        what_failed=what_failed,
+        what_to_change=what_to_change,
+        evidence_ids=list(diag['evidence_ids']),
+        cc_sections=[],
+        diagnostics=diag,
+    )
+
+
+def reopen_branch_for_lab_build_failure(store, task_id, deliver_node_id, request_id, *, report_result=None):
+    """Record a Lab build failure as stable_failure and reopen ONLY the responsible branch predecessor.
+
+    Healthy sibling branches stay done/untouched while the rejected branch gets a focused repair brief.
+    """
+    from . import scheduler as _sched
+    from .taskgraph import operator_patch, plan_get
+
+    host = getattr(store, '_store', store)
+    brief = lab_repair_brief(host, task_id, request_id, report_result=report_result)
+    diag = brief['diagnostics']
+    if not diag['is_build_failure']:
+        return dict(reopened=False, reason='not_a_build_failure', diagnostics=diag)
+
+    try:
+        _sched.record_node_reuse(
+            host,
+            task_id,
+            deliver_node_id,
+            'stable_failure',
+            diag['evidence_ids'][0] if diag['evidence_ids'] else request_id,
+            metadata=diag,
+        )
+    except Exception:
+        pass
+
+    graph = plan_get(host, task_id)
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    deliver_node = nodes.get(deliver_node_id)
+    if not deliver_node:
+        return dict(reopened=False, reason='unknown_deliver_node', diagnostics=diag)
+
+    deps = [d for d in (deliver_node.get('depends_on') or ()) if d in nodes]
+    target_node_id = deps[0] if deps else deliver_node_id
+    reason = f'Lab native {diag["stage"]} failure on {request_id}: {(diag["errors"] or [diag["summary"]])[0][:240]}'
+    operator_patch(host, task_id, 'reopen', target_node_id, reason)
+    host.append_observation(task_id, dict(
+        kind=MERGE_REOPEN_KIND,
+        values=dict(
+            node_id=target_node_id,
+            deliver_node_id=deliver_node_id,
+            request_id=request_id,
+            worker_brief={k: brief[k] for k in ('what_failed', 'what_to_change', 'evidence_ids', 'cc_sections')},
+            diagnostics=diag,
+        ),
+        source_artifacts=[],
+        error={},
+        host_run={'by': 'lab-intake-repair'},
+        confidence=1.0,
+        limitations='Targeted branch reopen from Lab native build/link diagnostic.',
+    ))
+    return dict(reopened=True, target_node_id=target_node_id, deliver_node_id=deliver_node_id, brief=brief)
