@@ -154,6 +154,9 @@ def extract_execution_constraints(req):
         exec_c['allowed_effects'] = list(req_c['allowed_effects'])
     if 'budget' in req_c:
         exec_c['budget'] = dict(req_c['budget'])
+    for key in ('dimension_shape', 'parent_winner'):
+        if key in req_c:
+            exec_c[key] = req_c[key]
     if req.get('notes'):
         exec_c['operational_notes'] = list(req['notes'])
     return exec_c or None

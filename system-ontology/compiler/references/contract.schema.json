@@ -408,7 +408,22 @@
           "type": "object",
           "additionalProperties": {"type": ["integer", "number", "string"]}
         },
-        "operational_notes": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+        "operational_notes": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "dimension_shape": {
+          "oneOf": [
+            {"type": "string", "pattern": "^\\s*([1-9][0-9]*\\s*[xX]\\s*[1-9][0-9]*\\s*[xX]\\s*[1-9][0-9]*|[1-9][0-9]*\\s+[1-9][0-9]*\\s+[1-9][0-9]*)\\s*$"},
+            {
+              "type": "object", "minProperties": 3, "maxProperties": 3,
+              "propertyNames": {"enum": ["C", "D", "R", "c", "d", "r", "compute", "data", "runtime"]},
+              "additionalProperties": {"type": "integer", "minimum": 1}
+            }
+          ]
+        },
+        "parent_winner": {
+          "type": "object",
+          "propertyNames": {"minLength": 1},
+          "additionalProperties": {"type": "string", "minLength": 1}
+        }
       }
     },
     "open": {

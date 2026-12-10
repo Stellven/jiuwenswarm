@@ -391,6 +391,9 @@ def main():
         _exp_ec['allowed_effects'] = list(_req_c['allowed_effects'])
     if 'budget' in _req_c:
         _exp_ec['budget'] = dict(_req_c['budget'])
+    for key in ('dimension_shape', 'parent_winner'):
+        if key in _req_c:
+            _exp_ec[key] = _req_c[key]
     if req.get('notes'):
         _exp_ec['operational_notes'] = list(req['notes'])
     if c.get('execution_constraints') != (_exp_ec or None):
