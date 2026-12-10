@@ -10,7 +10,7 @@ const sha = ref => /^[a-f0-9]{64}$/.test(ref?.sha256) ? ref.sha256 : null;
 const types = [
   'observer_diagnosis_requested','lab_diagnosis_requested','orchestration_proposal','orchestration_dispatch',
   'signal_diagnosis_requested','signal_baseline_requested','signal_baseline_posted','signal_completed',
-  'orchestration_result','orchestration_fix','orchestration_fix_decision','orchestration_reply',
+  'orchestration_result','orchestration_fix','orchestration_fix_decision','orchestration_reply','orchestration_diagnosis_lookup',
   'orchestration_invalid','orchestration_reconcile','orchestration_repair_case','rsi_cc_lookup_result',
   'iteration_session_opened','iteration_attempt_phase','iteration_session_terminal','investigation_iteration_report'
 ];
@@ -140,6 +140,20 @@ export class InvestigationFeed {
       t.repair=true;
       t.status=nextLabel[p.next]??text(p.next);
       add(t,role,p.message,details,changed?p.evidence_ref:p.lookup_ref??p.proposal_ref??p.finding_ref);
+    } else if (type==='orchestration_diagnosis_lookup') {
+      const lookup=this.artifact(p.ref,'rsi_diagnosis_lookup');
+      if (!lookup) return;
+      const {data}=lookup;
+      const details=[{label:'Query',body:text(lookup.query)}];
+      for (const row of data.findings??[]) details.push({label:text(row.id),body:text(row.finding),
+        url:sourceLink(row.source?.url),locator:text(row.source?.locator)});
+      for (const row of data.history??[]) details.push({label:text(row.proposal_id),body:text(row.message),
+        case_id:row.case_id,ref:sha(row.evidence_ref??row.proposal_ref)});
+      for (const row of data.memory??[]) details.push({label:text(row.id),body:text(row.rootCause)});
+      if (data.status) details.push({label:'Lookup result',body:text(data.status)});
+      for (const row of data.results??[]) details.push({label:text(row.title),body:text(row.snippet),url:sourceLink(row.url)});
+      if (lookup.name==='ask_factory_qa' && data.answer) details.push({label:'QA report',body:text(data.answer)});
+      add(t,lookup.name==='ask_factory_qa'?'QA':'Diagnosis',lookup.name,details,p.ref);
     } else if (type==='orchestration_dispatch') {
       if (sha(p.opportunity_ref)) t.opportunities.add(sha(p.opportunity_ref));
       const details=[];
@@ -156,7 +170,7 @@ export class InvestigationFeed {
       for (const item of memory?.memory??[]) details.push({label:'RSI memory · '+text(item.id),
         body:text([item.rootCause,...item.attempts.flatMap(a=>[a.change,...a.outcomes.map(o=>o.verdict)])].join(' ')),ref:sha(p.memory_ref)});
       t.status='Diagnosing';
-      if (!corpus && Object.hasOwn(p,'corpus_ref')) details.push({label:'Corpus',body:'No corpus section fit the authorized context.'});
+      if (!corpus && p.runtime!=='deepagent' && Object.hasOwn(p,'corpus_ref')) details.push({label:'Corpus',body:'No corpus section fit the authorized context.'});
       add(t,'Orchestrator',p.message,details);
     } else {
       const result=type==='orchestration_result', fix=type==='orchestration_fix';
