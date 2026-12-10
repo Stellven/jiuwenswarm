@@ -94,23 +94,43 @@ async def main(config):
         instruction = policy('factory-qa')
     else:
         raise ValueError('Unknown RSI agent role')
-    agent, _ = build_factory_deep_agent(role=role, api_key=key, base_url=url, model_name=model,
-        tools=tools, system_prompt=instruction, max_iterations=config['rounds'], soft_budget=config['rounds'], max_retries=0, use_shared_http_client=False)
+    if config['role'] == 'factory_qa':
+        from qa_transport import metered_provider
+        def authorized():
+            send(dict(type='budget'))
+            return json.loads(sys.stdin.readline()).get('authorized') is True
+        def confirmed(index, receipt):
+            send(dict(type='provider_usage', index=index, usage=receipt))
+        with metered_provider(url, key, model, config, authorized, confirmed) as (local_key, local_url, ledger):
+            text = await invoke(config, role, tools, instruction, local_key, local_url, model)
+        if ledger['started'] != len(ledger['calls']):
+            raise RuntimeError('Incomplete Factory QA provider receipts')
+        send(dict(type='result', text=text, calls=ledger['calls'], no_dispatch=ledger['started']==0))
+        return
     meter = Usage(config)
-    agent.add_rail(meter)
-    text = ''
+    text = await invoke(config, role, tools, instruction, key, url, model, meter)
+    if not meter.calls or len(meter.calls) != meter.started:
+        raise RuntimeError('Incomplete provider receipts')
+    send(dict(type='result', text=text if len(text.encode()) <= config['output_limit'] else '', calls=meter.calls))
+
+
+async def invoke(config, role, tools, instruction, key, url, model, meter=None):
+    agent, _ = build_factory_deep_agent(role=role, api_key=key, base_url=url, model_name=model,
+        tools=tools, system_prompt=instruction, max_iterations=config['rounds'], soft_budget=config['rounds'],
+        max_retries=0, use_shared_http_client=False)
+    if meter is not None:
+        agent.add_rail(meter)
     try:
         result = await agent.invoke(dict(query=config['input'], conversation_id=config['case_id']))
         if result.get('result_type') == 'answer' and isinstance(result.get('output'), str):
             text = result['output'].strip()
             if text.startswith('```json\n') and text.endswith('```'):
                 text = text[8:-3].strip()
+            return text if len(text.encode()) <= config['output_limit'] else ''
     except Exception:
-        # Known costs still belong to an invalid turn. A missing receipt remains unknown.
-        text = ''
-    if not meter.calls or len(meter.calls) != meter.started:
-        raise RuntimeError('Incomplete provider receipts')
-    send(dict(type='result', text=text if len(text.encode()) <= config['output_limit'] else '', calls=meter.calls))
+        # The caller checks confirmed provider usage independently of answer validity.
+        pass
+    return ''
 
 
 if __name__ == '__main__':

@@ -57,8 +57,8 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
     let result,error,bytes=0,chain=Promise.resolve(),closed=false;
     const partial=[];
     const dispatch=diagnosisReader({role,tools,webSearch:useWeb,factoryQA,active:action.active},read);
-    function fail(message) {
-      error??=Error(message);
+    function fail(message,cause) {
+      error??=new Error(message,{cause});
       child.kill('SIGKILL');
     }
     const timer=setTimeout(()=>fail('DeepAgent diagnosis timed out.'),action.timeout);
@@ -84,13 +84,13 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
         send({response});
       }).catch(err=>{
         const known=['Unauthorized or unknown Diagnosis tool.','Diagnosis grant expired.','Unexpected message after DeepAgent receipt'];
-        fail(known.includes(err?.message)?err.message:'Diagnosis worker protocol or evidence integrity check failed.');
+        fail(known.includes(err?.message)?err.message:'Diagnosis worker protocol or evidence integrity check failed.',err);
       });
     });
     child.once('close',async code=>{
       await chain;closed=true;clearTimeout(timer);
       if (error || code!==0 || !result || typeof result.text!=='string' || !Array.isArray(result.calls) ||
-          !result.calls.length || result.calls.length>rounds || (partial.length && JSON.stringify(result.calls)!==JSON.stringify(partial)))
+          (!result.calls.length && !(role==='factory_qa' && result.no_dispatch===true && !partial.length)) || result.calls.length>rounds || (partial.length && JSON.stringify(result.calls)!==JSON.stringify(partial)))
         return reject(Object.assign(error??Error('Missing complete DeepAgent receipt (exit '+code+', confirmed calls '+partial.length+').'),{confirmedProviderCalls:partial}));
       const usage={input_tokens:0,cached_input_tokens:0,output_tokens:0};
       for(const call of result.calls) {
@@ -101,6 +101,6 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
       resolve({text:result.text,usage,providerCalls:result.calls});
     });
     send({role,input:action.input,case_id:action.caseId,tools,web_search:useWeb,public_search_terms:useWeb?publicSearchTerms:[],factory_qa:tools && factoryQA,rounds,token_limit:action.tokenEstimate,context_limit:action.maxContext,
-      output_limit:action.maxBuffer,model:action.modelId});
+      timeout_ms:action.timeout,output_limit:action.maxBuffer,model:action.modelId});
   });
 }
