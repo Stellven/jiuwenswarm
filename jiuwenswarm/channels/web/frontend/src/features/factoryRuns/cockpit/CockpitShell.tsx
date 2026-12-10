@@ -20,7 +20,6 @@ import {
 } from './cockpitApi';
 import {
   DIMENSION_META,
-  DIMENSION_ORDER,
   E2E_STEPS,
   buildCockpitArtifact,
   capabilityBadgeMeta,
@@ -274,7 +273,6 @@ export function CockpitShell({
   );
 
   const latestComposite = snapshot?.live_benchmark.latest_scorecard.composite_pct ?? null;
-  const latestHeadroom = snapshot?.live_benchmark.latest_scorecard.headroom_pct ?? null;
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
 
   const allLive =
@@ -511,7 +509,7 @@ export function CockpitShell({
         {tab === 'benchmark' && (
           <>
             <div className="ck-sub-tabs">
-              <span className="ck-sub-label">Benchmark Dimension:</span>
+              <span className="ck-sub-label">Roofline Axis Focus:</span>
               <button
                 type="button"
                 className={`ck-sub-btn ${benchSub === 'all' ? 'on-bench' : ''}`}
@@ -519,10 +517,11 @@ export function CockpitShell({
                   setBenchSub('all');
                   navigate('benchmark', 'all');
                 }}
+                data-testid="bench-sub-all"
               >
-                All-Product Composite ({latestComposite !== null ? `${latestComposite.toFixed(1)}%` : 'Pending'})
+                All Roofline (Throughput + TTFT)
               </button>
-              {DIMENSION_ORDER.map((dimKey) => {
+              {(['decode', 'ttft'] as const).map((dimKey) => {
                 const dim = snapshot?.live_benchmark.latest_scorecard.dimensions[dimKey];
                 return (
                   <button
@@ -533,6 +532,7 @@ export function CockpitShell({
                       setBenchSub(dimKey);
                       navigate('benchmark', dimKey);
                     }}
+                    data-testid={`bench-sub-${dimKey}`}
                   >
                     {DIMENSION_META[dimKey].shortLabel} ({dim?.measured && dim.pct !== null ? `${dim.pct}%` : 'N/A'})
                   </button>
@@ -551,7 +551,7 @@ export function CockpitShell({
               </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
-              Roofline: 100% Max · Headroom: {latestHeadroom !== null ? `${latestHeadroom.toFixed(1)}%` : 'Awaiting Lab'}
+              X: Normalized AI (I*) · Y: Throughput / TTFT · Ridge I* = 1.0 (100% Ceiling)
             </span>
           </>
         )}

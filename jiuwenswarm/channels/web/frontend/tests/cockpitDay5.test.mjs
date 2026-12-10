@@ -11,10 +11,12 @@ import {
   DIMENSION_ORDER,
   ROOFLINE_DERIVATIONS,
   buildCockpitArtifact,
+  computeNormalizedRooflineGeometry,
   describeStepDetail,
   extractArmComparisonRows,
   formatRooflineSubstitution,
   isLabRequestBlocked,
+  rooflineRampPct,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
 
 test('ROOFLINE_DERIVATIONS covers all 5 physical product dimensions with inputs, formulas, and Q&A', () => {
@@ -114,4 +116,59 @@ test('readFactoryLocation resolves direct /software-factory paths straight into 
     loop: 'lab',
   });
   assert.equal(readFactoryLocation('', '/', ''), undefined);
+});
+
+test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and TTFT on right ceiling (I*>=1) strictly under y_roof', () => {
+  assert.equal(rooflineRampPct(0), 0);
+  assert.equal(rooflineRampPct(0.5), 50);
+  assert.equal(rooflineRampPct(1.0), 100);
+  assert.equal(rooflineRampPct(1.8), 100);
+
+  const sampleSeries = [
+    {
+      cycle: 1,
+      generation_label: 'Gen #25',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-mxfp4-baseline',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 2,
+      generation_label: 'Gen #30',
+      tag: 'Factory Opt',
+      task_id: 'run1-7-sm121-iq2xs-e2e',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+  ];
+
+  const geom = computeNormalizedRooflineGeometry(sampleSeries);
+  assert.equal(geom.decodePoints.length, 2);
+  assert.equal(geom.ttftPoints.length, 2);
+  for (const pt of geom.decodePoints) {
+    assert.ok(pt.normIntensity > 0 && pt.normIntensity <= 1.0, `Decode I* should be on left ramp: ${pt.normIntensity}`);
+    assert.ok(pt.attainedPct <= pt.localRoofPct, `Decode point must stay under memory ramp: ${pt.attainedPct} <= ${pt.localRoofPct}`);
+  }
+  // IQ2_XS run has higher arithmetic intensity than MXFP4 baseline
+  assert.ok(geom.decodePoints[1].normIntensity > geom.decodePoints[0].normIntensity);
+  for (const pt of geom.ttftPoints) {
+    assert.ok(pt.normIntensity >= 1.0 && pt.normIntensity <= 2.0, `TTFT I* should be on right ceiling: ${pt.normIntensity}`);
+    assert.equal(pt.localRoofPct, 100.0);
+    assert.ok(pt.attainedPct <= pt.localRoofPct);
+  }
 });

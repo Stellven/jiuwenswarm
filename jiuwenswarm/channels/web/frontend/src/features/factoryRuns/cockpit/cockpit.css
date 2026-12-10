@@ -641,6 +641,7 @@
 }
 
 @media (max-width: 1180px) {
+  .ck-kpi-grid-3,
   .ck-kpi-grid-4,
   .ck-kpi-grid-5,
   .ck-kpi-grid-6 {
@@ -651,6 +652,57 @@
   .ck-grid-3 {
     grid-template-columns: 1fr;
   }
+}
+
+.ck-kpi-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ck-guard-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 14px;
+  background: #f8fafc;
+  border: 1px solid var(--ck-border);
+  border-radius: 10px;
+  font-size: 11px;
+  color: #334155;
+}
+
+.ck-guard-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  font-family: var(--ck-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.ck-guard-chip.is-pass {
+  border-color: #86efac;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.ck-guard-chip.is-fail {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.ck-guard-chip.is-pending {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #92400e;
 }
 
 .ck-kpi-card {
