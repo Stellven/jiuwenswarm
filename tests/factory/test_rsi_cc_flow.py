@@ -233,9 +233,8 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
             values=profile['regression'] if native else {'tokens': -1}))
         proposal = dict(mode=mode, cc=cc, finding_ref=finding, finding_id=evidence['obs_id'],
                         why=why, capability=operation)
-        if parent:
-            proposal['parent_release'] = parent
         if mode == 'direct':
+            proposal['parent_release'] = parent
             proposal['check_profile'] = operation
         path = tmp_path / 'proposal.json'
         path.write_text(json.dumps(proposal))
@@ -251,6 +250,12 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
         sent = api.dispatch(store, 'task', 'scheduler.cc_request',
                             {'inputs': dict(node_id='inspect', **hint['request'])})['result']
         assert sent['admitted'], sent
+        if mode == 'indirect':
+            packet = dict(proposal=submission['proposal_id'], route=dict(home=str(home), task_id='task',
+                          node_id='inspect', finding_id=evidence['obs_id']))
+            reader = PACKAGE / 'operations/repair_receipts.py'
+            rows = json.loads(subprocess.check_output([sys.executable, str(reader)], input=json.dumps(packet), text=True))
+            assert dict(kind='scheduler_parent', ref=sent['request_id'], parent_release=parent) in rows
         if mode != 'direct':
             # Only the generative roles are deterministic test substitutes.
             run = cc_factory.run

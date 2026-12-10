@@ -140,7 +140,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
   const {signature, review, standing} = await readReview(directory, report, source);
-  if (!review) return digest(['sealed-comparison/1', opportunityMetricPolicyPin, signature]);
+  if (!review) return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
@@ -153,7 +153,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest([opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 
@@ -202,6 +202,7 @@ export async function decideReport({controller, config, mapRef, directory, sourc
   const comparisonRefs = comparison.comparisons.length ? [artifact(controller,'m2_sealed_arm_comparison',{
     receipt_ref:report.ref, run_id:packet.run_id, request_id:packet.request_id, report_sha256:packet.artifact.sha256,
     package_id:packet.package_id, contract_sha256:request.contract_sha256, admitted_release_digest:request.admitted_release_digest,
+    arm_identities:Object.fromEntries(Object.entries(request.arms).map(([arm,subject])=>[arm,subject.identity])),
     lab:request.report.lab, model_pack_sha256:request.report.admitted_pack_sha256 ?? null,
     workload_sha256:request.report.admitted_workload_sha256 ?? null, comparisons:comparison.comparisons,
   })] : [];

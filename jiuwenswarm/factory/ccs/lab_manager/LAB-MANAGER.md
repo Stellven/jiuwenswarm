@@ -59,6 +59,12 @@ deliverables: {raw_samples: true, files: [{name: ttft-samples}], sections: [setu
 constraints: {lab_profile: spark-gb10}
 ```
 
+## Measuring an image-backed capsule repair
+
+For an RSI performance case, the Factory queue can attest a `decode_ms_per_token` comparison on a format-1 contract. Declare baseline and candidate roles in the contract's `arms` and the metric as `{unit: ms/token, better: lower}` under `measurement.metrics`. Use one test naming both arms, one execution per arm, and enroll a null workload selector for this queue metric. Compose the admitted package from the requesting node. Each `container_image` subject needs a successful build attempt and an immutable image ID. Set `subjects.<subject>.identity.capsule_execution` to `{release: "<CCv2 release digest>", operation: "<capability>"}`.
+
+The Manager verifies that the selected capability binds the admitted image and the exact `/app/<tool>` command with the frozen arguments. The queue runs each arm independently. RSI checks the worker's recorded image and argv, the task-scoped Manager evaluation of raw engine timings, and the report cell. Distinct parent and child executions with distinct executable descriptors can settle an enrolled claim. Existing reports, shared executable descriptors, and adapters without these execution receipts leave the case waiting.
+
 ## Source instead of an image
 
 When the lab machine has another architecture (an x86 factory, an arm64 lab), ship source: `source_bundle` with your checkout, the `base` commit the lab can fetch (upstream or your fork; `include_base: true` ships the history too) and a lab recipe (for example `llama-server-cuda-sm121`). Put the returned `subject` in the lab task. The lab rebuilds exactly your tree (it checks the git tree hash), builds natively in a warm build directory and reports the image it built under `builds`.
