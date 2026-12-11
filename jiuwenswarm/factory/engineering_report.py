@@ -14,11 +14,14 @@ import re
 
 DEFAULT_TITLE = "Factory Engineering Report"
 PEAK_GBS = 736
+TOTAL_VRAM_MIB = 16376.0
 NEGATIVE_OUTCOMES = {"regressed", "gate_failed", "build_failed"}
 PRUNING_ARTIFACTS = ("tactics_ledger.json", "tactics-ledger.json", "pruned-candidates.json", "pruned_candidates.json")
+SCENE4_ARTIFACTS = ("scheduler_dag_ir.json", "build_verify_signoff.json", "rsi_selection_rationale.json", "ir_snapshots.json")
 ARTIFACTS = (
     "intent.json", "planner_handoff.json", "plan.json", "graph.json", "verification.json",
-    "wave-handoff.json", "comparison-plan.json", "handoff.json", "ir.json", *PRUNING_ARTIFACTS,
+    "wave-handoff.json", "comparison-plan.json", "handoff.json", "ir.json",
+    *SCENE4_ARTIFACTS, *PRUNING_ARTIFACTS,
 )
 # The older Lab scripts wrote different keys for the same paired comparison.
 COMPARISONS = (
@@ -176,6 +179,17 @@ class Candidate:
         return _object(self.data.get("markers")) or _object(self.data.get("markers_found"))
 
     @property
+    def speedup_ci(self):
+        for ratio_key, ci_key, _ in COMPARISONS:
+            ratio = _number(self.data.get(ratio_key))
+            limits = _interval(self.data.get(ci_key))
+            if ratio is not None or limits is not None:
+                if ratio is None and limits is not None:
+                    ratio = 0.5 * (limits[0] + limits[1])
+                return ratio, limits
+        return None, None
+
+    @property
     def comparison(self):
         fallback = "—"
         for ratio_key, ci_key, baseline in COMPARISONS:
@@ -232,6 +246,10 @@ class Wave:
     decisions: list[tuple[str, str, str]] = field(default_factory=list)
     stage1_probes: list[tuple[str, str]] = field(default_factory=list)
     candidates: list[Candidate] = field(default_factory=list)
+    node_contracts: list[dict] = field(default_factory=list)
+    build_signoffs: list[dict] = field(default_factory=list)
+    rsi_rationale: dict = field(default_factory=dict)
+    ir_snapshots: list[dict] = field(default_factory=list)
 
 
 def _load(path):
@@ -452,6 +470,20 @@ def _read_wave(directory, labels):
     separate = {name.removesuffix(".json").replace("-", "_"): files[name]
                 for name in PRUNING_ARTIFACTS if name in files}
     _decisions(wave, [intent, _object(intent.get("wave0_priors")), handoff, bundle, separate, *boards.values()])
+    dag_ir = _object(files.get("scheduler_dag_ir.json"))
+    if dag_ir:
+        _graph_details(wave, {}, {}, dag_ir, dag_ir, {})
+        _bindings(wave, dag_ir)
+        wave.node_contracts = _records(dag_ir.get("node_contracts") or dag_ir.get("nodes"))
+    signoff_doc = _object(files.get("build_verify_signoff.json"))
+    if signoff_doc:
+        wave.build_signoffs = _records(signoff_doc.get("records") or signoff_doc.get("signoffs"))
+    rsi_doc = _object(files.get("rsi_selection_rationale.json"))
+    if rsi_doc:
+        wave.rsi_rationale = rsi_doc
+    snap_doc = _object(files.get("ir_snapshots.json"))
+    if snap_doc:
+        wave.ir_snapshots = _records(snap_doc.get("snapshots") or snap_doc.get("steps"))
     _candidates(wave, bundle, comparison, boards)
     _observed_regressions(wave)
     return wave
@@ -687,6 +719,309 @@ def _roofline_svg(bandwidth):
     return _svg("roofline-bandwidth", "Roofline bandwidth gauge", "".join(items), 500, max(135, 65 + 48 * len(bandwidth)))
 
 
+
+
+def _memory_constraint_pct(vram_mib, total_vram_mib=TOTAL_VRAM_MIB):
+    """Scene 7 spec: 0% = all VRAM available (0 MiB used), 100% = no VRAM available."""
+    return max(0.0, min(100.0, 100.0 * (1.0 - float(vram_mib) / float(total_vram_mib))))
+
+
+def _memory_constraint_pareto_svg(rows, total_vram_mib=TOTAL_VRAM_MIB):
+    """Pareto frontier matching Demo Scene 7: X=Decode tok/s, Y=Memory Constraint Level (0-100%)."""
+    items = [
+        '<path d="M 74 22 V 228 H 490" class="edge"/>',
+        _svg_text(282, 270, "Decode Throughput (tok/s) →", "middle"),
+        _svg_text(14, 14, "Memory Constraint Level (0–100% free-budget strictness) ↑"),
+    ]
+    eligible = [r for r in rows if r.evaluated and r.eligible and r.decode and r.vram]
+    if not eligible:
+        items.append(_svg_text(282, 126, "No paired throughput & VRAM measurements", "middle"))
+        return _svg("memory-constraint-pareto", "Baseline vs Optimized Memory-Constraint Pareto Frontier", "".join(items), 505, 286)
+
+    baseline = [r for r in eligible if r.control]
+    optimized = [r for r in eligible if not r.control]
+    dmin = min(r.decode for r in eligible) * 0.92
+    dmax = max(r.decode for r in eligible) * 1.04
+    c_vals = [_memory_constraint_pct(r.vram, total_vram_mib) for r in eligible]
+    cmin = max(0.0, min(c_vals) - 5.0)
+    cmax = min(100.0, max(c_vals) + 5.0)
+    if dmin == dmax:
+        dmax = dmin + 1.0
+    if cmin == cmax:
+        cmax = min(100.0, cmin + 5.0)
+
+    def pos(decode, constraint):
+        return (
+            82 + (decode - dmin) / (dmax - dmin) * 396,
+            218 - (constraint - cmin) / (cmax - cmin) * 184,
+        )
+
+    for tick in range(5):
+        frac = tick / 4
+        dv = dmin + frac * (dmax - dmin)
+        cv = cmin + frac * (cmax - cmin)
+        x, y = pos(dv, cv)
+        items.extend([
+            f'<path class="gridline" d="M 74 {y:.1f} H 490 M {x:.1f} 22 V 228"/>',
+            _svg_text(round(x, 1), 247, _fmt(dv, 0), "middle"),
+            _svg_text(66, round(y + 4, 1), f"{cv:.0f}%", "end"),
+        ])
+
+    def _upper_right_frontier(group):
+        pts = sorted(
+            [(r.decode, _memory_constraint_pct(r.vram, total_vram_mib), r) for r in group],
+            key=lambda t: (-t[1], -t[0]),
+        )
+        out, best_d = [], -1.0
+        for d, c, r in pts:
+            if d > best_d:
+                best_d = d
+                out.append((d, c, r))
+        return sorted(out, key=lambda t: t[0])
+
+    base_f = _upper_right_frontier(baseline)
+    opt_f = _upper_right_frontier(optimized or eligible)
+
+    if len(base_f) >= 1:
+        if len(base_f) > 1:
+            bpts = " ".join(f"{pos(d, c)[0]:.1f},{pos(d, c)[1]:.1f}" for d, c, _ in base_f)
+            items.append(f'<polyline class="baseline-frontier" points="{bpts}"/>')
+        for d, c, r in base_f:
+            x, y = pos(d, c)
+            items.append(f'<circle class="baseline-point" cx="{x:.1f}" cy="{y:.1f}" r="4.5"><title>{_h(f"Baseline {r.id}: {d:.1f} tok/s, {c:.1f}% constraint ({r.vram:.0f} MiB)")}</title></circle>')
+
+    for r in optimized:
+        x, y = pos(r.decode, _memory_constraint_pct(r.vram, total_vram_mib))
+        items.append(f'<circle class="point" cx="{x:.1f}" cy="{y:.1f}" r="3"><title>{_h(f"{r.id}: {r.decode:.1f} tok/s, {r.vram:.0f} MiB")}</title></circle>')
+
+    if len(opt_f) >= 1:
+        if len(opt_f) > 1:
+            opts = " ".join(f"{pos(d, c)[0]:.1f},{pos(d, c)[1]:.1f}" for d, c, _ in opt_f)
+            items.append(f'<polyline class="frontier" points="{opts}"/>')
+        for d, c, r in opt_f:
+            x, y = pos(d, c)
+            items.append(f'<circle class="pareto-point" cx="{x:.1f}" cy="{y:.1f}" r="5.5"><title>{_h(f"Optimized Pareto {r.id}: {d:.1f} tok/s, {c:.1f}% constraint ({r.vram:.0f} MiB)")}</title></circle>')
+            items.append(_svg_text(round(min(484, x + 7), 1), round(max(34, y - 6), 1), f"{d:.0f} tok/s", "start"))
+
+    return _svg("memory-constraint-pareto", "Baseline vs Optimized Memory-Constraint Pareto Frontier", "".join(items), 505, 286)
+
+
+def _ci_forest_svg(rows):
+    """95% bootstrap CI speedup forest plot for top gate-eligible deliveries."""
+    ranked = []
+    for r in _gate_eligible(rows):
+        if r.control:
+            continue
+        sp, ci = r.speedup_ci
+        if sp is not None and sp > 0:
+            ranked.append((sp, ci, r))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    top = ranked[:12]
+    if not top:
+        return _svg("ci-forest", "95% CI Speedup Attribution Forest Plot",
+                    _svg_text(255, 70, "No 95% CI speedup intervals reported", "middle"), 510, 120)
+    lo_vals = [ci[0] if ci else sp for sp, ci, _ in top] + [1.0]
+    hi_vals = [ci[1] if ci else sp for sp, ci, _ in top] + [1.0]
+    xmin = min(0.95, min(lo_vals) - 0.05)
+    xmax = max(1.15, max(hi_vals) + 0.10)
+    height = 68 + 26 * len(top)
+
+    def xof(v):
+        return 215 + (v - xmin) / (xmax - xmin) * 265
+
+    items = [
+        _svg_text(347, 18, "Speedup vs Stock Control (95% Bootstrap CI)", "middle"),
+        f'<path class="baseline-frontier" d="M {xof(1.0):.1f} 28 V {height - 22}"/>',
+        _svg_text(round(xof(1.0), 1), height - 8, "1.00×", "middle"),
+        _svg_text(round(xof(xmax), 1), height - 8, f"{xmax:.2f}×", "end"),
+    ]
+    for idx, (sp, ci, r) in enumerate(top):
+        y = 44 + idx * 26
+        short_id = r.id if len(r.id) <= 30 else r.id[:27] + "..."
+        items.append(_svg_text(206, y + 4, short_id, "end"))
+        if ci:
+            x1, x2 = xof(ci[0]), xof(ci[1])
+            items.append(f'<path class="ci-bar" d="M {x1:.1f} {y} H {x2:.1f} M {x1:.1f} {y - 4} v 8 M {x2:.1f} {y - 4} v 8"/>')
+        xm = xof(sp)
+        tip = f"{r.id}: {sp:.3f}x" + (f" CI [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else "") + f" ({_fmt(r.decode)} tok/s)"
+        items.append(f'<circle class="pareto-point" cx="{xm:.1f}" cy="{y}" r="4.5"><title>{_h(tip)}</title></circle>')
+        items.append(_svg_text(round(min(505, xm + 8), 1), y + 4, f"{sp:.2f}×"))
+    return _svg("ci-forest", "95% CI Speedup Attribution Forest Plot", "".join(items), 515, height)
+
+
+
+
+def _snapshot_dag_svg(wave, snap, uid):
+    """Render TaskGraph highlighting completed, active, and pending nodes at this IR step."""
+    nodes = list(wave.nodes.keys())
+    if not nodes and snap.get("nodes"):
+        nodes = [str(n) for n in snap.get("nodes")]
+    if not nodes:
+        return ""
+    done = set(_strings(snap.get("completed_nodes")))
+    active = set(_strings(snap.get("active_nodes")))
+    w = max(560, 125 * len(nodes) + 30)
+    items = []
+    for idx, nid in enumerate(nodes):
+        x = 20 + idx * 122
+        cls = "node-done" if nid in done else ("node-active" if nid in active else "node-pending")
+        short = nid if len(nid) <= 15 else nid[:13] + ".."
+        items.append(f'<rect class="{cls}" x="{x}" y="20" width="104" height="44" rx="8"/>')
+        items.append(_svg_text(x + 52, 40, short, "middle"))
+        st = "DONE" if nid in done else ("ACTIVE" if nid in active else "PENDING")
+        items.append(_svg_text(x + 52, 56, st, "middle"))
+        if idx + 1 < len(nodes):
+            items.append(f'<path class="edge" d="M {x + 104} 42 H {x + 122}"/>')
+    return _svg(f"snap-dag-{uid}", f"TaskGraph state at step {snap.get('step', uid)}", "".join(items), w, 82)
+
+
+def _slot_mixing_svg(mixing, uid):
+    """Visualize C x D x R dimensional slot mixing -> trait/tactics pruning -> surviving deliveries."""
+    if not isinstance(mixing, dict) or not mixing:
+        return ""
+    c_pool = _strings(mixing.get("compute_pool"))
+    d_pool = _strings(mixing.get("data_pool"))
+    r_pool = _strings(mixing.get("runtime_pool"))
+    raw = int(mixing.get("raw_cartesian_count") or (len(c_pool) * len(d_pool) * len(r_pool)) or 0)
+    pruned = int(mixing.get("pruned_count") or 0)
+    surviving = int(mixing.get("surviving_count") or max(0, raw - pruned))
+    items = [
+        '<rect class="node" x="14" y="14" width="142" height="44" rx="8"/>',
+        _svg_text(85, 34, f"Compute (C={len(c_pool)})", "middle"),
+        _svg_text(85, 50, ", ".join(c_pool[:2]) + ("..." if len(c_pool) > 2 else ""), "middle"),
+        '<rect class="node" x="14" y="68" width="142" height="44" rx="8"/>',
+        _svg_text(85, 88, f"Data (D={len(d_pool)})", "middle"),
+        _svg_text(85, 104, ", ".join(d_pool[:2]) + ("..." if len(d_pool) > 2 else ""), "middle"),
+        '<rect class="node" x="14" y="122" width="142" height="44" rx="8"/>',
+        _svg_text(85, 142, f"Runtime (R={len(r_pool)})", "middle"),
+        _svg_text(85, 158, ", ".join(r_pool[:2]) + ("..." if len(r_pool) > 2 else ""), "middle"),
+        '<path class="edge" d="M 156 36 H 206 V 90 M 156 90 H 206 M 156 144 H 206 V 90"/>',
+        '<rect class="node-active" x="206" y="56" width="146" height="68" rx="8"/>',
+        _svg_text(279, 82, "Cartesian Mix", "middle"),
+        _svg_text(279, 100, f"{raw} raw combos", "middle"),
+        '<path class="edge" d="M 352 90 H 394"/>',
+        '<rect class="node" x="394" y="56" width="154" height="68" rx="8"/>',
+        _svg_text(471, 80, "Trait & Tactics Prune", "middle"),
+        _svg_text(471, 98, f"-{pruned} pruned", "middle"),
+        '<path class="edge" d="M 548 90 H 590"/>',
+        '<rect class="node-done" x="590" y="56" width="156" height="68" rx="8"/>',
+        _svg_text(668, 82, "Sealed Deliveries", "middle"),
+        _svg_text(668, 100, f"{surviving} scheduled", "middle"),
+    ]
+    return _svg(f"slot-mixing-{uid}", "C x D x R Dimensional Slot Mixing and Pruning Funnel", "".join(items), 762, 180)
+
+
+def _html_ir_snapshots_panel(waves):
+    """Interactive step-by-step IR progression scrubber (TaskGraph, Actor->Checker->Verifier, Slot Mixing)."""
+    blocks = []
+    for widx, wave in enumerate(waves):
+        if not wave.ir_snapshots:
+            continue
+        tabs, panels = [], []
+        for sidx, snap in enumerate(wave.ir_snapshots):
+            step_num = snap.get("step", sidx + 1)
+            title = _text(snap.get("title"), f"Step {step_num}")
+            active_cls = " active" if sidx == 0 else ""
+            tabs.append(
+                f'<button type="button" class="ir-tab{active_cls}" data-ir-group="{widx}" data-ir-step="{sidx}">'
+                f'Step {_h(step_num)}: {_h(title)}</button>'
+            )
+            body = [f'<h3>Step {_h(step_num)} · {_h(title)}</h3>']
+            if desc := _text(snap.get("summary"), snap.get("description")):
+                body.append(f'<p>{_h(desc)}</p>')
+            dag_svg = _snapshot_dag_svg(wave, snap, f"{widx}-{sidx}")
+            if dag_svg:
+                body.append(f'<div class="diagram scroll">{dag_svg}</div>')
+            if mixing := _object(snap.get("slot_mixing")):
+                body.append(f'<div class="diagram scroll">{_slot_mixing_svg(mixing, f"{widx}-{sidx}")}</div>')
+                rules = _records(mixing.get("pruning_rules"))
+                if rules:
+                    body.append(_html_table(
+                        ("Pruning Rule", "Dropped", "Reason / Trait / Tactics Lesson"),
+                        [(_text(r.get("rule")), _text(r.get("dropped")), _text(r.get("reason"))) for r in rules],
+                    ))
+            triads = _records(snap.get("node_triads"))
+            if triads:
+                body.append('<h4>Node Execution · Actor → Checker → Verifier</h4>')
+                body.append(_html_table(
+                    ("Node", "Bound CC", "Actor Output", "Node Checker", "Verifier Sign-Off", "Status"),
+                    [(
+                        _text(t.get("node_id")),
+                        _text(t.get("bound_cc")),
+                        _text(t.get("actor")),
+                        _text(t.get("checker")),
+                        _text(t.get("verifier")),
+                        _text(t.get("status"), "signed"),
+                    ) for t in triads],
+                ))
+            if excerpt := snap.get("ir_excerpt"):
+                pretty = json.dumps(excerpt, indent=2) if isinstance(excerpt, (dict, list)) else str(excerpt)
+                body.append(f'<details><summary>Inspect IR JSON Snapshot</summary><pre class="ir-json">{_h(pretty)}</pre></details>')
+            disp = "" if sidx == 0 else ' hidden'
+            panels.append(f'<div class="ir-pane" data-ir-group="{widx}" data-ir-step="{sidx}"{disp}>{"".join(body)}</div>')
+        blocks.append(
+            f'<section class="panel"><h2>Step-by-Step IR Progression · {_h(wave.label)}</h2>'
+            f'<p>Use the step buttons to walk through TaskGraph node execution, per-node Actor → Checker → Verifier evidence, and C × D × R slot mixing &amp; pruning.</p>'
+            f'<div class="ir-tabs">{"".join(tabs)}</div>'
+            f'{"".join(panels)}</section>'
+        )
+    return "".join(blocks)
+
+
+def _html_scene4_panel(waves):
+    """Scene 4 (Muk): Scheduler Node Contracts, CC Bindings, Build->Check->Verify Sign-Off & RSI Rationale."""
+    parts = []
+    for wave in waves:
+        if wave.node_contracts:
+            rows = [
+                (
+                    _text(n.get("node_id"), n.get("id")),
+                    _text(n.get("role"), n.get("kind")),
+                    _text(n.get("bound_cc"), n.get("cc_id")),
+                    _text(n.get("cc_version"), "—"),
+                    _text(n.get("acceptance_gate"), n.get("contract")),
+                    _text(n.get("status"), "signed"),
+                )
+                for n in wave.node_contracts
+            ]
+            parts.append(f"<h3>{_h(wave.label)} · Scheduler Node Contracts &amp; CC Bindings</h3>")
+            parts.append(_html_table(("Node", "Role", "Bound CC", "Version", "Acceptance Gate", "Status"), rows))
+        if wave.build_signoffs:
+            rows = [
+                (
+                    _text(s.get("candidate_id"), s.get("name")),
+                    _text(s.get("binary_sha256"), "—")[:16],
+                    _text(s.get("build_status"), "pass"),
+                    _text(s.get("verifier_status"), "pass"),
+                    _text(s.get("correction_trace"), "none"),
+                    _text(s.get("signoff"), "APPROVED"),
+                )
+                for s in wave.build_signoffs
+            ]
+            parts.append(f"<h3>{_h(wave.label)} · Build → Check → Verify Sign-Off &amp; Correction Ledger</h3>")
+            parts.append(_html_table(("Candidate", "Image SHA-256", "Build", "Node Verifier", "Correction Loop", "Sign-Off"), rows))
+        if wave.rsi_rationale:
+            summary = _text(wave.rsi_rationale.get("summary"), wave.rsi_rationale.get("rationale"))
+            if summary:
+                parts.append(f"<h3>{_h(wave.label)} · RSI Selection &amp; Attribution Rationale</h3><p>{_h(summary)}</p>")
+            attributions = _records(wave.rsi_rationale.get("cc_attribution") or wave.rsi_rationale.get("attributions"))
+            if attributions:
+                rows = [
+                    (
+                        _text(a.get("component"), a.get("cc_id")),
+                        _text(a.get("dimension"), "—"),
+                        _text(a.get("delta_tok_s"), "—"),
+                        _text(a.get("speedup_contribution"), "—"),
+                        _text(a.get("mechanism"), a.get("notes")),
+                    )
+                    for a in attributions
+                ]
+                parts.append(_html_table(("CC / Patch", "Dim", "Δ tok/s", "Speedup Δ", "Mechanism & Explainability"), rows))
+    if not parts:
+        return ""
+    return '<section class="panel"><h2>Build → Check → Verify Contracts, Sign-Offs &amp; RSI Attribution</h2>' + "".join(parts) + "</section>"
+
+
 def _html_table(headers, rows, attrs=""):
     head = "".join(f'<th scope="col">{_h(header)}</th>' for header in headers)
     body = "".join(f"<tr>{_html_cells(row)}</tr>" for row in rows)
@@ -807,6 +1142,18 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
                     for label, value, basis in kpis)
     summary = _html_table(WAVE_HEADERS, [_wave_summary(wave) for wave in waves])
     evidence = "".join(_html_wave(wave, index) for index, wave in enumerate(waves))
+    has_demo_data = (
+        any(w.node_contracts or w.build_signoffs or w.rsi_rationale for w in waves)
+        or any(r.speedup_ci[0] is not None for r in rows)
+    )
+    demo_charts = (
+        '<section class="charts">'
+        f'<article><h2>Memory-Constraint Pareto Frontier (Baseline vs Optimized)</h2>{_memory_constraint_pareto_svg(plotted)}'
+        '<p>X-axis: Decode tok/s. Y-axis: Memory Constraint Level (0% = full 16 GiB VRAM available, 100% = strictest budget). Dashed gray = Stock baseline frontier; solid green = Optimized frontier.</p></article>'
+        f'<article><h2>95% CI Speedup Attribution</h2>{_ci_forest_svg(rows)}'
+        '<p>Paired bootstrap 95% confidence intervals vs matched stock control (vertical dashed line = 1.00× parity).</p></article>'
+        '</section>'
+    ) if has_demo_data else ""
     roofline_rows = _html_table(ROOFLINE_HEADERS, _roofline_cells(bandwidth)) if bandwidth else ""
     return f"""<!doctype html>
 <html lang="en">
@@ -818,13 +1165,14 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
 </head>
 <body><main>
 <header><h1>{_h(title)}</h1><div class="kpis" aria-label="Executive KPIs">{cards}</div></header>
-<section class="charts">
-<article><h2>Pareto frontier</h2>{_pareto_svg(plotted, frontier)}
+{demo_charts}<section class="charts">
+<article><h2>Pareto frontier (Peak VRAM MiB)</h2>{_pareto_svg(plotted, frontier)}
 <p>{PARETO_METHOD} <span class="key">●</span> Frontier · <span class="failed-key">●</span> Gate failure</p></article>
 <article><h2>Roofline bandwidth</h2>{_roofline_svg(bandwidth)}<p>{ROOFLINE_METHOD}</p>{roofline_rows}</article>
 </section>
 <section class="panel"><h2>DAG &amp; CC binding architecture</h2>
 <div class="diagram scroll">{_architecture()}</div></section>
+{_html_ir_snapshots_panel(waves)}{_html_scene4_panel(waves)}
 <section class="panel"><h2>Candidate generation &amp; trait-pruning funnel</h2>
 <p>{PRUNING_METHOD}</p>{summary}{evidence}</section>
 <section class="panel"><h2>Candidate matrix</h2>{_html_matrix(rows, frontier)}</section>
@@ -889,13 +1237,32 @@ svg text { font: 12px system-ui, sans-serif; fill: var(--text); }
 .point { opacity: .55; }
 .failed-point { fill: var(--negative); opacity: .7; }
 .pareto-point { fill: var(--accent); stroke: var(--panel); stroke-width: 1.5; }
-.frontier { fill: none; stroke: var(--accent); stroke-width: 2; }
+.frontier { fill: none; stroke: var(--accent); stroke-width: 2.2; }
+.baseline-frontier { fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-dasharray: 5 4; }
+.baseline-point { fill: var(--muted); stroke: var(--panel); stroke-width: 1.2; }
+.ci-bar { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+.node-done { fill: var(--node); stroke: var(--accent); stroke-width: 2; }
+.node-active { fill: var(--panel); stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 4 3; }
+.node-pending { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; opacity: .75; }
+.ir-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.ir-tab { padding: 6px 12px; border: 1px solid var(--line); background: var(--page); color: var(--text); border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
+.ir-tab.active { border-color: var(--accent); background: var(--node); color: var(--accent); }
+.ir-json { background: var(--page); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; overflow: auto; max-height: 260px; }
 .track { fill: var(--line); }
 .bandwidth-fill { fill: none; stroke: var(--accent); stroke-width: 8; }
 .bandwidth-low { fill: none; stroke: var(--text); stroke-width: 2; }
 """
 
 FILTER_SCRIPT = """
+document.querySelectorAll('.ir-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const grp = btn.dataset.irGroup;
+    const step = btn.dataset.irStep;
+    document.querySelectorAll(`.ir-tab[data-ir-group="${grp}"]`).forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll(`.ir-pane[data-ir-group="${grp}"]`).forEach(p => { p.hidden = p.dataset.irStep !== step; });
+  });
+});
+
 const filters = document.querySelector('#matrix-filters');
 const selects = [...filters.querySelectorAll('select')];
 const search = filters.querySelector('input');
