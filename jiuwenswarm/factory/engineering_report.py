@@ -911,6 +911,45 @@ def _slot_mixing_svg(mixing, uid):
     return _svg(f"slot-mixing-{uid}", "C x D x R Dimensional Slot Mixing and Pruning Funnel", "".join(items), 762, 180)
 
 
+
+
+def _hill_climb_svg(waves):
+    """Cross-run hill-climb trajectory across sequential waves (Run 5.1 -> 5.8+)."""
+    points = []
+    for wave in waves:
+        elig = _gate_eligible(wave.candidates)
+        if elig:
+            best = max(elig, key=lambda r: r.decode)
+            points.append((wave.label, best.decode, best.id))
+    if len(points) < 2:
+        return ""
+    ymin = min(p[1] for p in points) * 0.90
+    ymax = max(p[1] for p in points) * 1.06
+    if ymin == ymax:
+        ymax = ymin + 1.0
+    w, h = 680, 220
+
+    def pos(idx, val):
+        x = 76 + (idx / max(1, len(points) - 1)) * 560
+        y = 176 - (val - ymin) / (ymax - ymin) * 138
+        return x, y
+
+    items = [
+        '<path d="M 66 24 V 182 H 650" class="edge"/>',
+        _svg_text(358, 210, "Sequential Optimization Waves (Run 5.1 → 5.N) →", "middle"),
+        _svg_text(66, 16, "Best Certified Decode (tok/s) ↑"),
+    ]
+    poly = " ".join(f"{pos(i, v)[0]:.1f},{pos(i, v)[1]:.1f}" for i, (_, v, _) in enumerate(points))
+    items.append(f'<polyline class="frontier" points="{poly}"/>')
+    for idx, (label, val, best_id) in enumerate(points):
+        x, y = pos(idx, val)
+        short = label if len(label) <= 14 else label[:12] + ".."
+        items.append(f'<circle class="pareto-point" cx="{x:.1f}" cy="{y:.1f}" r="5"><title>{_h(f"{label}: {val:.1f} tok/s ({best_id})")}</title></circle>')
+        items.append(_svg_text(round(x, 1), round(max(34, y - 9), 1), f"{val:.1f}", "middle"))
+        items.append(_svg_text(round(x, 1), 196, short, "middle"))
+    return _svg("hill-climb-trajectory", "Cross-Run Hill-Climb Trajectory", "".join(items), w, h)
+
+
 def _html_ir_snapshots_panel(waves):
     """Interactive step-by-step IR progression scrubber (TaskGraph, Actor->Checker->Verifier, Slot Mixing)."""
     blocks = []
@@ -1146,6 +1185,12 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
         any(w.node_contracts or w.build_signoffs or w.rsi_rationale for w in waves)
         or any(r.speedup_ci[0] is not None for r in rows)
     )
+    hill_svg = _hill_climb_svg(waves) if len(waves) >= 2 else ""
+    hill_section = (
+        '<section class="panel"><h2>Cross-Run Hill-Climb Trajectory</h2>'
+        f'<div class="diagram scroll">{hill_svg}</div>'
+        '<p>Monotonic best certified decode throughput across sequential repeated-prompt runs.</p></section>'
+    ) if hill_svg else ""
     demo_charts = (
         '<section class="charts">'
         f'<article><h2>Memory-Constraint Pareto Frontier (Baseline vs Optimized)</h2>{_memory_constraint_pareto_svg(plotted)}'
@@ -1165,7 +1210,7 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
 </head>
 <body><main>
 <header><h1>{_h(title)}</h1><div class="kpis" aria-label="Executive KPIs">{cards}</div></header>
-{demo_charts}<section class="charts">
+{hill_section}{demo_charts}<section class="charts">
 <article><h2>Pareto frontier (Peak VRAM MiB)</h2>{_pareto_svg(plotted, frontier)}
 <p>{PARETO_METHOD} <span class="key">●</span> Frontier · <span class="failed-key">●</span> Gate failure</p></article>
 <article><h2>Roofline bandwidth</h2>{_roofline_svg(bandwidth)}<p>{ROOFLINE_METHOD}</p>{roofline_rows}</article>

@@ -623,6 +623,8 @@ def plan_dimensional_wave(
     slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
     parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
     tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
+    ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
+    include_stock_control: bool = True, telemetry_out: dict | None = None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -662,6 +664,95 @@ def plan_dimensional_wave(
                             if option.name != 'stock' for trait in option.cdr_traits}
                       for key, group in dimensions.items() if shape[key] > 1}
     rules = tuple(tactics_ledger or ())
+    if ranking_mode not in ('per_dimension', 'post_cartesian'):
+        raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
+
+    if ranking_mode == 'post_cartesian':
+        # Step A (Prune) -> Step B' (Bounded Cartesian Compose) -> Step C' (Joint Predictor & Top-N + Anchor)
+        per_slot_opts = []
+        for slot in ordered:
+            dim = _slot_dimension(slot)
+            if shape[dim] == 1:
+                per_slot_opts.append([(slot, baseline[slot.name])])
+            else:
+                per_slot_opts.append([(slot, opt) for opt in slot.options])
+        raw_total = 1
+        for group in per_slot_opts:
+            raw_total *= max(len(group), 1)
+
+        from itertools import islice
+        if raw_total <= cartesian_cap:
+            raw_iter = product(*per_slot_opts)
+        else:
+            # Strictly bounded guard: cap per-dimension soft width by cube root of cartesian_cap AND islice
+            dim_cap = max(2, int(cartesian_cap ** (1.0 / 3.0)))
+            pools = []
+            for key, group in dimensions.items():
+                future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
+                soft_w = min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
+                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor))
+            raw_iter = islice(
+                (
+                    tuple(sorted((pair for dim_sel in sel for pair in dim_sel), key=lambda p: p[0].name))
+                    for sel in product(*pools)
+                ),
+                cartesian_cap,
+            )
+
+        admissible_combos = []
+        pruned_count = 0
+        for sel in raw_iter:
+            combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
+            if _admissible_inputs(combo, rules) is not None:
+                admissible_combos.append(combo)
+            else:
+                pruned_count += 1
+
+        anchor_choices = {name: opt.name for name, opt in baseline.items()}
+        stock_choices = {name: 'stock' for name in options}
+        anchors, candidates, stock_fallback = [], [], None
+        for combo in admissible_combos:
+            if combo.choices == anchor_choices:
+                anchors.append(combo)
+            elif combo.choices == stock_choices and anchor_choices != stock_choices:
+                if include_stock_control:
+                    anchors.append(combo)
+                else:
+                    stock_fallback = combo  # Skip stock from candidate budget unless parent anchor was pruned
+            else:
+                candidates.append(combo)
+        if not anchors and stock_fallback is not None:
+            anchors.append(stock_fallback)
+
+        scored = []
+        for combo in candidates:
+            sc = float(predictor(combo)) if predictor is not None else 0.0
+            scored.append((sc, combo))
+        scored.sort(key=lambda item: (-item[0], tuple(sorted(item[1].choices.items()))))
+
+        limit = max_combos if max_combos is not None else (shape['C'] * shape['D'] * shape['R'])
+        # 100% of remaining N slots go to top-predicted new candidates + anchor(s)
+        selected = list(anchors[:limit])
+        for _, combo in scored:
+            if len(selected) >= limit:
+                break
+            selected.append(combo)
+
+        if telemetry_out is not None:
+            telemetry_out.update({
+                'ranking_mode': 'post_cartesian',
+                'raw_cartesian_count': raw_total,
+                'pruned_count': pruned_count,
+                'admissible_count': len(admissible_combos),
+                'surviving_count': len(selected),
+                'anchor_count': len(anchors),
+                'new_candidate_count': max(0, len(selected) - len(anchors)),
+                'top_scored': [
+                    {'choices': dict(c.choices), 'score': round(s, 4)} for s, c in scored[:min(12, len(scored))]
+                ],
+            })
+        return selected
+
     pools = []
     for key, group in dimensions.items():
         future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
@@ -675,6 +766,11 @@ def plan_dimensional_wave(
             batch.append(combo)
             if len(batch) == max_combos:
                 break
+    if telemetry_out is not None:
+        telemetry_out.update({
+            'ranking_mode': 'per_dimension',
+            'surviving_count': len(batch),
+        })
     return batch
 
 

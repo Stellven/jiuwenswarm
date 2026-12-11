@@ -139,6 +139,8 @@
         "placement.build_weight_placement_planner",
         "routing.build_expert_demand_predictor",
         "runtime.build_mamba_spec_rollback",
+        "scheduler.dispatch_cdr_matrix",
+        "scheduler.select_cdr_wave",
         "serving.pd_disaggregated_parallelism",
         "tool.expert_precision_pack",
         "weights.build_checkpoint_reader",
