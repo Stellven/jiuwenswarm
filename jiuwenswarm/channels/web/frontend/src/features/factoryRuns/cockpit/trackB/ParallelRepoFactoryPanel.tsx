@@ -104,6 +104,16 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
     }
   };
 
+  const handleLaunchDemo = () => {
+    const created = trackB.launchDemoRun({
+      repo_url: repoUrl.trim() || 'https://github.com/Eriskii/erisinky',
+      synthesis_mode: synthesisMode,
+      model_filename: modelFilename,
+      use_cached_repo: useCachedRepo,
+    });
+    onNotify(`Track B benchmark ready (${created.run_id})`);
+  };
+
   const handleOpenTrackBArtifact = async (runId: string, filename: string) => {
     try {
       const art = await trackB.fetchArtifact(runId, filename);
@@ -281,6 +291,16 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
           >
             <Play size={13} aria-hidden />
             <span>{trackB.launching ? 'Launching…' : 'Launch Parallel Run'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="ck-btn ck-btn-l2 ck-tb-launch-btn"
+            onClick={handleLaunchDemo}
+            data-testid="track-b-launch-demo-btn"
+          >
+            <Play size={13} aria-hidden />
+            <span>Launch Demo</span>
           </button>
         </div>
       </section>
