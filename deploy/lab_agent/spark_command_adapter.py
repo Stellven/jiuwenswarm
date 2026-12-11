@@ -2050,21 +2050,28 @@ def _native_bluezone_gpu():
     }
 
 
-def prepare_native_pair(document, baseline_image=None, *, directory, native_gpu=False):
-    expected_series = ((document.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+def _prepare_native_gpu(expected_series, *, native_gpu):
     if expected_series is not None and (
         not native_gpu or os.environ.get("FACTORY_LAB_EXECUTION_MODE") != "native_x86_64"
     ):
         raise ValueError("The sealed Bluezone CUDA runtime requires an explicitly configured native_x86_64 GPU worker")
+    if not native_gpu:
+        return None
+    gpu = _native_bluezone_gpu()
+    if expected_series is not None and gpu["cuda_series"] != expected_series:
+        raise ValueError(f"The sealed Bluezone runtime requires CUDA {expected_series}; worker loaded {gpu['cuda_series']}")
+    return gpu
+
+
+def prepare_native_pair(document, baseline_image=None, *, directory, native_gpu=False):
+    expected_series = ((document.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+    gpu = _prepare_native_gpu(expected_series, native_gpu=native_gpu)
     binaries = {}
     if baseline_image is not None:
         stock = os.environ.get("FACTORY_LAB_STOCK_BINARY")
         if not stock:
             raise ValueError("Paired native verification requires FACTORY_LAB_STOCK_BINARY")
         binaries[baseline_image] = _checked_binary(stock, baseline_image.removeprefix("sha256:"))
-    gpu = _native_bluezone_gpu() if native_gpu else None
-    if expected_series is not None and gpu["cuda_series"] != expected_series:
-        raise ValueError(f"The sealed Bluezone runtime requires CUDA {expected_series}; worker loaded {gpu['cuda_series']}")
     candidate = _native_candidate(document, directory, cuda=native_gpu, pinned_gpu=native_gpu)
     if baseline_image is not None and binaries[baseline_image][1] == candidate[1]:
         raise ValueError("Stock and candidate must identify distinct native executables")
@@ -2185,6 +2192,7 @@ def _compiled_metric_samples(metric: str, data: dict) -> list:
 
 
 def preflight(package_path: Path) -> int:
+    from jiuwenswarm.factory.lab_agent import lab_profile
     from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject, resolve_source_model
 
     try:
@@ -2193,7 +2201,15 @@ def preflight(package_path: Path) -> int:
         print("Could not read the Lab package for preflight", file=sys.stderr)
         return 2
     if PAIRED_VERIFICATION_EXTENSION in (package["contract"]["document"].get("extensions") or {}):
-        # The command validates this benchmark after the worker stages the admission.
+        target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package)
+        release_doc = (package.get("release") or {}).get("document") or {}
+        expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+        try:
+            # Probe local prerequisites before claiming. The full run still verifies admitted payloads.
+            _prepare_native_gpu(expected_series, native_gpu=target_profile == "bluezone-sm89")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"native_gpu_not_ready: {exc}")
+            return 3
         return 0
     try:
         subject = native_source_subject(package)
