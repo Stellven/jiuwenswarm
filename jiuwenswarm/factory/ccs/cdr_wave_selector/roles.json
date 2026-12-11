@@ -1,0 +1,38 @@
+{
+  "format": "factory-roles/2",
+  "agent_contract": {
+    "runtime": "openjiuwen.deep_agent",
+    "progressive_tools": true,
+    "max_output_bytes": 8192,
+    "subagent_capable": true,
+    "skill_entrypoint": "METHOD.md"
+  },
+  "materials": {
+    "method": {
+      "kind": "method",
+      "for": "actor"
+    },
+    "skill": {
+      "kind": "skill",
+      "for": "actor"
+    },
+    "checker": {
+      "kind": "reference",
+      "for": "checker"
+    },
+    "roles": {
+      "kind": "reference",
+      "for": "both"
+    }
+  },
+  "capabilities": {
+    "select_wave": {
+      "kind": "tool",
+      "for": "actor"
+    },
+    "verify": {
+      "kind": "tool",
+      "for": "checker"
+    }
+  }
+}
