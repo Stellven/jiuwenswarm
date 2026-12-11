@@ -21,7 +21,7 @@ def _resolve_hw(target: object) -> tuple[float, float]:
     try:
         from jiuwenswarm.factory.targets import hardware_spec
         spec = hardware_spec(name)
-        return float(spec["peak_bw_gb_s"]), float(spec["vram_gib"])
+        return float(spec["peak_bw_gbs"]), float(spec["usable_vram_gib"])
     except KeyError:
         if name in _CANONICAL_SPECS:
             return _CANONICAL_SPECS[name]
@@ -95,16 +95,19 @@ def _verify(inp: dict) -> dict:
     if not isinstance(prof, dict):
         return {"done": False, "checks": [{"name": "valid_profile_object", "ok": False}]}
     try:
+        expected_peak, _ = _resolve_hw(prof.get("target_profile"))
         peak = _req_pos_float(prof.get("peak_bw_gb_s"), "peak_bw_gb_s")
         ach = _req_pos_float(prof.get("achieved_bw_gb_s"), "achieved_bw_gb_s")
         pos_ok = True
+        peak_matches = abs(peak - expected_peak) <= 0.5
     except ValueError:
-        peak, ach, pos_ok = 0.0, 0.0, False
+        peak, ach, pos_ok, peak_matches = 0.0, 0.0, False, False
     bclass = prof.get("bottleneck_class")
     checks = [
         {"name": "positive_bandwidth", "ok": pos_ok},
-        {"name": "physical_ceiling_plausible", "ok": pos_ok and ach <= peak * 1.15},
-        {"name": "valid_bottleneck_class", "ok": bclass in {"launch_overhead", "memory_bandwidth", "compute"}},
+        {"name": "peak_matches_target_profile", "ok": peak_matches},
+        {"name": "physical_ceiling_plausible", "ok": pos_ok and peak_matches and ach <= peak * 1.15},
+        {"name": "valid_bottleneck_class", "ok": isinstance(bclass, str) and bclass in {"launch_overhead", "memory_bandwidth", "compute"}},
         {"name": "non_empty_recommendations", "ok": isinstance(recs, list) and len(recs) > 0 and all(isinstance(x, str) and x for x in recs)},
     ]
     return {"done": all(c["ok"] for c in checks), "checks": checks}
@@ -120,6 +123,8 @@ def main() -> int:
         req = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError as exc:
         return _error("invalid_json", str(exc))
+    if not isinstance(req, dict):
+        return _error("invalid_json", "request must be a JSON object")
     cap = req.get("capability")
     inp = req.get("inputs") or {}
     if not isinstance(inp, dict):

@@ -18,7 +18,7 @@ def _vram_limit_mib(target: object) -> int:
     name = target.strip()
     try:
         from jiuwenswarm.factory.targets import hardware_spec
-        return int(float(hardware_spec(name)["vram_gib"]) * 1024)
+        return int(float(hardware_spec(name)["usable_vram_gib"]) * 1024)
     except (KeyError, ImportError):
         if name in _CANONICAL_SPECS:
             return int(_CANONICAL_SPECS[name][1] * 1024)
@@ -49,8 +49,7 @@ def _plan_draft_spec(inp: dict) -> dict:
 
     target_vram = _req_pos_int(inp.get("target_vram_mib"), "target_vram_mib")
     draft_vram = _req_pos_int(inp.get("draft_vram_mib"), "draft_vram_mib")
-    raw_dm = inp.get("draft_max")
-    draft_max = 5 if raw_dm is None else _req_pos_int(raw_dm, "draft_max")
+    draft_max = 5 if "draft_max" not in inp else _req_pos_int(inp.get("draft_max"), "draft_max")
     draft_path = inp.get("draft_model_path")
 
     if "C:mamba_rollback" not in traits:
@@ -89,7 +88,7 @@ def _verify(inp: dict) -> dict:
     traits = inp.get("compute_traits")
     opt = inp.get("runtime_option")
     total_vram = _req_pos_int(inp.get("total_vram_mib"), "total_vram_mib")
-    if not isinstance(traits, list) or not isinstance(opt, dict):
+    if not isinstance(traits, list) or not all(isinstance(t, str) for t in traits) or not isinstance(opt, dict):
         return {"done": False, "checks": [{"name": "valid_inputs", "ok": False}]}
 
     flags = opt.get("launch_flags")
@@ -98,7 +97,7 @@ def _verify(inp: dict) -> dict:
     if isinstance(flags, list) and len(flags) == 8 and all(isinstance(x, str) for x in flags):
         if (
             flags[0] == "--model-draft" and _is_safe_model_path(flags[1])
-            and flags[2] == "--draft-max" and flags[3].isdigit()
+            and flags[2] == "--draft-max" and flags[3].isascii() and flags[3].isdigit()
             and flags[4] == "--draft-min" and flags[5] == "1"
             and flags[6] == "--draft-p-min" and flags[7] == "0.75"
         ):
@@ -130,6 +129,8 @@ def main() -> int:
         req = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError as exc:
         return _error("invalid_json", str(exc))
+    if not isinstance(req, dict):
+        return _error("invalid_json", "request must be a JSON object")
     cap = req.get("capability")
     inp = req.get("inputs") or {}
     if not isinstance(inp, dict):
