@@ -30,9 +30,6 @@ capabilities:
       arithmetic_intensity_ratio:
         kind: json
         optional: true
-      out_path:
-        kind: text
-        optional: true
     gives:
       profile:
         kind: json

@@ -46,7 +46,7 @@ capabilities:
     changes:
     - process.exec
   verify:
-    does: Verify Mamba2 rollback trait requirement, draft_max bounds, and VRAM ceiling for a draft speculative config.
+    does: Verify Mamba2 rollback trait requirement, argv safety, draft_max bounds, env flags, and VRAM ceiling.
     takes:
       compute_traits:
         kind: json

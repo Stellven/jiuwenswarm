@@ -2,33 +2,52 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
-from pathlib import Path
 
-_FALLBACK_SPECS = {
+# Canonical hardware limits matching jiuwenswarm/factory/targets.py HARDWARE_SPECS
+_CANONICAL_SPECS: dict[str, tuple[float, float]] = {
     "bluezone-sm89": (736.0, 16.0),
+    "spark-gb10": (273.0, 121.69),
     "dgx-spark-gb10": (273.0, 121.69),
     "dgx-spark": (273.0, 121.69),
 }
 
 
-def _resolve_hw(target: str) -> tuple[float, float]:
+def _resolve_hw(target: object) -> tuple[float, float]:
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target_profile must be a non-empty string")
+    name = target.strip()
     try:
-        from jiuwenswarm.factory.targets import resolve_hardware_spec
-        s = resolve_hardware_spec(target)
-        return float(s.peak_bandwidth_gb_s), float(s.vram_gib)
-    except Exception:
-        return _FALLBACK_SPECS.get(target, (736.0, 16.0))
+        from jiuwenswarm.factory.targets import hardware_spec
+        spec = hardware_spec(name)
+        return float(spec["peak_bw_gb_s"]), float(spec["vram_gib"])
+    except KeyError:
+        if name in _CANONICAL_SPECS:
+            return _CANONICAL_SPECS[name]
+        raise ValueError(f"unknown target_profile: {name}") from None
+    except ImportError:
+        if name in _CANONICAL_SPECS:
+            return _CANONICAL_SPECS[name]
+        raise ValueError(f"unknown target_profile: {name}") from None
+
+
+def _req_pos_float(val: object, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a positive number")
+    out = float(val)
+    if not math.isfinite(out) or out <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return out
 
 
 def _profile_decode(inp: dict) -> dict:
-    target = str(inp.get("target_profile") or "bluezone-sm89")
+    target = inp.get("target_profile")
     peak_bw, _ = _resolve_hw(target)
-    tok_s = float(inp["measured_tok_s"])
-    active_gb = float(inp["active_bytes_gb"])
-    ai_ratio = float(inp.get("arithmetic_intensity_ratio") or 0.45)
-    if tok_s <= 0 or active_gb <= 0:
-        raise ValueError("measured_tok_s and active_bytes_gb must be positive")
+    tok_s = _req_pos_float(inp.get("measured_tok_s"), "measured_tok_s")
+    active_gb = _req_pos_float(inp.get("active_bytes_gb"), "active_bytes_gb")
+    ai_raw = inp.get("arithmetic_intensity_ratio")
+    ai_ratio = 0.45 if ai_raw is None else _req_pos_float(ai_raw, "arithmetic_intensity_ratio")
 
     tok_ms = 1000.0 / tok_s
     achieved_bw = tok_s * active_gb
@@ -55,7 +74,7 @@ def _profile_decode(inp: dict) -> dict:
         ]
 
     profile = {
-        "target_profile": target,
+        "target_profile": str(target).strip(),
         "peak_bw_gb_s": round(peak_bw, 2),
         "measured_tok_s": round(tok_s, 3),
         "active_bytes_gb": round(active_gb, 4),
@@ -67,40 +86,53 @@ def _profile_decode(inp: dict) -> dict:
         "arithmetic_intensity_ratio": round(ai_ratio, 3),
         "bottleneck_class": bclass,
     }
-    out_path = inp.get("out_path")
-    if out_path:
-        p = Path(str(out_path))
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"profile": profile, "recommended_ccs": recs}, indent=2), encoding="utf-8")
     return {"profile": profile, "recommended_ccs": recs}
 
 
 def _verify(inp: dict) -> dict:
-    prof = inp.get("profile") or {}
-    recs = inp.get("recommended_ccs") or []
-    peak = float(prof.get("peak_bw_gb_s") or 0.0)
-    ach = float(prof.get("achieved_bw_gb_s") or 0.0)
+    prof = inp.get("profile")
+    recs = inp.get("recommended_ccs")
+    if not isinstance(prof, dict):
+        return {"done": False, "checks": [{"name": "valid_profile_object", "ok": False}]}
+    try:
+        peak = _req_pos_float(prof.get("peak_bw_gb_s"), "peak_bw_gb_s")
+        ach = _req_pos_float(prof.get("achieved_bw_gb_s"), "achieved_bw_gb_s")
+        pos_ok = True
+    except ValueError:
+        peak, ach, pos_ok = 0.0, 0.0, False
     bclass = prof.get("bottleneck_class")
     checks = [
-        {"name": "positive_bandwidth", "ok": peak > 0 and ach > 0},
-        {"name": "physical_ceiling_plausible", "ok": peak > 0 and ach <= peak * 1.15},
+        {"name": "positive_bandwidth", "ok": pos_ok},
+        {"name": "physical_ceiling_plausible", "ok": pos_ok and ach <= peak * 1.15},
         {"name": "valid_bottleneck_class", "ok": bclass in {"launch_overhead", "memory_bandwidth", "compute"}},
-        {"name": "non_empty_recommendations", "ok": isinstance(recs, list) and len(recs) > 0},
+        {"name": "non_empty_recommendations", "ok": isinstance(recs, list) and len(recs) > 0 and all(isinstance(x, str) and x for x in recs)},
     ]
     return {"done": all(c["ok"] for c in checks), "checks": checks}
 
 
+def _error(code: str, message: str) -> int:
+    print(json.dumps({"outcome": "error", "error": {"code": code, "message": message}}))
+    return 0
+
+
 def main() -> int:
-    req = json.loads(sys.stdin.read() or "{}")
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError as exc:
+        return _error("invalid_json", str(exc))
     cap = req.get("capability")
     inp = req.get("inputs") or {}
-    if cap == "profile_decode":
-        out = _profile_decode(inp)
-    elif cap == "verify":
-        out = _verify(inp)
-    else:
-        print(json.dumps({"outcome": "error", "error": f"unknown capability: {cap}"}))
-        return 1
+    if not isinstance(inp, dict):
+        return _error("invalid_input", "inputs must be a JSON object")
+    try:
+        if cap == "profile_decode":
+            out = _profile_decode(inp)
+        elif cap == "verify":
+            out = _verify(inp)
+        else:
+            return _error("unknown_capability", f"unknown capability: {cap}")
+    except ValueError as exc:
+        return _error("invalid_input", str(exc))
     print(json.dumps({"outcome": "ok", "outputs": out}))
     return 0
 
