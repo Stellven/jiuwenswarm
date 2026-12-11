@@ -1,27 +1,41 @@
-import { useMemo, useState } from 'react';
-import { Copy, Play } from 'lucide-react';
-import type { CdrWavesPayload } from './cockpitApi';
-import { HARDWARE_MODEL_PROFILES, type HardwareProfileId } from './cockpitModel';
+import { useEffect, useMemo, useState } from 'react';
+import { Copy, Play, Repeat, Square } from 'lucide-react';
+import {
+  cockpitApi,
+  type CdrWavesPayload,
+  type ContinuousRunCampaign,
+  type ContinuousRunsPayload,
+} from './cockpitApi';
+import {
+  HARDWARE_MODEL_PROFILES,
+  buildContinuousRunSchedule,
+  type HardwareProfileId,
+} from './cockpitModel';
 import { getApiBase } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
   cdrWaves?: CdrWavesPayload | null;
+  continuousRuns?: ContinuousRunsPayload | null;
   defaultProfile?: HardwareProfileId;
   initialParentWinner?: string;
+  initialContinuousMode?: boolean;
 }
 
 const PRESET_SHAPES = ['4x2x2', '8x2x4', '1x2x8'] as const;
+const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
 
 const PROMPT_PRESETS: Array<{
   label: string;
   profile: HardwareProfileId;
   shape: string;
+  deliveriesPerRun: number;
   prompt: string;
 }> = [
   {
-    label: 'Granite Big-Jump (bluezone-sm89)',
+    label: 'Granite Hill-Climb (bluezone-sm89)',
     profile: 'bluezone-sm89',
-    shape: '8x2x4',
+    shape: '4x2x4',
+    deliveriesPerRun: 32,
     prompt:
       'Accelerate Granite-4.0-H-Tiny (7B-A1B) useful decode throughput on bluezone-sm89 (2x RTX 4080 SUPER, 16,376 MiB VRAM/card) across Q4_K_M and Q2_K strata with Stage 1 & greedy parity gates.',
   },
@@ -29,6 +43,7 @@ const PROMPT_PRESETS: Array<{
     label: 'MiMo IQ2_XS (spark-gb10)',
     profile: 'spark-gb10',
     shape: '4x2x2',
+    deliveriesPerRun: 16,
     prompt:
       'Optimize MiMo (>200B MoE) decode throughput and Client TTFT on spark-gb10 (DGX Spark GB10, 108 GiB cgroup cap) with paired baseline vs candidate verification.',
   },
@@ -36,21 +51,49 @@ const PROMPT_PRESETS: Array<{
 
 export function CdrWaveIntakeCard({
   cdrWaves,
+  continuousRuns,
   defaultProfile = 'bluezone-sm89',
   initialParentWinner = '',
+  initialContinuousMode = true,
 }: CdrWaveIntakeCardProps) {
   const [prompt, setPrompt] = useState<string>(PROMPT_PRESETS[0].prompt);
   const [targetProfile, setTargetProfile] = useState<HardwareProfileId>(defaultProfile);
-  const [dimensionShape, setDimensionShape] = useState<string>('8x2x4');
+  const [dimensionShape, setDimensionShape] = useState<string>('4x2x4');
   const [parentWinner, setParentWinner] = useState<string>(initialParentWinner);
+
+  // Issue #258: Continuous Run (N Iterations) controls
+  const [continuousMode, setContinuousMode] = useState<boolean>(initialContinuousMode);
+  const [iterationsK, setIterationsK] = useState<number>(8);
+  const [deliveriesPerRun, setDeliveriesPerRun] = useState<number>(32);
+  const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
+  const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
+  const [stopping, setStopping] = useState<boolean>(false);
+
   const [submitState, setSubmitState] = useState<{ tone: 'idle' | 'ok' | 'info' | 'err'; message: string }>({
     tone: 'idle',
     message: '',
   });
 
+  useEffect(() => {
+    if (initialParentWinner) {
+      setParentWinner(initialParentWinner);
+    }
+  }, [initialParentWinner]);
+
+  // Prefer live server campaign from snapshot.continuous_runs if present
+  const activeCampaign: ContinuousRunCampaign | null = useMemo(() => {
+    const serverCampaigns = continuousRuns?.campaigns ?? [];
+    if (continuousRuns?.active_campaign_id) {
+      const hit = serverCampaigns.find((c) => c.campaign_id === continuousRuns.active_campaign_id);
+      if (hit) return hit;
+    }
+    if (serverCampaigns.length > 0) return serverCampaigns[0];
+    return localCampaign;
+  }, [continuousRuns, localCampaign]);
+
   const parentOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
-      { value: '', label: 'None (start from GPU stock baseline)' },
+      { value: '', label: 'None (start Iteration 1 from GPU stock baseline)' },
     ];
     for (const step of cdrWaves?.carryover_progression ?? []) {
       opts.push({
@@ -75,33 +118,65 @@ export function CdrWaveIntakeCard({
     return null;
   }, [dimensionShape]);
 
+  const schedulePreview = useMemo(
+    () =>
+      buildContinuousRunSchedule({
+        iterationsK,
+        deliveriesPerRun,
+        carryOverBest,
+        initialParentWinner: parentWinner || null,
+      }),
+    [carryOverBest, deliveriesPerRun, iterationsK, parentWinner],
+  );
+
   const intentPayload = useMemo(() => {
     const prof = HARDWARE_MODEL_PROFILES[targetProfile];
-    return {
-      schema: 'factory.cdr-wave-intent/1',
+    const base = {
+      schema: continuousMode ? 'factory.continuous-run-intent/1' : 'factory.cdr-wave-intent/1',
       objective: prompt.trim(),
       target_profile: prof.id,
       model: prof.id === 'bluezone-sm89' ? 'Granite-4.0-H-Tiny' : 'MiMo',
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
-      parent_winner: parentWinner || null,
       hardware_guard: {
         memory_kind: prof.memoryKind,
         memory_cap: `${prof.memoryCapValue} ${prof.memoryCapUnit}`,
         peak_bandwidth_gbs: prof.peakBandwidthGBs,
       },
     };
-  }, [dimensionShape, parentWinner, prompt, shapeSummary, targetProfile]);
+    if (!continuousMode) {
+      return {
+        ...base,
+        parent_winner: parentWinner || null,
+      };
+    }
+    return {
+      ...base,
+      continuous_run: {
+        iterations_k: iterationsK,
+        deliveries_per_run: deliveriesPerRun,
+        total_deliveries_budget: iterationsK * deliveriesPerRun,
+        carry_over_best: carryOverBest,
+        iteration_1_parent_winner: parentWinner || null,
+        iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
+      },
+    };
+  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, parentWinner, prompt, shapeSummary, targetProfile]);
 
   const handleCopyJson = async () => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(intentPayload, null, 2));
-      setSubmitState({ tone: 'ok', message: 'Copied declarative C×D×R intent.json to clipboard.' });
+      setSubmitState({
+        tone: 'ok',
+        message: continuousMode
+          ? `Copied ${iterationsK}-iteration continuous_run.json (${iterationsK}×${deliveriesPerRun} deliveries) to clipboard.`
+          : 'Copied declarative C×D×R intent.json to clipboard.',
+      });
     } catch {
-      setSubmitState({ tone: 'info', message: 'Clipboard unavailable — copy the JSON block below directly.' });
+      setSubmitState({ tone: 'info', message: 'Clipboard unavailable — copy the JSON block directly.' });
     }
   };
 
-  const handleSubmit = async () => {
+  const handleSubmitSingleWave = async () => {
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
@@ -115,14 +190,14 @@ export function CdrWaveIntakeCard({
           requirement: prompt.trim(),
           target_profile: intentPayload.target_profile,
           dimension_shape: intentPayload.dimension_shape,
-          parent_winner: intentPayload.parent_winner,
+          parent_winner: parentWinner || null,
         }),
       });
       if (resp.status === 403) {
         setSubmitState({
           tone: 'info',
           message:
-            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy intent.json" to launch via Studio or CLI.',
+            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy JSON" to launch via Studio or CLI.',
         });
         return;
       }
@@ -139,20 +214,120 @@ export function CdrWaveIntakeCard({
     } catch (err) {
       setSubmitState({
         tone: 'info',
-        message: `Direct POST unavailable (${err instanceof Error ? err.message : String(err)}). Copy intent.json below to dispatch.`,
+        message: `Direct POST unavailable (${err instanceof Error ? err.message : String(err)}). Copy JSON below to dispatch.`,
       });
     }
   };
 
+  const handleStartContinuousRun = async () => {
+    if (!prompt.trim()) {
+      setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
+      return;
+    }
+    const clampedK = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
+    const clampedN = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
+    setIterationsK(clampedK);
+    setDeliveriesPerRun(clampedN);
+    setSubmitState({
+      tone: 'info',
+      message: `Launching Continuous Run (${clampedK} iterations × ${clampedN} deliveries, carry_over_best=${carryOverBest ? 'latest' : 'off'})...`,
+    });
+    try {
+      const res = await cockpitApi.startContinuousRun({
+        prompt: prompt.trim(),
+        target_profile: targetProfile,
+        iterations_k: clampedK,
+        deliveries_per_run: clampedN,
+        dimension_shape: intentPayload.dimension_shape,
+        carry_over_best: carryOverBest,
+        initial_parent_winner: parentWinner || null,
+      });
+      if (res.ok && res.campaign) {
+        setLocalCampaign(res.campaign);
+        setSubmitState({
+          tone: 'ok',
+          message: `Continuous Run ${res.campaign.campaign_id} started: Iteration ${res.campaign.current_iteration} / ${res.campaign.iterations_k} (${res.campaign.status}).`,
+        });
+        return;
+      }
+      if (res.status === 403) {
+        setSubmitState({
+          tone: 'info',
+          message:
+            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy JSON" or launch on writable Studio to run all K iterations.',
+        });
+        return;
+      }
+      setSubmitState({ tone: 'err', message: res.detail || `Failed to start Continuous Run (HTTP ${res.status}).` });
+    } catch (err) {
+      setSubmitState({
+        tone: 'err',
+        message: `Continuous Run request failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  };
+
+  const handleStopAfterCurrent = async () => {
+    if (!activeCampaign) return;
+    setStopping(true);
+    try {
+      const res = await cockpitApi.stopContinuousRunAfterCurrent(activeCampaign.campaign_id);
+      if (res.ok && res.campaign) {
+        setLocalCampaign(res.campaign);
+        setSubmitState({
+          tone: 'info',
+          message: `Graceful halt armed — Iteration ${res.campaign.current_iteration} will finish cleanly; Iteration ${res.campaign.current_iteration + 1} will not be scheduled.`,
+        });
+      } else {
+        setSubmitState({ tone: 'err', message: res.detail || `Stop request returned HTTP ${res.status}` });
+      }
+    } catch (err) {
+      setSubmitState({ tone: 'err', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const isRunningCampaign = Boolean(
+    activeCampaign && (activeCampaign.status === 'running' || activeCampaign.status === 'stopping_after_current'),
+  );
+
   return (
     <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }} data-testid="cdr-wave-intake-card">
-      <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
+      <div className="ck-card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span>Simple Prompt &amp; C × D × R Combinatorial Wave Intake</span>
-          {shapeSummary && (
-            <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
-              {shapeSummary.C}C × {shapeSummary.D}D × {shapeSummary.R}R = {shapeSummary.total} combos
+          <span>Simple Prompt · C × D × R Wave &amp; Continuous Run Launcher</span>
+          <div style={{ display: 'inline-flex', gap: 4, background: '#f1f5f9', padding: 2, borderRadius: 7 }}>
+            <button
+              type="button"
+              className={`ck-sub-btn ${!continuousMode ? 'on-l1' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 10.2 }}
+              onClick={() => setContinuousMode(false)}
+              data-testid="intake-mode-single"
+            >
+              Single Wave
+            </button>
+            <button
+              type="button"
+              className={`ck-sub-btn ${continuousMode ? 'on-l2' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 10.2 }}
+              onClick={() => setContinuousMode(true)}
+              data-testid="intake-mode-continuous"
+            >
+              <Repeat size={10} style={{ marginRight: 3, verticalAlign: '-1px' }} aria-hidden />
+              Continuous Run ({iterationsK}×)
+            </button>
+          </div>
+          {continuousMode ? (
+            <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
+              {iterationsK} iters × {deliveriesPerRun} deliv = {iterationsK * deliveriesPerRun} total
             </span>
+          ) : (
+            shapeSummary && (
+              <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
+                {shapeSummary.C}C × {shapeSummary.D}D × {shapeSummary.R}R = {shapeSummary.total} combos
+              </span>
+            )
           )}
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -166,6 +341,7 @@ export function CdrWaveIntakeCard({
                 setPrompt(preset.prompt);
                 setTargetProfile(preset.profile);
                 setDimensionShape(preset.shape);
+                setDeliveriesPerRun(preset.deliveriesPerRun);
               }}
             >
               Preset: {preset.label}
@@ -173,6 +349,119 @@ export function CdrWaveIntakeCard({
           ))}
         </div>
       </div>
+
+      {/* Live Continuous Run Progress Banner + Graceful Stop After Current Run */}
+      {activeCampaign && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: '10px 12px',
+            borderRadius: 9,
+            border: `1px solid ${
+              activeCampaign.status === 'running'
+                ? '#bfdbfe'
+                : activeCampaign.status === 'stopping_after_current'
+                  ? '#fde68a'
+                  : activeCampaign.status === 'completed'
+                    ? '#a7f3d0'
+                    : '#e2e8f0'
+            }`,
+            background:
+              activeCampaign.status === 'running'
+                ? '#eff6ff'
+                : activeCampaign.status === 'stopping_after_current'
+                  ? '#fffbeb'
+                  : activeCampaign.status === 'completed'
+                    ? '#ecfdf5'
+                    : '#f8fafc',
+          }}
+          data-testid="continuous-run-progress-banner"
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
+                Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
+                {activeCampaign.status === 'running'
+                  ? 'Running'
+                  : activeCampaign.status === 'stopping_after_current'
+                    ? 'Stopping after current run'
+                    : activeCampaign.status === 'stopped_gracefully'
+                      ? 'Stopped gracefully'
+                      : activeCampaign.status === 'completed'
+                        ? 'Completed'
+                        : activeCampaign.status}
+              </span>
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
+                {activeCampaign.campaign_id} · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
+              </span>
+            </div>
+            {isRunningCampaign && (
+              <button
+                type="button"
+                className="ck-btn"
+                disabled={stopping || activeCampaign.stop_after_current}
+                onClick={() => void handleStopAfterCurrent()}
+                style={{
+                  padding: '4px 10px',
+                  fontSize: 10.6,
+                  background: activeCampaign.stop_after_current ? '#fef3c7' : '#fee2e2',
+                  color: activeCampaign.stop_after_current ? '#92400e' : '#b91c1c',
+                  border: `1px solid ${activeCampaign.stop_after_current ? '#fcd34d' : '#fca5a5'}`,
+                }}
+                data-testid="continuous-run-stop-after-current"
+              >
+                <Square size={10} aria-hidden />
+                <span>
+                  {activeCampaign.stop_after_current
+                    ? `Draining Iter ${activeCampaign.current_iteration}...`
+                    : 'Stop After Current Run'}
+                </span>
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
+            {activeCampaign.iterations.map((it) => {
+              const bg =
+                it.status === 'completed'
+                  ? '#d1fae5'
+                  : it.status === 'running'
+                    ? '#dbeafe'
+                    : it.status === 'skipped'
+                      ? '#fef3c7'
+                      : it.status === 'failed'
+                        ? '#fee2e2'
+                        : '#f1f5f9';
+              const col =
+                it.status === 'completed'
+                  ? '#065f46'
+                  : it.status === 'running'
+                    ? '#1d4ed8'
+                    : it.status === 'skipped'
+                      ? '#92400e'
+                      : it.status === 'failed'
+                        ? '#b91c1c'
+                        : '#64748b';
+              return (
+                <span
+                  key={it.iteration}
+                  title={`Iter ${it.iteration}: ${it.status} · parent_winner=${it.parent_winner ?? 'baseline'}${it.note ? ` · ${it.note}` : ''}`}
+                  className="ck-mono"
+                  style={{
+                    padding: '2px 7px',
+                    borderRadius: 5,
+                    fontSize: 9.6,
+                    fontWeight: 700,
+                    background: bg,
+                    color: col,
+                  }}
+                >
+                  #{it.iteration} {it.status === 'completed' ? '✓' : it.status === 'running' ? '●' : it.status === 'skipped' ? '⊘' : '○'}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="ck-grid-2" style={{ gap: 12, alignItems: 'start' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -238,7 +527,7 @@ export function CdrWaveIntakeCard({
                   value={dimensionShape}
                   onChange={(e) => setDimensionShape(e.target.value)}
                   style={{
-                    width: 66,
+                    width: 62,
                     padding: '4px 6px',
                     borderRadius: 6,
                     border: '1px solid #cbd5e1',
@@ -252,8 +541,104 @@ export function CdrWaveIntakeCard({
             </label>
           </div>
 
+          {/* Continuous Run Controls (Iterations K, Deliveries per run N, Carryover checkbox) */}
+          {continuousMode && (
+            <div
+              style={{
+                padding: '9px 11px',
+                borderRadius: 8,
+                border: '1px solid #a7f3d0',
+                background: '#f0fdf4',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+              data-testid="continuous-run-controls"
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: 8 }}>
+                <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
+                  Iterations (K · 1–20)
+                  <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={iterationsK}
+                      onChange={(e) => setIterationsK(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                      style={{
+                        width: 56,
+                        padding: '4px 6px',
+                        borderRadius: 6,
+                        border: '1px solid #86efac',
+                        fontSize: 11.2,
+                        fontWeight: 700,
+                        fontFamily: 'SF Mono,Menlo,monospace',
+                      }}
+                      data-testid="continuous-run-iterations-k"
+                    />
+                    {PRESET_ITERATIONS.map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={`ck-sub-btn ${iterationsK === k ? 'on-l2' : ''}`}
+                        style={{ padding: '3px 7px', fontSize: 10 }}
+                        onClick={() => setIterationsK(k)}
+                      >
+                        K={k}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+
+                <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
+                  Deliveries per run (N)
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    value={deliveriesPerRun}
+                    onChange={(e) => setDeliveriesPerRun(Math.max(1, Math.min(256, Number(e.target.value) || 32)))}
+                    style={{
+                      width: '100%',
+                      marginTop: 4,
+                      padding: '4px 8px',
+                      borderRadius: 6,
+                      border: '1px solid #86efac',
+                      fontSize: 11.2,
+                      fontWeight: 700,
+                      fontFamily: 'SF Mono,Menlo,monospace',
+                    }}
+                    data-testid="continuous-run-deliveries-n"
+                  />
+                </label>
+              </div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  color: '#065f46',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={carryOverBest}
+                  onChange={(e) => setCarryOverBest(e.target.checked)}
+                  data-testid="continuous-run-carryover-checkbox"
+                />
+                <span>
+                  Carry over previous run&apos;s best (<code>parent_winner = latest</code> on iterations 2..{iterationsK}; Iter 1 anchored to start)
+                </span>
+              </label>
+            </div>
+          )}
+
           <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-            Parent Winner Carryover (<code>parent_winner</code>)
+            {continuousMode ? 'Iteration 1 Anchor (parent_winner)' : 'Parent Winner Carryover (parent_winner)'}
             <select
               value={parentWinner}
               onChange={(e) => setParentWinner(e.target.value)}
@@ -276,16 +661,30 @@ export function CdrWaveIntakeCard({
           </label>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="ck-btn ck-btn-l1"
-              style={{ padding: '6px 12px', fontSize: 11.2 }}
-              onClick={() => void handleSubmit()}
-              data-testid="wave-intake-submit"
-            >
-              <Play size={11} aria-hidden />
-              <span>Launch C×D×R Wave</span>
-            </button>
+            {continuousMode ? (
+              <button
+                type="button"
+                className="ck-btn ck-btn-l2"
+                style={{ padding: '6px 13px', fontSize: 11.2 }}
+                disabled={isRunningCampaign}
+                onClick={() => void handleStartContinuousRun()}
+                data-testid="continuous-run-submit"
+              >
+                <Repeat size={11} aria-hidden />
+                <span>Start Continuous Run ({iterationsK} Iterations)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                style={{ padding: '6px 12px', fontSize: 11.2 }}
+                onClick={() => void handleSubmitSingleWave()}
+                data-testid="wave-intake-submit"
+              >
+                <Play size={11} aria-hidden />
+                <span>Launch C×D×R Wave</span>
+              </button>
+            )}
             <button
               type="button"
               className="ck-btn ck-btn-ghost"
@@ -294,7 +693,7 @@ export function CdrWaveIntakeCard({
               data-testid="wave-intake-copy"
             >
               <Copy size={11} aria-hidden />
-              <span>Copy intent.json</span>
+              <span>{continuousMode ? 'Copy continuous_run.json' : 'Copy intent.json'}</span>
             </button>
             {submitState.message && (
               <span
@@ -315,14 +714,60 @@ export function CdrWaveIntakeCard({
           </div>
         </div>
 
-        <div className="ck-roof-box" style={{ margin: 0 }}>
-          <div className="ck-roof-box-title" style={{ color: '#1d4ed8' }}>
-            <span>Declarative Wave Intent Preview (intent.json)</span>
-            <span className="ck-mono" style={{ fontSize: 9.8 }}>{targetProfile}</span>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="ck-roof-box" style={{ margin: 0 }}>
+            <div className="ck-roof-box-title" style={{ color: continuousMode ? '#047857' : '#1d4ed8' }}>
+              <span>
+                {continuousMode
+                  ? `Continuous Run Plan (${iterationsK}×${deliveriesPerRun} = ${iterationsK * deliveriesPerRun} deliveries)`
+                  : 'Declarative Wave Intent Preview (intent.json)'}
+              </span>
+              <span className="ck-mono" style={{ fontSize: 9.8 }}>{targetProfile}</span>
+            </div>
+            <pre className="ck-code-block" style={{ margin: 0, fontSize: 10.3, maxHeight: 175, overflow: 'auto' }}>
+              {JSON.stringify(intentPayload, null, 2)}
+            </pre>
           </div>
-          <pre className="ck-code-block" style={{ margin: 0, fontSize: 10.4, maxHeight: 196, overflow: 'auto' }}>
-            {JSON.stringify(intentPayload, null, 2)}
-          </pre>
+
+          {continuousMode && (
+            <div
+              style={{
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                padding: '7px 10px',
+                background: '#f8fafc',
+                fontSize: 10.2,
+              }}
+              data-testid="continuous-run-schedule-preview"
+            >
+              <div style={{ fontWeight: 750, color: '#0f172a', marginBottom: 4 }}>
+                Sequential Hill-Climb Carryover Schedule (Iter 1 → {iterationsK})
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {schedulePreview.slice(0, 8).map((step) => (
+                  <span
+                    key={step.iteration}
+                    className="ck-mono"
+                    style={{
+                      padding: '2px 6px',
+                      borderRadius: 5,
+                      background: step.iteration === 1 ? '#eff6ff' : '#ecfdf5',
+                      color: step.iteration === 1 ? '#1d4ed8' : '#047857',
+                      border: `1px solid ${step.iteration === 1 ? '#bfdbfe' : '#a7f3d0'}`,
+                      fontSize: 9.4,
+                    }}
+                  >
+                    #{step.iteration}: {step.parentWinner ?? 'baseline'} ({step.cumulativeDeliveries})
+                  </span>
+                ))}
+                {schedulePreview.length > 8 && (
+                  <span className="ck-mono" style={{ fontSize: 9.4, color: '#64748b', padding: '2px 4px' }}>
+                    … +{schedulePreview.length - 8} more ({schedulePreview[schedulePreview.length - 1].cumulativeDeliveries} total)
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

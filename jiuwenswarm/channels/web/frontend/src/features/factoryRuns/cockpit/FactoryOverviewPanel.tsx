@@ -107,7 +107,11 @@ export function FactoryOverviewPanel({
   if (subTab === 'intent') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-factory-intent">
-        <CdrWaveIntakeCard cdrWaves={snapshot?.cdr_waves} defaultProfile={activeProfile.id} />
+        <CdrWaveIntakeCard
+          cdrWaves={snapshot?.cdr_waves}
+          continuousRuns={snapshot?.continuous_runs}
+          defaultProfile={activeProfile.id}
+        />
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
             <div className="ck-card-title">

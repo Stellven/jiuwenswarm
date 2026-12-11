@@ -6,7 +6,9 @@ import type {
   BenchmarkDimensionKey,
   BenchmarkDimensionScore,
   CapabilityStatus,
+  CdrWaveArtifactRef,
   CdrWaveCandidate,
+  CdrWaveCcAction,
   CdrWaveSummary,
   CockpitLineage,
   CockpitSlot,
@@ -2379,4 +2381,216 @@ export function buildCockpitArtifact(
         ),
       };
   }
+}
+
+// =========================================================================
+// Issue #258: Continuous Run Schedule & Multi-Run Hill-Climb Trajectory Model
+// =========================================================================
+
+export interface ContinuousRunScheduleStep {
+  iteration: number;
+  parentWinner: string | null;
+  deliveriesBudget: number;
+  cumulativeDeliveries: number;
+  carryoverNote: string;
+}
+
+export function buildContinuousRunSchedule(params: {
+  iterationsK: number;
+  deliveriesPerRun: number;
+  carryOverBest: boolean;
+  initialParentWinner?: string | null;
+}): ContinuousRunScheduleStep[] {
+  const rawK = Number.isFinite(params.iterationsK) ? params.iterationsK : 8;
+  const rawN = Number.isFinite(params.deliveriesPerRun) ? params.deliveriesPerRun : 32;
+  const k = Math.max(1, Math.min(20, Math.round(rawK)));
+  const n = Math.max(1, Math.min(256, Math.round(rawN)));
+  const initParent = params.initialParentWinner?.trim() || null;
+  const steps: ContinuousRunScheduleStep[] = [];
+  for (let i = 1; i <= k; i += 1) {
+    const parentWinner = i === 1 ? initParent : params.carryOverBest ? 'latest' : initParent;
+    steps.push({
+      iteration: i,
+      parentWinner,
+      deliveriesBudget: n,
+      cumulativeDeliveries: i * n,
+      carryoverNote:
+        i === 1
+          ? initParent
+            ? `Anchored to ${initParent}`
+            : 'Anchored to stock baseline'
+          : params.carryOverBest
+            ? 'parent_winner = latest (carry over best)'
+            : initParent
+              ? `Fixed start (${initParent})`
+              : 'Independent baseline run',
+    });
+  }
+  return steps;
+}
+
+export interface HillClimbRunPoint {
+  iterationIndex: number;
+  waveId: string;
+  label: string;
+  shortTag: string;
+  campaignGroup: string | null;
+  targetProfile: string;
+  model: string;
+  dimensionShape: string;
+  parentWinner: string | null;
+  deliveriesStep: number;
+  cumulativeDeliveries: number;
+  evaluatedCount: number;
+  isMeasured: boolean;
+  bestCandidateId: string | null;
+  bestQuant: string | null;
+  bestDecodeTokS: number | null;
+  deltaDecodeTokS: number | null;
+  bestSpeedupX: number | null;
+  bestVramMib: number | null;
+  paretoVramGainMib: number | null;
+  vramHeadroomPct: number | null;
+  ccActions: CdrWaveCcAction[];
+  irArtifacts: CdrWaveArtifactRef[];
+  reportArtifacts: CdrWaveArtifactRef[];
+}
+
+export interface HillClimbTrajectoryData {
+  profile: HardwareModelProfileSpec;
+  points: HillClimbRunPoint[];
+  measuredPoints: HillClimbRunPoint[];
+  totalCumulativeDeliveries: number;
+  peakDecodeTokS: number | null;
+  totalDecodeGainTokS: number | null;
+  peakSpeedupX: number | null;
+  bestParetoVramGainMib: number | null;
+}
+
+function deriveShortRunTag(waveId: string, idx: number): string {
+  const m5 = waveId.match(/run(\d+)-(\d+)/i);
+  if (m5) return `Run ${m5[1]}.${m5[2]}`;
+  if (/overnight-bigjump/i.test(waveId)) return 'BigJump';
+  if (/e2e-user-prompt/i.test(waveId)) return 'E2E Proof';
+  if (/run6/i.test(waveId)) return 'Run 6';
+  if (/run5/i.test(waveId)) return 'Run 5';
+  if (/^run[A-C]$/i.test(waveId)) return waveId;
+  return `Iter ${idx}`;
+}
+
+/**
+ * Builds the data-driven multi-run hill-climb trajectory from live wave records
+ * (zero hardcoded Spark/MiMo values; works for bluezone-sm89 + Granite-4.0-H-Tiny
+ * and any registered target_profile).
+ */
+export function buildHillClimbTrajectory(
+  waves: CdrWaveSummary[],
+  profile: HardwareModelProfileSpec,
+): HillClimbTrajectoryData {
+  const matching = waves.filter((w) => {
+    const prof = (w.target_profile || '').toLowerCase();
+    if (profile.id === 'bluezone-sm89') {
+      return prof.includes('sm89') || prof.includes('bluezone') || (w.model || '').toLowerCase().includes('granite');
+    }
+    if (profile.id === 'spark-gb10') {
+      return prof.includes('spark') || prof.includes('gb10') || (w.model || '').toLowerCase().includes('mimo');
+    }
+    return true;
+  });
+
+  const activeWaves = matching.length > 0 ? matching : waves;
+  let runningDeliveries = 0;
+  let prevMeasuredDecode: number | null = null;
+  let firstMeasuredDecode: number | null = null;
+  let peakDecode: number | null = null;
+  let peakSpeedup: number | null = null;
+  let bestParetoGain: number | null = null;
+
+  const capMib = profile.memoryCapUnit === 'MiB' ? profile.memoryCapValue : profile.memoryCapValue * 1024;
+  const points: HillClimbRunPoint[] = [];
+
+  for (let idx = 0; idx < activeWaves.length; idx += 1) {
+    const w = activeWaves[idx];
+    const stepDeliv =
+      w.evaluated_count > 0
+        ? w.evaluated_count
+        : typeof w.planned_deliveries === 'number' && w.planned_deliveries > 0
+          ? w.planned_deliveries
+          : Math.max(0, w.total_candidates);
+    runningDeliveries += stepDeliv;
+    const isMeasured = typeof w.best_decode_tok_s === 'number' && w.best_decode_tok_s > 0;
+    const dec = isMeasured ? w.best_decode_tok_s! : null;
+    const deltaDec =
+      typeof w.delta_decode_tok_s === 'number'
+        ? w.delta_decode_tok_s
+        : dec !== null && prevMeasuredDecode !== null
+          ? Number((dec - prevMeasuredDecode).toFixed(2))
+          : null;
+
+    if (dec !== null) {
+      if (firstMeasuredDecode === null) firstMeasuredDecode = dec;
+      prevMeasuredDecode = dec;
+      if (peakDecode === null || dec > peakDecode) peakDecode = dec;
+    }
+    if (typeof w.best_speedup_x === 'number' && (peakSpeedup === null || w.best_speedup_x > peakSpeedup)) {
+      peakSpeedup = w.best_speedup_x;
+    }
+    const paretoGain =
+      typeof w.pareto_vram_gain_mib === 'number'
+        ? w.pareto_vram_gain_mib
+        : typeof w.stock_baseline_vram_mib === 'number' && typeof w.best_vram_mib === 'number'
+          ? Number((w.stock_baseline_vram_mib - w.best_vram_mib).toFixed(1))
+          : null;
+    if (paretoGain !== null && (bestParetoGain === null || paretoGain > bestParetoGain)) {
+      bestParetoGain = paretoGain;
+    }
+    const vramHeadroomPct =
+      typeof w.best_vram_mib === 'number' && capMib > 0
+        ? Number((((capMib - w.best_vram_mib) / capMib) * 100).toFixed(1))
+        : null;
+
+    points.push({
+      iterationIndex: idx + 1,
+      waveId: w.wave_id,
+      label: w.label || w.wave_id,
+      shortTag: deriveShortRunTag(w.wave_id, idx + 1),
+      campaignGroup: w.campaign_group ?? null,
+      targetProfile: w.target_profile,
+      model: w.model,
+      dimensionShape: w.dimension_shape || '—',
+      parentWinner: w.parent_winner,
+      deliveriesStep: stepDeliv,
+      cumulativeDeliveries: w.cumulative_deliveries ?? runningDeliveries,
+      evaluatedCount: w.evaluated_count,
+      isMeasured,
+      bestCandidateId: w.best_candidate_id,
+      bestQuant: w.best_quant,
+      bestDecodeTokS: dec,
+      deltaDecodeTokS: deltaDec,
+      bestSpeedupX: w.best_speedup_x,
+      bestVramMib: w.best_vram_mib,
+      paretoVramGainMib: paretoGain,
+      vramHeadroomPct,
+      ccActions: w.cc_actions ?? [],
+      irArtifacts: w.ir_artifacts ?? [],
+      reportArtifacts: w.report_artifacts ?? [],
+    });
+  }
+
+  const measuredPoints = points.filter((p) => p.isMeasured);
+  const totalDecodeGainTokS =
+    peakDecode !== null && firstMeasuredDecode !== null
+      ? Number((peakDecode - firstMeasuredDecode).toFixed(2))
+      : null;
+
+  return {
+    profile,
+    points,
+    measuredPoints,
+    totalCumulativeDeliveries: runningDeliveries,
+    peakDecodeTokS: peakDecode,
+    totalDecodeGainTokS,
+    peakSpeedupX: peakSpeedup,
+    bestParetoVramGainMib: bestParetoGain,
+  };
 }

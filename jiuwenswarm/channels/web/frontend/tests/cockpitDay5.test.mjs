@@ -12,6 +12,8 @@ import {
   HARDWARE_MODEL_PROFILES,
   ROOFLINE_DERIVATIONS,
   buildCockpitArtifact,
+  buildContinuousRunSchedule,
+  buildHillClimbTrajectory,
   computeDualLogLogRoofline,
   computeNormalizedRooflineGeometry,
   computeWaveDualLogLogRoofline,
@@ -408,4 +410,106 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
   assert.equal(q2Pt.ceilingTokS, 1738.0);
   // Matched arrow exists within Q4_K_M (stock_q4km -> q4km_opt)
   assert.ok(geom.matchedArrows.some((a) => a.from.candidate.id === 'stock_q4km' && a.to.candidate.id === 'q4km_opt'));
+});
+
+test('buildContinuousRunSchedule anchors iteration 1 to baseline and sets parent_winner=latest on 2..K (Issue #258)', () => {
+  const sched = buildContinuousRunSchedule({
+    iterationsK: 8,
+    deliveriesPerRun: 32,
+    carryOverBest: true,
+    initialParentWinner: null,
+  });
+  assert.equal(sched.length, 8);
+  assert.equal(sched[0].iteration, 1);
+  assert.equal(sched[0].parentWinner, null);
+  assert.equal(sched[0].cumulativeDeliveries, 32);
+  for (let i = 1; i < 8; i += 1) {
+    assert.equal(sched[i].iteration, i + 1);
+    assert.equal(sched[i].parentWinner, 'latest');
+    assert.equal(sched[i].cumulativeDeliveries, (i + 1) * 32);
+  }
+
+  // Clamps iterations into [1, 20]
+  assert.equal(buildContinuousRunSchedule({ iterationsK: 99, deliveriesPerRun: 32, carryOverBest: true }).length, 20);
+  assert.equal(buildContinuousRunSchedule({ iterationsK: 0, deliveriesPerRun: 32, carryOverBest: false }).length, 1);
+});
+
+test('buildHillClimbTrajectory tracks cumulative deliveries, decode deltas, Pareto VRAM gain, CC actions & IR links (Issue #258)', () => {
+  const waves = [
+    {
+      wave_id: 'run5-1-baseline-climb',
+      label: 'Run 5.1',
+      campaign_group: 'run5-hillclimb',
+      objective: 'Baseline hill-climb',
+      dimension_shape: '4 × 4 × 4 = 64',
+      target_profile: 'bluezone-sm89',
+      model: 'Granite-4.0-H-Tiny',
+      parent_winner: null,
+      disjoint: true,
+      tlc_passed: true,
+      updated_at: 1797013000,
+      updated_at_iso: '2026-12-11T13:00:00Z',
+      files: ['wave-handoff.json', 'scheduler_dag_ir.json'],
+      stock_baseline_decode: 298.6,
+      stock_baseline_vram_mib: 4893,
+      best_candidate_id: 'w51_best',
+      best_quant: 'Q2_K',
+      best_decode_tok_s: 340.0,
+      best_speedup_x: 1.1386,
+      best_vram_mib: 3325,
+      planned_deliveries: 64,
+      evaluated_count: 64,
+      total_candidates: 64,
+      pruned_count: 8,
+      cc_actions: [{ cc: 'backend.build_moe_fuser', version: '1.0.0', role: 'Build', action: 'create' }],
+      ir_artifacts: [{ name: 'scheduler_dag_ir.json', kind: 'ir', label: 'DAG IR' }],
+      report_artifacts: [{ name: 'Run_5_1_to_5_4_Engineering_Report.html', kind: 'html', label: 'Engineering Report (HTML)', scope: 'campaign' }],
+      candidates: [],
+      pruned_decisions: [],
+    },
+    {
+      wave_id: 'run5-2-bigjump-blocks',
+      label: 'Run 5.2',
+      campaign_group: 'run5-hillclimb',
+      objective: 'Big-Jump MoE + Mamba2',
+      dimension_shape: '5 × 4 × 4 = 80',
+      target_profile: 'bluezone-sm89',
+      model: 'Granite-4.0-H-Tiny',
+      parent_winner: 'w51_best',
+      disjoint: true,
+      tlc_passed: true,
+      updated_at: 1797014000,
+      updated_at_iso: '2026-12-11T13:15:00Z',
+      files: ['wave-handoff.json', 'scheduler_dag_ir.json'],
+      stock_baseline_decode: 298.6,
+      stock_baseline_vram_mib: 4893,
+      best_candidate_id: 'w52_bigjump',
+      best_quant: 'Q2_K',
+      best_decode_tok_s: 492.8,
+      best_speedup_x: 1.6504,
+      best_vram_mib: 3111,
+      planned_deliveries: 64,
+      evaluated_count: 64,
+      total_candidates: 64,
+      pruned_count: 16,
+      cc_actions: [{ cc: 'backend.build_moe_fuser', version: '1.1.0', role: 'Build', action: 'upgrade' }],
+      ir_artifacts: [{ name: 'scheduler_dag_ir.json', kind: 'ir', label: 'DAG IR' }],
+      report_artifacts: [{ name: 'Run_5_1_to_5_4_Engineering_Report.html', kind: 'html', label: 'Engineering Report (HTML)', scope: 'campaign' }],
+      candidates: [],
+      pruned_decisions: [],
+    },
+  ];
+
+  const traj = buildHillClimbTrajectory(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.equal(traj.points.length, 2);
+  assert.equal(traj.points[0].shortTag, 'Run 5.1');
+  assert.equal(traj.points[1].shortTag, 'Run 5.2');
+  assert.equal(traj.totalCumulativeDeliveries, 128);
+  assert.equal(traj.peakDecodeTokS, 492.8);
+  assert.equal(traj.totalDecodeGainTokS, 152.8);
+  assert.equal(traj.points[1].deltaDecodeTokS, 152.8);
+  assert.equal(traj.points[1].paretoVramGainMib, 1782);
+  assert.equal(traj.points[0].ccActions[0].action, 'create');
+  assert.equal(traj.points[1].ccActions[0].action, 'upgrade');
+  assert.equal(traj.points[1].reportArtifacts[0].kind, 'html');
 });
