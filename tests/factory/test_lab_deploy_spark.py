@@ -61,8 +61,8 @@ Path.replace = pause_after_mailbox_replace
                LAB_PROVISION_TEST_HOME=str(scratch_home), LAB_PROVISION_TEST_CONTROL=str(log),
                FACTORY_LAB_WORKER_GROUP='')
 
-    def run(bind='127.0.0.1', port='', **settings):
-        return subprocess.run(['bash', str(SCRIPT), 'test-spark', bind, port, str(checkout), sys.executable],
+    def run(bind='127.0.0.1', port='', *, target='test-spark', **settings):
+        return subprocess.run(['bash', str(SCRIPT), target, bind, port, str(checkout), sys.executable],
                               env=dict(env, **settings), capture_output=True, text=True, timeout=10)
 
     return run, scratch_home, checkout, log
@@ -175,11 +175,87 @@ def test_conflicting_reprovisioning_keeps_listener_and_worker_on_same_port(provi
     assert worker[worker.index('--mailbox') + 1] == 'http://127.0.0.1:23176'
 
 
+def test_named_workers_keep_independent_mailboxes_and_worker_settings(provision):
+    run, scratch_home, _, calls = provision
+    legacy = run()
+    assert legacy.returncode == 0, legacy.stderr
+    unit_dir = scratch_home / '.config/systemd/user'
+    config_root = scratch_home / '.config/lab-loop'
+    state_root = scratch_home / '.local/state/lab-loop'
+    legacy_unit = (unit_dir / 'lab-loop-agent.service').read_bytes()
+    all_tokens = []
+    for instance, port in [('bluezone-gpu0', '23175'), ('bluezone-gpu1', '23176')]:
+        target = f'{instance}-target'
+        config = config_root / 'instances' / instance
+        state = state_root / 'instances' / instance
+        mailbox_name = f'lab-loop-mailbox@{instance}.service'
+        worker_name = f'lab-loop-agent@{instance}.service'
+        result = run(port=port, target=target, FACTORY_LAB_INSTANCE=instance, FACTORY_LAB_PROFILE='bluezone-sm89')
+        assert result.returncode == 0, result.stderr
+        assert str(config) in result.stdout and f'http://127.0.0.1:{port}' in result.stdout
+        mailbox = _argv(unit_dir / mailbox_name)
+        worker_path = unit_dir / worker_name
+        worker = _argv(worker_path)
+        assert mailbox[mailbox.index('--mailbox') + 1] == str(state / 'mailbox')
+        assert mailbox[mailbox.index('--port') + 1] == port
+        assert worker[worker.index('--mailbox') + 1] == f'http://127.0.0.1:{port}'
+        assert worker[worker.index('--state') + 1] == str(state / 'agent')
+        assert worker[worker.index('--lab') + 1] == target
+        assert worker[worker.index('--profile') + 1] == 'bluezone-sm89'
+        unit_text = worker_path.read_text().replace('%%', '%')
+        assert f'After={mailbox_name}' in unit_text
+        assert f'EnvironmentFile=-{config / "worker.env"}' in unit_text
+        assert f'FACTORY_LAB_TOKEN_FILE={config / "lab.token"}' in unit_text
+        assert f'FACTORY_LAB_BLOB_CACHE={state / "blobs"}' in unit_text
+        for role in ('factory', 'lab', 'rsi'):
+            token_path = config / f'{role}.token'
+            assert mailbox[mailbox.index(f'--{role}-token-file') + 1] == str(token_path)
+            assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+            all_tokens.append(token_path.read_bytes())
+        assert f'--user enable --now {mailbox_name} {worker_name}' in calls.read_text().splitlines()
+        direct = run(port=port, target=target, FACTORY_LAB_INSTANCE=instance, FACTORY_LAB_PROFILE='bluezone-sm89',
+                     FACTORY_LAB_WORKER_MAILBOX=str(state / 'mailbox'))
+        assert direct.returncode == 0, direct.stderr
+        worker = _argv(worker_path)
+        assert worker[worker.index('--mailbox') + 1] == str(state / 'mailbox')
+        assert [path.read_bytes() for path in (config / 'factory.token', config / 'lab.token', config / 'rsi.token')
+                ] == all_tokens[-3:]
+    assert len(set(all_tokens)) == 6
+    assert (unit_dir / 'lab-loop-agent.service').read_bytes() == legacy_unit
+
+
+def test_named_workers_cannot_reserve_same_mailbox_port(provision):
+    run, scratch_home, _, calls = provision
+    legacy = run()
+    assert legacy.returncode == 0, legacy.stderr
+    collision = run(port='15175', target='bluezone-legacy-collision', FACTORY_LAB_INSTANCE='bluezone-legacy-collision')
+    assert collision.returncode != 0
+    assert 'already configured for lab-loop-mailbox.service' in collision.stderr
+    instances = ['bluezone-gpu0', 'bluezone-gpu1']
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda instance: run(port='23175', target=instance, FACTORY_LAB_INSTANCE=instance),
+                                    instances))
+    assert sorted(result.returncode for result in results) == [0, 1]
+    winner = instances[next(index for index, result in enumerate(results) if result.returncode == 0)]
+    loser = instances[next(index for index, result in enumerate(results) if result.returncode != 0)]
+    assert f'already configured for lab-loop-mailbox@{winner}.service' in results[instances.index(loser)].stderr
+    assert loser not in calls.read_text()
+    assert not (scratch_home / '.config/lab-loop/instances' / loser).exists()
+    duplicate = run(port='23176', target=winner, FACTORY_LAB_INSTANCE=loser)
+    assert duplicate.returncode != 0
+    assert f'Lab target {winner} is already configured' in duplicate.stderr
+    assert loser not in calls.read_text()
+
+
 @pytest.mark.parametrize(('bind', 'port', 'settings', 'diagnostic'), [
     ('192.0.2.999', '', {}, 'IPv4'),
     ('127.0.0.1', '65536', {}, 'mailbox port'),
     ('127.0.0.1', '', {'FACTORY_LAB_WORKER_GROUP': 'missing-lab-deploy-test-group'}, 'worker group'),
     ('127.0.0.1', '', {'FACTORY_LAB_WORKER_MAILBOX': 'https://user@localhost'}, 'HTTP(S) URL'),
+    ('127.0.0.1', '', {'FACTORY_LAB_INSTANCE': '../bluezone'}, 'Invalid FACTORY_LAB_INSTANCE'),
+    ('127.0.0.1', '', {'FACTORY_LAB_INSTANCE': 'bluezone-gpu0'}, 'explicit mailbox port'),
+    ('127.0.0.1', '23175', {'FACTORY_LAB_INSTANCE': 'bluezone-gpu0',
+                            'FACTORY_LAB_WORKER_MAILBOX': 'http://127.0.0.1:15175'}, 'own provisioned mailbox'),
 ])
 def test_provision_rejects_invalid_settings_before_systemctl(provision, bind, port, settings, diagnostic):
     run, scratch_home, _, calls = provision

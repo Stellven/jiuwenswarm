@@ -4,11 +4,12 @@ set -euo pipefail
 
 if (( $# < 2 || $# > 5 )); then
   echo "Usage: $0 <target_id> <bind_host> [port] [repo_dir] [python_bin]" >&2
+  echo "Set FACTORY_LAB_INSTANCE to provision an independent worker with an explicit mailbox port." >&2
   exit 2
 fi
 
 PYTHON_BIN=$(command -v -- "${5:-python3}")
-exec "$PYTHON_BIN" - "$1" "$2" "${3:-15175}" "${4:-$HOME/jiuwenswarm-lab-loop}" "$PYTHON_BIN" <<'PY'
+exec "$PYTHON_BIN" - "$1" "$2" "${3:-}" "${4:-$HOME/jiuwenswarm-lab-loop}" "$PYTHON_BIN" <<'PY'
 import fcntl
 import grp
 import os
@@ -59,6 +60,24 @@ def write_unit(path, contents):
             temporary.unlink(missing_ok=True)
 
 
+def check_mailbox_registration(units, mailbox_unit, description, target, port):
+    prefix = "ExecStart=:/usr/bin/env -- "
+    installed = [units / "lab-loop-mailbox.service", *units.glob("lab-loop-mailbox@*.service")]
+    for unit in installed:
+        if unit.name == mailbox_unit or not unit.is_file():
+            continue
+        lines = unit.read_text().splitlines()
+        if f"Description={description}" in lines:
+            raise SystemExit(f"Lab target {target} is already configured for {unit.name}")
+        for line in lines:
+            if not line.startswith(prefix):
+                continue
+            args = shlex.split(line.removeprefix(prefix))
+            if args[1:4] == ["-u", "-m", "jiuwenswarm.factory.lab_http"] and "--port" in args:
+                if args[args.index("--port") + 1] == port:
+                    raise SystemExit(f"Mailbox port {port} is already configured for {unit.name}")
+
+
 def load_or_create_token(path):
     if not path.exists():
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
@@ -85,11 +104,14 @@ def load_or_create_token(path):
 
 
 target, bind, port_value, repo_value, python_value = sys.argv[1:]
+instance = os.environ.get("FACTORY_LAB_INSTANCE", "")
 profile = os.environ.get("FACTORY_LAB_PROFILE") or "spark-gb10"
 group = os.environ.get("FACTORY_LAB_WORKER_GROUP", "docker")
 identity = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 if not re.fullmatch(identity, target):
     raise SystemExit("Invalid Lab target ID")
+if instance and (len(instance) > 128 or not re.fullmatch(identity, instance)):
+    raise SystemExit("Invalid FACTORY_LAB_INSTANCE")
 if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", profile):
     raise SystemExit("Invalid FACTORY_LAB_PROFILE")
 if group and not re.fullmatch(identity, group):
@@ -106,11 +128,26 @@ if "." in bind and re.fullmatch(r"[0-9.]+", bind):
         socket.inet_aton(bind)
     except OSError:
         raise SystemExit("The local mailbox bind host is an invalid IPv4 address") from None
+if instance and not port_value:
+    raise SystemExit("FACTORY_LAB_INSTANCE requires an explicit mailbox port")
+port_value = port_value or "15175"
 if not re.fullmatch(r"[0-9]{1,5}", port_value) or not 1 <= int(port_value) <= 65535:
     raise SystemExit("The mailbox port must be between 1 and 65535")
 port = str(int(port_value))
+
+home = Path.home()
+config_root = home / ".config/lab-loop"
+state = home / ".local/state/lab-loop"
+config = config_root
+if instance:
+    config = config / "instances" / instance
+    state = state / "instances" / instance
+
 worker_host = "127.0.0.1" if bind == "0.0.0.0" else bind
-worker_mailbox = os.environ.get("FACTORY_LAB_WORKER_MAILBOX") or f"http://{worker_host}:{port}"
+mailbox_url = f"http://{worker_host}:{port}"
+worker_mailbox = os.environ.get("FACTORY_LAB_WORKER_MAILBOX") or mailbox_url
+if instance and worker_mailbox not in {mailbox_url, str(state / "mailbox")}:
+    raise SystemExit("A named Lab worker must use its own provisioned mailbox")
 local_mailbox = Path(worker_mailbox) if Path(worker_mailbox).is_absolute() else None
 if local_mailbox is None:
     try:
@@ -125,12 +162,9 @@ if local_mailbox is None:
 elif local_mailbox.exists() and not local_mailbox.is_dir():
     raise SystemExit("FACTORY_LAB_WORKER_MAILBOX must be a directory")
 
-home = Path.home()
 repo = Path(os.path.abspath(repo_value))
 python = os.path.abspath(python_value)
-config = home / ".config/lab-loop"
 units = home / ".config/systemd/user"
-state = home / ".local/state/lab-loop"
 blob_cache = local_mailbox / "blobs" if local_mailbox is not None else state / "blobs"
 adapter = repo / "deploy/lab_agent/spark_command_adapter.py"
 preflight = adapter.is_file()
@@ -151,8 +185,10 @@ if sg:
     if access.returncode:
         raise SystemExit(f"The worker cannot use group {group!r} without an interactive login")
 
-mailbox_unit = "lab-loop-mailbox.service"
-agent_unit = "lab-loop-agent.service"
+suffix = f"@{instance}.service" if instance else ".service"
+mailbox_unit = f"lab-loop-mailbox{suffix}"
+agent_unit = f"lab-loop-agent{suffix}"
+mailbox_description = f"Lab Loop HTTP Mailbox Server ({target})"
 roles = {role: config / f"{role}.token" for role in ("factory", "lab", "rsi")}
 mailbox = [python, "-u", "-m", "jiuwenswarm.factory.lab_http", "--host", bind, "--port", port,
            "--mailbox", state / "mailbox"]
@@ -174,7 +210,7 @@ working_directory = checked_text(repo) + "/."
 # The service and adapter inherit this working directory. Using it directly
 # also keeps a literal colon in the checkout path from splitting PYTHONPATH.
 mailbox_text = f"""[Unit]
-Description=Lab Loop HTTP Mailbox Server ({target})
+Description={mailbox_description}
 After=network-online.target
 
 [Service]
@@ -206,12 +242,15 @@ RestartSec=3
 WantedBy=default.target
 """
 
-config.mkdir(mode=0o700, parents=True, exist_ok=True)
-config.chmod(0o700)
-with (config / ".provision.lock").open("a") as lock:
-    # The listener and worker form one configuration. Keep two provisioning
-    # invocations from publishing one unit each with conflicting settings.
+config_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+config_root.chmod(0o700)
+with (config_root / ".provision.lock").open("a") as lock:
+    # Serialize unit changes and port selection across all workers for this user.
     fcntl.flock(lock, fcntl.LOCK_EX)
+    check_mailbox_registration(units, mailbox_unit, mailbox_description, target, port)
+    if instance:
+        config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.chmod(0o700)
     for directory in (units, state / "agent", state / "mailbox", state / "blobs"):
         directory.mkdir(parents=True, exist_ok=True)
     if len({load_or_create_token(path) for path in roles.values()}) != len(roles):
@@ -229,4 +268,7 @@ with (config / ".provision.lock").open("a") as lock:
         for unit in active:
             print(f"  {unit}")
     print(f"Register {target} and its role token files in the Manager configuration.")
+    if instance:
+        print(f"Manager target profile: {profile}. Mailbox URL on this host: {mailbox_url}")
+        print(f"Role token files and worker.env directory: {config}")
 PY

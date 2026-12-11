@@ -245,6 +245,9 @@ matching local candidate. A declared stock arm also needs
 `FACTORY_LAB_STOCK_BINARY` with its pinned executable digest. The worker
 verifies the GPU identity, observes the runtime version and checks that
 llama-server offloaded layers before measuring the request.
+If the Stage 1 worker's GPU or CUDA prerequisites are unavailable, the
+delivery waits in `waiting_prep`. Fix the prerequisite and release the delivery
+using the Lab Agent CLI.
 
 ### Asynchronous M2 mailbox
 
@@ -452,6 +455,29 @@ to `$HOME/.local/state/lab-loop/mailbox`. For a remote HTTP(S) mailbox, set
 defaults to `docker`. Set `FACTORY_LAB_WORKER_GROUP` to another group or leave
 it empty to use the service user's existing groups. Restart active units while
 idle to load changed settings.
+
+For separate Bluezone GPU workers under one account, use a distinct target ID,
+instance name and explicit unused mailbox port for each worker. For example:
+
+```bash
+FACTORY_LAB_INSTANCE=bluezone-gpu0 FACTORY_LAB_PROFILE=bluezone-sm89 \
+  deploy/lab_agent/deploy-spark-node.sh bluezone-gpu0 127.0.0.1 15176 "$PWD"
+FACTORY_LAB_INSTANCE=bluezone-gpu1 FACTORY_LAB_PROFILE=bluezone-sm89 \
+  deploy/lab_agent/deploy-spark-node.sh bluezone-gpu1 127.0.0.1 15177 "$PWD"
+```
+
+Each pair of `lab-loop-mailbox@INSTANCE.service` and
+`lab-loop-agent@INSTANCE.service` units has its own state under
+`~/.local/state/lab-loop/instances/INSTANCE/`. Set the GPU and CUDA worker
+settings above in `~/.config/lab-loop/instances/INSTANCE/worker.env` before
+enrolling that worker. Set `CUDA_VISIBLE_DEVICES` to the same physical GPU UUID
+for ordinary Bluezone wave deliveries. In `sparks.json`, add a `targets` entry
+for each worker with its `target_id`, `team_id`, `profile: bluezone-sm89`,
+`enabled: true`, `mailbox_url` and absolute `factory_token_file`,
+`lab_token_file` and `rsi_token_file` paths from that instance's config
+directory. Choose a mailbox address reachable from the Manager. Named workers
+use their own HTTP mailbox by default and can also use their own `mailbox/`
+state directory via `FACTORY_LAB_WORKER_MAILBOX`.
 
 - `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
 - `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.

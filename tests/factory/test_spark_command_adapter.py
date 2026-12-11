@@ -142,21 +142,62 @@ def test_p99_tail_latency_and_bit_exact_parity_honest_null_and_real_p99(tmp_path
     assert by_metric["bit_exact_parity"]["unified_metric"] == "bit_exact_parity"
 
 
-@pytest.mark.parametrize("route", ["ifbench", "oci", "default"])
+@pytest.mark.parametrize("route", ["ifbench", "oci", "default", "stage1-cpu"])
 def test_preflight_leaves_other_routes_alone(source_package, monkeypatch, capsys, route):
     document, package_path = source_package
     if route == "ifbench":
         document["contract"]["document"]["extensions"] = {"factory.ifbench": {"config": "fixture.toml"}}
     elif route == "oci":
         document["release"] = {"document": {"engine": {"manifest": {"sha256": "a" * 64}}}}
+    elif route == "stage1-cpu":
+        document["contract"]["document"]["extensions"] = {adapter.PAIRED_VERIFICATION_EXTENSION: {}}
     else:
         document["subjects"]["mimo"]["payload"]["format"] = "file"
     package_path.write_text(json.dumps(document))
     resolve = Mock()
     monkeypatch.setattr(lab_source_models, "resolve_source_model", resolve)
+    gpu_probe = Mock()
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", gpu_probe)
     assert adapter.preflight(package_path) == 0
     assert capsys.readouterr().out == ""
     resolve.assert_not_called()
+    gpu_probe.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "observed", "expected"), [
+    ("native_x86_64", "13.2", ""),
+    ("native_x86_64", "12.8", "requires CUDA 13.2; worker loaded 12.8"),
+    (None, "13.2", "requires an explicitly configured native_x86_64 GPU worker"),
+    ("native_x86_64", None, "CUDA library is missing"),
+])
+def test_bluezone_stage1_preflight_checks_worker_without_preparing_payloads(
+    source_package, monkeypatch, capsys, mode, observed, expected,
+):
+    package, path = source_package
+    package["contract"]["document"]["extensions"] = {adapter.PAIRED_VERIFICATION_EXTENSION: {}}
+    package["release"] = {"document": {"engine": {"requires": {"native_cuda_series": "13.2"}}}}
+    path.write_text(json.dumps(package))
+    monkeypatch.setenv("FACTORY_LAB_PROFILE", "bluezone-sm89")
+    if mode:
+        monkeypatch.setenv("FACTORY_LAB_EXECUTION_MODE", mode)
+    else:
+        monkeypatch.delenv("FACTORY_LAB_EXECUTION_MODE", raising=False)
+    probe = Mock(return_value={"cuda_series": observed})
+    if observed is None:
+        probe.side_effect = FileNotFoundError("CUDA library is missing")
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", probe)
+    prepare = Mock()
+    monkeypatch.setattr(adapter, "_native_candidate", prepare)
+
+    assert adapter.preflight(path) == (3 if expected else 0)
+    output = capsys.readouterr().out
+    if expected:
+        assert output.startswith("native_gpu_not_ready:")
+        assert expected in output
+    else:
+        assert output == ""
+    assert probe.call_count == int(mode is not None)
+    prepare.assert_not_called()
 
 
 @pytest.mark.parametrize("context", [2048.5, True, False, 127, 32769])
