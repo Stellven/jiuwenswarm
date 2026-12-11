@@ -109,11 +109,13 @@ _MODEL_SIZE_NEXT_RE = re.compile(
     r"\s+(?:(?:\d+x)?\d+(?:\.\d+)?[bm])(?![A-Za-z0-9.-])",
     re.IGNORECASE,
 )
-_VERSION_OR_SIZE_NEXT_RE = re.compile(
-    r"(\s+(v\d+(?:\.\d+)*|(?:\d+x)?\d+(?:\.\d+)?[bm]|\d+\.\d+|\d{1,2}))(?![A-Za-z0-9.-])",
+_VARIANT_TAIL_STEP_RE = re.compile(
+    r"(\s+(?:"
+    r"(?:(?P<unambig>pro|coder|omni|vl|turbo|nano|lite|mopd)|(?P<ambig>max|flash|mini|ultra))(?![A-Za-z0-9-])"
+    r"|(?P<ver>v\d+(?:\.\d+)*|(?:\d+x)?\d+(?:\.\d+)?[bm]|\d+\.\d+|\d{1,2})(?![A-Za-z0-9.-])"
+    r"))",
     re.IGNORECASE,
 )
-_DECIMAL_RE = re.compile(r"\d+\.\d+")
 _PART_SPLIT_RE = re.compile(r"[-_.\s]+")
 _SIZE_ONLY_RE = re.compile(r"(?:\d+x)?\d+(?:\.\d+)?[bm]")
 _TRAIL_NUM_RE = re.compile(r"\s\d+(?:\.\d+)?$")
@@ -329,47 +331,51 @@ def _catalog_families_and_aliases(catalog: dict[str, Any]) -> tuple[set[str], se
     return families, aliases
 
 
-def _is_ambig_prose_collocation(mq_a: re.Match[str], cleaned: str) -> bool:
-    follow_re = _AMBIG_PROSE_FOLLOW_RE.get(mq_a.group(2).lower())
-    return follow_re is not None and follow_re.match(cleaned, mq_a.end(1), mq_a.end(1) + 64) is not None
+def _is_ambig_prose_collocation_at(word_low: str, end_pos: int, cleaned: str) -> bool:
+    follow_re = _AMBIG_PROSE_FOLLOW_RE.get(word_low)
+    return follow_re is not None and follow_re.match(cleaned, end_pos, end_pos + 64) is not None
 
 
 def _consume_variant_tail(cleaned: str, start: int, end: int) -> tuple[str, int]:
     span_lower = cleaned[start:end].islower()
     cur_end = end
     has_ver_or_size = False
-    while True:
-        if (mq_u := _VARIANT_QUAL_UNAMBIG_RE.match(cleaned, cur_end)):
-            cur_end = mq_u.end(1)
+    tail_match = _VARIANT_TAIL_STEP_RE.match
+    meas_match = _MEASUREMENT_UNIT_RE.match
+    size_match = _MODEL_SIZE_NEXT_RE.match
+    unambig_match = _VARIANT_QUAL_UNAMBIG_RE.match
+    ambig_match = _VARIANT_QUAL_AMBIG_RE.match
+    while (m := tail_match(cleaned, cur_end)):
+        after_pos = m.end(1)
+        if m.group("unambig") is not None:
+            # _VARIANT_TAIL_STEP_RE excludes trailing '.'; keep '-' guard matching _VARIANT_QUAL_UNAMBIG_RE.
+            cur_end = after_pos
             has_ver_or_size = False
             continue
-        if (mq_a := _VARIANT_QUAL_AMBIG_RE.match(cleaned, cur_end)):
-            if _is_ambig_prose_collocation(mq_a, cleaned):
+        if (word := m.group("ambig")) is not None:
+            if _is_ambig_prose_collocation_at(word.lower(), after_pos, cleaned):
                 break
-            word = mq_a.group(2)
             if not word.islower() or (span_lower and has_ver_or_size):
-                cur_end = mq_a.end(1)
+                cur_end = after_pos
                 has_ver_or_size = False
                 continue
             break
-        if (mv := _VERSION_OR_SIZE_NEXT_RE.match(cleaned, cur_end)):
-            tok = mv.group(2)
-            after_pos = mv.end(1)
-            if tok.isascii() and tok.isdigit():
-                mq_u_after = _VARIANT_QUAL_UNAMBIG_RE.match(cleaned, after_pos)
-                mq_a_after = None if mq_u_after else _VARIANT_QUAL_AMBIG_RE.match(cleaned, after_pos)
+        tok = m.group("ver")
+        if tok[0].isdigit():
+            if "." in tok:
+                if tok[-1].isdigit() and meas_match(cleaned, after_pos):
+                    break
+            elif tok.isascii() and tok.isdigit():
+                mq_u_after = unambig_match(cleaned, after_pos)
+                mq_a_after = None if mq_u_after else ambig_match(cleaned, after_pos)
                 if not (
-                    _MODEL_SIZE_NEXT_RE.match(cleaned, after_pos)
+                    size_match(cleaned, after_pos)
                     or mq_u_after
-                    or (mq_a_after and not mq_a_after.group(2).islower() and not _is_ambig_prose_collocation(mq_a_after, cleaned))
+                    or (mq_a_after and not mq_a_after.group(2).islower() and not _is_ambig_prose_collocation_at(mq_a_after.group(2).lower(), mq_a_after.end(1), cleaned))
                 ):
                     break
-            elif "." in tok and _DECIMAL_RE.fullmatch(tok) and _MEASUREMENT_UNIT_RE.match(cleaned, after_pos):
-                break
-            cur_end = after_pos
-            has_ver_or_size = True
-            continue
-        break
+        cur_end = after_pos
+        has_ver_or_size = True
     return (cleaned[start:end] if cur_end == end else " ".join(cleaned[start:cur_end].split())), cur_end
 
 
@@ -513,12 +519,18 @@ def _parse_written_intent(raw_text: str, catalog: dict[str, Any]) -> _WrittenInt
 def _mention_matches_target(mention: dict[str, Any], target_info: dict[str, Any]) -> bool:
     if mention["is_unknown"] or mention["family"] != target_info["family"]:
         return False
-    disp = mention["display"]
-    if "-on-" in disp.lower():
-        disp = disp[:disp.lower().index("-on-")]
-    for m in _IDENT_TOK_RE.finditer(_PACK_FORMAT_RE.sub(" ", disp).lower()):
+    stripped = mention.get("_stripped_low")
+    if stripped is None:
+        disp = mention["display"]
+        low = disp.lower()
+        if "-on-" in low:
+            low = low[:low.index("-on-")]
+        stripped = _PACK_FORMAT_RE.sub(" ", low)
+        mention["_stripped_low"] = stripped
+    target_tokens = target_info["tokens"]
+    for m in _IDENT_TOK_RE.finditer(stripped):
         tok = m.group(0)
-        if tok not in _NON_VARIANT_SUFFIXES and tok not in target_info["tokens"]:
+        if tok not in _NON_VARIANT_SUFFIXES and tok not in target_tokens:
             return False
     return True
 

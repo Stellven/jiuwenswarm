@@ -1,15 +1,15 @@
 ---
 name: verify-intent-compiler
-description: Drive the Intent Compiler CLI (`system-ontology/compiler/intent_compile.py`), System Ontology checks (`so_docs.py`, `so_check.py`, `so_selftest.py`, `spark_kit/measure.py`), pinned `O1` `llama.cpp @ 9048bad8` engine inventory, and Planner handoff contract self-containment the way a user does and keep the proof. Use it before claiming Intent Compiler, ontology upgrade, pinned engine inventory, or planner handoff changes work, before packaging or pushing, or after pulling upstream changes.
+description: Drive the Intent Compiler CLI (`system-ontology/compiler/intent_compile.py`), `so_check.py` validation, task-input/workspace resources, `I1`–`I6` generalization invariants, and `origin/M2` `intent.contract/2` Planner handoff schema validation the way a user does and keep the proof (plus optional `--profile full` standalone System Ontology checks). Use it before claiming Intent Compiler, workspace resource, generalization invariant, or Planner handoff changes work, before packaging or pushing, or after pulling upstream changes.
 ---
 
 # Verify the Intent Compiler
 
-The Intent Compiler (`system-ontology/compiler/intent_compile.py`) is a stateless, zero-LLM-SDK deterministic CLI that grounds natural-language or structured requests against the pinned System Ontology (`system-ontology/`), inspects node types, assembles a self-contained `intent.contract/2` Contract IR, runs an independent 16-check validator (`scripts/check_core.py`), and renders an ontology-free review sheet (`scripts/sheet_core.py`). Alongside it sit the upgraded System Ontology tools (`so_docs.py`, `so_check.py`, `so_selftest.py`, `tools/spark_kit/measure.py`), the pinned `O1` `llama.cpp @ 9048bad8` engine inventory, and the read-only `origin/M2` planner seam (`factory.plan/1`).
+The Intent Compiler (`system-ontology/compiler/intent_compile.py`) is a stateless, zero-LLM-SDK deterministic CLI that grounds natural-language or structured requests against the pinned System Ontology (`system-ontology/`), inspects node types, assembles a self-contained `intent.contract/2` Contract IR, runs an independent 16-check validator (`scripts/check_core.py`), and renders an ontology-free review sheet (`scripts/sheet_core.py`). In the integrated `jiuwenswarm` runtime checkout (`origin/M2`), it runs alongside `system-ontology/tools/so_check.py`, the pinned `O1` `llama.cpp @ 9048bad8` engine inventory, and the `origin/M2` Planner intake/seam (`jiuwenswarm/factory/planner.py`, `requirements.py`, `ai_planner.py`, and `schemas/intent-contract-2.schema.json`). Standalone System Ontology tooling (`so_docs.py`, `so_selftest.py`, `tools/spark_kit/measure.py`, `validation/held-out/llama-cpp.yaml`, `validation/open-findings.yaml`) exists only in a full standalone System Ontology checkout (`--profile full`) and is absent in the integrated runtime checkout.
 
 There is no server and no UI: a user runs short-lived Python CLI commands and reads exit codes, stdout/stderr, and generated files. Verifying means running those real CLI commands via subprocess in isolated disposable work directories and checking exit codes, printed verdicts, generated files, and negative fault injections.
 
-Run every command below from the repository root (`d:\huawei\system ontology`).
+Run every command below from the repository root (`<repo-root>`).
 
 ## Launch
 
@@ -53,9 +53,9 @@ python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive FEATURE
 python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive all
 ```
 
-`drive all --profile auto|runtime|full` defaults to `auto`. In a runtime checkout it runs the compiler, planner handoff, task input, and generalization invariants drives and prints `SKIPPED` for both offline ontology features. Use `runtime` to select those four on any checkout, or `full` to require all six and report missing offline files as failures.
+`drive all --profile auto|runtime|full` defaults to `auto`. In the integrated `jiuwenswarm` runtime checkout (`origin/M2`), `auto` resolves to the four runtime features (`compiler-pipeline`, `planner-handoff`, `task-input-resources`, `generalization-invariants`) and prints `SKIPPED` for both standalone-ontology-only features (`ontology-upgrades`, `pinned-engine-o1`). Use `--profile runtime` to select those four explicitly on any checkout, or `--profile full` on a full standalone System Ontology checkout to require all six (missing offline files fail explicitly under `full`).
 
-The six mapped features are `compiler-pipeline`, `ontology-upgrades`, `pinned-engine-o1`, `planner-handoff`, `task-input-resources`, and `generalization-invariants` ([`features/06-generalization-invariants.md`](features/06-generalization-invariants.md)); [`features/README.md`](features/README.md) indexes the baseline feature recipes. A drive runs each feature's real CLI commands via subprocess, prints `ok` or `FAIL` for every expectation, and finishes each feature with `PROVED` or `NOT PROVED`. Exit codes: `0` when all expectations hold, `1` when any expectation fails, `2` when `doctor` refuses or arguments are invalid.
+The six mapped features are `compiler-pipeline`, `planner-handoff`, `task-input-resources`, `generalization-invariants` ([`features/06-generalization-invariants.md`](features/06-generalization-invariants.md)), plus the two standalone-ontology-only features `ontology-upgrades` and `pinned-engine-o1`; [`features/README.md`](features/README.md) indexes all six feature recipes and their profiles. A drive runs each feature's real CLI commands via subprocess, prints `ok` or `FAIL` for every expectation, and finishes each feature with `PROVED` or `NOT PROVED`. Exit codes: `0` when all expectations hold, `1` when any expectation fails, `2` when `doctor` refuses or arguments are invalid.
 
 What a change needs:
 
@@ -63,14 +63,16 @@ What a change needs:
 |---|---|
 | `system-ontology/compiler/` CLI, scripts, schemas, or example | `compiler-pipeline`, `planner-handoff`, `task-input-resources`, `generalization-invariants` |
 | `task-input.schema.json`, `--task-dir`, resource preflight, or `muse-nvfp4-task-input-demo` | `task-input-resources`, `compiler-pipeline`, `generalization-invariants` |
-| `system-ontology/ontology/`, `tools/`, or `spec/` descriptions | `ontology-upgrades`, `compiler-pipeline`, `generalization-invariants` |
-| `system-ontology/validation/engines/llama-cpp-9048bad8.yaml` or mapping | `pinned-engine-o1`, `planner-handoff` |
+| `system-ontology/ontology/`, `tools/`, or `spec/` descriptions | `compiler-pipeline`, `generalization-invariants` (plus `ontology-upgrades` in a `--profile full` standalone ontology checkout) |
+| `system-ontology/validation/engines/llama-cpp-9048bad8.yaml` or mapping | `compiler-pipeline`, `planner-handoff` (plus `pinned-engine-o1` in a `--profile full` standalone ontology checkout) |
 | Planner handoff contract format or `origin/M2` planner seam | `planner-handoff`, `generalization-invariants` |
-| Before declaring delivery ready, packaging, or pushing | `drive all` |
+| Before declaring delivery ready, packaging, or pushing | `drive all` (or `drive all --profile runtime` in the integrated runtime checkout) |
 
-**Isolation.** `verify_compiler.py` writes `.claude/verify-evidence/verify-intent-compiler/RUNNING.lock` during a drive and refuses concurrent drives in the same checkout (`so_docs.py` rewrites derived docs in `system-ontology/` and checks consistency). All compiler runs (`ground`, `verify`, fault tampers, isolated sheet renders) operate only inside disposable temp directories (`verify-ic-*`). Never run two drives simultaneously against the same checkout.
+**Isolation.** `verify_compiler.py` writes `.claude/verify-evidence/verify-intent-compiler/RUNNING.lock` during a drive and refuses concurrent drives in the same checkout (in full standalone ontology checkouts, `so_docs.py` also rewrites derived docs in `system-ontology/` in place). All compiler runs (`ground`, `verify`, fault tampers, isolated sheet renders) operate only inside disposable temp directories (`verify-ic-*`). Never run two drives simultaneously against the same checkout.
 
 **Real CLI commands by hand** (each feature file lists its exact sequence):
+
+Runtime checkout commands (present in integrated `jiuwenswarm` / `origin/M2`):
 
 ```bash
 python -B system-ontology/compiler/intent_compile.py doctor
@@ -80,12 +82,18 @@ python -B system-ontology/compiler/intent_compile.py type residency-policy exper
 python -B system-ontology/compiler/intent_compile.py verify --work-dir <tmp_copy>
 python -B system-ontology/compiler/scripts/sheet_core.py <isolated_dir>/contract.yaml <isolated_dir>/isolated_sheet.txt
 python -B system-ontology/compiler/scripts/check_core.py --request <req> --contract <contract> --ontology system-ontology
-python -B system-ontology/tools/so_docs.py
 python -B system-ontology/tools/so_check.py --root system-ontology validate
+git show origin/M2:jiuwenswarm/factory/planner.py
+git show origin/M2:jiuwenswarm/factory/schemas/intent-contract-2.schema.json
+```
+
+Standalone System Ontology checkout commands (`--profile full` only; these offline scripts and fixtures are absent from the integrated `jiuwenswarm` runtime checkout):
+
+```bash
+python -B system-ontology/tools/so_docs.py
 python -B system-ontology/tools/so_check.py --root system-ontology check spec/muse-spark-open-on-dgx-spark/target
 python -B system-ontology/tools/spark_kit/measure.py --help
 python -B system-ontology/tools/so_selftest.py
-git show origin/M2:jiuwenswarm/factory/planner.py
 ```
 
 ## Evidence
@@ -100,8 +108,8 @@ Proof standards enforced by this skill:
 
 - **Real user path:** Drive real CLI entrypoints via subprocess (`subprocess.run`). Never import internal compiler or ontology functions to fabricate a pass.
 - **Action and resulting state:** Pair printed output checks with side-effect checks on files written, parsed YAML/JSON fields, and byte-level identity (normalized LF) against committed references.
-- **Negative fault checks must be seen to fail:** `compiler-pipeline` tampers with a disposable `contract.yaml` and requires `check_core.py` to exit non-zero with `[SOURCE]`/`[SHAPE]`; `ontology-upgrades` runs `so_selftest.py` (`38 faults planted`, `0 did not behave as written`); `pinned-engine-o1` grounds a stale revision and requires `verify` omitting `N-desc` to fail with `[SCOPE_HONESTY]`; `task-input-resources` proves preflight rejects missing resource files, malformed `.jsonl`, and missing `anchors.engine`, and proves `check_core.py` rejects tampered `workspace_resources` `sha256`, fabricated `supplied` bindings, `met: true` on an uploaded input, missing qualification obligations and injected host paths.
-- The offline target check records unresolved target findings in `summary.json`. The handoff drive reads the Planner input schema from `origin/M2` and validates both the zero-resource and supplied-input contracts. An unavailable schema is recorded under `open_items`.
+- **Negative fault checks must be seen to fail:** `compiler-pipeline` tampers with a disposable `contract.yaml` and requires `check_core.py` to exit non-zero with `[SOURCE]`/`[SHAPE]`; `task-input-resources` proves preflight rejects missing resource files, malformed `.jsonl`, and missing `anchors.engine`, and proves `check_core.py` rejects tampered `workspace_resources` `sha256`, fabricated `supplied` bindings, `met: true` on an uploaded input, missing qualification obligations, and injected host paths; `generalization-invariants` proves authored-field CLI flags/filenames fail `[FORBIDDEN]` and Round-0 host paths fail fast in `ground` without a traceback. In a full standalone System Ontology checkout (`--profile full`), `ontology-upgrades` additionally runs `so_selftest.py` (`38 faults planted`, `0 did not behave as written`) and `pinned-engine-o1` grounds a stale revision and requires `verify` omitting `N-desc` to fail with `[SCOPE_HONESTY]`.
+- The standalone offline target check (`--profile full`) records unresolved target findings in `summary.json`. The `planner-handoff` drive reads `origin/M2:jiuwenswarm/factory/planner.py` (`factory.plan/1`) and `origin/M2:jiuwenswarm/factory/schemas/intent-contract-2.schema.json` and validates both the zero-resource and supplied-input contracts against the live `origin/M2` Planner schema; an unavailable schema (e.g. unfetched `origin/M2`) is recorded under `open_items`.
 
 The resource drive checks smoke, partial and production-candidate rankings. Every supplied need stays `met: false`. Only production candidates receive an `O<k>` qualification obligation. A mismatched HEAD stops grounding. Dirty git and non-git snapshots open `N-local-diff`, mark the description as drift or unversioned (unverified), and suppress derived `acted_through` parts. Digest cases cover hyphenated line breaks, `minItems: 1`, stale read locks and removal of orphan document state.
 

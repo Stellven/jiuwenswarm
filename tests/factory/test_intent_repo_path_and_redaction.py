@@ -539,11 +539,10 @@ def test_local_mirror_and_dot_git_origin_via_code_dir_stay_logical(tmp_path: Pat
 
     checkout = tmp_path / 'local-engine-checkout'
     checkout.mkdir()
-    _git(checkout, 'init')
-    (checkout / 'README.md').write_text('pinned engine mirror\n', encoding='utf-8')
-    _git(checkout, 'add', 'README.md')
-    _git(checkout, 'commit', '-m', 'init')
-    _git(checkout, 'remote', 'add', 'origin', str(mirror))
+    _git(checkout, 'clone', '--shared', '--no-checkout', str(REPO), '.')
+    _git(checkout, 'sparse-checkout', 'set', '--no-cone', '/README.md')
+    _git(checkout, 'checkout', '--detach', 'HEAD')
+    _git(checkout, 'remote', 'set-url', 'origin', str(mirror))
     head_sha = _git(checkout, 'rev-parse', 'HEAD')
 
     task_dir = tmp_path / 'task-bundle'

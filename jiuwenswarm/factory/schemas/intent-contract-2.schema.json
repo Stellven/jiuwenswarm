@@ -19,10 +19,63 @@
       "properties": {
         "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "version": {"type": ["integer", "string"]},
-        "state": {"type": "string", "minLength": 1}
+        "state": {"type": "string", "minLength": 1},
+        "disposition": {"enum": ["resolved", "clarification_required"]},
+        "digest": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
       }
     },
-    "basis": {"type": "object", "additionalProperties": true},
+    "basis": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "parent_run_id": {"type": "string"},
+        "base_revision": {"type": "string"},
+        "delivery_count": {"type": "integer", "minimum": 1, "maximum": 16},
+        "tactics_ledger": {"type": "string"},
+        "prior_lessons": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "stock_revision": {"type": "string", "minLength": 4},
+        "stock_report_ref": {
+          "type": ["string", "object"],
+          "properties": {
+            "digest": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+          }
+        },
+        "parent_report_ref": {
+          "type": ["string", "object"],
+          "properties": {
+            "digest": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+          }
+        },
+        "parent": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "commit": {"type": "string"},
+            "tree": {"type": "string"},
+            "source_digest": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+            "run_id": {"type": "string"},
+            "arm_id": {"type": "string"},
+            "engine_identity": {"type": "string"},
+            "inherited_features": {"type": "array", "items": {"type": "string"}},
+            "inherited_opt_outs": {"type": "array", "items": {"type": "string"}},
+            "required": {"type": "boolean"}
+          }
+        },
+        "derived_from": {
+          "anyOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "object", "additionalProperties": true},
+            {"type": "array", "items": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "object", "additionalProperties": true}]}}
+          ]
+        }
+      }
+    },
     "objective": {
       "type": "object",
       "additionalProperties": true,
@@ -30,6 +83,23 @@
       "properties": {
         "kind": {"enum": ["characterize", "enable", "change", "improve", "deliver"]},
         "request": {"type": "string", "minLength": 1},
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "anyOf": [{"required": ["id"]}, {"required": ["name"]}],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "name": {"type": "string", "minLength": 1},
+              "default_on": {"type": "boolean"},
+              "opt_out": {"type": "string", "minLength": 1},
+              "flag": {"type": "string", "minLength": 1},
+              "optional": {"type": "boolean"},
+              "description": {"type": "string"}
+            }
+          }
+        },
         "in_target_terms": {
           "type": "object",
           "additionalProperties": true,
@@ -75,7 +145,8 @@
             "name": {"type": "string", "minLength": 1},
             "repository": {"type": "string", "minLength": 1},
             "source": {"type": "string", "minLength": 1},
-            "revision": {"type": "string", "minLength": 4}
+            "revision": {"type": "string", "minLength": 4},
+            "stock_revision": {"type": "string", "minLength": 4}
           }
         },
         "model": {
@@ -85,6 +156,88 @@
           "properties": {
             "name": {"type": "string", "minLength": 1},
             "description": {"type": "string"},
+            "pack_id": {"type": "string", "minLength": 1},
+            "quant": {"type": "string", "minLength": 1},
+            "recipe": {"type": "string", "minLength": 1},
+            "pack_manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+            "manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["name"],
+                "properties": {
+                  "name": {"type": "string", "minLength": 1},
+                  "size": {"type": "integer", "minimum": 0},
+                  "size_bytes": {"type": "integer", "minimum": 0},
+                  "sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+                }
+              }
+            },
+            "packs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["pack_id"],
+                "properties": {
+                  "pack_id": {"type": "string", "minLength": 1},
+                  "label": {"type": "string"},
+                  "quant": {"type": "string"},
+                  "recipe": {"type": "string"},
+                  "arm": {"type": "string"},
+                  "role": {"type": "string"},
+                  "is_reference": {"type": "boolean"},
+                  "pack_manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+                  "manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true,
+                      "required": ["name"],
+                      "properties": {
+                        "name": {"type": "string", "minLength": 1},
+                        "size": {"type": "integer", "minimum": 0},
+                        "size_bytes": {"type": "integer", "minimum": 0},
+                        "sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "reference_pack": {
+              "type": "object",
+              "additionalProperties": true,
+              "required": ["pack_id"],
+              "properties": {
+                "pack_id": {"type": "string", "minLength": 1},
+                "label": {"type": "string"},
+                "quant": {"type": "string"},
+                "recipe": {"type": "string"},
+                "arm": {"type": "string"},
+                "role": {"type": "string"},
+                "is_reference": {"type": "boolean"},
+                "pack_manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+                "manifest_sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"},
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["name"],
+                    "properties": {
+                      "name": {"type": "string", "minLength": 1},
+                      "size": {"type": "integer", "minimum": 0},
+                      "size_bytes": {"type": "integer", "minimum": 0},
+                      "sha256": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+                    }
+                  }
+                }
+              }
+            },
             "checkpoint": {"type": ["object", "string"]},
             "profile": {"type": "object", "additionalProperties": true}
           }
@@ -95,6 +248,7 @@
           "required": ["name"],
           "properties": {
             "name": {"type": "string", "minLength": 1},
+            "physical_target": {"type": "string", "minLength": 1},
             "hardware": {"type": "string"},
             "environment": {"type": "string"},
             "platform": {
@@ -198,12 +352,32 @@
             "properties": {
               "id": {"type": "string", "minLength": 1},
               "is": {"type": "string"},
-              "role": {"type": "string"},
+              "role": {
+                "enum": [
+                  "stock",
+                  "candidate",
+                  "parent",
+                  "cross_quant_reference",
+                  "baseline",
+                  "reference",
+                  "yardstick",
+                  "combined"
+                ]
+              },
+              "from": {"type": "string", "minLength": 1},
+              "pack": {"type": "string", "minLength": 1},
               "settings": {"type": "string"}
             }
           }
         },
         "held_equal": {"type": "array", "items": {"type": "string"}},
+        "stock_report_ref": {
+          "type": ["string", "object"],
+          "properties": {
+            "digest": {"type": "string", "pattern": "^(?:sha256:)?[a-fA-F0-9]{64}$"}
+          }
+        },
+        "shared_stock_policy": {"type": ["string", "object"]},
         "observed": {
           "type": "object",
           "additionalProperties": {
@@ -280,6 +454,17 @@
       }
     },
     "open": {"type": "object", "additionalProperties": true},
+    "delivery": {
+      "type": "object",
+      "additionalProperties": true,
+      "minProperties": 1,
+      "properties": {
+        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
+        "mode": {"enum": ["source_only", "built"]},
+        "distinct": {"type": "boolean"}
+      }
+    },
     "workspace_resources": {
       "oneOf": [
         {
@@ -389,16 +574,6 @@
         "excludes": {"type": "array", "items": {"type": "string"}},
         "realizes": {"type": "object", "additionalProperties": {"type": "string"}},
         "optional": {"type": "boolean"}
-      }
-    },
-    "delivery": {
-      "type": "object",
-      "additionalProperties": true,
-      "properties": {
-        "min_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
-        "max_deliveries": {"type": "integer", "minimum": 1, "maximum": 16},
-        "mode": {"type": "string", "enum": ["source_only", "built"]},
-        "distinct": {"type": "boolean"}
       }
     }
   }

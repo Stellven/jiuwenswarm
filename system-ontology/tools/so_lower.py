@@ -339,6 +339,7 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
     doc: dict[str, Any] = {
         "schema": "intent.task-input/1",
         "task_id": plan["slug"],
+        **({"compile_options": copy.deepcopy(plan["compile_options"])} if plan.get("compile_options") else {}),
         "intent": {
             "goal": so_security.scrub_text(plan["raw_text"]),
             "kind_hint": MODE_TO_KIND_HINT.get(str(ic["mode"]), "improve"),

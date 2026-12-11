@@ -1,6 +1,8 @@
 # Ontology upgrades
 
-The upgraded System Ontology (`system-ontology/`) generates and cross-checks its reference documentation, validates all YAML descriptions, reports the 5 `[risk]` target defects alongside the 7 blocking target decisions, declares direction (`better`) on every quantity plus `measured_by_quantity: peak_memory` on `memory_budget`, exposes structured measurement flags on `spark_kit/measure.py`, and verifies its own checker against 38 planted faults.
+In a full standalone System Ontology checkout (`--profile full`), the upgraded System Ontology (`system-ontology/`) generates and cross-checks its reference documentation (`tools/so_docs.py`), validates all YAML descriptions (`tools/so_check.py`), reports the 5 `[risk]` target defects alongside the 7 blocking target decisions against `validation/open-findings.yaml`, declares direction (`better`) on every quantity plus `measured_by_quantity: peak_memory` on `memory_budget`, exposes structured measurement flags on `tools/spark_kit/measure.py`, and verifies its own checker against 38 planted faults (`tools/so_selftest.py`).
+
+> **Scope note (`--profile full` only):** In the integrated `jiuwenswarm` runtime checkout (`origin/M2`), `system-ontology/tools/so_check.py` and `system-ontology/ontology/quantities.yaml` are present, while the standalone-only scripts and fixtures (`tools/so_docs.py`, `tools/so_selftest.py`, `tools/spark_kit/measure.py`, and `validation/open-findings.yaml`) are absent. Under `verify_compiler.py drive all` (`--profile auto`), `ontology-upgrades` is automatically `SKIPPED` on runtime checkouts; use `--profile runtime` on `jiuwenswarm` or `--profile full` on a full standalone System Ontology checkout.
 
 ## Sub-features
 
@@ -22,9 +24,10 @@ The upgraded System Ontology (`system-ontology/`) generates and cross-checks its
 
 Preconditions:
 
+- Full standalone System Ontology checkout containing the offline files (`tools/so_docs.py`, `tools/so_selftest.py`, `tools/spark_kit/measure.py`, `validation/open-findings.yaml`, and `validation/held-out/llama-cpp.yaml`). Absent in the integrated `jiuwenswarm` runtime checkout (`origin/M2`).
 - `python -B .agents/skills/verify-intent-compiler/verify_compiler.py doctor` exits `0` and ends with `WORTH DRIVING`.
 
-Run `python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive ontology-upgrades`. It executes these actions in order (with `cwd=system-ontology`):
+Run `python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive ontology-upgrades` (or `drive all --profile full`). It executes these actions in order (with `cwd=system-ontology`):
 
 - **Docs check.** Runs `python -B tools/so_docs.py`. Expect exit `0` and stdout containing `all checks pass`.
 - **Validate all descriptions.** Runs `python -B tools/so_check.py validate`. Expect exit `0` and every non-empty output line starting with `pass`.
@@ -35,6 +38,7 @@ Run `python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive on
 
 ## Gotchas
 
+- In the integrated `jiuwenswarm` runtime checkout (`origin/M2`), `tools/so_docs.py`, `tools/so_selftest.py`, `tools/spark_kit/measure.py`, and `validation/open-findings.yaml` are intentionally absent; `drive all` (`--profile auto`) skips this feature, `--profile runtime` excludes it, and invoking `drive ontology-upgrades` directly fails on the missing offline files.
 - `so_check.py check spec/muse-spark-open-on-dgx-spark/target` exits `1` because 7 blocking target decisions remain open; that exit `1` is the expected observed state until the project settles those items and updates `validation/open-findings.yaml`.
 - `so_docs.py` rewrites derived Markdown/YAML documentation in `system-ontology/` in place; if the tree is clean and in sync, git diff stays empty, so never run two drives concurrently.
 - `so_selftest.py` takes ~15-30 seconds because it plants 38 faults in temporary copies; let it run to completion rather than cutting it short.

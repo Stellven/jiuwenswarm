@@ -1,0 +1,104 @@
+kind: model
+id: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+title: MiMo-V2.6-Flash-MOPD Uniform IQ2_XS
+note: "Verified two-shard Uniform IQ2_XS GGUF pack (`uniform-iq2-xs`) staged on Toronto Spark (`tpc-spark-001`) under staging request `labreq-7b5eaf25c449361298c13dc2`. Aggregate on-disk bytes across both shards equal 94,036,254,336 B (94.036254336 GB decimal, ~87.58 GiB), fitting within DGX Spark allocatable unified memory. Pack manifest SHA-256: `ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c`; verified pack identity: `9ab7b33b10433cd246c2e93d8166a4be069deefada82126971bcdbf895cacc18`. Source model revision is unrecorded in retained producer metadata. Passed live inference smoke (`labreq-b8f7defe8bf3b86e776e7dce`, report SHA-256 `e78ebac83717963e91b5c3f6f0475a81d4d540ed69c6875bf2d2a92710881696`) and Run 1 preflight (`labreq-d27d24e981e797b80ae48e4c`)."
+operations:
+  - id: model_step
+    kind: compute
+    reads: [checkpoint]
+data:
+  - id: checkpoint
+    kind: weight
+    size:
+      value: 94.036254336
+      unit: GB
+      unit_basis: decimal
+      status: measured
+      source: "Toronto Spark tpc-spark-001 pack uniform-iq2-xs (labreq-7b5eaf25c449361298c13dc2, manifest sha256 ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c)"
+statements:
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: pack_id
+    value: uniform-iq2-xs
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md (tpc-spark-001, labreq-7b5eaf25c449361298c13dc2)"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: quantization
+    value: Uniform IQ2_XS
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md (tpc-spark-001)"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: physical_target
+    value: tpc-spark-001
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: total_bytes
+    value: 94036254336
+    unit: B
+    unit_basis: binary
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json (labreq-7b5eaf25c449361298c13dc2)"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: pack_manifest_sha256
+    value: ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: verified_pack_identity
+    value: 9ab7b33b10433cd246c2e93d8166a4be069deefada82126971bcdbf895cacc18
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00001_name
+    value: MiMo-MOPD-uniform-iq2-xs-00001-of-00002.gguf
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00001_bytes
+    value: 5948960
+    unit: B
+    unit_basis: binary
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00001_sha256
+    value: 7d38b45f8e70346d0d9d7d88862c1f9b76c655c330fad426889d4bf61b1e6df1
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00002_name
+    value: MiMo-MOPD-uniform-iq2-xs-00002-of-00002.gguf
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00002_bytes
+    value: 94030305376
+    unit: B
+    unit_basis: binary
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: shard_00002_sha256
+    value: 2c90f3ac6f5d5cf7d7a8e46005e34e229b6051153252b57b3569c44998629384
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/pack-manifest.json"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: staging_request
+    value: labreq-7b5eaf25c449361298c13dc2
+    status: measured
+    source: "ops/spark/model-packs/README.md"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: preflight_request
+    value: labreq-d27d24e981e797b80ae48e4c
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: smoke_request
+    value: labreq-b8f7defe8bf3b86e776e7dce
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md"
+  - subject: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+    property: smoke_report_sha256
+    value: e78ebac83717963e91b5c3f6f0475a81d4d540ed69c6875bf2d2a92710881696
+    status: measured
+    source: "ops/spark/model-packs/uniform-iq2-xs/README.md"

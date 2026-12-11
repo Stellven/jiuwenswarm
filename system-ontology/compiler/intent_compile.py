@@ -32,6 +32,7 @@ DEFAULT_TARGET = 'spec/muse-spark-open-on-dgx-spark/target'
 READ_DOC_DEFAULT_LIMIT = 4000
 READ_DOC_MAX_LIMIT = 12000
 LOCK_STALE_SECONDS = 10
+_REPLACE_ATTEMPTS = 150
 
 
 def find_default_ontology():
@@ -119,20 +120,23 @@ def _collect_cli_resources(args, ground):
 
 
 _SO_BINDING_CACHE = {}
+_SO_PACKS_CACHE = {}
+_SO_SECURITY_CACHE = {}
 
 
-def _load_so_binding():
+def _load_sibling_tool(filename, cache, err_msg):
     import importlib.util
-    path = (SKILL_ROOT.parent / 'tools' / 'so_binding.py').resolve()
+    path = (SKILL_ROOT.parent / 'tools' / filename).resolve()
     if not path.is_file():
-        raise RuntimeError('Unable to load sibling tools/so_binding.py for target binding validation')
-    cached = _SO_BINDING_CACHE.get(path)
+        raise RuntimeError(err_msg)
+    cached = cache.get(path)
     if cached is not None:
         return cached
-    mod_name = f'_intent_compile_so_binding_{hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]}'
+    stem = filename.removesuffix('.py')
+    mod_name = f'_intent_compile_{stem}_{hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]}'
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError('Unable to initialize tools/so_binding.py module spec')
+        raise RuntimeError(f'Unable to initialize tools/{filename} module spec')
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     try:
@@ -140,8 +144,77 @@ def _load_so_binding():
     except Exception:
         sys.modules.pop(mod_name, None)
         raise
-    _SO_BINDING_CACHE[path] = mod
+    cache[path] = mod
     return mod
+
+
+def _load_so_binding():
+    return _load_sibling_tool('so_binding.py', _SO_BINDING_CACHE, 'Unable to load sibling tools/so_binding.py for target binding validation')
+
+
+def _load_so_packs():
+    return _load_sibling_tool('so_packs.py', _SO_PACKS_CACHE, 'Unable to load sibling tools/so_packs.py for pack grounding')
+
+
+def _parse_cli_json_or_str(raw_val, *, as_policy=False, cli_json=True):
+    if raw_val is None or isinstance(raw_val, dict):
+        return dict(raw_val) if isinstance(raw_val, dict) else raw_val
+    from ground_core import PreflightError
+    if not isinstance(raw_val, str):
+        raise PreflightError('Compile option must be a string or JSON object')
+    s = raw_val.strip()
+    if not s:
+        return None
+    if s.startswith(('{', '[')):
+        if not cli_json:
+            raise PreflightError('Pass structured options as JSON objects, not encoded strings')
+        parsed = json.loads(s)
+        if not isinstance(parsed, dict):
+            raise PreflightError('Structured compile options require a JSON object')
+        return parsed
+    return {'mode': s} if as_policy else s
+
+
+def _prepare_pack_grounding(args, raw, so_packs, catalog, ground):
+    d = raw if isinstance(raw, dict) else {}
+    subj_m = (d.get('subject') or {}).get('model') if isinstance((d.get('subject') or {}).get('model'), dict) else {}
+    anchors = d.get('anchors') if isinstance(d.get('anchors'), dict) else {}
+    raw_packs = args.pack if args.pack else (d.get('packs') or subj_m.get('packs') or anchors.get('packs'))
+    raw_ref = args.reference_pack if args.reference_pack is not None else (d.get('reference_pack') or subj_m.get('reference_pack') or anchors.get('reference_pack'))
+
+    route_res = None
+    if raw_packs is not None or raw_ref is not None:
+        if args.pack:
+            raw_packs = [_parse_cli_json_or_str(item) for item in args.pack]
+        if args.reference_pack is not None:
+            raw_ref = _parse_cli_json_or_str(args.reference_pack)
+        route_res = so_packs.resolve_pack_routes(raw_packs, reference_label=raw_ref, catalog=catalog)
+        if not route_res.get('ok'):
+            return None, route_res['clarification']
+
+    single_pack_rec = None
+    if route_res is None and isinstance((sh := d.get('pack') or d.get('pack_id') or subj_m.get('pack_id')), str) and sh.strip():
+        single_pack_rec = so_packs.resolve_pack(sh.strip(), catalog)
+        if single_pack_rec is None:
+            return None, {'disposition': 'clarification', 'kind': 'unknown_pack', 'ambiguous_fields': ['subject.model.pack_id'],
+                          'requested_packs': [sh.strip()], 'available_packs': [p['pack_id'] for p in so_packs.list_packs(catalog)],
+                          'detail': f'Requested pack {sh!r} is not in the verified Spark pack catalog.'}
+
+    deliv_in = dict(d.get('delivery')) if isinstance(d.get('delivery'), dict) else {}
+    d_mode = args.delivery_mode or d.get('delivery_mode') or deliv_in.get('mode')
+    d_count = args.delivery_count if args.delivery_count is not None else d.get('delivery_count')
+    if d_count is not None:
+        if type(d_count) is not int or not (1 <= d_count <= 16):
+            raise ground.PreflightError(f'--delivery-count must be an integer in 1..16, got {d_count!r}')
+        deliv_in.update({'min_deliveries': d_count, 'max_deliveries': d_count})
+        deliv_in.setdefault('distinct', True)
+    if d_mode:
+        deliv_in['mode'] = d_mode
+    if route_res and d_count is not None and d_count != len(route_res['packs']):
+        return None, {'disposition': 'clarification', 'kind': 'delivery_pack_count_mismatch', 'ambiguous_fields': ['delivery', 'subject.model.packs'],
+                      'requested_packs': [p['pack_id'] for p in route_res['packs']], 'delivery_count': d_count,
+                      'detail': f'Requested delivery count {d_count} disagrees with {len(route_res["packs"])} resolved pack route(s).'}
+    return {'route_res': route_res, 'single_pack_rec': single_pack_rec, 'delivery': deliv_in or None}, None
 
 
 def _extract_request_intent_text(raw):
@@ -196,21 +269,34 @@ def _extract_structured_model_hint(raw):
     return ''
 
 
-def _resolve_target_binding(args, raw, ws, ground):
+def _resolve_target_binding(args, raw, ws, ground, *, pack_ctx=None, so_packs=None, catalog=None):
     """Resolve target spec and fail closed with a typed clarification dict on any model/pack mismatch."""
     explicit_tid = args.target
     if not explicit_tid and isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
         explicit_tid = (raw.get('anchors') or {}).get('target_spec')
+    route_res = (pack_ctx or {}).get('route_res')
+    single_rec = (pack_ctx or {}).get('single_pack_rec')
+    if not explicit_tid and route_res and route_res.get('reference_pack'):
+        rp_id = route_res['reference_pack']['pack_id']
+        rp_cat = (catalog or {}).get('packs', {}).get(rp_id, {})
+        if rp_cat.get('target_id') in ws.objects:
+            explicit_tid = rp_cat['target_id']
+    elif not explicit_tid and single_rec:
+        sp_cat = (catalog or {}).get('packs', {}).get(single_rec['pack_id'], {})
+        if sp_cat.get('target_id') in ws.objects:
+            explicit_tid = sp_cat['target_id']
 
     if explicit_tid and explicit_tid not in ws.objects:
         raise ground.PreflightError(f'unknown target {explicit_tid}')
 
     so_binding = _load_so_binding()
-    catalog = so_binding.build_binding_catalog(ws)
-    if explicit_tid and explicit_tid not in catalog['targets_by_id']:
+    b_catalog = so_binding.build_binding_catalog(ws)
+    if explicit_tid and explicit_tid not in b_catalog['targets_by_id']:
         return explicit_tid, None
 
     req_text = _extract_request_intent_text(raw)
+    if route_res and catalog:
+        req_text = so_packs.mask_pack_aliases_in_text(req_text, route_res['packs'], catalog, ref_pack=route_res.get('reference_pack'))
     hints = {}
     if explicit_tid:
         hints['target'] = explicit_tid
@@ -221,14 +307,112 @@ def _resolve_target_binding(args, raw, ws, ground):
         req_text,
         hints,
         {},
-        catalog,
+        b_catalog,
         default_target_id=None if explicit_tid else DEFAULT_TARGET,
     )
     clarification = res.to_clarification()
     if clarification is not None:
         return None, clarification
     assert res.target is not None
+    # Verify every explicit Run 3 / single catalog pack belongs to the resolved target model family.
+    packs_to_check = [
+        *(route_res['packs'] if route_res else []),
+        *([route_res['reference_pack']] if route_res and route_res.get('reference_pack') else []),
+        *([single_rec] if single_rec else []),
+    ]
+    for rec in packs_to_check:
+        catalog_entry = (catalog or {}).get('packs', {}).get(rec['pack_id']) or {}
+        cat_tid = catalog_entry.get('target_id')
+        detail = None
+        if (cat_tid and cat_tid != res.target['id'] and
+                ws.objects.get(cat_tid, {}).get('given') != ws.objects[res.target['id']].get('given')):
+            detail = f'Pack {rec["pack_id"]!r} is bound to {cat_tid!r}, not {res.target["id"]!r}.'
+        elif isinstance(pack_label := catalog_entry.get('label'), str) and pack_label.strip():
+            lbl_res = so_binding.resolve_target_binding(pack_label, {'target': res.target['id']}, {}, b_catalog)
+            if (lbl_res.status == 'mismatch' and (lbl_res.mismatch or {}).get('kind') == 'model_mismatch') or lbl_res.status == 'unknown':
+                detail = f'Pack {rec["pack_id"]!r} ({pack_label}) does not match target {res.target["id"]!r}.'
+        if detail:
+            return None, {
+                'disposition': 'clarification', 'kind': 'pack_mismatch',
+                'ambiguous_fields': ['target', 'subject.model.pack'],
+                'requested_packs': [rec['pack_id']], 'target_id': res.target['id'], 'detail': detail,
+            }
     return res.target['id'], None
+
+
+def _build_grounding_payload(args, raw, target_id, target_obj, pack_ctx, so_packs, catalog, ground):
+    d = raw if isinstance(raw, dict) else {}
+    subj = d.get('subject') if isinstance(d.get('subject'), dict) else {}
+    subj_e = subj.get('engine') if isinstance(subj.get('engine'), dict) else {}
+    subj_m = subj.get('machine') if isinstance(subj.get('machine'), dict) else {}
+    rprov = d.get('provenance') if isinstance(d.get('provenance'), dict) else {}
+    rmeas = d.get('measurement') if isinstance(d.get('measurement'), dict) else {}
+    anchors = d.get('anchors') if isinstance(d.get('anchors'), dict) else {}
+    anch_e = anchors.get('engine') if isinstance(anchors.get('engine'), dict) else {}
+    tgt_d = d.get('target') if isinstance(d.get('target'), dict) else {}
+
+    payload = {}
+    route_res, single_rec = (pack_ctx or {}).get('route_res'), (pack_ctx or {}).get('single_pack_rec')
+    if route_res is None and single_rec is None:
+        single_rec = so_packs.resolve_pack(target_id, catalog) or so_packs.resolve_pack(target_obj['given']['model'], catalog)
+
+    pt = str(
+        args.physical_target or d.get('physical_target') or subj_m.get('physical_target')
+        or tgt_d.get('physical_target') or anchors.get('physical_target')
+        or ((route_res.get('reference_pack') or route_res['packs'][0]).get('physical_target') if route_res else '')
+        or (single_rec.get('physical_target') if single_rec else '') or ''
+    ).strip()
+    if pt:
+        payload['physical_target'] = pt
+
+    if route_res:
+        def _pack_view(rec, **extra):
+            return {
+                'pack_id': rec['pack_id'], 'label': rec['label'], 'quant': rec['quant'], 'recipe': rec['recipe'],
+                'manifest_sha256': rec['manifest_sha256'], 'verified_pack_identity': rec['verified_pack_identity'],
+                'physical_target': pt or rec['physical_target'], 'total_bytes': rec['total_bytes'],
+                'files': list(rec['files']), **({'arm': rec['arm']} if rec.get('arm') else {}), **extra,
+            }
+        payload['packs'] = [_pack_view(r) for r in route_res['packs']]
+        if route_res.get('reference_pack'):
+            payload['reference_pack'] = _pack_view(route_res['reference_pack'], role='cross_quant_reference')
+        payload['model'] = {'packs': payload['packs'], **({'reference_pack': payload['reference_pack']} if 'reference_pack' in payload else {})}
+    elif single_rec:
+        payload['model'] = {
+            'pack_id': single_rec['pack_id'], 'quant': single_rec['quant'], 'recipe': single_rec['recipe'],
+            'pack_manifest_sha256': single_rec['manifest_sha256'], 'verified_pack_identity': single_rec['verified_pack_identity'],
+            'total_bytes': single_rec['total_bytes'], 'files': list(single_rec['files']),
+        }
+
+    parent_in = dict(rprov.get('parent')) if isinstance(rprov.get('parent'), dict) else (dict(d['parent']) if isinstance(d.get('parent'), dict) else {})
+    for fv, pk in ((args.parent_commit or d.get('parent_commit'), 'commit'), (args.parent_run or d.get('parent_run'), 'run_id'),
+                   (args.parent_tree or d.get('parent_tree'), 'tree'), (args.parent_engine_identity or d.get('parent_engine_identity'), 'engine_identity')):
+        if fv:
+            parent_in[pk] = str(fv).strip()
+    if (pr_raw := args.parent_report_ref if args.parent_report_ref is not None else d.get('parent_report_ref')) is not None:
+        parent_in['report_ref'] = _parse_cli_json_or_str(pr_raw, cli_json=args.parent_report_ref is not None)
+    stock_rev = str(rprov.get('stock_revision') or d.get('stock_revision') or subj_e.get('stock_revision') or anch_e.get('stock_revision') or '').strip()
+    prov = {k: v for k, v in (('stock_revision', stock_rev), ('parent', parent_in),
+                              ('derived_from', rprov.get('derived_from') if 'derived_from' in rprov else d.get('derived_from'))) if v}
+    if prov:
+        payload['provenance'] = prov
+
+    meas_out = {}
+    if (srr := args.stock_report_ref if args.stock_report_ref is not None else (rmeas.get('stock_report_ref') or d.get('stock_report_ref') or rprov.get('stock_report_ref'))) is not None:
+        meas_out['stock_report_ref'] = _parse_cli_json_or_str(srr, cli_json=args.stock_report_ref is not None)
+    if (ssp := args.shared_stock_policy if args.shared_stock_policy is not None else (rmeas.get('shared_stock_policy') or d.get('shared_stock_policy') or rprov.get('shared_stock_policy'))) is not None:
+        meas_out['shared_stock_policy'] = _parse_cli_json_or_str(ssp, as_policy=True, cli_json=args.shared_stock_policy is not None)
+    if meas_out:
+        payload['measurement'] = meas_out
+    if raw_feats := (d.get('features') or ((d.get('objective') or {}).get('features') if isinstance(d.get('objective'), dict) else None) or ((d.get('intent') or {}).get('features') if isinstance(d.get('intent'), dict) else None)):
+        payload['features'] = list(raw_feats)
+    if (pack_ctx or {}).get('delivery'):
+        payload['delivery'] = dict(pack_ctx['delivery'])
+    if payload:
+        security = _load_sibling_tool('so_security.py', _SO_SECURITY_CACHE, 'Missing grounding path validator')
+        if security.contains_host_path(payload):
+            raise ground.PreflightError('grounding payload contains a host path')
+    return payload
 
 
 def cmd_ground(args):
@@ -278,74 +462,74 @@ def cmd_ground(args):
 
         ground.check_request_prose(raw)
 
-        target_id, clarification = _resolve_target_binding(args, raw, ws, ground)
+        so_packs = _load_so_packs()
+        pack_catalog = so_packs.load_pack_catalog()
+        grounding_input = raw
+        if isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
+            grounding_input = {**raw, **raw.get('compile_options', {})}
+        pack_ctx, pack_clarification = _prepare_pack_grounding(args, grounding_input, so_packs, pack_catalog, ground)
+        if pack_clarification is not None:
+            print(json.dumps(pack_clarification, indent=2, ensure_ascii=False), file=sys.stderr)
+            return 2
+
+        target_id, clarification = _resolve_target_binding(args, raw, ws, ground, pack_ctx=pack_ctx, so_packs=so_packs, catalog=pack_catalog)
         if clarification is not None:
             print(json.dumps(clarification, indent=2, ensure_ascii=False), file=sys.stderr)
             return 2
 
         target_obj = ws.objects[target_id]
+        grounding_payload = _build_grounding_payload(args, grounding_input, target_id, target_obj, pack_ctx, so_packs, pack_catalog, ground)
 
         # Merge declared/discovered resources with CLI flags
         cli_docs, cli_datasets, cli_code_dir = _collect_cli_resources(args, ground)
         merged_docs = [dict(d, _base_dir=base_dir) for d in (task_resources.get('documents') or [])] + cli_docs
         merged_datasets = [dict(d, _base_dir=base_dir) for d in (task_resources.get('datasets') or [])] + cli_datasets
-        merged_code_dir = cli_code_dir
-        if merged_code_dir is None and task_resources.get('code_dir'):
-            merged_code_dir = dict(task_resources['code_dir'], _base_dir=base_dir)
-
+        merged_code_dir = cli_code_dir or (dict(task_resources['code_dir'], _base_dir=base_dir) if task_resources.get('code_dir') else None)
         ws_res, usr_res, provided_needs, res_bindings, preflight_warnings, doc_extracts = ground.preflight_resources(
-            {'documents': merged_docs, 'datasets': merged_datasets, 'code_dir': merged_code_dir},
-            base_dir=base_dir,
-            target_obj=target_obj,
-            ws=ws,
-        )
-
+            {'documents': merged_docs, 'datasets': merged_datasets, 'code_dir': merged_code_dir}, base_dir=base_dir, target_obj=target_obj, ws=ws)
         cli_warnings = []
-        if args.text is not None and not args.revision and merged_code_dir is None:
-            cli_warnings.append(
-                'Quick --text mode used without --revision or --code-dir; falling back to default engine '
-                'revision 9048bad8. Pass --revision <sha> or --code-dir <dir> (or use intent.task-input/1) '
-                'for explicit revision pinning.'
-            )
-
-        norm, req_id = ground.normalize_request(
-            raw,
-            ws,
-            target_id,
-            req_id=inferred_id,
-            engine_repo=args.repo,
-            engine_rev=args.revision,
-            workspace_resources=ws_res,
-        )
+        eff_rev = args.revision or (args.parent_commit if args.text is not None and not merged_code_dir else None)
+        if args.text is not None and not eff_rev and merged_code_dir is None:
+            cli_warnings.append('Quick --text mode used without --revision or --code-dir; falling back to default engine revision 9048bad8. Pass --revision <sha> or --code-dir <dir> (or use intent.task-input/1) for explicit revision pinning.')
+        norm, req_id = ground.normalize_request(raw, ws, target_id, req_id=inferred_id, engine_repo=args.repo, engine_rev=eff_rev, workspace_resources=ws_res)
+        if grounding_payload:
+            from grounding_checks import parent_revision_disagrees
+            provenance = grounding_payload.get('provenance', {})
+            parent = provenance.get('parent', {})
+            source = norm.get('source', {})
+            stock_revision = provenance.get('stock_revision') or source.get('stock_revision') or parent.get('stock_revision')
+            if parent_revision_disagrees(source.get('revision'), parent.get('commit'), stock_revision):
+                raise ground.PreflightError('parent_commit must match the complete pinned engine revision when the engine is not stock')
+            if args.text is not None and not args.id:
+                identity = json.dumps([norm, grounding_payload], sort_keys=True, ensure_ascii=False)
+                suffix = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+                req_id = target_id.removeprefix('spec/').removesuffix('/target') + '-' + suffix
+            norm['grounding'] = grounding_payload
+            if grounding_payload.get('delivery') and 'delivery' not in norm: norm['delivery'] = dict(grounding_payload['delivery'])
     except (ground.PreflightError, json.JSONDecodeError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 1
 
     req_id = re.sub(r'[^a-z0-9-]+', '-', str(req_id).lower()).strip('-') or 'request'
-
     work.mkdir(parents=True, exist_ok=True)
     req_out = work / 'request.json'
-    req_out.write_text(json.dumps(norm, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
-    meta_out = work / 'meta.json'
-    meta_obj = {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
-    if res_bindings:
-        meta_obj['resource_bindings'] = res_bindings
-    meta_out.write_text(json.dumps(meta_obj, indent=2) + '\n', encoding='utf-8', newline='\n')
-
+    _write_atomic(req_out, json.dumps(norm, indent=2, ensure_ascii=False) + '\n')
+    meta_out, meta_obj = work / 'meta.json', {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
+    if res_bindings: meta_obj['resource_bindings'] = res_bindings
+    if grounding_payload:
+        meta_meta = {k: grounding_payload[k] for k in ('physical_target', 'provenance', 'measurement', 'delivery', 'features') if k in grounding_payload}
+        if isinstance(grounding_payload.get('model'), dict):
+            meta_meta.update({mk: grounding_payload['model'][mk] for mk in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256', 'files', 'packs', 'reference_pack') if mk in grounding_payload['model']})
+        meta_obj['grounding'] = meta_meta
+    _write_atomic(meta_out, json.dumps(meta_obj, indent=2, ensure_ascii=False) + '\n')
     chunk_files = ground.write_doc_chunks(work, {d: x['chunks'] for d, x in doc_extracts.items() if x['chunks']})
-
     ground_out = work / 'ground.yaml'
-    pkt, text = ground.build_packet(
-        onto,
-        target_id,
-        req_out,
-        ground_out,
-        ws=ws,
-        user_resources=usr_res,
-        provided_needs=provided_needs,
-        extra_warnings=preflight_warnings,
-        doc_texts={d: x['text'] for d, x in doc_extracts.items()},
-    )
+    pkt, text = ground.build_packet(onto, target_id, req_out, ws=ws, user_resources=usr_res,
+                                    provided_needs=provided_needs, extra_warnings=preflight_warnings, doc_texts={d: x['text'] for d, x in doc_extracts.items()})
+    if grounding_payload:
+        pkt['grounding'] = grounding_payload
+        text = ground.dump_yaml(pkt)
+    _write_atomic(ground_out, text)
     print(f'wrote {req_out}')
     print(f'wrote {ground_out} ({len(text.splitlines())} lines) | request_id={req_id}')
     for cf in chunk_files:
@@ -384,10 +568,21 @@ def _fresh_state(chunk_file, kind, chunks_sha):
 
 def _write_state(chunk_file, kind, state):
     path = _state_path(chunk_file, kind)
+    _write_atomic(path, json.dumps(state, indent=1) + '\n')
+
+
+def _write_atomic(path, text):
     tmp = path.with_name(f'{path.name}.{os.getpid()}.{time.time_ns()}.tmp')
     try:
-        tmp.write_text(json.dumps(state, indent=1) + '\n', encoding='utf-8', newline='\n')
-        os.replace(tmp, path)
+        tmp.write_text(text, encoding='utf-8', newline='\n')
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt + 1 == _REPLACE_ATTEMPTS:
+                    raise
+                time.sleep(0.01)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -461,19 +656,11 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
             receipt = {}
         read = _read_chunk_ids(chunk_file, chunks_sha)
         if not chunk_ids or not (receipt or chunk_ids <= read):
-            print(
-                f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) '
-                f'or fully read (run read-doc) for the current ground snapshot.'
-            )
+            print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
             continue
-        seen = read | set(receipt.get('covered_chunks') or [])
-        unread = [c for c in hard_signal_ids if c not in seen]
-        if unread:
-            print(
-                f'[WARN] [INGESTION_GUARD] "{doc_id}" has unread hard-signal chunk(s): {", ".join(unread)} '
-                f'(inspect with read-doc or pass --strict-docs to gate)'
-            )
+        if (unread := [c for c in hard_signal_ids if c not in (read | set(receipt.get('covered_chunks') or []))]):
+            print(f'[WARN] [INGESTION_GUARD] "{doc_id}" has unread hard-signal chunk(s): {", ".join(unread)} (inspect with read-doc or pass --strict-docs to gate)')
             blocked = blocked or strict_docs
     return 1 if blocked else 0
 
@@ -501,29 +688,24 @@ def cmd_read_doc(args):
                 )
             for cid in wanted:
                 c = by_id[cid]
-                print(f'=== {args.doc_id} {cid} | {c["locator"]} | chars {c["char_range"][0]}-{c["char_range"][1]} ===')
-                print(c['text'])
+                print(f'=== {args.doc_id} {cid} | {c["locator"]} | chars {c["char_range"][0]}-{c["char_range"][1]} ===\n{c["text"]}')
             read_ids = wanted
         elif sliced:
             offset = args.offset or 0
             limit = min(READ_DOC_DEFAULT_LIMIT if args.limit is None else args.limit, READ_DOC_MAX_LIMIT)
             if offset < 0 or limit <= 0:
                 raise ground.PreflightError('--offset must be >= 0 and --limit must be >= 1')
-            start = min(offset, len(full))
-            stop = min(start + limit, len(full))
-            print(f'=== {args.doc_id} | chars {start}-{stop} of {len(full)} ===')
-            print(full[start:stop])
+            start, stop = min(offset, len(full)), min(min(offset, len(full)) + limit, len(full))
+            print(f'=== {args.doc_id} | chars {start}-{stop} of {len(full)} ===\n{full[start:stop]}')
             read_ids = [c['chunk_id'] for c in chunks if c['char_range'][0] < stop and c['char_range'][1] > start]
         elif doc['tier'] == 'inline':
-            print(f'=== {args.doc_id} | inline full text | chars 0-{len(full)} ===')
-            print(full)
+            print(f'=== {args.doc_id} | inline full text | chars 0-{len(full)} ===\n{full}')
         else:
             print(f'=== {args.doc_id} | {doc["role"]} | digest_template: {doc["digest_template"]} | {len(chunks)} chunks, {len(full)} chars ===')
             for c in chunks:
-                signals = f' | hard signals ({c["hard_signal_count"]}): {"; ".join(c["hard_signals"])}' if c['hard_signal_count'] else ''
-                print(f'{c["chunk_id"]} | {c["locator"]} | {c["char_count"]} chars{signals}')
-            tail = doc.get('skipped_tail')
-            if tail:
+                sig = f' | hard signals ({c["hard_signal_count"]}): {"; ".join(c["hard_signals"])}' if c['hard_signal_count'] else ''
+                print(f'{c["chunk_id"]} | {c["locator"]} | {c["char_count"]} chars{sig}')
+            if (tail := doc.get('skipped_tail')):
                 print(f'skipped tail: {tail["title"]} | {tail.get("locator", "to end of document")} | chars {tail["char_range"][0]}-{tail["char_range"][1]} ({tail["note"]})')
         if read_ids and doc['tier'] == 'chunked':
             _record_read(chunk_file, args.doc_id, read_ids)
@@ -742,6 +924,18 @@ def main():
     p_grd.add_argument('--doc', action='append', default=[], help='Attach reference document (<path> or <id>:<role>=<path>; .txt/.md/.pdf)')
     p_grd.add_argument('--dataset', action='append', default=[], help='Attach dataset (<path>, <id>:<role>=<path>, or <id>:<role>:<N-need>=<path>; .jsonl/.json/.csv/.txt)')
     p_grd.add_argument('--code-dir', default=None, help='Attach local code directory (<path> or <id>:<role>=<path>)')
+    p_grd.add_argument('--pack', action='append', default=[], help='Attach cataloged model pack route label (repeatable for Run 3 multi-pack)')
+    p_grd.add_argument('--reference-pack', default=None, help='Cataloged separate reference pack label (e.g. uniform-iq2-xs)')
+    p_grd.add_argument('--parent-commit', default=None, help='Pinned parent commit SHA for Run 2/3 follow-up lineage')
+    p_grd.add_argument('--parent-run', default=None, help='Accepted parent run ID for Run 2/3 follow-up lineage')
+    p_grd.add_argument('--parent-tree', default=None, help='Pinned parent source tree SHA')
+    p_grd.add_argument('--parent-engine-identity', default=None, help='Pinned parent engine identity string')
+    p_grd.add_argument('--parent-report-ref', default=None, help='Parent report reference string or JSON object')
+    p_grd.add_argument('--stock-report-ref', default=None, help='Stock baseline report reference string or JSON object')
+    p_grd.add_argument('--shared-stock-policy', default=None, help='Shared stock reuse policy mode string or JSON object')
+    p_grd.add_argument('--physical-target', default=None, help='Physical machine/target identifier (e.g. tpc-spark-001)')
+    p_grd.add_argument('--delivery-mode', choices=['source_only', 'built'], default=None, help='Explicit handoff delivery mode')
+    p_grd.add_argument('--delivery-count', type=int, default=None, help='Explicit delivery count (sets min/max_deliveries)')
     p_grd.set_defaults(func=cmd_ground)
 
     p_typ = sub.add_parser('type', help='Inspect exact node-type definitions (forms, takes, gives, owns_state, rules).')

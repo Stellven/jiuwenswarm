@@ -243,14 +243,26 @@ class FactoryIntentService:
     def _run(self, directory: Path, *extra_roots: str | Path | None) -> intent_compiler.IntentRun:
         return intent_compiler.IntentRun(directory, roots=(*self._roots, *extra_roots), ontology_dir=self.ontology_dir)
 
-    def _public_contract(self, directory: Path, status: dict) -> str | None:
-        if status.get('state') != 'succeeded':
-            return None
-        raw = _read_text(directory / 'contract.yaml')
-        if raw is None or self.public(raw) == raw:
-            return raw
-        doc = yaml.safe_load(raw)
-        return yaml.safe_dump(self.public(doc), sort_keys=False, allow_unicode=True)
+    def _contract_view(self, directory: Path, status: dict) -> tuple[str | None, dict, list, list]:
+        if status.get('state') != 'succeeded' or status.get('planner_compatible') is False:
+            return None, {}, status.get('planner_problems') or [], status.get('grounding_problems') or []
+        try:
+            raw = (directory / 'contract.yaml').read_bytes()
+            doc = yaml.safe_load(raw)
+        except FileNotFoundError:
+            return None, {}, [], []
+        except (UnicodeError, yaml.YAMLError) as exc:
+            return None, {}, [f'Invalid contract YAML: {exc}'], []
+        problems = req.problems(doc)
+        grounding = req.grounding_problems(doc, expected_digest=status.get('contract_sha256'), raw_yaml=raw)
+        # Runs predating intake records retain their redacted artifact view for inspection.
+        has_intake_record = 'planner_compatible' in status or bool(status.get('contract_sha256'))
+        if has_intake_record and (problems or grounding):
+            return None, {}, problems, grounding
+        text = raw.decode('utf-8')
+        if self.public(text) != text:
+            text = yaml.safe_dump(self.public(doc), sort_keys=False, allow_unicode=True)
+        return text, doc if isinstance(doc, dict) else {}, problems, grounding
 
     def _directory(self, intent_id: str) -> Path:
         if not intent_compiler.INTENT_ID.fullmatch(intent_id or ''):
@@ -341,6 +353,12 @@ class FactoryIntentService:
                     shutil.rmtree(directory, ignore_errors=True)
                 self.active.pop(intent_id, None)
 
+    def _compile_options(self, payload: dict) -> dict:
+        try:
+            return intent_compiler.compile_options(payload, self.ontology_dir)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     def _launch_compile(
         self,
         intent_id: str,
@@ -355,6 +373,7 @@ class FactoryIntentService:
         task_dir: Path | None = None,
         code_dir: dict[str, Any] | None = None,
         staged: dict[str, list[dict[str, Any]]],
+        options: dict[str, Any] | None = None,
     ) -> asyncio.Task[Any]:
         async def _runner():
             try:
@@ -370,7 +389,7 @@ class FactoryIntentService:
                     task_dir=task_dir,
                     code_dir=code_dir,
                     roots=self._roots,
-                    **staged,
+                    **staged, **(options or {}),
                 )
             except Exception as exc:
                 fallback_run = self._run(directory, task_dir, code_dir['path'] if code_dir else None, ontology_dir)
@@ -394,9 +413,17 @@ class FactoryIntentService:
             directory: Path,
             cancelled: threading.Event,
             commit_prep: Callable[[], bool],
-        ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, list[dict[str, Any]]]] | None:
+        ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, list[dict[str, Any]]], dict[str, Any]] | None:
             if cancelled.is_set():
                 return None
+            options = self._compile_options(payload)
+            session = self.stage0_detail(session_id)
+            locked_options = (session.get('task_input') or {}).get('compile_options') or {}
+            if not isinstance(locked_options, dict):
+                raise HTTPException(400, 'Locked Stage-0 compile_options must be an object')
+            if any(key in locked_options and locked_options[key] != value for key, value in options.items()):
+                raise HTTPException(400, 'Compile options conflict with the locked Stage-0 task input')
+            options = {**self._compile_options(locked_options), **options}
             code_dir, uploads = _parse_code_dir_and_uploads(payload)
             if cancelled.is_set():
                 return None
@@ -413,18 +440,18 @@ class FactoryIntentService:
                     shutil.rmtree(directory, ignore_errors=True)
                     return None
                 self._run(directory).update(
-                    state='pending', created=time.time(), stage0_session_id=session_id,
+                    state='pending', created=time.time(), stage0_session_id=session_id, **options,
                 )
                 if not commit_prep():
                     shutil.rmtree(directory, ignore_errors=True)
                     return None
-                return handoff, code_dir, staged
+                return handoff, code_dir, staged, options
             except BaseException:
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
 
         async def _launch(intent_id: str, directory: Path, prepared: Any) -> dict[str, Any]:
-            handoff, code_dir, staged = prepared
+            handoff, code_dir, staged, options = prepared
             mark_lock = threading.Lock()
             mark_cancelled = False
             mark_committed = False
@@ -463,6 +490,7 @@ class FactoryIntentService:
                     slug=handoff['slug'], target=handoff['target_id'],
                     repo=handoff['repo'], revision=handoff['revision'],
                     ontology_dir=handoff['overlay_dir'], code_dir=code_dir, staged=staged,
+                    options=options,
                 )
             except BaseException:
                 with contextlib.suppress(BaseException):
@@ -500,19 +528,9 @@ class FactoryIntentService:
                 'passed': res.get('passed'),
                 'errors': res.get('errors') or res.get('error'),
             })
-        contract_yaml = self._public_contract(directory, status)
-        resources = {}
-        contract_summary = None
-        planner_problems: list[str] = []
-        if contract_yaml:
-            try:
-                doc = yaml.safe_load(contract_yaml) or {}
-                resources = doc.get('workspace_resources') or {}
-                planner_problems = req.problems(doc)
-                if not planner_problems:
-                    contract_summary = req.summary_metadata(doc)
-            except yaml.YAMLError as exc:
-                planner_problems = [f'Invalid YAML: {exc}']
+        contract_yaml, doc, planner_problems, grounding_problems = self._contract_view(directory, status)
+        resources = doc.get('workspace_resources') or {}
+        contract_summary = req.summary_metadata(doc) if contract_yaml and not (planner_problems or grounding_problems) else None
 
         record = _read_json(directory / 'intent-record.json') or {}
         status = _normalize_verification(status, record)
@@ -543,7 +561,9 @@ class FactoryIntentService:
             'sheet_txt': _read_text(directory / 'sheet.txt'),
             'contract_summary': contract_summary,
             'planner_problems': planner_problems,
-            'planner_compatible': bool(contract_yaml) and len(planner_problems) == 0,
+            'grounding_problems': grounding_problems,
+            'planner_compatible': bool(contract_yaml) and not (planner_problems or grounding_problems),
+            'clarification': _read_json(directory / 'clarification.json'),
             'footage_available': (directory / 'footage.jsonl').is_file(),
             'record': record or None,
             'stage0': _read_json(directory / 'stage0' / 'summary.json'),
@@ -556,7 +576,7 @@ class FactoryIntentService:
     def contract_yaml(self, intent_id: str) -> str:
         directory = self._directory(intent_id)
         status = self._status(intent_id, _read_json(directory / 'status.json') or {})
-        contract = self._public_contract(directory, status)
+        contract, _, _, _ = self._contract_view(directory, status)
         if contract is None:
             raise HTTPException(404, 'Verified contract.yaml not available')
         return contract
@@ -575,6 +595,13 @@ class FactoryIntentService:
         input_json = payload.get('input_json')
         if input_json is not None and not isinstance(input_json, dict):
             raise HTTPException(400, 'input_json must be a JSON object')
+        nested = (input_json or {}).get('compile_options', {})
+        if not isinstance(nested, dict):
+            raise HTTPException(400, 'compile_options must be an object')
+        options = {**self._compile_options(nested), **self._compile_options(input_json or {}),
+                   **self._compile_options(payload)}
+        if preset_id and options:
+            raise HTTPException(400, 'Run options require custom compilation')
         slug = _optional(payload.get('id')) or _optional(payload.get('slug'))
         target = _optional(payload.get('target'))
         repo = _optional(payload.get('repo'))
@@ -602,7 +629,7 @@ class FactoryIntentService:
             if cancelled.is_set():
                 shutil.rmtree(directory, ignore_errors=True)
                 return None
-            self._run(directory).update(state='pending', created=time.time())
+            self._run(directory).update(state='pending', created=time.time(), **options)
             if not commit_prep():
                 shutil.rmtree(directory, ignore_errors=True)
                 return None
@@ -616,6 +643,7 @@ class FactoryIntentService:
                 'task_dir': task_dir,
                 'code_dir': code_dir,
                 'staged': staged,
+                'options': options,
             }
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
@@ -649,6 +677,7 @@ class FactoryIntentService:
             repo=prep['repo'], revision=prep['revision'],
             ontology_dir=self.ontology_dir, task_dir=prep['task_dir'],
             code_dir=prep['code_dir'], staged=prep['staged'],
+            options=prep.get('options') or {},
         )
         return {'id': intent_id}
 

@@ -21,6 +21,24 @@
         }
       }
     },
+    "compile_options": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "delivery_mode": {"enum": ["source_only", "built"]},
+        "delivery_count": {"type": "integer", "minimum": 1, "maximum": 16},
+        "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+        "shared_stock_policy": {"$ref": "#/$defs/shared_stock_policy"},
+        "parent_commit": {"$ref": "#/$defs/commit_sha"},
+        "parent_run": {"type": "string", "pattern": "\\S"},
+        "parent_tree": {"$ref": "#/$defs/commit_sha"},
+        "parent_engine_identity": {"type": "string", "pattern": "\\S"},
+        "parent_report_ref": {"$ref": "#/$defs/report_ref"},
+        "packs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pack_selection"}},
+        "reference_pack": {"$ref": "#/$defs/pack_selection"},
+        "physical_target": {"type": "string", "pattern": "\\S"}
+      }
+    },
     "anchors": {
       "type": "object",
       "additionalProperties": false,
@@ -124,6 +142,96 @@
     }
   },
   "$defs": {
+    "sha256": {"type": "string", "pattern": "^(?:sha256:)?[0-9a-fA-F]{64}$"},
+    "option_text": {"type": "string", "pattern": "^\\s*[^\\s{\\[]"},
+    "report_ref": {
+      "anyOf": [
+        {"$ref": "#/$defs/option_text", "pattern": "^(?!\\s*[Nn][Oo][Nn][Ee]).*\\S"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "report_id": {"type": "string", "pattern": "\\S"},
+            "request_id": {"type": "string", "pattern": "\\S"},
+            "id": {"type": "string", "pattern": "\\S"},
+            "ref": {"type": "string", "pattern": "\\S"},
+            "run_ref": {"type": "string", "pattern": "\\S"},
+            "digest": {"$ref": "#/$defs/sha256"},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "report_sha256": {"$ref": "#/$defs/sha256"},
+            "arm": {"type": "string", "minLength": 1},
+            "status": {"type": "string", "minLength": 1},
+            "note": {"type": "string"}
+          },
+          "anyOf": [
+            {"required": ["report_id"]},
+            {"required": ["request_id"]},
+            {"required": ["id"]},
+            {"required": ["ref"]},
+            {"required": ["run_ref"]},
+            {"required": ["digest"]},
+            {"required": ["sha256"]},
+            {"required": ["report_sha256"]}
+          ]
+        }
+      ]
+    },
+    "shared_stock_policy": {
+      "anyOf": [
+        {"$ref": "#/$defs/option_text"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "mode": {"type": "string", "minLength": 1},
+            "reuse_compatible": {"type": "boolean"},
+            "measure_once_on_miss": {"type": "boolean"},
+            "owner": {"type": "string", "minLength": 1},
+            "stock_arm": {"type": "string", "minLength": 1},
+            "stock_report_ref": {"$ref": "#/$defs/report_ref"},
+            "parent_arm": {"type": "string", "minLength": 1},
+            "parent_report_ref": {"$ref": "#/$defs/report_ref"},
+            "cross_quant_reference_arm": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
+    "commit_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{7,64}$"},
+    "pack_selection": {
+      "anyOf": [
+        {"$ref": "#/$defs/option_text"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "anyOf": [
+            {"required": ["pack_id"]},
+            {"required": ["id"]},
+            {"required": ["recipe"]},
+            {"required": ["quant"]},
+            {"required": ["label"]}
+          ],
+          "properties": {
+            "pack_id": {"type": "string", "pattern": "\\S"},
+            "id": {"type": "string", "pattern": "\\S"},
+            "recipe": {"type": "string", "pattern": "\\S"},
+            "quant": {"type": "string", "pattern": "\\S"},
+            "label": {"type": "string", "pattern": "\\S"},
+            "arm": {"type": "string", "pattern": "\\S"},
+            "manifest_sha256": {"type": "string", "pattern": "\\S"},
+            "verified_pack_identity": {"type": "string", "pattern": "\\S"},
+            "smoke_report_sha256": {"type": ["string", "null"]},
+            "physical_target": {"type": "string", "pattern": "\\S"},
+            "staging_request": {"type": ["string", "null"]},
+            "smoke_request": {"type": ["string", "null"]},
+            "files": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+            "total_bytes": {"type": "integer", "minimum": 1}
+          }
+        }
+      ]
+    },
+    "compile_options": {"type": "object", "additionalProperties": false, "properties": {"delivery_mode": {"enum": ["source_only", "built"]}, "delivery_count": {"type": "integer", "minimum": 1, "maximum": 16}, "stock_report_ref": {"$ref": "#/$defs/report_ref"}, "shared_stock_policy": {"$ref": "#/$defs/shared_stock_policy"}, "parent_commit": {"$ref": "#/$defs/commit_sha"}, "parent_run": {"type": "string", "pattern": "\\S"}, "parent_tree": {"$ref": "#/$defs/commit_sha"}, "parent_engine_identity": {"type": "string", "pattern": "\\S"}, "parent_report_ref": {"$ref": "#/$defs/report_ref"}, "packs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/pack_selection"}}, "reference_pack": {"$ref": "#/$defs/pack_selection"}, "physical_target": {"type": "string", "pattern": "\\S"}}},
     "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
     "N": {"type": "string", "pattern": "^N-[a-z0-9-]+$"}
   }

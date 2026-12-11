@@ -21,7 +21,6 @@ import json
 import os
 from pathlib import Path, PurePath
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -119,7 +118,7 @@ class ModelReplyError(RuntimeError):
 _REPLACE_ATTEMPTS = 150
 _RUN_FILE_LOCK = threading.RLock()
 _SCRIPT_IMPORT_LOCK = threading.Lock()
-_REPO_POLICY_CACHE: dict[Path, Any] = {}
+_SCRIPT_CACHE: dict[Path, Any] = {}
 
 
 def _repo_policy(ontology_dir: str | Path | None = None):
@@ -131,17 +130,21 @@ def _repo_policy(ontology_dir: str | Path | None = None):
         Path(__file__).resolve().parent / 'system_ontology' / rel,
     )
     path = next((cand.resolve() for cand in candidates if cand.is_file()), (_bundled_ontology_root() / rel).resolve())
+    return _load_script(path)
+
+
+def _load_script(path: Path):
     with _SCRIPT_IMPORT_LOCK:
-        mod = _REPO_POLICY_CACHE.get(path)
+        mod = _SCRIPT_CACHE.get(path)
         if mod is not None:
             return mod
-        key = f'_factory_repo_policy_{hashlib.sha256(str(path).encode()).hexdigest()[:12]}'
+        key = f'_factory_{path.stem}_{hashlib.sha256(str(path).encode()).hexdigest()[:12]}'
         spec = importlib.util.spec_from_file_location(key, path)
         if spec is None or spec.loader is None:
-            raise RuntimeError(f'Unable to load repo_policy.py from {path}')
+            raise RuntimeError(f'Unable to load {path.name} from {path}')
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        _REPO_POLICY_CACHE[path] = mod
+        _SCRIPT_CACHE[path] = mod
         return mod
 
 
@@ -425,33 +428,142 @@ def inspect_node_types(type_ids: list[str], *, onto: Path | None = None) -> str:
     return '\n---\n'.join(chunks)
 
 
+def _json_or_str_arg(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    text = str(value).strip()
+    return text or None
+
+
+def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
+    """Extract and validate run options using the same schema as a locked Stage-0 input."""
+    from jsonschema import Draft202012Validator
+    schema_path = ontology_root(ontology_dir) / 'compiler' / 'references' / 'task-input.schema.json'
+    if not schema_path.is_file():
+        schema_path = _bundled_ontology_root() / 'compiler' / 'references' / 'task-input.schema.json'
+    definitions = json.loads(schema_path.read_text(encoding='utf-8'))['$defs']
+    schema = definitions['compile_options']
+    options = {key: payload[key] for key in schema['properties'] if key in payload}
+    if 'delivery_count' in options and type(options['delivery_count']) is not int:
+        raise ValueError('delivery_count must be an integer in 1..16')
+    error = next(Draft202012Validator({**schema, '$defs': definitions}).iter_errors(options), None)
+    if error:
+        raise ValueError('Invalid compile option ' + '.'.join(map(str, error.absolute_path)))
+    security = _load_script(_bundled_ontology_root() / 'tools' / 'so_security.py')
+    if security.contains_host_path(options):
+        raise ValueError('Compile options must use logical references without host paths')
+    return options
+
+
+def _pack_label_arg(item: Any) -> str:
+    if isinstance(item, dict):
+        return json.dumps(item, ensure_ascii=False)
+    return str(item or '').strip()
+
+
 def build_past_run_context(
     store: Any = None,
     *,
+    parent_run: str | None = None,
     parent_run_id: str | None = None,
+    parent_revision: str | None = None,
+    parent_commit: str | None = None,
+    parent_tree: str | None = None,
+    parent_engine_identity: str | None = None,
+    parent_report_ref: str | dict[str, Any] | None = None,
     base_revision: str | None = None,
+    mode: str | None = None,
+    reference_report: str | dict[str, Any] | None = None,
+    stock_report_ref: str | dict[str, Any] | None = None,
+    shared_stock_policy: str | dict[str, Any] | None = None,
     pinned_baseline: dict[str, Any] | None = None,
+    physical_target: str | None = None,
+    packs: Iterable[str | dict[str, Any]] | None = None,
+    reference_pack: str | dict[str, Any] | None = None,
+    delivery_mode: str | None = None,
     delivery_count: int | None = None,
+    tactics: Iterable[dict[str, Any]] | None = None,
 ) -> str:
-    """Format past-run tactics, stacked parent run info, and pinned baseline for Stage 1 Intent Compiler."""
-    from .tactics_ledger import list_tactics
+    """Format past-run provenance, stacked parent basis, pack routing, and baseline policy for Stage 1."""
+    clean_parent_run = (parent_run or '').strip()
+    clean_parent_run_id = (parent_run_id or '').strip()
+    clean_parent_rev = (parent_commit or parent_revision or '').strip()
+    clean_base_rev = (base_revision or '').strip()
+    eff_stock_ref = stock_report_ref if stock_report_ref is not None else reference_report
+    pack_items = [packs] if isinstance(packs, (str, dict)) else list(packs or [])
+    pack_labels = [lbl for lbl in (_pack_label_arg(item) for item in pack_items) if lbl]
+    ref_pack_label = _pack_label_arg(reference_pack) if reference_pack is not None else ''
 
     lines = ['## Past-Run Evidence, Stacked Basis & Pinned Baseline']
-    if parent_run_id or base_revision:
-        lines.append(f'- **Stacked Run Basis:** parent_run_id={parent_run_id or "none"}, base_revision={base_revision or "stock"}')
-    if delivery_count and int(delivery_count) > 1:
-        lines.append(f'- **Parallel Multi-Delivery Target:** Emit {int(delivery_count)} disjoint parallel branches (basis.delivery_count = {int(delivery_count)}).')
+    basis_parts = []
+    if clean_parent_run:
+        basis_parts.append(f'parent_run={clean_parent_run}')
+    if clean_parent_run_id:
+        basis_parts.append(f'parent_run_id={clean_parent_run_id}')
+    if clean_parent_rev:
+        basis_parts.append(f'parent_revision={clean_parent_rev}')
+    if clean_base_rev:
+        basis_parts.append(f'base_revision={clean_base_rev}')
+    if parent_tree:
+        basis_parts.append(f'parent_tree={parent_tree}')
+    if parent_engine_identity:
+        basis_parts.append(f'engine_identity={parent_engine_identity}')
+    if basis_parts:
+        lines.append('- **Stacked Run Basis:** ' + ', '.join(basis_parts))
+    if mode or delivery_mode or delivery_count is not None:
+        deliv_parts = []
+        if mode:
+            deliv_parts.append(f'mode={mode}')
+        if delivery_mode:
+            deliv_parts.append(f'delivery_mode={delivery_mode}')
+        if delivery_count is not None:
+            deliv_parts.append(f'delivery_count={int(delivery_count)}')
+        lines.append('- **Run Delivery Policy:** ' + ', '.join(deliv_parts))
+    if delivery_count is not None and int(delivery_count) > 1:
+        lines.append(
+            f'- **Parallel Multi-Delivery Target:** Emit {int(delivery_count)} disjoint parallel branches '
+            f'(basis.delivery_count = {int(delivery_count)}).'
+        )
+    if physical_target:
+        lines.append(f'- **Physical Target:** {str(physical_target).strip()}')
+    if pack_labels or ref_pack_label:
+        route_parts = []
+        if pack_labels:
+            route_parts.append('packs=' + json.dumps(pack_labels, ensure_ascii=False))
+        if ref_pack_label:
+            route_parts.append(f'reference_pack={ref_pack_label}')
+        lines.append('- **Staged Pack Routing:** ' + ', '.join(route_parts))
+    if eff_stock_ref is not None:
+        lines.append('- **Stock Report Reference:** ' + (_json_or_str_arg(eff_stock_ref) or ''))
+    if reference_report is not None and stock_report_ref is not None and reference_report != stock_report_ref:
+        lines.append('- **Reference Report:** ' + (_json_or_str_arg(reference_report) or ''))
+    if parent_report_ref is not None:
+        lines.append('- **Parent Report Reference:** ' + (_json_or_str_arg(parent_report_ref) or ''))
+    if shared_stock_policy is not None:
+        lines.append('- **Shared Stock Policy:** ' + (_json_or_str_arg(shared_stock_policy) or ''))
     if isinstance(pinned_baseline, dict) and pinned_baseline:
         lines.append(
-            '- **Pinned Baseline (reuse only when pack, stock revision, build, target, launch, workload, sampling and checks match; otherwise request one shared stock run):** '
-            + json.dumps(pinned_baseline, sort_keys=True)
+            '- **Pinned Baseline (reuse only when pack, stock revision, build, target, launch, workload, '
+            'sampling and checks match; otherwise request one shared stock run):** '
+            + json.dumps(pinned_baseline, sort_keys=True, ensure_ascii=False)
         )
-    tactics = list_tactics(store, limit=6)
-    if tactics:
+
+    resolved_tactics = list(tactics or [])
+    if not resolved_tactics and store is not None:
+        try:
+            from .tactics_ledger import list_tactics  # type: ignore[import-not-found]
+            resolved_tactics = list(list_tactics(store, limit=6) or [])
+        except ImportError:
+            resolved_tactics = []
+    if resolved_tactics:
         lines.append('- **Prior Tactics & Negative Lessons (from TACTICS ledger):**')
-        for t in tactics:
-            lines.append(f"  - [{t.get('outcome')}] {t.get('tactic_id')}: {t.get('lesson') or t.get('hypothesis')}")
-    return '\n'.join(lines)
+        for t in resolved_tactics:
+            if isinstance(t, dict):
+                lines.append(f"  - [{t.get('outcome')}] {t.get('tactic_id')}: {t.get('lesson') or t.get('hypothesis')}")
+
+    return public_value('\n'.join(lines)) if len(lines) > 1 else ''
 
 
 def build_prompt(
@@ -479,7 +591,7 @@ def build_prompt(
     if chunked_docs:
         schema = base / 'compiler' / 'references' / 'resource-digest.schema.json'
         parts.append('## Resource Digest Schema (references/resource-digest.schema.json)\n' + schema.read_text('utf-8'))
-    if past_context:
+    if past_context and past_context.strip():
         parts.append(past_context.strip())
     if tool_context:
         parts.extend(tool_context)
@@ -554,6 +666,15 @@ class IntentRun:
             'rounds': ROUNDS,
             'created': time.time(),
         }
+
+        queued = read_run_text(self.directory / 'status.json')
+        if queued:
+            try:
+                previous = json.loads(queued)
+            except ValueError:
+                previous = None
+            if isinstance(previous, dict) and previous.get('state') in {'pending', 'running'}:
+                self.status.update(previous)
 
     def scrub(self, value: Any) -> Any:
         return self._scrub(value)
@@ -636,16 +757,17 @@ def materialize_preset(
             source='ontology_example',
             ontology_dir=onto.name,
         )
-        for fname in ('request.json', 'ground.yaml', 'decision.yaml', 'meta.json'):
+        for fname in ('request.json', 'ground.yaml', 'decision.yaml'):
             src = example_dir / fname
             if src.is_file():
-                shutil.copy2(src, run.directory / fname)
+                _write(run.directory / fname, src.read_text(encoding='utf-8'))
         # Rewrite meta.json ontology path to local vendored ontology
         meta_path = run.directory / 'meta.json'
+        source_meta = example_dir / 'meta.json'
         meta: dict[str, Any] = {'request_id': preset_id}
-        if meta_path.is_file():
+        if source_meta.is_file():
             try:
-                loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                loaded_meta = json.loads(source_meta.read_text(encoding='utf-8'))
             except (ValueError, OSError) as exc:
                 return run.fail(f'Preset meta.json is invalid JSON: {run.scrub(str(exc))}', phase='verify', task_id=preset_id)
             if not isinstance(loaded_meta, dict):
@@ -828,7 +950,10 @@ def materialize_preset(
 def default_model_invoke():
     """Use the configured Factory planner model API when ``FACTORY_AGENT_OPENAI_BASE_URL`` and
     ``FACTORY_PLANNER_MODEL`` are set (matching Stage 3 replanning), else ``ai_planner.codex_invoke``."""
-    return ai_planner.default_model_invoke()
+    try:
+        return ai_planner.default_model_invoke()
+    except ValueError:
+        return ai_planner.codex_invoke
 
 
 # CLI diagnostics, document excerpts and legacy records may embed absolute paths.
@@ -1068,6 +1193,109 @@ def _run_tool(
     return results
 
 
+def _parse_ground_clarification(stderr_text: str) -> dict[str, Any] | None:
+    """Parse structured fail-closed clarification JSON emitted by ``intent_compile.py ground`` (exit 2)."""
+    raw = (stderr_text or '').strip()
+    if not raw:
+        return None
+    parsed: Any = None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        idx = raw.find('{')
+        if idx >= 0:
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(raw[idx:])
+            except ValueError:
+                parsed = None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get('disposition') in {'clarification', 'clarification_required'} or any(
+        k in parsed for k in ('kind', 'possible_bindings', 'ambiguous_fields', 'questions')
+    ):
+        return parsed
+    return None
+
+
+def _normalize_clarification(
+    raw_clar: dict[str, Any],
+    scrub: Callable[[Any], Any],
+) -> tuple[dict[str, Any], list[str], list[Any], list[dict[str, Any]]]:
+    cleaned = scrub(raw_clar)
+    clar = dict(cleaned) if isinstance(cleaned, dict) else {}
+    ambiguous_fields = [str(f) for f in (clar.get('ambiguous_fields') or []) if str(f).strip()]
+    possible_bindings = list(clar.get('possible_bindings') or [])
+    raw_questions = clar.get('questions')
+    if isinstance(raw_questions, list) and raw_questions:
+        questions = [q if isinstance(q, dict) else {'prompt': str(q)} for q in raw_questions]
+    else:
+        detail = str(clar.get('detail') or 'Clarification required to ground request.').strip()
+        options = possible_bindings or list(clar.get('available_packs') or [])
+        questions = [{
+            'id': str(clar.get('kind') or 'clarification'),
+            'fields': ambiguous_fields,
+            'prompt': detail,
+            'options': options,
+        }]
+    clar['disposition'] = 'clarification_required'
+    clar.setdefault('ambiguous_fields', ambiguous_fields)
+    clar.setdefault('possible_bindings', possible_bindings)
+    clar.setdefault('questions', questions)
+    return clar, ambiguous_fields, possible_bindings, questions
+
+
+def _append_ground_run_flags(
+    ground_args: list[str],
+    *,
+    packs: Iterable[str | dict[str, Any]] | None = None,
+    reference_pack: str | dict[str, Any] | None = None,
+    parent_run: str | None = None,
+    parent_revision: str | None = None,
+    parent_commit: str | None = None,
+    parent_tree: str | None = None,
+    parent_engine_identity: str | None = None,
+    parent_report_ref: str | dict[str, Any] | None = None,
+    stock_report_ref: str | dict[str, Any] | None = None,
+    reference_report: str | dict[str, Any] | None = None,
+    shared_stock_policy: str | dict[str, Any] | None = None,
+    physical_target: str | None = None,
+    delivery_mode: str | None = None,
+    delivery_count: int | None = None,
+    mode: str | None = None,
+) -> None:
+    pack_items = [packs] if isinstance(packs, (str, dict)) else list(packs or [])
+    for item in pack_items:
+        ground_args.extend(['--pack', _pack_label_arg(item)])
+    if reference_pack is not None:
+        ground_args.extend(['--reference-pack', _pack_label_arg(reference_pack)])
+    eff_parent_commit = parent_commit or parent_revision
+    eff_stock_ref = stock_report_ref if stock_report_ref is not None else reference_report
+    eff_parent_report_ref = parent_report_ref
+    if (
+        eff_parent_report_ref is None
+        and stock_report_ref is not None
+        and reference_report is not None
+        and reference_report != stock_report_ref
+        and (parent_run or eff_parent_commit)
+    ):
+        eff_parent_report_ref = reference_report
+    eff_delivery_mode = delivery_mode or (mode if mode in {'source_only', 'built'} else None)
+    for flag, raw_val in (
+        ('--parent-commit', eff_parent_commit),
+        ('--parent-run', parent_run),
+        ('--parent-tree', parent_tree),
+        ('--parent-engine-identity', parent_engine_identity),
+        ('--parent-report-ref', _json_or_str_arg(eff_parent_report_ref)),
+        ('--stock-report-ref', _json_or_str_arg(eff_stock_ref)),
+        ('--shared-stock-policy', _json_or_str_arg(shared_stock_policy)),
+        ('--physical-target', physical_target),
+        ('--delivery-mode', eff_delivery_mode),
+        ('--delivery-count', str(delivery_count) if delivery_count is not None else None),
+    ):
+        if raw_val is not None and str(raw_val).strip():
+            ground_args.extend([flag, str(raw_val).strip()])
+
+
 async def compile_intent(
     text_or_input: str | dict[str, Any] | None = None,
     directory: str | Path | None = None,
@@ -1084,12 +1312,36 @@ async def compile_intent(
     datasets: list[str | dict[str, Any]] | None = None,
     code_dir: str | Path | dict[str, Any] | None = None,
     roots: Iterable[str | Path | None] = (),
+    parent_run: str | None = None,
+    parent_revision: str | None = None,
+    parent_commit: str | None = None,
+    parent_tree: str | None = None,
+    parent_engine_identity: str | None = None,
+    parent_report_ref: str | dict[str, Any] | None = None,
+    mode: str | None = None,
+    reference_report: str | dict[str, Any] | None = None,
+    stock_report_ref: str | dict[str, Any] | None = None,
+    shared_stock_policy: str | dict[str, Any] | None = None,
+    packs: Iterable[str | dict[str, Any]] | None = None,
+    reference_pack: str | dict[str, Any] | None = None,
+    physical_target: str | None = None,
+    past_context: str | None = None,
+    delivery_mode: str | None = None,
+    delivery_count: int | None = None,
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     onto = ontology_root(ontology_dir)
     if directory is None:
         raise TypeError('compile_intent requires directory')
-    invoke = invoke or default_model_invoke()
+    if packs is not None:
+        packs = [packs] if isinstance(packs, (str, dict)) else list(packs)
+    options = compile_options({k: v for k, v in {
+        'delivery_mode': delivery_mode, 'delivery_count': delivery_count,
+        'parent_commit': parent_commit, 'parent_run': parent_run, 'parent_tree': parent_tree,
+        'parent_engine_identity': parent_engine_identity, 'parent_report_ref': parent_report_ref,
+        'stock_report_ref': stock_report_ref, 'shared_stock_policy': shared_stock_policy,
+        'packs': packs, 'reference_pack': reference_pack, 'physical_target': physical_target,
+    }.items() if v is not None}, onto)
     run = IntentRun(
         directory,
         roots=(
@@ -1104,7 +1356,7 @@ async def compile_intent(
         ontology_dir=onto,
     )
     run.directory.mkdir(parents=True, exist_ok=True)
-    run.update(state='running', phase='grounding', rounds=rounds, started=time.time())
+    run.update(state='running', phase='grounding', rounds=rounds, started=time.time(), **options)
 
     try:
         validate_repositories(
@@ -1119,11 +1371,17 @@ async def compile_intent(
         'intent.request',
         task_id=slug,
         mode='compile',
+        run_mode=mode,
         raw_request=text_or_input,
         slug=slug,
         target=target,
         repo=repo,
         revision=revision,
+        physical_target=physical_target,
+        parent_run=parent_run,
+        parent_revision=parent_commit or parent_revision,
+        delivery_mode=delivery_mode,
+        delivery_count=delivery_count,
         ontology_dir=onto.name,
         max_rounds=rounds,
     )
@@ -1162,6 +1420,24 @@ async def compile_intent(
         ground_args.extend(['--repo', repo])
     if revision:
         ground_args.extend(['--revision', revision])
+    _append_ground_run_flags(
+        ground_args,
+        packs=packs,
+        reference_pack=reference_pack,
+        parent_run=parent_run,
+        parent_revision=parent_revision,
+        parent_commit=parent_commit,
+        parent_tree=parent_tree,
+        parent_engine_identity=parent_engine_identity,
+        parent_report_ref=parent_report_ref,
+        stock_report_ref=stock_report_ref,
+        reference_report=reference_report,
+        shared_stock_policy=shared_stock_policy,
+        physical_target=physical_target,
+        delivery_mode=delivery_mode,
+        delivery_count=delivery_count,
+        mode=mode,
+    )
 
     notes = {}
     try:
@@ -1183,11 +1459,63 @@ async def compile_intent(
     ground_proc = await asyncio.to_thread(_run_cli, ground_args, onto=onto, timeout=90)
     ground_path = run.directory / 'ground.yaml'
     meta_path = run.directory / 'meta.json'
+    if ground_proc.returncode == 2:
+        raw_clar = _parse_ground_clarification(ground_proc.stderr or '')
+        if raw_clar is not None:
+            clar_payload, ambiguous_fields, possible_bindings, questions = _normalize_clarification(raw_clar, run.scrub)
+            _write(run.directory / 'clarification.json', clar_payload)
+            run.emit(
+                'intent.clarification_required',
+                task_id=slug,
+                disposition='clarification_required',
+                kind=clar_payload.get('kind'),
+                ambiguous_fields=ambiguous_fields,
+                possible_bindings=possible_bindings,
+                questions=questions,
+                clarification=clar_payload,
+            )
+            return run.update(
+                state='clarification_required',
+                phase=None,
+                disposition='clarification_required',
+                clarification=clar_payload,
+                ambiguous_fields=ambiguous_fields,
+                possible_bindings=possible_bindings,
+                questions=questions,
+                planner_compatible=False,
+                contract_path=None,
+                contract_sha256=None,
+                canonical_contract_sha256=None,
+                error=str(clar_payload.get('detail') or 'Clarification required'),
+                finished=time.time(),
+            )
     if ground_proc.returncode != 0 or not ground_path.is_file():
         raw_err = ((ground_proc.stderr or '') + '\n' + (ground_proc.stdout or '')).strip()
         run.write_text('ground-error.txt', raw_err + '\n')
         err = failure_excerpt(run.scrub(raw_err))
         return run.fail(f'Grounding failed: {err}', phase='grounding', task_id=slug)
+
+    eff_past_context = (
+        run.scrub(past_context.strip())
+        if isinstance(past_context, str) and past_context.strip()
+        else run.scrub(build_past_run_context(
+            parent_run=parent_run,
+            parent_revision=parent_revision,
+            parent_commit=parent_commit,
+            parent_tree=parent_tree,
+            parent_engine_identity=parent_engine_identity,
+            parent_report_ref=parent_report_ref,
+            mode=mode,
+            reference_report=reference_report,
+            stock_report_ref=stock_report_ref,
+            shared_stock_policy=shared_stock_policy,
+            physical_target=physical_target,
+            packs=packs,
+            reference_pack=reference_pack,
+            delivery_mode=delivery_mode,
+            delivery_count=delivery_count,
+        ))
+    )
 
     meta: dict[str, Any] = {}
     if meta_path.is_file():
@@ -1251,6 +1579,7 @@ async def compile_intent(
     chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
     menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
     events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
+    invoke = invoke or default_model_invoke()
     for number in range(1, rounds + 1):
         folder = run.round_dir(number)
         folder.mkdir(parents=True, exist_ok=True)
@@ -1259,8 +1588,15 @@ async def compile_intent(
         prompt = ''
         try:
             for turn in range(MAX_TOOL_TURNS_PER_ROUND + 1):
-                prompt = build_prompt(ground_text, inspected_yaml, onto=onto, feedback=feedback,
-                                      tool_context=tool_context, chunked_docs=chunked_docs)
+                prompt = build_prompt(
+                    ground_text,
+                    inspected_yaml,
+                    onto=onto,
+                    feedback=feedback,
+                    tool_context=tool_context,
+                    chunked_docs=chunked_docs,
+                    past_context=eff_past_context or None,
+                )
                 _write(folder / ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt'), prompt)
                 reply = await invoke(prompt, SYSTEM)
                 if not isinstance(reply, dict) or not isinstance(reply.get('text'), str):
@@ -1432,30 +1768,50 @@ async def compile_intent(
             run.update(last_error=failure_excerpt(clean_out))
             continue
 
-        # The compiler's own checks decide whether the contract is valid. Planner intake is a
-        # downstream view of the same contract: record it for the handoff, never retry or discard on it.
         try:
-            raw_contract = yaml.safe_load(con_p.read_text(encoding='utf-8'))
+            raw_contract_bytes = con_p.read_bytes()
+            raw_contract = yaml.safe_load(raw_contract_bytes.decode('utf-8'))
         except (yaml.YAMLError, ValueError, OSError) as exc:
             return run.fail(f'Verified contract.yaml is unreadable: {run.scrub(str(exc))}', phase='verify', task_id=request_id)
         if raw_contract is not None and not isinstance(raw_contract, dict):
             return run.fail('Verified contract.yaml must be a YAML mapping', phase='verify', task_id=request_id)
         contract_doc = raw_contract or {}
-        planner_probs = req.problems(contract_doc)
-        record['planner_intake'] = {'round': number, 'accepted': not planner_probs, 'problems': planner_probs}
-
-        contract_sha256 = _sha(con_p.read_bytes())
-        run.save_round_result(number, {
+        digests = req.contract_digest(contract_doc, raw_yaml=raw_contract_bytes)
+        contract_sha256 = digests['raw_sha256'] or _sha(raw_contract_bytes)
+        canonical_contract_sha256 = digests['canonical_sha256']
+        contract_schema = str(contract_doc.get('schema') or req.FORMAT)
+        disposition = str((contract_doc.get('contract') or {}).get('disposition') or 'resolved')
+        planner_probs = list(req.problems(contract_doc))
+        grounding_probs = list(req.grounding_problems(
+            contract_doc,
+            expected_digest=contract_sha256,
+            raw_yaml=raw_contract_bytes,
+        ))
+        planner_ok = (not planner_probs) and (not grounding_probs)
+        record['planner_intake'] = {
             'round': number,
-            'returncode': ver_proc.returncode,
-            'tool_calls': round_calls,
-            'layer': 'passed',
-            'passed': True,
-            'contract_sha256': contract_sha256,
+            'accepted': planner_ok,
+            'problems': planner_probs,
+            'grounding_problems': grounding_probs,
+        }
+        outcome = 'accepted' if planner_ok else 'failed'
+        error = None if planner_ok else 'Planner admission failed: ' + '; '.join(
+            str(problem) for problem in (*planner_probs, *grounding_probs)
+        )
+        intake = dict(
+            outcome=outcome, schema=contract_schema, disposition=disposition,
+            contract_sha256=contract_sha256, canonical_contract_sha256=canonical_contract_sha256,
+            planner_compatible=planner_ok, planner_problems=planner_probs,
+            grounding_problems=grounding_probs, error=error,
+        )
+        record.update(intake)
+        layer = 'passed' if planner_ok else 'planner_intake'
+        result = dict(round=number, layer=layer, passed=planner_ok)
+        run.save_round_result(number, {
+            **result, **intake, 'returncode': ver_proc.returncode, 'tool_calls': round_calls,
             'sheet_lines': len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0,
         })
-        record['rounds'].append({'round': number, 'layer': 'passed', 'passed': True})
-        record['outcome'] = 'accepted'
+        record['rounds'].append(result)
         record['outputs'] = {
             name: _sha((run.directory / name).read_bytes())
             for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
@@ -1464,41 +1820,20 @@ async def compile_intent(
         run.save_record(record)
         cid = req.input_id(contract_doc)
         run.emit(
-            'intent.round_evaluated',
-            task_id=cid,
-            round_num=number,
-            prompt_sha256=_sha(prompt),
-            reply_sha256=_sha(reply_text),
-            layer='passed',
-            passed=True,
-            decision_yaml=dec_yaml,
-            decision_doc=dec_doc,
-            findings=chk_text,
-            contract_sha256=contract_sha256,
+            'intent.round_evaluated', task_id=cid, round_num=number,
+            prompt_sha256=_sha(prompt), reply_sha256=_sha(reply_text),
+            layer=layer, passed=planner_ok, decision_yaml=dec_yaml, decision_doc=dec_doc,
+            findings=error or chk_text, contract_sha256=contract_sha256,
+            canonical_contract_sha256=canonical_contract_sha256,
         )
-        run.emit(
-            'intent.completed',
-            task_id=cid,
-            round_num=number,
-            outcome='accepted',
-            contract_id=cid,
-            obligations_count=len(req.obligations_list(contract_doc)),
-            planner_compatible=not planner_probs,
-            planner_problems=planner_probs,
-            contract_sha256=contract_sha256,
-            outputs=record['outputs'],
-        )
+        handoff = dict(contract_id=cid, obligations_count=len(req.obligations_list(contract_doc)), **intake)
+        run.emit('intent.completed' if planner_ok else 'intent.failed', task_id=cid,
+                 round_num=number, outputs=record['outputs'], **handoff)
         return run.update(
-            state='succeeded',
-            phase=None,
-            contract_id=cid,
-            obligations_count=len(req.obligations_list(contract_doc)),
-            findings=0,
-            planner_compatible=not planner_probs,
-            planner_problems=planner_probs,
-            error=None,
-            last_error=None,
-            finished=time.time(),
+            state='succeeded' if planner_ok else 'failed', phase=None,
+            contract_path='contract.yaml' if planner_ok else None,
+            findings=len(planner_probs) + len(grounding_probs), last_error=error,
+            finished=time.time(), **handoff,
         )
 
     record['outcome'] = 'failed'

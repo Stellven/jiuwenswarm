@@ -41,6 +41,8 @@ def render_sheet(contract_path, out_path=None):
 
     s, ob = c['subject'], c['objective']
     put(f'CONTRACT {c["contract"]["id"]} v{c["contract"]["version"]} ({c["contract"]["state"]}) | kind: {ob["kind"]} | review: {c["basis"]["written_by"]["review"]}')
+    if c['contract'].get('disposition'):
+        put(f'Disposition: {c["contract"]["disposition"]}')
     put(f'Request: "{ob["request"]}"')
     put(f'Target: {c["basis"]["target"]["spec"]} ({c["basis"]["target"]["checked"]})')
     delivery = c.get('delivery')
@@ -66,7 +68,59 @@ def render_sheet(contract_path, out_path=None):
     if lw:
         lw_s = f' | local_workspace: {lw["resource_id"]} (dirty={lw["dirty"]}' + (f', changed={lw["changed_files_count"]}' if 'changed_files_count' in lw else '') + ')'
     put(f'Engine: {s["engine"]["name"]} @ {s["engine"]["revision"][:12]} ({s["engine"]["description_status"]}){lw_s}', 2)
+    if s['engine'].get('stock_revision'):
+        put(f'Stock revision: {s["engine"]["stock_revision"]}', 2)
     put(f'Model: {s["model"]["description"]} (checkpoint: {s["model"]["checkpoint"]["value"]}) | Machine: {s["machine"]["hardware"]}, {s["machine"]["environment"]}', 2)
+    if s['machine'].get('physical_target'):
+        put(f'Physical target: {s["machine"]["physical_target"]}', 2)
+    mdl = s['model']
+    if any(mdl.get(k) for k in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256', 'manifest_sha256', 'files')):
+        msha = mdl.get('pack_manifest_sha256') or mdl.get('manifest_sha256') or ''
+        p_bits = [f'id={mdl.get("pack_id", "?")}', f'quant={mdl.get("quant") or mdl.get("recipe", "?")}']
+        if msha:
+            p_bits.append(f'manifest={msha[:12]}')
+        if mdl.get('files'):
+            p_bits.append(f'files={len(mdl["files"])} shard(s)')
+        put('Pack: ' + ' | '.join(p_bits), 2)
+        for sf in mdl.get('files') or []:
+            put(f'Shard: {sf["name"]} (sha256={sf["sha256"][:12]}' + (f', {sf["size"]} B)' if 'size' in sf else ')'), 4)
+    if mdl.get('reference_pack'):
+        rp = mdl['reference_pack']
+        rsha = rp.get('manifest_sha256') or rp.get('pack_manifest_sha256') or ''
+        put(f'Reference pack: {rp["pack_id"]} ({rp.get("quant") or rp.get("recipe", "?")})' + (f' | arm={rp["arm"]}' if rp.get('arm') else '') + (f' | manifest={rsha[:12]}' if rsha else ''), 2)
+    for pk in mdl.get('packs') or []:
+        psha = pk.get('manifest_sha256') or pk.get('pack_manifest_sha256') or ''
+        put(f'Pack route: {pk["pack_id"]} ({pk.get("recipe") or pk.get("quant", "?")})' + (f' | arm={pk["arm"]}' if pk.get('arm') else '') + (f' | manifest={psha[:12]}' if psha else ''), 2)
+    prov = c.get('provenance') or {}
+    if prov:
+        pr_bits = []
+        if prov.get('stock_revision') and prov.get('stock_revision') != s['engine'].get('stock_revision'):
+            pr_bits.append(f'stock_revision={prov["stock_revision"][:12]}')
+        par = prov.get('parent') or {}
+        if isinstance(par, dict) and par:
+            par_bits = [f'{k}={par[k]}' for k in ('run_id', 'arm_id', 'engine_identity') if par.get(k)]
+            if par.get('commit'):
+                par_bits.append(f'commit={par["commit"][:12]}')
+            if par.get('inherited_features'):
+                par_bits.append(f'inherited_features={", ".join(par["inherited_features"])}')
+            if par_bits:
+                pr_bits.append('parent(' + ', '.join(par_bits) + ')')
+        if prov.get('derived_from') is not None:
+            pr_bits.append(f'derived_from={prov["derived_from"]}')
+        if pr_bits:
+            put('Provenance: ' + ' | '.join(pr_bits), 2)
+    if ob.get('features'):
+        f_bits = []
+        for ft in ob['features']:
+            nm = ft.get('name') or ft.get('id', '?')
+            tags = []
+            if 'default_on' in ft:
+                tags.append(f'default_on={"true" if ft["default_on"] else "false"}')
+            opt_f = ft.get('opt_out') or ft.get('flag')
+            if opt_f:
+                tags.append(f'opt_out={opt_f}')
+            f_bits.append(f'{nm} ({", ".join(tags)})' if tags else nm)
+        put('Features: ' + '; '.join(f_bits), 2)
     prof = s['model'].get('profile') or {}
     if prof:
         wt_bits = ', '.join(
@@ -188,11 +242,19 @@ def render_sheet(contract_path, out_path=None):
     heading('ARMS, WORKLOAD & OBSERVED DEFINITIONS')
     wl = c['measurement']['workload']
     put(f'Workload ({wl["status"]}): {wl["definition"]}', 2)
-    put('Arms: ' + '; '.join(f'{a["id"]} (settings: {a["settings"]})' for a in c['measurement']['arms']), 2)
+    def _arm_s(a):
+        extras = [f'{k}={a[k]}' for k in ('role', 'from', 'pack', 'pack_id') if a.get(k)]
+        ex_s = f', {", ".join(extras)}' if extras else ''
+        return f'{a["id"]} (settings: {a["settings"]}{ex_s})'
+    put('Arms: ' + '; '.join(_arm_s(a) for a in c['measurement']['arms']), 2)
     if c['measurement'].get('held_equal'):
         put('Held equal: ' + '; '.join(c['measurement']['held_equal']), 2)
     if c['measurement'].get('recorded_settings'):
         put('Recorded settings: ' + '; '.join(c['measurement']['recorded_settings']), 2)
+    if c['measurement'].get('stock_report_ref') is not None:
+        put(f'Stock report ref: {c["measurement"]["stock_report_ref"]}', 2)
+    if c['measurement'].get('shared_stock_policy') is not None:
+        put(f'Shared stock policy: {c["measurement"]["shared_stock_policy"]}', 2)
     put(f'Reference evidence: {c["measurement"]["reference_evidence"]}', 2)
     for rid, info in c['measurement']['observed'].items():
         st = info.get('state') or {}

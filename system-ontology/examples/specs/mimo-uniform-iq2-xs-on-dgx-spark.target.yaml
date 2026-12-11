@@ -1,0 +1,74 @@
+kind: engine_spec
+id: spec/mimo-uniform-iq2-xs-on-dgx-spark/target
+title: Improve MiMo-V2.6-Flash-MOPD Uniform IQ2_XS inference on one DGX Spark
+spec_level: target
+ontology_version: 0.6.1
+given:
+  model: model/mimo-v2.6-flash-mopd-uniform-iq2-xs
+  hardware: hw/dgx-spark
+  environment: env/dgx-spark-measured-20261119
+boundary:
+  form: {value: service, status: proposed}
+  packaging: {value: container, resolution: required}
+interface:
+  input: {modality: text, resolution: required}
+  output: {modality: text, resolution: required}
+  streaming: {value: true, status: proposed, resolution: required, source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"}
+execution: open
+state: open
+composition: open
+policy: open
+binding: open
+contract:
+  requirements:
+    - id: c-mem
+      quantity: memory_budget
+      kind: pass_fail
+      value: 108
+      unit: GB
+      unit_basis: binary
+      pool: mem0
+      accounting_boundary: The Spark engine cgroup, including charged file cache, with swap disabled.
+      status: proposed
+      source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"
+    - id: c-context
+      quantity: context_length
+      kind: pass_fail
+      value: 4096
+      unit: tokens
+      status: proposed
+      source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"
+    - id: c-ttft
+      quantity: ttft
+      kind: report
+      status: proposed
+      source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"
+      timing_start: Spark streaming request submission, after model load and fixture prime.
+      timing_end: The first non-empty generated token arrives.
+      workload: Paired identical 128, 512, and 2048-token prompts after a controlled prime. Compare fresh prompt and exact-prefix reuse separately.
+    - id: c-decode
+      quantity: decode_rate
+      kind: report
+      status: proposed
+      source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"
+      includes_first_token: false
+      workload: Same paired Spark requests, up to 64 generated tokens.
+    - id: c-peak
+      quantity: peak_memory
+      kind: report
+      status: proposed
+      source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"
+      pool: mem0
+      accounting_boundary: The same engine cgroup as c-mem, with host available-memory telemetry.
+      workload: Whole run including startup, prime, cold diagnostic, and warm pairs.
+  allowed_transformations: {value: [placement, caching, scheduling], status: proposed, resolution: required, source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"}
+  workload: {value: "One DGX Spark (tpc-spark-001), identical Uniform IQ2_XS bytes (pack uniform-iq2-xs, 94,036,254,336 B across two GGUF shards) and prompt tokens, t=tb=12, np=1, ctx=4096, seed 1234, greedy, no fit or repack. A/B arms use matched lengths and order with at least 3 warm repetitions per measured arm.", status: proposed, resolution: required, source: "DGX Spark target profile for the cataloged uniform-iq2-xs pack"}
+delivery:
+  model_checkpoint:
+    value: "MiMo-V2.6-Flash-MOPD-GGUF Uniform IQ2_XS (uniform-iq2-xs) @ ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c"
+    resolution: required
+    source: "Spark pack inventory, uniform-iq2-xs manifest and verified shard identity"
+  deliverables:
+    - {item: reproducible_container, resolution: required}
+    - {item: benchmark_report, resolution: required}
+    - {item: replayable_run_artifacts, resolution: required}
