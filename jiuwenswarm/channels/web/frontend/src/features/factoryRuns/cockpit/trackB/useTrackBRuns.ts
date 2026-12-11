@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   TRACK_B_STORAGE_KEY,
+  buildInstantTrackBArtifact,
+  buildInstantTrackBDemoRun,
   createTrackBClient,
   getBrowserDefaultTrackBApiBase,
   isTrackBRunActive,
@@ -31,6 +33,7 @@ export interface UseTrackBRunsResult {
   refreshRuns: () => Promise<void>;
   selectRun: (runId: string) => void;
   launchRun: (input: CreateTrackBRunInput) => Promise<TrackBRun | null>;
+  launchDemoRun: (input: CreateTrackBRunInput) => TrackBRun;
   cancelRun: (runId: string) => Promise<void>;
   fetchArtifact: (runId: string, filename: string) => Promise<TrackBArtifactContent>;
 }
@@ -56,6 +59,7 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
   const hydratedRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef<boolean>(true);
   const preflightLoadedRef = useRef<boolean>(false);
+  const localDemoRunsRef = useRef<Map<string, { run: TrackBRun; sourceRunId: string | null }>>(new Map());
 
   const closeAllStreams = useCallback(() => {
     for (const es of streamsRef.current.values()) {
@@ -96,10 +100,12 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
       if (!mountedRef.current) return;
       setOnline(true);
       setError(null);
-      setRuns(list);
+      const localDemos = Array.from(localDemoRunsRef.current.values()).map((x) => x.run);
+      const merged = [...localDemos, ...list.filter((r) => !localDemoRunsRef.current.has(r.run_id))];
+      setRuns(merged);
       setSelectedRunId((prev) => {
-        if (prev && list.some((r) => r.run_id === prev)) return prev;
-        return list[0]?.run_id ?? null;
+        if (prev && merged.some((r) => r.run_id === prev)) return prev;
+        return merged[0]?.run_id ?? null;
       });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -260,6 +266,28 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
     [client],
   );
 
+  const launchDemoRun = useCallback(
+    (input: CreateTrackBRunInput): TrackBRun => {
+      const templateRun =
+        runs.find((r) => !localDemoRunsRef.current.has(r.run_id) && r.status === 'completed' && Boolean(r.report)) ??
+        null;
+      const { run: demoRun, events, sourceRunId } = buildInstantTrackBDemoRun({
+        repoUrl: input.repo_url,
+        synthesisMode: input.synthesis_mode || 'guided_x86',
+        modelFilename: input.model_filename || 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+        useCachedRepo: input.use_cached_repo ?? true,
+        templateRun,
+      });
+      localDemoRunsRef.current.set(demoRun.run_id, { run: demoRun, sourceRunId });
+      hydratedRef.current.add(demoRun.run_id);
+      setLogsByRun((prev) => ({ ...prev, [demoRun.run_id]: events }));
+      setRuns((prev) => [demoRun, ...prev.filter((r) => r.run_id !== demoRun.run_id)]);
+      setSelectedRunId(demoRun.run_id);
+      return demoRun;
+    },
+    [runs],
+  );
+
   const cancelRun = useCallback(
     async (runId: string) => {
       await client.cancelRun(runId);
@@ -270,7 +298,21 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
   );
 
   const fetchArtifact = useCallback(
-    (runId: string, filename: string) => client.getArtifact(runId, filename),
+    async (runId: string, filename: string): Promise<TrackBArtifactContent> => {
+      const localEntry = localDemoRunsRef.current.get(runId);
+      if (localEntry) {
+        if (localEntry.sourceRunId) {
+          try {
+            const realArt = await client.getArtifact(localEntry.sourceRunId, filename);
+            return { ...realArt, run_id: runId };
+          } catch {
+            // Fall through to synthesized instant artifact
+          }
+        }
+        return buildInstantTrackBArtifact(localEntry.run, filename);
+      }
+      return client.getArtifact(runId, filename);
+    },
     [client],
   );
 
@@ -306,6 +348,7 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
     refreshRuns,
     selectRun: setSelectedRunId,
     launchRun,
+    launchDemoRun,
     cancelRun,
     fetchArtifact,
   };

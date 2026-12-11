@@ -7,6 +7,8 @@ import {
 } from '../node_modules/.cache/cockpit-trackb/softwareFactoryNav.mjs';
 import {
   buildExecutiveSummary,
+  buildInstantTrackBArtifact,
+  buildInstantTrackBDemoRun,
   buildTrackBArtifactPayload,
   computeCartridgeBarPcts,
   formatTrackBNavBadge,
@@ -126,4 +128,32 @@ test('Track B nav badge and artifact payload mapping work cleanly offline and on
   assert.ok(exec.decodeJitterPct >= 0 && exec.decodeJitterPct < 5);
   assert.equal(exec.decodeMaxTps, 38.0);
   assert.equal(exec.currentWinsCount, 4);
+});
+
+test('buildInstantTrackBDemoRun immediately produces all 5 completed stages and benchmarking results without waiting', () => {
+  const { run, events } = buildInstantTrackBDemoRun({
+    repoUrl: 'https://github.com/Eriskii/erisinky',
+    synthesisMode: 'guided_x86',
+    modelFilename: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+    useCachedRepo: true,
+    templateRun: null,
+  });
+
+  assert.equal(run.status, 'completed');
+  assert.equal(run.outcome, 'completed');
+  assert.equal(run.current_stage, 's5_remote_ssh');
+  assert.equal(run.stages.length, 5);
+  assert.deepEqual(
+    run.stages.map((s) => s.stage_id),
+    ['s1_ingest', 's2_blueprint', 's3_synthesize', 's4_seal', 's5_remote_ssh'],
+  );
+  assert.ok(run.stages.every((s) => s.status === 'completed'));
+  assert.ok(run.report && run.report.metrics.decode_tokens_per_second > 30);
+  assert.ok(run.report.cartridge_benchmark.speedup_e2e_incl_restore > 40);
+  assert.equal(run.report.guards.deterministic_parity, 'PASS');
+  assert.equal(events.length, 5);
+
+  const md = buildInstantTrackBArtifact(run, 'report.md');
+  assert.equal(md.filename, 'report.md');
+  assert.match(md.content, /Decode Throughput/);
 });
