@@ -31,4 +31,5 @@ jobs:
             tests/factory/test_lab_stats.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
             tests/factory/test_spark_command_adapter.py \
-            tests/factory/test_engineering_report.py
+            tests/factory/test_engineering_report.py \
+            tests/factory/test_bigjump_ccs.py

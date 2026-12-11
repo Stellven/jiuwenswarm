@@ -1,0 +1,36 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: cae06799b961661097ed3e254a68d39ad52f9f58
+change:
+  touches:
+    - common/common.cpp
+    - common/speculative.cpp
+    - src/llama-context.cpp
+    - src/llama-context.h
+    - src/llama-graph.cpp
+    - src/llama-graph.h
+    - src/models/mamba-base.cpp
+    - tools/server/server-context.cpp
+configuration:
+  env:
+    LLAMA_M6_MAMBA_SPEC: '1'
+  source: >-
+    Implement bounded recurrent state snapshots and rejection rollback per METHOD.md
+    for Issue 227 / Matrix M6 with --spec-type ngram-cache and no draft model.
+    Adapt state and verification boundaries to the task checkout. The base and
+    paths are reference seams.
+engagement_checks:
+  - 'INFO when the eligible enabled snapshot path is selected: m6_mamba_spec: active'
+  - Force draft rejection and observe a recurrent rewind at the committed prefix.
+correctness_obligations:
+  - Restore both Mamba2 state stores, attention KV and sampler and slot bookkeeping to one committed prefix.
+  - Bound draft width to snapshot and batch capacity and preserve a safe fallback.
+  - Require exact greedy token parity with non-speculative decode on the same model and quantization.
+  - Keep the stock route when disabled or ineligible.
+rollback:
+  source: Set LLAMA_M6_MAMBA_SPEC=0 and restart without speculative drafting, or revert the runtime integration.
+  image: Restore the pinned stock binary and environment.
+acceptance:
+  type: performance
+modifies_region: [R_spec]

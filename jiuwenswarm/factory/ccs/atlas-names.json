@@ -765,6 +765,33 @@
       "component": "Between-kernel fuser",
       "target": "llama.cpp",
       "summary": "Inter-kernel graph fusion and inplace scaling/residual optimizations for hybrid Mamba2 + MoE architectures."
+    },
+    "moe_block_fuser": {
+      "capsule_id": "backend.build_moe_block_fuser",
+      "title": "Whole-block MoE FFN builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Whole-block MoE FFN",
+      "target": "llama.cpp",
+      "summary": "Builds opt-in CUDA fusion for routing and routed/shared expert FFN through the residual."
+    },
+    "mamba_block_fuser": {
+      "capsule_id": "backend.build_mamba_block_fuser",
+      "title": "Whole-block Mamba2 SSM builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Whole-block Mamba2 SSM",
+      "target": "llama.cpp",
+      "summary": "Builds opt-in CUDA fusion for convolution, scan, recurrent writes and gated normalization."
+    },
+    "mamba_spec_rollback": {
+      "capsule_id": "runtime.build_mamba_spec_rollback",
+      "title": "Mamba2 speculative rollback builder",
+      "kind": "builder",
+      "atlas_cc_id": null,
+      "component": "Mamba2 speculative rollback",
+      "target": "llama.cpp",
+      "summary": "Builds gated hybrid recurrent-state snapshots and rejection rollback for n-gram drafting."
     }
   }
 }

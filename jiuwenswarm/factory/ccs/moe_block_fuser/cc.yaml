@@ -1,0 +1,81 @@
+cc: '2'
+id: backend.build_moe_block_fuser
+version: 1.0.0
+materials:
+  method:
+    path: METHOD.md
+  skill:
+    path: SKILL.md
+  checker:
+    path: CHECKER.md
+  source_map:
+    path: SOURCE-MAP.md
+  component:
+    path: components/moe_block_fuser/component.yaml
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  locate_hooks:
+    does: Locate Whole-block MoE FFN integration symbols in the task checkout.
+    takes:
+      checkout: text
+      patterns:
+        kind: json
+        optional: true
+        schema:
+          type: array
+          items: {type: string}
+      max_matches:
+        kind: json
+        optional: true
+        schema: {type: integer, minimum: 1, maximum: 500}
+    gives:
+      checkout: text
+      pattern_count:
+        kind: json
+        schema: {type: integer}
+      files_hit:
+        kind: json
+        schema: {type: array}
+      matches:
+        kind: json
+        schema: {type: array}
+      searched_files:
+        kind: json
+        schema: {type: integer}
+      truncated:
+        kind: json
+        schema: {type: boolean}
+    needs: [python]
+    changes: [workspace.read]
+  verify:
+    does: Check the candidate source diff for basic integrity, the literal opt-in gate and the INFO marker.
+    takes:
+      checkout: text
+      base_commit: text
+    gives:
+      done:
+        kind: json
+        schema: {type: boolean}
+      checks:
+        kind: json
+        schema:
+          type: array
+          items:
+            type: object
+            required: [name, status, detail]
+            properties:
+              name: {type: string}
+              status: {enum: [pass, fail]}
+              detail: {}
+    needs: [python]
+    changes: [workspace.read, process.exec]

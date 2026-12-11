@@ -1,0 +1,6 @@
+# M6 rollback acceptance
+
+- Run `verify` against the task-pinned base and candidate checkout. Inspect the gate and lifecycle at context setup, proposal, verification, rollback and slot reset. Confirm that disabled, invalid and ineligible routes emit no M6 marker and preserve stock behavior.
+- Force zero accepted, partial acceptance, and full acceptance at verification widths through the admitted snapshot capacity. Exercise consecutive rejections, different sequence IDs, reuse/reset, and the unsupported width or snapshot fallback. Prove at least one actual rejected draft goes through the new rewind path. Inspect saved and restored convolution and scan state, attention KV positions, sampler and slot cursors against clean replay of the same committed prefix.
+- Require exact greedy token IDs and lengths for `--spec-type ngram-cache` versus non-speculative decode with the same pinned model, quantization and settings. Compare continuation logits and recurrent state against stock replay using task-pinned tolerances. Include prompts that cause real n-gram proposals and recovery.
+- Retain counts of accepted and proposed draft tokens, rollback/draft/verify costs, and net useful decode tok/s. Credit performance only for an activated arm with passing forced-rejection and continuation evidence.
