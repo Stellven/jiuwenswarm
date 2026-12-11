@@ -1,0 +1,64 @@
+cc: '2'
+id: profiler.roofline_kernel_profiler
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  profile_decode:
+    does: Compute Roofline bandwidth utilization, launch-overhead split, and bottleneck classification for a measured decode engine.
+    takes:
+      target_profile:
+        kind: text
+      measured_tok_s:
+        kind: json
+      active_bytes_gb:
+        kind: json
+      arithmetic_intensity_ratio:
+        kind: json
+        optional: true
+      out_path:
+        kind: text
+        optional: true
+    gives:
+      profile:
+        kind: json
+      recommended_ccs:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  verify:
+    does: Verify Roofline profile physical bounds, bottleneck classification, and non-empty recommendations.
+    takes:
+      profile:
+        kind: json
+      recommended_ccs:
+        kind: json
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+    needs:
+    - python
+    changes:
+    - process.exec

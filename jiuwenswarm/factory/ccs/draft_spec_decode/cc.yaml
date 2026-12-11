@@ -1,0 +1,71 @@
+cc: '2'
+id: runtime.build_draft_spec_decode
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  plan_draft_spec:
+    does: Generate a verified draft-model speculative decoding runtime slot configuration with Mamba2 state rollback guards.
+    takes:
+      target_profile:
+        kind: text
+      draft_model_path:
+        kind: text
+      compute_traits:
+        kind: json
+      target_vram_mib:
+        kind: json
+      draft_vram_mib:
+        kind: json
+      draft_max:
+        kind: json
+        optional: true
+    gives:
+      admissible:
+        kind: json
+      reason:
+        kind: text
+      runtime_option:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  verify:
+    does: Verify Mamba2 rollback trait requirement, draft_max bounds, and VRAM ceiling for a draft speculative config.
+    takes:
+      compute_traits:
+        kind: json
+      runtime_option:
+        kind: json
+      total_vram_mib:
+        kind: json
+      target_profile:
+        kind: text
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+    needs:
+    - python
+    changes:
+    - process.exec
