@@ -81,6 +81,151 @@
           "factory.engine_inspector"
         ]
       }
+    },
+    "bluezone_granite_all": {
+      "description": "Full Bluezone dual-GPU (2x RTX 4080 SUPER, sm89) Granite-4.0-H-Tiny CC roster: exposes every active Compute, Data, Runtime, Memory, Serving, and Analysis/Eval CC for 128-delivery combinatorial improvement bursts (#253).",
+      "generalist_defaults": [
+        "factory.source_workbench",
+        "factory.engine_inspector",
+        "factory.lab_manager",
+        "factory.node_check"
+      ],
+      "mimo_specialists": [
+        "analysis.cache_size_pareto",
+        "analysis.expert_prefetch_readiness",
+        "analysis.expert_routing_profile",
+        "analysis.quant_kernel_profile",
+        "analysis.request_fault_io",
+        "backend.build_between_kernel_fuser",
+        "backend.build_cpu_weight_repack",
+        "backend.build_cuda_graph_pipeline",
+        "backend.build_mamba_block_fuser",
+        "backend.build_moe_block_fuser",
+        "backend.build_quantized_matmul_kernel",
+        "backend.cross_gpu_lamport_p2p",
+        "decode.build_speculative_decoder",
+        "engine.build_batch_layout_mapper",
+        "engine.build_expert_fill",
+        "engine.build_expert_residency_preloader",
+        "engine.build_expert_weight_cache",
+        "engine.build_host_expert_store",
+        "engine.build_speculative_verify",
+        "engine.expert_cache_lab",
+        "engine.expert_streaming",
+        "engine.expert_weight_residency_builder",
+        "engine.expert_weight_streaming_builder",
+        "engine.gpu_kernel_lab",
+        "engine.heterogeneous_placement_lab",
+        "engine.kv_reuse_lab",
+        "engine.memory_residency_lab",
+        "engine.performance_baseline",
+        "engine.precision_lab",
+        "engine.rust_custom_engine_workbench",
+        "engine.serving_scheduler_lab",
+        "engine.size_prefill_batch",
+        "engine.ssd_streaming_lab",
+        "engine.strata_prefill_chunk",
+        "engine.strata_prefill_workbench",
+        "engine.strata_throughput_workbench",
+        "engine.strata_verified_drafting",
+        "eval.paired_accuracy",
+        "eval.profile_critical_path",
+        "factory.expert_prediction",
+        "memory.build_prefix_state_cache",
+        "memory.build_sequence_kv_cache",
+        "memory.build_workspace_allocator",
+        "mimo.moe_specialist",
+        "observability.build_runtime_event_recorder",
+        "placement.build_weight_placement_planner",
+        "routing.build_expert_demand_predictor",
+        "runtime.build_mamba_spec_rollback",
+        "serving.pd_disaggregated_parallelism",
+        "tool.expert_precision_pack",
+        "weights.build_checkpoint_reader",
+        "weights.build_expert_precision_bank",
+        "weights.build_expert_scale_wiring",
+        "weights.build_muse_nvfp4_reader",
+        "weights.build_weight_pack_compiler"
+      ],
+      "specialist_aliases": {
+        "engine.expert_weight_cache": "engine.build_expert_weight_cache",
+        "factory.expert_prediction": "routing.build_expert_demand_predictor",
+        "engine.expert_prediction": "routing.build_expert_demand_predictor",
+        "engine.prefix_state_cache": "memory.build_prefix_state_cache"
+      },
+      "excluded_from_default_delivery": [
+        "factory.branch_workbench",
+        "factory.builder",
+        "factory.capped_runner",
+        "factory.cc_qualification",
+        "factory.cc_workflow_lab",
+        "factory.deep_profile",
+        "factory.engine_factory_loop",
+        "factory.evidence",
+        "factory.evidence_digest_lab",
+        "factory.inference_lab",
+        "factory.integration_skill",
+        "factory.lab_client",
+        "factory.lab_lifecycle",
+        "factory.numerical_investigation_lab",
+        "factory.spark_gap_analysis",
+        "factory.standard_benchmark"
+      ],
+      "excluded_prefixes": [
+        "factory.methodology_"
+      ],
+      "defaults_by_kind": {
+        "inspect": [
+          "factory.engine_inspector",
+          "eval.profile_critical_path"
+        ],
+        "investigate": [
+          "factory.engine_inspector",
+          "eval.profile_critical_path",
+          "factory.source_workbench"
+        ],
+        "integrate": [
+          "factory.source_workbench",
+          "backend.build_moe_block_fuser",
+          "backend.build_mamba_block_fuser"
+        ],
+        "build": [
+          "factory.source_workbench",
+          "backend.build_moe_block_fuser",
+          "backend.build_mamba_block_fuser",
+          "backend.build_between_kernel_fuser",
+          "backend.build_quantized_matmul_kernel",
+          "backend.build_cuda_graph_pipeline"
+        ],
+        "tune": [
+          "factory.source_workbench",
+          "runtime.build_mamba_spec_rollback",
+          "decode.build_speculative_decoder",
+          "engine.build_speculative_verify",
+          "memory.build_sequence_kv_cache",
+          "memory.build_prefix_state_cache"
+        ],
+        "verify": [
+          "factory.node_check",
+          "eval.paired_accuracy"
+        ],
+        "deliver": [
+          "factory.lab_manager"
+        ],
+        "measure": [
+          "factory.lab_manager"
+        ],
+        "accept": [
+          "factory.lab_manager",
+          "eval.paired_accuracy"
+        ],
+        "report": [
+          "factory.lab_manager"
+        ],
+        "decide": [
+          "factory.engine_inspector"
+        ]
+      }
     }
   }
 }

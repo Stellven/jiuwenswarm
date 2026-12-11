@@ -163,3 +163,84 @@ def test_failed_tlc_and_malformed_artifact(tmp_path):
     (run / "intent.json").write_text("{invalid!", encoding="utf-8")
     with pytest.raises(ValueError, match="intent.json"):
         render(tmp_path, run)
+
+
+def test_scene4_contracts_signoffs_and_memory_constraint_pareto(tmp_path):
+    run = tmp_path / "burst1"
+    write_json(run, "scheduler_dag_ir.json", {
+        "nodes": [
+            {"node_id": "build_moe", "depends_on": ["plan"], "role": "Build Agent",
+             "bound_cc": "backend.build_moe_block_fuser", "cc_version": "1.0.0",
+             "acceptance_gate": "cuda_build + parity=True", "status": "signed"},
+        ],
+    })
+    write_json(run, "build_verify_signoff.json", {
+        "records": [
+            {"candidate_id": "bj12_plus_lmhead", "binary_sha256": "deadbeef1234567890",
+             "build_status": "pass", "verifier_status": "pass",
+             "correction_trace": "attempt1: OOB guard -> attempt2: pass", "signoff": "APPROVED"},
+        ],
+    })
+    write_json(run, "rsi_selection_rationale.json", {
+        "summary": "RSI selected bj12 + M6 spec rollback + Q2_K as Pareto winner.",
+        "cc_attribution": [
+            {"component": "backend.build_moe_block_fuser", "dimension": "C",
+             "delta_tok_s": "+64.2", "speedup_contribution": "+21.5%",
+             "mechanism": "Fused top-8 MoE gate+up+silu+down"},
+        ],
+    })
+    write_json(run, "burst1-leaderboard.json", {"results": [
+        {"id": "stock__q4__stock", "quant": "Q4_K_M", "fresh_decode_mean": 295.0, "vram_peak_mib": 4900, "parity_vs_quant_stock": True},
+        {"id": "bj12__q2__spec_m6", "quant": "Q2_K", "fresh_decode_mean": 495.0, "vram_peak_mib": 3560,
+         "parity_vs_quant_stock": True, "speedup_vs_same_gpu_stock": 1.678, "ci95_vs_same_gpu_stock": [1.62, 1.73]},
+    ]})
+    html, md = render(tmp_path, run)
+    assert 'id="memory-constraint-pareto"' in html
+    assert 'id="ci-forest"' in html
+    assert "backend.build_moe_block_fuser" in html
+    assert "deadbeef12345678" in html
+    assert "attempt1: OOB guard" in html
+    assert "RSI selected bj12" in html
+
+
+def test_ir_snapshots_step_by_step_actor_checker_verifier_and_slot_mixing(tmp_path):
+    run = tmp_path / "burst1_snap"
+    write_json(run, "ir_snapshots.json", {
+        "snapshots": [
+            {
+                "step": 1,
+                "title": "Node Execution (Actor -> Checker -> Verifier)",
+                "nodes": ["n1_intent", "n2_plan", "n3_build", "n4_lab"],
+                "completed_nodes": ["n1_intent", "n2_plan"],
+                "active_nodes": ["n3_build"],
+                "node_triads": [
+                    {
+                        "node_id": "n3_build",
+                        "bound_cc": "backend.build_moe_block_fuser",
+                        "actor": "Generated moe_block_fuse.patch (+182 LOC)",
+                        "checker": "nvcc sm89 build ok, marker found",
+                        "verifier": "SHA-256 sealed + greedy parity=True",
+                        "status": "APPROVED",
+                    }
+                ],
+                "slot_mixing": {
+                    "compute_pool": ["stock", "bj10", "bj12"],
+                    "data_pool": ["Q4_K_M", "Q2_K"],
+                    "runtime_pool": ["rt_stock", "rt_spec_m6"],
+                    "raw_cartesian_count": 12,
+                    "pruned_count": 2,
+                    "surviving_count": 10,
+                    "pruning_rules": [
+                        {"rule": "tactics_ledger", "dropped": 2, "reason": "graphs_off_bad regressed -18%"}
+                    ],
+                },
+                "ir_excerpt": {"shape": {"C": 3, "D": 2, "R": 2}},
+            }
+        ]
+    })
+    html, md = render(tmp_path, run)
+    assert "Step-by-Step IR Progression" in html
+    assert 'id="snap-dag-0-0"' in html
+    assert 'id="slot-mixing-0-0"' in html
+    assert "Generated moe_block_fuse.patch" in html
+    assert "tactics_ledger" in html
