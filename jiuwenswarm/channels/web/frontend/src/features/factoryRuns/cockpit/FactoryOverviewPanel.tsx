@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { FileText } from 'lucide-react';
+import { FileText, Play } from 'lucide-react';
 import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cockpitApi';
 import {
   resolveActiveHardwareProfile,
@@ -8,6 +8,7 @@ import {
   type CockpitLoopTab,
 } from './cockpitModel';
 import { CdrWaveIntakeCard } from './CdrWaveIntakeCard';
+import { PlannerDemoPlayer } from './PlannerDemoPlayer';
 
 export type FactorySubTab = 'summary' | 'intent' | 'planner' | 'scheduler';
 
@@ -33,6 +34,7 @@ export function FactoryOverviewPanel({
   renderStage,
 }: FactoryOverviewPanelProps) {
   const [classicStage, setClassicStage] = useState<'intent' | 'planner' | 'scheduler' | null>(null);
+  const [showPlannerDemo, setShowPlannerDemo] = useState<boolean>(false);
 
   if (classicStage && renderStage) {
     return (
@@ -290,11 +292,29 @@ guards:
   if (subTab === 'planner') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-factory-planner">
+        {showPlannerDemo && (
+          <PlannerDemoPlayer
+            activeProfile={activeProfile}
+            activeIntentId={activeIntentId}
+            activePlanId={activePlanId}
+            onClose={() => setShowPlannerDemo(false)}
+          />
+        )}
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
-            <div className="ck-card-title">
+            <div className="ck-card-title" style={{ flexWrap: 'wrap', gap: 6 }}>
               <span>2. Planner — Formal TaskGraph Verification</span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-l1"
+                  style={{ padding: '3px 9px', fontSize: 10.5 }}
+                  onClick={() => setShowPlannerDemo((prev) => !prev)}
+                  data-testid="planner-demo-play-btn"
+                >
+                  <Play size={10} aria-hidden />
+                  <span>{showPlannerDemo ? 'Hide Demo' : 'Play Demo (16.5s)'}</span>
+                </button>
                 <span className="ck-pill ck-pill-l2">TLC Pass Rate: {tlcPct}</span>
                 {renderStage && (
                   <button
@@ -675,6 +695,19 @@ guards:
               onClick={() => onChangeSubTab('planner')}
             >
               Inspect TaskGraph →
+            </button>
+            <button
+              type="button"
+              className="ck-btn ck-btn-l1"
+              style={{ padding: '6px 10px', fontSize: 11 }}
+              onClick={() => {
+                setShowPlannerDemo(true);
+                onChangeSubTab('planner');
+              }}
+              data-testid="summary-planner-demo-btn"
+            >
+              <Play size={10} aria-hidden />
+              <span>Demo</span>
             </button>
             <button
               type="button"
