@@ -99,6 +99,7 @@ class IRRecorder:
         active_nodes: list[str] = (),
         node_triads: list[dict[str, Any]] = (),
         slot_mixing: dict[str, Any] | None = None,
+        code_diffs: list[dict[str, Any]] = (),
         ir_excerpt: Any = None,
     ) -> dict[str, Any]:
         snap = {
@@ -111,6 +112,7 @@ class IRRecorder:
             "active_nodes": list(active_nodes),
             "node_triads": list(node_triads),
             "slot_mixing": dict(slot_mixing) if slot_mixing else None,
+            "code_diffs": list(code_diffs),
             "ir_excerpt": ir_excerpt,
         }
         self.snapshots.append(snap)

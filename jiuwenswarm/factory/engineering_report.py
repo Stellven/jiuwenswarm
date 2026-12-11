@@ -950,6 +950,44 @@ def _hill_climb_svg(waves):
     return _svg("hill-climb-trajectory", "Cross-Run Hill-Climb Trajectory", "".join(items), w, h)
 
 
+
+def _html_code_diffs(diffs):
+    """Render substantial agent-authored code diffs with +/- highlighting (Demo Camera spotlight)."""
+    if not diffs:
+        return ""
+    # Sort by total changed lines descending so the most substantial, impressive diffs lead.
+    ordered = sorted(
+        diffs,
+        key=lambda d: int(d.get("loc_added") or 0) + int(d.get("loc_removed") or 0),
+        reverse=True,
+    )
+    cards = ['<h4>Agent-Authored Engine Code Diffs (Substantial Changes Spotlight)</h4>']
+    for d in ordered:
+        cid = _text(d.get("candidate_id"), "candidate")
+        cc = _text(d.get("bound_cc"), "—")
+        files = _text(d.get("file_summary"), "—")
+        add = int(d.get("loc_added") or 0)
+        rem = int(d.get("loc_removed") or 0)
+        raw = str(d.get("diff_excerpt") or "")
+        lines_html = []
+        for ln in raw.splitlines()[:60]:
+            if ln.startswith("+") and not ln.startswith("+++"):
+                lines_html.append(f'<span class="diff-add">{_h(ln)}</span>')
+            elif ln.startswith("-") and not ln.startswith("---"):
+                lines_html.append(f'<span class="diff-del">{_h(ln)}</span>')
+            elif ln.startswith("@@"):
+                lines_html.append(f'<span class="diff-hunk">{_h(ln)}</span>')
+            else:
+                lines_html.append(_h(ln))
+        cards.append(
+            f'<details open class="diff-card"><summary>'
+            f'<strong>{_h(cid)}</strong> · <code>{_h(cc)}</code> · {_h(files)} '
+            f'<span class="diff-stat-add">+{add}</span> <span class="diff-stat-del">-{rem}</span>'
+            f'</summary><pre class="diff-code">' + "\n".join(lines_html) + '</pre></details>'
+        )
+    return "".join(cards)
+
+
 def _html_ir_snapshots_panel(waves):
     """Interactive step-by-step IR progression scrubber (TaskGraph, Actor->Checker->Verifier, Slot Mixing)."""
     blocks = []
@@ -993,6 +1031,8 @@ def _html_ir_snapshots_panel(waves):
                         _text(t.get("status"), "signed"),
                     ) for t in triads],
                 ))
+            if diffs := _records(snap.get("code_diffs")):
+                body.append(_html_code_diffs(diffs))
             if excerpt := snap.get("ir_excerpt"):
                 pretty = json.dumps(excerpt, indent=2) if isinstance(excerpt, (dict, list)) else str(excerpt)
                 body.append(f'<details><summary>Inspect IR JSON Snapshot</summary><pre class="ir-json">{_h(pretty)}</pre></details>')
@@ -1293,6 +1333,13 @@ svg text { font: 12px system-ui, sans-serif; fill: var(--text); }
 .ir-tab { padding: 6px 12px; border: 1px solid var(--line); background: var(--page); color: var(--text); border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
 .ir-tab.active { border-color: var(--accent); background: var(--node); color: var(--accent); }
 .ir-json { background: var(--page); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; overflow: auto; max-height: 260px; }
+.diff-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--page); }
+.diff-code { margin: 8px 0 0; padding: 10px; border-radius: 6px; background: #0d1520; color: #e2e8f0; font: 12px/1.4 Consolas, monospace; overflow: auto; max-height: 340px; }
+.diff-add { display: block; background: rgba(16, 185, 129, 0.18); color: #86efac; }
+.diff-del { display: block; background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+.diff-hunk { display: block; color: #93c5fd; font-weight: 600; }
+.diff-stat-add { color: var(--accent); font-weight: 700; }
+.diff-stat-del { color: var(--negative); font-weight: 700; }
 .track { fill: var(--line); }
 .bandwidth-fill { fill: none; stroke: var(--accent); stroke-width: 8; }
 .bandwidth-low { fill: none; stroke: var(--text); stroke-width: 2; }
