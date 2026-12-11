@@ -6,6 +6,7 @@ import {
   readFactoryEntry,
 } from '../node_modules/.cache/cockpit-trackb/softwareFactoryNav.mjs';
 import {
+  TRACK_B_DEMO_STAGE_MS,
   buildExecutiveSummary,
   buildInstantTrackBArtifact,
   buildInstantTrackBDemoRun,
@@ -13,6 +14,7 @@ import {
   computeCartridgeBarPcts,
   formatTrackBNavBadge,
   isTrackBRunActive,
+  projectTrackBDemoProgress,
   resolveDefaultTrackBApiBase,
 } from '../node_modules/.cache/cockpit-trackb/cockpit/trackB/trackBApi.mjs';
 
@@ -156,4 +158,23 @@ test('buildInstantTrackBDemoRun immediately produces all 5 completed stages and 
   const md = buildInstantTrackBArtifact(run, 'report.md');
   assert.equal(md.filename, 'report.md');
   assert.match(md.content, /Decode Throughput/);
+
+  // Uniform-pace progression across all 5 stages -> zero pending report at completion
+  const midStage3 = projectTrackBDemoProgress(run, events, TRACK_B_DEMO_STAGE_MS * 2.5, TRACK_B_DEMO_STAGE_MS);
+  assert.equal(midStage3.finished, false);
+  assert.equal(midStage3.run.status, 'running');
+  assert.equal(midStage3.run.current_stage, 's3_synthesize');
+  assert.equal(midStage3.run.stages[0].status, 'completed');
+  assert.equal(midStage3.run.stages[1].status, 'completed');
+  assert.equal(midStage3.run.stages[2].status, 'running');
+  assert.equal(midStage3.run.stages[2].progress_pct, 50);
+  assert.equal(midStage3.run.stages[3].status, 'pending');
+  assert.ok(midStage3.run.gap_matrix !== null);
+  assert.equal(midStage3.run.report, null);
+
+  const done = projectTrackBDemoProgress(run, events, TRACK_B_DEMO_STAGE_MS * 5, TRACK_B_DEMO_STAGE_MS);
+  assert.equal(done.finished, true);
+  assert.equal(done.run.status, 'completed');
+  assert.ok(done.run.stages.every((s) => s.status === 'completed' && s.progress_pct === 100));
+  assert.ok(done.run.report && done.run.report.metrics.decode_tokens_per_second > 30);
 });

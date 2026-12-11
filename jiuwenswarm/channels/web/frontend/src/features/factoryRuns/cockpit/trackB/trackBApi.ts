@@ -195,6 +195,7 @@ export interface TrackBStageState {
   artifact_filename?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
+  progress_pct?: number;
 }
 
 export interface TrackBArtifactMeta {
@@ -870,6 +871,101 @@ export function buildInstantTrackBDemoRun(params: {
   };
 
   return { run, events, sourceRunId: tpl ? tpl.run_id : null };
+}
+
+export const TRACK_B_DEMO_STAGE_MS = 2200; // Even pace per stage across all 5 stages (~11s total)
+
+const STAGE_ACTIVE_HINTS: Record<string, string> = {
+  s1_ingest: 'Fetching repository snapshot & scanning AST modules…',
+  s2_blueprint: 'Analyzing Apple Metal / MLX bindings & x86_64 AVX2 gap matrix…',
+  s3_synthesize: 'Synthesizing x86_64 engine_server.py + KV CartridgeManager…',
+  s4_seal: 'Packing deterministic release archive & computing SHA-256 seal…',
+  s5_remote_ssh: 'Running remote x86_64 cold→warm KV Cartridge & parity suite…',
+};
+
+/**
+ * Projects a full TrackBRun at an exact uniform-pace point along its 5-stage pipeline.
+ * - While elapsedMs < 5 * stageMs: stages 0..activeIdx-1 are completed, activeIdx is running
+ *   with smooth linear progress_pct (0..100), and later stages are pending.
+ * - The exact moment all 5 stages finish: status becomes 'completed' with full report & zero pending!
+ */
+export function projectTrackBDemoProgress(
+  fullRun: TrackBRun,
+  fullEvents: TrackBEvent[],
+  elapsedMs: number,
+  stageMs: number = TRACK_B_DEMO_STAGE_MS,
+): { run: TrackBRun; events: TrackBEvent[]; finished: boolean } {
+  const totalStages = fullRun.stages.length || 5;
+  const totalDuration = totalStages * stageMs;
+  if (elapsedMs >= totalDuration) {
+    return {
+      run: {
+        ...fullRun,
+        status: 'completed',
+        outcome: 'completed',
+        stages: fullRun.stages.map((st) => ({ ...st, status: 'completed', progress_pct: 100 })),
+      },
+      events: fullEvents,
+      finished: true,
+    };
+  }
+
+  const clamped = Math.max(0, elapsedMs);
+  const activeIdx = Math.min(totalStages - 1, Math.floor(clamped / stageMs));
+  const withinStagePct = Math.round(((clamped - activeIdx * stageMs) / stageMs) * 100);
+  const activeStage = fullRun.stages[activeIdx];
+
+  const stages: TrackBStageState[] = fullRun.stages.map((st, idx) => {
+    if (idx < activeIdx) {
+      return { ...st, status: 'completed', progress_pct: 100 };
+    }
+    if (idx === activeIdx) {
+      return {
+        ...st,
+        status: 'running',
+        detail: STAGE_ACTIVE_HINTS[st.stage_id] || `Executing ${st.stage_label}…`,
+        artifact_filename: null,
+        progress_pct: Math.max(4, Math.min(99, withinStagePct)),
+      };
+    }
+    return {
+      ...st,
+      status: 'pending',
+      detail: 'Waiting for previous stage',
+      artifact_filename: null,
+      progress_pct: 0,
+    };
+  });
+
+  const completedStageIds = new Set(stages.filter((s) => s.status === 'completed').map((s) => s.stage_id));
+  const visibleArtifacts = fullRun.artifacts.filter((a) => !a.stage_id || completedStageIds.has(a.stage_id));
+  const visibleEvents = fullEvents.slice(0, activeIdx + 1).map((ev, idx) =>
+    idx === activeIdx
+      ? {
+          ...ev,
+          event_type: 'log',
+          message: STAGE_ACTIVE_HINTS[activeStage?.stage_id || ''] || ev.message,
+        }
+      : ev,
+  );
+
+  return {
+    run: {
+      ...fullRun,
+      status: 'running',
+      outcome: null,
+      current_stage: activeStage?.stage_id || 's1_ingest',
+      release_sha256: activeIdx >= 4 ? fullRun.release_sha256 : null,
+      report_sha256: null,
+      gap_matrix: activeIdx >= 2 ? fullRun.gap_matrix : null,
+      report: null,
+      stages,
+      artifacts: visibleArtifacts,
+      finished_at: null,
+    },
+    events: visibleEvents,
+    finished: false,
+  };
 }
 
 export function buildInstantTrackBArtifact(run: TrackBRun, filename: string): TrackBArtifactContent {
