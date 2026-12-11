@@ -214,41 +214,93 @@ export function CdrWaveCarryoverPanel({
             />
           )}
 
-          {/* Nodes */}
-          {progPoints.map((pt, i) => {
-            const cx = xAt(i, progPoints.length);
-            const cy = yAt(pt.speedupX);
-            const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
-            const isPeak = i === progPoints.length - 1 && !pt.isBaseline;
-            const col = pt.isBaseline ? '#64748b' : isPeak ? '#059669' : '#2563eb';
-            return (
-              <g
-                key={pt.id}
-                style={{ cursor: pt.waveId ? 'pointer' : 'default' }}
-                onClick={() => pt.waveId && setSelectedWaveId(pt.waveId)}
-              >
-                {isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
-                <circle cx={cx} cy={cy} r={isPeak || isSelected ? 7 : 5.5} fill={col} stroke="#ffffff" strokeWidth="2.2" />
-                <text
-                  x={cx}
-                  y={cy - 12}
-                  textAnchor="middle"
-                  fill={col}
-                  fontSize="10.8"
-                  fontWeight="800"
-                  fontFamily="SF Mono,Menlo,monospace"
+          {/* Nodes — smart de-cluttered labels when > 6 waves so labels never collide */}
+          {(() => {
+            const dense = progPoints.length > 6;
+            const labeledX: number[] = [];
+            const shouldShowValueLabel = progPoints.map((pt, i) => {
+              if (!dense) return true;
+              const isFirst = i === 0;
+              const isLast = i === progPoints.length - 1;
+              const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
+              const prev = i > 0 ? progPoints[i - 1] : null;
+              const bigJump = prev ? Math.abs(pt.speedupX - prev.speedupX) >= 0.08 : false;
+              return isFirst || isLast || isSelected || bigJump;
+            });
+
+            // Enforce minimum 96px horizontal clearance between value labels (keep first & last priority)
+            const finalShowValue = new Array<boolean>(progPoints.length).fill(false);
+            const priorityOrder = [
+              progPoints.length - 1,
+              0,
+              ...progPoints
+                .map((_, i) => i)
+                .filter((i) => i !== 0 && i !== progPoints.length - 1 && shouldShowValueLabel[i]),
+            ];
+            for (const i of priorityOrder) {
+              if (i < 0 || i >= progPoints.length) continue;
+              const cx = xAt(i, progPoints.length);
+              if (labeledX.every((lx) => Math.abs(lx - cx) >= 96)) {
+                finalShowValue[i] = true;
+                labeledX.push(cx);
+              }
+            }
+
+            const shortTick = (pt: (typeof progPoints)[number], i: number) => {
+              if (pt.isBaseline) return 'Stock';
+              if (!dense) return pt.label.length > 22 ? `${pt.label.slice(0, 20)}…` : pt.label;
+              return `W${i}`;
+            };
+
+            return progPoints.map((pt, i) => {
+              const cx = xAt(i, progPoints.length);
+              const cy = yAt(pt.speedupX);
+              const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
+              const isPeak = i === progPoints.length - 1 && !pt.isBaseline;
+              const col = pt.isBaseline ? '#64748b' : isPeak ? '#059669' : '#2563eb';
+              const anchor = i === 0 ? 'start' : i === progPoints.length - 1 ? 'end' : 'middle';
+              const labelX = i === 0 ? Math.max(pLeft, cx - 4) : i === progPoints.length - 1 ? Math.min(pRight, cx + 4) : cx;
+              return (
+                <g
+                  key={pt.id}
+                  style={{ cursor: pt.waveId ? 'pointer' : 'default' }}
+                  onClick={() => pt.waveId && setSelectedWaveId(pt.waveId)}
                 >
-                  {pt.speedupX.toFixed(3)}× ({pt.decodeTokS.toFixed(1)} tok/s)
-                </text>
-                <text x={cx} y={pBottom + 18} textAnchor="middle" fill="#0f172a" fontSize="10" fontWeight={isSelected ? 800 : 700}>
-                  {pt.label.length > 26 ? `${pt.label.slice(0, 24)}…` : pt.label}
-                </text>
-                <text x={cx} y={pBottom + 32} textAnchor="middle" fill="#64748b" fontSize="9.2" fontFamily="SF Mono,Menlo,monospace">
-                  {pt.shape} · {pt.quant}
-                </text>
-              </g>
-            );
-          })}
+                  <title>{`${pt.label} (${pt.quant}) · ${pt.speedupX.toFixed(3)}× (${pt.decodeTokS.toFixed(1)} tok/s) · shape ${pt.shape}`}</title>
+                  {isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
+                  <circle cx={cx} cy={cy} r={isPeak || isSelected ? 6.5 : 5} fill={col} stroke="#ffffff" strokeWidth="2" />
+                  {finalShowValue[i] && (
+                    <text
+                      x={labelX}
+                      y={cy - 12}
+                      textAnchor={anchor}
+                      fill={col}
+                      fontSize="10.2"
+                      fontWeight="800"
+                      fontFamily="SF Mono,Menlo,monospace"
+                    >
+                      {pt.speedupX.toFixed(2)}× ({pt.decodeTokS.toFixed(0)})
+                    </text>
+                  )}
+                  <text
+                    x={cx}
+                    y={pBottom + 17}
+                    textAnchor="middle"
+                    fill={isSelected ? '#1d4ed8' : '#0f172a'}
+                    fontSize={dense ? '9.5' : '10'}
+                    fontWeight={isSelected ? 800 : 700}
+                  >
+                    {shortTick(pt, i)}
+                  </text>
+                  {(!dense || i === 0 || i === progPoints.length - 1 || isSelected) && (
+                    <text x={cx} y={pBottom + 31} textAnchor={anchor} fill="#64748b" fontSize="8.8" fontFamily="SF Mono,Menlo,monospace">
+                      {pt.quant}
+                    </text>
+                  )}
+                </g>
+              );
+            });
+          })()}
         </svg>
       </div>
 
