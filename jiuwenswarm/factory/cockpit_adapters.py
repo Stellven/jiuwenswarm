@@ -25,7 +25,7 @@ from typing import Any
 from urllib.parse import urlsplit
 import uuid
 
-from . import lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
+from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
 from .cockpit_schema import (
     CapabilityStatus,
     build_cockpit_snapshot,
@@ -711,6 +711,10 @@ class FactoryLoopAdapter:
                 deliveries.extend(ext_dels)
                 stored_lab_requests.extend(ext_lab)
 
+        cdr_waves = self._scan_cdr_waves()
+        if cdr_waves.get('waves'):
+            has_any_service = True
+
         scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
 
         finished_plans = [p for p in plans if p.get('state') in {'succeeded', 'failed', 'rejected', 'awaiting_cc'}]
@@ -738,6 +742,265 @@ class FactoryLoopAdapter:
             'scheduler_runs': scheduler_runs[:30],
             'deliveries': deliveries,
             'stored_lab_requests': stored_lab_requests,
+            'cdr_waves': cdr_waves,
+        }
+
+    def _scan_cdr_waves(self) -> dict[str, Any]:
+        """Read-only scan of C x D x R wave directories in extra_store_dirs using engineering_report schema."""
+        candidate_dirs: list[Path] = []
+        seen_paths: set[str] = set()
+
+        def _is_wave_dir(path: Path) -> bool:
+            if not path.is_dir():
+                return False
+            if (path / 'wave-handoff.json').is_file() or (path / 'lab-report.json').is_file():
+                return True
+            if any(path.glob('*-leaderboard.json')):
+                return True
+            return False
+
+        def _collect_wave_dirs(root: Path, depth: int = 0) -> None:
+            if depth > 2 or not root.is_dir():
+                return
+            try:
+                key = str(root.resolve())
+            except OSError:
+                key = str(root)
+            if key in seen_paths:
+                return
+            if _is_wave_dir(root):
+                seen_paths.add(key)
+                candidate_dirs.append(root)
+                return
+            try:
+                children = sorted(root.iterdir(), key=lambda p: p.name)
+            except OSError:
+                return
+            for child in children[:80]:
+                if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
+                    continue
+                if child.is_dir():
+                    _collect_wave_dirs(child, depth + 1)
+
+        raw_wave_roots: list[Path] = []
+        if self._explicit_extra_store_dirs is not None:
+            raw_wave_roots.extend(self._explicit_extra_store_dirs)
+        env_raw = (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').strip()
+        if env_raw:
+            for seg in env_raw.split(os.pathsep):
+                seg = seg.strip()
+                if seg:
+                    raw_wave_roots.append(Path(seg).expanduser())
+        raw_wave_roots.extend(self._resolved_extra_store_dirs())
+
+        for ext_root in raw_wave_roots:
+            _collect_wave_dirs(ext_root, 0)
+
+        # Sort chronologically by latest artifact mtime so carryover progression is ordered oldest -> newest
+        def _dir_mtime(path: Path) -> float:
+            best = 0.0
+            try:
+                best = path.stat().st_mtime
+                for name in ('wave-handoff.json', 'lab-report.json', 'intent.json'):
+                    f = path / name
+                    if f.is_file():
+                        best = max(best, f.stat().st_mtime)
+                for f in path.glob('*-leaderboard.json'):
+                    best = max(best, f.stat().st_mtime)
+            except OSError:
+                pass
+            return best
+
+        candidate_dirs.sort(key=_dir_mtime)
+
+        seen_labels: set[str] = set()
+        waves_out: list[dict[str, Any]] = []
+        progression: list[dict[str, Any]] = []
+        active_profile: dict[str, Any] | None = None
+
+        for folder in candidate_dirs[-24:]:
+            try:
+                wave = engineering_report._read_wave(folder, seen_labels)
+                seen_labels.add(wave.label)
+            except Exception:
+                continue
+
+            # Also inspect optional lab-report.json / intent.json / wave-handoff.json for explicit model & target_profile
+            intent_doc: dict[str, Any] = {}
+            handoff_doc: dict[str, Any] = {}
+            lab_rep_doc: dict[str, Any] = {}
+            for name, target_dict in (
+                ('intent.json', intent_doc),
+                ('wave-handoff.json', handoff_doc),
+                ('lab-report.json', lab_rep_doc),
+            ):
+                p = folder / name
+                if p.is_file():
+                    try:
+                        parsed = json.loads(p.read_text(encoding='utf-8'))
+                        if isinstance(parsed, dict):
+                            target_dict.update(parsed)
+                    except (OSError, ValueError):
+                        pass
+
+            raw_target = (
+                wave.target
+                or str(handoff_doc.get('target_profile') or '')
+                or str(intent_doc.get('target_profile') or '')
+                or str(lab_rep_doc.get('target_profile') or '')
+                or str((lab_rep_doc.get('hardware') or {}).get('profile') or '')
+            ).strip()
+            raw_model = (
+                str(handoff_doc.get('model') or '')
+                or str(intent_doc.get('model') or '')
+                or str((intent_doc.get('subject') or {}).get('model', {}).get('name') or '')
+                if isinstance(intent_doc.get('subject'), dict) and isinstance(intent_doc.get('subject', {}).get('model'), dict)
+                else ''
+            ) or str(handoff_doc.get('model_name') or intent_doc.get('model_name') or lab_rep_doc.get('model') or '')
+            if isinstance(raw_model, dict):
+                raw_model = str(raw_model.get('name') or raw_model.get('id') or '')
+
+            blob = ' '.join([
+                folder.name,
+                wave.label,
+                wave.objective,
+                raw_target,
+                str(raw_model),
+                ' '.join(c.id for c in wave.candidates[:6]),
+            ]).lower()
+
+            if any(tok in blob for tok in ('sm89', 'sm_89', 'bluezone-sm89', '4080', 'granite', 'bigjump', 'run4-', 'run5-', 'run6-')):
+                target_profile = 'bluezone-sm89'
+                model_name = 'Granite-4.0-H-Tiny' if ('granite' in blob or not raw_model) else str(raw_model)
+            elif any(tok in blob for tok in ('spark', 'gb10', 'sm121', 'mimo')):
+                target_profile = 'spark-gb10'
+                model_name = 'MiMo' if ('mimo' in blob or not raw_model) else str(raw_model)
+            else:
+                target_profile = raw_target or 'bluezone-sm89'
+                model_name = str(raw_model) or 'Granite-4.0-H-Tiny'
+
+            eligible = engineering_report._gate_eligible(wave.candidates)
+            vram_eligible = [c for c in eligible if c.vram is not None]
+            frontier_keys = engineering_report._frontier(vram_eligible)
+
+            controls = [c for c in wave.candidates if c.control and c.decode is not None and c.decode > 0]
+            stock_baseline = (
+                min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
+                or (controls[0].decode if controls else None)
+            )
+
+            cand_rows: list[dict[str, Any]] = []
+            for cand in wave.candidates:
+                dec = cand.decode
+                ratio = None
+                ci95 = None
+                comp_base = None
+                for ratio_key, ci_key, base_label in engineering_report.COMPARISONS:
+                    r_val = engineering_report._number(cand.data.get(ratio_key))
+                    iv = engineering_report._interval(cand.data.get(ci_key))
+                    if r_val is not None:
+                        ratio = round(r_val, 4)
+                        ci95 = [round(iv[0], 4), round(iv[1], 4)] if iv else None
+                        comp_base = base_label
+                        break
+                if ratio is None and dec is not None and stock_baseline and stock_baseline > 0:
+                    ratio = round(dec / stock_baseline, 4)
+                    comp_base = 'wave stock'
+
+                c_stack, d_stack, r_stack = cand.stack()
+                is_pareto = bool(
+                    cand.eligible
+                    and dec is not None
+                    and cand.vram is not None
+                    and (cand.vram, dec) in frontier_keys
+                )
+                cand_rows.append({
+                    'id': cand.id,
+                    'quant': cand.quant,
+                    'control': cand.control,
+                    'evaluated': cand.evaluated,
+                    'decode_tok_s': round(dec, 2) if dec is not None else None,
+                    'ttft_ms': round(cand.ttft, 2) if cand.ttft is not None else None,
+                    'vram_peak_mib': round(cand.vram, 1) if cand.vram is not None else None,
+                    'speedup_x': ratio,
+                    'ci95': ci95,
+                    'comparison_baseline': comp_base,
+                    'comparison_text': cand.comparison,
+                    'parity': cand.parity,
+                    'stage1': cand.stage1,
+                    'eligible': cand.eligible,
+                    'is_pareto': is_pareto,
+                    'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
+                    'source': cand.source,
+                })
+
+            cand_rows.sort(
+                key=lambda r: (
+                    0 if r['eligible'] and r['decode_tok_s'] is not None else 1,
+                    -(r['decode_tok_s'] or 0.0),
+                )
+            )
+            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None), None)
+            mtime = _dir_mtime(folder)
+            pruned_list = [
+                {'kind': k, 'candidate_id': cid, 'reason': reason}
+                for (k, cid, reason) in wave.decisions[:40]
+            ]
+
+            wave_obj = {
+                'wave_id': folder.name,
+                'label': wave.label,
+                'objective': wave.objective,
+                'dimension_shape': wave.shape,
+                'target_profile': target_profile,
+                'model': model_name,
+                'parent_winner': wave.parent or None,
+                'disjoint': wave.disjoint,
+                'tlc_passed': wave.tlc,
+                'updated_at': mtime,
+                'updated_at_iso': iso_utc(mtime),
+                'files': list(wave.files),
+                'stock_baseline_decode': round(stock_baseline, 2) if stock_baseline else None,
+                'best_candidate_id': best_row['id'] if best_row else None,
+                'best_quant': best_row['quant'] if best_row else None,
+                'best_decode_tok_s': best_row['decode_tok_s'] if best_row else None,
+                'best_speedup_x': best_row['speedup_x'] if best_row else None,
+                'best_vram_mib': best_row['vram_peak_mib'] if best_row else None,
+                'evaluated_count': sum(1 for r in cand_rows if r['evaluated']),
+                'total_candidates': len(cand_rows),
+                'pruned_count': len(pruned_list),
+                'candidates': cand_rows[:64],
+                'pruned_decisions': pruned_list,
+            }
+            waves_out.append(wave_obj)
+            if best_row and best_row['decode_tok_s']:
+                progression.append({
+                    'wave_id': folder.name,
+                    'label': wave.label,
+                    'dimension_shape': wave.shape,
+                    'parent_winner': wave.parent or None,
+                    'target_profile': target_profile,
+                    'model': model_name,
+                    'best_candidate_id': best_row['id'],
+                    'best_quant': best_row['quant'],
+                    'best_decode_tok_s': best_row['decode_tok_s'],
+                    'best_speedup_x': best_row['speedup_x'],
+                    'stock_baseline_decode': wave_obj['stock_baseline_decode'],
+                    'best_vram_mib': best_row['vram_peak_mib'],
+                    'evaluated_count': wave_obj['evaluated_count'],
+                    'pruned_count': wave_obj['pruned_count'],
+                    'updated_at_iso': wave_obj['updated_at_iso'],
+                })
+            active_profile = {
+                'target_profile': target_profile,
+                'model': model_name,
+                'source': f'wave:{folder.name}',
+            }
+
+        return {
+            'waves': waves_out,
+            'carryover_progression': progression,
+            'active_profile': active_profile,
         }
 
 
@@ -2631,8 +2894,9 @@ class CockpitAggregator:
         deliveries, lineages = self._build_lineages(factory_data, lab_data, rsi_data)
         slots = self.slots.list_slots()
 
-        # Trim internal helper key from factory_loop before returning
-        factory_public = {k: v for k, v in factory_data.items() if k not in {'stored_lab_requests', 'deliveries'}}
+        # Trim internal helper keys from factory_loop before returning
+        cdr_waves = factory_data.get('cdr_waves') if isinstance(factory_data.get('cdr_waves'), dict) else None
+        factory_public = {k: v for k, v in factory_data.items() if k not in {'stored_lab_requests', 'deliveries', 'cdr_waves'}}
         snap = build_cockpit_snapshot(
             factory_loop=factory_public,
             lab_loop=lab_data,
@@ -2640,6 +2904,7 @@ class CockpitAggregator:
             deliveries=deliveries,
             lineages=lineages[:40],
             slots=slots,
+            cdr_waves=cdr_waves,
             now_ts=now_ts,
         )
         return public_cockpit_value(snap, extra_secrets=self._all_secrets())

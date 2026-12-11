@@ -305,3 +305,96 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
     assert st['diagnoses'][0]['status'] == 'completed'
     assert '+45.8%' in st['diagnoses'][0]['summary']
 
+
+def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
+    """Issue #250: read-only scan of C x D x R wave artifacts exposes target_profile, model, X speedup, CI95, Pareto, and pruned ledger."""
+    runs_root = tmp_path / 'studio-runs'
+    wave_dir = runs_root / 'run5-intent-bigjump-64'
+    wave_dir.mkdir(parents=True)
+
+    (wave_dir / 'intent.json').write_text(
+        json.dumps({
+            'target_profile': 'bluezone-sm89',
+            'model': 'Granite-4.0-H-Tiny',
+            'objective': 'Maximize fresh decode throughput on bluezone-sm89 (2x RTX 4080 SUPER)',
+            'dimension_shape': '8x2x4',
+            'parent_winner': 'run4_q4km_best',
+        }),
+        encoding='utf-8',
+    )
+    (wave_dir / 'wave-handoff.json').write_text(
+        json.dumps({
+            'label': 'Run 5 Big-Jump (8x2x4)',
+            'target_profile': 'bluezone-sm89',
+            'model': 'Granite-4.0-H-Tiny',
+            'dimension_shape': '8x2x4',
+            'parent_winner': 'run4_q4km_best',
+            'disjoint': True,
+            'tlc_passed': True,
+        }),
+        encoding='utf-8',
+    )
+    (wave_dir / 'bigjump-cert10-leaderboard.json').write_text(
+        json.dumps({
+            'results': [
+                {
+                    'id': 'stock',
+                    'quant': 'Q4_K_M',
+                    'fresh_decode_mean': 298.6,
+                    'fresh_ttft_mean_ms': 44.6,
+                    'vram_peak_mib': 7420,
+                    'stage1_ok': True,
+                    'parity_vs_quant_stock': True,
+                    'speedup_fresh_vs_q4': 1.0,
+                    'ci95_fresh_vs_q4': [0.99, 1.01],
+                },
+                {
+                    'id': 'bigjump_q2k_winner',
+                    'quant': 'Q2_K',
+                    'fresh_decode_mean': 492.8,
+                    'fresh_ttft_mean_ms': 46.2,
+                    'vram_peak_mib': 6120,
+                    'stage1_markers_ok': True,
+                    'parity_vs_quant_stock': True,
+                    'speedup_fresh_vs_q4': 1.6504,
+                    'ci95_fresh_vs_q4': [1.621, 1.680],
+                    'markers_found': {'sm89_mma: active': True},
+                },
+            ],
+        }),
+        encoding='utf-8',
+    )
+    (wave_dir / 'pruned-candidates.json').write_text(
+        json.dumps([
+            {'candidate_id': 'bad_int2_combo', 'reason': 'Failed parity gate (perplexity spike)'},
+        ]),
+        encoding='utf-8',
+    )
+
+    factory = FactoryLoopAdapter(extra_store_dirs=[runs_root])
+    agg = CockpitAggregator(
+        factory_adapter=factory,
+        lab_adapter=LabBridgeAdapter(manager_url='', token=''),
+        rsi_adapter=RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path / 'missing-rsi'),
+    )
+    snap = agg.snapshot()
+    cdr = snap.get('cdr_waves')
+    assert cdr is not None
+    assert len(cdr['waves']) == 1
+    assert cdr['active_profile']['target_profile'] == 'bluezone-sm89'
+    assert cdr['active_profile']['model'] == 'Granite-4.0-H-Tiny'
+
+    wave = cdr['waves'][0]
+    assert wave['wave_id'] == 'run5-intent-bigjump-64'
+    assert wave['target_profile'] == 'bluezone-sm89'
+    assert wave['model'] == 'Granite-4.0-H-Tiny'
+    assert wave['best_candidate_id'] == 'bigjump_q2k_winner'
+    assert wave['best_decode_tok_s'] == 492.8
+    assert wave['best_speedup_x'] == 1.6504
+    assert wave['best_vram_mib'] == 6120.0
+    assert wave['pruned_count'] >= 1
+    assert any(c['id'] == 'bigjump_q2k_winner' and c['is_pareto'] for c in wave['candidates'])
+    assert len(cdr['carryover_progression']) == 1
+    assert cdr['carryover_progression'][0]['best_speedup_x'] == 1.6504
+
+

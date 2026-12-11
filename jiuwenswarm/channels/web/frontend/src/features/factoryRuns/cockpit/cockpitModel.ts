@@ -6,6 +6,8 @@ import type {
   BenchmarkDimensionKey,
   BenchmarkDimensionScore,
   CapabilityStatus,
+  CdrWaveCandidate,
+  CdrWaveSummary,
   CockpitLineage,
   CockpitSlot,
   CockpitSnapshot,
@@ -1127,6 +1129,405 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
   };
 }
 
+// =========================================================================
+// DATA-DRIVEN HARDWARE & MODEL PROFILE REGISTRY (Issue #250)
+// Eliminates hardcoded Spark GB10 / MiMo or x86-64 CPU+RAM misdetection.
+// =========================================================================
+
+export type HardwareProfileId = 'bluezone-sm89' | 'spark-gb10';
+
+export interface HardwareModelProfileSpec {
+  id: HardwareProfileId;
+  shortName: string;
+  hardwareLabel: string;
+  modelLabel: string;
+  peakBandwidthGBs: number;
+  effectiveBandwidthGBs: number;
+  bandwidthUnitNote: string;
+  memoryKind: 'discrete_vram' | 'unified_ram';
+  memoryCapValue: number;
+  memoryCapUnit: 'MiB' | 'GiB';
+  memoryGuardLabel: string;
+  ttftFloorMs: number;
+  defaultDecodeCeilingTokS: number;
+  quantCeilings: Record<
+    string,
+    {
+      ceilingTokS: number;
+      ceilingRangeLabel: string;
+      estActiveWeightGB: number;
+      stockRefTokS?: number;
+      color: string;
+      soft: string;
+      border: string;
+    }
+  >;
+  derivations: Record<'decode' | 'ttft', RooflineDerivationSpec>;
+}
+
+export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelProfileSpec> = {
+  'bluezone-sm89': {
+    id: 'bluezone-sm89',
+    shortName: 'BLUEZONE sm_89',
+    hardwareLabel: '2× NVIDIA GeForce RTX 4080 SUPER (sm_89 · 736 GB/s GDDR6X · 16,376 MiB VRAM/card)',
+    modelLabel: 'Granite-4.0-H-Tiny (7B-A1B Hybrid Mamba2/MoE)',
+    peakBandwidthGBs: 736.0,
+    effectiveBandwidthGBs: 662.4,
+    bandwidthUnitNote: '736 GB/s GDDR6X peak per card',
+    memoryKind: 'discrete_vram',
+    memoryCapValue: 16376,
+    memoryCapUnit: 'MiB',
+    memoryGuardLabel: 'Discrete VRAM ≤ 16,376 MiB / card (sm_89)',
+    ttftFloorMs: 32.0,
+    defaultDecodeCeilingTokS: 1056.0,
+    quantCeilings: {
+      Q4_K_M: {
+        ceilingTokS: 1056.0,
+        ceilingRangeLabel: '981–1,132 tok/s',
+        estActiveWeightGB: 0.70,
+        stockRefTokS: 298.6,
+        color: '#2563eb',
+        soft: '#eff6ff',
+        border: '#bfdbfe',
+      },
+      Q2_K: {
+        ceilingTokS: 1738.0,
+        ceilingRangeLabel: '1,636–1,840 tok/s',
+        estActiveWeightGB: 0.42,
+        stockRefTokS: 302.8,
+        color: '#059669',
+        soft: '#ecfdf5',
+        border: '#a7f3d0',
+      },
+      Q8_0: {
+        ceilingTokS: 620.0,
+        ceilingRangeLabel: '580–660 tok/s',
+        estActiveWeightGB: 1.18,
+        color: '#7c3aed',
+        soft: '#f5f3ff',
+        border: '#ddd6fe',
+      },
+    },
+    derivations: {
+      decode: {
+        label: '1. Useful Decode Throughput (bluezone-sm89)',
+        shortTitle: 'Granite-4.0-H-Tiny Decode Ceiling — Q4_K_M: 981–1,132 tok/s · Q2_K: 1,636–1,840 tok/s',
+        unit: 'tok/s',
+        ceiling: 1056.0,
+        higherBetter: true,
+        color: '#b91c1c',
+        soft: '#fef2f2',
+        border: '#fecaca',
+        bound: 'GDDR6X Discrete VRAM Bandwidth Bound (736 GB/s per RTX 4080 SUPER · sm_89)',
+        whyLimit:
+          'Single-request decode for Granite-4.0-H-Tiny (7B total, ~1B active hybrid Mamba2/MoE) streams active quantized weights plus recurrent/KV state from 736 GB/s GDDR6X VRAM. Per-quantization weight size sets separate ceilings for Q4_K_M vs Q2_K; total DRAM traffic requires hardware counters.',
+        inputs: [
+          ['Target GPU Profile', 'bluezone-sm89 (2× RTX 4080 SUPER, Ada Lovelace sm_89)'],
+          ['Discrete VRAM / Card', '16,376 MiB GDDR6X (NOT host x86 184 GiB DDR5 RAM)'],
+          ['Peak Memory Bandwidth', '736.0 GB/s GDDR6X per card (662.4 GB/s @ 90% eff.)'],
+          ['Model Workload', 'Granite-4.0-H-Tiny (7B-A1B Hybrid SSM/MoE)'],
+          ['Q4_K_M Decode Ceiling', '981–1,132 tok/s (~0.65–0.75 GB/tok; GPU stock: 298.6 tok/s)'],
+          ['Q2_K Decode Ceiling', '1,636–1,840 tok/s (~0.40–0.45 GB/tok; Big-Jump: 461.9–492.8 tok/s)'],
+        ],
+        formulaBlock: `1) Implied Bandwidth Formula (engineering_report.py):
+   Implied_BW (GB/s) = Fresh_Decode (tok/s) × Est_Active_Weight (GB/tok)
+
+2) Precision-Specific Decode Ceilings @ 736 GB/s GDDR6X:
+   Q4_K_M (~0.65–0.75 GB/tok): 736 ÷ [0.75..0.65] = 981–1,132 tok/s
+   Q2_K   (~0.40–0.45 GB/tok): 736 ÷ [0.45..0.40] = 1,636–1,840 tok/s
+
+3) X-Factor Speedup vs GPU Stock Baseline (298.6 tok/s Q4_K_M):
+   X = Observed_Fresh_Decode ÷ 298.6  (e.g. 492.8 ÷ 298.6 = 1.650×)`,
+        qaTitle: 'Manager Q&A · "Why separate Q4_K_M and Q2_K ceilings instead of one shared line?"',
+        qaAnswer:
+          'Per Roofline Design §2 & §4, Q2_K and Q4_K_M move different bytes per token and use distinct dequantization kernels. Keeping precision-specific ceilings prevents confusing bandwidth reduction with kernel efficiency.',
+      },
+      ttft: {
+        label: '2. Client TTFT Latency Floor (bluezone-sm89)',
+        shortTitle: 'Granite-4.0-H-Tiny Prefill / TTFT Lower Bound (32.0 ms Ada Tensor Core Floor)',
+        unit: 'ms',
+        ceiling: 32.0,
+        higherBetter: false,
+        color: '#1d4ed8',
+        soft: '#eff6ff',
+        border: '#bfdbfe',
+        bound: 'Ada Lovelace sm_89 Compute-Time Floor + Launch Overhead (lower is better)',
+        whyLimit:
+          'Prefilling the prompt across hybrid Mamba2/MoE layers is compute-bound on RTX 4080 SUPER Tensor Cores plus fixed CUDA kernel/HTTP stream dispatch (~32 ms floor; observed Granite waves land around 43–50 ms = ~1.4× floor).',
+        inputs: [
+          ['Target GPU Profile', 'bluezone-sm89 (RTX 4080 SUPER · 52 TFLOPS FP32 / >200 TFLOPS FP16)'],
+          ['Model Workload', 'Granite-4.0-H-Tiny (7B-A1B Hybrid SSM/MoE)'],
+          ['Compute-Time Floor', '32.0 ms theoretical lower bound (1.0× on right Log-Log chart)'],
+          ['Observed Stock Range', '~44.6 ms (Q4_K_M) / ~49.6 ms (Q2_K) = 1.39×–1.55× floor'],
+          ['Promotion Latency Gate', 'TTFT regression ≤ 5% vs matched stock baseline'],
+        ],
+        formulaBlock: `1) TTFT Lower Bound Equation (Roofline Design §2):
+   T_TTFT >= max(F / P_ref, D / B_ref)
+
+2) Normalized TTFT Ratio (Right Log-Log Y-Axis, lower is better):
+   Norm_TTFT = Observed_TTFT_ms ÷ 32.0 ms  (feasible points lie ABOVE 1.0×)`,
+        qaTitle: 'Manager Q&A · "Why does the TTFT chart curve slope downward then flatten?"',
+        qaAnswer:
+          'Latency is the inverse of speed: as arithmetic intensity increases, memory-transfer time falls inversely until compute time hits the flat 1× compute-time floor.',
+      },
+    },
+  },
+  'spark-gb10': {
+    id: 'spark-gb10',
+    shortName: 'SPARK GB10',
+    hardwareLabel: 'NVIDIA DGX Spark GB10 (arm64 · Blackwell · 273 GB/s LPDDR5x · 128 GB Unified RAM)',
+    modelLabel: 'MiMo (>200B MoE · MXFP4 / IQ2_XS)',
+    peakBandwidthGBs: 273.0,
+    effectiveBandwidthGBs: 234.78,
+    bandwidthUnitNote: '273 GB/s LPDDR5x unified RAM (234.8 GB/s @ 86% η_bus)',
+    memoryKind: 'unified_ram',
+    memoryCapValue: 108.0,
+    memoryCapUnit: 'GiB',
+    memoryGuardLabel: 'cgroup v2 Unified RAM ≤ 108.0 GiB (memory_pool: null)',
+    ttftFloorMs: 102.0,
+    defaultDecodeCeilingTokS: 54.8,
+    quantCeilings: {
+      MXFP4: {
+        ceilingTokS: 54.8,
+        ceilingRangeLabel: '54.8 tok/s',
+        estActiveWeightGB: 4.28,
+        color: '#2563eb',
+        soft: '#eff6ff',
+        border: '#bfdbfe',
+      },
+      IQ2_XS: {
+        ceilingTokS: 92.0,
+        ceilingRangeLabel: '~92 tok/s',
+        estActiveWeightGB: 2.55,
+        color: '#059669',
+        soft: '#ecfdf5',
+        border: '#a7f3d0',
+      },
+    },
+    derivations: {
+      decode: ROOFLINE_DERIVATIONS.decode,
+      ttft: ROOFLINE_DERIVATIONS.ttft,
+    },
+  },
+};
+
+export interface ResolvedHardwareContext {
+  profile: HardwareModelProfileSpec;
+  detectedFrom: string;
+  hasBluezoneWaves: boolean;
+  hasSparkSeries: boolean;
+}
+
+/**
+ * Resolves the active target_profile & model from live snapshot data (cdr_waves, Lab targets,
+ * benchmark series) without falling back to host x86-64 CPU + 184 GiB DDR5 RAM.
+ */
+export function resolveActiveHardwareProfile(
+  snapshot: CockpitSnapshot | null,
+  manualOverride?: HardwareProfileId | null,
+): ResolvedHardwareContext {
+  const waves = snapshot?.cdr_waves?.waves ?? [];
+  const bluezoneWaves = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
+  const sparkSeries = (snapshot?.live_benchmark?.series ?? []).filter((p) => p.measured);
+  const hasBluezoneWaves = bluezoneWaves.length > 0;
+  const hasSparkSeries = sparkSeries.length > 0;
+
+  if (manualOverride && HARDWARE_MODEL_PROFILES[manualOverride]) {
+    return {
+      profile: HARDWARE_MODEL_PROFILES[manualOverride],
+      detectedFrom: 'user_selector',
+      hasBluezoneWaves,
+      hasSparkSeries,
+    };
+  }
+
+  const activeHint = snapshot?.cdr_waves?.active_profile;
+  if (activeHint?.target_profile?.toLowerCase().includes('sm89') || activeHint?.model?.toLowerCase().includes('granite')) {
+    return {
+      profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
+      detectedFrom: activeHint.source || 'cdr_waves.active_profile',
+      hasBluezoneWaves,
+      hasSparkSeries,
+    };
+  }
+
+  const labTargets = snapshot?.loops.lab.targets ?? [];
+  const enabledSm89 = labTargets.find(
+    (t) => t.enabled && `${t.target_id} ${t.profile ?? ''} ${t.hardware ?? ''}`.toLowerCase().includes('sm89'),
+  );
+  if (enabledSm89 || hasBluezoneWaves) {
+    return {
+      profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
+      detectedFrom: enabledSm89 ? `lab.target:${enabledSm89.target_id}` : 'cdr_waves',
+      hasBluezoneWaves,
+      hasSparkSeries,
+    };
+  }
+
+  return {
+    profile: HARDWARE_MODEL_PROFILES['spark-gb10'],
+    detectedFrom: hasSparkSeries ? 'lab.spark_series' : 'default_gpu_profile',
+    hasBluezoneWaves,
+    hasSparkSeries,
+  };
+}
+
+export interface WaveRooflinePoint {
+  waveId: string;
+  waveLabel: string;
+  candidate: CdrWaveCandidate;
+  quantKey: string;
+  color: string;
+  ceilingTokS: number;
+  impliedBandwidthGBs: number | null;
+  decodeNormI: number;
+  decodeNormThr: number;
+  decodeRoofThr: number;
+  decodeX: number;
+  decodeY: number;
+  ttftNormI: number;
+  ttftNormLatency: number;
+  ttftPlottedLatency: number;
+  ttftLowerBound: number;
+  ttftX: number;
+  ttftY: number;
+  isLatestWinner: boolean;
+}
+
+export interface WaveDualLogLogGeometry {
+  points: WaveRooflinePoint[];
+  matchedArrows: Array<{ quantKey: string; from: WaveRooflinePoint; to: WaveRooflinePoint; speedupX: number | null }>;
+  ridgeX: number;
+  thrRoofPath: string;
+  thrFeasibleFill: string;
+  ttftFloorPath: string;
+  ttftFeasibleFill: string;
+}
+
+/**
+ * Projects real C x D x R wave candidates (e.g. bluezone-sm89 + Granite-4.0-H-Tiny Q4_K_M & Q2_K)
+ * onto the exact Figure 1 side-by-side Log-Log Roofline using precision-specific ceilings.
+ */
+export function computeWaveDualLogLogRoofline(
+  waves: CdrWaveSummary[],
+  profile: HardwareModelProfileSpec,
+): WaveDualLogLogGeometry {
+  const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
+  const ridgeX = dualLogX(1);
+  const thrLeftY = dualLogYThroughput(1 / 8);
+  const thrCeilY = dualLogYThroughput(1);
+  const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
+  const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
+  const ttftLeftY = dualLogYTtft(8);
+  const ttftFloorY = dualLogYTtft(1);
+  const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
+  const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
+
+  const flatRows: Array<{ wave: CdrWaveSummary; cand: CdrWaveCandidate }> = [];
+  for (const w of waves) {
+    for (const c of w.candidates) {
+      if (c.evaluated && c.decode_tok_s !== null && c.decode_tok_s > 0) {
+        flatRows.push({ wave: w, cand: c });
+      }
+    }
+  }
+
+  const quantTotals: Record<string, number> = {};
+  const quantSeen: Record<string, number> = {};
+  for (const { cand } of flatRows) {
+    const q = (cand.quant || 'Q4_K_M').toUpperCase();
+    quantTotals[q] = (quantTotals[q] ?? 0) + 1;
+  }
+
+  let bestEligibleDecode = 0;
+  for (const { cand } of flatRows) {
+    if (cand.eligible && (cand.decode_tok_s ?? 0) > bestEligibleDecode) {
+      bestEligibleDecode = cand.decode_tok_s ?? 0;
+    }
+  }
+
+  const points: WaveRooflinePoint[] = flatRows.map(({ wave, cand }) => {
+    const q = (cand.quant || 'Q4_K_M').toUpperCase();
+    const qSpec = profile.quantCeilings[q] ?? Object.values(profile.quantCeilings)[0];
+    const qIdx = quantSeen[q] ?? 0;
+    const qTot = Math.max(1, quantTotals[q] ?? 1);
+    quantSeen[q] = qIdx + 1;
+    const prog = qTot <= 1 ? 0.5 : qIdx / (qTot - 1);
+
+    const decodeTokS = cand.decode_tok_s!;
+    const ceilingTokS = qSpec.ceilingTokS;
+    const decodeNormThr = Number(Math.max(1 / 16, Math.min(1, decodeTokS / ceilingTokS)).toFixed(4));
+    const impliedBandwidthGBs = Number((decodeTokS * qSpec.estActiveWeightGB).toFixed(1));
+
+    // Modeled arithmetic intensity on bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
+    const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -1.15 : -1.75;
+    let decodeNormI = Math.max(decodeNormThr * 1.25, Math.pow(2, baseLogI + prog * 0.72));
+    decodeNormI = Number(Math.max(1 / 8, Math.min(8, decodeNormI)).toFixed(3));
+    const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
+
+    const ttftRaw = cand.ttft_ms;
+    const ttftNormLatency =
+      ttftRaw !== null && ttftRaw > 0
+        ? Number(Math.max(1.0, ttftRaw / profile.ttftFloorMs).toFixed(2))
+        : 1.5;
+    const ttftPlottedLatency = Math.min(16, Math.max(1, ttftNormLatency));
+    const baseTtftLogI = q.includes('Q2') || q.includes('IQ2') ? 0.15 : -0.35;
+    let ttftNormI = Math.pow(2, baseTtftLogI + prog * 1.45);
+    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(1 / 8, Math.min(8, ttftNormI))).toFixed(3));
+    const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
+
+    return {
+      waveId: wave.wave_id,
+      waveLabel: wave.label,
+      candidate: cand,
+      quantKey: q,
+      color: qSpec.color,
+      ceilingTokS,
+      impliedBandwidthGBs,
+      decodeNormI,
+      decodeNormThr,
+      decodeRoofThr,
+      decodeX: dualLogX(decodeNormI),
+      decodeY: dualLogYThroughput(decodeNormThr),
+      ttftNormI,
+      ttftNormLatency,
+      ttftPlottedLatency,
+      ttftLowerBound,
+      ttftX: dualLogX(ttftNormI),
+      ttftY: dualLogYTtft(ttftPlottedLatency),
+      isLatestWinner: cand.eligible && decodeTokS === bestEligibleDecode,
+    };
+  });
+
+  // Matched-quant Stock Control -> Best Eligible Candidate arrow per precision stratum
+  const matchedArrows: Array<{ quantKey: string; from: WaveRooflinePoint; to: WaveRooflinePoint; speedupX: number | null }> = [];
+  for (const q of Object.keys(quantTotals)) {
+    const group = points.filter((p) => p.quantKey === q);
+    if (group.length < 2) continue;
+    const ctrl = group.find((p) => p.candidate.control) ?? group[0];
+    const best = group
+      .filter((p) => p.candidate.eligible && p !== ctrl)
+      .sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
+    if (ctrl && best && ctrl !== best) {
+      const speedupX =
+        ctrl.candidate.decode_tok_s && best.candidate.decode_tok_s
+          ? Number((best.candidate.decode_tok_s / ctrl.candidate.decode_tok_s).toFixed(3))
+          : null;
+      matchedArrows.push({ quantKey: q, from: ctrl, to: best, speedupX });
+    }
+  }
+
+  return {
+    points,
+    matchedArrows,
+    ridgeX,
+    thrRoofPath,
+    thrFeasibleFill,
+    ttftFloorPath,
+    ttftFeasibleFill,
+  };
+}
+
 export interface LabArmComparisonRow {
   key: BenchmarkDimensionKey;
   metricName: string;
@@ -1737,7 +2138,35 @@ export function buildCockpitArtifact(
   const reportSha = point?.report_sha256 ?? String((lineage?.lab_requests?.[0] as Record<string, unknown> | undefined)?.report_sha256 ?? 'pending');
 
   switch (kind) {
-    case 'intent_spec':
+    case 'intent_spec': {
+      const activeProfile = resolveActiveHardwareProfile(snapshot).profile;
+      if (activeProfile.id === 'bluezone-sm89') {
+        return {
+          kind,
+          loopLabel: 'LOOP 1 · ROOFLINE TARGET SPECIFICATION (BLUEZONE sm_89)',
+          accentColor: '#2563eb',
+          filename: 'bluezone-sm89-target-spec.md',
+          path: 'workspace/resources/bluezone-sm89-target-spec.md',
+          schema: 'workspace.resource/benchmark_spec',
+          sha256: 'bluezone-sm89',
+          content: [
+            '# Bluezone sm_89 Inference Roofline Target Specification',
+            '',
+            `- **Target Hardware**: ${activeProfile.hardwareLabel}`,
+            `- **Active Model**: ${activeProfile.modelLabel}`,
+            '- **Precision-Specific Theoretical Roofline Ceilings**:',
+            '  1. `Q4_K_M` Decode Ceiling: `981–1,132 tok/s` (`736 GB/s GDDR6X ÷ ~0.65–0.75 GB/tok`; GPU stock baseline `298.6 tok/s`)',
+            '  2. `Q2_K` Decode Ceiling: `1,636–1,840 tok/s` (`736 GB/s GDDR6X ÷ ~0.40–0.45 GB/tok`; Big-Jump winner `461.9–492.8 tok/s`)',
+            '  3. Client TTFT Lower Bound: `32.0 ms` (`sm_89` Tensor Core compute floor + launch overhead)',
+            '  4. Discrete VRAM Hard Guard: `<= 16,376 MiB` per RTX 4080 SUPER card (explicitly NOT host x86-64 184 GiB DDR5 RAM)',
+            '  5. Promotion Gates: Stage 1 + Parity (`100%` or bounded KL/perplexity), VRAM ≤ 16,376 MiB, TTFT regression ≤ 5%, Pareto frontier',
+            '',
+            '## Honesty & Verification Boundary',
+            '- Implied bandwidth (`tok/s × active_weight_GB`) is explicitly distinguished from true total DRAM traffic (which requires hardware counters).',
+            '- Pruned candidates and dropped combinations retain explicit `reason` and `tactic` provenance.',
+          ].join('\n'),
+        };
+      }
       return {
         kind,
         loopLabel: 'LOOP 1 · ROOFLINE TARGET SPECIFICATION',
@@ -1762,6 +2191,7 @@ export function buildCockpitArtifact(
           '- Even when a candidate fails a hard guard, sealed Lab evidence retains `report_valid: true` while recording `outcome: "failed"`.',
         ].join('\n'),
       };
+    }
     case 'intent_contract':
       return {
         kind,

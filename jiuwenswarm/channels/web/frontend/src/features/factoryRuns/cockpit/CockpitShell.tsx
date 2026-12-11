@@ -26,6 +26,7 @@ import {
   deriveCompletedStep,
   describeStepDetail,
   findMatchingLineage,
+  resolveActiveHardwareProfile,
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
@@ -285,6 +286,21 @@ export function CockpitShell({
   );
 
   const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
+  const resolvedHw = useMemo(() => resolveActiveHardwareProfile(snapshot), [snapshot]);
+  const peakSm89Decode = useMemo(() => {
+    const waves = snapshot?.cdr_waves?.waves ?? [];
+    const sm89 = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
+    return sm89.reduce<number | null>((best, w) => {
+      if (w.best_decode_tok_s === null) return best;
+      return best === null || w.best_decode_tok_s > best ? w.best_decode_tok_s : best;
+    }, null);
+  }, [snapshot?.cdr_waves?.waves]);
+  const benchmarkNavBadge =
+    resolvedHw.profile.id === 'bluezone-sm89' && peakSm89Decode !== null
+      ? `${peakSm89Decode.toFixed(1)} tok/s`
+      : latestDecodeDim?.measured
+        ? latestDecodeDim.raw_display
+        : 'Pending';
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
 
   const allLive =
@@ -309,7 +325,7 @@ export function CockpitShell({
       id: 'benchmark',
       label: 'Live Benchmarking',
       activeCls: 'active-benchmark',
-      badge: latestDecodeDim?.measured ? latestDecodeDim.raw_display : 'Pending',
+      badge: benchmarkNavBadge,
     },
     { id: 'factory', label: 'Software Factory', activeCls: 'active-factory' },
     { id: 'lab', label: 'Lab', activeCls: 'active-lab' },
@@ -866,6 +882,10 @@ export function CockpitShell({
                     }}
                     onOpenArtifact={handleOpenArtifact}
                     onOpenTrackB={() => navigate('track_b')}
+                    onOpenWaveIntake={() => {
+                      setFactorySub('intent');
+                      navigate('factory', 'intent');
+                    }}
                   />
                 )}
 
