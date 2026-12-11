@@ -202,7 +202,7 @@
 .ck-tb-stage-rail {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 
 @media (max-width: 1280px) {
@@ -212,53 +212,132 @@
 }
 
 .ck-tb-stage-step {
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  padding: 9px 10px;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 13px 13px 11px;
   background: #f8fafc;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .ck-tb-stage-step.is-completed {
-  border-color: #a7f3d0;
+  border-color: #6ee7b7;
   background: #ecfdf5;
 }
 
 .ck-tb-stage-step.is-running {
-  border-color: #93c5fd;
+  border-color: #3b82f6;
   background: #eff6ff;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.14);
 }
 
 .ck-tb-stage-step.is-queued_ssh {
-  border-color: #fde68a;
+  border-color: #fcd34d;
   background: #fffbeb;
 }
 
 .ck-tb-stage-step.is-failed {
-  border-color: #fecaca;
+  border-color: #fca5a5;
   background: #fef2f2;
 }
 
 .ck-tb-stage-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 10px;
+}
+
+.ck-tb-stage-icon-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.ck-tb-stage-icon-badge.is-completed {
+  background: #d1fae5;
+  border-color: #6ee7b7;
+}
+
+.ck-tb-stage-icon-badge.is-running {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+
+.ck-tb-stage-icon-badge.is-queued_ssh {
+  background: #fef3c7;
+  border-color: #fcd34d;
+}
+
+.ck-tb-stage-icon-badge.is-failed {
+  background: #fee2e2;
+  border-color: #fca5a5;
 }
 
 .ck-tb-stage-name {
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 12.4px;
+  font-weight: 800;
   color: #0f172a;
+  line-height: 1.25;
 }
 
 .ck-tb-stage-detail {
-  margin-top: 4px;
-  font-size: 10.5px;
+  margin-top: 8px;
+  font-size: 11px;
   color: #475569;
-  white-space: nowrap;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+  min-height: 30px;
+}
+
+.ck-tb-stage-progress-track {
+  margin-top: 9px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.ck-tb-stage-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #94a3b8;
+  transition: width 70ms linear;
+}
+
+.ck-tb-stage-progress-fill.is-running {
+  background: linear-gradient(90deg, #2563eb 0%, #38bdf8 100%);
+}
+
+.ck-tb-stage-progress-fill.is-completed {
+  background: #059669;
+}
+
+.ck-tb-stage-progress-fill.is-failed {
+  background: #dc2626;
+}
+
+.ck-tb-running-report-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-size: 12.5px;
 }
 
 .ck-tb-kpi-grid {

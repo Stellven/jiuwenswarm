@@ -2,10 +2,12 @@ import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  CircleDot,
   Clock,
   Cpu,
   Download,
   FileText,
+  Loader2,
   Play,
   RefreshCw,
   Server,
@@ -111,7 +113,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
       model_filename: modelFilename,
       use_cached_repo: useCachedRepo,
     });
-    onNotify(`Track B benchmark ready (${created.run_id})`);
+    onNotify(`Launched Track B run ${created.run_id}`);
   };
 
   const handleOpenTrackBArtifact = async (runId: string, filename: string) => {
@@ -407,31 +409,54 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                 </div>
 
                 <div className="ck-tb-stage-rail">
-                  {(run.stages ?? []).map((st) => (
-                    <div key={st.stage_id} className={`ck-tb-stage-step is-${st.status}`}>
-                      <div className="ck-tb-stage-head">
-                        <span className="ck-tb-stage-name">{st.stage_label}</span>
-                        {st.status === 'completed' && <CheckCircle2 size={13} color="#059669" />}
-                        {st.status === 'failed' && <XCircle size={13} color="#dc2626" />}
-                        {(st.status === 'running' || st.status === 'queued_ssh') && (
-                          <Clock size={13} color="#2563eb" />
+                  {(run.stages ?? []).map((st) => {
+                    const pct =
+                      typeof st.progress_pct === 'number'
+                        ? st.progress_pct
+                        : st.status === 'completed'
+                          ? 100
+                          : st.status === 'running'
+                            ? 55
+                            : 0;
+                    return (
+                      <div key={st.stage_id} className={`ck-tb-stage-step is-${st.status}`}>
+                        <div className="ck-tb-stage-head">
+                          <span className={`ck-tb-stage-icon-badge is-${st.status}`} aria-hidden>
+                            {st.status === 'completed' && <CheckCircle2 size={21} strokeWidth={2.3} color="#059669" />}
+                            {st.status === 'failed' && <XCircle size={21} strokeWidth={2.3} color="#dc2626" />}
+                            {st.status === 'running' && (
+                              <Loader2 size={21} strokeWidth={2.4} color="#2563eb" className="ck-spin" />
+                            )}
+                            {st.status === 'queued_ssh' && <Clock size={20} strokeWidth={2.2} color="#d97706" />}
+                            {st.status !== 'completed' &&
+                              st.status !== 'failed' &&
+                              st.status !== 'running' &&
+                              st.status !== 'queued_ssh' && <CircleDot size={19} strokeWidth={2} color="#94a3b8" />}
+                          </span>
+                          <span className="ck-tb-stage-name">{st.stage_label}</span>
+                        </div>
+                        <div className="ck-tb-stage-detail" title={st.detail}>
+                          {st.detail || st.status}
+                        </div>
+                        <div className="ck-tb-stage-progress-track">
+                          <div
+                            className={`ck-tb-stage-progress-fill is-${st.status}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        {st.artifact_filename && (
+                          <button
+                            type="button"
+                            className="ck-src-btn"
+                            style={{ marginTop: 8 }}
+                            onClick={() => void handleOpenTrackBArtifact(run.run_id, st.artifact_filename!)}
+                          >
+                            <FileText size={11} /> {st.artifact_filename}
+                          </button>
                         )}
                       </div>
-                      <div className="ck-tb-stage-detail" title={st.detail}>
-                        {st.detail || st.status}
-                      </div>
-                      {st.artifact_filename && (
-                        <button
-                          type="button"
-                          className="ck-src-btn"
-                          style={{ marginTop: 6 }}
-                          onClick={() => void handleOpenTrackBArtifact(run.run_id, st.artifact_filename!)}
-                        >
-                          <FileText size={10} /> {st.artifact_filename}
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </section>
 
@@ -466,7 +491,21 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                   </div>
                 )}
 
-                {/* Top 4 Executive Delta KPI Cards: Baseline -> Current (Ours) */}
+                {/* Top 4 Executive Delta KPI Cards: shown directly once report is ready (zero Pending/N/A flicker) */}
+                {!report && isTrackBRunActive(run.status) ? (
+                  <div className="ck-tb-running-report-banner" data-testid="track-b-running-stage-banner">
+                    <Loader2 size={18} className="ck-spin" color="#2563eb" aria-hidden />
+                    <div>
+                      <strong>
+                        Executing {run.stages.find((s) => s.status === 'running')?.stage_label ?? run.current_stage}
+                      </strong>
+                      <div style={{ fontSize: 11.2, color: '#475569', marginTop: 2 }}>
+                        {run.stages.find((s) => s.status === 'running')?.detail ||
+                          'Pipeline running across local synthesis and remote x86_64 verification…'}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
                 <div className="ck-tb-kpi-grid">
                   <div className="ck-tb-kpi-card is-win-card">
                     <div className="ck-tb-kpi-head">
@@ -558,6 +597,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     </span>
                   </div>
                 </div>
+                )}
 
                 {/* Auto-rendered Executive Baseline vs. Current Report directly from report.json */}
                 {report && (
