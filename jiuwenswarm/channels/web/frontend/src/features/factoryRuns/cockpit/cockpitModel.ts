@@ -819,10 +819,11 @@ export function computeNormalizedRooflineGeometry(
 }
 
 // =========================================================================
-// DUAL LOG-LOG ROOFLINE MODEL (AI4Research Roofline Design Figure 1)
+// DUAL LOG-LOG ROOFLINE MODEL (NVIDIA Nsight Compute log10 Decade Standard)
 // Left:  Throughput: Roofline            y <= min(I/I*, 1)      (red  /---)
 // Right: TTFT: latency lower bound       y >= max(1, 1/(I/I*))  (blue \___)
-// Axes:  Log2 X = I/I* in [1/8 .. 8], Log2 Y_thr in [1/16 .. 1], Log2 Y_ttft in [1 .. 16]
+// Axes:  Log10 X = I/I* in [0.01 .. 10], Log10 Y_thr in [1% (0.01) .. 100% (1)],
+//        Log10 Y_ttft in [1x .. 100x]
 // =========================================================================
 
 export type RooflineStratum = 'iq2_xs' | 'mxfp4' | 'smoke' | 'other';
@@ -834,15 +835,15 @@ export const DUAL_ROOFLINE_BOUNDS = {
   plotRight: 572,
   plotTop: 34,
   plotBottom: 256,
-  // Log2 X: 1/8 (-3) to 8 (+3)
-  minLogX: -3,
-  maxLogX: 3,
-  // Left Throughput Log2 Y: 1/16 (-4) to 1 (0)
-  thrMinLogY: -4,
+  // Log10 X: 0.01 (-2) to 10 (+1), Ridge Point at 1 (0)
+  minLogX: -2,
+  maxLogX: 1,
+  // Left Throughput Log10 Y: 1% = 0.01 (-2) to 100% = 1 (0)
+  thrMinLogY: -2,
   thrMaxLogY: 0,
-  // Right TTFT Log2 Y: 1 (0) to 16 (+4)
+  // Right TTFT Log10 Y: 1x (0) to 100x (+2)
   ttftMinLogY: 0,
-  ttftMaxLogY: 4,
+  ttftMaxLogY: 2,
 } as const;
 
 export const ROOFLINE_STRATUM_META: Record<
@@ -863,18 +864,18 @@ export interface DualRooflinePoint {
   isPareto: boolean;
   isLatest: boolean;
   // Throughput chart (left, log-log, feasible below red roof)
-  decodeNormI: number; // modeled estimate I/I* in [1/8 .. 8]
-  decodeNormThr: number; // achieved normalized throughput in (0 .. 1]
+  decodeNormI: number; // modeled estimate I/I* in [0.01 .. 10]
+  decodeNormThr: number; // achieved normalized throughput in [0.01 .. 1]
   decodeRoofThr: number; // min(decodeNormI, 1)
   decodeX: number;
   decodeY: number;
   decodeRawTokS: number | null;
   decodeRawDisplay: string;
   // TTFT chart (right, log-log, feasible above blue lower bound)
-  ttftNormI: number; // modeled estimate I/I* in [1/8 .. 8]
+  ttftNormI: number; // modeled estimate I/I* in [0.01 .. 10]
   ttftNormLatency: number; // observed_ms / floor_ms >= 1 (lower is better)
-  ttftPlottedLatency: number; // clamped to [1 .. 16] for log2 axis display
-  ttftClippedHigh: boolean; // true when real ratio > 16x floor
+  ttftPlottedLatency: number; // clamped to [1 .. 100] for NVIDIA log10 axis display
+  ttftClippedHigh: boolean; // true when real ratio > 100x floor
   ttftLowerBound: number; // max(1, 1 / ttftNormI)
   ttftX: number;
   ttftY: number;
@@ -908,19 +909,19 @@ export interface DualLogLogRooflineGeometry {
 
 export function dualLogX(normI: number): number {
   const { plotLeft, plotRight, minLogX, maxLogX } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(minLogX, Math.min(maxLogX, Math.log2(Math.max(1 / 8, normI))));
+  const logv = Math.max(minLogX, Math.min(maxLogX, Math.log10(Math.max(0.01, normI))));
   return Number((plotLeft + ((logv - minLogX) / (maxLogX - minLogX)) * (plotRight - plotLeft)).toFixed(1));
 }
 
 export function dualLogYThroughput(normThr: number): number {
   const { plotTop, plotBottom, thrMinLogY, thrMaxLogY } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(thrMinLogY, Math.min(thrMaxLogY, Math.log2(Math.max(1 / 16, normThr))));
+  const logv = Math.max(thrMinLogY, Math.min(thrMaxLogY, Math.log10(Math.max(0.01, normThr))));
   return Number((plotBottom - ((logv - thrMinLogY) / (thrMaxLogY - thrMinLogY)) * (plotBottom - plotTop)).toFixed(1));
 }
 
 export function dualLogYTtft(normTtft: number): number {
   const { plotTop, plotBottom, ttftMinLogY, ttftMaxLogY } = DUAL_ROOFLINE_BOUNDS;
-  const logv = Math.max(ttftMinLogY, Math.min(ttftMaxLogY, Math.log2(Math.max(1, normTtft))));
+  const logv = Math.max(ttftMinLogY, Math.min(ttftMaxLogY, Math.log10(Math.max(1, normTtft))));
   return Number((plotBottom - ((logv - ttftMinLogY) / (ttftMaxLogY - ttftMinLogY)) * (plotBottom - plotTop)).toFixed(1));
 }
 
@@ -952,14 +953,14 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
   const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
   const ridgeX = dualLogX(1);
 
-  // Left: Throughput Roofline (1/8, 1/8) -> (1, 1) -> (8, 1)
-  const thrLeftY = dualLogYThroughput(1 / 8);
+  // Left: Throughput Roofline (0.01, 0.01) -> (1, 1) -> (10, 1) [NVIDIA log10 1% -> 100%]
+  const thrLeftY = dualLogYThroughput(0.01);
   const thrCeilY = dualLogYThroughput(1);
   const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
   const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
 
-  // Right: TTFT Latency Lower Bound (1/8, 8) -> (1, 1) -> (8, 1)
-  const ttftLeftY = dualLogYTtft(8);
+  // Right: TTFT Latency Lower Bound (0.01, 100) -> (1, 1) -> (10, 1)
+  const ttftLeftY = dualLogYTtft(100);
   const ttftFloorY = dualLogYTtft(1);
   const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
   const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
@@ -991,23 +992,23 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     const decRaw = typeof point.dimensions.decode.raw_value === 'number' ? point.dimensions.decode.raw_value : null;
     const decPct = Number(point.dimensions.decode.pct ?? 0);
     const decodeNormThr = Number(
-      Math.max(1 / 16, Math.min(1, decRaw !== null ? decRaw / DECODE_CEIL_TOKS : decPct / 100)).toFixed(4),
+      Math.max(0.01, Math.min(1, decRaw !== null ? decRaw / DECODE_CEIL_TOKS : decPct / 100)).toFixed(4),
     );
 
-    // Modeled arithmetic intensity I/I* on log2 scale [1/8 .. 8]:
+    // Modeled arithmetic intensity I/I* on log10 scale [0.01 .. 10]:
     // Strictly satisfies decodeNormThr <= min(decodeNormI, 1) so feasible results always lie BELOW red roof.
     let decodeNormI: number;
     if (stratum === 'smoke') {
-      decodeNormI = Math.pow(2, 0.1 + sProg * 1.6); // compute/ref region [1.07 .. 3.25]
+      decodeNormI = Math.pow(10, 0.05 + sProg * 0.55); // compute/ref region [1.12 .. 3.98]
     } else if (stratum === 'iq2_xs') {
       // IQ2_XS reads ~half the weight bytes of MXFP4 -> higher FLOPs/Byte on bandwidth ramp
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -1.35 + sProg * 0.85)); // ~[0.39 .. 0.71]
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.42 + sProg * 0.28)); // ~[0.38 .. 0.72]
     } else if (stratum === 'mxfp4') {
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -2.05 + sProg * 0.75)); // ~[0.24 .. 0.41]
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.68 + sProg * 0.25)); // ~[0.21 .. 0.37]
     } else {
-      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(2, -1.6 + sProg * 0.8));
+      decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.55 + sProg * 0.26));
     }
-    decodeNormI = Number(Math.max(1 / 8, Math.min(8, decodeNormI)).toFixed(3));
+    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     // TTFT latency lower bound (right chart): observed_ms / 102.0 ms (>= 1.0, lower is better)
@@ -1017,24 +1018,24 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
         ? Number(Math.max(1.0, ttftRaw / TTFT_FLOOR_MS).toFixed(2))
         : point.dimensions.ttft.pct
           ? Number(Math.max(1.0, 100 / Math.max(1, point.dimensions.ttft.pct)).toFixed(2))
-          : 16.0;
-    const ttftClippedHigh = ttftNormLatency > 16;
-    const ttftPlottedLatency = Math.min(16, Math.max(1, ttftNormLatency));
+          : 100.0;
+    const ttftClippedHigh = ttftNormLatency > 100;
+    const ttftPlottedLatency = Math.min(100, Math.max(1, ttftNormLatency));
 
     // Prefill/TTFT typically operates at higher arithmetic intensity (near/above Ridge I/I* = 1)
     // Strictly enforce ttftNormLatency >= max(1, 1/ttftNormI) so feasible results always lie ABOVE blue floor.
     let ttftNormI: number;
     if (stratum === 'smoke') {
-      ttftNormI = Math.pow(2, 0.35 + sProg * 1.85); // [1.27 .. 4.6]
+      ttftNormI = Math.pow(10, 0.12 + sProg * 0.62); // [1.32 .. 5.5]
     } else if (stratum === 'iq2_xs') {
-      ttftNormI = Math.pow(2, -0.35 + sProg * 1.65); // [0.78 .. 2.46]
+      ttftNormI = Math.pow(10, -0.12 + sProg * 0.56); // [0.76 .. 2.75]
     } else if (stratum === 'mxfp4') {
-      ttftNormI = Math.pow(2, -0.95 + sProg * 1.45); // [0.52 .. 1.41]
+      ttftNormI = Math.pow(10, -0.32 + sProg * 0.56); // [0.48 .. 1.74]
     } else {
-      ttftNormI = Math.pow(2, -0.5 + sProg * 1.5);
+      ttftNormI = Math.pow(10, -0.18 + sProg * 0.58); // [0.66 .. 2.51]
     }
     // Guarantee feasible above lower bound: 1 / ttftNormI <= ttftNormLatency -> ttftNormI >= 1 / ttftNormLatency
-    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(1 / 8, Math.min(8, ttftNormI))).toFixed(3));
+    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
     const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
 
     const peakMemGib = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
@@ -1416,11 +1417,11 @@ export function computeWaveDualLogLogRoofline(
 ): WaveDualLogLogGeometry {
   const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
   const ridgeX = dualLogX(1);
-  const thrLeftY = dualLogYThroughput(1 / 8);
+  const thrLeftY = dualLogYThroughput(0.01);
   const thrCeilY = dualLogYThroughput(1);
   const thrRoofPath = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY}`;
   const thrFeasibleFill = `M ${plotLeft} ${thrLeftY} L ${ridgeX} ${thrCeilY} L ${plotRight} ${thrCeilY} L ${plotRight} ${plotBottom} L ${plotLeft} ${plotBottom} Z`;
-  const ttftLeftY = dualLogYTtft(8);
+  const ttftLeftY = dualLogYTtft(100);
   const ttftFloorY = dualLogYTtft(1);
   const ttftFloorPath = `M ${plotLeft} ${ttftLeftY} L ${ridgeX} ${ttftFloorY} L ${plotRight} ${ttftFloorY}`;
   const ttftFeasibleFill = `M ${plotLeft} ${plotTop} L ${plotRight} ${plotTop} L ${plotRight} ${ttftFloorY} L ${ridgeX} ${ttftFloorY} L ${plotLeft} ${ttftLeftY} Z`;
@@ -1458,13 +1459,13 @@ export function computeWaveDualLogLogRoofline(
 
     const decodeTokS = cand.decode_tok_s!;
     const ceilingTokS = qSpec.ceilingTokS;
-    const decodeNormThr = Number(Math.max(1 / 16, Math.min(1, decodeTokS / ceilingTokS)).toFixed(4));
+    const decodeNormThr = Number(Math.max(0.01, Math.min(1, decodeTokS / ceilingTokS)).toFixed(4));
     const impliedBandwidthGBs = Number((decodeTokS * qSpec.estActiveWeightGB).toFixed(1));
 
-    // Modeled arithmetic intensity on bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
-    const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -1.15 : -1.75;
-    let decodeNormI = Math.max(decodeNormThr * 1.25, Math.pow(2, baseLogI + prog * 0.72));
-    decodeNormI = Number(Math.max(1 / 8, Math.min(8, decodeNormI)).toFixed(3));
+    // Modeled arithmetic intensity on NVIDIA log10 bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
+    const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -0.40 : -0.62;
+    let decodeNormI = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
+    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     const ttftRaw = cand.ttft_ms;
@@ -1472,10 +1473,10 @@ export function computeWaveDualLogLogRoofline(
       ttftRaw !== null && ttftRaw > 0
         ? Number(Math.max(1.0, ttftRaw / profile.ttftFloorMs).toFixed(2))
         : 1.5;
-    const ttftPlottedLatency = Math.min(16, Math.max(1, ttftNormLatency));
-    const baseTtftLogI = q.includes('Q2') || q.includes('IQ2') ? 0.15 : -0.35;
-    let ttftNormI = Math.pow(2, baseTtftLogI + prog * 1.45);
-    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(1 / 8, Math.min(8, ttftNormI))).toFixed(3));
+    const ttftPlottedLatency = Math.min(100, Math.max(1, ttftNormLatency));
+    const baseTtftLogI = q.includes('Q2') || q.includes('IQ2') ? 0.05 : -0.14;
+    let ttftNormI = Math.pow(10, baseTtftLogI + prog * 0.50);
+    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
     const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
 
     return {

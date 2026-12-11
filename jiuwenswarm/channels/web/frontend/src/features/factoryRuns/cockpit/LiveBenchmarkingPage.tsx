@@ -63,30 +63,38 @@ type DualTooltipState =
       top: number;
     };
 
-const LOG_X_TICKS: Array<{ val: number; label: string }> = [
-  { val: 1 / 8, label: '1/8' },
-  { val: 1 / 4, label: '1/4' },
-  { val: 1 / 2, label: '1/2' },
-  { val: 1, label: '1' },
-  { val: 2, label: '2' },
-  { val: 4, label: '4' },
-  { val: 8, label: '8' },
+// NVIDIA Nsight Compute standard log10 decade ticks (1% = 0.01 -> 10% = 0.1 -> 100% = 1)
+const LOG_X_TICKS: Array<{ val: number; label: string; major?: boolean }> = [
+  { val: 0.01, label: '0.01', major: true },
+  { val: 0.02, label: '', major: false },
+  { val: 0.05, label: '', major: false },
+  { val: 0.1, label: '0.1', major: true },
+  { val: 0.2, label: '', major: false },
+  { val: 0.5, label: '', major: false },
+  { val: 1, label: '1', major: true },
+  { val: 2, label: '', major: false },
+  { val: 5, label: '', major: false },
+  { val: 10, label: '10', major: true },
 ];
 
-const LOG_Y_THR_TICKS: Array<{ val: number; label: string }> = [
-  { val: 1, label: '1' },
-  { val: 1 / 2, label: '1/2' },
-  { val: 1 / 4, label: '1/4' },
-  { val: 1 / 8, label: '1/8' },
-  { val: 1 / 16, label: '1/16' },
+const LOG_Y_THR_TICKS: Array<{ val: number; label: string; major?: boolean }> = [
+  { val: 1, label: '100%', major: true },
+  { val: 0.5, label: '50%', major: false },
+  { val: 0.2, label: '20%', major: false },
+  { val: 0.1, label: '10%', major: true },
+  { val: 0.05, label: '5%', major: false },
+  { val: 0.02, label: '2%', major: false },
+  { val: 0.01, label: '1%', major: true },
 ];
 
-const LOG_Y_TTFT_TICKS: Array<{ val: number; label: string }> = [
-  { val: 16, label: '16' },
-  { val: 8, label: '8' },
-  { val: 4, label: '4' },
-  { val: 2, label: '2' },
-  { val: 1, label: '1' },
+const LOG_Y_TTFT_TICKS: Array<{ val: number; label: string; major?: boolean }> = [
+  { val: 100, label: '100×', major: true },
+  { val: 50, label: '50×', major: false },
+  { val: 20, label: '20×', major: false },
+  { val: 10, label: '10×', major: true },
+  { val: 5, label: '5×', major: false },
+  { val: 2, label: '2×', major: false },
+  { val: 1, label: '1×', major: true },
 ];
 
 const CORE_DERIVE_DIMS: Array<'decode' | 'ttft'> = ['decode', 'ttft'];
@@ -976,11 +984,28 @@ export function LiveBenchmarkingPage({
               {LOG_Y_THR_TICKS.map((t) => {
                 const y = dualLogYThroughput(t.val);
                 return (
-                  <g key={`ty-${t.label}`}>
-                    <line x1={plotLeft} y1={y} x2={plotRight} y2={y} stroke={t.val === 1 / 16 ? '#94a3b8' : '#e2e8f0'} strokeWidth={t.val === 1 / 16 ? 1.4 : 1} />
-                    <text x={plotLeft - 8} y={y + 3.5} textAnchor="end" fill="#475569" fontSize="10" fontWeight="650" fontFamily="SF Mono,Menlo,monospace">
-                      {t.label}
-                    </text>
+                  <g key={`ty-${t.val}`}>
+                    <line
+                      x1={plotLeft}
+                      y1={y}
+                      x2={plotRight}
+                      y2={y}
+                      stroke={t.val === 0.01 ? '#94a3b8' : t.major ? '#cbd5e1' : '#f1f5f9'}
+                      strokeWidth={t.val === 0.01 ? 1.4 : t.major ? 1.1 : 0.9}
+                    />
+                    {t.label && (
+                      <text
+                        x={plotLeft - 8}
+                        y={y + 3.5}
+                        textAnchor="end"
+                        fill={t.major ? '#334155' : '#94a3b8'}
+                        fontSize={t.major ? '10' : '8.8'}
+                        fontWeight={t.major ? 750 : 600}
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {t.label}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -989,42 +1014,52 @@ export function LiveBenchmarkingPage({
                 const x = dualLogX(t.val);
                 const isRidge = t.val === 1;
                 return (
-                  <g key={`tx-${t.label}`}>
+                  <g key={`tx-${t.val}`}>
                     <line
                       x1={x}
                       y1={plotTop}
                       x2={x}
                       y2={plotBottom}
-                      stroke={t.val === 1 / 8 ? '#94a3b8' : isRidge ? '#cbd5e1' : '#e2e8f0'}
-                      strokeWidth={t.val === 1 / 8 ? 1.4 : isRidge ? 1.4 : 1}
+                      stroke={t.val === 0.01 ? '#94a3b8' : isRidge ? '#cbd5e1' : t.major ? '#e2e8f0' : '#f1f5f9'}
+                      strokeWidth={t.val === 0.01 ? 1.4 : isRidge ? 1.4 : t.major ? 1 : 0.8}
                       strokeDasharray={isRidge ? '4,4' : undefined}
                     />
-                    <text x={x} y={plotBottom + 16} textAnchor="middle" fill={isRidge ? '#0f172a' : '#475569'} fontSize="10" fontWeight={isRidge ? 800 : 650} fontFamily="SF Mono,Menlo,monospace">
-                      {t.label}
-                    </text>
+                    {t.label && (
+                      <text
+                        x={x}
+                        y={plotBottom + 16}
+                        textAnchor="middle"
+                        fill={isRidge ? '#0f172a' : '#475569'}
+                        fontSize="10"
+                        fontWeight={isRidge ? 800 : 700}
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {t.label}
+                      </text>
+                    )}
                   </g>
                 );
               })}
 
               <text x={(plotLeft + plotRight) / 2} y={plotBottom + 38} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750">
-                Normalized arithmetic intensity, I / I* (log₂, modeled est.)
+                Normalized arithmetic intensity, I / I* (log₁₀, modeled est.)
               </text>
-              <text x="18" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}>
-                Normalized throughput (log₂)
+              <text x="16" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 16 ${(plotTop + plotBottom) / 2})`}>
+                Normalized throughput (log₁₀ · % ceiling)
               </text>
 
               <path d={dualGeom.thrRoofPath} fill="none" stroke="#b91c1c" strokeWidth="3" strokeLinejoin="round" data-testid="throughput-roofline-envelope" />
 
-              <text x={dualLogX(0.24)} y={dualLogYThroughput(0.46)} fill="#991b1b" fontSize="9.8" fontWeight="750">
+              <text x={dualLogX(0.032)} y={dualLogYThroughput(0.16)} fill="#991b1b" fontSize="9.8" fontWeight="750">
                 Bandwidth-limited
               </text>
-              <text x={dualLogX(2.6)} y={plotTop - 10} textAnchor="middle" fill="#991b1b" fontSize="10" fontWeight="800">
-                Compute ceiling
+              <text x={dualLogX(3.2)} y={plotTop - 10} textAnchor="middle" fill="#991b1b" fontSize="10" fontWeight="800">
+                Compute ceiling (100%)
               </text>
-              <text x={dualLogX(2.6)} y={dualLogYThroughput(0.24)} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
+              <text x={dualLogX(3.2)} y={dualLogYThroughput(0.11)} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
                 Feasible results
               </text>
-              <text x={dualLogX(2.6)} y={dualLogYThroughput(0.24) + 13} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
+              <text x={dualLogX(3.2)} y={dualLogYThroughput(0.11) + 13} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
                 lie below the curve
               </text>
 
@@ -1197,11 +1232,28 @@ export function LiveBenchmarkingPage({
               {LOG_Y_TTFT_TICKS.map((t) => {
                 const y = dualLogYTtft(t.val);
                 return (
-                  <g key={`ly-${t.label}`}>
-                    <line x1={plotLeft} y1={y} x2={plotRight} y2={y} stroke={t.val === 1 ? '#94a3b8' : '#e2e8f0'} strokeWidth={t.val === 1 ? 1.4 : 1} />
-                    <text x={plotLeft - 8} y={y + 3.5} textAnchor="end" fill="#475569" fontSize="10" fontWeight="650" fontFamily="SF Mono,Menlo,monospace">
-                      {t.label}
-                    </text>
+                  <g key={`ly-${t.val}`}>
+                    <line
+                      x1={plotLeft}
+                      y1={y}
+                      x2={plotRight}
+                      y2={y}
+                      stroke={t.val === 1 ? '#94a3b8' : t.major ? '#cbd5e1' : '#f1f5f9'}
+                      strokeWidth={t.val === 1 ? 1.4 : t.major ? 1.1 : 0.9}
+                    />
+                    {t.label && (
+                      <text
+                        x={plotLeft - 8}
+                        y={y + 3.5}
+                        textAnchor="end"
+                        fill={t.major ? '#334155' : '#94a3b8'}
+                        fontSize={t.major ? '10' : '8.8'}
+                        fontWeight={t.major ? 750 : 600}
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {t.label}
+                      </text>
+                    )}
                   </g>
                 );
               })}
@@ -1210,42 +1262,52 @@ export function LiveBenchmarkingPage({
                 const x = dualLogX(t.val);
                 const isRidge = t.val === 1;
                 return (
-                  <g key={`lx-${t.label}`}>
+                  <g key={`lx-${t.val}`}>
                     <line
                       x1={x}
                       y1={plotTop}
                       x2={x}
                       y2={plotBottom}
-                      stroke={t.val === 1 / 8 ? '#94a3b8' : isRidge ? '#cbd5e1' : '#e2e8f0'}
-                      strokeWidth={t.val === 1 / 8 ? 1.4 : isRidge ? 1.4 : 1}
+                      stroke={t.val === 0.01 ? '#94a3b8' : isRidge ? '#cbd5e1' : t.major ? '#e2e8f0' : '#f1f5f9'}
+                      strokeWidth={t.val === 0.01 ? 1.4 : isRidge ? 1.4 : t.major ? 1 : 0.8}
                       strokeDasharray={isRidge ? '4,4' : undefined}
                     />
-                    <text x={x} y={plotBottom + 16} textAnchor="middle" fill={isRidge ? '#0f172a' : '#475569'} fontSize="10" fontWeight={isRidge ? 800 : 650} fontFamily="SF Mono,Menlo,monospace">
-                      {t.label}
-                    </text>
+                    {t.label && (
+                      <text
+                        x={x}
+                        y={plotBottom + 16}
+                        textAnchor="middle"
+                        fill={isRidge ? '#0f172a' : '#475569'}
+                        fontSize="10"
+                        fontWeight={isRidge ? 800 : 700}
+                        fontFamily="SF Mono,Menlo,monospace"
+                      >
+                        {t.label}
+                      </text>
+                    )}
                   </g>
                 );
               })}
 
               <text x={(plotLeft + plotRight) / 2} y={plotBottom + 38} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750">
-                Normalized arithmetic intensity, I / I* (log₂, modeled est.)
+                Normalized arithmetic intensity, I / I* (log₁₀, modeled est.)
               </text>
-              <text x="18" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}>
-                Normalized TTFT (log₂ · ×floor)
+              <text x="16" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 16 ${(plotTop + plotBottom) / 2})`}>
+                Normalized TTFT (log₁₀ · ×floor)
               </text>
 
               <path d={dualGeom.ttftFloorPath} fill="none" stroke="#1d4ed8" strokeWidth="3" strokeLinejoin="round" data-testid="ttft-lower-bound-envelope" />
 
-              <text x={dualLogX(0.32)} y={plotTop + 14} fill="#1e40af" fontSize="9.8" fontWeight="750">
+              <text x={dualLogX(0.08)} y={plotTop + 16} fill="#1e40af" fontSize="9.8" fontWeight="750">
                 Memory-transfer bound
               </text>
-              <text x={dualLogX(2.8)} y={plotBottom - 7} textAnchor="middle" fill="#1e40af" fontSize="10" fontWeight="800">
+              <text x={dualLogX(3.2)} y={plotBottom - 7} textAnchor="middle" fill="#1e40af" fontSize="10" fontWeight="800">
                 Compute-time floor (1× = {activeProfile.ttftFloorMs} ms)
               </text>
-              <text x={dualLogX(2.8)} y={dualLogYTtft(4.8)} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
+              <text x={dualLogX(3.2)} y={dualLogYTtft(14)} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
                 Feasible results
               </text>
-              <text x={dualLogX(2.8)} y={dualLogYTtft(4.8) + 13} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
+              <text x={dualLogX(3.2)} y={dualLogYTtft(14) + 13} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
                 lie above the curve
               </text>
 
