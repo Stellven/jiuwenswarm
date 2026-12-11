@@ -1,0 +1,459 @@
+import { useMemo, useState } from 'react';
+import type { CdrWaveSummary, CdrWavesPayload } from './cockpitApi';
+import type { HardwareModelProfileSpec } from './cockpitModel';
+
+interface CdrWaveCarryoverPanelProps {
+  cdrWaves?: CdrWavesPayload | null;
+  activeProfile: HardwareModelProfileSpec;
+  onJumpToIntake?: (parentWinner: string) => void;
+}
+
+export function CdrWaveCarryoverPanel({
+  cdrWaves,
+  activeProfile,
+  onJumpToIntake,
+}: CdrWaveCarryoverPanelProps) {
+  const waves = useMemo(() => cdrWaves?.waves ?? [], [cdrWaves?.waves]);
+  const progression = useMemo(() => cdrWaves?.carryover_progression ?? [], [cdrWaves?.carryover_progression]);
+  const [selectedWaveId, setSelectedWaveId] = useState<string | null>(null);
+  const [showPruned, setShowPruned] = useState<boolean>(true);
+
+  const activeWave: CdrWaveSummary | null = useMemo(() => {
+    if (waves.length === 0) return null;
+    if (selectedWaveId) {
+      const hit = waves.find((w) => w.wave_id === selectedWaveId);
+      if (hit) return hit;
+    }
+    return waves[waves.length - 1];
+  }, [selectedWaveId, waves]);
+
+  // Build wave-over-wave peak progression starting from 1.000x GPU stock baseline
+  const progPoints = useMemo(() => {
+    if (progression.length === 0) return [];
+    const baselineTok = progression[0]?.stock_baseline_decode ?? 298.6;
+    const pts: Array<{
+      id: string;
+      label: string;
+      shape: string;
+      parent: string | null;
+      speedupX: number;
+      decodeTokS: number;
+      quant: string;
+      isBaseline: boolean;
+      waveId?: string;
+    }> = [
+      {
+        id: 'gpu-stock',
+        label: 'GPU Stock',
+        shape: '1×1×1',
+        parent: null,
+        speedupX: 1.0,
+        decodeTokS: baselineTok,
+        quant: 'Q4_K_M',
+        isBaseline: true,
+      },
+    ];
+    for (const step of progression) {
+      const x =
+        step.best_speedup_x ??
+        (baselineTok > 0 ? Number((step.best_decode_tok_s / baselineTok).toFixed(3)) : 1.0);
+      pts.push({
+        id: step.wave_id,
+        label: step.label,
+        shape: step.dimension_shape,
+        parent: step.parent_winner,
+        speedupX: x,
+        decodeTokS: step.best_decode_tok_s,
+        quant: step.best_quant,
+        isBaseline: false,
+        waveId: step.wave_id,
+      });
+    }
+    return pts;
+  }, [progression]);
+
+  const maxSpeedupX = useMemo(() => {
+    const waveMax = progPoints.reduce((m, p) => Math.max(m, p.speedupX), 1.5);
+    const candMax = (activeWave?.candidates ?? []).reduce(
+      (m, c) => Math.max(m, c.speedup_x ?? 1.0, c.ci95 ? c.ci95[1] : 1.0),
+      waveMax,
+    );
+    return Math.max(1.75, Math.ceil((candMax + 0.1) * 10) / 10);
+  }, [activeWave, progPoints]);
+
+  if (waves.length === 0) {
+    return (
+      <div className="ck-card" style={{ borderLeft: '4px solid #2563eb' }} data-testid="cdr-wave-carryover-panel">
+        <div className="ck-card-title">
+          <span>C × D × R Combinatorial Waves &amp; X-Factor Speedup Carryover</span>
+          <span className="ck-pill ck-pill-muted ck-mono">0 waves scanned from --extra-stores</span>
+        </div>
+        <div style={{ fontSize: 11.5, color: '#64748b' }}>
+          No <code>wave-handoff.json</code> or <code>*-leaderboard.json</code> wave artifacts found in configured{' '}
+          <code>--extra-stores</code> yet. Once a combinatorial wave lands in <code>studio-runs/</code>, wave-over-wave{' '}
+          <strong>X-factor speedup</strong>, 95% CI bars, Stage 1 / parity gates, and pruned trait lessons appear here automatically.
+        </div>
+      </div>
+    );
+  }
+
+  // Progression SVG coordinates
+  const svgW = 1180;
+  const svgH = 215;
+  const pLeft = 72;
+  const pRight = 1130;
+  const pTop = 28;
+  const pBottom = 166;
+  const yMin = 0.9;
+  const yMax = maxSpeedupX;
+  const xAt = (idx: number, total: number) =>
+    total <= 1 ? (pLeft + pRight) / 2 : Number((pLeft + (idx / (total - 1)) * (pRight - pLeft)).toFixed(1));
+  const yAt = (val: number) => {
+    const clamped = Math.max(yMin, Math.min(yMax, val));
+    return Number((pBottom - ((clamped - yMin) / (yMax - yMin)) * (pBottom - pTop)).toFixed(1));
+  };
+
+  const latestPeak = progPoints[progPoints.length - 1];
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cdr-wave-carryover-panel">
+      {/* 1. Wave-Over-Wave X-Factor Carryover Progression Chart */}
+      <div className="ck-card" style={{ borderLeft: '4px solid #2563eb', padding: '14px 16px' }}>
+        <div className="ck-card-title" style={{ marginBottom: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span>C × D × R Wave-over-Wave Peak Carryover (X-Factor Speedup vs GPU Stock)</span>
+            <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
+              {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]}
+            </span>
+            {latestPeak && !latestPeak.isBaseline && (
+              <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
+                Peak: {latestPeak.speedupX.toFixed(3)}× ({latestPeak.decodeTokS.toFixed(1)} tok/s · {latestPeak.quant})
+              </span>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            {waves.map((w) => (
+              <button
+                key={w.wave_id}
+                type="button"
+                className={`ck-sub-btn ${activeWave?.wave_id === w.wave_id ? 'on-l1' : ''}`}
+                style={{ fontSize: 10.5, padding: '3px 9px' }}
+                onClick={() => setSelectedWaveId(w.wave_id)}
+                data-testid={`wave-select-${w.wave_id}`}
+              >
+                {w.label} {w.best_speedup_x ? `(${w.best_speedup_x.toFixed(2)}×)` : ''}
+              </button>
+            ))}
+            {onJumpToIntake && activeWave?.best_candidate_id && (
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                style={{ padding: '4px 10px', fontSize: 10.8 }}
+                onClick={() => onJumpToIntake(activeWave.best_candidate_id!)}
+              >
+                Carry Winner to Next Wave →
+              </button>
+            )}
+          </div>
+        </div>
+
+        <svg viewBox={`0 0 ${svgW} ${svgH}`} width="100%" style={{ maxHeight: 235 }} xmlns="http://www.w3.org/2000/svg" data-testid="wave-carryover-svg">
+          <defs>
+            <linearGradient id="ck-x-area" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#2563eb" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="#2563eb" stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
+          {/* Horizontal Grid Lines (1.0x, 1.25x, 1.5x, 1.75x...) */}
+          {[1.0, 1.25, 1.5, 1.75, 2.0].filter((v) => v <= yMax + 0.01).map((tick) => {
+            const y = yAt(tick);
+            const isBase = tick === 1.0;
+            return (
+              <g key={`x-y-${tick}`}>
+                <line
+                  x1={pLeft}
+                  y1={y}
+                  x2={pRight}
+                  y2={y}
+                  stroke={isBase ? '#94a3b8' : '#e2e8f0'}
+                  strokeWidth={isBase ? 1.5 : 1}
+                  strokeDasharray={isBase ? '6,4' : '3,4'}
+                />
+                <text
+                  x={pLeft - 10}
+                  y={y + 4}
+                  textAnchor="end"
+                  fill={isBase ? '#334155' : '#64748b'}
+                  fontSize="10"
+                  fontWeight={isBase ? 800 : 650}
+                  fontFamily="SF Mono,Menlo,monospace"
+                >
+                  {tick.toFixed(2)}×
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Area fill under carryover climb */}
+          {progPoints.length >= 2 && (
+            <path
+              d={`M ${progPoints.map((pt, i) => `${xAt(i, progPoints.length)} ${yAt(pt.speedupX)}`).join(' L ')} L ${xAt(progPoints.length - 1, progPoints.length)} ${pBottom} L ${xAt(0, progPoints.length)} ${pBottom} Z`}
+              fill="url(#ck-x-area)"
+            />
+          )}
+
+          {/* Carryover Climb Polyline */}
+          {progPoints.length >= 2 && (
+            <path
+              d={`M ${progPoints.map((pt, i) => `${xAt(i, progPoints.length)} ${yAt(pt.speedupX)}`).join(' L ')}`}
+              fill="none"
+              stroke="#2563eb"
+              strokeWidth="3.2"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Nodes */}
+          {progPoints.map((pt, i) => {
+            const cx = xAt(i, progPoints.length);
+            const cy = yAt(pt.speedupX);
+            const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
+            const isPeak = i === progPoints.length - 1 && !pt.isBaseline;
+            const col = pt.isBaseline ? '#64748b' : isPeak ? '#059669' : '#2563eb';
+            return (
+              <g
+                key={pt.id}
+                style={{ cursor: pt.waveId ? 'pointer' : 'default' }}
+                onClick={() => pt.waveId && setSelectedWaveId(pt.waveId)}
+              >
+                {isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
+                <circle cx={cx} cy={cy} r={isPeak || isSelected ? 7 : 5.5} fill={col} stroke="#ffffff" strokeWidth="2.2" />
+                <text
+                  x={cx}
+                  y={cy - 12}
+                  textAnchor="middle"
+                  fill={col}
+                  fontSize="10.8"
+                  fontWeight="800"
+                  fontFamily="SF Mono,Menlo,monospace"
+                >
+                  {pt.speedupX.toFixed(3)}× ({pt.decodeTokS.toFixed(1)} tok/s)
+                </text>
+                <text x={cx} y={pBottom + 18} textAnchor="middle" fill="#0f172a" fontSize="10" fontWeight={isSelected ? 800 : 700}>
+                  {pt.label.length > 26 ? `${pt.label.slice(0, 24)}…` : pt.label}
+                </text>
+                <text x={cx} y={pBottom + 32} textAnchor="middle" fill="#64748b" fontSize="9.2" fontFamily="SF Mono,Menlo,monospace">
+                  {pt.shape} · {pt.quant}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      {/* 2. Selected Wave Candidate X-Factor Speedup + 95% CI + Stage 1/Parity + Pruned Decisions */}
+      {activeWave && (
+        <div className="ck-card" data-testid="wave-candidates-leaderboard">
+          <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>
+                Wave Detail: <strong>{activeWave.label}</strong>
+              </span>
+              <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.6 }}>
+                Shape: {activeWave.dimension_shape}
+              </span>
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
+                Target: {activeWave.target_profile} · {activeWave.model}
+              </span>
+              {activeWave.parent_winner && (
+                <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.6 }}>
+                  Parent Carryover: {activeWave.parent_winner}
+                </span>
+              )}
+              {activeWave.tlc_passed !== null && (
+                <span className={`ck-pill ${activeWave.tlc_passed ? 'ck-pill-l2' : 'ck-pill-danger'}`} style={{ fontSize: 9.5 }}>
+                  TLC: {activeWave.tlc_passed ? 'PASS ✓' : 'FAIL ✗'}
+                </span>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <span className="ck-pill ck-pill-muted ck-mono">
+                {activeWave.evaluated_count}/{activeWave.total_candidates} evaluated · {activeWave.pruned_count} pruned
+              </span>
+              {activeWave.pruned_decisions.length > 0 && (
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-ghost"
+                  style={{ padding: '3px 9px', fontSize: 10.5 }}
+                  onClick={() => setShowPruned((v) => !v)}
+                >
+                  {showPruned ? 'Hide Pruned Reasons' : `Show Pruned (${activeWave.pruned_decisions.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table className="ck-table">
+              <thead>
+                <tr>
+                  <th>Candidate</th>
+                  <th>C / D / R Stack</th>
+                  <th>Fresh Decode</th>
+                  <th>X-Factor Speedup &amp; 95% CI</th>
+                  <th>TTFT</th>
+                  <th>Peak VRAM ({activeProfile.memoryCapValue.toLocaleString()} {activeProfile.memoryCapUnit})</th>
+                  <th>Stage 1 &amp; Parity</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeWave.candidates.map((c) => {
+                  const xVal = c.speedup_x ?? 1.0;
+                  const barPct = Math.min(100, Math.max(4, (xVal / maxSpeedupX) * 100));
+                  const basePct = Math.min(100, (1.0 / maxSpeedupX) * 100);
+                  const ciLeft = c.ci95 ? Math.min(100, Math.max(0, (c.ci95[0] / maxSpeedupX) * 100)) : null;
+                  const ciRight = c.ci95 ? Math.min(100, Math.max(0, (c.ci95[1] / maxSpeedupX) * 100)) : null;
+                  const vramOver =
+                    activeProfile.memoryKind === 'discrete_vram' &&
+                    c.vram_peak_mib !== null &&
+                    c.vram_peak_mib > activeProfile.memoryCapValue;
+                  return (
+                    <tr
+                      key={c.id}
+                      className={c.is_pareto ? 'winner-row' : !c.eligible ? 'blocked-row' : ''}
+                    >
+                      <td>
+                        <strong className="ck-mono" style={{ fontSize: 11 }}>{c.id}</strong>{' '}
+                        {c.control && (
+                          <span className="ck-pill ck-pill-muted" style={{ fontSize: 9, padding: '1px 5px' }}>
+                            Control
+                          </span>
+                        )}
+                        {c.is_pareto && (
+                          <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '1px 5px', marginLeft: 3 }}>
+                            ★ Pareto
+                          </span>
+                        )}
+                      </td>
+                      <td className="ck-mono" style={{ fontSize: 10.2, color: '#475569' }}>
+                        <span style={{ color: '#1d4ed8' }}>C:</span> {c.stack.C} ·{' '}
+                        <span style={{ color: '#059669' }}>D:</span> {c.stack.D} ·{' '}
+                        <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
+                      </td>
+                      <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
+                        {c.decode_tok_s !== null ? `${c.decode_tok_s.toFixed(1)} tok/s` : 'Planned'}
+                      </td>
+                      <td style={{ minWidth: 210 }}>
+                        {c.speedup_x !== null ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            <div style={{ position: 'relative', height: 10, background: '#f1f5f9', borderRadius: 5 }}>
+                              <div
+                                style={{
+                                  position: 'absolute',
+                                  left: `${basePct}%`,
+                                  top: -2,
+                                  bottom: -2,
+                                  width: 1.5,
+                                  background: '#64748b',
+                                }}
+                                title="1.000× stock baseline"
+                              />
+                              <div
+                                style={{
+                                  width: `${barPct}%`,
+                                  height: '100%',
+                                  borderRadius: 5,
+                                  background: !c.eligible ? '#dc2626' : xVal >= 1.05 ? '#059669' : '#2563eb',
+                                }}
+                              />
+                              {ciLeft !== null && ciRight !== null && (
+                                <div
+                                  style={{
+                                    position: 'absolute',
+                                    left: `${ciLeft}%`,
+                                    width: `${Math.max(1.5, ciRight - ciLeft)}%`,
+                                    top: 3.5,
+                                    height: 3,
+                                    background: '#0f172a',
+                                    borderRadius: 2,
+                                  }}
+                                  title={`95% CI [${c.ci95![0].toFixed(3)}, ${c.ci95![1].toFixed(3)}]×`}
+                                />
+                              )}
+                            </div>
+                            <span className="ck-mono" style={{ fontSize: 10, color: '#334155' }}>
+                              <strong>{c.speedup_x.toFixed(3)}×</strong>
+                              {c.ci95 ? ` [${c.ci95[0].toFixed(3)}, ${c.ci95[1].toFixed(3)}]×` : ''}{' '}
+                              {c.comparison_baseline ? `vs ${c.comparison_baseline}` : ''}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="ck-mono" style={{ color: '#94a3b8' }}>—</span>
+                        )}
+                      </td>
+                      <td className="ck-mono" style={{ color: '#1e40af' }}>
+                        {c.ttft_ms !== null ? `${c.ttft_ms.toFixed(1)} ms` : '—'}
+                      </td>
+                      <td className="ck-mono" style={{ color: vramOver ? '#dc2626' : '#0f172a', fontWeight: vramOver ? 800 : 500 }}>
+                        {c.vram_peak_mib !== null ? `${c.vram_peak_mib.toLocaleString()} MiB` : '—'}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          <span
+                            className={`ck-pill ${
+                              c.stage1 === true ? 'ck-pill-l2' : c.stage1 === false ? 'ck-pill-danger' : 'ck-pill-muted'
+                            }`}
+                            style={{ fontSize: 9.2 }}
+                          >
+                            S1: {c.stage1 === true ? 'PASS' : c.stage1 === false ? 'FAIL' : 'N/A'}
+                          </span>
+                          <span
+                            className={`ck-pill ${
+                              c.parity === true ? 'ck-pill-l2' : c.parity === false ? 'ck-pill-danger' : 'ck-pill-muted'
+                            }`}
+                            style={{ fontSize: 9.2 }}
+                          >
+                            Parity: {c.parity === true ? 'PASS' : c.parity === false ? 'FAIL' : 'N/A'}
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pruned Candidates & Negative-Lesson Drop Reasons */}
+          {showPruned && activeWave.pruned_decisions.length > 0 && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: '#fffbeb',
+                border: '1px solid #fde68a',
+              }}
+              data-testid="wave-pruned-decisions"
+            >
+              <div style={{ fontSize: 11.2, fontWeight: 800, color: '#92400e', marginBottom: 6 }}>
+                Pruned Combinations &amp; Tactics Ledger Decisions ({activeWave.pruned_decisions.length})
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {activeWave.pruned_decisions.slice(0, 12).map((d, i) => (
+                  <div key={`${d.candidate_id}-${i}`} style={{ fontSize: 10.6, color: '#451a03' }}>
+                    <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '0 5px', marginRight: 6 }}>
+                      {d.kind}
+                    </span>
+                    <strong className="ck-mono">{d.candidate_id}</strong>: {d.reason}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

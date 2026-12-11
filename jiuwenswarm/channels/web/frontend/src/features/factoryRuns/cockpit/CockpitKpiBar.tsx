@@ -1,5 +1,9 @@
 import type { CockpitSnapshot } from './cockpitApi';
-import { capabilityBadgeMeta, type CockpitLoopTab } from './cockpitModel';
+import {
+  capabilityBadgeMeta,
+  resolveActiveHardwareProfile,
+  type CockpitLoopTab,
+} from './cockpitModel';
 
 interface CockpitKpiBarProps {
   snapshot: CockpitSnapshot | null;
@@ -22,6 +26,39 @@ export function CockpitKpiBar({
   const sealedTotal = snapshot?.kpi.factory.sealed_release_count ?? 0;
   const validTotal = snapshot?.kpi.ie_per_hour.total.valid_count ?? 0;
 
+  const resolvedHw = resolveActiveHardwareProfile(snapshot);
+  const activeProfile = resolvedHw.profile;
+  const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
+
+  const waves = snapshot?.cdr_waves?.waves ?? [];
+  const latestWave = waves.length > 0 ? waves[waves.length - 1] : null;
+  const bestWaveCandidate = (() => {
+    let best: {
+      decode: number;
+      ttft: number | null;
+      speedupX: number | null;
+      vramMib: number | null;
+      quant: string;
+      waveLabel: string;
+    } | null = null;
+    for (const w of waves) {
+      for (const c of w.candidates) {
+        if (typeof c.decode_tok_s !== 'number' || c.decode_tok_s <= 0) continue;
+        if (!best || c.decode_tok_s > best.decode) {
+          best = {
+            decode: c.decode_tok_s,
+            ttft: typeof c.ttft_ms === 'number' ? c.ttft_ms : null,
+            speedupX: typeof c.speedup_x === 'number' ? c.speedup_x : null,
+            vramMib: typeof c.vram_peak_mib === 'number' ? c.vram_peak_mib : null,
+            quant: c.quant || 'Q4_K_M',
+            waveLabel: w.label || w.wave_id,
+          };
+        }
+      }
+    }
+    return best;
+  })();
+
   const scorecard = snapshot?.live_benchmark.latest_scorecard;
   const decodeDim = scorecard?.dimensions.decode;
   const ttftDim = scorecard?.dimensions.ttft;
@@ -33,7 +70,14 @@ export function CockpitKpiBar({
   const measuredPoints = (snapshot?.live_benchmark.series ?? []).filter((p) => p.measured);
   const latestMeasured = measuredPoints.length > 0 ? measuredPoints[measuredPoints.length - 1] : null;
   const memDim = latestMeasured?.dimensions.mem;
-  const latestGuardBlocked = Boolean(latestMeasured && (!latestMeasured.guard_passed || memDim?.guard_failed));
+  const waveVramExceeded =
+    isBluezoneSm89 &&
+    bestWaveCandidate?.vramMib !== null &&
+    bestWaveCandidate !== null &&
+    bestWaveCandidate.vramMib > activeProfile.memoryCapValue;
+  const latestGuardBlocked = isBluezoneSm89
+    ? Boolean(waveVramExceeded)
+    : Boolean(latestMeasured && (!latestMeasured.guard_passed || memDim?.guard_failed));
   const blockedCount = measuredPoints.filter((p) => !p.guard_passed).length;
 
   const rsiKpi = snapshot?.kpi.rsi;
@@ -66,7 +110,7 @@ export function CockpitKpiBar({
         </div>
       </button>
 
-      {/* 2. Primary Decode & TTFT Roofline (No Single Composite Score) */}
+      {/* 2. Primary Decode & TTFT Roofline (Data-Driven Active Hardware & Model Profile) */}
       <button
         type="button"
         className="ck-kpi-card is-clickable"
@@ -75,27 +119,48 @@ export function CockpitKpiBar({
         data-testid="kpi-card-roofline"
       >
         <div className="ck-kpi-top">
-          <span>ROOFLINE · DECODE &amp; TTFT</span>
+          <span>ROOFLINE · {activeProfile.shortName}</span>
           <span className="ck-pill ck-pill-bench" style={{ padding: '1px 7px', fontSize: 9.5 }}>
-            {ttftMeasured && ttftDim ? `TTFT ${ttftDim.raw_display}` : 'AWAITING LAB'}
+            {isBluezoneSm89 && bestWaveCandidate
+              ? bestWaveCandidate.ttft !== null
+                ? `TTFT ${bestWaveCandidate.ttft.toFixed(1)} ms`
+                : bestWaveCandidate.quant
+              : ttftMeasured && ttftDim
+                ? `TTFT ${ttftDim.raw_display}`
+                : 'AWAITING LAB'}
           </span>
         </div>
         <div className="ck-kpi-val" style={{ color: '#991b1b' }}>
-          {decodeMeasured && decodeDim ? decodeDim.raw_display : '—'}{' '}
-          <span style={{ fontSize: 12, fontWeight: 700, color: '#64748b' }}>
-            {decodeMeasured && decodeDim && decodeDim.pct !== null
-              ? `(${(decodeDim.pct / 100).toFixed(2)}× roof)`
-              : 'Awaiting Lab'}
-          </span>
+          {isBluezoneSm89 && bestWaveCandidate ? (
+            <>
+              {bestWaveCandidate.decode.toFixed(1)} tok/s{' '}
+              <span style={{ fontSize: 12, fontWeight: 700, color: '#059669' }}>
+                {bestWaveCandidate.speedupX !== null
+                  ? `(${bestWaveCandidate.speedupX.toFixed(3)}× stock)`
+                  : `(${bestWaveCandidate.quant})`}
+              </span>
+            </>
+          ) : (
+            <>
+              {decodeMeasured && decodeDim ? decodeDim.raw_display : '—'}{' '}
+              <span style={{ fontSize: 12, fontWeight: 700, color: '#64748b' }}>
+                {decodeMeasured && decodeDim && decodeDim.pct !== null
+                  ? `(${(decodeDim.pct / 100).toFixed(2)}× roof)`
+                  : 'Awaiting Lab'}
+              </span>
+            </>
+          )}
         </div>
         <div className="ck-kpi-sub">
-          {repoFactoryPct !== null
-            ? `Track B x86 ${repoFactoryPct.toFixed(0)}% DDR5 · Open Dual Log-Log Roofline →`
-            : 'Dual Log-Log Roofline + 4 Gates · Open Live Benchmarking →'}
+          {isBluezoneSm89 && bestWaveCandidate
+            ? `Granite-4.0-H-Tiny · ${waves.length} C×D×R wave${waves.length === 1 ? '' : 's'} · ${latestWave?.dimension_shape ?? 'Dual Roofline'} →`
+            : repoFactoryPct !== null
+              ? `Track B x86 ${repoFactoryPct.toFixed(0)}% DDR5 · Open Dual Log-Log Roofline →`
+              : `${activeProfile.modelLabel.split(' ')[0]} · Open Dual Log-Log Roofline →`}
         </div>
       </button>
 
-      {/* 3. Hardware Guard · Spark GB10 */}
+      {/* 3. Hardware Guard (Data-Driven Discrete VRAM vs Unified RAM) */}
       <button
         type="button"
         className="ck-kpi-card is-clickable"
@@ -104,8 +169,15 @@ export function CockpitKpiBar({
         data-testid="kpi-card-lab"
       >
         <div className="ck-kpi-top">
-          <span>HARDWARE GUARD · SPARK GB10</span>
-          {memDim?.measured ? (
+          <span>HARDWARE GUARD · {activeProfile.shortName}</span>
+          {isBluezoneSm89 ? (
+            <span
+              className="ck-mono"
+              style={{ color: latestGuardBlocked ? '#dc2626' : '#059669', fontWeight: 800 }}
+            >
+              {latestGuardBlocked ? '✗ VRAM CAP' : '● sm_89 VRAM'}
+            </span>
+          ) : memDim?.measured ? (
             <span
               className="ck-mono"
               style={{ color: latestGuardBlocked ? '#dc2626' : '#059669', fontWeight: 800 }}
@@ -119,7 +191,21 @@ export function CockpitKpiBar({
           )}
         </div>
         <div className="ck-kpi-val" style={{ color: latestGuardBlocked ? '#dc2626' : '#047857' }}>
-          {memDim?.measured && typeof memDim.raw_value === 'number' ? (
+          {isBluezoneSm89 ? (
+            bestWaveCandidate?.vramMib !== null && bestWaveCandidate !== null ? (
+              <>
+                {Math.round(bestWaveCandidate.vramMib).toLocaleString()} MiB{' '}
+                <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>
+                  / {activeProfile.memoryCapValue.toLocaleString()} MiB
+                </span>
+              </>
+            ) : (
+              <>
+                {activeProfile.memoryCapValue.toLocaleString()} MiB{' '}
+                <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>VRAM/card · 736 GB/s</span>
+              </>
+            )
+          ) : memDim?.measured && typeof memDim.raw_value === 'number' ? (
             <>
               {memDim.raw_value.toFixed(1)} GiB{' '}
               <span style={{ fontSize: 12, fontWeight: 600, color: '#64748b' }}>/ 108G cap</span>
@@ -132,12 +218,13 @@ export function CockpitKpiBar({
           )}
         </div>
         <div className="ck-kpi-sub">
-          0 self-graded ·{' '}
-          {latestGuardBlocked
-            ? 'Exceeded 108G guard — vetoed ✗'
-            : blockedCount > 0
-              ? `${blockedCount} blocked · SHA-256 custody`
-              : `Queue ${labKpi?.queue_depth ?? 0} · SHA-256 custody`}
+          {isBluezoneSm89
+            ? `2× RTX 4080 SUPER · 736 GB/s GDDR6X · Queue ${labKpi?.queue_depth ?? 0}`
+            : latestGuardBlocked
+              ? 'Exceeded 108G guard — vetoed ✗'
+              : blockedCount > 0
+                ? `0 self-graded · ${blockedCount} blocked · SHA-256 custody`
+                : `0 self-graded · Queue ${labKpi?.queue_depth ?? 0} · SHA-256 custody`}
         </div>
       </button>
 

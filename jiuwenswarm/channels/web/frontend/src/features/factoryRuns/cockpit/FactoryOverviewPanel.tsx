@@ -2,10 +2,12 @@ import { useState, type ReactNode } from 'react';
 import { FileText } from 'lucide-react';
 import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cockpitApi';
 import {
+  resolveActiveHardwareProfile,
   shortSha,
   type CockpitArtifactKind,
   type CockpitLoopTab,
 } from './cockpitModel';
+import { CdrWaveIntakeCard } from './CdrWaveIntakeCard';
 
 export type FactorySubTab = 'summary' | 'intent' | 'planner' | 'scheduler';
 
@@ -99,11 +101,13 @@ export function FactoryOverviewPanel({
     'pending';
   const activeGenLabel = selectedPoint?.generation_label ?? 'LIVE';
   const runningSchedulers = schedRuns.filter((r) => String(r.state ?? '').toLowerCase() === 'running');
+  const activeProfile = resolveActiveHardwareProfile(snapshot).profile;
 
   // ==================== SUB-TAB 1: INTENT ====================
   if (subTab === 'intent') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-factory-intent">
+        <CdrWaveIntakeCard cdrWaves={snapshot?.cdr_waves} defaultProfile={activeProfile.id} />
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
             <div className="ck-card-title">
@@ -572,11 +576,11 @@ guards:
             </div>
             <div className="ck-kv-row">
               <span>Target Hardware</span>
-              <span className="ck-mono">hw/dgx-spark (arm64)</span>
+              <span className="ck-mono">{activeProfile.id} · {activeProfile.modelLabel.split(' ')[0]}</span>
             </div>
             <div className="ck-kv-row">
               <span>Hard Guards</span>
-              <span className="ck-mono" style={{ color: '#059669' }}>mem ≤ 108G · exact ✓</span>
+              <span className="ck-mono" style={{ color: '#059669' }}>{activeProfile.memoryGuardLabel}</span>
             </div>
             <div className="ck-kv-row">
               <span>Active Intent</span>

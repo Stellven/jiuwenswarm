@@ -297,6 +297,86 @@ export interface CockpitLineage {
   anchors: string[];
 }
 
+export interface CdrWaveCandidate {
+  id: string;
+  quant: string;
+  control: boolean;
+  evaluated: boolean;
+  decode_tok_s: number | null;
+  ttft_ms: number | null;
+  vram_peak_mib: number | null;
+  speedup_x: number | null;
+  ci95: [number, number] | null;
+  comparison_baseline: string | null;
+  comparison_text: string;
+  parity: boolean | null;
+  stage1: boolean | null;
+  eligible: boolean;
+  is_pareto: boolean;
+  stack: { C: string; D: string; R: string };
+  source: string;
+}
+
+export interface CdrWavePrunedDecision {
+  kind: string;
+  candidate_id: string;
+  reason: string;
+}
+
+export interface CdrWaveSummary {
+  wave_id: string;
+  label: string;
+  objective: string;
+  dimension_shape: string;
+  target_profile: string;
+  model: string;
+  parent_winner: string | null;
+  disjoint: boolean | null;
+  tlc_passed: boolean | null;
+  updated_at: number | null;
+  updated_at_iso: string | null;
+  files: string[];
+  stock_baseline_decode: number | null;
+  best_candidate_id: string | null;
+  best_quant: string | null;
+  best_decode_tok_s: number | null;
+  best_speedup_x: number | null;
+  best_vram_mib: number | null;
+  evaluated_count: number;
+  total_candidates: number;
+  pruned_count: number;
+  candidates: CdrWaveCandidate[];
+  pruned_decisions: CdrWavePrunedDecision[];
+}
+
+export interface CdrWaveProgressionPoint {
+  wave_id: string;
+  label: string;
+  dimension_shape: string;
+  parent_winner: string | null;
+  target_profile: string;
+  model: string;
+  best_candidate_id: string;
+  best_quant: string;
+  best_decode_tok_s: number;
+  best_speedup_x: number | null;
+  stock_baseline_decode: number | null;
+  best_vram_mib: number | null;
+  evaluated_count: number;
+  pruned_count: number;
+  updated_at_iso: string | null;
+}
+
+export interface CdrWavesPayload {
+  waves: CdrWaveSummary[];
+  carryover_progression: CdrWaveProgressionPoint[];
+  active_profile: {
+    target_profile: string;
+    model: string;
+    source: string;
+  } | null;
+}
+
 export interface CockpitSnapshot {
   schema: string;
   generated_at: number;
@@ -382,6 +462,7 @@ export interface CockpitSnapshot {
   deliveries: CockpitDelivery[];
   lineages: CockpitLineage[];
   slots: CockpitSlot[];
+  cdr_waves?: CdrWavesPayload;
 }
 
 function apiUrl(path: string): string {

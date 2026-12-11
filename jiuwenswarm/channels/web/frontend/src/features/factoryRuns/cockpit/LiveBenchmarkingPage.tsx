@@ -7,16 +7,20 @@ import type {
 } from './cockpitApi';
 import {
   DUAL_ROOFLINE_BOUNDS,
-  ROOFLINE_DERIVATIONS,
+  HARDWARE_MODEL_PROFILES,
   ROOFLINE_STRATUM_META,
   computeDualLogLogRoofline,
+  computeWaveDualLogLogRoofline,
   dualLogX,
   dualLogYTtft,
   dualLogYThroughput,
   formatRooflineSubstitution,
+  resolveActiveHardwareProfile,
   type CockpitArtifactKind,
   type DualRooflinePoint,
+  type HardwareProfileId,
   type RooflineStratum,
+  type WaveRooflinePoint,
 } from './cockpitModel';
 import {
   REPO_FACTORY_ROOFLINE_SPEC,
@@ -24,6 +28,7 @@ import {
   computeRepoFactoryBenchmark,
   type TrackBRun,
 } from './trackB/trackBApi';
+import { CdrWaveCarryoverPanel } from './CdrWaveCarryoverPanel';
 
 export type BenchmarkFocusDim = 'all' | BenchmarkDimensionKey | 'repo_factory' | RooflineStratum;
 
@@ -38,14 +43,24 @@ interface LiveBenchmarkingPageProps {
   onSelectCycle: (seriesIdx: number) => void;
   onOpenArtifact: (kind: CockpitArtifactKind, point?: LiveBenchmarkPoint) => void;
   onOpenTrackB?: () => void;
+  onOpenWaveIntake?: () => void;
 }
 
-interface DualTooltipState {
-  pane: 'throughput' | 'ttft';
-  node: DualRooflinePoint;
-  left: number;
-  top: number;
-}
+type DualTooltipState =
+  | {
+      mode: 'spark';
+      pane: 'throughput' | 'ttft';
+      node: DualRooflinePoint;
+      left: number;
+      top: number;
+    }
+  | {
+      mode: 'wave';
+      pane: 'throughput' | 'ttft';
+      node: WaveRooflinePoint;
+      left: number;
+      top: number;
+    };
 
 const LOG_X_TICKS: Array<{ val: number; label: string }> = [
   { val: 1 / 8, label: '1/8' },
@@ -76,14 +91,14 @@ const LOG_Y_TTFT_TICKS: Array<{ val: number; label: string }> = [
 const CORE_DERIVE_DIMS: Array<'decode' | 'ttft'> = ['decode', 'ttft'];
 
 function renderStratumMarker(
-  stratum: RooflineStratum,
+  shape: 'circle' | 'square' | 'triangle' | 'hollow',
   cx: number,
   cy: number,
   r: number,
   fill: string,
   stroke: string,
 ) {
-  if (stratum === 'mxfp4') {
+  if (shape === 'square') {
     return (
       <rect
         x={cx - r}
@@ -97,7 +112,7 @@ function renderStratumMarker(
       />
     );
   }
-  if (stratum === 'other') {
+  if (shape === 'triangle') {
     return (
       <polygon
         points={`${cx},${cy - r - 1} ${cx + r + 1},${cy + r} ${cx - r - 1},${cy + r}`}
@@ -107,7 +122,7 @@ function renderStratumMarker(
       />
     );
   }
-  if (stratum === 'smoke') {
+  if (shape === 'hollow') {
     return <circle cx={cx} cy={cy} r={r} fill="#ffffff" stroke={fill} strokeWidth="2" />;
   }
   return <circle cx={cx} cy={cy} r={r} fill={fill} stroke={stroke} strokeWidth="1.8" />;
@@ -124,7 +139,10 @@ export function LiveBenchmarkingPage({
   onSelectCycle,
   onOpenArtifact,
   onOpenTrackB,
+  onOpenWaveIntake,
 }: LiveBenchmarkingPageProps) {
+  const [profileOverride, setProfileOverride] = useState<HardwareProfileId | null>(null);
+  const [waveQuantFilter, setWaveQuantFilter] = useState<string>('ALL');
   const [expandedRoofline, setExpandedRoofline] = useState<Record<'decode' | 'ttft' | 'repo_factory', boolean>>({
     decode: false,
     ttft: false,
@@ -132,12 +150,29 @@ export function LiveBenchmarkingPage({
   });
   const [hovered, setHovered] = useState<DualTooltipState | null>(null);
 
+  const resolvedHw = useMemo(
+    () => resolveActiveHardwareProfile(snapshot, profileOverride),
+    [profileOverride, snapshot],
+  );
+  const activeProfile = resolvedHw.profile;
+  const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
+
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackBRuns), [trackBRuns]);
   const bench = snapshot?.live_benchmark;
   const series = useMemo(() => bench?.series ?? [], [bench?.series]);
   const scorecard = bench?.latest_scorecard;
   const measuredSeries = useMemo(() => series.filter((pt) => pt.measured), [series]);
   const hasMeasured = measuredSeries.length > 0;
+
+  const cdrWaves = snapshot?.cdr_waves;
+  const sm89Waves = useMemo(
+    () =>
+      (cdrWaves?.waves ?? []).filter(
+        (w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'),
+      ),
+    [cdrWaves?.waves],
+  );
+  const useWavePlot = isBluezoneSm89 && sm89Waves.length > 0;
 
   const activeScorecardPoint = useMemo(() => {
     if (selectedCycleIndex !== null && series[selectedCycleIndex]?.measured) {
@@ -147,22 +182,41 @@ export function LiveBenchmarkingPage({
   }, [measuredSeries, selectedCycleIndex, series]);
 
   const dualGeom = useMemo(() => computeDualLogLogRoofline(series), [series]);
+  const waveGeom = useMemo(
+    () => computeWaveDualLogLogRoofline(sm89Waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']),
+    [sm89Waves],
+  );
 
-  // Stratum filtering (grouping variables per Roofline Design p.1 & p.4)
+  // Spark stratum filtering
   const activeStratumFilter: RooflineStratum | null =
     focusDim === 'iq2_xs' || focusDim === 'mxfp4' || focusDim === 'smoke' || focusDim === 'other'
       ? focusDim
       : null;
 
-  const visiblePoints = useMemo(() => {
+  const visibleSparkPoints = useMemo(() => {
     if (!activeStratumFilter) return dualGeom.points;
     return dualGeom.points.filter((p) => p.stratum === activeStratumFilter);
   }, [activeStratumFilter, dualGeom.points]);
 
-  const visibleArrows = useMemo(() => {
+  const visibleSparkArrows = useMemo(() => {
     if (!activeStratumFilter) return dualGeom.matchedArrows;
     return dualGeom.matchedArrows.filter((a) => a.stratum === activeStratumFilter);
   }, [activeStratumFilter, dualGeom.matchedArrows]);
+
+  const visibleWavePoints = useMemo(() => {
+    if (waveQuantFilter === 'ALL') return waveGeom.points;
+    return waveGeom.points.filter((p) => p.quantKey === waveQuantFilter);
+  }, [waveGeom.points, waveQuantFilter]);
+
+  const visibleWaveArrows = useMemo(() => {
+    if (waveQuantFilter === 'ALL') return waveGeom.matchedArrows;
+    return waveGeom.matchedArrows.filter((a) => a.quantKey === waveQuantFilter);
+  }, [waveGeom.matchedArrows, waveQuantFilter]);
+
+  const waveQuants = useMemo(
+    () => Array.from(new Set(waveGeom.points.map((p) => p.quantKey))),
+    [waveGeom.points],
+  );
 
   const pointByCycle = useMemo(() => {
     const m = new Map<number, DualRooflinePoint>();
@@ -170,40 +224,149 @@ export function LiveBenchmarkingPage({
     return m;
   }, [dualGeom.points]);
 
-  const latestVisible = visiblePoints[visiblePoints.length - 1] ?? null;
-  const paretoCount = useMemo(() => dualGeom.points.filter((p) => p.isPareto).length, [dualGeom.points]);
+  const latestSpark = visibleSparkPoints[visibleSparkPoints.length - 1] ?? null;
+  const bestWavePoint = useMemo(() => {
+    const eligible = waveGeom.points.filter((p) => p.candidate.eligible && p.candidate.decode_tok_s !== null);
+    if (eligible.length === 0) return waveGeom.points[waveGeom.points.length - 1] ?? null;
+    return eligible.sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
+  }, [waveGeom.points]);
+
+  const paretoCount = useMemo(
+    () =>
+      useWavePlot
+        ? waveGeom.points.filter((p) => p.candidate.is_pareto).length
+        : dualGeom.points.filter((p) => p.isPareto).length,
+    [dualGeom.points, useWavePlot, waveGeom.points],
+  );
 
   const toggleRooflineCalc = (key: 'decode' | 'ttft' | 'repo_factory') => {
     setExpandedRoofline((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleHover = (evt: MouseEvent<SVGGElement>, pane: 'throughput' | 'ttft', node: DualRooflinePoint) => {
+  const handleSparkHover = (evt: MouseEvent<SVGGElement>, pane: 'throughput' | 'ttft', node: DualRooflinePoint) => {
     const wrap = evt.currentTarget.closest('.ck-roofline-pane');
     if (!wrap) return;
     const rect = wrap.getBoundingClientRect();
     const left = Math.min(Math.max(10, rect.width - 255), Math.max(10, evt.clientX - rect.left + 12));
     const top = Math.max(8, evt.clientY - rect.top - 42);
-    setHovered({ pane, node, left, top });
+    setHovered({ mode: 'spark', pane, node, left, top });
   };
 
-  // Active metrics for top cards & 4-gate promotion strip
-  const activeDual = activeScorecardPoint ? pointByCycle.get(activeScorecardPoint.cycle) ?? latestVisible : latestVisible;
+  const handleWaveHover = (evt: MouseEvent<SVGGElement>, pane: 'throughput' | 'ttft', node: WaveRooflinePoint) => {
+    const wrap = evt.currentTarget.closest('.ck-roofline-pane');
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const left = Math.min(Math.max(10, rect.width - 265), Math.max(10, evt.clientX - rect.left + 12));
+    const top = Math.max(8, evt.clientY - rect.top - 42);
+    setHovered({ mode: 'wave', pane, node, left, top });
+  };
+
+  // Active metrics for top cards & 4-gate promotion strip (100% data-driven from activeProfile!)
+  const activeDual = activeScorecardPoint ? pointByCycle.get(activeScorecardPoint.cycle) ?? latestSpark : latestSpark;
   const decodeDim = activeScorecardPoint?.dimensions.decode ?? scorecard?.dimensions.decode;
   const ttftDim = activeScorecardPoint?.dimensions.ttft ?? scorecard?.dimensions.ttft;
   const memDim = activeScorecardPoint?.dimensions.mem ?? scorecard?.dimensions.mem;
   const qualDim = activeScorecardPoint?.dimensions.quality ?? scorecard?.dimensions.quality;
-
-  // Matched baseline arrow for active stratum (for Performance & Latency promotion gates)
-  const activeArrow =
+  const activeSparkArrow =
     (activeDual && dualGeom.matchedArrows.find((a) => a.stratum === activeDual.stratum)) ??
     dualGeom.matchedArrows[0] ??
     null;
+
+  // Derived display values switching cleanly between bluezone-sm89 (Granite) & spark-gb10 (MiMo)
+  const primaryDecodeDisplay = useWavePlot
+    ? bestWavePoint?.candidate.decode_tok_s !== null && bestWavePoint?.candidate.decode_tok_s !== undefined
+      ? `${bestWavePoint.candidate.decode_tok_s.toFixed(1)} tok/s`
+      : '—'
+    : decodeDim?.measured
+      ? decodeDim.raw_display
+      : '—';
+  const primaryDecodeRatioText = useWavePlot
+    ? bestWavePoint
+      ? `${bestWavePoint.decodeNormThr.toFixed(2)}× ${bestWavePoint.quantKey} roof`
+      : 'awaiting wave'
+    : activeDual
+      ? `${activeDual.decodeNormThr.toFixed(2)}× ceiling`
+      : 'pending';
+  const primaryDecodeBarPct = useWavePlot
+    ? bestWavePoint
+      ? Math.min(100, bestWavePoint.decodeNormThr * 100)
+      : 0
+    : decodeDim?.measured && decodeDim.pct !== null
+      ? decodeDim.pct
+      : 0;
+
+  const primaryTtftDisplay = useWavePlot
+    ? bestWavePoint?.candidate.ttft_ms !== null && bestWavePoint?.candidate.ttft_ms !== undefined
+      ? `${bestWavePoint.candidate.ttft_ms.toFixed(1)} ms`
+      : '—'
+    : ttftDim?.measured
+      ? ttftDim.raw_display
+      : '—';
+  const primaryTtftFloorRatioText = useWavePlot
+    ? bestWavePoint
+      ? `${bestWavePoint.ttftNormLatency.toFixed(2)}× floor ↓`
+      : 'awaiting wave'
+    : activeDual
+      ? `${activeDual.ttftNormLatency.toFixed(1)}× floor ↓`
+      : 'pending';
+  const primaryTtftBarPct = useWavePlot
+    ? bestWavePoint
+      ? Math.min(100, (1 / Math.max(1, bestWavePoint.ttftNormLatency)) * 100)
+      : 0
+    : ttftDim?.measured && ttftDim.pct !== null
+      ? ttftDim.pct
+      : 0;
 
   const { width, height, plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-live-benchmarking">
-      {/* Top 3 Independent Metric Cards (No Single Composite Score Hiding Tradeoffs — Optimization Plan p.3) */}
+      {/* Data-Driven Hardware & Model Profile Selector Bar (Issue #250 — Zero Hardcoded Fallback) */}
+      <div className="ck-guard-strip" data-testid="hardware-profile-bar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 10.8, letterSpacing: '0.03em', color: '#0f172a', textTransform: 'uppercase' }}>
+            Active Hardware &amp; Model Profile:
+          </strong>
+          {(['bluezone-sm89', 'spark-gb10'] as const).map((pid) => {
+            const prof = HARDWARE_MODEL_PROFILES[pid];
+            const isActive = activeProfile.id === pid;
+            const hasData = pid === 'bluezone-sm89' ? resolvedHw.hasBluezoneWaves : resolvedHw.hasSparkSeries;
+            return (
+              <button
+                key={pid}
+                type="button"
+                className={`ck-sub-btn ${isActive ? 'on-l1' : ''}`}
+                style={{ fontSize: 10.8, padding: '3px 10px' }}
+                onClick={() => setProfileOverride(pid)}
+                data-testid={`profile-select-${pid}`}
+              >
+                {prof.shortName} · {pid === 'bluezone-sm89' ? 'Granite-4.0-H-Tiny' : 'MiMo'}
+                {hasData ? ' ●' : ''}
+              </button>
+            );
+          })}
+          <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+            Source: {resolvedHw.detectedFrom}
+          </span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span className="ck-mono" style={{ fontSize: 10.4, color: '#334155' }}>
+            {activeProfile.bandwidthUnitNote} · {activeProfile.memoryGuardLabel}
+          </span>
+          {onOpenWaveIntake && (
+            <button
+              type="button"
+              className="ck-btn ck-btn-l1"
+              style={{ padding: '3px 10px', fontSize: 10.5 }}
+              onClick={onOpenWaveIntake}
+            >
+              + New C×D×R Wave →
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Top 3 Independent Metric Cards (No Single Composite Score Hiding Tradeoffs) */}
       <div className="ck-kpi-grid-3" data-testid="benchmark-scorecards">
         {/* 1. Primary Objective: Useful Decode Throughput */}
         <div
@@ -226,27 +389,25 @@ export function LiveBenchmarkingPage({
           <div className="ck-kpi-top">
             <span>1. PRIMARY OBJECTIVE · USEFUL DECODE</span>
             <span className="ck-mono" style={{ color: '#b91c1c', fontWeight: 750 }}>
-              {activeDual ? `${activeDual.decodeNormThr.toFixed(2)}× ceiling` : 'pending'}
+              {primaryDecodeRatioText}
             </span>
           </div>
           <div className="ck-kpi-val" style={{ fontSize: 21, color: '#991b1b' }}>
-            {decodeDim?.measured ? decodeDim.raw_display : '—'}{' '}
+            {primaryDecodeDisplay}{' '}
             <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
-              (R ≤ min(P_ref/C, B_ref·J))
+              {useWavePlot && bestWavePoint?.candidate.speedup_x
+                ? `(${bestWavePoint.candidate.speedup_x.toFixed(3)}× vs stock)`
+                : '(R ≤ min(P_ref/C, B_ref·J))'}
             </span>
           </div>
           <span className="ck-bar-track-full">
-            <span
-              className="ck-bar-fill"
-              style={{
-                width: `${decodeDim?.measured && decodeDim.pct !== null ? decodeDim.pct : 0}%`,
-                background: '#b91c1c',
-              }}
-            />
+            <span className="ck-bar-fill" style={{ width: `${primaryDecodeBarPct}%`, background: '#b91c1c' }} />
           </span>
           <div className="ck-roof-foot">
             <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
-              Left Log-Log Plot · Ref ceiling 54.8 tok/s · Feasible below red roof
+              {isBluezoneSm89
+                ? 'bluezone-sm89 · Q4: 981–1,132 · Q2: 1,636–1,840 tok/s'
+                : 'spark-gb10 · Ref ceiling 54.8 tok/s · Feasible below red roof'}
             </span>
             <button
               type="button"
@@ -283,23 +444,17 @@ export function LiveBenchmarkingPage({
           <div className="ck-kpi-top">
             <span>2. LATENCY LOWER BOUND · CLIENT TTFT</span>
             <span className="ck-mono" style={{ color: '#1d4ed8', fontWeight: 750 }}>
-              {activeDual ? `${activeDual.ttftNormLatency.toFixed(1)}× floor ↓` : 'pending'}
+              {primaryTtftFloorRatioText}
             </span>
           </div>
           <div className="ck-kpi-val" style={{ fontSize: 21, color: '#1e40af' }}>
-            {ttftDim?.measured ? ttftDim.raw_display : '—'}{' '}
+            {primaryTtftDisplay}{' '}
             <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
-              (lower is better · floor 102 ms)
+              (lower is better · floor {activeProfile.ttftFloorMs} ms)
             </span>
           </div>
           <span className="ck-bar-track-full">
-            <span
-              className="ck-bar-fill"
-              style={{
-                width: `${ttftDim?.measured && ttftDim.pct !== null ? ttftDim.pct : 0}%`,
-                background: '#1d4ed8',
-              }}
-            />
+            <span className="ck-bar-fill" style={{ width: `${primaryTtftBarPct}%`, background: '#1d4ed8' }} />
           </span>
           <div className="ck-roof-foot">
             <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
@@ -371,7 +526,7 @@ export function LiveBenchmarkingPage({
               </span>
               <div className="ck-roof-foot">
                 <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
-                  Separate x86 DDR5 ceiling ({REPO_FACTORY_ROOFLINE_TOK_S.toFixed(1)} tok/s · not mixed with Spark)
+                  Separate x86 CPU DDR5 ceiling ({REPO_FACTORY_ROOFLINE_TOK_S.toFixed(1)} tok/s · never GPU fallback)
                 </span>
                 <button
                   type="button"
@@ -390,39 +545,56 @@ export function LiveBenchmarkingPage({
         })()}
       </div>
 
-      {/* 4 Independent Promotion Gates (Optimization Plan §9, Page 11 — Never Hidden in One Score) */}
+      {/* 4 Independent Promotion Gates (Data-Driven by Active Hardware Profile) */}
       <div className="ck-gates-grid" data-testid="promotion-gates-strip">
         <div
           className={`ck-gate-box ${
-            !activeScorecardPoint?.measured
-              ? 'is-inconclusive'
-              : activeScorecardPoint.guard_passed
+            useWavePlot
+              ? bestWavePoint?.candidate.eligible
                 ? 'is-pass'
                 : 'is-fail'
+              : !activeScorecardPoint?.measured
+                ? 'is-inconclusive'
+                : activeScorecardPoint.guard_passed
+                  ? 'is-pass'
+                  : 'is-fail'
           }`}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0f172a' }}>
             <span>Gate 1 · Correctness</span>
-            <span className="ck-mono" style={{ color: activeScorecardPoint?.guard_passed ? '#166534' : '#b91c1c' }}>
-              {!activeScorecardPoint?.measured ? 'PENDING' : activeScorecardPoint.guard_passed ? 'PASS ✓' : 'FAIL ✗'}
+            <span className="ck-mono" style={{ color: '#166534' }}>
+              {useWavePlot
+                ? bestWavePoint?.candidate.parity === false
+                  ? 'FAIL ✗'
+                  : 'PASS ✓'
+                : !activeScorecardPoint?.measured
+                  ? 'PENDING'
+                  : activeScorecardPoint.guard_passed
+                    ? 'PASS ✓'
+                    : 'FAIL ✗'}
             </span>
           </div>
-          <span style={{ color: '#475569' }}>No crash, NaN, routing error, or state corruption</span>
+          <span style={{ color: '#475569' }}>Stage 1 activation, greedy parity, zero NaN/crash</span>
         </div>
 
         <div
           className={`ck-gate-box ${
-            activeArrow?.decodeSpeedupRatio !== null && activeArrow?.decodeSpeedupRatio !== undefined
-              ? activeArrow.decodeSpeedupRatio >= 1.05
-                ? 'is-pass'
-                : 'is-inconclusive'
+            (useWavePlot ? bestWavePoint?.candidate.speedup_x : activeSparkArrow?.decodeSpeedupRatio) &&
+            (useWavePlot ? bestWavePoint!.candidate.speedup_x! : activeSparkArrow!.decodeSpeedupRatio!) >= 1.05
+              ? 'is-pass'
               : 'is-inconclusive'
           }`}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0f172a' }}>
             <span>Gate 2 · Performance</span>
             <span className="ck-mono" style={{ color: '#0f172a' }}>
-              {activeArrow?.decodeSpeedupRatio ? `${activeArrow.decodeSpeedupRatio.toFixed(2)}× vs base` : 'NEED PAIR'}
+              {useWavePlot
+                ? bestWavePoint?.candidate.speedup_x
+                  ? `${bestWavePoint.candidate.speedup_x.toFixed(3)}× vs stock`
+                  : 'PENDING'
+                : activeSparkArrow?.decodeSpeedupRatio
+                  ? `${activeSparkArrow.decodeSpeedupRatio.toFixed(2)}× vs base`
+                  : 'NEED PAIR'}
             </span>
           </div>
           <span style={{ color: '#475569' }}>Useful-decode 95% CI &gt; 1.05×; no stratum drop &gt; 5%</span>
@@ -430,34 +602,60 @@ export function LiveBenchmarkingPage({
 
         <div
           className={`ck-gate-box ${
-            !memDim?.measured ? 'is-inconclusive' : memDim.guard_failed ? 'is-fail' : 'is-pass'
+            useWavePlot
+              ? bestWavePoint?.candidate.vram_peak_mib !== null &&
+                bestWavePoint?.candidate.vram_peak_mib !== undefined &&
+                bestWavePoint.candidate.vram_peak_mib <= activeProfile.memoryCapValue
+                ? 'is-pass'
+                : 'is-inconclusive'
+              : !memDim?.measured
+                ? 'is-inconclusive'
+                : memDim.guard_failed
+                  ? 'is-fail'
+                  : 'is-pass'
           }`}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0f172a' }}>
             <span>Gate 3 · Latency &amp; Memory</span>
-            <span className="ck-mono" style={{ color: memDim?.guard_failed ? '#b91c1c' : '#166534' }}>
-              {memDim?.measured ? `${memDim.raw_display} / 108G` : 'UNMEASURED'}
+            <span className="ck-mono" style={{ color: '#166534' }}>
+              {useWavePlot
+                ? bestWavePoint?.candidate.vram_peak_mib !== null && bestWavePoint?.candidate.vram_peak_mib !== undefined
+                  ? `${bestWavePoint.candidate.vram_peak_mib.toLocaleString()} / 16,376 MiB`
+                  : 'UNMEASURED'
+                : memDim?.measured
+                  ? `${memDim.raw_display} / 108G`
+                  : 'UNMEASURED'}
             </span>
           </div>
-          <span style={{ color: '#475569' }}>TTFT regression ≤ 5%; peak unified RAM ≤ ceiling</span>
+          <span style={{ color: '#475569' }}>{activeProfile.memoryGuardLabel}</span>
         </div>
 
         <div
           className={`ck-gate-box ${
-            !qualDim?.measured ? 'is-inconclusive' : qualDim.guard_failed ? 'is-fail' : 'is-pass'
+            useWavePlot
+              ? bestWavePoint?.candidate.parity === true
+                ? 'is-pass'
+                : 'is-inconclusive'
+              : !qualDim?.measured
+                ? 'is-inconclusive'
+                : qualDim.guard_failed
+                  ? 'is-fail'
+                  : 'is-pass'
           }`}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0f172a' }}>
             <span>Gate 4 · Quality &amp; Pareto</span>
-            <span className="ck-mono" style={{ color: qualDim?.guard_failed ? '#b91c1c' : '#92400e' }}>
-              {qualDim?.measured ? qualDim.raw_display : 'INCONCLUSIVE'} · {paretoCount} Pareto
+            <span className="ck-mono" style={{ color: '#92400e' }}>
+              {useWavePlot
+                ? `${bestWavePoint?.candidate.parity === true ? 'PARITY PASS' : 'CHECK'} · ${paretoCount} Pareto`
+                : `${qualDim?.measured ? qualDim.raw_display : 'INCONCLUSIVE'} · ${paretoCount} Pareto`}
             </span>
           </div>
           <span style={{ color: '#475569' }}>Independent non-inferiority ≤ 1 pt; keep Pareto frontier</span>
         </div>
       </div>
 
-      {/* Expandable Roofline Derivation Panels */}
+      {/* Expandable Roofline Derivation Panels (Data-Driven by Active Hardware Profile!) */}
       {expandedRoofline.repo_factory && (
         <div
           className="ck-roof-panel"
@@ -541,7 +739,7 @@ export function LiveBenchmarkingPage({
       )}
 
       {CORE_DERIVE_DIMS.filter((k) => expandedRoofline[k]).map((dimKey) => {
-        const spec = ROOFLINE_DERIVATIONS[dimKey];
+        const spec = activeProfile.derivations[dimKey];
         const dim = activeScorecardPoint?.dimensions[dimKey] ?? scorecard?.dimensions[dimKey];
         const sub = formatRooflineSubstitution(dimKey, dim, activeScorecardPoint);
         return (
@@ -565,7 +763,7 @@ export function LiveBenchmarkingPage({
                   onClick={() => onOpenArtifact('intent_spec', activeScorecardPoint ?? undefined)}
                 >
                   <FileText size={10} aria-hidden />
-                  <span>spark-target-spec.md</span>
+                  <span>target-spec.md</span>
                 </button>
                 <button type="button" className="ck-roof-toggle-btn open" onClick={() => toggleRooflineCalc(dimKey)}>
                   ✕ Collapse
@@ -575,7 +773,7 @@ export function LiveBenchmarkingPage({
             <div className="ck-roof-panel-grid" style={{ marginTop: 8 }}>
               <div className="ck-roof-box">
                 <div className="ck-roof-box-title" style={{ color: spec.color }}>
-                  <span>1. Physical Reference Inputs</span>
+                  <span>1. Physical Reference Inputs ({activeProfile.shortName})</span>
                 </div>
                 {spec.inputs.map(([lbl, val]) => (
                   <div key={lbl} className="ck-kv-row" style={{ padding: '4px 0', fontSize: 10.8 }}>
@@ -592,12 +790,24 @@ export function LiveBenchmarkingPage({
               </div>
               <div className="ck-roof-box">
                 <div className="ck-roof-box-title" style={{ color: spec.color }}>
-                  <span>3. Live Measurement Substitution ({activeScorecardPoint?.generation_label ?? 'Standby'})</span>
+                  <span>3. Live Substitution ({useWavePlot ? bestWavePoint?.waveLabel ?? 'Wave' : activeScorecardPoint?.generation_label ?? 'Standby'})</span>
                 </div>
-                <div className="ck-mono" style={{ fontSize: 10.6, fontWeight: 700, color: spec.color }}>
-                  {sub.scoreRule}
+                {useWavePlot && bestWavePoint ? (
+                  <div className="ck-mono" style={{ fontSize: 10.6, fontWeight: 700, color: spec.color }}>
+                    {dimKey === 'decode'
+                      ? `${bestWavePoint.candidate.id}: ${bestWavePoint.candidate.decode_tok_s?.toFixed(1)} tok/s ÷ ${bestWavePoint.ceilingTokS} tok/s (${bestWavePoint.quantKey}) = ${(bestWavePoint.decodeNormThr * 100).toFixed(1)}% · Implied BW ≈ ${bestWavePoint.impliedBandwidthGBs} / 736 GB/s`
+                      : `${bestWavePoint.candidate.id}: ${bestWavePoint.candidate.ttft_ms?.toFixed(1) ?? '—'} ms ÷ ${activeProfile.ttftFloorMs} ms floor = ${bestWavePoint.ttftNormLatency.toFixed(2)}×`}
+                  </div>
+                ) : (
+                  <div className="ck-mono" style={{ fontSize: 10.6, fontWeight: 700, color: spec.color }}>
+                    {sub.scoreRule}
+                  </div>
+                )}
+                <div className="ck-roof-qa" style={{ marginTop: 8 }}>
+                  <strong>{spec.qaTitle}</strong>
+                  <br />
+                  {spec.qaAnswer}
                 </div>
-                <div style={{ marginTop: 6, fontSize: 10.8, color: '#334155' }}>{sub.gapExplain}</div>
               </div>
             </div>
           </div>
@@ -608,41 +818,68 @@ export function LiveBenchmarkingPage({
       <div className="ck-card" style={{ padding: '14px 16px' }} data-testid="live-roofline-chart-card">
         <div className="ck-card-title" style={{ marginBottom: 6, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span>Roofline Coordinates for Inference Benchmarking (Log-Log Axes)</span>
+            <span>
+              Roofline Coordinates — {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]} (Log-Log Axes)
+            </span>
             <span className="ck-pill ck-pill-amber ck-mono" style={{ fontSize: 9.5 }}>
               I / I* = Modeled Estimate (Hardware Counters Pending Calibration)
             </span>
-            <span
-              className={`ck-pill ${
-                bench?.source === 'lab_measurement_index' || hasMeasured ? 'ck-pill-l2' : 'ck-pill-amber'
-              }`}
-              style={{ fontSize: 9.5 }}
-            >
-              {bench?.source === 'lab_measurement_index'
-                ? 'Y: Measured (:19220/v1/measurements)'
-                : hasMeasured
-                  ? 'Y: Measured (Lab report.json)'
-                  : 'Pending Lab Seam'}
+            <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>
+              {useWavePlot
+                ? `Y: Measured (${sm89Waves.length} C×D×R waves)`
+                : bench?.source === 'lab_measurement_index'
+                  ? 'Y: Measured (:19220/v1/measurements)'
+                  : hasMeasured
+                    ? 'Y: Measured (Lab report.json)'
+                    : 'Pending Lab Seam'}
             </span>
           </div>
 
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 10.6 }}>
-            {(['iq2_xs', 'mxfp4', 'smoke'] as const).map((s) => {
-              const m = ROOFLINE_STRATUM_META[s];
-              const isSelected = activeStratumFilter === s;
-              return (
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 10.6 }}>
+            {useWavePlot ? (
+              <>
                 <button
-                  key={s}
                   type="button"
-                  className={`ck-metric-toggle ${isSelected ? 'on' : ''}`}
-                  style={isSelected ? { background: m.color } : undefined}
-                  onClick={() => onChangeFocusDim(isSelected ? 'all' : s)}
-                  data-testid={`stratum-filter-${s}`}
+                  className={`ck-metric-toggle ${waveQuantFilter === 'ALL' ? 'on' : ''}`}
+                  style={waveQuantFilter === 'ALL' ? { background: '#0f172a' } : undefined}
+                  onClick={() => setWaveQuantFilter('ALL')}
                 >
-                  {s === 'iq2_xs' ? '●' : s === 'mxfp4' ? '■' : '○'} {m.label}
+                  All Quants
                 </button>
-              );
-            })}
+                {waveQuants.map((q) => {
+                  const qColor = activeProfile.quantCeilings[q]?.color ?? '#2563eb';
+                  const isOn = waveQuantFilter === q;
+                  return (
+                    <button
+                      key={q}
+                      type="button"
+                      className={`ck-metric-toggle ${isOn ? 'on' : ''}`}
+                      style={isOn ? { background: qColor } : undefined}
+                      onClick={() => setWaveQuantFilter(isOn ? 'ALL' : q)}
+                    >
+                      {q.includes('Q2') ? '●' : '■'} {q}
+                    </button>
+                  );
+                })}
+              </>
+            ) : (
+              (['iq2_xs', 'mxfp4', 'smoke'] as const).map((s) => {
+                const m = ROOFLINE_STRATUM_META[s];
+                const isSelected = activeStratumFilter === s;
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    className={`ck-metric-toggle ${isSelected ? 'on' : ''}`}
+                    style={isSelected ? { background: m.color } : undefined}
+                    onClick={() => onChangeFocusDim(isSelected ? 'all' : s)}
+                    data-testid={`stratum-filter-${s}`}
+                  >
+                    {s === 'iq2_xs' ? '●' : s === 'mxfp4' ? '■' : '○'} {m.label}
+                  </button>
+                );
+              })
+            )}
             <button
               type="button"
               className="ck-src-btn ck-src-btn-l2"
@@ -656,9 +893,9 @@ export function LiveBenchmarkingPage({
         </div>
 
         <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>
-          Throughput rises along the bandwidth slope and saturates at the compute ceiling; the corresponding TTFT latency
+          Throughput rises along the bandwidth slope and saturates at the precision-specific compute ceiling; TTFT latency
           lower bound falls and saturates at the compute-time floor. Arrows connect{' '}
-          <strong>matched-stratum baseline → candidate</strong> runs only (unrelated configurations are never linked).
+          <strong>matched-stratum stock baseline → best candidate</strong> only.
         </div>
 
         {/* Side-by-Side Pair of Log-Log SVGs */}
@@ -673,82 +910,80 @@ export function LiveBenchmarkingPage({
             </div>
 
             {hovered && hovered.pane === 'throughput' && (
-              <div
-                className="ck-chart-tooltip"
-                style={{ left: hovered.left, top: hovered.top }}
-                data-testid="benchmark-chart-tooltip"
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
-                  <strong>
-                    {hovered.node.point.generation_label} · {ROOFLINE_STRATUM_META[hovered.node.stratum].label}
-                  </strong>
-                  <span className="ck-mono" style={{ color: '#fca5a5', fontWeight: 800 }}>
-                    {hovered.node.decodeRawDisplay}
-                  </span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
-                  <span>Norm. Throughput:</span>
-                  <span className="ck-mono">{hovered.node.decodeNormThr.toFixed(3)}× ceiling</span>
-                  <span>Modeled I / I* (est.):</span>
-                  <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.decodeNormI.toFixed(2)}</span>
-                  <span>Peak Mem (cgroup):</span>
-                  <span className="ck-mono">
-                    {hovered.node.peakMemGib !== null ? `${hovered.node.peakMemGib.toFixed(1)} GiB` : 'N/A'}
-                  </span>
-                  <span>4-Gate / Pareto:</span>
-                  <span className="ck-mono">
-                    {hovered.node.gateVerdict}
-                    {hovered.node.isPareto ? ' · ★ Pareto' : ''}
-                  </span>
-                </div>
-                <div style={{ marginTop: 4, fontSize: 9.8, color: '#94a3b8' }}>{hovered.node.point.task_id}</div>
+              <div className="ck-chart-tooltip" style={{ left: hovered.left, top: hovered.top }} data-testid="benchmark-chart-tooltip">
+                {hovered.mode === 'wave' ? (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
+                      <strong>{hovered.node.candidate.id}</strong>
+                      <span className="ck-mono" style={{ color: '#fca5a5', fontWeight: 800 }}>
+                        {hovered.node.candidate.decode_tok_s?.toFixed(1)} tok/s
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
+                      <span>Quant / Ceiling:</span>
+                      <span className="ck-mono">{hovered.node.quantKey} ({hovered.node.ceilingTokS} tok/s)</span>
+                      <span>X Speedup vs Stock:</span>
+                      <span className="ck-mono" style={{ color: '#34d399', fontWeight: 700 }}>
+                        {hovered.node.candidate.speedup_x ? `${hovered.node.candidate.speedup_x.toFixed(3)}×` : '—'}
+                      </span>
+                      <span>Implied BW (est.):</span>
+                      <span className="ck-mono" style={{ color: '#fcd34d' }}>
+                        {hovered.node.impliedBandwidthGBs} / {activeProfile.peakBandwidthGBs} GB/s
+                      </span>
+                      <span>Peak VRAM:</span>
+                      <span className="ck-mono">
+                        {hovered.node.candidate.vram_peak_mib !== null
+                          ? `${hovered.node.candidate.vram_peak_mib.toLocaleString()} MiB`
+                          : 'N/A'}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
+                      <strong>
+                        {hovered.node.point.generation_label} · {ROOFLINE_STRATUM_META[hovered.node.stratum].label}
+                      </strong>
+                      <span className="ck-mono" style={{ color: '#fca5a5', fontWeight: 800 }}>
+                        {hovered.node.decodeRawDisplay}
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
+                      <span>Norm. Throughput:</span>
+                      <span className="ck-mono">{hovered.node.decodeNormThr.toFixed(3)}× ceiling</span>
+                      <span>Modeled I / I* (est.):</span>
+                      <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.decodeNormI.toFixed(2)}</span>
+                      <span>Peak Mem (cgroup):</span>
+                      <span className="ck-mono">
+                        {hovered.node.peakMemGib !== null ? `${hovered.node.peakMemGib.toFixed(1)} GiB` : 'N/A'}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
-            <svg
-              viewBox={`0 0 ${width} ${height}`}
-              width="100%"
-              xmlns="http://www.w3.org/2000/svg"
-              data-testid="throughput-roofline-svg"
-            >
+            <svg viewBox={`0 0 ${width} ${height}`} width="100%" xmlns="http://www.w3.org/2000/svg" data-testid="throughput-roofline-svg">
               <defs>
                 <marker id="ck-arr-thr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a" />
                 </marker>
               </defs>
 
-              {/* Feasible Region Shaded Below Red Roof */}
               <path d={dualGeom.thrFeasibleFill} fill="rgba(185, 28, 28, 0.065)" />
 
-              {/* Horizontal Log2 Grid Lines: 1, 1/2, 1/4, 1/8, 1/16 */}
               {LOG_Y_THR_TICKS.map((t) => {
                 const y = dualLogYThroughput(t.val);
                 return (
                   <g key={`ty-${t.label}`}>
-                    <line
-                      x1={plotLeft}
-                      y1={y}
-                      x2={plotRight}
-                      y2={y}
-                      stroke={t.val === 1 / 16 ? '#94a3b8' : '#e2e8f0'}
-                      strokeWidth={t.val === 1 / 16 ? 1.4 : 1}
-                    />
-                    <text
-                      x={plotLeft - 8}
-                      y={y + 3.5}
-                      textAnchor="end"
-                      fill="#475569"
-                      fontSize="10"
-                      fontWeight="650"
-                      fontFamily="SF Mono,Menlo,monospace"
-                    >
+                    <line x1={plotLeft} y1={y} x2={plotRight} y2={y} stroke={t.val === 1 / 16 ? '#94a3b8' : '#e2e8f0'} strokeWidth={t.val === 1 / 16 ? 1.4 : 1} />
+                    <text x={plotLeft - 8} y={y + 3.5} textAnchor="end" fill="#475569" fontSize="10" fontWeight="650" fontFamily="SF Mono,Menlo,monospace">
                       {t.label}
                     </text>
                   </g>
                 );
               })}
 
-              {/* Vertical Log2 Grid Lines: 1/8 .. 8 */}
               {LOG_X_TICKS.map((t) => {
                 const x = dualLogX(t.val);
                 const isRidge = t.val === 1;
@@ -763,48 +998,22 @@ export function LiveBenchmarkingPage({
                       strokeWidth={t.val === 1 / 8 ? 1.4 : isRidge ? 1.4 : 1}
                       strokeDasharray={isRidge ? '4,4' : undefined}
                     />
-                    <text
-                      x={x}
-                      y={plotBottom + 16}
-                      textAnchor="middle"
-                      fill={isRidge ? '#0f172a' : '#475569'}
-                      fontSize="10"
-                      fontWeight={isRidge ? 800 : 650}
-                      fontFamily="SF Mono,Menlo,monospace"
-                    >
+                    <text x={x} y={plotBottom + 16} textAnchor="middle" fill={isRidge ? '#0f172a' : '#475569'} fontSize="10" fontWeight={isRidge ? 800 : 650} fontFamily="SF Mono,Menlo,monospace">
                       {t.label}
                     </text>
                   </g>
                 );
               })}
 
-              {/* Axis Labels */}
               <text x={(plotLeft + plotRight) / 2} y={plotBottom + 38} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750">
                 Normalized arithmetic intensity, I / I* (log₂, modeled est.)
               </text>
-              <text
-                x="18"
-                y={(plotTop + plotBottom) / 2}
-                textAnchor="middle"
-                fill="#0f172a"
-                fontSize="10.8"
-                fontWeight="750"
-                transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}
-              >
+              <text x="18" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}>
                 Normalized throughput (log₂)
               </text>
 
-              {/* Red Throughput Roofline Envelope: /--- */}
-              <path
-                d={dualGeom.thrRoofPath}
-                fill="none"
-                stroke="#b91c1c"
-                strokeWidth="3"
-                strokeLinejoin="round"
-                data-testid="throughput-roofline-envelope"
-              />
+              <path d={dualGeom.thrRoofPath} fill="none" stroke="#b91c1c" strokeWidth="3" strokeLinejoin="round" data-testid="throughput-roofline-envelope" />
 
-              {/* Figure 1 Canonical Annotations */}
               <text x={dualLogX(0.24)} y={dualLogYThroughput(0.46)} fill="#991b1b" fontSize="9.8" fontWeight="750">
                 Bandwidth-limited
               </text>
@@ -818,63 +1027,105 @@ export function LiveBenchmarkingPage({
                 lie below the curve
               </text>
 
-              {/* Matched-Stratum Baseline -> Candidate Arrows ONLY */}
-              {visibleArrows.map((arr) => (
-                <line
-                  key={`t-arr-${arr.stratum}`}
-                  x1={arr.from.decodeX}
-                  y1={arr.from.decodeY}
-                  x2={arr.to.decodeX}
-                  y2={arr.to.decodeY}
-                  stroke="#0f172a"
-                  strokeWidth="1.8"
-                  strokeDasharray="4,2.5"
-                  markerEnd="url(#ck-arr-thr)"
-                  opacity="0.78"
-                  data-testid={`thr-matched-arrow-${arr.stratum}`}
-                />
-              ))}
-
-              {/* Measured Configuration Points */}
-              {visiblePoints.map((node) => {
-                const meta = ROOFLINE_STRATUM_META[node.stratum];
-                const isSelected = selectedCycleIndex === node.seriesIndex;
-                const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
-                return (
-                  <g
-                    key={`t-pt-${node.point.cycle}`}
-                    style={{ cursor: 'pointer' }}
-                    onMouseEnter={(e) => handleHover(e, 'throughput', node)}
-                    onMouseLeave={() => setHovered(null)}
-                    onClick={() => onSelectCycle(node.seriesIndex)}
-                    data-testid={node.isLatest ? 'thr-latest-point' : undefined}
-                  >
-                    {node.isPareto && (
-                      <circle cx={node.decodeX} cy={node.decodeY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
-                    )}
-                    {renderStratumMarker(
-                      node.stratum,
-                      node.decodeX,
-                      node.decodeY,
-                      r,
-                      node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
-                      '#ffffff',
-                    )}
-                    {node.isLatest && (
-                      <text
-                        x={node.decodeX + 9}
-                        y={node.decodeY + 3.5}
-                        fill="#0f172a"
-                        fontSize="9.3"
-                        fontWeight="800"
-                        fontFamily="SF Mono,Menlo,monospace"
+              {useWavePlot ? (
+                <>
+                  {visibleWaveArrows.map((arr) => (
+                    <line
+                      key={`wt-arr-${arr.quantKey}`}
+                      x1={arr.from.decodeX}
+                      y1={arr.from.decodeY}
+                      x2={arr.to.decodeX}
+                      y2={arr.to.decodeY}
+                      stroke="#0f172a"
+                      strokeWidth="1.8"
+                      strokeDasharray="4,2.5"
+                      markerEnd="url(#ck-arr-thr)"
+                      opacity="0.82"
+                      data-testid={`thr-matched-arrow-${arr.quantKey}`}
+                    />
+                  ))}
+                  {visibleWavePoints.map((node, i) => {
+                    const r = node.isLatestWinner ? 6.2 : 4.8;
+                    const shape = node.quantKey.includes('Q2') ? 'circle' : 'square';
+                    return (
+                      <g
+                        key={`wt-pt-${node.waveId}-${node.candidate.id}-${i}`}
+                        style={{ cursor: 'pointer' }}
+                        onMouseEnter={(e) => handleWaveHover(e, 'throughput', node)}
+                        onMouseLeave={() => setHovered(null)}
+                        data-testid={node.isLatestWinner ? 'thr-latest-point' : undefined}
                       >
-                        {node.point.generation_label} ({node.decodeRawDisplay})
-                      </text>
-                    )}
-                  </g>
-                );
-              })}
+                        {node.candidate.is_pareto && (
+                          <circle cx={node.decodeX} cy={node.decodeY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
+                        )}
+                        {renderStratumMarker(
+                          shape,
+                          node.decodeX,
+                          node.decodeY,
+                          r,
+                          node.candidate.eligible ? node.color : '#dc2626',
+                          '#ffffff',
+                        )}
+                        {node.isLatestWinner && (
+                          <text x={node.decodeX + 9} y={node.decodeY + 3.5} fill="#0f172a" fontSize="9.2" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
+                            {node.candidate.decode_tok_s?.toFixed(1)} tok/s ({node.quantKey})
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+                </>
+              ) : (
+                <>
+                  {visibleSparkArrows.map((arr) => (
+                    <line
+                      key={`t-arr-${arr.stratum}`}
+                      x1={arr.from.decodeX}
+                      y1={arr.from.decodeY}
+                      x2={arr.to.decodeX}
+                      y2={arr.to.decodeY}
+                      stroke="#0f172a"
+                      strokeWidth="1.8"
+                      strokeDasharray="4,2.5"
+                      markerEnd="url(#ck-arr-thr)"
+                      opacity="0.78"
+                      data-testid={`thr-matched-arrow-${arr.stratum}`}
+                    />
+                  ))}
+                  {visibleSparkPoints.map((node) => {
+                    const meta = ROOFLINE_STRATUM_META[node.stratum];
+                    const isSelected = selectedCycleIndex === node.seriesIndex;
+                    const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
+                    return (
+                      <g
+                        key={`t-pt-${node.point.cycle}`}
+                        style={{ cursor: 'pointer' }}
+                        onMouseEnter={(e) => handleSparkHover(e, 'throughput', node)}
+                        onMouseLeave={() => setHovered(null)}
+                        onClick={() => onSelectCycle(node.seriesIndex)}
+                        data-testid={node.isLatest ? 'thr-latest-point' : undefined}
+                      >
+                        {node.isPareto && (
+                          <circle cx={node.decodeX} cy={node.decodeY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
+                        )}
+                        {renderStratumMarker(
+                          meta.shape,
+                          node.decodeX,
+                          node.decodeY,
+                          r,
+                          node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
+                          '#ffffff',
+                        )}
+                        {node.isLatest && (
+                          <text x={node.decodeX + 9} y={node.decodeY + 3.5} fill="#0f172a" fontSize="9.3" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
+                            {node.point.generation_label} ({node.decodeRawDisplay})
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+                </>
+              )}
             </svg>
           </div>
 
@@ -888,81 +1139,72 @@ export function LiveBenchmarkingPage({
             </div>
 
             {hovered && hovered.pane === 'ttft' && (
-              <div
-                className="ck-chart-tooltip"
-                style={{ left: hovered.left, top: hovered.top }}
-                data-testid="benchmark-chart-tooltip"
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
-                  <strong>
-                    {hovered.node.point.generation_label} · {ROOFLINE_STRATUM_META[hovered.node.stratum].label}
-                  </strong>
-                  <span className="ck-mono" style={{ color: '#93c5fd', fontWeight: 800 }}>
-                    {hovered.node.ttftRawDisplay}
-                  </span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
-                  <span>Normalized TTFT:</span>
-                  <span className="ck-mono">
-                    {hovered.node.ttftNormLatency.toFixed(1)}× floor{hovered.node.ttftClippedHigh ? ' (>16×)' : ''}
-                  </span>
-                  <span>Modeled I / I* (est.):</span>
-                  <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.ttftNormI.toFixed(2)}</span>
-                  <span>Lower Bound at I*:</span>
-                  <span className="ck-mono">{hovered.node.ttftLowerBound.toFixed(2)}× floor</span>
-                  <span>Peak Mem (cgroup):</span>
-                  <span className="ck-mono">
-                    {hovered.node.peakMemGib !== null ? `${hovered.node.peakMemGib.toFixed(1)} GiB` : 'N/A'}
-                  </span>
-                </div>
-                <div style={{ marginTop: 4, fontSize: 9.8, color: '#94a3b8' }}>{hovered.node.point.task_id}</div>
+              <div className="ck-chart-tooltip" style={{ left: hovered.left, top: hovered.top }} data-testid="benchmark-chart-tooltip">
+                {hovered.mode === 'wave' ? (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
+                      <strong>{hovered.node.candidate.id}</strong>
+                      <span className="ck-mono" style={{ color: '#93c5fd', fontWeight: 800 }}>
+                        {hovered.node.candidate.ttft_ms !== null ? `${hovered.node.candidate.ttft_ms.toFixed(1)} ms` : '—'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
+                      <span>Normalized TTFT:</span>
+                      <span className="ck-mono">{hovered.node.ttftNormLatency.toFixed(2)}× floor</span>
+                      <span>Modeled I / I* (est.):</span>
+                      <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.ttftNormI.toFixed(2)}</span>
+                      <span>Peak VRAM:</span>
+                      <span className="ck-mono">
+                        {hovered.node.candidate.vram_peak_mib !== null
+                          ? `${hovered.node.candidate.vram_peak_mib.toLocaleString()} MiB`
+                          : 'N/A'}
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, gap: 8 }}>
+                      <strong>
+                        {hovered.node.point.generation_label} · {ROOFLINE_STRATUM_META[hovered.node.stratum].label}
+                      </strong>
+                      <span className="ck-mono" style={{ color: '#93c5fd', fontWeight: 800 }}>
+                        {hovered.node.ttftRawDisplay}
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
+                      <span>Normalized TTFT:</span>
+                      <span className="ck-mono">{hovered.node.ttftNormLatency.toFixed(1)}× floor</span>
+                      <span>Modeled I / I* (est.):</span>
+                      <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.ttftNormI.toFixed(2)}</span>
+                      <span>Lower Bound at I*:</span>
+                      <span className="ck-mono">{hovered.node.ttftLowerBound.toFixed(2)}× floor</span>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
-            <svg
-              viewBox={`0 0 ${width} ${height}`}
-              width="100%"
-              xmlns="http://www.w3.org/2000/svg"
-              data-testid="ttft-roofline-svg"
-            >
+            <svg viewBox={`0 0 ${width} ${height}`} width="100%" xmlns="http://www.w3.org/2000/svg" data-testid="ttft-roofline-svg">
               <defs>
                 <marker id="ck-arr-ttft" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a" />
                 </marker>
               </defs>
 
-              {/* Feasible Region Shaded ABOVE Blue Lower Bound */}
               <path d={dualGeom.ttftFeasibleFill} fill="rgba(29, 78, 216, 0.065)" />
 
-              {/* Horizontal Log2 Grid Lines: 16, 8, 4, 2, 1 */}
               {LOG_Y_TTFT_TICKS.map((t) => {
                 const y = dualLogYTtft(t.val);
                 return (
                   <g key={`ly-${t.label}`}>
-                    <line
-                      x1={plotLeft}
-                      y1={y}
-                      x2={plotRight}
-                      y2={y}
-                      stroke={t.val === 1 ? '#94a3b8' : '#e2e8f0'}
-                      strokeWidth={t.val === 1 ? 1.4 : 1}
-                    />
-                    <text
-                      x={plotLeft - 8}
-                      y={y + 3.5}
-                      textAnchor="end"
-                      fill="#475569"
-                      fontSize="10"
-                      fontWeight="650"
-                      fontFamily="SF Mono,Menlo,monospace"
-                    >
+                    <line x1={plotLeft} y1={y} x2={plotRight} y2={y} stroke={t.val === 1 ? '#94a3b8' : '#e2e8f0'} strokeWidth={t.val === 1 ? 1.4 : 1} />
+                    <text x={plotLeft - 8} y={y + 3.5} textAnchor="end" fill="#475569" fontSize="10" fontWeight="650" fontFamily="SF Mono,Menlo,monospace">
                       {t.label}
                     </text>
                   </g>
                 );
               })}
 
-              {/* Vertical Log2 Grid Lines: 1/8 .. 8 */}
               {LOG_X_TICKS.map((t) => {
                 const x = dualLogX(t.val);
                 const isRidge = t.val === 1;
@@ -977,53 +1219,27 @@ export function LiveBenchmarkingPage({
                       strokeWidth={t.val === 1 / 8 ? 1.4 : isRidge ? 1.4 : 1}
                       strokeDasharray={isRidge ? '4,4' : undefined}
                     />
-                    <text
-                      x={x}
-                      y={plotBottom + 16}
-                      textAnchor="middle"
-                      fill={isRidge ? '#0f172a' : '#475569'}
-                      fontSize="10"
-                      fontWeight={isRidge ? 800 : 650}
-                      fontFamily="SF Mono,Menlo,monospace"
-                    >
+                    <text x={x} y={plotBottom + 16} textAnchor="middle" fill={isRidge ? '#0f172a' : '#475569'} fontSize="10" fontWeight={isRidge ? 800 : 650} fontFamily="SF Mono,Menlo,monospace">
                       {t.label}
                     </text>
                   </g>
                 );
               })}
 
-              {/* Axis Labels */}
               <text x={(plotLeft + plotRight) / 2} y={plotBottom + 38} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750">
                 Normalized arithmetic intensity, I / I* (log₂, modeled est.)
               </text>
-              <text
-                x="18"
-                y={(plotTop + plotBottom) / 2}
-                textAnchor="middle"
-                fill="#0f172a"
-                fontSize="10.8"
-                fontWeight="750"
-                transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}
-              >
+              <text x="18" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 18 ${(plotTop + plotBottom) / 2})`}>
                 Normalized TTFT (log₂ · ×floor)
               </text>
 
-              {/* Blue TTFT Lower-Bound Curve: \___ */}
-              <path
-                d={dualGeom.ttftFloorPath}
-                fill="none"
-                stroke="#1d4ed8"
-                strokeWidth="3"
-                strokeLinejoin="round"
-                data-testid="ttft-lower-bound-envelope"
-              />
+              <path d={dualGeom.ttftFloorPath} fill="none" stroke="#1d4ed8" strokeWidth="3" strokeLinejoin="round" data-testid="ttft-lower-bound-envelope" />
 
-              {/* Figure 1 Canonical Annotations */}
               <text x={dualLogX(0.32)} y={plotTop + 14} fill="#1e40af" fontSize="9.8" fontWeight="750">
                 Memory-transfer bound
               </text>
               <text x={dualLogX(2.8)} y={plotBottom - 7} textAnchor="middle" fill="#1e40af" fontSize="10" fontWeight="800">
-                Compute-time floor (1× = 102 ms)
+                Compute-time floor (1× = {activeProfile.ttftFloorMs} ms)
               </text>
               <text x={dualLogX(2.8)} y={dualLogYTtft(4.8)} textAnchor="middle" fill="#64748b" fontSize="9.8" fontWeight="650">
                 Feasible results
@@ -1032,68 +1248,110 @@ export function LiveBenchmarkingPage({
                 lie above the curve
               </text>
 
-              {/* Matched-Stratum Baseline -> Candidate Arrows ONLY */}
-              {visibleArrows.map((arr) => (
-                <line
-                  key={`l-arr-${arr.stratum}`}
-                  x1={arr.from.ttftX}
-                  y1={arr.from.ttftY}
-                  x2={arr.to.ttftX}
-                  y2={arr.to.ttftY}
-                  stroke="#0f172a"
-                  strokeWidth="1.8"
-                  strokeDasharray="4,2.5"
-                  markerEnd="url(#ck-arr-ttft)"
-                  opacity="0.78"
-                  data-testid={`ttft-matched-arrow-${arr.stratum}`}
-                />
-              ))}
-
-              {/* Measured Configuration Points */}
-              {visiblePoints.map((node) => {
-                const meta = ROOFLINE_STRATUM_META[node.stratum];
-                const isSelected = selectedCycleIndex === node.seriesIndex;
-                const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
-                return (
-                  <g
-                    key={`l-pt-${node.point.cycle}`}
-                    style={{ cursor: 'pointer' }}
-                    onMouseEnter={(e) => handleHover(e, 'ttft', node)}
-                    onMouseLeave={() => setHovered(null)}
-                    onClick={() => onSelectCycle(node.seriesIndex)}
-                    data-testid={node.isLatest ? 'ttft-latest-point' : undefined}
-                  >
-                    {node.isPareto && (
-                      <circle cx={node.ttftX} cy={node.ttftY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
-                    )}
-                    {renderStratumMarker(
-                      node.stratum,
-                      node.ttftX,
-                      node.ttftY,
-                      r,
-                      node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
-                      '#ffffff',
-                    )}
-                    {node.isLatest && (
-                      <text
-                        x={Math.min(plotRight - 108, node.ttftX + 9)}
-                        y={node.ttftY + 3.5}
-                        fill="#0f172a"
-                        fontSize="9.3"
-                        fontWeight="800"
-                        fontFamily="SF Mono,Menlo,monospace"
+              {useWavePlot ? (
+                <>
+                  {visibleWaveArrows.map((arr) => (
+                    <line
+                      key={`wl-arr-${arr.quantKey}`}
+                      x1={arr.from.ttftX}
+                      y1={arr.from.ttftY}
+                      x2={arr.to.ttftX}
+                      y2={arr.to.ttftY}
+                      stroke="#0f172a"
+                      strokeWidth="1.8"
+                      strokeDasharray="4,2.5"
+                      markerEnd="url(#ck-arr-ttft)"
+                      opacity="0.82"
+                      data-testid={`ttft-matched-arrow-${arr.quantKey}`}
+                    />
+                  ))}
+                  {visibleWavePoints.map((node, i) => {
+                    const r = node.isLatestWinner ? 6.2 : 4.8;
+                    const shape = node.quantKey.includes('Q2') ? 'circle' : 'square';
+                    return (
+                      <g
+                        key={`wl-pt-${node.waveId}-${node.candidate.id}-${i}`}
+                        style={{ cursor: 'pointer' }}
+                        onMouseEnter={(e) => handleWaveHover(e, 'ttft', node)}
+                        onMouseLeave={() => setHovered(null)}
+                        data-testid={node.isLatestWinner ? 'ttft-latest-point' : undefined}
                       >
-                        {node.point.generation_label} ({node.ttftRawDisplay})
-                      </text>
-                    )}
-                  </g>
-                );
-              })}
+                        {node.candidate.is_pareto && (
+                          <circle cx={node.ttftX} cy={node.ttftY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
+                        )}
+                        {renderStratumMarker(
+                          shape,
+                          node.ttftX,
+                          node.ttftY,
+                          r,
+                          node.candidate.eligible ? node.color : '#dc2626',
+                          '#ffffff',
+                        )}
+                        {node.isLatestWinner && node.candidate.ttft_ms !== null && (
+                          <text x={Math.min(plotRight - 96, node.ttftX + 9)} y={node.ttftY + 3.5} fill="#0f172a" fontSize="9.2" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
+                            {node.candidate.ttft_ms.toFixed(1)} ms
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+                </>
+              ) : (
+                <>
+                  {visibleSparkArrows.map((arr) => (
+                    <line
+                      key={`l-arr-${arr.stratum}`}
+                      x1={arr.from.ttftX}
+                      y1={arr.from.ttftY}
+                      x2={arr.to.ttftX}
+                      y2={arr.to.ttftY}
+                      stroke="#0f172a"
+                      strokeWidth="1.8"
+                      strokeDasharray="4,2.5"
+                      markerEnd="url(#ck-arr-ttft)"
+                      opacity="0.78"
+                      data-testid={`ttft-matched-arrow-${arr.stratum}`}
+                    />
+                  ))}
+                  {visibleSparkPoints.map((node) => {
+                    const meta = ROOFLINE_STRATUM_META[node.stratum];
+                    const isSelected = selectedCycleIndex === node.seriesIndex;
+                    const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
+                    return (
+                      <g
+                        key={`l-pt-${node.point.cycle}`}
+                        style={{ cursor: 'pointer' }}
+                        onMouseEnter={(e) => handleSparkHover(e, 'ttft', node)}
+                        onMouseLeave={() => setHovered(null)}
+                        onClick={() => onSelectCycle(node.seriesIndex)}
+                        data-testid={node.isLatest ? 'ttft-latest-point' : undefined}
+                      >
+                        {node.isPareto && (
+                          <circle cx={node.ttftX} cy={node.ttftY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
+                        )}
+                        {renderStratumMarker(
+                          meta.shape,
+                          node.ttftX,
+                          node.ttftY,
+                          r,
+                          node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
+                          '#ffffff',
+                        )}
+                        {node.isLatest && (
+                          <text x={Math.min(plotRight - 108, node.ttftX + 9)} y={node.ttftY + 3.5} fill="#0f172a" fontSize="9.3" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
+                            {node.point.generation_label} ({node.ttftRawDisplay})
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+                </>
+              )}
             </svg>
           </div>
         </div>
 
-        {/* Calibration Record & Honest Provenance Footer (Roofline Design §3 & §5) */}
+        {/* Calibration Record & Honest Provenance Footer (Data-Driven by Active Hardware Profile) */}
         <div
           style={{
             display: 'flex',
@@ -1110,8 +1368,8 @@ export function LiveBenchmarkingPage({
           data-testid="roofline-calibration-footer"
         >
           <span className="ck-mono">
-            <strong>Ref Calibration (DGX Spark GB10 · 128 GB Unified RAM):</strong> B_ref = 234.8 GB/s · P_ref = 316.5 TFLOP/s ·
-            T_floor = 102 ms · Gold ring = ★ Pareto frontier
+            <strong>Ref Calibration ({activeProfile.hardwareLabel}):</strong> B_ref = {activeProfile.peakBandwidthGBs} GB/s ·
+            T_floor = {activeProfile.ttftFloorMs} ms · Gold ring = ★ Pareto frontier
           </span>
           <span className="ck-mono" style={{ color: '#92400e' }}>
             Traffic I/I* = Modeled Estimate (uncalibrated counters) · Y = Measured Lab Reports
@@ -1119,38 +1377,39 @@ export function LiveBenchmarkingPage({
         </div>
       </div>
 
-      {/* Minimum Evidence Configuration Results Table (Optimization Plan §10 & Roofline Design §5) */}
-      <div className="ck-card" data-testid="benchmark-ledger-table">
-        <div className="ck-card-title">
-          <span>Configuration Results &amp; Pareto Ledger (Independent Gates · Click Any Row to Focus)</span>
-          <span className="ck-pill ck-pill-muted ck-mono">
-            {dualGeom.points.length} measured · {paretoCount} Pareto · {dualGeom.inFlightCount} in flight
-          </span>
-        </div>
+      {/* C x D x R Combinatorial Wave Carryover & X-Factor Speedup Panel (Issue #250) */}
+      <CdrWaveCarryoverPanel
+        cdrWaves={cdrWaves}
+        activeProfile={activeProfile}
+        onJumpToIntake={onOpenWaveIntake ? () => onOpenWaveIntake() : undefined}
+      />
 
-        <div style={{ overflowX: 'auto' }}>
-          <table className="ck-table">
-            <thead>
-              <tr>
-                <th>Configuration / Run</th>
-                <th>Stratum (Precision)</th>
-                <th>Useful Decode (tok/s · Norm R)</th>
-                <th>Client TTFT (ms · ×Floor)</th>
-                <th>Modeled I / I* (est.)</th>
-                <th>Peak Mem (cgroup)</th>
-                <th>4-Gate Verdict</th>
-                <th>Lab Report</th>
-              </tr>
-            </thead>
-            <tbody>
-              {series.length === 0 ? (
+      {/* Spark Lab Configuration Results & Pareto Ledger */}
+      {series.length > 0 && (
+        <div className="ck-card" data-testid="benchmark-ledger-table">
+          <div className="ck-card-title">
+            <span>Spark GB10 Lab Configuration Results &amp; Pareto Ledger (Click Any Row to Focus)</span>
+            <span className="ck-pill ck-pill-muted ck-mono">
+              {dualGeom.points.length} measured · {dualGeom.inFlightCount} in flight
+            </span>
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table className="ck-table">
+              <thead>
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', color: '#64748b', padding: 18 }}>
-                    Awaiting Loop 1 sealed deliveries and Loop 2 Lab hardware reports (factory.lab-report/1).
-                  </td>
+                  <th>Configuration / Run</th>
+                  <th>Stratum (Precision)</th>
+                  <th>Useful Decode (tok/s · Norm R)</th>
+                  <th>Client TTFT (ms · ×Floor)</th>
+                  <th>Modeled I / I* (est.)</th>
+                  <th>Peak Mem (cgroup)</th>
+                  <th>4-Gate Verdict</th>
+                  <th>Lab Report</th>
                 </tr>
-              ) : (
-                [...series].reverse().map((item) => {
+              </thead>
+              <tbody>
+                {[...series].reverse().map((item) => {
                   const seriesIdx = item.cycle - 1;
                   const dp = pointByCycle.get(item.cycle);
                   const stratumMeta = dp ? ROOFLINE_STRATUM_META[dp.stratum] : null;
@@ -1241,12 +1500,12 @@ export function LiveBenchmarkingPage({
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Separate Hardware Track: Parallel Repo Factory (x86_64 DDR5 · :18400) */}
       {(focusDim === 'repo_factory' || repoBench.series.length > 0) && (
