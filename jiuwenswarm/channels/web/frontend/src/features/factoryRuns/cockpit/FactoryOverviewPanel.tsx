@@ -310,10 +310,10 @@ guards:
                   className="ck-btn ck-btn-l1"
                   style={{ padding: '3px 9px', fontSize: 10.5 }}
                   onClick={() => setShowPlannerDemo((prev) => !prev)}
-                  data-testid="planner-demo-play-btn"
+                  data-testid="planner-orchestration-play-btn"
                 >
                   <Play size={10} aria-hidden />
-                  <span>{showPlannerDemo ? 'Hide Demo' : 'Play Demo (16.5s)'}</span>
+                  <span>{showPlannerDemo ? 'Hide Synthesis' : 'Play Orchestration'}</span>
                 </button>
                 <span className="ck-pill ck-pill-l2">TLC Pass Rate: {tlcPct}</span>
                 {renderStage && (
@@ -704,10 +704,10 @@ guards:
                 setShowPlannerDemo(true);
                 onChangeSubTab('planner');
               }}
-              data-testid="summary-planner-demo-btn"
+              data-testid="summary-planner-play-btn"
             >
               <Play size={10} aria-hidden />
-              <span>Demo</span>
+              <span>Play</span>
             </button>
             <button
               type="button"
