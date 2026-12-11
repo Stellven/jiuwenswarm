@@ -21,6 +21,7 @@ from jiuwenswarm.factory import release
 from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.lab_manager import PAIRED_VERIFICATION_EXTENSION as EXTENSION, admission_problems, paired_stock_arm
 from jiuwenswarm.factory.lab_report_markdown import render
+from jiuwenswarm.factory.lab_screening import BIT_EXACT, HANDOFF_FIELDS, QUALITY, gate_policy
 from jiuwenswarm.factory.lab_source_models import RESERVED_ARGS
 
 ARTIFACT = "activation-parity-prefix.json"
@@ -57,19 +58,21 @@ def _token_ids(value):
 def _fixture(package, *, native=False):
     contract = package["contract"]["document"]
     extension = contract["extensions"][EXTENSION]
-    required = {
-        "env_gate", "marker", "baseline_image_id", "pack_sha256",
-    }
-    _require(isinstance(extension, dict) and required <= set(extension) <= required | {"activity_counter", PROMOTE_WARMED},
-             "Expected a gate, activation marker, stock identity and pack digest")
-    _require(all(isinstance(value, str) for key, value in extension.items() if key != PROMOTE_WARMED),
+    required = {"env_gate", "marker", "pack_sha256"}
+    policy_fields = HANDOFF_FIELDS | {"gate_policy"}
+    _require(isinstance(extension, dict) and required <= set(extension)
+             <= required | policy_fields | {"baseline_image_id", "activity_counter", PROMOTE_WARMED},
+             "Expected a gate, activation marker and pack digest")
+    _require(all(isinstance(value, str) for key, value in extension.items()
+                 if key != PROMOTE_WARMED and key not in HANDOFF_FIELDS),
              "Expected string fixture settings")
+    policy = gate_policy(extension)
+    policy_declared = bool(policy_fields.intersection(extension))
     _require(type(extension.get(PROMOTE_WARMED, False)) is bool, f"Expected a boolean {PROMOTE_WARMED}")
     _require(re.fullmatch(r"LLAMA_[A-Z0-9_]+", extension["env_gate"])
              and not extension["env_gate"].startswith("LLAMA_ARG_"), "Unsupported feature gate")
     _require(0 < len(extension["marker"]) <= 256 and extension["marker"].isprintable(),
              "Expected a single literal feature-path marker")
-    _require(re.fullmatch(r"sha256:[0-9a-f]{64}", extension["baseline_image_id"]), "Expected a stock SHA-256 identity")
     _require(re.fullmatch(r"[0-9a-f]{64}", extension["pack_sha256"]), "Expected a pack SHA-256")
     _require("activity_counter" not in extension or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", extension["activity_counter"]),
              "Expected a single native activity counter name")
@@ -79,8 +82,15 @@ def _fixture(package, *, native=False):
 
     roles = {arm["role"]: arm["id"] for arm in contract["arms"]}
     task = package["lab_task"]
-    _require(len(contract["arms"]) == 2 and set(roles) == {"baseline", "candidate"}
-             and set(task["arms"]) == set(roles.values()), "Expected declared baseline and candidate arms")
+    stock = "baseline" in roles
+    allowed_roles = ({"baseline", "candidate"}, {"candidate"}) if policy_declared else ({"baseline", "candidate"},)
+    _require(len(contract["arms"]) == len(roles) and set(roles) in allowed_roles
+             and set(task["arms"]) == set(roles.values()), "Expected the sealed Stage 1 arms")
+    if stock:
+        _require(re.fullmatch(r"sha256:[0-9a-f]{64}", extension.get("baseline_image_id", "")),
+                 "The planned baseline requires a stock SHA-256 identity")
+    else:
+        _require("baseline_image_id" not in extension, "A candidate-only contract cannot pin a stock arm")
     workload = contract["workload"]
     requests = workload["requests"]
     _require(workload["tool"] == "llama-server" and len(requests) == 2,
@@ -90,9 +100,9 @@ def _fixture(package, *, native=False):
              and not any(protocol.get(key) for key in ("discard_first_request", "confidence", "quiet"))
              and protocol.get("cold_load", "not_recorded") == "not_recorded",
              "The paired fixture measures one sequential pass after readiness")
-    launches = 3
+    launches = 3 if stock else 2
     if extension.get(PROMOTE_WARMED):
-        launches += 2 if native else 1
+        launches += 2 if native and stock else 1
     _require(contract.get("limits", {}).get("gpu_launches", launches) >= launches
              and task.get("constraints", {}).get("max_gpu_launches", launches) >= launches,
              f"The paired fixture requires a budget of {launches} isolated launches")
@@ -113,9 +123,13 @@ def _fixture(package, *, native=False):
 
     request_ids = {request["id"] for request in requests}
     correctness = contract["correctness"]
-    _require(correctness.get("equivalence") == "bit_exact_tokens"
-             and not (correctness.get("reference") or {}).get("output_sha256"),
-             "Expected greedy token parity against the live stock arm")
+    reference = correctness.get("reference") or {}
+    _require((policy == QUALITY or correctness.get("equivalence") == "bit_exact_tokens")
+             and not reference.get("output_sha256"),
+             "Expected a Stage 1 contract without a fixed output hash")
+    if policy_declared and policy == BIT_EXACT and reference:
+        _require(reference.get("arm") == roles.get("baseline", roles["candidate"]),
+                 "The Stage 1 exact reference must identify its planned stock or candidate opt-out")
     declared_checks = {check["id"] for check in correctness["checks"]}
     declared_metrics = contract["measurement"]["metrics"]
     for test in task["tests"]:
@@ -175,8 +189,10 @@ def _admission(package, request_id, extension, roles):
     lab_task = package["lab_task"]
     contract = package["contract"]["document"]
     subjects = package["subjects"]
-    _require(paired_stock_arm(contract, lab_task, subjects) == roles["baseline"],
-             "The baseline arm must name the contract's pinned stock subject", code)
+    stock_arm = roles.get("baseline")
+    if stock_arm is not None:
+        _require(paired_stock_arm(contract, lab_task, subjects) == stock_arm,
+                 "The baseline arm must name the contract's pinned stock subject", code)
     candidate_subject = subjects[lab_task["arms"][roles["candidate"]]["subject"]]
     _require(candidate_subject["kind"] == "container_image"
              and candidate_subject["identity"].get("id") in (engine["config"]["digest"], engine["manifest"]["digest"])
@@ -218,9 +234,12 @@ def _admission(package, request_id, extension, roles):
                  "Lab task arguments differ from the sealed launch")
         _require(all(arms[arm_id].get("env", {}).get(key) == value for key, value in spec.get("env", {}).items()),
                  "Lab task environment differs from the sealed launch")
-    baseline, candidate = (arms[roles[role]] for role in ("baseline", "candidate"))
+    candidate = arms[roles["candidate"]]
+    baseline = arms[stock_arm] if stock_arm is not None else None
+    gate_policy(extension, launch=candidate)
     gate = extension["env_gate"]
-    _require(baseline.get("env", {}).get(gate) in (None, "0") and candidate.get("env", {}).get(gate) == "1",
+    _require((baseline is None or baseline.get("env", {}).get(gate) in (None, "0"))
+             and candidate.get("env", {}).get(gate) == "1",
              "The sealed launch must enable the gate only on the candidate")
 
     def common(arm):
@@ -229,11 +248,11 @@ def _admission(package, request_id, extension, roles):
         }
 
     argv, mounts, limits, env = common(candidate)
-    _require(common(baseline) == (argv, mounts, limits, env),
+    _require(baseline is None or common(baseline) == (argv, mounts, limits, env),
              "Paired launch settings must match apart from the gate and n-cpu-moe")
     workload = contract["workload"]
-    _require(not workload.get("argv") or workload["argv"] == baseline.get("argv"),
-             "Contract and stock release launch arguments differ")
+    _require(not workload.get("argv") or workload["argv"] == (baseline or candidate).get("argv"),
+             "Contract and release launch arguments differ")
     _require(not workload.get("env") or all(candidate.get("env", {}).get(key) == value
                                            for key, value in workload["env"].items()),
              "Contract and release launch environment differ")
@@ -390,7 +409,7 @@ def _exercise(port, requests, arm, marker=None, read_logs=None, context=None):
                 row["activation_marker"] = any(marker in log for log in row["request_logs"])
 
 
-def _proofs(arms, requests):
+def _proofs(arms, requests, *, gate_policy=BIT_EXACT, baseline=True, strict=False):
     fresh_id, extended_id = [request["id"] for request in requests]
     stock, candidate, off = [arms.get(role, {}).get("requests", {}) for role in ("baseline", "candidate", "opt_out")]
     all_ids = (fresh_id, extended_id)
@@ -399,14 +418,16 @@ def _proofs(arms, requests):
         return dict(verdict="pass" if passed else "fail" if failed else "not_run",
                     code="verified" if passed else problem)
 
-    def parity(other, request_id):
-        a, b = stock.get(request_id, {}), other.get(request_id, {})
+    def parity(reference, other, request_id):
+        a, b = reference.get(request_id, {}), other.get(request_id, {})
         if not (a.get("complete") and b.get("complete")) or a["input_ids"] != b["input_ids"]:
             return None
         return a["output_ids"] == b["output_ids"]
 
-    paired = {request_id: parity(candidate, request_id) for request_id in all_ids}
-    off_paired = [parity(off, request_id) for request_id in all_ids]
+    exact = gate_policy == BIT_EXACT
+    reference = stock if baseline else off
+    paired = {request_id: parity(reference, candidate, request_id) if exact else None for request_id in all_ids}
+    off_paired = [parity(stock, off, request_id) for request_id in all_ids] if exact and baseline else []
     on_markers = [row.get("activation_marker") for row in candidate.values() if row.get("complete")]
     off_markers = [off.get(request_id, {}).get("activation_marker") for request_id in all_ids]
     candidate_run = arms.get("candidate", {})
@@ -415,7 +436,7 @@ def _proofs(arms, requests):
                      and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     else:
         activated = any(marker is True for marker in on_markers)
-        if candidate_run.get("startup_marker_lines"):
+        if not strict and candidate_run.get("startup_marker_lines"):
             activated = (not candidate_run.get("diagnostic")
                          and all(candidate.get(request_id, {}).get("complete") for request_id in all_ids))
     stock_marker = arms.get("baseline", {}).get("marker_in_full_log")
@@ -425,13 +446,16 @@ def _proofs(arms, requests):
         fresh, extended = (rows.get(request_id, {}) for request_id in all_ids)
         reuse[role] = _prefix_reused(fresh, extended)
 
+    off_complete = all(off.get(request_id, {}).get("complete") for request_id in all_ids)
     checks = {
-        "candidate_activation": verdict(activated and stock_marker is False, stock_marker,
+        "candidate_activation": verdict(activated and (not baseline or stock_marker is False), stock_marker,
                                         "activation_marker_in_stock" if stock_marker else "activation_marker_absent"),
-        "candidate_opt_out": verdict(activated and off_marker is False and off_markers == [False, False] and all(off_paired),
+        "candidate_opt_out": verdict(activated and off_complete and off_marker is False
+                                     and off_markers == [False, False] and all(off_paired),
                                      off_marker is True or True in off_markers or False in off_paired,
                                      "opt_out_not_verified"),
         "greedy_token_parity": verdict(all(paired.values()), False in paired.values(),
+                                      "held_out_quality_required" if not exact else
                                       "greedy_token_mismatch" if False in paired.values() else "greedy_tokens_unproven"),
         "exact_prefix_reuse": verdict(reuse["candidate"], False, "prefix_reuse_unobserved"),
     }
@@ -477,18 +501,20 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
     document, identity, admission_id = _admission(package, request_id, extension, roles)
     engine = document["engine"]
     candidate_image = engine["config"]["digest"]
-    baseline_image = extension["baseline_image_id"]
+    baseline_image = extension.get("baseline_image_id")
     evidence.update(pack=identity, admission_id=admission_id, release_digest=package["release"]["digest"],
                     engine_manifest_digest=engine["manifest"]["digest"], launch_digest=document["launch"]["digest"])
     if prepare_native is not None:
         launch = prepare_native(document, baseline_image)
     else:
-        _require(baseline_image != candidate_image, "Stock and candidate must identify distinct images")
-        _inspect_image(baseline_image)
+        if baseline_image is not None:
+            _require(baseline_image != candidate_image, "Stock and candidate must identify distinct images")
+            _inspect_image(baseline_image)
         load_image(document)
         _inspect_image(candidate_image)
 
-    for role in ("baseline", "candidate", "opt_out"):
+    execution_roles = ("baseline", "candidate", "opt_out") if "baseline" in roles else ("candidate", "opt_out")
+    for role in execution_roles:
         baseline = role == "baseline"
         arm_id = roles["baseline" if baseline else "candidate"]
         image_id = baseline_image if baseline else candidate_image
@@ -690,7 +716,7 @@ def _run_warmed(document, request_id, files, extension, arm, requests, record, a
     record["reused_prefix"] = _warm_metrics(reused_rows)
     boundary = record["launch"]["peak_memory_boundary"]
     peak = record["launch"]["peak_memory_bytes"] if boundary in (
-        "container_cgroup_memory_peak", "process_rss_hwm") else None
+        "container_cgroup_memory_peak", "process_rss_hwm", "nvidia_smi_sampled_process_vram") else None
     record["peak_memory_bytes"] = peak
     record["peak_memory_boundary"] = boundary
     complete = peak is not None and all(
@@ -721,7 +747,10 @@ def _warmed_section(warmed):
             values.append(f"{value:.2f} {unit}" if value is not None else f"{unit} unavailable")
         lines.append(f'{label} medians: {", ".join(values)}.')
     peak = warmed["peak_memory_bytes"]
-    label = "Peak process RSS" if warmed["launch"].get("execution_mode") == "native_x86_64" else "Peak container memory"
+    label = {
+        "native_x86_64": "Peak process RSS",
+        "native_bluezone_cuda": "Peak sampled GPU VRAM",
+    }.get(warmed["launch"].get("execution_mode"), "Peak container memory")
     lines.append(f"{label}: {peak} bytes." if peak is not None else f"{label} unavailable.")
     return " ".join(lines)
 
@@ -739,7 +768,7 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
             role = next((role for role, name in roles.items() if name == arm), None)
             if check := test.get("check"):
                 proof = proofs.get(check)
-                if proof and check == "greedy_token_parity":
+                if proof and check == "greedy_token_parity" and evidence.get("gate_policy") != QUALITY:
                     values = [paired.get(rid) for rid in test.get("requests", paired)]
                     proof = dict(verdict="fail" if False in values else "pass" if values and all(values) else "not_run",
                                  code="greedy_token_mismatch" if False in values else
@@ -811,6 +840,8 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
             outcome = "partial"
         codes.extend(row.get("diagnostic", {}).get("code", "warmed_measurements_incomplete")
                      for row in warmed_arms if row["status"] in {"partial", "failed"})
+    if evidence.get("quality_gate") and outcome == "completed":
+        outcome = "partial"
     summary = f"Paired greedy verification {outcome}."
     if codes:
         summary += " " + ", ".join(dict.fromkeys(codes)) + "."
@@ -823,8 +854,11 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     report = dict(outcome=outcome, summary=summary, setup=setup, results=results, checks=checks, not_run=not_run,
                   limits=[], sections=dict(setup=f"{host}/{profile}", results=summary,
                                            deviations=", ".join(dict.fromkeys(codes)) or "None."))
+    if evidence.get("quality_gate"):
+        report["sections"]["quality_gate"] = "Pending held-out non-inferiority evidence (#228)."
+        report["limits"].append("Stage 1 screening alone cannot establish model quality non-inferiority.")
     if smoke:
-        report["sections"].update(smoke=f'{smoke["status"].title()}. See {ARTIFACT} for activation and greedy parity.',
+        report["sections"].update(smoke=f'{smoke["status"].title()}. See {ARTIFACT} for Stage 1 evidence.',
                                   warmed_benchmark=_warmed_section(warmed))
         if "stock_warmed_reused" in warmed:
             report["stock_warmed_reused"] = warmed["stock_warmed_reused"]
@@ -866,12 +900,25 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
     promote = isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
     smoke_start = time.monotonic_ns()
     native = prepare_native is not None
+    policy = BIT_EXACT
+    policy_declared = False
     pending_stock = None
     try:
         extension, roles, requests = _fixture(package, native=native)
         evidence["fixture"] = extension
+        policy_declared = bool((HANDOFF_FIELDS | {"gate_policy"}).intersection(extension))
+        policy = gate_policy(extension)
+        if policy_declared:
+            evidence["gate_policy"] = policy
+            if policy == QUALITY:
+                evidence["quality_gate"] = dict(status="pending", required="held_out_non_inferiority")
+            else:
+                evidence["parity_reference"] = "baseline" if "baseline" in roles else "opt_out"
         document, launch = _run_arms(package, request_id, files, extension, roles, requests, evidence, await_server,
                                      launch, load_image, prepare_native)
+        candidate_launch = evidence["arms"].get("candidate", {}).get("launch", {})
+        if mode := candidate_launch.get("execution_mode"):
+            evidence["execution_mode"] = mode
         request_diagnostics = (row["diagnostic"] for arm in evidence["arms"].values()
                                for row in arm["requests"].values() if "diagnostic" in row)
         unsupported = next((item for item in request_diagnostics if item["recipient"] == "lab_manager"), None)
@@ -883,7 +930,11 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
                 if "input_ids" in (row := arm["requests"].get(request["id"], {}))
             }
             _require(len(inputs) <= 1, f"Arm tokenization differs for request {request['id']}", "pack_or_manifest_mismatch")
-        proofs, paired, reuse = _proofs(evidence["arms"], requests)
+        proofs, paired, reuse = _proofs(evidence["arms"], requests, gate_policy=policy,
+                                        baseline="baseline" in roles, strict=policy_declared)
+        if policy_declared and not any(test.get("check") == "exact_prefix_reuse"
+                                       for test in package["lab_task"]["tests"]):
+            proofs.pop("exact_prefix_reuse")
     except VerificationError as exc:
         evidence["diagnostic"] = exc.diagnostic
     except (KeyError, TypeError, AttributeError, ValueError) as exc:
@@ -892,7 +943,14 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
         evidence["diagnostic"] = dict(code="engine_preparation_failed", recipient="lab_manager", message=str(exc))
     evidence.update(checks=proofs, parity_by_request=paired, exact_prefix_reuse_by_arm=reuse)
     if promote:
-        required = CHECKS if native else ("candidate_activation", "greedy_token_parity")
+        if policy_declared:
+            required = {"candidate_activation", "candidate_opt_out"}
+            if policy == BIT_EXACT:
+                required.add("greedy_token_parity")
+            if "exact_prefix_reuse" in proofs:
+                required.add("exact_prefix_reuse")
+        else:
+            required = CHECKS if native else ("candidate_activation", "greedy_token_parity")
         smoke_passed = (
             "diagnostic" not in evidence
             and all(proofs.get(check, {}).get("verdict") == "pass" for check in required)
@@ -907,12 +965,14 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
         if smoke_passed:
             warm_start = time.monotonic_ns()
             stock, reused = {}, False
-            if native:
-                cache = os.environ.get("FACTORY_LAB_STOCK_WARMED_CACHE")
+            if native and "baseline" in roles:
+                baseline = evidence["arms"]["baseline"]
+                cache = None
+                if baseline["launch"].get("execution_mode") == "native_x86_64":
+                    cache = os.environ.get("FACTORY_LAB_STOCK_WARMED_CACHE")
                 if cache:
                     cache_path = Path(cache).expanduser()
-                    identity = _stock_warmed_identity(document, extension, roles["baseline"], requests,
-                                                      evidence["arms"]["baseline"])
+                    identity = _stock_warmed_identity(document, extension, roles["baseline"], requests, baseline)
                     if cached := _load_stock_warmed(cache_path, identity):
                         stock, reused = cached, True
                 if not reused:
@@ -924,7 +984,7 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
             candidate_start = time.monotonic_ns()
             _run_warmed(document, request_id, files, extension, roles["candidate"], requests, warmed,
                         await_server, launch)
-            if native:
+            if native and "baseline" in roles:
                 warmed.update(stock=stock, stock_warmed_reused=reused)
             end = time.monotonic_ns()
             warmed["candidate_elapsed_ns"] = end - candidate_start

@@ -208,6 +208,44 @@ benchmark settings described above and reports native peak RSS from
 `/proc/<pid>/status` as `process_rss_hwm`. The Agent retains combined process
 logs and reaps each instance after its turn.
 
+### Stage 1 policy and Bluezone GPU workers
+
+Set `gate_policy` on the sealed `factory.activation-parity-prefix` contract
+extension to `bit_exact` or `quality_non_inferiority`. To use a Factory
+screening handoff, supply its complete `factory.lab-handoff-manifest/1` as
+`handoff_manifest` and the selected delivery's exact slot-choice map as
+`handoff_choices`. The Lab validates the manifest digest and uses the
+selected delivery's policy. The release independently pins the actual
+execution pack and settings.
+
+An opted-in contract can declare a candidate arm by itself. Omit
+`baseline_image_id` in that case. Exact parity then compares the same
+candidate executable with the feature enabled and disabled. Point
+`correctness.reference.arm` to the candidate arm for that internal test. When the
+contract declares a baseline, the paired runner requires that stock arm
+and its pinned identity. Comparative results require actual baseline
+observations.
+
+A precision or semantic change uses `quality_non_inferiority`. The Agent
+checks activation, opt-out and successful generation, then can advance to
+warmed screening. Output equality is unscored for that policy. The report
+can include screening measurements with model quality pending. Promotion
+requires the held-out evidence defined in issue #228.
+
+For Bluezone, enroll a `bluezone-sm89` target against an existing worker
+mailbox. Configure the worker with `FACTORY_LAB_EXECUTION_MODE=native_x86_64`,
+`FACTORY_LAB_NATIVE_GPU_DEVICE` set to one physical GPU UUID, and
+`FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH` set to the worker's absolute CUDA
+library directory. Separate GPU workers need distinct mailboxes and
+execution slots. For a compiled delivery, seal the
+`llama-bluezone-native-runtime` recipe. It carries the verified amd64
+executable and its companion libraries to the native CUDA 13.2 worker.
+For pre-staged binaries, `FACTORY_LAB_NATIVE_BINARY` selects a
+matching local candidate. A declared stock arm also needs
+`FACTORY_LAB_STOCK_BINARY` with its pinned executable digest. The worker
+verifies the GPU identity, observes the runtime version and checks that
+llama-server offloaded layers before measuring the request.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing

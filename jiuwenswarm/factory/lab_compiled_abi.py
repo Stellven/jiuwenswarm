@@ -11,6 +11,8 @@ from .targets import PROFILES
 
 _ELF_MACHINES = {"amd64": 62, "arm64": 183}
 _SOURCE_FIELDS = ("commit", "tree")
+BLUEZONE_NATIVE_RECIPE = "llama-bluezone-native-runtime"
+BLUEZONE_NATIVE_CUDA_SERIES = "13.2"
 
 
 class CompiledRuntimeError(ValueError):
@@ -90,6 +92,17 @@ def validate_compiled_runtime(
     if not isinstance(requires, dict):
         raise CompiledRuntimeError("compiled_abi_mismatch", "recipe.requires", "object", requires)
     _check_target(requires, "profile", target_profile, field="recipe.requires")
+    native_bluezone = resolved_recipe.get("ref") == BLUEZONE_NATIVE_RECIPE
+    if native_bluezone:
+        if target_profile != "bluezone-sm89":
+            raise CompiledRuntimeError("compiled_abi_mismatch", "recipe.target", "bluezone-sm89", target_profile)
+        native_requirements = {
+            "profile": "bluezone-sm89", "sm": "89", "execution_mode": "native_x86_64",
+            "native_cuda_series": BLUEZONE_NATIVE_CUDA_SERIES, "cuda": None,
+        }
+        for key, expected in native_requirements.items():
+            if requires.get(key) != expected:
+                raise CompiledRuntimeError("compiled_abi_mismatch", f"recipe.requires.{key}", expected, requires.get(key))
     for key in ("sm", "cuda"):
         if key in known:
             _check_present(requires, key, known[key], field="recipe.requires", code="compiled_abi_mismatch")
@@ -107,9 +120,23 @@ def validate_compiled_runtime(
     for key in ("platform", "target_platform"):
         _check_present(builder_receipt, key, selected_platform, field="builder_receipt", code="compiled_abi_mismatch")
     for key in ("sm", "cuda"):
+        if key == "cuda" and native_bluezone:
+            continue
         if expected := requires.get(key) or known.get(key):
             _check_present(manifest, key, expected, field="archive.manifest", code="compiled_abi_mismatch")
             _check_present(builder_receipt, key, expected, field="builder_receipt", code="compiled_abi_mismatch")
+    if native_bluezone:
+        series = re.escape(BLUEZONE_NATIVE_CUDA_SERIES)
+        for name, document in (("archive.manifest", manifest), ("builder_receipt", builder_receipt)):
+            if "cuda" in document and (
+                not isinstance(document["cuda"], str) or not re.fullmatch(series + r"(?:\.\d+)?", document["cuda"])
+            ):
+                raise CompiledRuntimeError(
+                    "compiled_abi_mismatch", f"{name}.cuda", BLUEZONE_NATIVE_CUDA_SERIES + " series", document["cuda"],
+                )
+        archive_cuda, receipt_cuda = manifest.get("cuda"), builder_receipt.get("cuda")
+        if all(value and value != BLUEZONE_NATIVE_CUDA_SERIES for value in (archive_cuda, receipt_cuda)):
+            _check_present(builder_receipt, "cuda", archive_cuda, field="builder_receipt", code="compiled_abi_mismatch")
     _check_present(builder_receipt, "delivery", "native", field="builder_receipt", code=conflict)
     _check_present(builder_receipt, "base_image", runtime_base, field="builder_receipt", code="runtime_base_mismatch")
 

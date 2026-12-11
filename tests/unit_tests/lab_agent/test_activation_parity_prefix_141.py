@@ -18,8 +18,11 @@ from jiuwenswarm.factory import release
 from jiuwenswarm.factory.contract_v2 import schema_errors
 from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_mailbox import Mailbox
-from jiuwenswarm.factory.lab_manager import LabManager, return_problems, task_problems, verdict_of
+from jiuwenswarm.factory.lab_manager import LabManager, report_problems, return_problems, task_problems, verdict_of
+from jiuwenswarm.factory.lab_packaging import StageError, build_v2_execution_package
+from jiuwenswarm.factory.lab_screening import gate_policy
 from jiuwenswarm.factory.store import Store
+from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, VariantCombo, export_screening_handoff
 
 STOCK_IMAGE = "sha256:" + "1" * 64
 CANDIDATE_IMAGE = "sha256:" + "2" * 64
@@ -320,6 +323,257 @@ def test_paired_mock_http_report_pass(campaign, monkeypatch):
             chunks = [event for event in row["events"] if base64.b64decode(event["wire_base64"]).startswith(b"data:")]
             assert row["client_ttft_ms"] == chunks[1]["elapsed_ns"] / 1e6
             assert row["warm_decode_tok_s"] == 1e9 / (chunks[2]["elapsed_ns"] - chunks[1]["elapsed_ns"])
+
+
+def _seal_stage1_launch(campaign, arms):
+    package, admission, work = campaign
+    wrapper = package["release"]
+    wrapper["document"]["launch"] = release.launch_section(arms)
+    wrapper["digest"] = release.digest_of(wrapper["document"])
+    admission.update(release_digest=wrapper["digest"], launch_digest=wrapper["document"]["launch"]["digest"])
+    (work / "release.json").write_text(json.dumps(wrapper))
+
+
+def _make_candidate_only(campaign, *, policy):
+    package, _, _ = campaign
+    contract, task = package["contract"]["document"], package["lab_task"]
+    extension = contract["extensions"][paired.EXTENSION]
+    extension.pop("baseline_image_id")
+    if policy is not None:
+        extension["gate_policy"] = policy
+    contract["arms"] = [arm for arm in contract["arms"] if arm["role"] == "candidate"]
+    task["arms"].pop("stock")
+    task["subjects"].pop("baseline")
+    for test in task["tests"]:
+        if "stock" in test["arms"]:
+            test["arms"].remove("stock")
+    arms = package["release"]["document"]["launch"]["arms"]
+    arms.pop("stock")
+    _seal_stage1_launch(campaign, arms)
+
+
+def _quality_handoff(campaign, *, repeat_choice=False, launch_flags=None):
+    package, _, work = campaign
+    document = package["contract"]["document"]
+    opt = SlotOption("kv_q8", env_flags={GATE: "1"}, launch_flags=launch_flags or {},
+                     cdr_traits=("D:D5.kv_q8",))
+    slot = SlotSpec("D_kv", (), options=(SlotOption("stock"), opt), dimension="D")
+    combo = VariantCombo(((slot, opt),))
+    handoff = export_screening_handoff(
+        work / "handoff.json", campaign_id="wave-fixture", model_id="fixture-weights",
+        model_sha256=package["release"]["document"]["pack"]["members"][0]["sha256"],
+        base_commit="b" * 40, slots=[slot], tier1_combos=[combo],
+        tier2_combos=[combo] if repeat_choice else [],
+    )
+    extension = document["extensions"][paired.EXTENSION]
+    extension.update(handoff_manifest=handoff, handoff_choices={"D_kv": "kv_q8"})
+    document["correctness"]["equivalence"] = "approximate"
+    return extension
+
+
+@pytest.mark.parametrize("source", ["explicit", "handoff", "repeated_handoff"])
+def test_quality_policy_retains_screening_despite_greedy_mismatch(campaign, monkeypatch, source):
+    package, _, _ = campaign
+    contract = package["contract"]["document"]
+    if source != "explicit":
+        extension = _quality_handoff(campaign, repeat_choice=source == "repeated_handoff")
+    else:
+        extension = contract["extensions"][paired.EXTENSION]
+        extension["gate_policy"] = "quality_non_inferiority"
+        contract["correctness"]["equivalence"] = "approximate"
+    extension[paired.PROMOTE_WARMED] = True
+
+    report, evidence, docker, _ = run(campaign, monkeypatch, "token_mismatch")
+
+    assert report["outcome"] == "partial" and verdict_of(report) != "pass"
+    assert "quality_gate" in report["sections"]
+    assert evidence["quality_gate"] == {"status": "pending", "required": "held_out_non_inferiority"}
+    assert evidence["checks"]["candidate_activation"]["verdict"] == "pass"
+    assert evidence["checks"]["candidate_opt_out"]["verdict"] == "pass"
+    assert evidence["checks"]["greedy_token_parity"]["verdict"] == "not_run"
+    assert evidence["arms"]["candidate"]["requests"]["extended"]["output_ids"] == [0, 42]
+    assert evidence["arms"]["baseline"]["requests"]["extended"]["output_ids"] == [0, 17]
+    assert any(row["metric"] == "client_ttft_ms" for row in report["results"])
+    assert not any(row["metric"] == "bit_exact_parity" for row in report["results"])
+    assert len(docker.launches) == 4, "Three screen launches and one warmed candidate"
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("policy_disagreement", "differs from the sealed handoff delivery"),
+    ("missing_choice", "choices are unavailable"),
+    ("ambiguous_choice", "choices are ambiguous"),
+    ("digest_changed", "manifest digest mismatch"),
+])
+def test_manager_refuses_a_handoff_without_one_sealed_policy(campaign, problem, reason):
+    extension = _quality_handoff(campaign, repeat_choice=problem == "ambiguous_choice")
+    if problem == "policy_disagreement":
+        extension["gate_policy"] = "bit_exact"
+    elif problem == "missing_choice":
+        extension["handoff_choices"] = {"D_kv": "does-not-exist"}
+    elif problem == "ambiguous_choice":
+        manifest = extension["handoff_manifest"]
+        manifest["screening_plan"]["tier2_combinations"][0]["gate_policy"] = "bit_exact"
+        unsigned = {key: value for key, value in manifest.items() if key != "manifest_sha256"}
+        manifest["manifest_sha256"] = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    elif problem == "digest_changed":
+        extension["handoff_manifest"]["screening_plan"]["tier1_main_effects"][0]["gate_policy"] = "bit_exact"
+
+    package, _, _ = campaign
+    contract = package["contract"]
+    problems = task_problems(package["lab_task"], contract["document"], contract["sha256"])
+    assert any(reason in problem for problem in problems), problems
+
+
+def test_handoff_policy_checks_the_sealed_execution_launch(campaign):
+    extension = _quality_handoff(campaign, launch_flags={"--cache-type-k": "q8_0", "--no-warmup": None})
+    launch = {"env": {GATE: "1"}, "argv": ["--cache-type-k=q8_0", "--no-warmup", "-c", "2048"]}
+    assert gate_policy(extension, launch=launch) == "quality_non_inferiority"
+    with pytest.raises(ValueError, match="environment differs"):
+        gate_policy(extension, launch=dict(launch, env={GATE: "0"}))
+    with pytest.raises(ValueError, match="launch setting differs"):
+        gate_policy(extension, launch=dict(launch, argv=[*launch["argv"], "--cache-type-k", "f16"]))
+
+
+@pytest.mark.parametrize(("policy", "mode", "outcome"), [
+    ("bit_exact", "pass", "completed"),
+    ("bit_exact", "token_mismatch", "failed"),
+    ("quality_non_inferiority", "token_mismatch", "partial"),
+    (None, "pass", "failed"),
+])
+def test_candidate_only_gate_does_not_manufacture_stock(campaign, monkeypatch, policy, mode, outcome):
+    _make_candidate_only(campaign, policy=policy)
+    if policy == "quality_non_inferiority":
+        campaign[0]["contract"]["document"]["correctness"]["equivalence"] = "approximate"
+
+    report, evidence, docker, _ = run(campaign, monkeypatch, mode)
+
+    assert report["outcome"] == outcome
+    if policy is None:
+        assert evidence.get("diagnostic") and not docker.launches
+        return
+    assert docker.reaped == ["candidate", "opt_out"]
+    assert all(STOCK_IMAGE not in launch for launch in docker.launches)
+    assert all(row["arm"] == "variant" for row in report["results"])
+    assert "baseline" not in evidence["arms"]
+    if policy == "bit_exact":
+        assert evidence["parity_reference"] == "opt_out"
+        assert evidence["parity_by_request"]["extended"] is (mode == "pass")
+        assert evidence["checks"]["greedy_token_parity"]["verdict"] == ("pass" if mode == "pass" else "fail")
+    else:
+        assert evidence["quality_gate"]["status"] == "pending"
+        assert verdict_of(report) != "pass"
+
+
+@pytest.mark.parametrize(("policy", "proof_name", "partial"), [
+    ("bit_exact", "greedy_token_parity", True),
+    ("quality_non_inferiority", "candidate_opt_out", True),
+    ("quality_non_inferiority", "candidate_opt_out", False),
+])
+def test_candidate_only_proofs_require_complete_observations_and_honest_opt_out(policy, proof_name, partial):
+    def arm(enabled):
+        return dict(marker_in_full_log=enabled, requests={
+            "uncached": dict(complete=True, input_ids=FRESH_IDS, output_ids=[0, 17],
+                             cached_prompt_tokens=0, activation_marker=enabled),
+            "extended": dict(complete=True, input_ids=EXTENDED_IDS, output_ids=[0, 17],
+                             cached_prompt_tokens=len(FRESH_IDS), activation_marker=enabled),
+        })
+
+    arms = dict(candidate=arm(True), opt_out=arm(False))
+    if partial:
+        arms["opt_out"]["requests"]["extended"]["complete"] = False
+    else:
+        arms["opt_out"]["requests"]["extended"]["activation_marker"] = True
+    proofs, _, _ = paired._proofs(arms, [{"id": "uncached"}, {"id": "extended"}], gate_policy=policy, baseline=False)
+    assert proofs[proof_name]["verdict"] != "pass"
+
+
+def _compiled_stage1_package(campaign, target_profile):
+    package, _, _ = campaign
+    contract = package["contract"]["document"]
+    contract["target"]["profile"] = target_profile
+    wrapper = package["release"]
+    arms = wrapper["document"]["launch"]["arms"]
+    launch = arms["variant"]
+    if "stock" in arms:
+        # Executable assembly materializes the stock opt-out environment.
+        arms["stock"]["env"] = {GATE: "0"}
+        _seal_stage1_launch(campaign, arms)
+    record = dict(
+        target_profile=target_profile, contract=package["contract"],
+        arm=dict(id="variant", args=launch["argv"], env=launch["env"]),
+        tests=[dict(id="screen", repeats=1, workload={"ref": "uncached"})],
+        task_id="compiled-task", request_id=REQUEST, package_id=PACKAGE, engine_id="engine-fixture",
+    )
+    return build_v2_execution_package(
+        rec=record, release_doc=wrapper["document"], release_digest=wrapper["digest"],
+        container_entrypoint="/opt/llama/bin/llama-server", image_digest=MANIFEST,
+    )
+
+
+@pytest.mark.parametrize(("profile", "policy", "with_stock"), [
+    ("bluezone-sm89", "quality_non_inferiority", False),
+    ("bluezone-sm89", "quality_non_inferiority", True),
+    ("bluezone-sm89", "bit_exact", False),
+    ("x86-64-cpu", None, True),
+])
+def test_compiled_stage1_projection_preserves_declared_arms_and_policy(campaign, profile, policy, with_stock):
+    package, _, _ = campaign
+    extension = package["contract"]["document"]["extensions"][paired.EXTENSION]
+    if not with_stock:
+        _make_candidate_only(campaign, policy=policy)
+    elif policy is not None:
+        extension["gate_policy"] = policy
+    if policy == "quality_non_inferiority":
+        package["contract"]["document"]["correctness"]["equivalence"] = "approximate"
+
+    projected = _compiled_stage1_package(campaign, profile)
+
+    task = projected["lab_task"]
+    arms = {"variant", "stock"} if with_stock else {"variant"}
+    assert set(projected["release"]["document"]["launch"]["arms"]) == set(task["arms"]) == arms
+    assert projected["contract"]["document"]["extensions"][paired.EXTENSION] == extension
+    assert task["constraints"]["lab_profile"] == profile
+    assert task["subjects"]["engine-variant"]["identity"]["id"] == MANIFEST
+    stock_subjects = [subject for subject in task["subjects"].values() if subject["kind"] == "stock"]
+    assert stock_subjects == ([{"kind": "stock", "identity": {"id": STOCK_IMAGE}}] if with_stock else [])
+    screen, = [test for test in task["tests"] if test["id"] == "screen"]
+    assert set(screen["arms"]) == arms and screen["measure"] == ["client_ttft_ms"]
+    parity_metrics = [test for test in task["tests"] if "bit_exact_parity" in test.get("measure", [])]
+    if policy == "quality_non_inferiority":
+        assert not parity_metrics
+    else:
+        assert parity_metrics == [dict(id="measure-bit_exact_parity", measure=["bit_exact_parity"],
+                                       arms=["variant"], requests=["uncached", "extended"])]
+
+
+def test_compiled_candidate_only_requires_explicit_gate_policy(campaign):
+    _make_candidate_only(campaign, policy=None)
+    with pytest.raises(StageError, match="planned stock arm"):
+        _compiled_stage1_package(campaign, "bluezone-sm89")
+
+
+@pytest.mark.parametrize(("claim", "rejection"), [
+    ("completed", "cannot complete held-out non-inferiority"),
+    ("greedy_check", "does not authorize an exact-token comparison"),
+    ("bit_exact_metric", "does not authorize an exact-token comparison"),
+])
+def test_report_verifier_rejects_unsupported_quality_claims(campaign, monkeypatch, claim, rejection):
+    _quality_handoff(campaign)
+    report, _, _, _ = run(campaign, monkeypatch, "token_mismatch")
+    package, _, _ = campaign
+    assert report_problems(report, package) == []
+
+    if claim == "completed":
+        report["outcome"] = "completed"
+    elif claim == "greedy_check":
+        next(row for row in report["checks"] if row["check"] == "greedy_token_parity")["verdict"] = "pass"
+    else:
+        report["results"].append(dict(test_id="tokens", arm="variant", request="uncached",
+                                      metric="bit_exact_parity", unit="ratio", value=1.0, samples=[1.0]))
+
+    assert any(rejection in problem for problem in report_problems(report, package))
 
 
 @pytest.mark.parametrize(("mode", "check", "code", "outcome"), [
