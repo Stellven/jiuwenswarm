@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 from typing import Any, Iterable, Sequence
 
@@ -302,6 +303,32 @@ def check_opt_in_source(added: str, env_gate: str, marker_prefix: str) -> list[d
         dict(name="activation_marker_lv3", status="pass" if re.search(marker, added) else "fail",
              detail=f"Required INFO marker: {marker_prefix}: active"),
     ]
+
+
+def run_opt_in_builder(domain_patterns: Sequence[str], env_gate: str, marker_prefix: str) -> None:
+    """Serve source-only discovery and verification for an opt-in C/CUDA builder."""
+    try:
+        packet = json.load(sys.stdin)
+        capability, inputs = packet['capability'], packet['inputs']
+        reply = dispatch_actor_tool(capability, inputs, domain_patterns=domain_patterns)
+        if reply is None:
+            if capability != 'verify':
+                raise ValueError('Unknown capability')
+            checkout = inputs['checkout']
+            patch = local_patch_check(checkout, base_commit=inputs['base_commit'])
+            checks = [dict(name='local_patch_check', status='pass' if patch['passed'] else 'fail',
+                           detail=dict(diff_sha256=patch['diff_sha256'], issues=patch['issues'][:4]))]
+            if patch['passed']:
+                candidate = snapshot_diff(checkout, base=patch['base_commit'])
+                if hashlib.sha256(candidate).hexdigest() != patch['diff_sha256']:
+                    raise ValueError('Checkout changed during verification')
+                checks.extend(check_opt_in_source(added_c_source(candidate), env_gate, marker_prefix))
+            done = all(check['status'] == 'pass' for check in checks)
+            reply = dict(outcome='ok', outputs=dict(done=done, checks=checks))
+    except (KeyError, OSError, TypeError, ValueError):
+        reply = dict(outcome='error', error=dict(code='INVALID_INPUT',
+                     message='Invalid capability request or unreadable or changed checkout'))
+    print(json.dumps(reply))
 
 
 def _strip_c_comments_and_strings(text: str) -> str:

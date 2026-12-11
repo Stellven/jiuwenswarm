@@ -1,0 +1,65 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "moe_block_fuser/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "74d98bbd0d5232c9128895258a4e2e7b9b5b95ac85fa1533309f36e742a193d1",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/moe_block_fuser/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add sealed Big-Jump whole-block MoE, Mamba2, and M6 rollback CCs (#247)"
+    },
+    {
+      "path": "mamba_block_fuser/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "59e37b4cceff8bbdc8b61481dc75a4779b8a50a922a2bd31596f36d41040a6d8",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/mamba_block_fuser/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add sealed Big-Jump whole-block MoE, Mamba2, and M6 rollback CCs (#247)"
+    },
+    {
+      "path": "mamba_spec_rollback/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.0.0",
+      "to_release": "96c77130ea4ca131c000702733cafa9d16bcad644b3ebffaaf4d9e0376d5b247",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "SOURCE-MAP.md",
+        "cc.yaml",
+        "components/mamba_spec_rollback/component.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add sealed Big-Jump whole-block MoE, Mamba2, and M6 rollback CCs (#247)"
+    }
+  ]
+}
