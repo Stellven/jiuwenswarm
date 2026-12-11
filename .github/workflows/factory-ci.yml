@@ -20,7 +20,7 @@ jobs:
           python-version: '3.12'
       - name: Install test dependencies
         # Scheduler imports the existing Capsule canonicalizer and model transport.
-        run: python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
+        run: python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml loguru fastapi pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
       - name: Run Factory tests
         run: |
           PYTHONPATH=. pytest -o addopts="" -q \
