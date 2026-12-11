@@ -148,6 +148,13 @@ def task_problems(lab_task, contract, contract_sha256):
     found = schema_errors(lab_task, 'lab-task-1.schema.json')
     if found:
         return found
+    extension = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    if extension is not None:
+        from .lab_screening import gate_policy
+        try:
+            gate_policy(extension)
+        except ValueError as exc:
+            found.append(str(exc))
     view = contract_view(contract)
     named = lab_task['contract']
     if named['id'] not in {contract['contract_id'], str(getattr(contract, 'path', '')), getattr(getattr(contract, 'path', None), 'stem', None)}:
@@ -222,6 +229,19 @@ def report_problems(report, package):
     if report['contract'] != dict(id=contract['id'], sha256=contract['sha256']):
         found.append('contract: id or sha256 differs from the package')
     view = contract_view(contract['document'])
+    extension = (contract['document'].get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    if extension is not None:
+        from .lab_screening import QUALITY, gate_policy
+        try:
+            if gate_policy(extension) == QUALITY:
+                if report['outcome'] == 'completed':
+                    found.append('outcome: Stage 1 cannot complete held-out non-inferiority')
+                if (any(row['check'] == 'greedy_token_parity' and row['verdict'] != 'not_run'
+                        for row in report['checks'])
+                        or any(row['metric'] == 'bit_exact_parity' for row in report['results'])):
+                    found.append('Stage 1 quality policy does not authorize an exact-token comparison')
+        except ValueError as exc:
+            found.append(str(exc))
     tests = {test['id']: test for test in lab_task['tests']}
     covered = {}
     for row in report['results']:

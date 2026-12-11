@@ -127,3 +127,66 @@ def test_checks_actual_elf_architecture_including_libraries(tmp_path, machines, 
     with pytest.raises(CompiledRuntimeError) as failure:
         validate_compiled_runtime(*_delivery(tmp_path, **machines))
     assert (failure.value.code, failure.value.field) == ("compiled_abi_mismatch", field)
+
+
+def _bluezone_delivery(tmp_path, cuda):
+    recipe = assembly_recipe_definition("llama-bluezone-native-runtime")
+    archive, receipt, _, _, path = _delivery(
+        tmp_path, executable_machine=62, library_machine=62,
+        manifest_changes={
+            "base_image": recipe["spec"]["runtime_base"], "platform": "linux/amd64",
+            "target": "bluezone-sm89", "sm": "89", "cuda": cuda,
+        },
+    )
+    return archive, dict(receipt, target="bluezone-sm89", target_platform="linux/amd64"), recipe, path
+
+
+@pytest.mark.parametrize(("archive_cuda", "receipt_cuda"), [("13.2", "13.2.51"), ("13.2.51", "13.2")])
+def test_native_bluezone_recipe_checks_cuda_series_without_changing_legacy_abi(tmp_path, archive_cuda, receipt_cuda):
+    archive, receipt, recipe, path = _bluezone_delivery(tmp_path, archive_cuda)
+    receipt["cuda"] = receipt_cuda
+    validate_compiled_runtime(archive, receipt, recipe, "bluezone-sm89", path)
+
+    legacy = {
+        "ref": "legacy-bluezone",
+        "spec": {**recipe["spec"], "requires": {"profile": "bluezone-sm89", "cuda": "12.8", "sm": "89"}},
+    }
+    with pytest.raises(CompiledRuntimeError) as failure:
+        validate_compiled_runtime(archive, receipt, legacy, "bluezone-sm89", path)
+    assert failure.value.details == {"field": "archive.manifest.cuda", "expected": "12.8", "observed": archive_cuda}
+
+
+@pytest.mark.parametrize("receipt_cuda", ["12.8", "13.2.52"])
+def test_native_bluezone_recipe_rejects_incompatible_cuda_metadata(tmp_path, receipt_cuda):
+    archive, receipt, recipe, path = _bluezone_delivery(tmp_path, "13.2.51")
+    with pytest.raises(CompiledRuntimeError) as failure:
+        validate_compiled_runtime(archive, dict(receipt, cuda=receipt_cuda), recipe, "bluezone-sm89", path)
+    assert (failure.value.code, failure.value.field) == ("compiled_abi_mismatch", "builder_receipt.cuda")
+
+
+def test_bluezone_assembly_labels_the_native_transport_without_legacy_cuda(tmp_path, monkeypatch):
+    from test_lab_release import oci_layout
+
+    archive, receipt, recipe, path = _bluezone_delivery(tmp_path, "13.2.51")
+    validate_compiled_runtime(archive, receipt, recipe, "bluezone-sm89", path)
+
+    def export(context, directory, platform_name, *, reproducible):
+        assert platform_name == "linux/amd64"
+        dockerfile = (context / "Dockerfile").read_text()
+        assert 'LABEL factory.assembly.execution_mode="native_x86_64"' in dockerfile
+        assert 'LABEL factory.assembly.native_cuda_series="13.2"' in dockerfile
+        assert "factory.target.cuda" not in dockerfile
+        executable = context / "rootfs" / "opt" / "llamacpp" / "llama-server"
+        oci_layout(directory, executable=executable.read_bytes(), arch="amd64", base_layer=True)
+
+    monkeypatch.setattr(lab_packaging, "build_oci_layout", export)
+    built = lab_packaging.build_oci_image_from_archive(
+        archive_path=path, verified_archive=archive, resolved_recipe=recipe,
+        output_dir=tmp_path / "oci", target_profile="bluezone-sm89",
+    )
+    assert built["runtime_base"] == assembly_recipe_definition("llama-cpu-runtime")["spec"]["runtime_base"]
+    assert built["engine_section"]["requires"] == {
+        "profile": "bluezone-sm89", "sm": "89", "execution_mode": "native_x86_64", "native_cuda_series": "13.2",
+    }
+    document, _ = release.make(engine=built["engine_section"])
+    assert not release.problems_of(document)

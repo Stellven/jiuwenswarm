@@ -649,6 +649,27 @@ def test_indexed_release_requires_exact_local_platform_manifest(tmp_path, monkey
     assert any('different platform manifest' in problem for problem in refused['problems'])
 
 
+def test_bluezone_native_cuda_release_requires_the_native_worker(tmp_path):
+    binary = tmp_path / 'llama-server'
+    binary.write_bytes(b'pinned native binary')
+    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+    config = 'sha256:' + 'a' * 64
+    engine, _ = release.engine_section(
+        platform='linux/amd64', config_digest=config,
+        executable={'path': '/opt/llamacpp/llama-server', 'sha256': sha},
+        requires=dict(profile='bluezone-sm89', sm='89', execution_mode='native_x86_64', native_cuda_series='13.2'),
+    )
+    document, digest = release.make(engine=engine)
+    cache = tmp_path / 'cache'
+    refused = release.admit(document, digest, cache, profile='bluezone-sm89',
+                            docker=lambda _: dict(Id=config, Architecture='amd64'))
+    assert refused['decision'] == 'refused'
+    assert any('execution_mode' in problem for problem in refused['problems'])
+    accepted = release.admit(document, digest, cache, profile='bluezone-sm89', native_binary=str(binary))
+    assert accepted['decision'] == 'admitted'
+    assert accepted['executable_sha256'] == sha
+
+
 def test_lab_inbox_and_admit_wait_for_transfer_complete_request(tmp_path):
     mailbox = Mailbox(tmp_path / 'mail')
     agent = LabAgent(mailbox, profile='spark-gb10')

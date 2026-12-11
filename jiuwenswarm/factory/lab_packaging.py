@@ -26,7 +26,13 @@ from typing import Any
 
 from .blobstore import BlobStore, hash_file
 from .lab_build import BuildError, SPARK_RUNTIME, build_oci_layout, load_recipes
-from .lab_compiled_abi import CompiledRuntimeError, compiled_profile_name, validate_compiled_runtime
+from .lab_compiled_abi import (
+    BLUEZONE_NATIVE_CUDA_SERIES,
+    BLUEZONE_NATIVE_RECIPE,
+    CompiledRuntimeError,
+    compiled_profile_name,
+    validate_compiled_runtime,
+)
 from .lab_mailbox import canonical, request_id_for, request_published
 from . import release as release_mod
 from . import targets as targets_mod
@@ -38,6 +44,7 @@ COMPILED_ENGINE_SCHEMA = "factory.compiled-engine/1"
 ASSEMBLY_RECEIPT_SCHEMA = "factory.lab-assembly-receipt/1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 WAVE_COMPARISON_EXTENSION = "factory.wave-comparison"
+_AMD64_TRANSPORT_BASE = "docker.io/library/debian@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f"
 
 # Registered Lab Manager runtime image assembly recipes (executed on compiled_engine.archive).
 ASSEMBLY_RECIPES: dict[str, dict[str, Any]] = {
@@ -54,10 +61,23 @@ ASSEMBLY_RECIPES: dict[str, dict[str, Any]] = {
     "llama-cpu-runtime": {
         "schema": "factory.lab-assembly-recipe/1",
         "ref": "llama-cpu-runtime",
-        "runtime_base": "docker.io/library/debian@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f",
+        "runtime_base": _AMD64_TRANSPORT_BASE,
         "install_dir": "/opt/llamacpp",
         "platform": {"os": "linux", "architecture": "amd64"},
         "requires": {"profile": "cpu-linux"},
+        "pack_mount": {"role": "pack", "target": "/pack", "readonly": True},
+        "tools_mount": {"role": "tools", "target": "/opt/lab-tools", "readonly": True},
+    },
+    BLUEZONE_NATIVE_RECIPE: {
+        "schema": "factory.lab-assembly-recipe/1",
+        "ref": BLUEZONE_NATIVE_RECIPE,
+        "runtime_base": _AMD64_TRANSPORT_BASE,
+        "install_dir": "/opt/llamacpp",
+        "platform": {"os": "linux", "architecture": "amd64"},
+        "requires": {
+            "profile": "bluezone-sm89", "sm": "89", "execution_mode": "native_x86_64",
+            "native_cuda_series": BLUEZONE_NATIVE_CUDA_SERIES,
+        },
         "pack_mount": {"role": "pack", "target": "/pack", "readonly": True},
         "tools_mount": {"role": "tools", "target": "/opt/lab-tools", "readonly": True},
     },
@@ -1211,6 +1231,9 @@ class SourceDeliveryPipeline:
                 expected_sha256=recipe_sha,
                 authorized_recipe_doc=authorized_recipe_doc,
             )
+            if recipe_ref == BLUEZONE_NATIVE_RECIPE and _native_paired_fixture(rec) is None:
+                raise StageError("image_assembly", "native_recipe_requires_stage1",
+                                 "The Bluezone native transport recipe requires a Stage 1 contract")
             try:
                 validate_compiled_runtime(verified_archive, builder_receipt_doc, resolved_recipe,
                                           rec["target_profile"], archive_path)
@@ -1321,10 +1344,11 @@ class SourceDeliveryPipeline:
                 if not pack_sec or release_mod.pack_identity(pack_sec)["sha256"] != extension["pack_sha256"]:
                     raise StageError("image_assembly", "native_model_mismatch",
                                      f"The model pack differs from {PAIRED_VERIFICATION_EXTENSION}")
-                candidate = launch_arms[arm["id"]]
-                workload = rec["contract"]["document"]["workload"]
-                launch_arms[stock] = dict(candidate, argv=workload.get("argv") or candidate["argv"],
-                                          env={**candidate["env"], extension["env_gate"]: "0"})
+                if stock is not None:
+                    candidate = launch_arms[arm["id"]]
+                    workload = rec["contract"]["document"]["workload"]
+                    launch_arms[stock] = dict(candidate, argv=workload.get("argv") or candidate["argv"],
+                                              env={**candidate["env"], extension["env_gate"]: "0"})
             if comparison := _wave_comparison(rec):
                 stock = comparison["baseline"]
                 launch_arms[stock["id"]] = dict(
@@ -1567,6 +1591,12 @@ def build_oci_image_from_archive(
         labels.update(targets_mod.labels(target_profile))
     elif target_profile:
         labels["campaign.target.profile"] = target_profile
+    if resolved_recipe["ref"] == BLUEZONE_NATIVE_RECIPE:
+        labels.pop("factory.target.cuda", None)
+        labels.update({
+            "factory.assembly.execution_mode": requires["execution_mode"],
+            "factory.assembly.native_cuda_series": requires["native_cuda_series"],
+        })
 
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1636,16 +1666,25 @@ def build_oci_image_from_archive(
 
 def _native_paired_fixture(rec):
     from .lab_manager import PAIRED_VERIFICATION_EXTENSION
+    from .lab_screening import HANDOFF_FIELDS, gate_policy
 
     contract = rec["contract"].get("document") or {}
+    if isinstance(contract, str):
+        contract = json.loads(contract)
     extension = (contract.get("extensions") or {}).get(PAIRED_VERIFICATION_EXTENSION)
-    if rec["target_profile"] != "x86-64-cpu" or extension is None:
+    if rec["target_profile"] not in ("x86-64-cpu", "bluezone-sm89") or extension is None:
         return None
+    try:
+        gate_policy(extension)
+    except ValueError as exc:
+        raise StageError("image_assembly", "invalid_stage1_policy", str(exc)) from exc
+    policy_declared = bool((HANDOFF_FIELDS | {"gate_policy"}).intersection(extension))
     roles = {arm["role"]: arm["id"] for arm in contract.get("arms", [])}
-    if set(roles) != {"baseline", "candidate"} or rec["arm"]["id"] != roles["candidate"]:
+    allowed_roles = ({"baseline", "candidate"}, {"candidate"}) if policy_declared else ({"baseline", "candidate"},)
+    if set(roles) not in allowed_roles or rec["arm"]["id"] != roles.get("candidate"):
         raise StageError("image_assembly", "native_pair_requires_candidate",
-                         "Paired native execution requires a compiled candidate and a pinned stock arm")
-    return roles["baseline"], extension
+                         "Stage 1 requires the compiled candidate and any planned stock arm")
+    return roles.get("baseline"), extension
 
 
 def _wave_comparison(rec):
@@ -1779,18 +1818,22 @@ def build_v2_execution_package(
                     raise ValueError("A quality non-inferiority test requires a measurement besides exact parity")
     if fixture := _native_paired_fixture(rec):
         from .contract_v2 import arms_for
+        from .lab_screening import QUALITY, gate_policy
 
         contract_requests = list(view.get("requests") or [])
         stock, extension = fixture
-        stock_spec = release_doc["launch"]["arms"][stock]
-        stock_subject = f"engine-{stock}"
-        lab_task["subjects"][stock_subject] = dict(kind="stock", identity=dict(id=extension["baseline_image_id"]))
-        lab_task["arms"][stock] = dict(subject=stock_subject, args=stock_spec["argv"], env=stock_spec["env"])
+        policy = gate_policy(extension, launch=release_doc["launch"]["arms"][arm_id])
+        if stock is not None:
+            stock_spec = release_doc["launch"]["arms"][stock]
+            stock_subject = f"engine-{stock}"
+            lab_task["subjects"][stock_subject] = dict(kind="stock", identity=dict(id=extension["baseline_image_id"]))
+            lab_task["arms"][stock] = dict(subject=stock_subject, args=stock_spec.get("argv", []),
+                                          env=stock_spec.get("env", {}))
         lab_task["subjects"][subject_name]["identity"]["id"] = image_digest
         for test in m2_tests:
             test["measure"] = [metric for metric in test.get("measure", ())
                                if metric not in {"warm_decode_tok_s", "bit_exact_parity"}]
-            test["arms"] = [stock, arm_id]
+            test["arms"] = [stock, arm_id] if stock is not None else [arm_id]
         correctness_checks = contract_doc["correctness"]["checks"]
         requested_ids = {test["id"] for test in m2_tests}
         explicit_checks = [check for check in correctness_checks if check["id"] in requested_ids]
@@ -1805,6 +1848,7 @@ def build_v2_execution_package(
                 ("warm_decode_tok_s", contract_requests[-1:]),
                 ("bit_exact_parity", contract_requests),
             ) if metric in contract_metrics
+            and (metric != "bit_exact_parity" or policy != QUALITY)
         ]
         paired_tests = {test["id"]: test for test in check_tests + metrics}
         for test in m2_tests:

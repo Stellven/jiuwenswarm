@@ -536,3 +536,132 @@ def test_compiled_oci_does_not_report_an_incomplete_sample_set(compiled_oci_requ
     assert skipped["short"].startswith("incomplete_pinned_measurement:")
     raw = json.loads((tmp_path / "out" / "files" / "summary.json").read_text())
     assert raw["live"]["compiled_tests"]["short"]["requests"]["short"]["decode_tokens_per_second"] == [4.0]
+
+
+@pytest.fixture
+def bluezone_native_binary(tmp_path, monkeypatch):
+    binary = tmp_path / "llama-server"
+    binary.write_bytes(b"sealed test binary")
+    binary.chmod(0o700)
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    monkeypatch.setenv("FACTORY_LAB_NATIVE_BINARY", str(binary))
+    monkeypatch.delenv("FACTORY_LAB_STOCK_BINARY", raising=False)
+    document = {
+        "engine": {
+            "platform": {"os": "linux", "architecture": "amd64"},
+            "requires": {"cuda": "13.2", "sm": "89"},
+            "executable": {"sha256": digest},
+        },
+    }
+    return binary, digest, document
+
+
+def test_bluezone_candidate_only_preparation_checks_the_sealed_binary(
+    bluezone_native_binary, tmp_path, monkeypatch,
+):
+    binary, digest, document = bluezone_native_binary
+    gpu = {"device_uuid": "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"}
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", lambda: gpu)
+
+    launch = adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
+    assert launch.keywords == {"binaries": {None: (binary, digest)}, "gpu": gpu}
+    with pytest.raises(ValueError, match="FACTORY_LAB_STOCK_BINARY"):
+        adapter.prepare_native_pair(document, "sha256:" + "a" * 64, directory=tmp_path, native_gpu=True)
+    with pytest.raises(ValueError, match="requires a CPU engine"):
+        adapter.prepare_native_pair(document, directory=tmp_path)
+    document["engine"]["executable"]["sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
+
+
+def test_bluezone_preparation_matches_the_sealed_cuda_series(bluezone_native_binary, tmp_path, monkeypatch):
+    _, _, document = bluezone_native_binary
+    document["engine"]["requires"]["native_cuda_series"] = "13.2"
+    probe = Mock(return_value={"cuda_series": "12.8"})
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", probe)
+    monkeypatch.delenv("FACTORY_LAB_EXECUTION_MODE", raising=False)
+    with pytest.raises(ValueError, match="explicitly configured native_x86_64 GPU worker"):
+        adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
+    probe.assert_not_called()
+
+    monkeypatch.setenv("FACTORY_LAB_EXECUTION_MODE", "native_x86_64")
+    with pytest.raises(ValueError, match=r"requires CUDA 13\.2; worker loaded 12\.8"):
+        adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
+    probe.return_value["cuda_series"] = "13.2"
+    runner = adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
+    assert runner.keywords["gpu"]["cuda_series"] == "13.2"
+
+
+def test_bluezone_gpu_preparation_reads_the_worker_device_and_runtime(tmp_path, monkeypatch):
+    import ctypes
+
+    device = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    libcudart = tmp_path / "libcudart.so.13.2.51"
+    libcudart.touch()
+    (tmp_path / "libcudart.so").symlink_to(libcudart.name)
+    monkeypatch.setenv("FACTORY_LAB_NATIVE_GPU_DEVICE", device)
+    monkeypatch.setenv("FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH", str(tmp_path))
+    inspect = Mock(return_value=f"{device}, 8.9, 595.10.1\n")
+    monkeypatch.setattr(adapter.subprocess, "check_output", inspect)
+    runtime = Mock()
+
+    def get_version(pointer):
+        pointer._obj.value = 13020
+        return 0
+
+    runtime.cudaRuntimeGetVersion.side_effect = get_version
+    load = Mock(return_value=runtime)
+    monkeypatch.setattr(ctypes, "CDLL", load)
+
+    observed = adapter._native_bluezone_gpu()
+    assert observed["device_uuid"] == device
+    assert observed["compute_capability"] == "8.9"
+    assert observed["runtime_version_code"] == 13020
+    assert observed["cuda_series"] == "13.2"
+    assert observed["runtime_library"] == libcudart.name
+    assert device in inspect.call_args.args[0]
+    load.assert_called_once_with(str(libcudart))
+
+    inspect.return_value = f"{device}, 12.1, 595.10.1\n"
+    with pytest.raises(ValueError, match="SM89"):
+        adapter._native_bluezone_gpu()
+
+
+@pytest.mark.parametrize("layers", [18, 0])
+def test_bluezone_native_gpu_launch_requires_real_offload(
+    bluezone_native_binary, tmp_path, monkeypatch, layers,
+):
+    binary, digest, document = bluezone_native_binary
+    device = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    libraries = tmp_path / "cuda"
+    gpu = {"device_uuid": device, "library_dir": str(libraries)}
+    document["launch"] = {"arms": {"candidate": {"argv": ["-ngl", "18"]}}}
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setenv("LD_PRELOAD", "/different/library.so")
+    monkeypatch.setattr(adapter, "free_port", lambda: 8179)
+    monkeypatch.setattr(adapter, "await_server", lambda *_: None)
+    measure = Mock(return_value={})
+
+    def run_process(argv, port, log_path, env, run, *, cuda):
+        assert cuda
+        assert argv[argv.index("-ngl") + 1] == "18"
+        assert env["CUDA_VISIBLE_DEVICES"] == device
+        assert env["LD_LIBRARY_PATH"] == f"{libraries}:{binary.parent}"
+        assert "LD_PRELOAD" not in env
+        logs = lambda: (f"load_tensors: offloaded {layers}/23 layers to GPU",)
+        return run(port, lambda: None, logs, lambda: None), 100, 200
+
+    monkeypatch.setattr(adapter, "_run_llama_process", run_process)
+    args = (document, "test-request", tmp_path / "model.gguf", [], 0, 0, tmp_path / "server.log")
+    options = dict(binaries={None: (binary, digest)}, gpu=gpu, benchmark=measure)
+    if not layers:
+        with pytest.raises(ValueError, match="did not confirm positive CUDA layer offload"):
+            adapter.run_native_x86_engine(*args, **options)
+        measure.assert_not_called()
+        return
+    _, launch = adapter.run_native_x86_engine(*args, **options)
+    measure.assert_called_once()
+    assert launch["native_gpu"]["offloaded_layers"] == layers
+    assert launch["native_gpu"]["device_uuid"] == device
+    assert launch["executable_sha256"] == digest
+    assert launch["peak_memory_boundary"] == "nvidia_smi_sampled_process_vram"
