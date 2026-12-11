@@ -9,7 +9,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from jiuwenswarm.factory.cockpit_adapters import CockpitAggregator, FactoryLoopAdapter, LabBridgeAdapter, RsiBridgeAdapter
+from jiuwenswarm.factory.cockpit_adapters import (
+    CockpitAggregator,
+    ContinuousRunController,
+    FactoryLoopAdapter,
+    LabBridgeAdapter,
+    RsiBridgeAdapter,
+)
 
 DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
 if str(DEPLOY_FACTORY) not in sys.path:
@@ -396,5 +402,128 @@ def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_p
     assert any(c['id'] == 'bigjump_q2k_winner' and c['is_pareto'] for c in wave['candidates'])
     assert len(cdr['carryover_progression']) == 1
     assert cdr['carryover_progression'][0]['best_speedup_x'] == 1.6504
+
+
+def test_continuous_run_controller_sequential_carryover_and_graceful_stop_after_current():
+    """Issue #258: K=8 sequential iterations carry parent_winner='latest' on 2..8, and Stop After Current cleanly halts i+1 without corrupting i."""
+    seen_specs: list[dict] = []
+
+    def fast_runner(_camp: dict, idx: int, spec: dict) -> dict:
+        seen_specs.append(dict(spec))
+        return {
+            'status': 'completed',
+            'intent_id': f'intent-iter-{idx}',
+            'best_candidate_id': f'winner_iter_{idx}',
+            'best_decode_tok_s': 300.0 + idx * 25.0,
+        }
+
+    ctrl = ContinuousRunController(iteration_runner=fast_runner)
+    started = ctrl.start_campaign({
+        'prompt': 'Optimize Granite-4.0-H-Tiny on bluezone-sm89',
+        'target_profile': 'bluezone-sm89',
+        'iterations_k': 8,
+        'deliveries_per_run': 32,
+        'carry_over_best': True,
+    })
+    done = ctrl.wait_for_campaign(started['campaign_id'], timeout=5.0)
+    assert done is not None
+    assert done['status'] == 'completed'
+    assert done['completed_iterations'] == 8
+    assert len(seen_specs) == 8
+    # Iteration 1 anchored to baseline; iterations 2..8 carry over latest best
+    assert seen_specs[0]['parent_winner'] is None
+    assert seen_specs[0]['resolved_parent_winner'] is None
+    for i in range(1, 8):
+        assert seen_specs[i]['parent_winner'] == 'latest'
+        assert seen_specs[i]['resolved_parent_winner'] == f'winner_iter_{i}'
+
+    # Graceful Stop After Current Run: halt during iteration 2, ensure iteration 2 finishes cleanly and 3..8 are skipped
+    iter2_entered = threading.Event()
+    allow_iter2_finish = threading.Event()
+    executed_iters: list[int] = []
+
+    def gated_runner(_camp: dict, idx: int, _spec: dict) -> dict:
+        if idx == 2:
+            iter2_entered.set()
+            assert allow_iter2_finish.wait(timeout=3.0)
+        executed_iters.append(idx)
+        return {'status': 'completed', 'best_candidate_id': f'clean_iter_{idx}'}
+
+    ctrl2 = ContinuousRunController(iteration_runner=gated_runner)
+    c2 = ctrl2.start_campaign({
+        'prompt': 'Stop test',
+        'target_profile': 'bluezone-sm89',
+        'iterations_k': 6,
+        'deliveries_per_run': 32,
+        'carry_over_best': True,
+    })
+    assert iter2_entered.wait(timeout=3.0)
+    stopping = ctrl2.stop_after_current(c2['campaign_id'])
+    assert stopping['stop_after_current'] is True
+    assert stopping['status'] == 'stopping_after_current'
+    allow_iter2_finish.set()
+    halted = ctrl2.wait_for_campaign(c2['campaign_id'], timeout=5.0)
+    assert halted is not None
+    assert halted['status'] == 'stopped_gracefully'
+    assert halted['completed_iterations'] == 2
+    assert executed_iters == [1, 2]
+    assert halted['iterations'][1]['status'] == 'completed'
+    assert halted['iterations'][1]['best_candidate_id'] == 'clean_iter_2'
+    assert all(it['status'] == 'skipped' for it in halted['iterations'][2:])
+
+
+def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
+    """Issue #258: extracts create/upgrade/replace CC actions + serves wave IR and campaign HTML report safely."""
+    runs_root = tmp_path / 'studio-runs'
+    camp_dir = runs_root / 'run5-hillclimb'
+    w1 = camp_dir / 'run5-1-baseline-climb'
+    w2 = camp_dir / 'run5-2-bigjump-blocks'
+    w1.mkdir(parents=True)
+    w2.mkdir(parents=True)
+
+    (camp_dir / 'Run_5_1_to_5_4_Engineering_Report.html').write_text('<html><body>Report</body></html>', encoding='utf-8')
+    (w1 / 'wave-handoff.json').write_text(json.dumps({'campaign_id': 'run5-1-baseline-climb', 'target_profile': 'bluezone-sm89', 'deliveries': [{}] * 32}), encoding='utf-8')
+    (w1 / 'scheduler_dag_ir.json').write_text(json.dumps({
+        'nodes': [{'node_id': 'n3', 'role': 'Build', 'bound_cc': 'backend.moe_v1', 'cc_version': '1.0.0'}],
+    }), encoding='utf-8')
+    (w2 / 'wave-handoff.json').write_text(json.dumps({'campaign_id': 'run5-2-bigjump-blocks', 'target_profile': 'bluezone-sm89', 'deliveries': [{}] * 32}), encoding='utf-8')
+    (w2 / 'scheduler_dag_ir.json').write_text(json.dumps({
+        'nodes': [{'node_id': 'n3', 'role': 'Build', 'bound_cc': 'backend.moe_v2', 'cc_version': '2.0.0'}],
+    }), encoding='utf-8')
+
+    dist = tmp_path / 'dist'
+    dist.mkdir()
+    (dist / 'index.html').write_text('<html><body>spa</body></html>', encoding='utf-8')
+
+    app = create_cockpit_app(
+        dist_dir=dist,
+        studio_socket=None,
+        lab_url='',
+        rsi_url='',
+        rsi_ops_dir=tmp_path / 'missing-rsi',
+        extra_stores=[runs_root],
+        read_only=False,
+    )
+    client = TestClient(app)
+    snap = client.get('/api/factory/cockpit/snapshot').json()
+    waves = {w['wave_id']: w for w in snap['cdr_waves']['waves']}
+    assert waves['run5-1-baseline-climb']['cc_actions'][0]['action'] == 'create'
+    assert waves['run5-2-bigjump-blocks']['cc_actions'][0]['action'] == 'replace'
+    assert any(a['name'] == 'scheduler_dag_ir.json' for a in waves['run5-2-bigjump-blocks']['ir_artifacts'])
+    assert any(r['name'] == 'Run_5_1_to_5_4_Engineering_Report.html' for r in waves['run5-2-bigjump-blocks']['report_artifacts'])
+
+    # Safe artifact serving (wave IR JSON + parent campaign HTML report)
+    ir_resp = client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/scheduler_dag_ir.json')
+    assert ir_resp.status_code == 200
+    assert 'backend.moe_v2' in ir_resp.text
+
+    rep_resp = client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/Run_5_1_to_5_4_Engineering_Report.html')
+    assert rep_resp.status_code == 200
+    assert '<html>' in rep_resp.text
+
+    # Path traversal must be rejected
+    bad_resp = client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/..%2Fsecret.json')
+    assert bad_resp.status_code in {400, 404}
+
 
 

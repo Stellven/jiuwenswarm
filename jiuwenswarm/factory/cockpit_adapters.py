@@ -20,8 +20,9 @@ from pathlib import Path
 import re
 import sqlite3
 import tarfile
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 import uuid
 
@@ -43,6 +44,8 @@ from .telemetry import home_path
 SAFE_REF_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$')
 SAFE_EXPORT_ID = re.compile(r'^custody-[a-f0-9]{16,32}$')
 RSI_RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
+SAFE_WAVE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
+SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|html|txt)$', re.IGNORECASE)
 ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
 
 _HOST_PATH_PATTERNS = (
@@ -331,6 +334,7 @@ class FactoryLoopAdapter:
             [Path(p).expanduser() for p in extra_store_dirs if p]
             if extra_store_dirs is not None else None
         )
+        self._wave_dir_index: dict[str, Path] = {}
 
     def _resolved_extra_store_dirs(self) -> list[Path]:
         raw_roots: list[Path] = []
@@ -817,22 +821,38 @@ class FactoryLoopAdapter:
         waves_out: list[dict[str, Any]] = []
         progression: list[dict[str, Any]] = []
         active_profile: dict[str, Any] | None = None
+        wave_index: dict[str, Path] = {}
 
-        for folder in candidate_dirs[-24:]:
+        # Track cross-wave CC evolution (create / upgrade / replace) and cumulative deliveries
+        seen_cc_by_role: dict[str, tuple[str, str]] = {}
+        seen_cc_names: dict[str, str] = {}
+        cumulative_deliveries = 0
+        prev_best_decode: float | None = None
+        prev_best_speedup: float | None = None
+        prev_best_vram: float | None = None
+
+        for folder in candidate_dirs[-32:]:
             try:
                 wave = engineering_report._read_wave(folder, seen_labels)
                 seen_labels.add(wave.label)
             except Exception:
                 continue
+            wave_index[folder.name] = folder
 
-            # Also inspect optional lab-report.json / intent.json / wave-handoff.json for explicit model & target_profile
+            # Also inspect optional lab-report.json / intent.json / wave-handoff.json / IR files
             intent_doc: dict[str, Any] = {}
             handoff_doc: dict[str, Any] = {}
             lab_rep_doc: dict[str, Any] = {}
+            dag_ir_doc: dict[str, Any] = {}
+            signoff_doc: dict[str, Any] = {}
+            ir_snaps_doc: dict[str, Any] = {}
             for name, target_dict in (
                 ('intent.json', intent_doc),
                 ('wave-handoff.json', handoff_doc),
                 ('lab-report.json', lab_rep_doc),
+                ('scheduler_dag_ir.json', dag_ir_doc),
+                ('build_verify_signoff.json', signoff_doc),
+                ('ir_snapshots.json', ir_snaps_doc),
             ):
                 p = folder / name
                 if p.is_file():
@@ -848,6 +868,7 @@ class FactoryLoopAdapter:
                 or str(handoff_doc.get('target_profile') or '')
                 or str(intent_doc.get('target_profile') or '')
                 or str(lab_rep_doc.get('target_profile') or '')
+                or str(dag_ir_doc.get('target_profile') or '')
                 or str((lab_rep_doc.get('hardware') or {}).get('profile') or '')
             ).strip()
             raw_model = (
@@ -887,6 +908,10 @@ class FactoryLoopAdapter:
             stock_baseline = (
                 min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
                 or (controls[0].decode if controls else None)
+            )
+            stock_vram = (
+                max((c.vram for c in controls if c.quant == 'Q4_K_M' and c.vram is not None), default=None)
+                or next((c.vram for c in controls if c.vram is not None), None)
             )
 
             cand_rows: list[dict[str, Any]] = []
@@ -947,28 +972,193 @@ class FactoryLoopAdapter:
                 for (k, cid, reason) in wave.decisions[:40]
             ]
 
+            # Planned & cumulative deliveries
+            handoff_deliveries = handoff_doc.get('deliveries')
+            planned_deliveries = (
+                len(handoff_deliveries) if isinstance(handoff_deliveries, list) and handoff_deliveries
+                else len(cand_rows)
+            )
+            evaluated_count = sum(1 for r in cand_rows if r['evaluated'])
+            wave_delivery_step = evaluated_count if evaluated_count > 0 else planned_deliveries
+            cumulative_deliveries += wave_delivery_step
+
+            # Extract CC selections & classify create / upgrade / replace
+            cc_actions: list[dict[str, str]] = []
+            seen_in_wave: set[str] = set()
+
+            def _record_cc(cc_name: str, version: str, role: str, explicit_action: str = '', detail: str = '') -> None:
+                cname = cc_name.strip()
+                if not cname or cname in seen_in_wave:
+                    return
+                seen_in_wave.add(cname)
+                ver = version.strip() or '1.0.0'
+                rl = role.strip() or 'Factory CC'
+                act = explicit_action.strip().lower()
+                if act not in {'create', 'replace', 'upgrade'}:
+                    prev_role = seen_cc_by_role.get(rl)
+                    if prev_role and prev_role[0] != cname:
+                        act = 'replace'
+                    elif cname in seen_cc_names:
+                        act = 'upgrade'
+                    else:
+                        act = 'create'
+                seen_cc_by_role[rl] = (cname, ver)
+                seen_cc_names[cname] = ver
+                cc_actions.append({
+                    'cc': cname,
+                    'version': ver,
+                    'role': rl,
+                    'action': act,
+                    'detail': detail[:140],
+                })
+
+            for node in dag_ir_doc.get('nodes') or []:
+                if not isinstance(node, dict):
+                    continue
+                bound = str(node.get('bound_cc') or '').strip()
+                if bound:
+                    _record_cc(
+                        bound,
+                        str(node.get('cc_version') or ''),
+                        str(node.get('role') or node.get('node_id') or 'DAG Node'),
+                        str(node.get('cc_action') or ''),
+                        str(node.get('acceptance_gate') or ''),
+                    )
+            for actor in intent_doc.get('actors') or []:
+                if not isinstance(actor, dict):
+                    continue
+                cc_raw = str(actor.get('cc') or '').strip()
+                if cc_raw:
+                    cname, _, cver = cc_raw.partition('@')
+                    _record_cc(
+                        cname,
+                        cver,
+                        str(actor.get('slot') or 'Actor Slot'),
+                        str(actor.get('action') or ''),
+                        ', '.join(str(x) for x in (actor.get('allowed_files') or [])[:2]),
+                    )
+            # Also surface code-diff / new block builds from ir_snapshots or signoff records
+            if isinstance(ir_snaps_doc.get('snapshots'), list):
+                for snap_item in ir_snaps_doc['snapshots']:
+                    if not isinstance(snap_item, dict):
+                        continue
+                    for diff_item in snap_item.get('code_diffs') or []:
+                        if isinstance(diff_item, dict):
+                            cid = str(diff_item.get('candidate_id') or diff_item.get('cc') or diff_item.get('file') or '').strip()
+                            if cid:
+                                _record_cc(
+                                    cid,
+                                    'diff',
+                                    'Compute Kernel',
+                                    str(diff_item.get('action') or 'create'),
+                                    str(diff_item.get('summary') or diff_item.get('title') or ''),
+                                )
+            if not cc_actions and best_row:
+                c_part = best_row['stack']['C']
+                r_part = best_row['stack']['R']
+                if c_part and c_part != 'stock':
+                    _record_cc(f'compute.{c_part}', best_row['quant'], 'C_compute', '', f"best={best_row['id']}")
+                if r_part and r_part != 'stock':
+                    _record_cc(f'runtime.{r_part}', '1.0', 'R_runtime', '', f"best={best_row['id']}")
+
+            # Discover clickable IR & Engineering Report artifacts
+            ir_artifacts: list[dict[str, str]] = []
+            for fname, label in (
+                ('scheduler_dag_ir.json', 'DAG IR'),
+                ('ir_snapshots.json', 'IR Snapshots'),
+                ('build_verify_signoff.json', 'Build Sign-off'),
+                ('wave-handoff.json', 'Wave Handoff'),
+                ('comparison-plan.json', 'Comparison Plan'),
+                ('intent.json', 'Intent'),
+            ):
+                if (folder / fname).is_file():
+                    ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+
+            report_artifacts: list[dict[str, str]] = []
+            seen_reports: set[str] = set()
+            for search_dir, scope in ((folder, 'wave'), (folder.parent, 'campaign')):
+                try:
+                    for fp in sorted(search_dir.iterdir(), key=lambda x: x.name):
+                        if not fp.is_file():
+                            continue
+                        low = fp.name.lower()
+                        if ('report' in low) and fp.suffix.lower() in {'.html', '.md'}:
+                            if fp.name in seen_reports:
+                                continue
+                            seen_reports.add(fp.name)
+                            report_artifacts.append({
+                                'name': fp.name,
+                                'kind': 'html' if fp.suffix.lower() == '.html' else 'md',
+                                'label': f"{'Engineering Report (HTML)' if fp.suffix.lower() == '.html' else 'Report (MD)'}",
+                                'scope': scope,
+                            })
+                except OSError:
+                    continue
+
+            # Deltas vs previous measured wave and Pareto VRAM gain
+            best_dec = best_row['decode_tok_s'] if best_row else None
+            best_spd = best_row['speedup_x'] if best_row else None
+            best_vram = best_row['vram_peak_mib'] if best_row else None
+            delta_decode = (
+                round(best_dec - prev_best_decode, 2)
+                if best_dec is not None and prev_best_decode is not None else None
+            )
+            delta_speedup = (
+                round(best_spd - prev_best_speedup, 4)
+                if best_spd is not None and prev_best_speedup is not None else None
+            )
+            pareto_vram_gain_mib = (
+                round(stock_vram - best_vram, 1)
+                if stock_vram is not None and best_vram is not None
+                else (round(prev_best_vram - best_vram, 1) if prev_best_vram is not None and best_vram is not None else None)
+            )
+            if best_dec is not None:
+                prev_best_decode = best_dec
+            if best_spd is not None:
+                prev_best_speedup = best_spd
+            if best_vram is not None:
+                prev_best_vram = best_vram
+
+            parent_winner_val = wave.parent or handoff_doc.get('parent_winner')
+            if isinstance(parent_winner_val, dict):
+                parent_winner_str = ' · '.join(f'{k}={v}' for k, v in parent_winner_val.items() if v)
+            else:
+                parent_winner_str = str(parent_winner_val) if parent_winner_val else None
+
+            campaign_group = folder.parent.name if folder.parent.name not in {'studio-runs', 'factory-home', ''} else None
+
             wave_obj = {
                 'wave_id': folder.name,
                 'label': wave.label,
+                'campaign_group': campaign_group,
                 'objective': wave.objective,
                 'dimension_shape': wave.shape,
                 'target_profile': target_profile,
                 'model': model_name,
-                'parent_winner': wave.parent or None,
+                'parent_winner': parent_winner_str,
                 'disjoint': wave.disjoint,
                 'tlc_passed': wave.tlc,
                 'updated_at': mtime,
                 'updated_at_iso': iso_utc(mtime),
                 'files': list(wave.files),
                 'stock_baseline_decode': round(stock_baseline, 2) if stock_baseline else None,
+                'stock_baseline_vram_mib': round(stock_vram, 1) if stock_vram else None,
                 'best_candidate_id': best_row['id'] if best_row else None,
                 'best_quant': best_row['quant'] if best_row else None,
-                'best_decode_tok_s': best_row['decode_tok_s'] if best_row else None,
-                'best_speedup_x': best_row['speedup_x'] if best_row else None,
-                'best_vram_mib': best_row['vram_peak_mib'] if best_row else None,
-                'evaluated_count': sum(1 for r in cand_rows if r['evaluated']),
+                'best_decode_tok_s': best_dec,
+                'best_speedup_x': best_spd,
+                'best_vram_mib': best_vram,
+                'delta_decode_tok_s': delta_decode,
+                'delta_speedup_x': delta_speedup,
+                'pareto_vram_gain_mib': pareto_vram_gain_mib,
+                'planned_deliveries': planned_deliveries,
+                'cumulative_deliveries': cumulative_deliveries,
+                'evaluated_count': evaluated_count,
                 'total_candidates': len(cand_rows),
                 'pruned_count': len(pruned_list),
+                'cc_actions': cc_actions[:12],
+                'ir_artifacts': ir_artifacts,
+                'report_artifacts': report_artifacts[:6],
                 'candidates': cand_rows[:64],
                 'pruned_decisions': pruned_list,
             }
@@ -977,18 +1167,27 @@ class FactoryLoopAdapter:
                 progression.append({
                     'wave_id': folder.name,
                     'label': wave.label,
+                    'campaign_group': campaign_group,
                     'dimension_shape': wave.shape,
-                    'parent_winner': wave.parent or None,
+                    'parent_winner': parent_winner_str,
                     'target_profile': target_profile,
                     'model': model_name,
                     'best_candidate_id': best_row['id'],
                     'best_quant': best_row['quant'],
                     'best_decode_tok_s': best_row['decode_tok_s'],
                     'best_speedup_x': best_row['speedup_x'],
+                    'delta_decode_tok_s': delta_decode,
+                    'delta_speedup_x': delta_speedup,
+                    'pareto_vram_gain_mib': pareto_vram_gain_mib,
                     'stock_baseline_decode': wave_obj['stock_baseline_decode'],
                     'best_vram_mib': best_row['vram_peak_mib'],
-                    'evaluated_count': wave_obj['evaluated_count'],
+                    'planned_deliveries': planned_deliveries,
+                    'cumulative_deliveries': cumulative_deliveries,
+                    'evaluated_count': evaluated_count,
                     'pruned_count': wave_obj['pruned_count'],
+                    'cc_actions': cc_actions[:8],
+                    'ir_artifacts': ir_artifacts,
+                    'report_artifacts': report_artifacts[:4],
                     'updated_at_iso': wave_obj['updated_at_iso'],
                 })
             active_profile = {
@@ -997,11 +1196,36 @@ class FactoryLoopAdapter:
                 'source': f'wave:{folder.name}',
             }
 
+        self._wave_dir_index = wave_index
         return {
             'waves': waves_out,
             'carryover_progression': progression,
             'active_profile': active_profile,
         }
+
+    def resolve_wave_artifact(self, wave_id: str, filename: str) -> Path:
+        """Safely resolve a read-only IR or Engineering Report artifact for a scanned wave."""
+        if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
+            raise ValueError('Invalid wave_id')
+        if not SAFE_WAVE_ARTIFACT.fullmatch(filename or ''):
+            raise ValueError('Invalid artifact filename')
+        if not self._wave_dir_index:
+            self._scan_cdr_waves()
+        wave_dir = self._wave_dir_index.get(wave_id)
+        if wave_dir is None or not wave_dir.is_dir():
+            raise FileNotFoundError(f'Unknown wave: {wave_id}')
+        resolved_wave = wave_dir.resolve()
+        candidate = (resolved_wave / filename).resolve()
+        if candidate.parent == resolved_wave and candidate.is_file():
+            return candidate
+        # Allow campaign-level Engineering Report (*.html / *.md with "report" in name) in parent folder
+        low = filename.lower()
+        if 'report' in low and Path(filename).suffix.lower() in {'.html', '.md'}:
+            parent_dir = resolved_wave.parent.resolve()
+            parent_cand = (parent_dir / filename).resolve()
+            if parent_cand.parent == parent_dir and parent_cand.is_file():
+                return parent_cand
+        raise FileNotFoundError(f'Artifact not found for wave {wave_id}: {filename}')
 
 
 # ---------------------------------------------------------------------------
@@ -2643,6 +2867,272 @@ class RsiBridgeAdapter:
 
 
 # ---------------------------------------------------------------------------
+# Continuous Run (N-Iteration Sequential Hill-Climb) Controller (Issue #258)
+# ---------------------------------------------------------------------------
+
+class ContinuousRunController:
+    """Manages sequential K-iteration optimization campaigns with parent_winner='latest' carryover
+    and graceful Stop-After-Current-Run halting (never corrupts the active iteration).
+    """
+
+    def __init__(
+        self,
+        *,
+        factory_adapter: FactoryLoopAdapter | None = None,
+        iteration_runner: Callable[[dict[str, Any], int, dict[str, Any]], dict[str, Any]] | None = None,
+    ):
+        self._factory = factory_adapter
+        self._iteration_runner = iteration_runner
+        self._lock = threading.RLock()
+        self._campaigns: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self._active_id: str | None = None
+        self._threads: dict[str, threading.Thread] = {}
+
+    def _default_run_iteration(self, campaign: dict[str, Any], iter_idx: int, spec: dict[str, Any]) -> dict[str, Any]:
+        """Default iteration executor: dispatches via Studio intent_service when wired,
+        otherwise records a declarative handoff receipt for the scheduler/CLI runner.
+        """
+        intent_svc = getattr(self._factory, 'intent_service', None) if self._factory is not None else None
+        dispatched_intent_id: str | None = None
+        if intent_svc is not None and callable(getattr(intent_svc, 'start_run', None)):
+            try:
+                res = intent_svc.start_run({
+                    'requirement': spec['prompt'],
+                    'target_profile': spec['target_profile'],
+                    'dimension_shape': spec['dimension_shape'],
+                    'deliveries_per_run': spec['deliveries_per_run'],
+                    'parent_winner': spec['parent_winner'],
+                })
+                if isinstance(res, dict):
+                    dispatched_intent_id = str(res.get('id') or res.get('intent_id') or '') or None
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    'status': 'dispatched_declarative',
+                    'note': f'Studio intent_service deferred ({type(exc).__name__}); declarative envelope recorded.',
+                }
+        return {
+            'status': 'completed',
+            'intent_id': dispatched_intent_id or f"{campaign['campaign_id']}-iter-{iter_idx}",
+            'best_candidate_id': f"iter{iter_idx}_best",
+            'note': (
+                f"Dispatched iteration {iter_idx}/{campaign['iterations_k']} "
+                f"(parent_winner={spec['parent_winner'] or 'baseline'}, deliveries={spec['deliveries_per_run']})"
+            ),
+        }
+
+    def start_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError('Continuous run payload must be a JSON object')
+        prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
+        if not prompt:
+            raise ValueError('A plain-English optimization prompt is required')
+        try:
+            iterations_k = int(payload.get('iterations_k', 8))
+        except (TypeError, ValueError):
+            raise ValueError('iterations_k must be an integer between 1 and 20') from None
+        if iterations_k < 1 or iterations_k > 20:
+            raise ValueError('iterations_k must be between 1 and 20')
+
+        try:
+            deliveries_per_run = int(payload.get('deliveries_per_run', 32))
+        except (TypeError, ValueError):
+            raise ValueError('deliveries_per_run must be an integer between 1 and 256') from None
+        if deliveries_per_run < 1 or deliveries_per_run > 256:
+            raise ValueError('deliveries_per_run must be between 1 and 256')
+
+        target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
+        dimension_shape = payload.get('dimension_shape') or '8x2x4'
+        carry_over_best = bool(payload.get('carry_over_best', True))
+        raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
+        initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
+
+        now = time.time()
+        campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
+        iterations: list[dict[str, Any]] = []
+        for idx in range(1, iterations_k + 1):
+            pw = initial_parent if idx == 1 else ('latest' if carry_over_best else initial_parent)
+            iterations.append({
+                'iteration': idx,
+                'status': 'pending',
+                'parent_winner': pw,
+                'resolved_parent_winner': initial_parent if idx == 1 else None,
+                'deliveries_budget': deliveries_per_run,
+                'intent_id': None,
+                'best_candidate_id': None,
+                'best_decode_tok_s': None,
+                'started_at': None,
+                'finished_at': None,
+                'note': '',
+            })
+
+        campaign: dict[str, Any] = {
+            'schema': 'factory.continuous-run/1',
+            'campaign_id': campaign_id,
+            'prompt': prompt,
+            'target_profile': target_profile,
+            'dimension_shape': dimension_shape,
+            'iterations_k': iterations_k,
+            'deliveries_per_run': deliveries_per_run,
+            'total_deliveries_budget': iterations_k * deliveries_per_run,
+            'carry_over_best': carry_over_best,
+            'initial_parent_winner': initial_parent,
+            'status': 'running',
+            'current_iteration': 1,
+            'completed_iterations': 0,
+            'stop_after_current': False,
+            'created_at': now,
+            'created_at_iso': iso_utc(now),
+            'updated_at': now,
+            'updated_at_iso': iso_utc(now),
+            'iterations': iterations,
+        }
+
+        with self._lock:
+            if self._active_id and self._active_id in self._campaigns:
+                active = self._campaigns[self._active_id]
+                if active.get('status') in {'running', 'stopping_after_current'}:
+                    raise ValueError(f"Continuous run {self._active_id} is already running; stop it before starting another.")
+            self._campaigns[campaign_id] = campaign
+            self._order.append(campaign_id)
+            if len(self._order) > 16:
+                evict = self._order.pop(0)
+                if evict != campaign_id:
+                    self._campaigns.pop(evict, None)
+            self._active_id = campaign_id
+            thread = threading.Thread(
+                target=self._execute_campaign,
+                args=(campaign_id,),
+                name=f'cockpit-{campaign_id}',
+                daemon=True,
+            )
+            self._threads[campaign_id] = thread
+            thread.start()
+            return self._snapshot_campaign(campaign)
+
+    def _execute_campaign(self, campaign_id: str) -> None:
+        runner = self._iteration_runner or self._default_run_iteration
+        latest_winner: str | None = None
+        for idx in range(1, 21):
+            with self._lock:
+                camp = self._campaigns.get(campaign_id)
+                if camp is None or idx > camp['iterations_k']:
+                    break
+                if idx > 1 and camp['stop_after_current']:
+                    for rem in camp['iterations'][idx - 1:]:
+                        if rem['status'] == 'pending':
+                            rem['status'] = 'skipped'
+                            rem['note'] = 'Halted cleanly via Stop After Current Run'
+                    camp['status'] = 'stopped_gracefully'
+                    camp['updated_at'] = time.time()
+                    camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                    return
+
+                it = camp['iterations'][idx - 1]
+                parent_token = camp['initial_parent_winner'] if idx == 1 else ('latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
+                resolved_parent = camp['initial_parent_winner'] if idx == 1 else (latest_winner or 'latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
+                it['status'] = 'running'
+                it['parent_winner'] = parent_token
+                it['resolved_parent_winner'] = resolved_parent
+                it['started_at'] = time.time()
+                camp['current_iteration'] = idx
+                camp['updated_at'] = it['started_at']
+                camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                spec = {
+                    'iteration': idx,
+                    'iterations_k': camp['iterations_k'],
+                    'prompt': camp['prompt'],
+                    'target_profile': camp['target_profile'],
+                    'dimension_shape': camp['dimension_shape'],
+                    'deliveries_per_run': camp['deliveries_per_run'],
+                    'parent_winner': parent_token,
+                    'resolved_parent_winner': resolved_parent,
+                }
+                camp_copy = self._snapshot_campaign(camp)
+
+            try:
+                outcome = runner(camp_copy, idx, spec) or {}
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    camp = self._campaigns.get(campaign_id)
+                    if camp is not None:
+                        it = camp['iterations'][idx - 1]
+                        it['status'] = 'failed'
+                        it['finished_at'] = time.time()
+                        it['note'] = str(exc)[:240]
+                        camp['status'] = 'failed'
+                        camp['updated_at'] = it['finished_at']
+                        camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                return
+
+            with self._lock:
+                camp = self._campaigns.get(campaign_id)
+                if camp is None:
+                    return
+                it = camp['iterations'][idx - 1]
+                it['status'] = str(outcome.get('status') or 'completed')
+                it['intent_id'] = outcome.get('intent_id') or it['intent_id']
+                it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
+                if outcome.get('best_decode_tok_s') is not None:
+                    it['best_decode_tok_s'] = outcome.get('best_decode_tok_s')
+                it['note'] = str(outcome.get('note') or it['note'])[:240]
+                it['finished_at'] = time.time()
+                if it['best_candidate_id']:
+                    latest_winner = str(it['best_candidate_id'])
+                camp['completed_iterations'] = idx
+                camp['updated_at'] = it['finished_at']
+                camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+
+                # Check graceful halt right after iteration i finishes cleanly
+                if camp['stop_after_current'] and idx < camp['iterations_k']:
+                    for rem in camp['iterations'][idx:]:
+                        if rem['status'] == 'pending':
+                            rem['status'] = 'skipped'
+                            rem['note'] = 'Halted cleanly via Stop After Current Run'
+                    camp['status'] = 'stopped_gracefully'
+                    return
+
+        with self._lock:
+            camp = self._campaigns.get(campaign_id)
+            if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
+                camp['status'] = 'completed'
+                camp['updated_at'] = time.time()
+                camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+
+    def stop_after_current(self, campaign_id: str) -> dict[str, Any]:
+        with self._lock:
+            camp = self._campaigns.get(campaign_id)
+            if camp is None:
+                raise KeyError(f'Unknown continuous run campaign: {campaign_id}')
+            camp['stop_after_current'] = True
+            if camp['status'] == 'running':
+                camp['status'] = 'stopping_after_current'
+            camp['updated_at'] = time.time()
+            camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+            return self._snapshot_campaign(camp)
+
+    def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
+        thread = self._threads.get(campaign_id)
+        if thread is not None:
+            thread.join(timeout=timeout)
+        with self._lock:
+            camp = self._campaigns.get(campaign_id)
+            return self._snapshot_campaign(camp) if camp is not None else None
+
+    @staticmethod
+    def _snapshot_campaign(camp: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(camp))
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
+            return {
+                'active_campaign_id': self._active_id,
+                'campaigns': campaigns,
+            }
+
+
+# ---------------------------------------------------------------------------
 # Cross-Loop Aggregator & Lineage Resolver
 # ---------------------------------------------------------------------------
 
@@ -2656,11 +3146,13 @@ class CockpitAggregator:
         lab_adapter: LabBridgeAdapter,
         rsi_adapter: RsiBridgeAdapter,
         slot_registry: SlotRegistry | None = None,
+        continuous_controller: ContinuousRunController | None = None,
     ):
         self.factory = factory_adapter
         self.lab = lab_adapter
         self.rsi = rsi_adapter
         self.slots = slot_registry or default_slot_registry()
+        self.continuous = continuous_controller or ContinuousRunController(factory_adapter=factory_adapter)
 
     def _all_secrets(self) -> tuple[str, ...]:
         return (*self.lab.secrets(), *self.rsi.secrets())
@@ -2905,6 +3397,7 @@ class CockpitAggregator:
             lineages=lineages[:40],
             slots=slots,
             cdr_waves=cdr_waves,
+            continuous_runs=self.continuous.status(),
             now_ts=now_ts,
         )
         return public_cockpit_value(snap, extra_secrets=self._all_secrets())

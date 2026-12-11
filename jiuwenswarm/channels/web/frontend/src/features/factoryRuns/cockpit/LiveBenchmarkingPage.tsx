@@ -29,6 +29,7 @@ import {
   type TrackBRun,
 } from './trackB/trackBApi';
 import { CdrWaveCarryoverPanel } from './CdrWaveCarryoverPanel';
+import { HillClimbTrajectoryPanel } from './HillClimbTrajectoryPanel';
 
 export type BenchmarkFocusDim = 'all' | BenchmarkDimensionKey | 'repo_factory' | RooflineStratum;
 
@@ -356,11 +357,11 @@ export function LiveBenchmarkingPage({
           {onOpenWaveIntake && (
             <button
               type="button"
-              className="ck-btn ck-btn-l1"
+              className="ck-btn ck-btn-l2"
               style={{ padding: '3px 10px', fontSize: 10.5 }}
               onClick={onOpenWaveIntake}
             >
-              + New C×D×R Wave →
+              Continuous Run (K=8) / New Wave →
             </button>
           )}
         </div>
@@ -1376,6 +1377,15 @@ export function LiveBenchmarkingPage({
           </span>
         </div>
       </div>
+
+      {/* Multi-Run Hill-Climb Trajectory View (Issue #258) */}
+      {cdrWaves && cdrWaves.waves.length > 0 && (
+        <HillClimbTrajectoryPanel
+          waves={cdrWaves.waves}
+          activeProfile={activeProfile}
+          onStartContinuousRun={onOpenWaveIntake}
+        />
+      )}
 
       {/* C x D x R Combinatorial Wave Carryover & X-Factor Speedup Panel (Issue #250) */}
       <CdrWaveCarryoverPanel

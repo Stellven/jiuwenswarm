@@ -981,6 +981,7 @@ def build_cockpit_snapshot(
     lineages: list[dict[str, Any]],
     slots: list[dict[str, Any]],
     cdr_waves: dict[str, Any] | None = None,
+    continuous_runs: dict[str, Any] | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Assemble the unified ``factory.cockpit-snapshot/1`` payload."""
@@ -1058,4 +1059,5 @@ def build_cockpit_snapshot(
         'lineages': lineages,
         'slots': slots,
         'cdr_waves': cdr_waves or {'waves': [], 'carryover_progression': [], 'active_profile': None},
+        'continuous_runs': continuous_runs or {'active_campaign_id': None, 'campaigns': []},
     }
