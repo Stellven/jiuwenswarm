@@ -22,7 +22,9 @@
         "engine.rust_custom_engine_workbench",
         "backend.cross_gpu_lamport_p2p",
         "engine.build_speculative_verify",
-        "eval.profile_critical_path"
+        "eval.profile_critical_path",
+        "profiler.roofline_kernel_profiler",
+        "runtime.build_draft_spec_decode"
       ],
       "specialist_aliases": {
         "engine.build_expert_weight_cache": "engine.expert_weight_cache",
@@ -147,7 +149,9 @@
         "weights.build_expert_precision_bank",
         "weights.build_expert_scale_wiring",
         "weights.build_muse_nvfp4_reader",
-        "weights.build_weight_pack_compiler"
+        "weights.build_weight_pack_compiler",
+        "profiler.roofline_kernel_profiler",
+        "runtime.build_draft_spec_decode"
       ],
       "specialist_aliases": {
         "engine.expert_weight_cache": "engine.build_expert_weight_cache",
