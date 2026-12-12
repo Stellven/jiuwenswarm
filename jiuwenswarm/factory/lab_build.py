@@ -428,7 +428,7 @@ def _tool_versions(env):
     return versions
 
 
-def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None):
+def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=None, oci=None, *, build_env=None):
     """Build a source bundle on this machine; return a ``factory.lab-build/1`` record."""
     cache = Path(cache).expanduser()
     recipes = load_recipes() if recipes is None else recipes
@@ -450,9 +450,10 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 raise BuildError(f'Refused extra flag {flag!r}')
         source = document['source']
         flags = [*recipe['flags'], *document.get('extra_flags', [])]
-        env = dict(os.environ)
+        env = dict(os.environ if build_env is None else build_env)
+        path = env.get('PATH', os.defpath)
         for key, value in recipe.get('env', {}).items():
-            env[key] = value.replace('{PATH}', os.environ.get('PATH', ''))
+            env[key] = value.replace('{PATH}', path)
         generator = 'Ninja' if shutil.which('ninja', path=env.get('PATH')) else 'Unix Makefiles'
         launcher = []
         if shutil.which('ccache', path=env.get('PATH')):

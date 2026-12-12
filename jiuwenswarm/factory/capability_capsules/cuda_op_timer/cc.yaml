@@ -1,0 +1,36 @@
+cc: '2'
+id: profiler.cuda_op_timer
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+  manifest:
+    path: manifest.yaml
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  parse_profile:
+    does: Extract ranked GPU microseconds per incremental token.
+    takes:
+      log:
+        kind: text
+      top_k:
+        kind: json
+        optional: true
+    gives:
+      profile:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec

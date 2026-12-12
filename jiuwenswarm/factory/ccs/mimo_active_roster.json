@@ -24,7 +24,15 @@
         "engine.build_speculative_verify",
         "eval.profile_critical_path",
         "profiler.roofline_kernel_profiler",
-        "runtime.build_draft_spec_decode"
+        "runtime.build_draft_spec_decode",
+        "profiler.cuda_op_timer",
+        "compute.kernel_variant_evolver",
+        "runtime.speculative_decode_suite",
+        "compute.mamba_moe_fusion_methods",
+        "compute.moe_router_fusion_methods",
+        "compute.rmsnorm_epilogue_fusion_methods",
+        "compute.moe_router_fusion_methods",
+        "compute.rmsnorm_epilogue_fusion_methods"
       ],
       "specialist_aliases": {
         "engine.build_expert_weight_cache": "engine.expert_weight_cache",
@@ -151,7 +159,15 @@
         "weights.build_muse_nvfp4_reader",
         "weights.build_weight_pack_compiler",
         "profiler.roofline_kernel_profiler",
-        "runtime.build_draft_spec_decode"
+        "runtime.build_draft_spec_decode",
+        "profiler.cuda_op_timer",
+        "compute.kernel_variant_evolver",
+        "runtime.speculative_decode_suite",
+        "compute.mamba_moe_fusion_methods",
+        "compute.moe_router_fusion_methods",
+        "compute.rmsnorm_epilogue_fusion_methods",
+        "compute.moe_router_fusion_methods",
+        "compute.rmsnorm_epilogue_fusion_methods"
       ],
       "specialist_aliases": {
         "engine.expert_weight_cache": "engine.build_expert_weight_cache",

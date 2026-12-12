@@ -1,0 +1,9 @@
+id: compute.kernel_variant_evolver
+version: 1.0.0
+description: Profiler-guided kernel co-design and op-delta verification
+declaration: cc.yaml
+entrypoint: run.py
+capabilities:
+- analyze_profile
+- locate_anchors
+- verify_op_delta
