@@ -20,3 +20,9 @@ managed iteration, records the measured winner and exposes the wave artifacts
 through the existing Cockpit routes. The worker must fail an iteration if
 it has no independently admitted source candidate with Tier-1 and Tier-2
 parity and throughput evidence on both GPUs.
+
+AC-005 requires operator authentication for writable standalone Cockpit. The
+built-in worker fails if its model endpoint, namespace isolation or GPU leases
+are unavailable. Candidate compilation and serving run in isolated processes.
+Certification identifies both leased GPUs and retains sampled VRAM and client
+latency evidence alongside parity and throughput.

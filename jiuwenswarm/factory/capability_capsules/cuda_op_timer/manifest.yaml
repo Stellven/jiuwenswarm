@@ -4,5 +4,4 @@ description: Profile a ten-token Granite decode with CUDA events
 declaration: cc.yaml
 entrypoint: run.py
 capabilities:
-- profile_decode
 - parse_profile

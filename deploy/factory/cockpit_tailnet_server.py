@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from base64 import b64encode
 from contextlib import asynccontextmanager
 import http.client
+import hmac
 import mimetypes
 import os
 import socket
@@ -136,6 +138,8 @@ def create_cockpit_app(
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
 
+    operator_token = os.environ.get('COCKPIT_OPERATOR_TOKEN', '').strip() if not read_only else ''
+    expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
     wave_executor = None if read_only else WaveExecutor()
 
     @asynccontextmanager
@@ -156,6 +160,19 @@ def create_cockpit_app(
                     status_code=403,
                     content={'detail': 'This live Cockpit preview port is running in read-only mode.'},
                 )
+            return await call_next(request)
+
+    else:
+        @app.middleware('http')
+        async def _authenticate_operator(request: Request, call_next: Any) -> Response:
+            if request.url.path == '/healthz':
+                return await call_next(request)
+            if expected_auth is None:
+                return JSONResponse(status_code=503, content={'detail': 'Writable Cockpit requires COCKPIT_OPERATOR_TOKEN.'})
+            scheme, _, credential = request.headers.get('authorization', '').partition(' ')
+            if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
+                return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
+                                    headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
             return await call_next(request)
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
@@ -214,7 +231,8 @@ def create_cockpit_app(
                 _proxy_unix_get,
                 resolved_socket,
                 raw_path,
-                dict(request.headers),
+                {key: value for key, value in request.headers.items()
+                 if read_only or key != 'authorization'},
             )
         except OSError as exc:
             raise HTTPException(502, f'Production Studio socket unreachable: {type(exc).__name__}') from None

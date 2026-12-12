@@ -324,7 +324,10 @@ def attach_cockpit_routes(
             else 'text/markdown; charset=utf-8' if suffix == '.md'
             else 'text/plain; charset=utf-8'
         )
-        return FileResponse(path=path, media_type=media)
+        headers = {'X-Content-Type-Options': 'nosniff'}
+        if suffix == '.html':
+            headers['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+        return FileResponse(path=path, media_type=media, headers=headers)
 
     app.state.factory_cockpit_service = resolved_service
     return resolved_service

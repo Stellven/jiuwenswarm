@@ -1,14 +1,20 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
+import ctypes
+import json
 import math
 import os
 import socket
 from statistics import mean, median
 import subprocess
+import sys
 import time
+from threading import Event, Thread
+from urllib.request import Request
+from pathlib import Path
 
-from .capability_capsules.cuda_op_timer.run import _fetch
+from .capability_capsules.cuda_op_timer.run import HTTP, _fetch
+from .gui_wave_isolation import gpu_locks, lab_python
 
 PORT = 5175
 _LONG_CONTEXT_DOC = "\n".join(
@@ -76,19 +82,53 @@ WORKLOADS = [
 ]
 
 
+def _client_timings(endpoint, payload, expected):
+    request = Request(endpoint + '/completion', data=json.dumps(dict(payload, stream=True)).encode(),
+                      headers={'Content-Type': 'application/json'})
+    started = time.monotonic()
+    arrivals = []
+    text = []
+    with HTTP.open(request, timeout=110) as response:
+        for line in response:
+            if time.monotonic() - started > 110:
+                raise ValueError('Streaming completion exceeded its time budget')
+            if not line.startswith(b'data: '):
+                continue
+            event = json.loads(line[6:])
+            if event.get('stop') is True:
+                break
+            if event.get('tokens'):
+                arrivals.append(time.monotonic())
+            text.append(event['content'])
+        else:
+            raise ValueError('Streaming completion ended without a stop receipt')
+    if (len(arrivals) < 2 or ''.join(text) != expected['content']
+            or event.get('stop_type') != expected['stop_type'] or event.get('truncated')):
+        raise ValueError('Streaming timing run differs from the exact completion')
+    intervals = sorted((right - left) * 1000 for left, right in zip(arrivals, arrivals[1:]))
+    return {'ttft_ms': (arrivals[0] - started) * 1000,
+            'itl_p95_ms': intervals[math.ceil(.95 * len(intervals)) - 1],
+            'client_decode_tok_s': (len(arrivals) - 1) / (arrivals[-1] - arrivals[0])}
+
+
 def _completion(endpoint, workload, *, warmup=False):
     name = workload['id']
-    report = _fetch(endpoint + '/completion', {
+    payload = {
         'prompt': workload['prompt'], 'n_predict': 16 if warmup else workload['n_predict'], 'temperature': 0, 'seed': 42,
         'cache_prompt': False, 'return_tokens': True, 'stream': False,
-    }, timeout=110)
+    }
+    report = _fetch(endpoint + '/completion', payload, timeout=110)
     ids = report.get('tokens')
     speed = (report.get('timings') or {}).get('predicted_per_second')
-    if (not isinstance(ids, list) or not ids or any(type(token) is not int for token in ids)
-            or not isinstance(report.get('content'), str) or report.get('truncated')
+    if (not isinstance(ids, list) or not 0 < len(ids) <= payload['n_predict']
+            or any(type(token) is not int or token < 0 for token in ids)
+            or not isinstance(report.get('content'), str) or not isinstance(report.get('stop_type'), str)
+            or report.get('stop') is not True or report.get('truncated')
             or type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
         raise ValueError(f'{name} returned no valid token stream or decode timing')
-    return {'tokens': ids, 'text': report['content'], 'stop_type': report.get('stop_type'), 'decode_tok_s': speed}
+    timings = {} if warmup else _client_timings(endpoint, payload, report)
+    return {'tokens': ids, 'text': report['content'], 'stop_type': report['stop_type'],
+            'decode_tok_s': timings.get('client_decode_tok_s', speed), 'server_decode_tok_s': speed, **timings}
 
 
 def _measure(binary, inputs, gpu, host, tier):
@@ -140,7 +180,42 @@ def _parity(samples, control):
                for workload, repeats in samples.items() for sample in repeats)
 
 
-def benchmark(directory, inputs, gpus, contenders):
+
+def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
+    done = Event()
+    usage = []
+    errors = []
+
+    def sample_memory():
+        while True:
+            try:
+                reading = subprocess.check_output(
+                    ['nvidia-smi', f'--id={gpu}', '--query-gpu=memory.used', '--format=csv,noheader,nounits'],
+                    timeout=5, text=True,
+                )
+                usage.append(int(reading.strip()))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                errors.append(exc)
+                return
+            if done.wait(0.5):
+                return
+
+    monitor = Thread(target=sample_memory)
+    monitor.start()
+    try:
+        samples = lab_python(
+            'jiuwenswarm.factory.gui_wave_lab', ('measure', binary, inputs['model'], inputs['cuda'], gpu, tier),
+            readonly=(binary.parent, inputs['model'], inputs['cuda']),
+            devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
+        )
+    finally:
+        done.set()
+        monitor.join()
+    if errors or len(usage) < 2 or max(usage) > vram_limit:
+        raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
+    return samples, max(usage)
+
+def benchmark(directory, inputs, gpus, contenders, vram_limit):
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
 
@@ -149,28 +224,29 @@ def benchmark(directory, inputs, gpus, contenders):
     evidence = directory / 'lab'
     evidence.mkdir()
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
-    write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': gpus})
+    write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': list(gpus)})
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
-        pending = [
-            pool.submit(_measure, binary, inputs, gpu, f'127.0.0.{index + 2}', tier)
-            for index, gpu in enumerate(gpus)
-        ]
+        pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit)
+                   for gpu, device in gpus.items()]
         rows, samples = [], {}
         for gpu, future in zip(gpus, pending, strict=True):
             try:
-                samples[gpu] = future.result()
-                rows.append({'gpu': gpu, 'decode_tok_s': _rates(samples[gpu]),
+                samples[gpu], peak = future.result()
+                observed = [sample for repeats in samples[gpu].values() for sample in repeats]
+                rows.append({'gpu': gpu, 'decode_tok_s': _rates(samples[gpu]), 'vram_peak_mib': peak,
+                             'ttft_p95_ms': sorted(s['ttft_ms'] for s in observed)[math.ceil(.95 * len(observed)) - 1],
+                             'itl_p95_ms': max(s['itl_p95_ms'] for s in observed),
                              'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
         write_json(evidence / f"{candidate['id']}-tier{tier}.json", {'results': rows, 'samples': samples})
         return rows, samples
 
     stock = {'id': 'stock-q2-k', 'binary': inputs['stock']}
     candidates = {row['id']: row for row in contenders}
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)
         if not all(row['parity'] for row in stock1):
             raise RuntimeError('Tier-1 stock measurements failed on the GPU pair')
@@ -193,8 +269,38 @@ def benchmark(directory, inputs, gpus, contenders):
                 row['parity'] = all(sample['parity'] for sample in pair)
                 if row['parity']:
                     row['decode_tok_s'] = mean(sample['decode_tok_s'] for sample in pair)
+                    row['ttft_ms_p95'] = max(sample['ttft_p95_ms'] for sample in pair)
+                    row['itl_ms_p95'] = max(sample['itl_p95_ms'] for sample in pair)
+                    row['vram_peak_mib'] = max(sample['vram_peak_mib'] for sample in pair)
                     row['speedup_vs_same_quant'] = row['decode_tok_s'] / stock_rate
             results.append({'id': stock['id'], 'role': 'baseline', 'quant': 'Q2_K', 'parity': True,
                             'stage1_ok': True, 'decode_tok_s': stock_rate,
                             'gpu_results': {'tier1': stock1, 'tier2': stock2}})
     return results
+
+
+def _build(bundle, cache, cuda):
+    from .lab_build import RECIPES, assemble
+
+    recipe = RECIPES['llama-server-cpu']
+    recipe = dict(recipe, machine=('x86_64',), library_roots=[str(cuda)], flags=[
+        *recipe['flags'], '-DGGML_CUDA=ON', '-DCMAKE_CUDA_ARCHITECTURES=89-real',
+        f'-DCMAKE_CUDA_COMPILER={cuda / "bin/nvcc"}',
+    ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
+    return assemble(bundle, cache, recipes={'source-only': recipe}, image=False,
+                    build_env=dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64')))
+
+
+if __name__ == '__main__':
+    # Prevent candidate descendants from opening the trusted driver's /proc PID file descriptors.
+    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        raise OSError(ctypes.get_errno(), 'Unable to protect the isolated lab driver')
+    action, *args = sys.argv[1:]
+    if action == 'build':
+        result = _build(*map(Path, args))
+    elif action == 'measure':
+        binary, model, cuda, gpu, tier = args
+        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2', int(tier))
+    else:
+        raise ValueError('Unknown isolated lab operation')
+    print(json.dumps(result))

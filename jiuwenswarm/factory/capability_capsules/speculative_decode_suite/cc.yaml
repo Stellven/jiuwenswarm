@@ -20,23 +20,10 @@ bindings:
     - '{bundle}/run.py'
 capabilities:
   generate_configs:
-    does: Generate runnable speculative configurations for requested batch sizes.
+    does: Validate and translate explicitly selected speculative settings.
     takes:
-      modes:
+      settings:
         kind: json
-        optional: true
-      batches:
-        kind: json
-        optional: true
-      draft_model:
-        kind: text
-        optional: true
-      lookup:
-        kind: json
-        optional: true
-      exact:
-        kind: json
-        optional: true
     gives:
       configs:
         kind: json

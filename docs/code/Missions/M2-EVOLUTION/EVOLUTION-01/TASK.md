@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Identity, revision and date | EVOLUTION-01, revision 1, 2026-12-12 |
+| Identity, revision and date | EVOLUTION-01, revision 2, 2026-12-12 |
 | Parent and executor | [TASKS](../TASKS.md), Codex |
 | Source and scope | Muk's phases 1–3, Factory [integration](../../../../architecture/factory/INTEGRATION.md) and [amendment](../../../../architecture/factory/AMENDMENT.md) |
 | Branch | `feat/variant-evolver-and-spec-ccs` |
@@ -30,3 +30,7 @@ DeepAgent roles deliver source custody, then the Bluezone lab compiles with its
 own sm_89 recipe and measures paired Tier-1 screening and Tier-2 certification.
 The Cockpit reuses EVOLUTION-01-IF-001@r1 with a managed wave directory and
 only publishes a winner after both GPUs pass both tiers.
+
+The standalone writable daemon authenticates the operator. Filesystem access and
+GPU admission stay with the host. Agent-facing profile tools consume captured
+JSON or a host-bound checkout. The operator CLI captures live CUDA profiles.

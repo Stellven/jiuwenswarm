@@ -21,7 +21,7 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def parse(log, top_k=20, *, full=False):
-    if not 1 <= top_k <= 20:
+    if type(top_k) is not int or not 1 <= top_k <= 20:
         raise ValueError("top_k must be in 1..20")
     records = [json.loads(line[len(PREFIX):]) for line in log.splitlines() if line.startswith(PREFIX)]
     counts = [row["graphs"] for row in records if row["batch"] == 1 and "graphs" in row]
@@ -59,15 +59,15 @@ def _fetch(url, data=None, timeout=1):
         return json.load(reply)
 
 
-def probe(binary, model, *, gpu=0, top_k=20, host="127.0.0.2", cuda_lib=None, env=None):
+def probe(binary, model, *, gpu, top_k=20, host="127.0.0.2", cuda_lib=None):
     binary = Path(binary).resolve(strict=True)
     model = Path(model).resolve(strict=True)
     if host not in {"127.0.0.2", "127.0.0.3"}:
         raise ValueError("Use one of the dedicated loopback benchmark addresses")
     port = 5175
     endpoint = f"http://{host}:{port}"
-    run_env = {**os.environ, **(env or {}), "CUDA_VISIBLE_DEVICES": str(gpu),
-               "LLAMA_CUDA_OP_PROFILE": "1"}
+    run_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    run_env.update(CUDA_VISIBLE_DEVICES=gpu, LLAMA_CUDA_OP_PROFILE="1")
     run_env["LD_LIBRARY_PATH"] = os.pathsep.join(
         part for part in (str(binary.parent), cuda_lib, run_env.get("LD_LIBRARY_PATH")) if part)
     command = [str(binary), "-m", str(model), "-ngl", "99", "-c", "1024", "-ctk", "f16",
@@ -126,9 +126,6 @@ def probe(binary, model, *, gpu=0, top_k=20, host="127.0.0.2", cuda_lib=None, en
 def dispatch(capability, values):
     if capability == "parse_profile":
         return {"profile": parse(values["log"], values.get("top_k", 20))}
-    if capability == "profile_decode":
-        profile, _ = probe(**values)
-        return {"profile": profile}
     raise ValueError(f"Unknown capability {capability}")
 
 
@@ -140,19 +137,29 @@ def main():
             result = {"outcome": "ok", "outputs": outputs}
             if len(json.dumps(result).encode()) > 8192:
                 raise ValueError("Select a smaller top_k for the model-facing profile")
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            result = {"outcome": "error", "error": {"code": "profile_failed", "message": str(exc)[:3000]}}
+        except (AttributeError, KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            result = {"outcome": "error", "error": {"code": "profile_failed", "message": str(exc)[:600]}}
         print(json.dumps(result))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("model")
-    parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--gpu", default="0", help="NVIDIA index or UUID")
     parser.add_argument("--cuda-lib")
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--full", action="store_true", help="Include all operation rows for op-delta verification")
     args = parser.parse_args()
-    profile, log = probe(args.binary, args.model, gpu=args.gpu, cuda_lib=args.cuda_lib)
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    try:
+        gpu = subprocess.check_output(
+            ["nvidia-smi", f"--id={args.gpu}", "--query-gpu=uuid", "--format=csv,noheader"],
+            text=True, timeout=8,
+        ).strip()
+        with gpu_locks([gpu]):
+            profile, log = probe(args.binary, args.model, gpu=gpu, cuda_lib=args.cuda_lib)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"CUDA profiling failed: {exc}\n")
     if args.raw:
         args.raw.write_text(log)
     if args.full:

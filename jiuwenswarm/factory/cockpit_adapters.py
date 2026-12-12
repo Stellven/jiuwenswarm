@@ -757,6 +757,11 @@ class FactoryLoopAdapter:
         def _is_wave_dir(path: Path) -> bool:
             if not path.is_dir():
                 return False
+            if path.name.startswith('gui-wave-'):
+                result = path / 'wave-result.json'
+                status = _read_json_file(result) if not result.is_symlink() else None
+                return (isinstance(status, dict) and status.get('status') == 'completed'
+                        and status.get('wave_id') == path.name)
             if (path / 'wave-handoff.json').is_file() or (path / 'lab-report.json').is_file():
                 return True
             if any(path.glob('*-leaderboard.json')):
@@ -764,7 +769,7 @@ class FactoryLoopAdapter:
             return False
 
         def _collect_wave_dirs(root: Path, depth: int = 0) -> None:
-            if depth > 2 or not root.is_dir():
+            if depth > 2 or (depth and root.is_symlink()) or not root.is_dir():
                 return
             try:
                 key = str(root.resolve())
@@ -834,6 +839,8 @@ class FactoryLoopAdapter:
 
         for folder in candidate_dirs[-32:]:
             try:
+                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'):
+                    continue
                 wave = engineering_report._read_wave(folder, seen_labels)
                 seen_labels.add(wave.label)
             except Exception:
@@ -856,7 +863,7 @@ class FactoryLoopAdapter:
                 ('ir_snapshots.json', ir_snaps_doc),
             ):
                 p = folder / name
-                if p.is_file():
+                if p.is_file() and not p.is_symlink():
                     try:
                         parsed = json.loads(p.read_text(encoding='utf-8'))
                         if isinstance(parsed, dict):
@@ -1210,21 +1217,21 @@ class FactoryLoopAdapter:
             raise ValueError('Invalid wave_id')
         if not SAFE_WAVE_ARTIFACT.fullmatch(filename or ''):
             raise ValueError('Invalid artifact filename')
-        if not self._wave_dir_index:
+        if wave_id not in self._wave_dir_index:
             self._scan_cdr_waves()
         wave_dir = self._wave_dir_index.get(wave_id)
-        if wave_dir is None or not wave_dir.is_dir():
+        if wave_dir is None or wave_dir.is_symlink() or not wave_dir.is_dir():
             raise FileNotFoundError(f'Unknown wave: {wave_id}')
         resolved_wave = wave_dir.resolve()
         candidate = (resolved_wave / filename).resolve()
-        if candidate.parent == resolved_wave and candidate.is_file():
+        if candidate == resolved_wave / filename and candidate.is_file():
             return candidate
         # Allow campaign-level Engineering Report (*.html / *.md with "report" in name) in parent folder
         low = filename.lower()
         if 'report' in low and Path(filename).suffix.lower() in {'.html', '.md'}:
             parent_dir = resolved_wave.parent.resolve()
             parent_cand = (parent_dir / filename).resolve()
-            if parent_cand.parent == parent_dir and parent_cand.is_file():
+            if parent_cand == parent_dir / filename and parent_cand.is_file():
                 return parent_cand
         raise FileNotFoundError(f'Artifact not found for wave {wave_id}: {filename}')
 

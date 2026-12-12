@@ -13,6 +13,8 @@ MODES = ("ngram-cache", "ngram-simple", "ngram-mod", "ngram-map-k", "draft-model
 def configuration(mode, batch, *, draft_model=None, lookup=4, exact=False, draft_max=None):
     if mode not in MODES or type(batch) is not int or not 2 <= batch <= 8:
         raise ValueError("Use a supported mode and verification batch 2..8")
+    if type(exact) is not bool:
+        raise ValueError("exact must be a boolean")
     if type(lookup) is not int or not 1 <= lookup <= 32:
         raise ValueError("lookup must be 1..32")
     proposals = batch - 1
@@ -24,7 +26,7 @@ def configuration(mode, batch, *, draft_model=None, lookup=4, exact=False, draft
         args += ["--spec-ngram-mod-n-match", str(lookup), "--spec-ngram-mod-n-min", "1",
                  "--spec-ngram-mod-n-max", str(proposals)]
     elif mode == "draft-model":
-        if not draft_model:
+        if not isinstance(draft_model, str) or not draft_model:
             raise ValueError("A compatible GGUF draft model is required")
         n_max = draft_max if draft_max is not None else max(4, proposals)
         if type(n_max) is not int or not 4 <= n_max <= 8:
@@ -44,21 +46,26 @@ def configuration(mode, batch, *, draft_model=None, lookup=4, exact=False, draft
 
 def verify(reference, candidate):
     """Consume per-workload repeated token streams and actual draft counters."""
-    if not reference or reference.keys() != candidate.keys():
+    if not isinstance(reference, dict) or not isinstance(candidate, dict) or not reference or reference.keys() != candidate.keys():
         return {"parity": False, "engaged": False, "rollback_observed": False, "drafted": 0, "accepted": 0}
     matches = {}
     drafted = accepted = 0
     for workload, expected in reference.items():
         samples = candidate[workload]
-        matches[workload] = bool(expected and samples and expected[0].get("tokens")) and all(
-            all(sample.get(key) == expected[0].get(key) for key in ("tokens", "text", "stop_type"))
+        for sample in [*expected, *samples]:
+            tokens = sample["tokens"]
+            if (not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens)
+                    or not isinstance(sample["text"], str) or not isinstance(sample["stop_type"], str)):
+                raise ValueError("Provide complete token, text and stop evidence")
+        matches[workload] = bool(expected and samples) and all(
+            all(sample[key] == expected[0][key] for key in ("tokens", "text", "stop_type"))
             for sample in [*expected, *samples]
         )
         for sample in samples:
             timings = sample.get("server_timings", {})
             n_draft = timings.get("draft_n", 0)
             n_accept = timings.get("draft_n_accepted", 0)
-            if not 0 <= n_accept <= n_draft:
+            if type(n_accept) is not int or type(n_draft) is not int or not 0 <= n_accept <= n_draft:
                 raise ValueError("Invalid speculative counters")
             drafted += n_draft
             accepted += n_accept
@@ -73,10 +80,18 @@ def tune(rows):
     for row in rows:
         results = row["verification"]
         speeds = row["tok_s"]
-        if len(results) < 2 or len(results) != len(speeds) or not all(
-            result["parity"] and result["engaged"] and result["rollback_observed"] for result in results
+        gpus = row["gpu_ids"]
+        if (len(gpus) != 2 or any(not isinstance(gpu, str) or not gpu for gpu in gpus)
+                or len(set(gpus)) != 2 or len(results) != 2 or len(speeds) != 2):
+            raise ValueError("Provide two distinct GPUs with matching verification and throughput samples")
+        if not all(
+            result["parity"] is True and result["engaged"] is True and result["rollback_observed"] is True
+            and type(result["accepted"]) is int and type(result["drafted"]) is int
+            and 0 <= result["accepted"] < result["drafted"] for result in results
         ):
             continue
+        if any(type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0 for speed in speeds):
+            raise ValueError("Provide finite positive throughput on both GPUs")
         drafted = sum(result["drafted"] for result in results)
         accepted = sum(result["accepted"] for result in results)
         ranked.append({"id": row["id"], "tok_s": statistics.mean(speeds),
@@ -144,14 +159,10 @@ def debug_batch_parity(reference, candidates, atol=0):
 
 def dispatch(capability, values):
     if capability == "generate_configs":
-        modes = tuple(values.get("modes", MODES[:-1]))
-        batches = tuple(values.get("batches", (2, 4, 6, 8)))
-        settings = [configuration(mode, batch, draft_model=values.get("draft_model"),
-                                  lookup=values.get("lookup", 4), exact=values.get("exact", False))
-                    for mode in modes for batch in batches]
-        if len(settings) > 16:
-            raise ValueError("Request up to 16 settings per call")
-        return {"configs": settings}
+        settings = values["settings"]
+        if not isinstance(settings, list) or not 1 <= len(settings) <= 16:
+            raise ValueError("Request 1..16 explicit speculative configurations per call")
+        return {"configs": [configuration(**setting) for setting in settings]}
     if capability == "verify_rollback":
         return {"verification": verify(values["reference"], values["candidate"])}
     if capability == "debug_batch_parity":
@@ -167,8 +178,8 @@ def main():
         result = {"outcome": "ok", "outputs": dispatch(req["capability"], req["inputs"])}
         if len(json.dumps(result).encode()) > 8192:
             raise ValueError("Select fewer configurations or captures per call")
-    except (KeyError, TypeError, ValueError) as exc:
-        result = {"outcome": "error", "error": {"code": "invalid_spec_evidence", "message": str(exc)}}
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        result = {"outcome": "error", "error": {"code": "invalid_spec_evidence", "message": str(exc)[:600]}}
     print(json.dumps(result))
 
 

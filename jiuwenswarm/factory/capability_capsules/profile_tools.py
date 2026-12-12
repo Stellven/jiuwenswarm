@@ -76,7 +76,7 @@ def verify_op_delta(before, after, targets, replacements=None, regression_pct=0)
         if right[op, shape] > left[op, shape] * (1 + regression_pct / 100)
     ]
     return {
-        "passed": accounted and new_cost < old_cost and not (missing or unexpected or regressions),
+        "passed": exhaustive and accounted and new_cost < old_cost and not (missing or unexpected or regressions),
         "complete_capture": exhaustive,
         "target_accounted": accounted,
         "before_gpu_us_per_token": old_cost,
@@ -103,6 +103,8 @@ def locate_anchors(repository, anchors):
     for path in sorted(cuda.rglob("*")):
         if path.suffix not in {".cu", ".cuh", ".cpp", ".h", ".hpp"} or path.is_symlink():
             continue
+        if not path.is_file():
+            continue
         data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         for number, line in enumerate(data.decode(errors="replace").splitlines(), 1):
@@ -120,9 +122,18 @@ def dispatch_delta(values):
 def serve(dispatch):
     try:
         request = json.load(sys.stdin)
-        result = {"outcome": "ok", "outputs": dispatch(request["capability"], request["inputs"])}
+        values = dict(request["inputs"])
+        for key in ("profile", "before", "after"):
+            if key in values and not isinstance(values[key], dict):
+                raise ValueError(f"{key} must be a profile JSON object")
+        if "repository" in values:
+            resource = request.get("resources", {}).get(values["repository"], {})
+            if resource.get("kind") != "workspace":
+                raise ValueError("A host-bound workspace handle is required")
+            values["repository"] = resource["path"]
+        result = {"outcome": "ok", "outputs": dispatch(request["capability"], values)}
         if len(json.dumps(result).encode()) > 8192:
             raise ValueError("Select fewer CUDA anchors or smaller operation groups")
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        result = {"outcome": "error", "error": {"code": "invalid_evidence", "message": str(exc)[:1500]}}
+    except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
+        result = {"outcome": "error", "error": {"code": "invalid_evidence", "message": str(exc)[:600]}}
     print(json.dumps(result))

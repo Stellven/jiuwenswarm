@@ -1,10 +1,10 @@
 # runtime.speculative_decode_suite
 
-Generate bounded ngram and draft-model settings. Batch size includes the live token. Compare repeated exact greedy continuations with a matched non-speculative reference on both GPUs, including long context. Verify that actual proposals and rejections occurred. Use the checkpoint reference to diagnose differences from batched Mamba2 rollback.
+Choose explicit ngram and draft-model settings based on the measured workload. Batch size includes the live token. Compare repeated exact greedy continuations with a matched non-speculative reference on both GPUs, including long context. Verify that actual proposals and rejections occurred. Use the checkpoint reference to diagnose differences from batched Mamba2 rollback.
 
-- `generate_configs` Generate runnable speculative configurations for requested batch sizes.
+- `generate_configs` Translate explicit settings into flags. Each setting includes `mode` and `batch`, with optional `lookup`, `exact`, `draft_model` and `draft_max`.
 - `verify_rollback` Verify exact token, text and stop parity alongside actual proposal and rejection counters.
-- `tune_acceptance` Rank parity-qualified speculative configurations with rejection coverage.
+- `tune_acceptance` Rank parity-qualified speculative configurations with rejection coverage. Provide matching `gpu_ids`, `verification` and `tok_s` arrays for both GPU measurements.
 
 ## Locate the first batched verification divergence
 

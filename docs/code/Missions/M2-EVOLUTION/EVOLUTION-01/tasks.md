@@ -15,3 +15,11 @@
 | AC-003 | The Stage A branch candidate passed the requested pytest command in the project Python 3.12 virtual environment with 41 passed, zero failed, and zero skipped. The capsules were executed through sealed native CCv2 entrypoints, and both rosters and the no-static-patch rule were checked. |
 | AC-005 | The writable Cockpit subprocess fixture published two waves, carried the previous winner forward, and served the resulting leaderboard through the snapshot and artifact routes. The Bluezone CLI target grounded successfully. These were integration fixtures and compiler checks. |
 | AC-005 live qualification | Preflight found both RTX 4080 SUPER cards and the profile, model, stock binary and CUDA toolkit. This shell lacked a configured Factory model endpoint. The full live AI build and GPU certification campaign was not run. |
+
+## Stage A adversarial review
+
+| Acceptance | Check and observed result |
+| --- | --- |
+| AC-003, AC-005 | Against M2 `7e8100b5b` and the hardening of `44e7272eb`, the project Python 3.12 environment ran `python -m pytest -o addopts="" -q tests/factory/{test_cockpit_tailnet_server,test_factory_cockpit_http,test_cc_roster_bluezone,test_evolution_capsules,test_roofline_and_draft_spec_ccs}.py`. All 44 passed with zero skips. The additional `test_cockpit_delivery_origin.py` file passed all six checks. |
+| AC-005 | A temporary Git source bundle built a C fixture through the Bubblewrap Lab worker. An isolated loopback fixture exercised completion and streaming timings. An NVIDIA query inside the sandbox saw the one mounted card. These checks used fixtures and device discovery. |
+| AC-005 live qualification | The shell had neither `FACTORY_AGENT_OPENAI_BASE_URL` nor `FACTORY_GPU_LOCK_DIR`. A live model-driven CUDA campaign remains unverified. |

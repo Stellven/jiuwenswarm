@@ -16,15 +16,19 @@ import subprocess
 import sys
 import tempfile
 import threading
+from xml.etree import ElementTree
 
 import yaml
 
 from .contract import atomic_json
+from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
 
 BLUEZONE = 'bluezone-sm89'
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
-WAVE_ID = re.compile(r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?')
+WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
+WAVE_ID = re.compile(WAVE_PATTERN)
+MANAGED_WINNER = re.compile(rf'({WAVE_PATTERN})-[1-9][0-9]*')
 ACTOR_MODEL = 'gpt-6.2-sol'
 CAPSULES = (
     'profiler.cuda_op_timer', 'compute.kernel_variant_evolver', 'compute.mamba_moe_fusion_methods',
@@ -54,8 +58,14 @@ def _gpu_ids():
         check=True, capture_output=True, text=True, timeout=8,
     )
     rows = [tuple(field.strip() for field in line.split(',')) for line in result.stdout.splitlines()]
-    cards = [uuid for _, name, sm, uuid in rows if 'RTX 4080 SUPER' in name and sm == '8.9']
-    if len(cards) != 2 or len(set(cards)) != 2:
+    uuids = {uuid for _, name, sm, uuid in rows if 'RTX 4080 SUPER' in name and sm == '8.9'}
+    devices = ElementTree.fromstring(subprocess.check_output(['nvidia-smi', '-q', '-x'], timeout=8))
+    cards = {gpu.findtext('uuid'): gpu.findtext('minor_number', '') for gpu in devices.findall('gpu')
+             if gpu.findtext('uuid') in uuids}
+    if len(cards) != 2 or len(set(cards.values())) != 2 or any(
+        not GPU_UUID.fullmatch(uuid) or not index.isascii() or not index.isdecimal()
+        for uuid, index in cards.items()
+    ):
         raise ValueError('Bluezone verification requires two distinct RTX 4080 SUPER sm_89 GPUs')
     return cards
 
@@ -117,11 +127,10 @@ class WaveExecutor:
 
     @staticmethod
     def _terminate(process):
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     def close(self):
         with self._process_lock:
@@ -139,15 +148,10 @@ class WaveExecutor:
             command = shlex.split(configured)
             if command and shutil.which(command[0]):
                 return command
-            return None
+            raise ValueError('Configured Cockpit wave executor is unavailable')
         if target != BLUEZONE:
-            return None
-        try:
-            _inputs(self.root)
-            _gpu_ids()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
-        return [sys.executable, '-m', __name__]
+            raise ValueError('The integrated Cockpit wave executor supports bluezone-sm89')
+        return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
 
     def run(self, campaign, iteration, spec, command):
         wave = wave_id(campaign['campaign_id'], iteration)
@@ -158,12 +162,13 @@ class WaveExecutor:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Another Cockpit worker owns the wave lab') from None
-            directory.mkdir()
+            directory.mkdir(mode=0o700)
             request = directory / 'wave-request.json'
             outcome = directory / 'wave-result.json'
             parent = self._parent(campaign, spec)
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
             env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+            env.pop('COCKPIT_OPERATOR_TOKEN', None)
             env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
             env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
@@ -183,8 +188,10 @@ class WaveExecutor:
                     child.wait()
                     raise RuntimeError(f'Wave exceeded its {timeout}-second execution budget') from None
                 finally:
+                    self._terminate(child)
                     with self._process_lock:
                         self._process = None
+                    log.seek(0, os.SEEK_END)
                     log.seek(max(0, log.tell() - 65536))
                     (directory / 'worker.log').write_text(
                         sanitize(log.read().decode(errors='replace')), encoding='utf-8',
@@ -201,25 +208,37 @@ class WaveExecutor:
                     or handoff.get('target_profile') != spec['target_profile']):
                 raise ValueError('Wave artifacts do not match the active wave')
             winner = _winner(handoff, board)
+            retained = result.get('winner') or {}
+            if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
+                raise ValueError('Worker winner does not match the certified leaderboard')
             return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
 
     def _parent(self, campaign, spec):
         candidate = spec.get('resolved_parent_winner')
-        if not candidate or candidate == 'latest':
+        if not candidate:
             return None
-        for run in reversed(campaign['iterations'][:spec['iteration'] - 1]):
-            if run.get('best_candidate_id') != candidate or not WAVE_ID.fullmatch(run.get('wave_id') or ''):
-                continue
-            result = read_object(self.root / run['wave_id'] / 'wave-result.json')
+        if candidate == 'latest':
+            raise ValueError('No certified parent is available for latest')
+        prior = next((run['wave_id'] for run in reversed(campaign['iterations'][:spec['iteration'] - 1])
+                      if run.get('best_candidate_id') == candidate and WAVE_ID.fullmatch(run.get('wave_id') or '')), None)
+        if prior is None and (matched := MANAGED_WINNER.fullmatch(candidate)):
+            prior = matched[1]
+        if prior is not None:
+            result = read_object(self.root / prior / 'wave-result.json')
             winner = result.get('winner')
-            if winner and winner.get('id') == candidate:
-                return dict(winner, wave_id=run['wave_id'])
-            return {'id': candidate}
+            if (result.get('status') == 'completed' and result.get('wave_id') == prior
+                    and isinstance(winner, dict) and winner.get('id') == candidate):
+                return dict(winner, wave_id=prior)
+            raise ValueError('Requested parent is missing matching winner evidence')
         return {'id': candidate}
 
 
 def _winner(handoff, board):
     deliveries = {row['combo_id'] for row in handoff['deliveries']}
+    expected_gpus = set(handoff.get('gpu_ids', []))
+    vram_limit = handoff.get('vram_limit_mib')
+    if expected_gpus and (len(expected_gpus) != 2 or not _speed(vram_limit)):
+        raise ValueError('Wave must identify its two GPU leases and VRAM budget')
     eligible = []
     for row in board['results']:
         if row.get('id') not in deliveries or row.get('role') == 'baseline':
@@ -231,7 +250,12 @@ def _winner(handoff, board):
         for tier in ('tier1', 'tier2'):
             values = tiers.get(tier) or []
             gpus = {sample.get('gpu') for sample in values if sample.get('parity') is True
-                    and isinstance(sample.get('gpu'), str) and _speed(sample.get('decode_tok_s'))}
+                    and isinstance(sample.get('gpu'), str) and _speed(sample.get('decode_tok_s'))
+                    and (not expected_gpus or (
+                        sample['gpu'] in expected_gpus and _speed(sample.get('vram_peak_mib'))
+                        and sample['vram_peak_mib'] <= vram_limit
+                        and _speed(sample.get('ttft_p95_ms')) and _speed(sample.get('itl_p95_ms'))
+                    ))}
             if len(values) == len(gpus) == 2:
                 gpu_sets.append(gpus)
         if len(gpu_sets) == 2 and gpu_sets[0] == gpu_sets[1] and _speed(row.get('decode_tok_s')):
@@ -275,13 +299,17 @@ def _delivery_sources(ctrl, task_id, directory):
             if not artifact_id or subject.get('kind') != 'source':
                 continue
             artifact = store.read_artifact(task_id, artifact_id)
-            path = store.home / artifact['location']
+            path = (store.home / artifact['location']).resolve(strict=True)
+            if not path.is_relative_to(store.home.resolve()) or not path.is_file():
+                raise ValueError('Lab source bundle escapes the Factory store')
             if lab_build.sha256_file(path) != artifact['sha256']:
                 raise ValueError('Lab source bundle differs from its stored digest')
             document = lab_build.read_bundle(path)
             if document['recipe'] != 'source-only' or document.get('extra_flags') or document.get('deps'):
                 raise ValueError('Bluezone lab expects a source-only bundle with the operator build recipe')
             source = document['source']
+            if not source.get('base_bundle'):
+                raise ValueError('Bluezone source deliveries must ship the pinned Git base bundle')
             if any(source[key] != identity[key] for key in ('base_commit', 'head_tree')):
                 raise ValueError('Lab source bundle differs from the admitted source identity')
             deliveries.append({'id': f'{directory.name}-{len(deliveries) + 1}', 'source': source,
@@ -295,22 +323,30 @@ def _source_revision(spec, directory):
     from . import lab_build
 
     parent = spec.get('parent') or {}
+    if parent and not parent.get('commit'):
+        raise ValueError('Requested parent has no certified source commit')
     if parent.get('commit'):
         prior_wave = parent.get('wave_id') or ''
         if not WAVE_ID.fullmatch(prior_wave):
             raise ValueError('Winner source has no valid wave identity')
         mirror = directory.parent / prior_wave / 'winner-source'
+        if mirror.resolve(strict=True) != mirror:
+            raise ValueError('Winner source escaped its managed wave')
         revision = lab_build._git(mirror, 'rev-parse', 'HEAD')
         tree = lab_build._git(mirror, 'rev-parse', 'HEAD^{tree}')
         if revision != parent['commit'] or tree != parent['head_tree']:
             raise ValueError('Winner source differs from the certified commit and tree')
         os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(mirror)
         return revision
-    if not os.environ.get('FACTORY_SOURCE_MIRROR_DIR'):
-        mirror = directory.parent.parent / 'run4-granite-production/llama-base'
-        if mirror.is_dir():
-            os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(mirror)
-    return os.environ.get('FACTORY_BLUEZONE_ENGINE_REVISION') or None
+    revision = os.environ.get('FACTORY_BLUEZONE_ENGINE_REVISION')
+    mirror = _configured_path('FACTORY_SOURCE_MIRROR_DIR',
+                              directory.parent.parent / 'run4-granite-production/llama-base')
+    if mirror.is_dir():
+        os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(mirror)
+        return lab_build._git(mirror, 'rev-parse', '--verify', '--end-of-options', f'{revision or "HEAD"}^{{commit}}')
+    if revision and lab_build.COMMIT.fullmatch(revision):
+        return revision
+    raise ValueError('Bluezone requires a local source mirror or a full FACTORY_BLUEZONE_ENGINE_REVISION')
 
 
 def _retain_winner_source(directory, contender):
@@ -324,7 +360,7 @@ def _retain_winner_source(directory, contender):
         mirror = lab_build._mirror(directory.parent / '.gui-lab-builds', source, files, {})
         lab_build._checkout(mirror, source, files, destination, {})
         lab_build._git(
-            destination, '-c', 'user.name=Factory Lab', '-c', 'user.email=factory-lab@localhost',
+            destination, '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Factory Lab', '-c', 'user.email=factory-lab@localhost',
             'commit', '-q', '-m', 'Retain the certified Bluezone wave source',
         )
     return lab_build._git(destination, 'rev-parse', 'HEAD')
@@ -344,6 +380,9 @@ async def execute_wave(spec, directory):
         raise ValueError(', '.join(problems))
     inputs = _inputs(directory.parent)
     gpus = _gpu_ids()
+    check_isolation()
+    with gpu_locks(gpus):
+        pass  # Check availability before invoking any model. The lab takes fresh leases before measuring.
     profile_bytes = inputs['profile'].read_bytes()
     profile = json.loads(profile_bytes)
     if not isinstance(profile, dict):
@@ -356,6 +395,12 @@ async def execute_wave(spec, directory):
     batches = [min(16, count - offset) for offset in range(0, count, 16)]
     ontology = intent_compiler.ontology_root()
     target_spec = resolve_target_spec(BLUEZONE, ontology)
+    target_document = yaml.safe_load(target_spec.read_text(encoding='utf-8'))
+    budgets = [row.get('value') for row in target_document['contract']['requirements']
+               if row.get('quantity') == 'memory_budget' and row.get('unit') == 'MiB' and row.get('pool') == 'gpu_vram']
+    if len(budgets) != 1 or not _speed(budgets[0]):
+        raise ValueError('Bluezone target must declare one positive per-GPU VRAM budget in MiB')
+    vram_limit = budgets[0]
     bundled = ontology / 'examples/specs' / target_spec.name
     if target_spec != bundled.resolve():
         source_ontology = ontology
@@ -368,6 +413,7 @@ async def execute_wave(spec, directory):
                            encoding='utf-8')
     provenance = []
     deliveries = []
+    head_trees = set()
     parent = spec.get('parent') or {}
     profile_context = json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     objective = (
@@ -429,6 +475,10 @@ async def execute_wave(spec, directory):
             await ctrl.run(task_id)
             batch_deliveries = _delivery_sources(ctrl, task_id, directory)
             for row in batch_deliveries:
+                tree = row['source']['head_tree']
+                if tree in head_trees:
+                    continue
+                head_trees.add(tree)
                 row['id'] = f"{directory.name}-{len(deliveries) + 1}"
                 deliveries.append(row)
         finally:
@@ -437,43 +487,44 @@ async def execute_wave(spec, directory):
     if len(deliveries) > count:
         raise ValueError('Scheduler exceeded the requested wave delivery budget')
 
-    # The Lab owns the native build recipe. Source delivery cannot supply build commands.
-    recipe = lab_build.RECIPES['llama-server-cpu']
     cuda = inputs['cuda']
-    recipe = dict(recipe, machine=('x86_64',), library_roots=[str(cuda)], flags=[
-        *recipe['flags'], '-DGGML_CUDA=ON', '-DCMAKE_CUDA_ARCHITECTURES=89-real',
-        f'-DCMAKE_CUDA_COMPILER={cuda / "bin/nvcc"}',
-    ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
     contenders = []
     failures = []
     builds = directory / 'builds'
     builds.mkdir()
-    build_env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
-    build_env['LD_LIBRARY_PATH'] = str(cuda / 'lib64')
     for row in deliveries:
+        # Only this candidate's scratch directory is writable by its build.
+        cache = builds / f".{row['id']}"
+        cache.mkdir(mode=0o700)
         try:
             build = await asyncio.to_thread(
-                lab_build.assemble, row['bundle'], directory.parent / '.gui-lab-builds',
-                recipes={'source-only': recipe}, image=False, build_env=build_env,
+                lab_python, 'jiuwenswarm.factory.gui_wave_lab',
+                ('build', row['bundle'], cache, cuda), readonly=(row['bundle'], cuda),
+                writable=(cache,), timeout=7200,
             )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
+            if not binary.is_relative_to(cache) or not binary.is_file():
+                raise ValueError('Isolated build returned an invalid executable path')
+            if lab_build.sha256_file(binary) != build['executable_sha256']:
+                raise ValueError('Isolated build executable differs from its receipt')
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
             write_json(builds / f"{row['id']}.json", failure)
             failures.append(failure)
             continue
         write_json(builds / f"{row['id']}.json", build)
-        binary = Path(build['app']) / 'llama-server'
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
     if not contenders:
         raise RuntimeError('No admitted candidate built successfully; see build receipts')
-    results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders)
+    results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
         'dimension_shape': shape, 'parent_winner': parent.get('id'),
+        'gpu_ids': list(gpus), 'vram_limit_mib': vram_limit,
         'deliveries': [
             {'combo_id': row['id'], 'quant': 'Q2_K', 'source': row['source'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],

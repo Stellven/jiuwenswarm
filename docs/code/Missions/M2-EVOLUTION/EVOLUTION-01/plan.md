@@ -9,8 +9,9 @@
 
 ## Stage A operation
 
-Writable Cockpit uses the integrated worker when Bluezone lab inputs are
-available. The process inherits the installed Factory model endpoint and
+Writable Cockpit authenticates the `operator` account with
+`COCKPIT_OPERATOR_TOKEN`. Expose remote writable access through HTTPS.
+The integrated worker checks its Bluezone lab inputs before invoking models. The process inherits the installed Factory model endpoint and
 operator credentials. The actor model is gpt-6.2-sol. The worker uses the
 bundled Bluezone target unless `FACTORY_TARGET_SPEC_ROOT` supplies
 `bluezone-sm89.target.yaml`. It pins the Planner and Scheduler handoff and
@@ -30,3 +31,12 @@ JSON path as its two trailing arguments. It writes the usual handoff and
 leaderboard in the request's wave directory. The controller checks the wave,
 target, candidate and two-tier paired measurements before accepting completion.
 `FACTORY_CONTINUOUS_RUN_MOCK=1` retains the declarative path for test environments.
+
+The built-in lab requires Bubblewrap with user, PID and network namespaces.
+Provision one stable regular `<NVIDIA GPU UUID>.lock` file per card in
+`FACTORY_GPU_LOCK_DIR`, shared by cooperating local GPU jobs. The profiler CLI
+uses the same leases. Native capsule calls parse supplied profile data or
+locate anchors inside the host-bound checkout. Candidate bundles ship their
+pinned Git base. Each build gets a separate writable directory. The lab mounts
+only the assigned GPU device for a measurement, samples allocated VRAM on the
+host and records client TTFT and inter-token timings in the isolated runner.

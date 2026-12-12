@@ -114,10 +114,12 @@ def test_spec_tuner_requires_accepted_and_rejected_real_proposals():
     assert proof["parity"] and proof["rollback_observed"]
     bad = verify(recorded, {"rag": [{**sample, "tokens": [1, 3]}]})
     controls = [
-        {"id": "wrong", "verification": [proof, bad], "tok_s": [200, 200]},
-        {"id": "verified", "verification": [proof, proof], "tok_s": [100, 90]},
+        {"id": "wrong", "gpu_ids": ["gpu0", "gpu1"], "verification": [proof, bad], "tok_s": [200, 200]},
+        {"id": "verified", "gpu_ids": ["gpu0", "gpu1"], "verification": [proof, proof], "tok_s": [100, 90]},
     ]
     assert tune(controls) == [{"id": "verified", "tok_s": 95, "acceptance": 0.5}]
+    with pytest.raises(ValueError, match="distinct GPUs"):
+        tune([dict(controls[1], gpu_ids=["gpu0", "gpu0"])])
     draft = configuration("draft-model", 8, draft_model="draft.gguf", exact=True)
     assert draft["argv"][-2:] == ["--spec-draft-n-max", "7"]
     assert draft["env"]["LLAMA_M6_MAMBA_SPEC_BATCH"] == "8"
@@ -129,23 +131,35 @@ def test_spec_tuner_requires_accepted_and_rejected_real_proposals():
                'LLAMA_CUDA_OP_PROFILE {"batch":1,"op":"SSM_SCAN","shape":[1,2,3,4],"calls":9,"gpu_us":99}'
     }, "profile"),
     ("kernel_variant_evolver", "analyze_profile", {"profile": PROFILE}, "ranking"),
-    ("speculative_decode_suite", "generate_configs", {"modes": ["ngram-simple"], "batches": [2, 4]}, "configs"),
+    ("speculative_decode_suite", "generate_configs", {"settings": [{"mode": "ngram-simple", "batch": 2}, {"mode": "ngram-simple", "batch": 4}]}, "configs"),
     ("mamba_moe_fusion_methods", "locate_hooks", {"repository": "."}, "hooks"),
     ("moe_router_fusion_methods", "locate_router_hooks", {"repository": "."}, "hooks"),
     ("rmsnorm_epilogue_fusion_methods", "audit_unfused_norms", {"profile": PROFILE}, "audit"),
 ])
 def test_sealed_native_cc_entrypoint(tmp_path, folder, capability, inputs, result):
-    cuda = tmp_path / "ggml/src/ggml-cuda"
+    cuda = tmp_path / "checkout/ggml/src/ggml-cuda"
     cuda.mkdir(parents=True)
     (cuda / "ggml-cuda.cu").write_text("void ggml_cuda_op_topk_moe() {}\n")
     grants = ["process.exec"]
+    resources = {}
     if "repository" in inputs:
-        inputs = dict(inputs, repository=str(tmp_path))
+        resources["checkout"] = {"kind": "workspace", "path": str(cuda.parents[2])}
+        inputs = dict(inputs, repository="checkout")
     if capability != "generate_configs" and capability != "parse_profile":
         grants.append("workspace.read")
-    host = Host(tmp_path / "ccstore")
+    host = Host(tmp_path / "ccstore", resources=resources)
     receipt = host.run(plan_catalog.CCS / folder, capability, inputs, grants=grants)
     assert receipt["state"] == "succeeded", receipt
     if "repository" in inputs:
         assert receipt["outputs"][result]["ggml_cuda_op_topk_moe"]["count"] == 1
     assert result in receipt["outputs"]
+
+
+def test_native_profile_capsule_rejects_host_paths(tmp_path):
+    profile = tmp_path / 'private-profile.json'
+    profile.write_text(json.dumps(PROFILE))
+    host = Host(tmp_path / 'ccstore')
+    receipt = host.run(plan_catalog.CCS / 'kernel_variant_evolver', 'analyze_profile',
+                       {'profile': str(profile)}, grants=['process.exec', 'workspace.read'])
+    assert receipt['state'] != 'succeeded'
+    assert 'must be a profile JSON object' in json.dumps(receipt)

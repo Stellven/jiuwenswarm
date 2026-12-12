@@ -19,32 +19,6 @@ bindings:
     - '{python}'
     - '{bundle}/run.py'
 capabilities:
-  profile_decode:
-    does: Run an isolated CUDA-event probe and return hot operations.
-    takes:
-      binary:
-        kind: text
-      model:
-        kind: text
-      gpu:
-        kind: json
-        optional: true
-      top_k:
-        kind: json
-        optional: true
-      cuda_lib:
-        kind: text
-        optional: true
-    gives:
-      profile:
-        kind: json
-    needs:
-    - python
-    - gpu
-    changes:
-    - process.exec
-    - gpu.use
-    - workspace.read
   parse_profile:
     does: Extract ranked GPU microseconds per incremental token.
     takes:

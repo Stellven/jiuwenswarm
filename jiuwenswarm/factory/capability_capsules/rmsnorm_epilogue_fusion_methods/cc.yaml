@@ -36,7 +36,7 @@ capabilities:
     does: Find normalization, projection, residual, and argmax dispatch hooks.
     takes:
       repository:
-        kind: text
+        kind: handle
       anchors:
         kind: json
         optional: true
@@ -45,6 +45,7 @@ capabilities:
         kind: json
     needs:
     - python
+    - workspace
     changes:
     - process.exec
     - workspace.read

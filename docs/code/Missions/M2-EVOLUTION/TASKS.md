@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Program, revision and date | M2-EVOLUTION, revision 1, 2026-12-12 |
+| Program, revision and date | M2-EVOLUTION, revision 2, 2026-12-12 |
 | Coordinator | Codex |
 | Source authority | Muk's Bluezone directive for Runs 5.40–5.49 and the Factory integration and amendment |
 | Integrated candidate | `feat/variant-evolver-and-spec-ccs` against M2 `7e8100b5b`, with the paired llama.cpp source and receipts in the campaign directory |
@@ -20,3 +20,6 @@
 Stage A extends the registered EVOLUTION-01 task to six methodology packages
 and managed Cockpit execution. The Stage A rows in the native feature record
 govern this branch. Runs 5.40–5.49 remain historical evidence.
+
+The Stage A hardening stays within EVOLUTION-01. The writable daemon requires
+operator authentication and the managed Lab requires isolated build and GPU slots.
