@@ -431,7 +431,7 @@ async def execute_wave(spec, directory):
             'schema': 'intent.task-input/1',
             'task_id': f'{directory.name}-batch{batch_index}',
             'intent': {'goal': f'{objective} Candidate batch {batch_index}/{len(batches)}.', 'kind_hint': 'improve'},
-            'anchors': {'target_spec': BLUEZONE, 'engine': {'revision': revision} if revision else {}},
+            'anchors': {'target_spec': BLUEZONE, 'engine': {'repository': 'https://github.com/ggml-org/llama.cpp.git', **({'revision': revision} if revision else {})}},
             'execution_constraints': {'dimension_shape': shape},
         }
         status = await intent_compiler.compile_intent(
