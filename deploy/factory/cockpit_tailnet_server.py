@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import http.client
 import mimetypes
 import os
@@ -31,6 +32,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
+from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
@@ -134,7 +136,17 @@ def create_cockpit_app(
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
 
-    app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit')
+    wave_executor = None if read_only else WaveExecutor()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if wave_executor is not None:
+                wave_executor.close()
+
+    app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit', lifespan=lifespan)
 
     if read_only:
         @app.middleware('http')
@@ -176,6 +188,7 @@ def create_cockpit_app(
         factory_service=factory_service,
         lab_adapter=lab_adapter,
         rsi_adapter=rsi_adapter,
+        wave_executor=wave_executor,
     )
 
     @app.get('/healthz')

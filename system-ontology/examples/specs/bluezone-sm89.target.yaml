@@ -1,0 +1,76 @@
+kind: engine_spec
+id: bluezone-sm89
+title: "Granite-4.0-H-Tiny on Bluezone 2x RTX 4080 SUPER (sm_89) — Locked Q2_K + f16 KV"
+spec_level: target
+ontology_version: 0.6.1
+
+given:
+  model: model/granite-4.0-h-tiny-q2-k
+  hardware: hw/bluezone-sm89
+  environment: env/bluezone-sm89-cuda132
+
+boundary:
+  form: {value: service, status: measured, source: "Muk / M2 Bluezone Lab: OpenAI-compatible llama-server"}
+  packaging: {value: native_binary, resolution: required, source: "Bluezone sm_89 Stage-1 Lab"}
+
+interface:
+  input:  {modality: text, resolution: required, source: "M2 Bluezone scope"}
+  output: {modality: text, resolution: required, source: "M2 Bluezone scope"}
+  streaming: {value: true, status: proposed}
+
+execution: open
+state: open
+composition: open
+policy: open
+binding: open
+
+contract:
+  requirements:
+    - id: c-mem
+      quantity: memory_budget
+      kind: pass_fail
+      unit: MiB
+      unit_basis: binary
+      pool: gpu_vram
+      value: 16376
+      accounting_boundary: "Discrete GPU VRAM per RTX 4080 SUPER card (<= 16,376 MiB)."
+      source: "Bluezone sm_89 hardware guard"
+    - id: c-quant-lock
+      kind: behavior
+      status: measured
+      text: "Keep Q2_K model weights and f16 K/V cache in every measured arm."
+      source: "Muk / M2 optimization directive (2026-12-11)"
+    - id: c-quality
+      quantity: quality_score
+      kind: pass_fail
+      status: measured
+      baseline: "stock llama-server on granite-4.0-h-tiny-Q2_K.gguf, temperature 0 (greedy), seed 42."
+      taskset: "Bluezone Tier-2 representative workloads"
+      threshold: 1.0
+      comparison: "Bit-exact greedy token parity across all representative workloads."
+      source: "Bluezone Lab Stage-1 parity gate"
+    - id: c-decode
+      quantity: decode_rate
+      kind: report
+      status: measured
+      includes_first_token: false
+      workload: "Representative 4-workload suite (code_gen 192t, reasoning_long 256t, long_ctx_rag ~1.5k->192t, structured_json 192t)."
+      source: "Bluezone Lab representative_eval_suite.py"
+    - id: c-ttft
+      quantity: ttft
+      kind: report
+      status: measured
+      workload: "Bluezone Tier-2 representative workloads"
+      timing_start: "Engine admits request."
+      timing_end: "First output token produced."
+      source: "Bluezone Lab Stage-1 timings"
+  allowed_transformations: UNSET # Data slot locked to Q2_K + f16 KV; Compute (CUDA/C++ fusions) & Runtime (graph replay, FA, ubatch, Mamba2 spec rollback) open.
+  workload: {value: "Representative 4-workload suite on 2x RTX 4080 SUPER (sm_89), temperature 0 greedy parity.", status: measured, source: "Bluezone Lab"}
+
+delivery:
+  model_checkpoint: {value: "granite-4.0-h-tiny-Q2_K.gguf", resolution: required, source: "Muk locked quantization policy"}
+  deliverables:
+    - {item: compiled_sm89_binary,     resolution: required}
+    - {item: sha256_signoff_manifest,  resolution: required}
+    - {item: benchmark_report,         resolution: required}
+    - {item: replayable_run_artifacts, resolution: required}

@@ -527,3 +527,83 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
 
 
 
+
+
+def test_writable_cockpit_dispatches_worker_and_indexes_certified_wave(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    wave_root = tmp_path / 'waves'
+    script = tmp_path / 'fixture_executor.py'
+    script.write_text("""
+import json
+import sys
+from pathlib import Path
+
+request, output = map(Path, sys.argv[1:])
+spec = json.loads(request.read_text())
+wave = spec['wave_id']
+candidate = wave + '-test-candidate'
+pair = [{'gpu': gpu, 'parity': True, 'decode_tok_s': 300} for gpu in ('fixture-0', 'fixture-1')]
+row = {'id': candidate, 'decode_tok_s': 300, 'parity': True, 'stage1_ok': True,
+       'gpu_results': {'tier1': pair, 'tier2': pair}}
+(output.parent / f'{wave}-leaderboard.json').write_text(json.dumps({'campaign_id': wave, 'results': [row]}))
+(output.parent / 'wave-handoff.json').write_text(json.dumps({
+    'schema': 'factory.wave-handoff/1', 'campaign_id': wave, 'target_profile': spec['target_profile'],
+    'deliveries': [{'combo_id': candidate}]}))
+output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id': 'intent-fixture',
+                              'winner': {'id': candidate, 'decode_tok_s': 300}}))
+""", encoding='utf-8')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', f'{sys.executable} {script}')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    prefix = '/api/factory/cockpit'
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+        response = client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite', 'iterations_k': 2})
+        assert response.status_code == 200, response.text
+        assert response.json()['execution_mode'] == 'live'
+        campaign_id = response.json()['campaign_id']
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            campaigns = client.get(f'{prefix}/continuous-runs').json()['campaigns']
+            campaign = next(row for row in campaigns if row['campaign_id'] == campaign_id)
+            if campaign['status'] != 'running':
+                break
+            time.sleep(0.02)
+
+        assert campaign['status'] == 'completed', campaign
+        assert campaign['current_iteration'] == 2
+        assert campaign['best_tok_s'] == 300
+        assert campaign['error'] is None
+        wave = campaign['wave_id']
+        envelope = json.loads((wave_root / wave / 'wave-request.json').read_text())
+        assert envelope['parent']['id'] == campaign['iterations'][0]['best_candidate_id']
+        assert client.get(f'{prefix}/waves/{wave}/artifact/{wave}-leaderboard.json').status_code == 200
+        snapshot = client.get(f'{prefix}/snapshot').json()
+        assert wave in json.dumps(snapshot['continuous_runs'])
+        assert any(row['wave_id'] == wave for row in snapshot['cdr_waves']['waves'])
+
+
+def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, resolve_target_spec
+    from jiuwenswarm.factory.intent_compiler import compiler_cli, ontology_root
+
+    monkeypatch.delenv('FACTORY_TARGET_SPEC_ROOT', raising=False)
+    ontology = ontology_root()
+    default = resolve_target_spec(BLUEZONE, ontology)
+    override = tmp_path / default.name
+    shutil.copyfile(default, override)
+    monkeypatch.setenv('FACTORY_TARGET_SPEC_ROOT', str(tmp_path))
+    assert resolve_target_spec(BLUEZONE, ontology) == override
+    proc = subprocess.run(
+        [sys.executable, '-B', str(compiler_cli(ontology)), 'ground', '--ontology', str(ontology),
+         '--target', BLUEZONE, '--text', 'Improve Granite greedy decode throughput on Bluezone.',
+         '--out-dir', str(tmp_path / 'ground')],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / 'ground/ground.yaml').is_file()

@@ -1,0 +1,17 @@
+# Work and evidence
+
+| Acceptance | Block and check | Status | Evidence |
+| --- | --- | --- | --- |
+| AC-001 | B01 / V01 | Seed and paired promotions in Runs 5.47 and 5.48 verified | `evolution10-phase1/seed-verification.json` and per-round `results.json` |
+| AC-002 | B02 / V02, V03 | CUDA profiles and exact checkpoint verification measured. Fast batched verification changed greedy tokens. | `op_profile_sm89.json`, `evolution10-phase1/spec-v2/parity.json`, `evolution10-phase1/champion/preflight-parity.json`, and `run5-47-evolver/results.json` |
+| AC-003 | B03 / V04 | All four bundles sealed and tested. Four broader MiMo failures also reproduced on the M2 base. | `evolution10-phase1/pytest.log` and `evolution10-phase1/pytest-m2-baseline.log` |
+| AC-004 | B04 / V05 | Ten rounds finished with 140 distinct CUDA libraries and 1,120 deliveries | `evolution10_status.md` and `run5-40-evolver/` through `run5-49-evolver/` |
+| AC-005 | B04 / V06 | All ten waves visible in the main Cockpit. Final frontier passed exact parity for all four workloads on both GPUs. | Per-round `cockpit-receipt.json`, `run5-49-evolver/results.json` and the certification table in `evolution10_status.md` |
+
+## Stage A evidence
+
+| Acceptance | Result |
+| --- | --- |
+| AC-003 | The Stage A branch candidate passed the requested pytest command in the project Python 3.12 virtual environment with 41 passed, zero failed, and zero skipped. The capsules were executed through sealed native CCv2 entrypoints, and both rosters and the no-static-patch rule were checked. |
+| AC-005 | The writable Cockpit subprocess fixture published two waves, carried the previous winner forward, and served the resulting leaderboard through the snapshot and artifact routes. The Bluezone CLI target grounded successfully. These were integration fixtures and compiler checks. |
+| AC-005 live qualification | Preflight found both RTX 4080 SUPER cards and the profile, model, stock binary and CUDA toolkit. This shell lacked a configured Factory model endpoint. The full live AI build and GPU certification campaign was not run. |

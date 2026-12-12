@@ -1,0 +1,91 @@
+cc: '2'
+id: runtime.speculative_decode_suite
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+  manifest:
+    path: manifest.yaml
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  generate_configs:
+    does: Generate runnable speculative configurations for requested batch sizes.
+    takes:
+      modes:
+        kind: json
+        optional: true
+      batches:
+        kind: json
+        optional: true
+      draft_model:
+        kind: text
+        optional: true
+      lookup:
+        kind: json
+        optional: true
+      exact:
+        kind: json
+        optional: true
+    gives:
+      configs:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  verify_rollback:
+    does: Verify exact token, text and stop parity alongside actual proposal and rejection
+      counters.
+    takes:
+      reference:
+        kind: json
+      candidate:
+        kind: json
+    gives:
+      verification:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  tune_acceptance:
+    does: Rank parity-qualified speculative configurations with rejection coverage.
+    takes:
+      rows:
+        kind: json
+    gives:
+      ranked:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  debug_batch_parity:
+    does: Find the first divergent layer operation for matched greedy and speculative
+      probes.
+    takes:
+      reference:
+        kind: json
+      candidates:
+        kind: json
+      atol:
+        kind: json
+        optional: true
+    gives:
+      diagnosis:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec

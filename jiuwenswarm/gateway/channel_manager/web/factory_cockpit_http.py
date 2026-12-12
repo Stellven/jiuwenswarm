@@ -65,17 +65,21 @@ class FactoryCockpitService:
         lab_adapter: LabBridgeAdapter | None = None,
         rsi_adapter: RsiBridgeAdapter | None = None,
         slot_registry: SlotRegistry | None = None,
+        wave_executor: Any = None,
     ):
         self.factory_adapter = FactoryLoopAdapter(
             intent_service=intent_service,
             planner_service=planner_service,
             scheduler_service=scheduler_service,
             factory_service=factory_service,
+            extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
         )
         self.lab_adapter = lab_adapter or LabBridgeAdapter()
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
         self.slot_registry = slot_registry or default_slot_registry()
-        self.continuous_controller = ContinuousRunController(factory_adapter=self.factory_adapter)
+        self.continuous_controller = ContinuousRunController(
+            factory_adapter=self.factory_adapter, wave_executor=wave_executor,
+        )
         self.aggregator = CockpitAggregator(
             factory_adapter=self.factory_adapter,
             lab_adapter=self.lab_adapter,
@@ -210,6 +214,7 @@ def attach_cockpit_routes(
     lab_adapter: LabBridgeAdapter | None = None,
     rsi_adapter: RsiBridgeAdapter | None = None,
     slot_registry: SlotRegistry | None = None,
+    wave_executor: Any = None,
 ) -> FactoryCockpitService:
     """Mount the 3-Loop Cockpit BFF routes under ``/api/factory/cockpit``."""
     resolved_service = service or FactoryCockpitService(
@@ -220,6 +225,7 @@ def attach_cockpit_routes(
         lab_adapter=lab_adapter,
         rsi_adapter=rsi_adapter,
         slot_registry=slot_registry,
+        wave_executor=wave_executor,
     )
 
     async def call(fn, *args):

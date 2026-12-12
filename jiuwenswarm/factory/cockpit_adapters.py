@@ -780,7 +780,8 @@ class FactoryLoopAdapter:
                 children = sorted(root.iterdir(), key=lambda p: p.name)
             except OSError:
                 return
-            for child in children[:80]:
+            managed = [child for child in children[80:] if child.name.startswith('gui-wave-')]
+            for child in [*children[:80], *managed]:
                 if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
                     continue
                 if child.is_dir():
@@ -2880,9 +2881,11 @@ class ContinuousRunController:
         *,
         factory_adapter: FactoryLoopAdapter | None = None,
         iteration_runner: Callable[[dict[str, Any], int, dict[str, Any]], dict[str, Any]] | None = None,
+        wave_executor: Any = None,
     ):
         self._factory = factory_adapter
         self._iteration_runner = iteration_runner
+        self._wave_executor = wave_executor
         self._lock = threading.RLock()
         self._campaigns: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -2914,9 +2917,8 @@ class ContinuousRunController:
         return {
             'status': 'completed',
             'intent_id': dispatched_intent_id or f"{campaign['campaign_id']}-iter-{iter_idx}",
-            'best_candidate_id': f"iter{iter_idx}_best",
             'note': (
-                f"Dispatched iteration {iter_idx}/{campaign['iterations_k']} "
+                f"Recorded declarative iteration {iter_idx}/{campaign['iterations_k']} "
                 f"(parent_winner={spec['parent_winner'] or 'baseline'}, deliveries={spec['deliveries_per_run']})"
             ),
         }
@@ -2961,6 +2963,7 @@ class ContinuousRunController:
                 'intent_id': None,
                 'best_candidate_id': None,
                 'best_decode_tok_s': None,
+                'wave_id': None,
                 'started_at': None,
                 'finished_at': None,
                 'note': '',
@@ -2979,6 +2982,9 @@ class ContinuousRunController:
             'initial_parent_winner': initial_parent,
             'status': 'running',
             'current_iteration': 1,
+            'wave_id': None,
+            'best_tok_s': None,
+            'error': None,
             'completed_iterations': 0,
             'stop_after_current': False,
             'created_at': now,
@@ -2988,6 +2994,9 @@ class ContinuousRunController:
             'iterations': iterations,
         }
 
+        command = (self._wave_executor.command_for(target_profile)
+                   if self._wave_executor is not None and self._iteration_runner is None else None)
+        campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:
                 active = self._campaigns[self._active_id]
@@ -2999,10 +3008,11 @@ class ContinuousRunController:
                 evict = self._order.pop(0)
                 if evict != campaign_id:
                     self._campaigns.pop(evict, None)
+                    self._threads.pop(evict, None)
             self._active_id = campaign_id
             thread = threading.Thread(
                 target=self._execute_campaign,
-                args=(campaign_id,),
+                args=(campaign_id, command),
                 name=f'cockpit-{campaign_id}',
                 daemon=True,
             )
@@ -3010,7 +3020,7 @@ class ContinuousRunController:
             thread.start()
             return self._snapshot_campaign(campaign)
 
-    def _execute_campaign(self, campaign_id: str) -> None:
+    def _execute_campaign(self, campaign_id: str, command: list[str] | None = None) -> None:
         runner = self._iteration_runner or self._default_run_iteration
         latest_winner: str | None = None
         for idx in range(1, 21):
@@ -3036,6 +3046,9 @@ class ContinuousRunController:
                 it['resolved_parent_winner'] = resolved_parent
                 it['started_at'] = time.time()
                 camp['current_iteration'] = idx
+                if command:
+                    from .gui_wave_executor import wave_id
+                    camp['wave_id'] = it['wave_id'] = wave_id(campaign_id, idx)
                 camp['updated_at'] = it['started_at']
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
                 spec = {
@@ -3051,7 +3064,10 @@ class ContinuousRunController:
                 camp_copy = self._snapshot_campaign(camp)
 
             try:
-                outcome = runner(camp_copy, idx, spec) or {}
+                outcome = (self._wave_executor.run(camp_copy, idx, spec, command)
+                           if command else runner(camp_copy, idx, spec)) or {}
+                if outcome.get('status') == 'failed':
+                    raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)
@@ -3059,7 +3075,8 @@ class ContinuousRunController:
                         it = camp['iterations'][idx - 1]
                         it['status'] = 'failed'
                         it['finished_at'] = time.time()
-                        it['note'] = str(exc)[:240]
+                        it['note'] = sanitize(str(exc))[:240]
+                        camp['error'] = it['note']
                         camp['status'] = 'failed'
                         camp['updated_at'] = it['finished_at']
                         camp['updated_at_iso'] = iso_utc(camp['updated_at'])
@@ -3073,8 +3090,12 @@ class ContinuousRunController:
                 it['status'] = str(outcome.get('status') or 'completed')
                 it['intent_id'] = outcome.get('intent_id') or it['intent_id']
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
+                if outcome.get('wave_id'):
+                    camp['wave_id'] = it['wave_id'] = outcome['wave_id']
                 if outcome.get('best_decode_tok_s') is not None:
-                    it['best_decode_tok_s'] = outcome.get('best_decode_tok_s')
+                    speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
+                    if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
+                        camp['best_tok_s'] = speed
                 it['note'] = str(outcome.get('note') or it['note'])[:240]
                 it['finished_at'] = time.time()
                 if it['best_candidate_id']:
