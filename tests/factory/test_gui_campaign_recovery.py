@@ -263,6 +263,33 @@ def test_recovery_preserves_factory_pause_and_rejects_corrupt_custody(retained):
     assert cli(root, code=2)['action'] == 'blocked'
 
 
+def test_recovery_reattaches_only_after_release_of_the_persisted_factory_pause(retained):
+    root, _, home, task_id, _, _, _ = retained
+    state_path = home / 'sessions' / f'{task_id}.state.json'
+    state = json.loads(state_path.read_text())
+    with Store(home) as store:
+        pause = run_pause.pause(store, task_id, 'Fixture reviewer service failed', by='scheduler')
+        put(state_path, dict(state, outcome='paused', finished=pause['at'],
+                             stop_reason=run_pause.describe(pause) + ' (PAUSE.md; retained detail)'))
+        assert cli(root)['action'] == 'factory_paused'
+        resumed = run_pause.resume(store, task_id, 'Reviewer proof is verified')
+        assert resumed['pause'] == pause['obs_id']
+        report = cli(root)
+        assert report['action'] == 'resume_batch' and report['task_id'] == task_id
+        assert json.loads(state_path.read_text())['outcome'] == 'paused'
+
+        replacement = run_pause.pause(store, task_id, 'Unrelated later host pause')
+        assert cli(root)['action'] == 'factory_paused'
+        assert run_pause.resume(store, task_id, 'Unrelated release')['pause'] == replacement['obs_id']
+        assert cli(root)['action'] == 'factory_paused'
+
+        blocked = run_pause.pause(store, task_id, 'Another host pause')
+        store.append_observation(task_id, dict(kind=run_pause.KIND, values={
+            'action': 'resume', 'by': 'operator', 'at': blocked['at'] + 1, 'pause': blocked['obs_id'],
+        }))
+        assert cli(root)['action'] == 'factory_paused'
+
+
 @pytest.mark.parametrize('retained', ['plan-unrelated'], indirect=True)
 def test_recovery_rejects_verified_graph_with_unrelated_identity(retained):
     root, *_ = retained

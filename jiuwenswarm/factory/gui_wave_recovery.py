@@ -164,6 +164,39 @@ def _check_intent(directory, request, task_id, metadata, graph, accepted):
     return contract_digest, count, requirements.engine_info(contract)['revision'], anchor['engine']['revision'], parent
 
 
+def _factory_pause_checkpoint(store, task_id, state):
+    records = store._db.execute(
+        """SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=?
+           AND json_extract(host_run, '$.module')=? ORDER BY created DESC, rowid DESC LIMIT 2""",
+        (task_id, run_pause.KIND, run_pause.__name__),
+    ).fetchall()
+    persisted_pause = state.get('outcome') == 'paused'
+    if not records:
+        return persisted_pause, None
+    release_id, raw = records[0]
+    latest = json.loads(raw)
+    if latest.get('action') == 'pause':
+        return True, None
+    if not persisted_pause:
+        return False, None
+    if latest.get('action') != 'resume' or len(records) != 2:
+        return True, None
+
+    pause_id, raw = records[1]
+    pause = json.loads(raw)
+    finished = state.get('finished')
+    # A no-run release changes the host receipt. The Controller clears its old
+    # session outcome on entry, which recovery must authorize independently.
+    if (
+        pause.get('action') == 'pause' and latest.get('pause') == pause_id
+        and all(type(value) in (int, float) for value in (pause.get('at'), finished, latest.get('at')))
+        and pause['at'] <= finished <= latest['at']
+        and str(state.get('stop_reason') or '').startswith(run_pause.describe(pause) + ' (PAUSE.md;')
+    ):
+        return False, release_id
+    return True, None
+
+
 def inspect_batch(directory, request, home):
     handoff = home / 'planner_handoff'
     metadata = object_file(handoff / 'metadata.json')
@@ -265,7 +298,8 @@ def inspect_batch(directory, request, home):
                 if node['kind'] == 'deliver' and node['state'] == 'done'}
         sources = _delivery_sources(SimpleNamespace(store=store), task_id) if done else []
         require({row['node_id'] for row in sources} == done, 'Completed Factory delivery lacks source custody')
-        if run_pause.current(store, task_id) or outcome == 'paused':
+        paused, pause_release = _factory_pause_checkpoint(store, task_id, state)
+        if paused:
             action = 'factory_paused'
         elif busy:
             action = 'factory_work_unresolved'
@@ -281,6 +315,8 @@ def inspect_batch(directory, request, home):
     signature = dict(pipeline, intent=intent_sha, admission=receipt, task=digest(encoded(task).encode()),
                      envelope=file_digest(handoff / 'task.json'), session=file_digest(state_path),
                      graph=digest(encoded(current).encode()))
+    if pause_release is not None:
+        signature['pause_release'] = pause_release
     return Batch(home, task_id, pipeline, signature, count, task['allowed_effects'], action, sources,
                  revision, source, parent)
 
