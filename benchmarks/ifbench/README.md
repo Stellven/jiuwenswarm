@@ -333,6 +333,40 @@ No `lab_control` module is required. Offline conversion performs no model launch
 or network access. Live mode only supplies measurements that the resulting bundle
 actually contains; missing measurements remain `not_run`.
 
+### Held-out quality evidence
+
+Keep each managed IFBench run's `manifest.json`, `report.json`, `server.log`,
+and the raw lm-eval `results_*.json` and `samples_gsm8k_*.jsonl` under
+`bench/<benchmark>/`. Use the same held-out GSM8K documents, rendered prompts,
+and strict-match settings on both arms. The compact three-question sample
+exercises collection, and the gate can return inconclusive at a one percentage
+point margin.
+
+```bash
+python3 -m benchmarks.ifbench quality-pins --run "$REFERENCE_RUN" \
+  --benchmark gsm8k --pins "$REFERENCE_FILE_PINS"
+python3 -m benchmarks.ifbench quality-evidence --plan "$QUALITY_PLAN" \
+  --sources "$QUALITY_SOURCES" --out "$QUALITY_EVIDENCE"
+```
+
+The first command verifies the retained scores and emits `dataset_sha256`,
+`scorer_sha256`, and ordered `case_ids` for the plan. The second writes
+`reference` and `candidate` evidence for the Factory quality receipt and
+retains the original perplexity logs beside it.
+
+The sources JSON has one shared `corpus` path and `context` length, with an
+optional `timeout` in seconds. Under `reference` and `candidate`, supply
+`run`, `benchmark`, `release_path`, `arm_id`, `model`, `executable`,
+`executable_sha256`, and a `pins` object with the trusted file SHA-256 values
+`manifest`, `report`, `server_log`, `results`, `samples`, and `release`.
+The release path points to its `document` and `digest` envelope. Use the
+corresponding Lab build's `llama-perplexity` executable and runtime libraries.
+The adapter handles native llama.cpp launches with one sealed GGUF and
+reproduces supported runtime flags such as KV cache type and GPU offload.
+It derives llama.cpp's scored token count from the logged chunk count and
+context and requires that count to match `corpus_token_count` on both arms.
+Retain the trusted raw artifact digests alongside the normalized evidence.
+
 ## Muse NVFP4 Single-Spark Baseline Summary (2026-11-26, Compact Sample)
 
 - **Model**: `unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (`fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, lossless GGUF V3 container, 528.94 GB)

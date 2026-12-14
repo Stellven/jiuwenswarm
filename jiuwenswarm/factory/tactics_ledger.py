@@ -118,6 +118,15 @@ def record_tactic(store, task_id: str, tactic: dict) -> dict:
         lesson=str(tactic.get('lesson') or ''),
         evidence_ids=list(tactic.get('evidence_ids') or ()),
     )
+    for key in ('target_profile', 'model_id', 'gate_policy', 'candidate_request_id', 'quality_evidence_id'):
+        if (value := tactic.get(key)) is not None:
+            if not isinstance(value, str) or not value:
+                raise ValueError(f'{key} must be a nonempty identifier')
+            entry[key] = value
+    if (traits := tactic.get('cdr_traits')) is not None:
+        if not isinstance(traits, (list, tuple)) or any(not isinstance(trait, str) or not trait for trait in traits):
+            raise ValueError('cdr_traits must list active trait identifiers')
+        entry['cdr_traits'] = list(traits)
     if 'matrix_options' in tactic:
         choices = tactic['matrix_options']
         if not isinstance(choices, dict) or not choices or not all(
@@ -166,8 +175,7 @@ def list_tactics(
                 params += (max(limit * 3, 40),)
             for row in host._db.execute(query, params).fetchall():
                 vals = json.loads(row['values']) if row['values'] else {}
-                vals.setdefault('task_id', row['task_id'])
-                vals.setdefault('obs_id', row['obs_id'])
+                vals.update(task_id=row['task_id'], obs_id=row['obs_id'])
                 rows.append(vals)
         except Exception:
             pass
