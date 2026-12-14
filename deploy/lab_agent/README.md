@@ -1,5 +1,7 @@
 # Spark Lab Agent
 
+For opt-in post-score Nsight diagnostics, see [Bluezone finalist profiling](TIER3.md).
+
 The Agent accepts an exact, operator-authorized test plan for one engine arm on one Spark. Its persistent worker owns the execution. A caller can disconnect after submission, reconnect with the same attempt ID and retrieve the result. The Agent selects neither test policy nor baselines. The factory can deliver a sealed request through Muk's HTTP mailbox and receive its verified evidence. A direct control client and development receiver are also available.
 
 ```text

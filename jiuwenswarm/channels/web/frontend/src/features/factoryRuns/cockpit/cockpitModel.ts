@@ -864,7 +864,8 @@ export interface DualRooflinePoint {
   isPareto: boolean;
   isLatest: boolean;
   // Throughput chart (left, log-log, feasible below red roof)
-  decodeNormI: number; // modeled estimate I/I* in [0.01 .. 10]
+  decodeNormI: number;
+  decodeIntensitySource: 'measured' | 'modeled';
   decodeNormThr: number; // achieved normalized throughput in [0.01 .. 1]
   decodeRoofThr: number; // min(decodeNormI, 1)
   decodeX: number;
@@ -1008,7 +1009,12 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     } else {
       decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.55 + sProg * 0.26));
     }
-    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
+    const diagnostic = point.kernel_profile;
+    const ratio = diagnostic?.measured_ai_ratio;
+    const calibrated = diagnostic?.counters === 'completed' && !isBaseline
+      && !!point.report_sha256 && diagnostic.context.parent_sha256 === point.report_sha256
+      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
+    decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     // TTFT latency lower bound (right chart): observed_ms / 102.0 ms (>= 1.0, lower is better)
@@ -1055,6 +1061,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
       isBaseline,
       isPareto: false,
       isLatest: idx === measuredEntries.length - 1,
+      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
       decodeNormI,
       decodeNormThr,
       decodeRoofThr,
@@ -1383,6 +1390,7 @@ export interface WaveRooflinePoint {
   color: string;
   ceilingTokS: number;
   impliedBandwidthGBs: number | null;
+  decodeIntensitySource: 'measured' | 'modeled';
   decodeNormI: number;
   decodeNormThr: number;
   decodeRoofThr: number;
@@ -1464,8 +1472,15 @@ export function computeWaveDualLogLogRoofline(
 
     // Modeled arithmetic intensity on NVIDIA log10 bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
     const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -0.40 : -0.62;
-    let decodeNormI = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
-    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
+    const diagnostic = cand.kernel_profile;
+    const ratio = diagnostic?.measured_ai_ratio;
+    const calibrated = diagnostic?.counters === 'completed'
+      && diagnostic.context.candidate_id === cand.id
+      && diagnostic.context.target_profile === wave.target_profile
+      && wave.target_profile === profile.id && cand.eligible && !cand.control
+      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
+    const estimate = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
+    const decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, estimate)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     const ttftRaw = cand.ttft_ms;
@@ -1487,6 +1502,7 @@ export function computeWaveDualLogLogRoofline(
       color: qSpec.color,
       ceilingTokS,
       impliedBandwidthGBs,
+      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
       decodeNormI,
       decodeNormThr,
       decodeRoofThr,
