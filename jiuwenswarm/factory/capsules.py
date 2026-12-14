@@ -71,6 +71,15 @@ def remember_source(seen, cc, folder):
     return False
 
 
+def check_qualified_overlap(cc, installed, pin):
+    """An installed source can share an explicit qualification only for the same release."""
+    from .final_binding import release_digest
+
+    if (canonical_path(installed) != Path(pin['folder'])
+            and release_digest(installed) != pin['release']):
+        raise ValueError(f'Installed capsule {cc} differs from its qualified release pin')
+
+
 def capsule_rows(root=None):
     rows = []
     ids = set()

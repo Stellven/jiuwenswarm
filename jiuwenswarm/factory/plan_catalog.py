@@ -13,11 +13,11 @@ from pathlib import Path
 
 import yaml
 
-from jiuwenswarm.ccv2.ccv2 import contained
+from jiuwenswarm.ccv2.ccv2 import Host, contained
 from jiuwenswarm.ccv2.roles import read_audience_roles
 
 from . import capsules as inventory
-from .capsules import CCS, canonical_path, declarations, remember_source
+from .capsules import CCS, canonical_path, check_qualified_overlap, declarations, remember_source
 from .cc_declaration import parse_declaration
 from .cc_roles import release_kit
 
@@ -89,19 +89,23 @@ def _component(folder):
     return found[0] if len(found) == 1 else None
 
 
-@lru_cache(maxsize=8)
-def _load(roots: tuple[str, ...]):
+def _read_catalog(roots, qualified=()):
     atlas = _atlas_kinds(roots)
     capsules, seen, digest = {}, {}, hashlib.sha256()
-    for root_str in roots:
-        root = Path(root_str)
-        if not root.is_dir():
-            continue
-        for manifest in declarations(root, allow_overlay_aliases=root != inventory.CCS.resolve()):
+    sources = [(Path(root), None) for root in roots]
+    sources.extend((Path(pin['folder']), pin) for _, pin in qualified)
+    for root, pin in sources:
+        manifests = (root / 'cc.yaml',) if pin else declarations(
+            root, allow_overlay_aliases=root != inventory.CCS.resolve())
+        for manifest in manifests:
             raw = manifest.read_bytes()
             digest.update(manifest.parent.name.encode() + b'\0' + raw)
             declaration = parse_declaration(raw) or {}
-            if not declaration.get('id') or not remember_source(seen, declaration['id'], manifest.parent):
+            cc = declaration.get('id')
+            if pin:
+                if cc in seen:
+                    check_qualified_overlap(cc, seen[cc], pin)
+            elif not cc or not remember_source(seen, cc, manifest.parent):
                 continue
             capabilities = {name: dict(does=(spec or {}).get('does', ''), changes=sorted((spec or {}).get('changes') or []))
                             for name, spec in (declaration.get('capabilities') or {}).items()}
@@ -141,6 +145,9 @@ def _load(roots: tuple[str, ...]):
     return dict(capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
 
 
+_load = lru_cache(maxsize=8)(_read_catalog)
+
+
 def _normalize_roots(root=None, *, include_builtin: bool = True) -> tuple[str, ...]:
     builtin = str(canonical_path(CCS))
     if root is None:
@@ -162,20 +169,20 @@ def load(root=None, *, include_builtin: bool = True, qualified=None):
     if not qualified:
         return _load(roots)
     entries = sorted(qualified.items())
-    folders = tuple(pin['folder'] for _, pin in entries)
-    catalog = _load(roots + folders)
-    capsules = dict(catalog['capsules'])
     for cc, pin in entries:
-        from jiuwenswarm.ccv2.ccv2 import Host
-
         bundle = Path(pin['folder'])
         declaration, verified = Host.verified_release(bundle.parents[2], pin['release'])
-        if declaration['id'] != cc or verified != bundle or capsules[cc]['path'] != str(bundle):
+        if (verified != bundle or verified.resolve() != bundle or declaration['id'] != cc or pin.get('cc', cc) != cc
+                or pin.get('version', declaration['version']) != declaration['version']
+                or set(pin['capabilities']) - declaration.get('capabilities', {}).keys()):
             raise ValueError('Qualified catalogue entry differs from its sealed release')
+    catalog = _read_catalog(roots, entries)
+    capsules = catalog['capsules']
+    for cc, pin in entries:
         capsules[cc] = dict(capsules[cc], release=pin['release'], checker=None, verifiers=[],
                             capabilities={key: capsules[cc]['capabilities'][key] for key in pin['capabilities']})
     digest = hashlib.sha256((catalog['sha256'] + ''.join(pin['release'] for _, pin in entries)).encode())
-    return dict(catalog, capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
+    return dict(catalog, sha256=digest.hexdigest())
 
 
 def reload(root=None, *, include_builtin: bool = True, qualified=None):

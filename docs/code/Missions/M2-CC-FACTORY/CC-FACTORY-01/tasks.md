@@ -13,6 +13,8 @@
 
 The private remediation run records red and green results in its sibling `remediation-report.md` and `evidence/`. The focused tests are `test_cc_factory_review_replan.py`, `test_cc_factory_review_edges.py` and `test_cc_factory_review_resume.py`. The historical results below describe the original transplant and source branch.
 
+`tests/factory/test_cc_factory_publication.py` extends B01 with the managed next Planner and Scheduler on a published exact release and competing sources, B02 with a legacy-measurement replay followed by a fresh offer in one managed Scheduler turn, and B03 with replay of a rejected lifecycle reply followed by the same TLC-proved graph. The publication remediation run records the exact reviewed red and fixed candidate commits in its sibling `remediation-report.md`.
+
 The isolated transplant compares the candidate with M2 `36b18906529a9f6ab53b70c79c5140044010060f`. Current test results, limitations and exact candidate identity are in the run directory’s `integration-report.md` and `evidence/`. M2 coverage uses the current `test_kernel_profile.py`, `test_kernel_delivery.py` and `test_cc_factory_cockpit.py` suites alongside the three transplant suites. The managed regression runs from the Tier 3 finalist collection path with deterministic capture data. RSI exercises the real enrolled receiver, proposal, native fixture and consumer checks with in-process delivery to the receiver.
 
 ## Historical source-branch verification

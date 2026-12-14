@@ -93,6 +93,10 @@ def _write(path, value):
     temporary.replace(path)
 
 
+_SELECTION_HEADING = '## Options the host offers (selection)\n'
+_CATALOG_HEADING = '## Full CC Library (Capability Capsules)\n'
+
+
 def build_prompt(task_input, selection, feedback=None, *, catalog=None, capsule_advice=None):
     factory_defaults = {
         k: v for k, v in plan_compile.DEFAULT_LIMITS.items()
@@ -115,8 +119,8 @@ def build_prompt(task_input, selection, feedback=None, *, catalog=None, capsule_
     parts = [RULES,
              '## Plan IR format\n' + ir_doc,
              '## TaskInput (intent.contract/2 YAML)\n```yaml\n' + req.dump_yaml(task_input).strip() + '\n```',
-             '## Options the host offers (selection)\n' + json.dumps(offered, indent=1, ensure_ascii=False),
-             '## Full CC Library (Capability Capsules)\n' + cc_view]
+             _SELECTION_HEADING + json.dumps(offered, indent=1, ensure_ascii=False),
+             _CATALOG_HEADING + cc_view]
     if capsule_advice:
         parts.append(
             '## Request-scoped capsule evidence from the Factory scheduler\n'
@@ -149,6 +153,13 @@ def parse_reply(text):
     if not isinstance(value, dict) or value.get('format') != plan_ir.FORMAT:
         return None, f'the reply must be one object with "format": "{plan_ir.FORMAT}"'
     return value, None
+
+
+def _missing_capability_problems(ir, selection, catalog):
+    problems = plan_ir.problems(ir, selection, catalog=catalog)
+    if selection.get('lifecycle_offers') and not selection.get('missing_capabilities'):
+        problems.append('The lifecycle selection has eligible pinned candidates. Plan with those candidates.')
+    return problems
 
 
 def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=None):
@@ -527,9 +538,7 @@ async def _run_synthesis_rounds(
         record.setdefault('model', reply.get('identity'))
         ir, problem = parse_reply(reply['text'])
         if not problem and isinstance(ir, dict) and 'missing_capabilities' in ir:
-            ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
-            if selection.get('lifecycle_offers') and not selection.get('missing_capabilities'):
-                ir_problems.append('The lifecycle selection has eligible pinned candidates. Plan with those candidates.')
+            ir_problems = _missing_capability_problems(ir, selection, catalog)
             if ir_problems:
                 layer, problems, warnings, verification, compiled = 'ir', ir_problems, [], None, None
             else:
@@ -1786,6 +1795,19 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
     return run.status
 
 
+def _round_selection(folder, round_record, fallback):
+    """Recover the exact offered pins before a later round or resume refreshed selection."""
+    prompt_path = folder / 'prompt.txt'
+    if not prompt_path.is_file():
+        return fallback
+    prompt = prompt_path.read_text(encoding='utf-8')
+    if round_record.get('prompt_sha256') not in (None, _sha(prompt)):
+        raise ValueError(f'Planner round {folder.name} prompt differs from the recorded digest')
+    _, _, offered = prompt.partition('\n\n' + _SELECTION_HEADING)
+    selection, end, _ = offered.partition('\n\n' + _CATALOG_HEADING)
+    return json.loads(selection) if end else fallback
+
+
 def replay(directory):
     """Re-check every recorded reply: same verdicts and, for accepted runs, identical verified outputs."""
     directory = Path(directory)
@@ -1795,6 +1817,7 @@ def replay(directory):
     cc_root = record.get('cc_root')
     catalog = plan_catalog.reload(cc_root, qualified=record.get('qualified_capsules'))
     selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+    recorded_rounds = {entry['round']: entry for entry in record.get('rounds', [])}
     verdicts = []
     rounds_root = directory / 'rounds'
     round_dirs = (
@@ -1810,8 +1833,8 @@ def replay(directory):
         if problem:
             problems = [problem]
         elif isinstance(ir, dict) and 'missing_capabilities' in ir:
-            ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
-            problems = ir_problems
+            offered = _round_selection(folder, recorded_rounds.get(int(folder.name), {}), selection)
+            problems = _missing_capability_problems(ir, offered, catalog)
         elif isinstance(ir, dict) and 'unrealizable' in ir:
             ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
             problems = ir_problems or [ir['unrealizable']['why']]

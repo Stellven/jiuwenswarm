@@ -197,6 +197,11 @@ def _same_measurement(store, task_id, old, gap):
     return False
 
 
+def _used_measurement(store, task_id, gap, owner, attempt):
+    return ((owner == task_id and attempt['evidence_id'] == gap['evidence_id'])
+            or _same_measurement(store, owner, attempt, gap))
+
+
 def lock_attempt(store, task_id, node_id, config, gap):
     """Check the cross-task lineage budget inside the Scheduler write transaction."""
     from . import cc_factory
@@ -205,8 +210,7 @@ def lock_attempt(store, task_id, node_id, config, gap):
     if previous:
         prior_task, last = previous[-1]
         for old_task, old in previous:
-            if (old_task == task_id and old['evidence_id'] == gap['evidence_id']
-                    or _same_measurement(store, old_task, old, gap)):
+            if _used_measurement(store, task_id, gap, old_task, old):
                 if (old_task != task_id or old['node_id'] != node_id or old['op_type'] != gap['op_type']
                         or cc_factory._request(store, old_task, old['request_id'])['target'] != gap['request']['target']):
                     return dict(admitted=False, problems=['Profile measurement was already used by another request'])
@@ -367,7 +371,7 @@ def available_nominations(store, task_id, config):
                         or clock() < last['admitted_at'] + config['cooldown_seconds']
                         or terminal and terminal['outcome'] == 'experimental_admitted'
                         or any(row['obs_id'] == last['request_id'] for row in open_cc_requests(store, owner))
-                        or any(old.get('measurement_sha256') == gap['measurement_sha256'] for _, old in previous)):
+                        or any(_used_measurement(store, task_id, gap, owner, old) for owner, old in previous)):
                     continue
             yield gap
 

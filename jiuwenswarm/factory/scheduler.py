@@ -967,7 +967,7 @@ def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
     active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
     """
     import yaml
-    from .capsules import declarations, remember_source
+    from .capsules import check_qualified_overlap, declarations, remember_source
     from .cc_declaration import parse_declaration
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
@@ -1003,8 +1003,8 @@ def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
         from .profile_gaps import task_releases
 
         for cc, pin in task_releases(store, task_id).items():
-            if cc in found:
-                raise ValueError(f'Duplicate capsule ID: {cc}')
+            if cc in seen:
+                check_qualified_overlap(cc, seen[cc], pin)
             found[cc] = dict(pin, purpose='Qualified fixture operations offered for this task',
                              capability_roles={op: 'actor' for op in pin['capabilities']})
     return found
