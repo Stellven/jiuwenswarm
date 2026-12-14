@@ -10,6 +10,8 @@ import type { SettingsRequest } from './features/settings/services/settingsContr
 import { dispatchA2UIAction } from './features/a2ui/actionBridge';
 import { installDesktopLocalFilesBridge } from './features/workspace/localFilePicker';
 import { readFactoryEntry, runHref } from './features/factoryRuns/cc/navigation';
+import { TailnetCockpit } from './features/factoryRuns/TailnetCockpit';
+import { isTailnetCockpit } from './utils/env';
 import './styles/foundation.css'
 import './styles/themes/default/light.css'
 import './index.css'
@@ -45,7 +47,12 @@ const runnerJobId = window.location.pathname === '/share-export-runner'
 
 const root = ReactDOM.createRoot(document.getElementById('root')!);
 
-if (import.meta.env.VITE_ENGINE_FACTORY === '1') {
+if (isTailnetCockpit()) {
+  document.documentElement.lang = 'en';
+  void i18n.changeLanguage('en').then(() => {
+    root.render(<TailnetCockpit />);
+  });
+} else if (import.meta.env.VITE_ENGINE_FACTORY === '1') {
   document.documentElement.lang = 'en';
   document.documentElement.dataset.theme = 'default';
   document.documentElement.dataset.colorMode = 'light';

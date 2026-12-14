@@ -31,6 +31,9 @@ own sm_89 recipe and measures paired Tier-1 screening and Tier-2 certification.
 The Cockpit reuses EVOLUTION-01-IF-001@r1 with a managed wave directory and
 only publishes a winner after both GPUs pass both tiers.
 
+GitHub #276 covers the standalone Tailnet landing and prompt intake for this
+Cockpit, plus the deployment configuration for the managed Studio run catalog.
+
 The standalone writable daemon authenticates the operator. Filesystem access and
 GPU admission stay with the host. Agent-facing profile tools consume captured
 JSON or a host-bound checkout. The operator CLI captures live CUDA profiles.

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import sys
 import threading
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from jiuwenswarm.factory.cockpit_adapters import (
@@ -21,7 +23,115 @@ DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
 if str(DEPLOY_FACTORY) not in sys.path:
     sys.path.insert(0, str(DEPLOY_FACTORY))
 
-from cockpit_tailnet_server import create_cockpit_app  # noqa: E402
+from cockpit_tailnet_server import create_cockpit_app, default_dist_dir  # noqa: E402
+
+
+def test_spa_html_selects_tailnet_mode_without_modifying_the_build(tmp_path):
+    html = '<html><head></head><body><div id="root"></div></body></html>'
+    index = tmp_path / 'index.html'
+    index.write_text(html, encoding='utf-8')
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    (assets / 'app.js').write_text('export {};', encoding='utf-8')
+    client = TestClient(create_cockpit_app(dist_dir=tmp_path, lab_url='', rsi_url=''))
+
+    for path in ('/', '/software-factory', '/software-factory/planner', '/index.html'):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers['cache-control'] == 'no-cache'
+        assert '<meta name="jiuwen-app-mode" content="tailnet-cockpit">' in response.text
+    assert index.read_text(encoding='utf-8') == html
+    assert client.get('/assets/app.js').text == 'export {};'
+    assert client.get('/api/unknown').status_code == 404
+
+
+@pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires npm build and Chromium')
+def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path, monkeypatch):
+    from playwright.sync_api import expect, sync_playwright
+
+    dist = default_dist_dir()
+    assert (dist / 'index.html').is_file(), 'Run npm run build in the frontend first'
+    wave = tmp_path / 'wave-browser-fixture'
+    wave.mkdir()
+    (wave / 'wave-handoff.json').write_text(json.dumps({
+        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'deliveries': [{}],
+    }))
+    (wave / 'fixture-leaderboard.json').write_text(json.dumps({
+        'results': [{
+            'id': 'fixture-candidate', 'quant': 'Q2_K', 'fresh_decode_mean': 314.1,
+            'stage1_ok': True, 'parity_vs_quant_stock': True,
+        }],
+    }))
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'runs'))
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
+    monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intents'))
+    app = create_cockpit_app(
+        dist_dir=dist, lab_url='', rsi_url='', rsi_ops_dir=tmp_path / 'rsi',
+        extra_stores=[tmp_path], read_only=False,
+    )
+    origin = 'http://cockpit.test'
+    with TestClient(app, base_url=origin) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        sockets = []
+        requests = []
+        page.on('websocket', lambda websocket: sockets.append(websocket.url))
+        page.on('request', lambda request: requests.append(request.url))
+
+        def forward(route):
+            request = route.request
+            response = client.request(request.method, request.url,
+                                      headers=request.headers, content=request.post_data_buffer)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route(f'{origin}/**', forward)
+        with page.expect_response(lambda response: response.url.endswith('/cockpit/snapshot')) as snapshot:
+            page.goto(f'{origin}/')
+        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
+        expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
+        page.get_by_test_id('cockpit-nav-benchmark').click()
+        expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
+        page.get_by_test_id('cockpit-nav-factory').click()
+        page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
+        prompt = 'Improve greedy decode throughput for this GPU pair'
+        page.get_by_test_id('wave-intake-prompt').fill(prompt)
+
+        page.get_by_test_id('intake-mode-single').click()
+        with page.expect_response(lambda response: response.request.method == 'POST') as single:
+            page.get_by_test_id('factory-runs-wave-intake-submit').click()
+        assert single.value.ok
+        assert single.value.url.endswith('/continuous-runs')
+        assert single.value.request.post_data_json['iterations_k'] == 1
+        assert single.value.request.post_data_json['deliveries_per_run'] == 32
+        assert single.value.request.post_data_json['carry_over_best'] is False
+        assert single.value.request.post_data_json['prompt'] == prompt
+
+        completed_campaign = single.value.json()['campaign_id']
+        page.wait_for_function(
+            """async id => {
+                const response = await fetch('/api/factory/cockpit/continuous-runs');
+                return (await response.json()).campaigns.some(
+                    campaign => campaign.campaign_id === id && campaign.status === 'completed'
+                );
+            }""",
+            arg=completed_campaign,
+        )
+        page.get_by_test_id('intake-mode-continuous').click()
+        with page.expect_response(lambda response: response.request.method == 'POST') as submitted:
+            page.get_by_test_id('continuous-run-submit').click()
+        assert submitted.value.ok
+        assert submitted.value.url.endswith('/continuous-runs')
+        assert submitted.value.request.post_data_json['prompt'] == prompt
+        assert submitted.value.request.post_data_json['iterations_k'] > 1
+        page.goto(f'{origin}/software-factory/cockpit?loop=benchmark')
+        expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
+        expect(page.get_by_test_id('app-connection-toast')).to_have_count(0)
+        expect(page.get_by_text('Unable to connect', exact=False)).to_have_count(0)
+        assert not sockets
+        assert not any(url.startswith(f'{origin}/api/v1/') for url in requests)
 
 
 def _start_mock_lab_gateway():

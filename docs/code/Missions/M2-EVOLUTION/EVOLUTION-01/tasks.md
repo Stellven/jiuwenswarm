@@ -23,3 +23,10 @@
 | AC-003, AC-005 | Against M2 `7e8100b5b` and the hardening of `44e7272eb`, the project Python 3.12 environment ran `python -m pytest -o addopts="" -q tests/factory/{test_cockpit_tailnet_server,test_factory_cockpit_http,test_cc_roster_bluezone,test_evolution_capsules,test_roofline_and_draft_spec_ccs}.py`. All 44 passed with zero skips. The additional `test_cockpit_delivery_origin.py` file passed all six checks. |
 | AC-005 | A temporary Git source bundle built a C fixture through the Bubblewrap Lab worker. An isolated loopback fixture exercised completion and streaming timings. An NVIDIA query inside the sandbox saw the one mounted card. These checks used fixtures and device discovery. |
 | AC-005 live qualification | The shell had neither `FACTORY_AGENT_OPENAI_BASE_URL` nor `FACTORY_GPU_LOCK_DIR`. A live model-driven CUDA campaign remains unverified. |
+
+## GitHub #276
+
+| Acceptance | Verification and observed result |
+| --- | --- |
+| AC-005 / V06 | On `fix/276-cockpit-studio-clean`, the M2 Python 3.12 virtual environment ran `pytest -o addopts="" -v tests/factory/{test_cockpit_tailnet_server,test_factory_cockpit_http,test_cockpit_delivery_origin,test_production_studio}.py` with `COCKPIT_TEST_BUILT_SPA=1` and the host Java 21 and TLC tools. All 37 passed. The initial Chromium run reproduced the Tasks landing and disconnect banner. A second regression reproduced HTTP 405 for Single Wave. On the fixed bundle, the browser rendered a fixture wave's throughput and the Roofline, made zero gateway requests or WebSocket connections, and submitted both prompt modes to the isolated Cockpit controller. Fixture submissions did not exercise live GPUs. |
+| AC-005 / V06 | Node 22 ran `npm ci`, `npm run build` and the five Cockpit JavaScript suites. The build succeeded and all 21 checks passed. A read-only check against the active Unix socket confirmed Planner listing was available and legacy template launch was disabled. The live Cockpit snapshot exposed 32 waves and 16 benchmark measurements before deployment. Neither service was restarted. |

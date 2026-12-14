@@ -1,13 +1,13 @@
 """Standalone non-invasive OpenJiuwenSwarm Web + 3-Loop Cockpit server for a dedicated port.
 
-Designed for hosting the real OpenJiuwenSwarm frontend (with the Software Factory -> Cockpit tab
-at ``http://<tailscale-ip>:<port>/software-factory``) on a shared Linux Factory PC (such as
+Designed for hosting the Software Factory Cockpit at ``http://<tailscale-ip>:<port>/``
+on a shared Linux Factory PC (such as
 ``tpcbluezone2``) WITHOUT touching, restarting, or conflicting with an active
 ``factory-production-studio.service`` process or its single-writer lock.
 
 Architecture:
-- Serves the built OpenJiuwenSwarm React SPA (``jiuwenswarm/channels/web/frontend/dist``) with
-  SPA fallback so ``/software-factory`` lands directly on the live Cockpit tab.
+- Serves the built OpenJiuwenSwarm React SPA (``jiuwenswarm/channels/web/frontend/dist``) in
+  standalone Cockpit mode, with SPA fallback for Factory deep links.
 - Mounts ``/api/factory/cockpit/*`` directly via ``attach_cockpit_routes`` reading live Loop 1
   Factory roots, Loop 2 Lab Manager (``:19220``), and Loop 3 RSI Cockpit (``:19207``).
 - Proxies other ``/api/factory/*`` reads to the existing production Studio Unix socket (when
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
@@ -51,6 +51,7 @@ _HOP_BY_HOP_HEADERS = {
     'transfer-encoding',
     'upgrade',
 }
+_COCKPIT_MODE_META = '<meta name="jiuwen-app-mode" content="tailnet-cockpit">'
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -255,11 +256,13 @@ def create_cockpit_app(
                 candidate.relative_to(resolved_dist)
             except ValueError:
                 raise HTTPException(404, 'Not found') from None
-            if candidate.is_file():
+            if candidate != index_html and candidate.is_file():
                 media_type, _ = mimetypes.guess_type(str(candidate))
                 cache_control = 'public, max-age=31536000, immutable' if rel.startswith('assets/') else 'no-cache'
                 return FileResponse(candidate, media_type=media_type, headers={'Cache-Control': cache_control})
-        return FileResponse(index_html, media_type='text/html; charset=utf-8', headers={'Cache-Control': 'no-cache'})
+        html = await asyncio.to_thread(index_html.read_text, encoding='utf-8')
+        html = html.replace('<head>', f'<head>{_COCKPIT_MODE_META}', 1)
+        return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
 
     return app
 
