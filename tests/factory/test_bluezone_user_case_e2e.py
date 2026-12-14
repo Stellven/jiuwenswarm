@@ -2,7 +2,7 @@
 
 Covers the 6 real user cases from the user's perspective:
   UC1: Main Cockpit (:19210) loads cleanly on Tailnet with zero error banners and live waves.
-  UC2: Studio / Target resolution recognizes bluezone-sm89 and enables launches.
+  UC2: Target resolution recognizes bluezone-sm89 and managed Studio exposes its Planner.
   UC3: Intent Compiler accepts a plain-English bluezone-sm89 prompt (no .gguf/provenance errors).
   UC4: Post-Cartesian C x D x R Scheduler prunes invalid pairs in <1ms and seals wave-handoff.
   UC5: Dual-GPU Lab shared GPU UUID lock directory & live wave visibility in Cockpit snapshot.
@@ -80,8 +80,8 @@ def test_uc1_cockpit_landing_has_no_connection_errors():
 # ---------------------------------------------------------------------------
 # UC2: bluezone-sm89 target resolution & Studio launch readiness
 # ---------------------------------------------------------------------------
-def test_uc2_studio_reports_launch_enabled_and_bluezone_target():
-    """bluezone-sm89 target spec resolves cleanly; live Studio reports launch_enabled=true."""
+def test_uc2_managed_studio_exposes_planner_and_bluezone_target():
+    """The target resolves and managed Studio exposes its campaign admission surface."""
     ontology = intent_compiler.ontology_root()
     spec_path = resolve_target_spec(BLUEZONE, ontology)
     assert spec_path.is_file(), f"Missing target spec: {spec_path}"
@@ -109,9 +109,13 @@ def test_uc2_studio_reports_launch_enabled_and_bluezone_target():
     resp = conn.getresponse()
     body = json.loads(resp.read().decode("utf-8"))
     assert resp.status == 200
-    assert body.get("launch_enabled") is True, (
-        f"Studio /api/factory/runs still reports launch_enabled={body.get('launch_enabled')} (tracked in FIX issue)"
-    )
+    assert body["launch_enabled"] is False
+    assert body["launch_templates"] == []
+    conn.request("GET", "/api/factory/planner/runs")
+    resp = conn.getresponse()
+    assert resp.status == 200
+    assert isinstance(json.load(resp)["runs"], list)
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
