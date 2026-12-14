@@ -328,7 +328,8 @@ def test_worker_launch_blocks_run_but_keeps_status_and_missing_task_exit(tmp_pat
 
     home = tmp_path / 'worker'
     with Store(home) as store:
-        store.create_task({'task_id': 'probe-task', 'objective': 'offline launch preflight'})
+        store.create_task({'task_id': 'probe-task', 'objective': 'offline launch preflight',
+                           'budget': {'max_turns': 10, 'wall_clock_s': 60}})
     monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://worker.example/v1')
     monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
     monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')

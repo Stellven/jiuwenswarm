@@ -711,19 +711,10 @@ class Controller:
             from . import scheduler as _sched
             from .scheduler_actions import complete_verified_node
             _sched.reconcile_turns(self.store, task_id)
-            while not self._paused(task_id, state):
-                if not (state.get('operator_notes') or pending(self.home, task_id, state)) and self._terminal_ready(task_id):
-                    if worker_preflight is not None:
-                        decision = self.status(task_id)['latest_decision']
-                        outcome = 'delivered' if self._custody_complete(task) else decision['action']['type']
-                        return self._finish(task_id, state, outcome)
-                    break
-                if self._halt_failed_runs(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
-                    state['idle_turns'] = 0
-                    continue
-                # Drain signed work under the controller lock before admitting any new governed work.
+
+            def admit_worker():
+                # Admission is per run under the controller lock, independent of terminal eligibility.
+                nonlocal worker_preflight
                 if worker_preflight is not None:
                     try:
                         worker_preflight()
@@ -731,6 +722,19 @@ class Controller:
                         state['stop_reason'] = str(exc)
                         self._finish(task_id, state, 'paused')
                         raise
+                    worker_preflight = None
+
+            admission = {'admit_worker': admit_worker} if worker_preflight is not None else {}
+            while (not self._paused(task_id, state)
+                   and (state.get('operator_notes') or pending(self.home, task_id, state)
+                        or not self._terminal_ready(task_id))):
+                if self._halt_failed_runs(task_id, state, **admission):
+                    return self._finish(task_id, state, 'paused')
+                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+                    state['idle_turns'] = 0
+                    continue
+                if admission:
+                    break  # The governed loop admits work at dispatch, after its native terminal checks.
                 work = _sched.next_work(self.store, task_id)
                 if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
                         self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
@@ -746,18 +750,15 @@ class Controller:
                         state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
                         return self._finish(task_id, state, 'paused')
                 break
-            else:
-                if worker_preflight is not None:
-                    return self._finish(task_id, state, 'paused')
             from .parallel import settings
             cap, per_node, worktrees = settings(task)
             if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
                 from .parallel_run import run_parallel
-                return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
+                return await run_parallel(self, task_id, task, state, cap, per_node, worktrees, **admission)
             while True:
                 if ended := self._scheduler_end(task_id, state):
                     return ended
-                self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
+                self._scheduler_requests(task_id, state, **admission)
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if self._custody_complete(task):
@@ -771,7 +772,7 @@ class Controller:
                 if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
                     self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
                     return self._finish(task_id, state, action)
-                if self._halt_failed_runs(task_id, state):
+                if self._halt_failed_runs(task_id, state, **admission):
                     return self._finish(task_id, state, 'paused')
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
@@ -793,29 +794,29 @@ class Controller:
                 if self._paused(task_id, state):  # before the scheduler agent
                     return self._finish(task_id, state, 'paused')
                 from .scheduler_actions import failures, pending_decisions, retry_check_errors
-                checking, _ = retry_check_errors(self.store, task_id)
+                checking, _ = retry_check_errors(self.store, task_id, **admission)
                 if checking:
                     if not self._paused(task_id, state):
                         await self.sleep(min(1, remaining['wall_clock_s']))
                     continue
-                stuck = self._finalize_pending(task_id, state)
+                stuck = self._finalize_pending(task_id, state, **admission)
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if stuck:
                     self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
-                                                       kind='reject', node_id=n) for n in stuck])
+                                                       kind='reject', node_id=n) for n in stuck], **admission)
                     ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
                                  if item['node_id'] not in state.get('parallel_stuck', {})]
                     if not ready_now:
                         state['stop_reason'] = self._stuck_reason(state)
                         return self._finish(task_id, state, 'paused')
-                self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
+                self._revise_failed(task_id, state, **admission)
                 if self._paused(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if ended := self._scheduler_end(task_id, state):
                     return ended
                 halted = self._halt(task_id, state)
-                self._manage(task_id, state)  # one manager turn per durable checkpoint not yet managed
+                self._manage(task_id, state, **admission)
                 if halted:
                     state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
                                             'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
@@ -866,6 +867,7 @@ class Controller:
                 if active_failures and not work['runnable']:
                     # A review can settle after the Scheduler scan and remove the node from runnable work.
                     continue
+                admit_worker()
                 if work['runnable']:
                     from .scheduler_direct import execute_direct_node
                     from .taskgraph import plan_get as _plan_get
@@ -916,7 +918,7 @@ class Controller:
                     return self._finish(task_id, state, 'partial')
                 self._save(task_id, state)
 
-    def _halt_failed_runs(self, task_id, state):
+    def _halt_failed_runs(self, task_id, state, *, admit_worker=None):
         """Record capped-run halts before automatic closure can end the failure streak."""
         from . import halt_policy
         from .taskgraph import plan_get
@@ -927,7 +929,7 @@ class Controller:
         if halted:
             state['stop_reason'] = 'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)'
             self._save(task_id, state)
-            self._manage(task_id, state)
+            self._manage(task_id, state, admit_worker=admit_worker)
         return bool(halted)
 
     def _halt(self, task_id, state):
@@ -1009,13 +1011,13 @@ class Controller:
             return self._finish(task_id, state, 'end_run')
         return None
 
-    def _scheduler_requests(self, task_id, state):
+    def _scheduler_requests(self, task_id, state, *, admit_worker=None):
         """Process requests and retire give-ups whose node generation changed since the decision."""
         from . import scheduler as sched
         from . import scheduler_actions as actions
         from .parallel import open_conflict
-        replans = actions.run_replans(self.store, task_id)
-        resolved = actions.poll_cc_requests(self.store, task_id)
+        replans = actions.run_replans(self.store, task_id, admit_worker=admit_worker)
+        resolved = actions.poll_cc_requests(self.store, task_id, admit_worker=admit_worker)
         for record in resolved:
             self._clear_scheduler_stuck(state, record['node_id'])
         stuck = state.get('parallel_stuck', {})
@@ -1157,13 +1159,15 @@ class Controller:
         self._save(task_id, state)
         return ran
 
-    def _finalize_pending(self, task_id, state):
+    def _finalize_pending(self, task_id, state, *, admit_worker=None):
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
         from concurrent.futures import ThreadPoolExecutor
         from . import parallel, scheduler as sched
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
         work = sched.next_work(self.store, task_id)
+        if admit_worker is not None and work['to_finalize']:
+            admit_worker()
         if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
                 self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
             work = sched.next_work(self.store, task_id)
@@ -1178,7 +1182,7 @@ class Controller:
                 self._run_scheduler_node(task_id, state, item['node_id'])
         return [i['node_id'] for i in all_pending if i['node_id'] in state.get('parallel_stuck', {})]
 
-    def _revise_failed(self, task_id, state):
+    def _revise_failed(self, task_id, state, *, admit_worker=None):
         """Return the nodes that received a revise turn after a failed check."""
         from . import scheduler_actions as actions
         actions.close_failed_attempts(self.store, task_id)
@@ -1192,6 +1196,8 @@ class Controller:
         if any(h['key'] not in state.get('halts_seen', []) for h in halts):
             # Leave the failure in place for the next halt check. Still record an exhausted scheduler budget.
             failures = [f for f in failures if f['attempts'] >= f['max_attempts']]
+        if admit_worker is not None and failures:
+            admit_worker()
         return [f['node_id'] for f in failures
                 if self._run_scheduler_node(task_id, state, f['node_id'], f['check_id'])]
 
@@ -1215,12 +1221,12 @@ class Controller:
         ended = turn_outcomes(self.store, task_id, node_id)
         return ended[-1]['obs_id'] if ended else 'none'
 
-    def _manage(self, task_id, state, extra=()):
+    def _manage(self, task_id, state, extra=(), *, admit_worker=None):
         """Run manager turns (run_manager.py) for durable checkpoints without one; idempotent across restarts."""
         if self.manager is None:
             return []
         from .run_manager import manage
-        done = manage(self.store, task_id, self.manager, extra)
+        done = manage(self.store, task_id, self.manager, extra, admit_worker=admit_worker)
         if done:
             state['manager_turns'] = state.get('manager_turns', 0) + len(done)
             self._save(task_id, state)

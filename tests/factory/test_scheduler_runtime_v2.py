@@ -1,6 +1,7 @@
 """Scheduler runtime boundaries with real capsule and verdict records and scripted agent turns."""
 import asyncio
 import copy
+import fcntl
 import json
 import os
 import subprocess
@@ -670,16 +671,150 @@ def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path, m
         assert graph_node(store, task_id, unfinished)['state'] != 'done'
 
 
+@pytest.mark.parametrize(('case', 'governed'), [
+    ('custody', True), ('expired-terminal', True), ('parallel-terminal', True),
+    ('serial-no-longer-terminal', True), ('parallel-no-longer-terminal', True),
+    ('custody', False), ('expired-terminal', False), ('parallel-terminal', False),
+], ids=['custody', 'expired-terminal', 'parallel-terminal', 'serial-no-longer-terminal',
+        'parallel-no-longer-terminal', 'native-custody', 'native-expired-terminal', 'native-parallel-terminal'])
+def test_governed_cli_uses_native_terminal_path(tmp_path, monkeypatch, capsys, case, governed):
+    from jiuwenswarm.factory import cli, controller, operator_preflight, parallel, taskgraph
+
+    home, task_id = tmp_path / 'home', 'terminal'
+    is_parallel = case.startswith('parallel')
+    lost_terminal = case.endswith('no-longer-terminal')
+    constraints = {'parallel': {'max_nodes': 2, 'worktrees': not lost_terminal}} if is_parallel else {}
+    if case == 'custody':
+        constraints['lab_delivery'] = 'custody'
+    source = {'subpath': 'local', 'pre_integration_commit': 'a' * 40} if case == 'parallel-terminal' else {}
+    for name in (operator_preflight.LAUNCH_ENVIRONMENT, 'FACTORY_AGENT_OPENAI_BASE_URL',
+                 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_SCHEDULER_MODEL', 'FACTORY_ACTOR_MODEL',
+                 'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_CMD'):
+        monkeypatch.delenv(name, raising=False)
+    if governed:
+        monkeypatch.setenv(operator_preflight.LAUNCH_ENVIRONMENT, 'bluezone-worker')
+
+    def no_dispatch(*args, **kwargs):
+        pytest.fail('A worker crossed the offline admission boundary')
+
+    with Store(home) as store:
+        store.create_task(dict(task_id=task_id, objective='Offline terminal recovery', constraints=constraints,
+                               source=source, allowed_effects=['process.exec'],
+                               budget={'max_turns': 10, 'wall_clock_s': 30}))
+        ctrl = Controller(store=store, grants=['process.exec'], facade=no_dispatch, scheduler=no_dispatch,
+                          clock=lambda: 100.)
+        monkeypatch.setattr(controller, 'Controller', lambda *args, **kwargs: ctrl)
+        if case == 'custody':
+            binding = dict(node_id='deliver', digest='dispatch', final_digest='f' * 64)
+            receipt = store.append_observation(task_id, dict(obs_id='labreq-fixture:request', kind='lab_request',
+                values=dict(request_id='labreq-fixture', delivery=dict(node_id='deliver', dispatch=binding['digest'],
+                            final_digest=binding['final_digest'], custody=True))))
+            node = dict(node_id='deliver', kind='deliver', state='done', evidence_ids=[receipt['obs_id']],
+                        final_contract=binding['final_digest'], check={'outputs': [{'name': 'delivery', 'kind': 'lab_request'}]},
+                        depends_on=[])
+            monkeypatch.setattr(taskgraph, 'plan_get', lambda *_: {'nodes': [node], 'rev': 2, 'edges': []})
+            monkeypatch.setattr(scheduler, 'next_work', lambda *_: dict(delivered=True, to_finalize=[], runnable=[]))
+            monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: binding)
+            monkeypatch.setattr(final_binding, 'require_binding_current', lambda *_: None)
+            assert ctrl._custody_complete(store.get_task(task_id))
+            assert not ctrl._terminal_ready(task_id)
+        else:
+            evidence = store.append_observation(task_id, dict(values={'evidence': 'fixture'}))
+            store.advance_decision(task_id, 0, dict(action={'type': 'reject'}, evidence_ids=[evidence['obs_id']]))
+            assert ctrl._terminal_ready(task_id)
+
+        state = ctrl._load(task_id)
+        if case == 'expired-terminal':
+            state['active_s'] = 30
+        if case != 'custody':
+            state['parallel_stuck'] = {'retired': 'obsolete reason'}
+        ctrl._save(task_id, state)
+
+        cleanup = []
+        if case == 'parallel-terminal':
+            def integrate(host, task, checkout, commit):
+                assert (host, task, checkout, commit) == (store, task_id, home / 'agent-workspace/local', 'a' * 40)
+                cleanup.append('integrate')
+                return {'obs_id': 'integration-fixture'}
+
+            def remove(host, task, *, all_idle):
+                assert (host, task, all_idle) == (store, task_id, True)
+                cleanup.append('remove_node_worktrees')
+                return []
+
+            monkeypatch.setattr(parallel, 'integrate', integrate)
+            monkeypatch.setattr(parallel, 'remove_node_worktrees', remove)
+
+        if lost_terminal:
+            housekeeping = ctrl._scheduler_requests
+
+            def supersede(*args, **kwargs):
+                result = housekeeping(*args, **kwargs)
+                store.advance_decision(task_id, 1, {'hypothesis': 'Further evidence is needed'})
+                return result
+
+            monkeypatch.setattr(ctrl, '_scheduler_requests', supersede)
+
+        command = ['--home', str(home), 'run', task_id, '--grant', 'process.exec']
+        with monkeypatch.context() as cli_call:
+            cli_call.setattr(store, 'close', lambda: None)
+            if lost_terminal:
+                with pytest.raises(SystemExit) as error:
+                    cli.main(command)
+                assert error.value.code == 69
+                assert 'node-verifier model_missing' in capsys.readouterr().err
+            else:
+                cli.main(command)
+                assert not capsys.readouterr().err
+        state = ctrl._load(task_id)
+        expected = {'custody': 'delivered', 'expired-terminal': 'partial', 'parallel-terminal': 'reject'}
+        assert state['outcome'] == expected.get(case, 'paused')
+        assert state['turns'] == 0
+        assert cleanup == (['integrate', 'remove_node_worktrees'] if case == 'parallel-terminal' else [])
+        if case != 'custody':
+            assert state['parallel_stuck'] == {}
+        if case == 'parallel-terminal':
+            assert state['integration'] == 'integration-fixture'
+
+
+@pytest.mark.parametrize('cap', [1, 2], ids=['serial', 'parallel'])
+def test_governed_preflight_blocks_model_bearing_scheduler_housekeeping(tmp_path, monkeypatch, cap):
+    from jiuwenswarm.factory.controller import WorkerPreflightFailed
+
+    def no_model(*_):
+        pytest.fail('An unadmitted run invoked its replanner')
+
+    def deny():
+        raise WorkerPreflightFailed('Unavailable model roles')
+
+    with Store(tmp_path / 'home') as store:
+        task_id, node_id = 'replan', 'inspect'
+        write_task(store, tmp_path, task_id, [node_id], parallel=cap)
+        evidence = store.append_observation(task_id, dict(values={'node_id': node_id}))
+        request = scheduler_actions.request_replan(store, task_id, node_id, 'Replan the inspection',
+                                                    [evidence['obs_id']])
+        assert request['admitted']
+        monkeypatch.setattr(scheduler_actions, '_replanner', lambda: no_model)
+        ctrl = Controller(store=store, grants=['process.exec'])
+        with pytest.raises(WorkerPreflightFailed, match='Unavailable model roles'):
+            asyncio.run(ctrl.run(task_id, resume_reason='Review the replan', worker_preflight=deny))
+        assert [row['obs_id'] for row in scheduler_actions.open_replans(store, task_id)] == [request['request_id']]
+        assert not scheduler_actions._records(store, task_id, scheduler_actions.REPLAN_DONE_KIND)
+        state = ctrl._load(task_id)
+        assert state['outcome'] == 'paused' and state['turns'] == 0
+
+
 @pytest.mark.parametrize(('action', 'control', 'closed', 'exit_code'), [
     ('run', None, ('inspect', 'peer'), 69),
     ('resume', 'paused', ('inspect', 'peer'), 69),
     ('run', 'paused', (), 0),
     ('resume', 'no-run', (), 0),
     ('resume', 'no-grant', (), 2),
+    ('resume', 'locked', (), 2),
     ('run', 'held', ('peer',), 69),
     ('run', 'stale', ('peer',), 69),
     ('run', 'terminal', (), 0),
-], ids=['run', 'resume', 'paused', 'pause-only', 'missing-grant', 'held', 'stale', 'terminal'])
+], ids=['run', 'resume', 'paused', 'pause-only', 'missing-grant', 'lock-contention', 'held', 'stale', 'terminal'])
 def test_governed_launch_recovers_current_signed_nodes_before_model_admission(
         tmp_path, action, control, closed, exit_code):
     from jiuwenswarm.factory import run_pause
@@ -696,7 +831,7 @@ def test_governed_launch_recovers_current_signed_nodes_before_model_admission(
             decisions = [decide(checks, task_id, key, selector, evidence['obs_id']) for selector in ('cc:' + CC, 'node')]
             assert all(decision['passed'] for decision in decisions)
             signatures[key] = {decision['obs_id'] for decision in decisions}
-        if control in {'paused', 'no-run', 'no-grant'}:
+        if control in {'paused', 'no-run', 'no-grant', 'locked'}:
             run_pause.pause(store, task_id, 'Inspect the verified outputs')
         elif control == 'held':
             operator_patch(store, task_id, 'hold', 'inspect', 'Keep this node held')
@@ -725,7 +860,10 @@ def test_governed_launch_recovers_current_signed_nodes_before_model_admission(
         command += ['--grant', 'process.exec']
     env = dict(HOME=str(tmp_path), PATH=os.defpath, PYTHONPATH=str(tmp_path), PYTHONDONTWRITEBYTECODE='1',
                JIUWENSWARM_DATA_DIR=str(tmp_path / 'data'), JOBQ_DIR=str(tmp_path / 'jobq'))
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+    with (home / 'controller.lock').open('a') as lock:
+        if control == 'locked':
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
 
     with Store(home) as store:
         after = plan_get(store, task_id)
@@ -737,8 +875,10 @@ def test_governed_launch_recovers_current_signed_nodes_before_model_admission(
         run = Controller(store=store).status(task_id)
         assert run['budget_used']['turns'] == 0
         assert not list(home.glob('sessions/*.jsonl'))
-        if control in {'paused', 'no-run', 'no-grant'}:
-            assert bool(run_pause.current(store, task_id)) == (action == 'run' or control == 'no-grant')
+        if control in {'paused', 'no-run', 'no-grant', 'locked'}:
+            assert bool(run_pause.current(store, task_id)) == (action == 'run' or control in {'no-grant', 'locked'})
+        if control == 'locked':
+            assert 'A controller is already running' in result.stderr
         if exit_code == 69:
             assert run['outcome'] == 'paused'
             assert 'checker model_missing' in result.stderr

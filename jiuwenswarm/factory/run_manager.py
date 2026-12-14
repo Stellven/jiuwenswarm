@@ -200,7 +200,7 @@ def _ask(host, task_id, checkpoint, item):
         out.write('\n'.join(lines) + '\n')
 
 
-def manage(store, task_id, manager, extra=()):
+def manage(store, task_id, manager, extra=(), *, admit_worker=None):
     """Run the manager once for every checkpoint (recorded ones plus ``extra``) that has not had its turn."""
     if manager is None:
         return []
@@ -211,5 +211,7 @@ def manage(store, task_id, manager, extra=()):
         if key in done or key in seen:
             continue
         seen.add(key)
+        if admit_worker is not None:
+            admit_worker()
         results.append(run_turn(store, task_id, checkpoint, manager))
     return results

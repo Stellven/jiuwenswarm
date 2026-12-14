@@ -483,7 +483,7 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             yield latest, result, len(prior_errors)
 
 
-def retry_check_errors(host, task_id, busy=()):
+def retry_check_errors(host, task_id, busy=(), *, admit_worker=None):
     """Advance host check retries. Return waiting nodes and newly decisive failure IDs for revise.
 
     Request numbers, the original key and the final generation keep retries bounded across restarts.
@@ -518,6 +518,8 @@ def retry_check_errors(host, task_id, busy=()):
                 continue
             if result['key'] != request['key']:
                 raise ValueError(f'Check {result["obs_id"]} does not match request {request["seq"]}')
+            if admit_worker is not None:
+                admit_worker()
             if _retry_decision(host, task_id, node, result):
                 waiting.add(key)
     return waiting, failed
@@ -1122,7 +1124,7 @@ def _pause_request(host, task_id, reason):
         run_pause._write(host, task_id, record)
 
 
-def poll_cc_requests(store, task_id):
+def poll_cc_requests(store, task_id, *, admit_worker=None):
     """Resolve only the named capsule, then release and restart a node still held for this request."""
     from . import cc_factory
     from .scheduler import _graph
@@ -1167,9 +1169,13 @@ def poll_cc_requests(store, task_id):
                                f'(result {terminal["obs_id"]})')
                 continue
             if dispatch and dispatch.get('forward_pending'):
+                if admit_worker is not None:
+                    admit_worker()
                 _forward_rsi_request(host, task_id, request)
                 continue
             if dispatch and dispatch.get('queued') and not snapshot['job']:
+                if admit_worker is not None:
+                    admit_worker()
                 try:
                     # RSI can consume a valid launch window by design. Its expiry
                     # may still leave time inside the enclosing request.
@@ -1374,9 +1380,10 @@ def _replanner():
     return getattr(importlib.import_module(module), name)
 
 
-def run_replans(store, task_id):
+def run_replans(store, task_id, *, admit_worker=None):
     """Deliver open requests to the replanner, pausing on failure so the operator can repair and retry."""
     from .contract import load_for_task
+    from .controller import WorkerPreflightFailed
     from .node_contract import for_task
     from .run_pause import current
     from .store import NotFound
@@ -1423,6 +1430,8 @@ def run_replans(store, task_id):
                 if advice:
                     result['capsule_advice'] = advice
                     request = dict(request, capsule_advice=advice)
+                if admit_worker is not None:
+                    admit_worker()
                 answer = planner(task, contract, nodes, request)
                 revision = answer.get('contract_revision') if isinstance(answer, dict) else None
                 if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
@@ -1441,6 +1450,8 @@ def run_replans(store, task_id):
                         pass
                     result.update(outcome='revised', contract_revision=revision,
                                   graph_rev=plan_get(host, task_id)['rev'])
+        except WorkerPreflightFailed:
+            raise
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])
         if result['outcome'] in ('no_plan', 'error'):

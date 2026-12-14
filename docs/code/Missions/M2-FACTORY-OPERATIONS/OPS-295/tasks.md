@@ -1,5 +1,36 @@
 # Operator entrypoint work
 
+## Governed terminal and admission follow-up
+
+AC-002 / V01 on the correction to `981de0a51099870c1fb10f8312457b6b51186674`.
+The exact-base replay failed five regressions with the new fixture. Governed
+custody exited 69, expired serial work finished as `reject`, parallel work
+skipped integration and worktree removal, and both loops returned the startup
+decision after it was superseded. The corrected CLI returns `delivered`,
+`partial` and `reject` respectively with zero turns and runs the parallel
+integration and cleanup in order. If the startup decision is superseded and
+new model work is needed, the CLI exits 69 and records `paused` before dispatch.
+
+Verification used Python 3.12.16 with a private home and Factory stores, no
+model configuration, and an audit hook that rejected network operations. The
+custody fixture seeds the receipt and stubs the graph and dispatch binding.
+The parallel fixture instruments the integration and worktree removal calls.
+The launch tests use real verifier records from scripted fixture replies and
+cover held and stale bindings, explicit resume, pause-only resume, missing
+grants and a held controller lock.
+
+The terminal and dispatch selection reported 5 failed and 5 passed on the
+exact base. The corrected run below reported 21 passed and 34 deselected.
+The separate CLI and lifecycle selection passed 21 cases, including the
+public worker launch with a task budget as required by the native schema.
+
+```sh
+python -m pytest --basetemp "$TMPDIR/final" \
+  -o addopts= -o log_cli=false -p no:cacheprovider --asyncio-mode=auto \
+  -q --tb=short tests/factory/test_scheduler_runtime_v2.py \
+  -k 'governed or startup_recovers or serial_terminal'
+```
+
 ## Governed signed-node recovery
 
 AC-002 / V01 on the correction to `7e7800c96fa65a2a081bba7519d469a88404b9d9`.

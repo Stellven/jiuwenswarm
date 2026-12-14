@@ -12,12 +12,8 @@ from .migration import check_legacy_config_or_exit
 
 def _governed_worker_preflight(*, model=None):
     from .controller import WorkerPreflightFailed
-    from .operator_preflight import (
-        CONTROLLER_ROLES, LAUNCH_ENVIRONMENT, preflight_failures, worker_preflight,
-    )
+    from .operator_preflight import CONTROLLER_ROLES, preflight_failures, worker_preflight
 
-    if os.environ.get(LAUNCH_ENVIRONMENT) != 'bluezone-worker':
-        return
     env = dict(os.environ, FACTORY_ACTOR_MODEL=model) if model else os.environ
     if failures := preflight_failures(worker_preflight(CONTROLLER_ROLES, environ=env)):
         raise WorkerPreflightFailed(f'Factory worker preflight failed: {failures}')
@@ -524,7 +520,9 @@ def main(argv=None):
                 print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'ask':
-            if not args.dry_run:
+            from .operator_preflight import LAUNCH_ENVIRONMENT
+
+            if not args.dry_run and os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker':
                 _governed_worker_preflight(model=args.model)
             task_file, task = ask_task(args, home)
             if args.dry_run:
