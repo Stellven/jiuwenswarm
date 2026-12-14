@@ -60,7 +60,8 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "tier3a": {
       "type": "object",
@@ -94,13 +95,54 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096
+              },
+              "calls_per_tok": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "total_us": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "us_per_tok": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "pct_of_decode": {
+                "type": "number",
+                "exclusiveMinimum": 0
               }
             },
-            "additionalProperties": {
-              "type": "number",
-              "minimum": 0
-            }
+            "additionalProperties": false
           }
+        },
+        "launch_overhead_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "launches_per_tok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "gpu_gap_ms_per_tok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "host_sync_ms_per_tok": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "if": {
@@ -115,7 +157,9 @@
           "decode_steps",
           "source",
           "granularity",
-          "decode_wall_ms_per_tok"
+          "decode_wall_ms_per_tok",
+          "kernels_per_tok",
+          "cuda_graph"
         ],
         "properties": {
           "source": {
@@ -131,6 +175,35 @@
           },
           "top_kernels": {
             "minItems": 1
+          },
+          "decode_wall_ms_per_tok": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "kernels_per_tok": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "cuda_graph": {
+            "type": "object",
+            "required": [
+              "capture",
+              "replay"
+            ],
+            "properties": {
+              "capture": {
+                "enum": [
+                  "observed",
+                  "unknown"
+                ]
+              },
+              "replay": {
+                "enum": [
+                  "observed",
+                  "unknown"
+                ]
+              }
+            }
           }
         }
       },
@@ -156,6 +229,53 @@
             "failed",
             "completed"
           ]
+        },
+        "dram_bytes_read_per_tok": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dram_bytes_write_per_tok": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duration_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flops_per_tok": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_kernels": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "range": {
+          "type": "object",
+          "required": [
+            "marker",
+            "ordinal",
+            "kernels",
+            "symbols_sha256"
+          ],
+          "properties": {
+            "marker": {
+              "const": "factory_decode_step"
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "kernels": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20000
+            },
+            "symbols_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
         }
       },
       "if": {
@@ -171,8 +291,78 @@
           "achieved_bw_gb_s",
           "dram_bytes_read_per_tok",
           "dram_bytes_write_per_tok",
-          "flops_per_tok"
-        ]
+          "flops_per_tok",
+          "range",
+          "raw_ops",
+          "duration_ns",
+          "precision",
+          "peak_tflops",
+          "peak_bw_gb_s",
+          "observed_symbols_sha256",
+          "observed_kernels"
+        ],
+        "properties": {
+          "precision": {
+            "const": "fp32"
+          },
+          "peak_bw_gb_s": {
+            "const": 736
+          },
+          "source": {
+            "const": "ncu"
+          },
+          "replay": {
+            "const": "app-range"
+          },
+          "fp_replay": {
+            "const": "kernel"
+          },
+          "peak_tflops": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "achieved_bw_gb_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "arithmetic_intensity_ratio": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "flops_per_byte": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "ridge_flops_per_byte": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "arithmetic_intensity_ratio": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "requested_tier": {
+        "const": "tier3a"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "tier3b": {
+        "properties": {
+          "status": {
+            "const": "not_requested"
+          }
+        }
       }
     }
   }

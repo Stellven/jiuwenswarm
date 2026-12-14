@@ -945,7 +945,7 @@ export function LiveBenchmarkingPage({
                           <span className="ck-mono">{hovered.node.candidate.kernel_profile.status}</span>
                           <span>Hardware counters</span>
                           <span className="ck-mono">{hovered.node.candidate.kernel_profile.counters}</span>
-                          {hovered.node.decodeIntensitySource === 'measured' && (
+                          {hovered.node.candidate.kernel_profile.achieved_bw_gb_s != null && (
                             <>
                               <span>Measured DRAM BW</span>
                               <span className="ck-mono">{hovered.node.candidate.kernel_profile.achieved_bw_gb_s?.toFixed(1)} GB/s</span>

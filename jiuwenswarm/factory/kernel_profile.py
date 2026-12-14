@@ -58,7 +58,9 @@ def policy(options):
 
 
 def validate_context(context):
-    if not isinstance(context, dict):
+    if not isinstance(context, dict) or set(context) != {
+            'candidate_id', 'target_profile', 'gpu_uuid', 'executable_sha256', 'model_sha256',
+            'workload_sha256', 'launch_sha256', 'parent_sha256'}:
         raise ValueError('missing profile identity')
     for key in ('executable_sha256', 'model_sha256', 'workload_sha256', 'launch_sha256', 'parent_sha256'):
         if not isinstance(context.get(key), str) or not HEX.fullmatch(context[key]):
@@ -76,7 +78,8 @@ def _positive(value):
 
 
 def validate(doc, expected=None):
-    if not isinstance(doc, dict) or doc.get('schema') != SCHEMA:
+    if (not isinstance(doc, dict) or doc.get('schema') != SCHEMA
+            or set(doc) != {'schema', 'requested_tier', 'status', 'context', 'tier3a', 'tier3b'}):
         raise ValueError('invalid kernel profile schema')
     if len(json.dumps(doc, allow_nan=False).encode()) > MAX_BYTES:
         raise ValueError('oversize kernel profile')
@@ -97,10 +100,16 @@ def validate(doc, expected=None):
         if (a.get('source') != 'nsys' or a.get('granularity') != 'kernel' or not rows
                 or type(steps) is not int or not 1 <= steps <= 256 or not _positive(a.get('decode_wall_ms_per_tok'))):
             raise ValueError('incomplete kernel timing')
+        graph = a.get('cuda_graph')
+        if (not isinstance(graph, dict) or any(graph.get(k) not in ('observed', 'unknown')
+                                               for k in ('capture', 'replay'))
+                or not _positive(a.get('kernels_per_tok'))):
+            raise ValueError('invalid graph or kernel evidence')
         previous = math.inf
         seen = set()
         for row in rows:
-            if (not isinstance(row, dict) or not isinstance(row.get('name'), str)
+            if (not isinstance(row, dict) or set(row) != {'name', 'total_us', 'calls_per_tok', 'us_per_tok', 'pct_of_decode'}
+                    or not isinstance(row.get('name'), str) or any(ord(c) < 32 for c in row['name'])
                     or not 0 < len(row['name']) <= 4096 or row['name'] in seen
                     or not all(_positive(row.get(k)) for k in ('calls_per_tok', 'total_us', 'us_per_tok', 'pct_of_decode'))
                     or row['total_us'] > previous
@@ -114,10 +123,17 @@ def validate(doc, expected=None):
             value = a.get(key)
             if value is not None and (type(value) not in (float, int) or value < 0):
                 raise ValueError('invalid launch or sync timing')
-    elif rows:
+    elif rows or any(a.get(k) is not None for k in ('launches_per_tok', 'launch_overhead_ms', 'cuda_graph')):
         raise ValueError('non-kernel evidence cannot supply kernels')
-    if b['status'] != 'completed' and b.get('arithmetic_intensity_ratio') is not None:
-        raise ValueError('unverified calibration')
+    elif a['status'] == 'partial':
+        if (a.get('granularity') != 'operator' or a.get('source') != 'cuda_op_timer'
+                or not isinstance(a.get('top_ops'), list) or not 1 <= len(a['top_ops']) <= 15
+                or type(a.get('decode_steps')) is not int or not 0 < a['decode_steps'] <= 256):
+            raise ValueError('invalid operator evidence')
+    elif a.get('decode_steps') is not None:
+        raise ValueError('unobserved steps')
+    from .kernel_counters import validate as validate_counters
+    validate_counters(b, a, doc['requested_tier'])
     if doc.get('status') != outcome(a, b, doc['requested_tier']):
         raise ValueError('inconsistent diagnostic status')
     return doc
@@ -126,7 +142,7 @@ def validate(doc, expected=None):
 def outcome(a, b, tier):
     if a['status'] != 'completed':
         return a['status']
-    if b['status'] in ('partial', 'failed') or tier == 'tier3b' and b['status'] != 'completed':
+    if tier == 'tier3b' and b['status'] != 'completed':
         return 'partial'
     return 'completed'
 
@@ -143,10 +159,12 @@ def summary(doc):
     top = [{**row, 'name': row['name'][:192], 'symbol_sha256': digest(row['name'])}
            for row in a['top_kernels'][:5]]
     return dict(status=doc['status'], context=doc['context'], source=a.get('source'),
+                timing_reason=a.get('reason'), counter_reason=b.get('reason'), kernels_per_tok=a.get('kernels_per_tok'),
                 top_kernels=top, launch_overhead_ms=a.get('launch_overhead_ms'),
                 launches_per_tok=a.get('launches_per_tok'), cuda_graph=a.get('cuda_graph'),
                 counters=b['status'], measured_ai_ratio=b.get('arithmetic_intensity_ratio'),
-                achieved_bw_gb_s=b.get('achieved_bw_gb_s'))
+                achieved_bw_gb_s=b.get('achieved_bw_gb_s'), dram_bytes_read_per_tok=b.get('dram_bytes_read_per_tok'),
+                dram_bytes_write_per_tok=b.get('dram_bytes_write_per_tok'), flops_per_tok=b.get('flops_per_tok'))
 
 
 def tool(name):
@@ -165,10 +183,10 @@ def _remaining(deadline):
 
 
 @contextmanager
-def server(command, env, endpoint, directory, deadline, *, profiler=False):
+def server(command, env, endpoint, directory, deadline, *, profiler=False, grouped=False):
     with (directory / 'server.log').open('wb') as log:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                cwd=directory, env=env, start_new_session=True)
+                                cwd=directory, env=env, start_new_session=not grouped)
         try:
             while proc.poll() is None:
                 try:
@@ -187,14 +205,18 @@ def server(command, env, endpoint, directory, deadline, *, profiler=False):
                 try:
                     proc.wait(timeout=max(.1, min(30, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    if grouped:
+                        proc.kill()
+                    else:
+                        os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
                     raise TimeoutError('profile_stop_timeout')
             # Reap any server left behind by a failed profiler front end.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if not grouped:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def stream(endpoint, payload, deadline):
@@ -234,7 +256,7 @@ def _timing(command, env, endpoint, payload, expected, root, nsys, deadline):
         if nsys:
             stream(endpoint, dict(payload, n_predict=8), deadline)
         tokens, clocks = stream(endpoint, payload, deadline)
-    if expected is not None and tokens != expected[:len(tokens)]:
+    if expected is not None and tokens != expected[:payload['n_predict']]:
         raise ValueError('profile_token_mismatch')
     if not nsys:
         from .capability_capsules.cuda_op_timer.run import parse
@@ -273,6 +295,7 @@ def collect(context, tier, command, env, endpoint, payload, expected=None, *, wo
         raise ValueError('diagnostics require at least two output tokens')
     request = dict(payload, n_predict=min(count, 33))
     nsys = tool('nsys')
+    env = dict(env, FACTORY_PROFILE_DECODE_MARKERS='1' if tier != 'tier3a' else '0')
     with tempfile.TemporaryDirectory(dir=workspace, prefix='tier3-') as scratch:
         root = Path(scratch).resolve()
         try:
@@ -282,6 +305,12 @@ def collect(context, tier, command, env, endpoint, payload, expected=None, *, wo
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, KeyError, TypeError) as exc:
             reason = str(exc) if re.fullmatch('[a-z_]{1,64}', str(exc)) else 'capture_failed'
             a = dict(status='failed', reason=reason, top_kernels=[])
-        b = dict(status='not_requested') if tier == 'tier3a' else dict(status='unavailable', reason='no_counters')
+        if tier == 'tier3a':
+            b = dict(status='not_requested')
+        elif a['status'] != 'completed':
+            b = dict(status='unavailable', reason='no_kernel_timeline')
+        else:
+            from . import kernel_counters
+            b = kernel_counters.collect(a, command, env, endpoint, request, root, timeout)
     return validate(dict(schema=SCHEMA, context=context, requested_tier=tier, tier3a=a, tier3b=b,
                          status=outcome(a, b, tier)), context)

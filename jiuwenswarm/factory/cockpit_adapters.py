@@ -943,12 +943,19 @@ class FactoryLoopAdapter:
             from .gui_kernel_profile import evidence
             references = {}
             outcome = folder / 'wave-result.json'
-            if handoff_doc.get('profiling') and outcome.is_file() and not outcome.is_symlink():
+            certified_id = None
+            if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
+                from .gui_wave_executor import _winner
                 try:
                     result = json.loads(outcome.read_text(encoding='utf-8'))
-                    if result.get('wave_id') == folder.name and isinstance(result.get('kernel_profiles'), dict):
-                        references = result['kernel_profiles']
-                except (ValueError, AttributeError, OSError):
+                    board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
+                    # Stock can beat every delivery but cannot be the source for the next wave.
+                    if (result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
+                            and result['winner']['id'] == _winner(handoff_doc, board)['id']):
+                        certified_id = result['winner']['id']
+                        if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
+                            references = result['kernel_profiles']
+                except (ValueError, AttributeError, OSError, KeyError, TypeError):
                     pass
             cand_rows: list[dict[str, Any]] = []
             for cand in wave.candidates:
@@ -1003,7 +1010,8 @@ class FactoryLoopAdapter:
                     -(r['decode_tok_s'] or 0.0),
                 )
             )
-            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None), None)
+            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
+                             and (certified_id is None or r['id'] == certified_id)), None)
             mtime = _dir_mtime(folder)
             pruned_list = [
                 {'kind': k, 'candidate_id': cid, 'reason': reason}

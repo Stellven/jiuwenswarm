@@ -178,8 +178,9 @@ class _Handler(BaseHTTPRequestHandler):
                                           or os.environ.get('FACTORY_LAB_NSYS_BIN')
                                           or os.environ.get('FACTORY_LAB_NCU_BIN')):
                     from .kernel_profile import tool
+                    from .kernel_counters import access
                     result['capabilities'] = dict(kernel_profile=dict(
-                        nsys=bool(tool('nsys')), ncu=bool(tool('ncu')), counter_access='unverified'))
+                        nsys=bool(tool('nsys')), ncu=bool(tool('ncu')), counter_access=access()))
                 return self._send(200, result)
             if path == '/v1/requests' and method == 'GET':
                 return self._send(200, dict(requests=mailbox.requests()))
@@ -573,6 +574,9 @@ class RemoteMailbox:
         check_reference(reference)
         self._upload('files', request_id, sha256, size, source, name, progress)
         return reference
+
+    def profile_wave(self, wave_handoff, requests):
+        return self._call('POST', '/v1/kernel-profiles', dict(wave_handoff=wave_handoff, requests=requests))
 
     def submit_compiled_package(self, package, request_id, delivery_key):
         return self._call('POST', '/v1/packages/v2', dict(

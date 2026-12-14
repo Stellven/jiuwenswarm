@@ -1017,6 +1017,7 @@ class NSparkLabManager:
         self.req_to_target: dict[str, str] = {}
         self.req_custody: dict[str, dict] = {}
         self.profile_waves: dict[str, dict] = {}
+        self.profile_bindings: dict[str, str] = {}
         self.delivery_views: dict[str, dict] = {}
         self.retries: dict[str, dict] = {}
         self.retry_intents: dict[str, dict] = {}
@@ -1045,6 +1046,7 @@ class NSparkLabManager:
             self.req_to_target = data.get("req_to_target", {})
             self.req_custody = data.get("req_custody", {})
             self.profile_waves = data.get("profile_waves", {})
+            self.profile_bindings = data.get("profile_bindings", {})
             self.delivery_views = data.get("delivery_views", {})
             self.retries = data.get("retries", {})
             self.retry_intents = data.get("retry_intents", {})
@@ -1054,6 +1056,7 @@ class NSparkLabManager:
         with tmp.open("w", encoding="utf-8") as output:
             json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
                        "req_custody": self.req_custody, "profile_waves": self.profile_waves,
+                       "profile_bindings": self.profile_bindings,
                        "delivery_views": self.delivery_views, "retries": self.retries,
                        "retry_intents": self.retry_intents}, output)
             output.flush()
@@ -2136,6 +2139,7 @@ class NSparkLabManager:
                     source_artifacts=[aid, report_id, parent + ":report.json"],
                     limitations="Diagnostic replay. Excluded from scored measurement rows.",
                 ))
+            self.req_custody[rid].pop("profile_error", None)
             self.req_custody[rid].update(profile_pending=False, profile_archived=True)
             self._save_state()
 
@@ -2160,6 +2164,8 @@ class NSparkLabManager:
                 with self._lock:
                     if self.req_custody[rid].get("profile_error") != type(exc).__name__:
                         self.req_custody[rid]["profile_error"] = type(exc).__name__
+                        if isinstance(exc, (KeyError, ValueError, TypeError)):
+                            self.req_custody[rid]["profile_pending"] = False
                         self._save_state()
 
     def _work_forwarded_reports(self):
@@ -2775,6 +2781,10 @@ class NSparkLabManager:
                 for candidate, rid in requests.items():
                     if not isinstance(rid, str) or (self.deliveries.get(rid) or {}).get("candidate_id") != candidate:
                         raise ValueError("Invalid profile delivery")
+                binding = hashlib.sha256(canonical(requests).encode()).hexdigest()
+                if self.profile_bindings.get(key, binding) != binding:
+                    raise ValueError("Wave already bound to other deliveries")
+                self.profile_bindings[key] = binding
                 self.profile_waves[key] = body
                 self._save_state()
             result = dispatch(self, wave, requests)
@@ -3333,6 +3343,8 @@ def make_handler(manager: NSparkLabManager):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length > 0 else b""
                 pkg = json.loads(raw.decode("utf-8"))
+                if "factory.kernel-profile" in ((pkg.get("lab_task") or {}).get("extensions") or {}):
+                    raise ValueError("Use /v1/kernel-profiles with sealed parent evidence")
                 pkg_sha = hashlib.sha256(canonical(pkg).encode("utf-8")).hexdigest()
                 with manager._lock:
                     tid = manager.req_to_target.get(request_id)

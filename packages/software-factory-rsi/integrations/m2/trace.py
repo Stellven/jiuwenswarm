@@ -830,7 +830,9 @@ class Trace:
                                      top_kernels=doc['tier3a']['top_kernels'][:5],
                                      launch_overhead_ms=doc['tier3a'].get('launch_overhead_ms'),
                                      counters=counters['status'], measured_ai_ratio=ratio,
-                                     achieved_bw_gb_s=counters.get('achieved_bw_gb_s') if measured else None))
+                                     achieved_bw_gb_s=counters.get('achieved_bw_gb_s'),
+                                     dram_bytes_read_per_tok=counters.get('dram_bytes_read_per_tok'),
+                                     dram_bytes_write_per_tok=counters.get('dram_bytes_write_per_tok')))
         return profiles
 
     def read(self):

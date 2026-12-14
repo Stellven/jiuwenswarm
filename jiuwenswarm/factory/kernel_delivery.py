@@ -62,7 +62,7 @@ def _workload(contract, pin):
 
 def _candidate(manager, row, rid, rec):
     receipt = rec.get('runtime_receipt') or {}
-    if not receipt.get('valid') or receipt.get('verdict') != 'pass' or receipt.get('outcome') != 'completed':
+    if receipt.get('valid') is not True or receipt.get('verdict') != 'pass' or receipt.get('outcome') != 'completed':
         return None
     agent_id = rec['agent_request_id']
     mb = manager._mailbox(rec['target_id'], 'factory')
@@ -72,11 +72,14 @@ def _candidate(manager, row, rid, rec):
     ext = task['extensions']
     pins = ext[PIN]
     candidate = row['combo_id']
-    if (origin.get('v2_request_id') != rid or origin.get('v2_package_id') != rec['package_id']
+    retained = row.get('compiled_receipt') or {}
+    if (any(retained.get(key, rec.get(key)) != rec.get(key)
+            for key in ('task_id', 'candidate_id', 'request_id', 'package_id', 'engine_id'))
+            or origin.get('v2_request_id') != rid or origin.get('v2_package_id') != rec['package_id']
             or candidate != origin.get('candidate_id') or candidate != rec.get('candidate_id')
             or rec.get('target_profile') != 'bluezone-sm89' or rec.get('role') == 'baseline'
             or kp.EXTENSION in ext or pins['engine_id'] != rec['engine_id']
-            or (row.get('compiled_receipt') or {}).get('engine_id', rec['engine_id']) != rec['engine_id']):
+            or origin['task_id'] != rec['task_id'] or receipt.get('agent_request_id', agent_id) != agent_id):
         raise ValueError('unbound profile parent')
     message = delivery_report_message(agent_id, parent, mb.thread(agent_id))
     body = message['body']
@@ -190,6 +193,11 @@ def report_fields(spec, doc):
 def validate_attachment(package, body, read_file):
     spec, _ = validate_child(package)
     doc = kp.read(read_file(kp.FILE, kp.MAX_BYTES), spec['context'])
+    a = doc['tier3a']
+    expected = spec.get('expected')
+    if expected and a['status'] == 'completed' and (
+            len(expected) != a['decode_steps'] + 1 or kp.digest(expected) != a.get('token_sha256')):
+        raise ValueError('diagnostic differs from scored token prefix')
     if doc['requested_tier'] != spec['tier'] or any(body[k] != v for k, v in report_fields(spec, doc).items()):
         raise ValueError('diagnostic report differs from attached evidence')
     return doc

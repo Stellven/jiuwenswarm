@@ -438,6 +438,14 @@ class LabManager:
             route = 'mailbox' if remote or manager_url() else 'queue'
         self.route = route
 
+    def profile_wave(self, wave_handoff, requests):
+        """Schedule or poll post-score diagnostics via the trusted multi-target Manager."""
+        from .kernel_delivery import verify_wave
+        verify_wave(wave_handoff)
+        if not hasattr(self.mailbox, 'profile_wave'):
+            raise ValueError('Post-score diagnostics require a remote Lab Manager')
+        return self.mailbox.profile_wave(wave_handoff, requests)
+
     def _advance(self, request_id, package):
         """With the queue route, let the factory lab queue take one step on this request."""
         if self.route != 'queue':

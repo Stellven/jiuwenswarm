@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 MAX_EVENTS = 500_000
+MARKER = 'factory_decode_step'
 
 
 def anchor():
@@ -64,6 +65,33 @@ def analyze(path, first, last, steps, *, deadline=None):
                               realtime_ns=first[0], monotonic_ns=first[1],
                               clock_drift_ns=abs(last[0] - first[0] - (hi - lo)))
         return data
+
+
+def _counter_range(db, lo, hi, pid, device, steps, count):
+    """NVTX push/pop is per host thread. Select a complete, interior step following warm-up."""
+    from .kernel_profile import digest
+    try:
+        markers = list(_bounded(db.execute("""
+            SELECT n.start,n.end FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId=s.id
+            WHERE n.eventType=59 AND coalesce(n.text,s.value)=? AND (n.globalTid >> 24)=(? >> 24)
+            ORDER BY n.start""", (MARKER, pid))))
+    except sqlite3.OperationalError:
+        return None
+    if (not markers or any(not end or end <= start for start, end in markers)
+            or any(a[1] > b[0] for a, b in zip(markers, markers[1:]))):
+        return None
+    inside = [(i, start, end) for i, (start, end) in enumerate(markers, 1) if lo <= start < end <= hi]
+    if len(inside) != steps or inside[0][0] < 2:
+        return None
+    ordinal, start, end = inside[len(inside) // 2]
+    events = list(_bounded(db.execute("""
+        SELECT k.start,k.end,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName=s.id
+        WHERE k.globalPid=? AND k.deviceId=? AND k.start<? AND k.end>?""", (pid, device, end, start))))
+    if (not events or len(events) * steps != count or len(events) > 20000
+            or any(a < start or b > end for a, b, _ in events)):
+        return None
+    return dict(marker=MARKER, ordinal=ordinal, kernels=len(events), start_ns=start, end_ns=end,
+                symbols_sha256=digest(sorted(name for _, _, name in events)))
 
 
 def _analyze(db, lo, hi, steps):
@@ -126,7 +154,9 @@ def _analyze(db, lo, hi, steps):
     # Intersection of launch API time with gaps in measured GPU activity.
     # The remaining gaps are not evidence of launch overhead.
     overlap = _span(gpu + launches) - _span(gpu) if launches else None
+    scope = (_counter_range(db, lo, hi, pid, device, steps, len(intervals)) if 'NVTX_EVENTS' in tables else None)
     return dict(status='completed', source='nsys', granularity='kernel', decode_steps=steps,
+                counter_range=scope,
                 decode_wall_ms_per_tok=duration / per_ms, gpu_busy_ms_per_tok=_span(gpu) / per_ms,
                 kernel_busy_ms_per_tok=_span(intervals) / per_ms, copy_ms_per_tok=_span(transfers) / per_ms,
                 gpu_gap_ms_per_tok=(duration - _span(gpu)) / per_ms,

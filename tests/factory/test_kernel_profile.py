@@ -109,7 +109,9 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     samples = [dict(gpu=g, decode_tok_s=42, parity=True, vram_peak_mib=14000, ttft_p95_ms=10, itl_p95_ms=3)
                for g in gpus]
     winner = dict(id=name, stage1_ok=True, parity=True, decode_tok_s=42, gpu_results=dict(tier1=samples, tier2=samples))
-    board = dict(campaign_id=prior.name, results=[dict(winner, parity=False, decode_tok_s=90), winner])
+    stock = dict(winner, id='stock-q2-k', role='baseline', decode_tok_s=50)
+    board = dict(campaign_id=prior.name, results=[dict(winner, id='failed', parity=False, decode_tok_s=90),
+                                                 stock, winner])
     ex.write_json(prior / 'wave-handoff.json', handoff)
     ex.write_json(prior / (prior.name+'-leaderboard.json'), board)
     ex.write_json(lab / 'inputs.json', dict(gpu_ids=list(gpus), sha256={'model': 'a'*64}))
@@ -131,7 +133,11 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     refs = gui.finalists(*args)
     assert gui.finalists(*args) == refs and calls == ['profile']
     ex.write_json(prior / 'wave-result.json', dict(wave_id=prior.name, status='completed',
-                                                   winner=dict(id=name, kernel_profile=refs[name])))
+                                                   winner=dict(id=name, kernel_profile=refs[name]), kernel_profiles=refs))
+    from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
+    wave, = FactoryLoopAdapter(extra_store_dirs=[tmp_path])._scan_cdr_waves()['waves']
+    assert wave['best_candidate_id'] == name and wave['best_decode_tok_s'] == 42
+    assert [c['id'] for c in wave['candidates'] if c.get('kernel_profile')] == [name]
     parent = dict(wave_id=prior.name, id=name, kernel_profile=refs[name])
     observation = gui.feedback(second, parent)
     assert observation['values']['top_kernels'][0]['name'] == 'op<int>'
@@ -151,3 +157,111 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     assert gui.feedback(second, parent) is None
     assert gui.finalists(*args)[name]['status'] == 'failed'
     assert calls == ['profile'] and ex._winner(handoff, board) == winner
+
+
+def test_nvtx_complete_interior_step_only(database):
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE NVTX_EVENTS(start,end,text,textId,globalTid,eventType);
+            INSERT INTO NVTX_EVENTS VALUES (10,80,'factory_decode_step',NULL,1,59),
+                (101,135,'factory_decode_step',NULL,1,59),(138,194,'factory_decode_step',NULL,1,59);
+            UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=110,end=130 WHERE demangledName=1;
+            UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=141,end=190 WHERE demangledName=2;
+        """)
+    db.close()
+    state = trace.analyze(database, (1000100, 0), (1000200, 100), 2)
+    assert state['counter_range'] == dict(marker=trace.MARKER, ordinal=3, kernels=1, start_ns=138, end_ns=194,
+                                          symbols_sha256=kp.digest(['op<float>']))
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE NVTX_EVENTS SET end=180 WHERE start=138")
+    db.close()
+    assert trace.analyze(database, (1000100, 0), (1000200, 100), 2)['counter_range'] is None
+
+
+def csv_text(metrics, samples):
+    import csv
+    import io
+    out = io.StringIO()
+    file = csv.writer(out)
+    file.writerow(['ID', 'Process ID', 'Kernel Name', 'Device', *metrics])
+    units = ['byte', 'byte', 'nsecond'] if len(metrics) == 3 else ['inst'] * len(metrics)
+    file.writerow(['', '', '', '', *units])
+    for i, (name, values) in enumerate(samples):
+        file.writerow([i, '234', name, '0', *values])
+    return out.getvalue()
+
+
+@pytest.fixture
+def marked(report, monkeypatch):
+    from jiuwenswarm.factory import kernel_counters as kc
+    monkeypatch.setattr(kp, 'tool', lambda _: '/operator/bin/ncu')
+    monkeypatch.setattr(kc, 'access', lambda: 'unverified')
+    monkeypatch.setenv('FACTORY_LAB_FP32_PEAK_TFLOPS', '40')
+    report['tier3a']['counter_range'] = dict(marker=trace.MARKER, ordinal=9, kernels=2,
+                                            symbols_sha256=kp.digest(['op<float>', 'op<int>']))
+    report['tier3a']['token_sha256'] = 'a'*64
+    report['requested_tier'] = 'tier3b'
+    return report
+
+
+def test_counter_replay_physics(marked, monkeypatch, tmp_path):
+    from jiuwenswarm.factory import kernel_counters as kc
+    from jiuwenswarm.factory.ccs.roofline_kernel_profiler.run import _profile_decode
+
+    def collect(tool, job, env, ordinal, mode, metrics, deadline):
+        assert ordinal == 9
+        if mode == 'app-range':
+            assert metrics == kc.TRAFFIC
+            return csv_text(metrics, [('range', ['3,000', 1000, 20])]), 1
+        assert mode == 'kernel' and metrics == kc.OPS
+        return csv_text(metrics, [(name, [100, 200, 300] + [0]*7) for name in ['op<int>', 'op<float>']]), 3
+
+    monkeypatch.setattr(kc, '_capture', collect)
+    counters = marked['tier3b'] = kc.collect(marked['tier3a'], [], {}, 'endpoint', {}, tmp_path, 30)
+    assert counters['status'] == 'completed'
+    assert counters['achieved_bw_gb_s'] == 200 and counters['flops_per_tok'] == 1800
+    assert counters['arithmetic_intensity_ratio'] == pytest.approx(.45 / (40000 / 736))
+    jsonschema.validate(marked, json.loads((Path(kp.__file__).parent / 'schemas/kernel-profile-1.schema.json').read_text()))
+    profile = _profile_decode(dict(target_profile='bluezone-sm89', measured_tok_s=52, active_bytes_gb=3,
+                                   kernel_profile=marked, profile_context=marked['context']))['profile']
+    assert profile['calibration'] == 'measured' and profile['achieved_bw_gb_s'] == 200
+    for field in ('observed_kernels', 'achieved_bw_gb_s', 'arithmetic_intensity_ratio', 'flops_per_tok'):
+        with pytest.raises(ValueError):
+            kp.validate(dict(marked, tier3b=dict(counters, **{field: 42})))
+
+
+@pytest.mark.parametrize('failure', ['permission', 'timeout', 'no_scope', 'no_tool', 'restricted',
+                                     'mixed', 'missing_peak', 'wrong_name', 'wrong_units', 'partial', 'duplicate'])
+def test_no_false_calibration(marked, monkeypatch, tmp_path, failure):
+    from jiuwenswarm.factory import kernel_counters as kc
+
+    def collect(tool, job, env, ordinal, mode, metrics, deadline):
+        if failure == 'permission':
+            return '==ERROR== ERR_NVGPUCTRPERM', 1
+        if failure == 'timeout':
+            raise subprocess.TimeoutExpired('ncu', 1)
+        if mode == 'app-range':
+            data = csv_text(metrics, [('range', [400, 100, 5])] * (2 if failure == 'duplicate' else 1))
+            return data.replace('nsecond', 'msecond') if failure == 'wrong_units' else data, 1
+        names = ['op<int>', 'unrelated' if failure == 'wrong_name' else 'op<float>']
+        if failure == 'partial':
+            names.pop()
+        return csv_text(metrics, [(name, [100]*3 + [0]*6 + [int(failure == 'mixed')]) for name in names]), 1
+
+    monkeypatch.setattr(kc, '_capture', collect)
+    if failure == 'no_tool':
+        monkeypatch.setattr(kp, 'tool', lambda _: None)
+    if failure == 'no_scope':
+        marked['tier3a']['counter_range'] = None
+    if failure == 'restricted':
+        monkeypatch.setattr(kc, 'access', lambda: 'admin_only')
+    if failure == 'missing_peak':
+        monkeypatch.delenv('FACTORY_LAB_FP32_PEAK_TFLOPS')
+    b = marked['tier3b'] = kc.collect(marked['tier3a'], [], {}, 'endpoint', {}, tmp_path, 30)
+    marked['status'] = 'partial'
+    assert b['status'] != 'completed' and kp.summary(marked)['measured_ai_ratio'] is None
+    assert kp.outcome(marked['tier3a'], b, 'auto') == 'completed'
+    if failure in ('mixed', 'missing_peak', 'wrong_name', 'partial'):
+        assert b['status'] == 'partial' and b['achieved_bw_gb_s'] == 100
+    if failure in ('permission', 'restricted'):
+        assert b['reason'] == 'counter_permission_denied'

@@ -29,6 +29,8 @@ def isolated(binary, model, cuda, raw):
     job = json.loads(raw)
     for key, path in job['tools'].items():
         os.environ[f'FACTORY_LAB_{key.upper()}_BIN'] = path
+    if job.get('peak'):
+        os.environ['FACTORY_LAB_FP32_PEAK_TFLOPS'] = job['peak']
     context = job['context']
     if kp.file_digest(model) != context['model_sha256']:
         raise ValueError('diagnostic model changed')
@@ -84,7 +86,7 @@ def _identity(directory, candidate, gpu):
                    launch_sha256=kp.digest(command), workload_sha256=kp.workload_digest(payload),
                    parent_sha256=kp.digest([handoff, board, pins, samples]))
     kp.validate_context(context)
-    return dict(context=context, tokens=tokens,
+    return dict(context=context, tokens=tokens, winner=ranked[0]['id'] == candidate,
                 tier=options['profile_tier'] if ranked[0]['id'] == candidate else 'tier3a')
 
 
@@ -124,6 +126,7 @@ def capture(directory, inputs, gpus, candidate):
         data = _read(directory, 'lab', name, kp.FILE, limit=kp.MAX_BYTES)
     else:
         job['tools'], mounts = _tools(job['tier'])
+        job['peak'] = os.environ.get('FACTORY_LAB_FP32_PEAK_TFLOPS')
         with gpu_locks([gpu]):
             doc = lab_python(
                 'jiuwenswarm.factory.gui_wave_lab',
@@ -151,6 +154,8 @@ def finalists(directory, inputs, gpus, contenders, ranked, options):
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, IndexError, StopIteration,
                 subprocess.SubprocessError) as exc:
             ref = dict(candidate_id=name, status='failed', reason=type(exc).__name__)
+        if options['strict'] and ref['status'] != 'completed':
+            ref['outcome'] = 'failed'
         refs[name] = ref
     return refs
 
@@ -179,6 +184,8 @@ def feedback(directory, parent):
         result = json.loads(_read(prior, 'wave-result.json'))
         if (result['wave_id'] != wave or result['status'] != 'completed' or result['winner']['id'] != parent['id']
                 or result['winner']['kernel_profile'] != ref):
+            return None
+        if not _identity(prior, parent['id'], ref['gpu_uuid'])['winner']:
             return None
         data = evidence(prior, parent['id'], ref)
         if data and data['top_kernels']:

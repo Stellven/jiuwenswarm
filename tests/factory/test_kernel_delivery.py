@@ -3,7 +3,8 @@ import copy
 import hashlib
 import json
 import threading
-from types import SimpleNamespace
+from pathlib import Path
+import runpy
 
 import pytest
 
@@ -12,7 +13,8 @@ from deploy.lab_agent.lab_loop_manager import NSparkLabManager
 from jiuwenswarm.factory import kernel_delivery as kd, kernel_profile as kp, lab_packaging, release
 from jiuwenswarm.factory.ccs.roofline_kernel_profiler.run import _profile_decode
 from jiuwenswarm.factory.lab_agent import LabAgent
-from jiuwenswarm.factory.lab_mailbox import Mailbox, request_id_for
+from jiuwenswarm.factory.lab_mailbox import Mailbox, canonical, request_id_for
+from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, export_sealed_wave_bundle, plan_dimensional_wave
 
 GPU = 'GPU-8541770f-4028-4dfb-ae75-2bfa8452646f'
@@ -74,7 +76,7 @@ def package(rec, name):
     pkg = lab_packaging.build_v2_execution_package(
         rec=rec, release_doc=rec['release']['document'], release_digest=rec['release']['digest'],
         container_entrypoint='/opt/llama-server', image_digest='sha256:' + 'b' * 64)
-    rec['agent_request_id'] = request_id_for('wave', pkg['package_id'], name)
+    rec['agent_request_id'] = request_id_for(rec['request_id'], rec['release']['digest'], 'agent-exec')
     return pkg
 
 
@@ -97,11 +99,19 @@ def publish(mb, rid, pkg, report, files):
 
 
 def manager(mb, records):
-    return SimpleNamespace(_lock=threading.RLock(), profile_waves={}, _save_state=lambda: None,
-                           _mailbox=lambda *_: mb, deliveries=records,
-                           _v2_execution_blobs=NSparkLabManager._v2_execution_blobs,
-                           _bind_request_custody=lambda *a, **kw: None,
-                           track_profile=lambda *_: None, archive_profile=lambda *_: None)
+    # Exercise actual custody, durable state, observation and reconciliation code with local transport.
+    mgr = NSparkLabManager.__new__(NSparkLabManager)
+    mgr._lock = threading.RLock()
+    mgr._mailbox = lambda *_: mb
+    mgr.deliveries = records
+    mgr.factory_home = mb.root / 'factory'
+    mgr.state_file = mb.root / 'state.json'
+    for name in ('runs', 'req_custody', 'req_to_target', 'profile_waves', 'profile_bindings',
+                 'delivery_views', 'retries', 'retry_intents'):
+        setattr(mgr, name, {})
+    with Store(mgr.factory_home) as store:
+        store.create_task(dict(task_id='wave', objective='Diagnostic integration', contract_id='contract'))
+    return mgr
 
 
 @pytest.mark.parametrize('finalists', [1, 3])
@@ -132,6 +142,14 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
                 dict(token_ids=list(range(33)))]))))))))
         sha = publish(mb, rec['agent_request_id'], pkg, report, {'summary.json': summary})
         rec['runtime_receipt'] = dict(valid=True, verdict='pass', outcome='completed', report_sha256=sha)
+        parent = rec['agent_request_id']
+        with Store(mgr.factory_home) as store:
+            for aid, value in [(parent + ':report.json', mb.latest(parent, 'report')),
+                               ('lab-package:' + pkg['package_id'], pkg)]:
+                store.put_artifact('wave', aid, (canonical(value) + '\n').encode(), 'application/json', None)
+            store.append_observation('wave', dict(obs_id=parent + ':report', kind='lab_report',
+                source_artifacts=[parent + ':report.json'], values=dict(request_id=parent,
+                package_id=pkg['package_id'], valid=True, verdict='pass')))
     request = dict(wave_handoff=plan, requests={n: 'delivery-' + n for n in candidates})
     with pytest.raises(ValueError):
         NSparkLabManager.profile_wave(mgr, dict(request, rank=[]))
@@ -139,6 +157,9 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
     receipt = last.pop('runtime_receipt')
     assert NSparkLabManager.profile_wave(mgr, request)['state'] == 'waiting'
     assert len(mb.requests()) == 4
+    mgr.profile_waves.clear()
+    mgr._load_state()
+    assert mgr.profile_waves[plan['sha256']] == request
     last['runtime_receipt'] = receipt
     original = copy.deepcopy(records)
     result = NSparkLabManager.profile_wave(mgr, request)
@@ -162,6 +183,17 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
     evidence = tmp_path / kp.FILE
     evidence.write_text(json.dumps(doc))
     publish(mb, rid, child, report, {kp.FILE: evidence})
+    mgr._collect_profiles()
+    mgr._collect_profiles()
+    assert mgr.req_custody[rid]['profile_archived']
+    with Store(mgr.factory_home) as store:
+        trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                   'packages/software-factory-rsi/integrations/m2/trace.py'))['Trace']
+        reports = {row['obs_id']: row for row in store._db.execute(
+            "SELECT * FROM observations WHERE task_id='wave' AND kind='lab_report'")}
+        profiles = trace(store._db, mgr.factory_home, 'wave', True).kernel_profiles(reports)
+        assert len(profiles) == 1 and len(reports) == 3
+        assert store.artifact_bytes('wave', rid + ':' + kp.FILE) == evidence.read_bytes()
     status = NSparkLabManager.profile_wave(mgr, request)['diagnostics'][0]
     assert status['summary']['status'] == 'unavailable'
     assert records == original
