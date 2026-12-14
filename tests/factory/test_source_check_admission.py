@@ -321,6 +321,7 @@ def test_explicit_commit_checks_assigned_worktree(source_check, monkeypatch, cas
         assert not (reviewer.packets if signoff else reviewer.prompts)
         return
     check = next(row for row in result.get('measurements', [result]) if row.get('verifier'))
+    check = dict(store.read(task_id, check['obs_id'])['values'], obs_id=check['obs_id'])
     request_file = store.home / 'node-checks' / check['key'][:32] / 'request.json'
     original = request_file.read_bytes()
     packet = json.loads(original)
