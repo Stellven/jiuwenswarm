@@ -422,14 +422,25 @@ async def execute_wave(spec, directory):
     from . import gui_kernel_profile, kernel_profile
     profiling = kernel_profile.policy(spec.get('profiling', {}))
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
+    if parent:
+        source_basis = (
+            'Base candidate source changes on the certified winner pinned in grounding provenance. '
+            'Keep stock as the greedy-token parity reference.'
+        )
+    else:
+        source_basis = (
+            'Start from the pinned stock engine. This wave has no certified parent winner. '
+            'Use stock for candidate lineage and as the greedy-token parity reference.'
+        )
     profile_context = json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     objective = (
         f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep Q2_K and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
+        f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
         f"Inspect CUDA timings per token: {profile_context}. "
         f"Use these installed methodology capsules as relevant: {', '.join(CAPSULES)}. "
-        f"Requested C/D/R dimensions: {shape}. Prior winner evidence: {json.dumps(parent)}."
+        f"Requested C/D/R dimensions: {shape}."
     )
     if feedback:
         objective += (' Use gui-kernel-profile to target the previous winner’s five most expensive GPU kernels. '
@@ -449,6 +460,8 @@ async def execute_wave(spec, directory):
             grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
             docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
             delivery_mode='source_only', delivery_count=delivery_count,
+            parent_run=parent.get('wave_id'), parent_commit=parent.get('commit'),
+            parent_tree=parent.get('head_tree'),
         )
         _phase_succeeded(status, 'Intent Compiler')
         contract_path = intent_dir / 'contract.yaml'

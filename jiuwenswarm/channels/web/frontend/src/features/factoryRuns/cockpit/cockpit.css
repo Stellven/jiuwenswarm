@@ -61,14 +61,14 @@
 
 /* ==================== TIER-1 TOP COMMAND BAR (54px) ==================== */
 .ck-topbar {
-  height: 54px;
+  min-height: 54px;
   flex-shrink: 0;
   background: linear-gradient(90deg, #070d1c 0%, #0f172a 60%, #111c36 100%);
   color: #e2e8f0;
-  padding: 0 14px;
-  display: flex;
+  padding: 6px 14px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.18);
   z-index: 30;
@@ -122,7 +122,15 @@
   display: flex;
   gap: 3px;
   align-items: center;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ck-overview-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .ck-nav-btn {
@@ -195,6 +203,17 @@
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .ck-topbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ck-topbar-right,
+  .ck-overview-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .ck-trace-wrap {
@@ -790,6 +809,19 @@
 .ck-kpi-card.is-clickable:hover {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
   border-color: #93c5fd;
+}
+
+.ck-scorecard-focus {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .ck-kpi-top {
@@ -1611,3 +1643,72 @@
 
 
 
+
+.ck-kernel-profile {
+  padding: 14px 16px;
+}
+
+.ck-kernel-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+  gap: 18px;
+  margin-top: 12px;
+}
+
+.ck-kernel-bandwidth {
+  font-size: 23px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.ck-kernel-meta {
+  margin-top: 4px;
+  color: #475569;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ck-kernel-heading {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.ck-kernel-ops,
+.ck-kernel-targets {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 10.5px;
+}
+
+.ck-kernel-ops li {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) 1.4fr 5ch;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+.ck-kernel-ops strong {
+  text-align: right;
+}
+
+.ck-kernel-bar {
+  height: 6px;
+  border-radius: 6px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.ck-kernel-bar > span {
+  display: block;
+  height: 100%;
+  background: #2563eb;
+}
+
+.ck-kernel-targets {
+  overflow-wrap: anywhere;
+}

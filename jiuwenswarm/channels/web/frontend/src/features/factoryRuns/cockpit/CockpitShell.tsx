@@ -30,6 +30,7 @@ import {
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
+  type HardwareProfileId,
   type LabSubTab,
   type RsiSubTab,
 } from './cockpitModel';
@@ -45,6 +46,8 @@ interface CockpitShellProps {
 
 const VALID_BENCH_SUBS = new Set([
   'all',
+  'q4_k_m',
+  'q2_k',
   'iq2_xs',
   'mxfp4',
   'smoke',
@@ -68,6 +71,7 @@ export function CockpitShell({
 }: CockpitShellProps) {
   const { snapshot, loading, error, paused, togglePaused, pollIntervalMs, refresh } = useCockpitSnapshot();
 
+  const [benchmarkProfile, setBenchmarkProfile] = useState<HardwareProfileId | null>(null);
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
   const trackB = useTrackBRuns(tab === 'track_b' || tab === 'benchmark' || tab === 'overview');
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
@@ -287,6 +291,17 @@ export function CockpitShell({
 
   const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
   const resolvedHw = useMemo(() => resolveActiveHardwareProfile(snapshot), [snapshot]);
+  const benchmarkHw = useMemo(
+    () => resolveActiveHardwareProfile(snapshot, benchmarkProfile),
+    [snapshot, benchmarkProfile],
+  );
+  const benchmarkStrata = benchmarkHw.profile.id === 'bluezone-sm89'
+    ? ([['q4_k_m', 'Q4_K_M'], ['q2_k', 'Q2_K'], ['smoke', 'Smoke / Ref']] as const)
+    : (['iq2_xs', 'mxfp4', 'smoke'] as const).map((key) => [key, ROOFLINE_STRATUM_META[key].label] as const);
+  const activeBenchmarkFocus = (
+    ['q4_k_m', 'q2_k', 'iq2_xs', 'mxfp4'].includes(benchSub) &&
+    !benchmarkStrata.some(([key]) => key === benchSub)
+  ) ? 'all' : benchSub;
   const peakSm89Decode = useMemo(() => {
     const waves = snapshot?.cdr_waves?.waves ?? [];
     const sm89 = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
@@ -397,13 +412,14 @@ export function CockpitShell({
             <input
               type="search"
               className="ck-trace-input"
+              aria-label="Search by trace ID or SHA-256"
               placeholder="Trace ID / SHA-256"
               value={traceQuery}
               onChange={(e) => setTraceQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleTraceSubmit();
               }}
-              data-testid="cockpit-trace-search"
+              data-testid="factory-runs-cockpit-trace-search"
             />
           </div>
 
@@ -514,23 +530,33 @@ export function CockpitShell({
                       }}
                     >
                       {item.generation_label}
-                      {item.measured && item.composite_pct !== null ? ` (${item.composite_pct.toFixed(1)}%)` : ''}
+                      {item.measured && item.composite_pct !== null ? ` (RSI ${item.composite_pct.toFixed(1)}%)` : ''}
                     </button>
                   );
                 })
               )}
             </div>
-            <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
-                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
-                : '● '}
-              {activeStepObj.title}
-              {activeStep === 5 &&
-              selectedLineage?.rsi_handoffs?.[0] &&
-              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
-                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
-                : ''}
-            </span>
+            <div className="ck-overview-actions">
+              <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
+                {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                  ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                  : '● '}
+                {activeStepObj.title}
+                {activeStep === 5 &&
+                selectedLineage?.rsi_handoffs?.[0] &&
+                typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                  ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                onClick={() => navigate('factory', 'intent')}
+                data-testid="factory-runs-open-run-launcher"
+              >
+                Start a run
+              </button>
+            </div>
           </>
         )}
 
@@ -540,27 +566,29 @@ export function CockpitShell({
               <span className="ck-sub-label">Grouping Stratum:</span>
               <button
                 type="button"
-                className={`ck-sub-btn ${benchSub === 'all' ? 'on-bench' : ''}`}
+                className={`ck-sub-btn ${activeBenchmarkFocus === 'all' ? 'on-bench' : ''}`}
                 onClick={() => {
                   setBenchSub('all');
                   navigate('benchmark', 'all');
                 }}
-                data-testid="bench-sub-all"
+                data-testid="factory-runs-stratum-all"
+                aria-pressed={activeBenchmarkFocus === 'all'}
               >
                 All Strata
               </button>
-              {(['iq2_xs', 'mxfp4', 'smoke'] as const).map((stratumKey) => (
+              {benchmarkStrata.map(([stratumKey, label]) => (
                 <button
                   key={stratumKey}
                   type="button"
-                  className={`ck-sub-btn ${benchSub === stratumKey ? 'on-bench' : ''}`}
+                  className={`ck-sub-btn ${activeBenchmarkFocus === stratumKey ? 'on-bench' : ''}`}
                   onClick={() => {
                     setBenchSub(stratumKey);
                     navigate('benchmark', stratumKey);
                   }}
-                  data-testid={`bench-sub-${stratumKey}`}
+                  data-testid={`factory-runs-stratum-${stratumKey}`}
+                  aria-pressed={activeBenchmarkFocus === stratumKey}
                 >
-                  {ROOFLINE_STRATUM_META[stratumKey].label}
+                  {label}
                 </button>
               ))}
               <button
@@ -570,7 +598,8 @@ export function CockpitShell({
                   setBenchSub('repo_factory');
                   navigate('benchmark', 'repo_factory');
                 }}
-                data-testid="bench-sub-repo_factory"
+                data-testid="factory-runs-stratum-repo-factory"
+                aria-pressed={activeBenchmarkFocus === 'repo_factory'}
               >
                 Track B x86 ({repoBench.latest ? `${repoBench.latest.decodeTokS.toFixed(1)} tok/s` : 'N/A'})
               </button>
@@ -867,7 +896,9 @@ export function CockpitShell({
                 {tab === 'benchmark' && (
                   <LiveBenchmarkingPage
                     snapshot={snapshot}
-                    focusDim={benchSub}
+                    focusDim={activeBenchmarkFocus}
+                    resolvedHw={benchmarkHw}
+                    onChangeProfile={setBenchmarkProfile}
                     selectedCycleIndex={activeSeriesIndex >= 0 ? activeSeriesIndex : null}
                     trackBRuns={trackB.runs}
                     trackBOnline={trackB.online}

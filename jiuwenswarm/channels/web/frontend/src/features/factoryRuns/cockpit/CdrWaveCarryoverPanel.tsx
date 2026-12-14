@@ -372,7 +372,7 @@ export function CdrWaveCarryoverPanel({
                     c.vram_peak_mib > activeProfile.memoryCapValue;
                   return (
                     <tr
-                      key={c.id}
+                      key={JSON.stringify([c.source, c.id, c.gpu])}
                       className={c.is_pareto ? 'winner-row' : !c.eligible ? 'blocked-row' : ''}
                     >
                       <td>

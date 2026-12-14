@@ -10,6 +10,7 @@ import {
 interface HillClimbTrajectoryPanelProps {
   waves: CdrWaveSummary[];
   activeProfile: HardwareModelProfileSpec;
+  continuousRunLabel: string;
   onStartContinuousRun?: () => void;
 }
 
@@ -30,6 +31,7 @@ export function HillClimbTrajectoryPanel({
   waves,
   activeProfile,
   onStartContinuousRun,
+  continuousRunLabel,
 }: HillClimbTrajectoryPanelProps) {
   const [xAxisMode, setXAxisMode] = useState<XAxisMode>('iteration');
   const [selectedWaveId, setSelectedWaveId] = useState<string | null>(null);
@@ -130,7 +132,26 @@ export function HillClimbTrajectoryPanel({
     }));
 
   const decLinePts = measuredWithCoords.filter((x) => x.cyDec !== null);
-  const vramLinePts = measuredWithCoords.filter((x) => x.cyVram !== null);
+  const vramPath = measuredWithCoords.map((point, index) => {
+    if (point.cyVram === null) return '';
+    return `${index > 0 && measuredWithCoords[index - 1].cyVram !== null ? 'L' : 'M'} ${point.cx} ${point.cyVram}`;
+  }).join(' ');
+
+  const tickIndices = new Set<number>();
+  const tickPositions: number[] = [];
+  const tickPriority = [
+    decLinePts.length - 1,
+    0,
+    decLinePts.findIndex(({ pt }) => pt.waveId === selectedPoint?.waveId),
+    ...decLinePts.map((_, index) => index).filter((index) => index % Math.ceil(decLinePts.length / 8) === 0),
+  ];
+  for (const index of tickPriority) {
+    const x = decLinePts[index]?.cx;
+    if (x !== undefined && tickPositions.every((otherX) => Math.abs(otherX - x) >= 75)) {
+      tickIndices.add(index);
+      tickPositions.push(x);
+    }
+  }
 
   // De-cluttered milestone label indices (min 96px spacing)
   const labelIndices = new Set<number>();
@@ -207,9 +228,9 @@ export function HillClimbTrajectoryPanel({
               className="ck-btn ck-btn-l1"
               style={{ fontSize: 10.5, padding: '4px 10px' }}
               onClick={onStartContinuousRun}
-              data-testid="hillclimb-open-continuous-run"
+              data-testid="factory-runs-hillclimb-continuous-run"
             >
-              Continuous Run (K=8) →
+              {continuousRunLabel}
             </button>
           )}
         </div>
@@ -297,9 +318,10 @@ export function HillClimbTrajectoryPanel({
         )}
 
         {/* Secondary Memory-Constraint Pareto Curve (dashed purple) */}
-        {vramLinePts.length >= 2 && (
+        {vramPath.includes('L') && (
           <path
-            d={`M ${vramLinePts.map((p) => `${p.cx} ${p.cyVram}`).join(' L ')}`}
+            d={vramPath}
+            data-testid="factory-runs-hillclimb-memory-envelope"
             fill="none"
             stroke="#7c3aed"
             strokeWidth="1.8"
@@ -314,8 +336,6 @@ export function HillClimbTrajectoryPanel({
           const isPeak = i === decLinePts.length - 1;
           const anchor = i === 0 ? 'start' : i === decLinePts.length - 1 ? 'end' : 'middle';
           const labelX = i === 0 ? Math.max(pLeft, item.cx - 4) : i === decLinePts.length - 1 ? Math.min(pRight, item.cx + 4) : item.cx;
-          const showXTick =
-            decLinePts.length <= 8 || i === 0 || i === decLinePts.length - 1 || i % Math.ceil(decLinePts.length / 8) === 0 || isSelected;
           return (
             <g
               key={item.pt.waveId}
@@ -353,7 +373,7 @@ export function HillClimbTrajectoryPanel({
                   {item.pt.deltaDecodeTokS !== null && item.pt.deltaDecodeTokS > 0 ? ` (+${item.pt.deltaDecodeTokS.toFixed(0)})` : ''}
                 </text>
               )}
-              {showXTick && (
+              {tickIndices.has(i) && (
                 <>
                   <text
                     x={item.cx}
@@ -463,7 +483,7 @@ export function HillClimbTrajectoryPanel({
                         )}
                       </div>
                     ) : (
-                      <span style={{ color: '#94a3b8' }}>—</span>
+                      <span style={{ color: '#64748b' }}>Unmeasured</span>
                     )}
                   </td>
                   <td>

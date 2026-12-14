@@ -40,3 +40,11 @@ locate anchors inside the host-bound checkout. Candidate bundles ship their
 pinned Git base. Each build gets a separate writable directory. The lab mounts
 only the assigned GPU device for a measurement, samples allocated VRAM on the
 host and records client TTFT and inter-token timings in the isolated runner.
+
+For GitHub #276, the standalone server marks the shared SPA HTML at
+request time. The frontend mounts the Factory view directly and uses the
+serving origin for API requests. Both prompt modes use the Cockpit worker,
+with one iteration for a single wave. V06 includes the built-bundle Chromium
+check in `tests/factory/test_cockpit_tailnet_server.py`. The managed Studio
+deployment guide records which configuration controls the native run catalog
+and how to submit via Planner.

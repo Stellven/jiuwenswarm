@@ -113,7 +113,6 @@ def test_campaign_client_validates_pin_before_handoff(monkeypatch, version):
 
 def test_handoff_rejects_uploaded_missing_and_stale_plans_before_allocating(tmp_path, monkeypatch):
     from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import FactorySchedulerService
-    from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
     scheduler = FactorySchedulerService(tmp_path / 'scheduler', planner_root=tmp_path / 'planner')
     monkeypatch.setattr(studio, 'settings', lambda: {'registry': 'configured'})
     monkeypatch.setattr(studio, 'active_version', lambda policy: 'a' * 64)
@@ -130,9 +129,28 @@ def test_handoff_rejects_uploaded_missing_and_stale_plans_before_allocating(tmp_
         scheduler.init_from_payload({'plan_id': plan_id})
     assert stale.value.status_code == 409
     assert list(scheduler.root.iterdir()) == []
-    with pytest.raises(HTTPException) as template:
-        FactoryHttpService().launch('prepared-template')
-    assert template.value.status_code == 409
+
+
+def test_managed_studio_disables_legacy_launch_even_with_configured_templates(tmp_path, monkeypatch):
+    from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
+
+    templates = tmp_path / 'templates'
+    templates.mkdir()
+    (templates / 'prepared-template.json').write_text('{}')
+    monkeypatch.setenv('FACTORY_LAUNCH_ENABLED', '1')
+    monkeypatch.setattr(studio, 'settings', lambda: None)
+    factory = FactoryHttpService(roots=[tmp_path], launch_root=templates,
+                                 launch_home_root=tmp_path / 'launches', historical_roots=[])
+    assert factory.listing()['launch_enabled'] is True
+    assert [template['id'] for template in factory.listing()['launch_templates']] == ['prepared-template']
+
+    monkeypatch.setattr(studio, 'settings', lambda: {'registry': 'configured'})
+    listing = factory.listing()
+    assert listing['launch_enabled'] is False
+    assert listing['launch_templates'] == []
+    with pytest.raises(HTTPException) as rejected:
+        factory.launch('prepared-template')
+    assert rejected.value.status_code == 409
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux managed Studio')

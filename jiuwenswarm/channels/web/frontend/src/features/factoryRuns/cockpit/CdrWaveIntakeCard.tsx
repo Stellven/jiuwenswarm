@@ -11,7 +11,7 @@ import {
   buildContinuousRunSchedule,
   type HardwareProfileId,
 } from './cockpitModel';
-import { getApiBase } from '../../../utils/env';
+import { getApiBase, isTailnetCockpit } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -73,6 +73,7 @@ export function CdrWaveIntakeCard({
     : undefined;
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [stopping, setStopping] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const [submitState, setSubmitState] = useState<{ tone: 'idle' | 'ok' | 'info' | 'err'; message: string }>({
     tone: 'idle',
@@ -85,15 +86,15 @@ export function CdrWaveIntakeCard({
     }
   }, [initialParentWinner]);
 
-  // Prefer live server campaign from snapshot.continuous_runs if present
   const activeCampaign: ContinuousRunCampaign | null = useMemo(() => {
     const serverCampaigns = continuousRuns?.campaigns ?? [];
-    if (continuousRuns?.active_campaign_id) {
-      const hit = serverCampaigns.find((c) => c.campaign_id === continuousRuns.active_campaign_id);
-      if (hit) return hit;
+    const serverActive = serverCampaigns.find((campaign) => campaign.campaign_id === continuousRuns?.active_campaign_id);
+    const serverLatest = serverActive ?? serverCampaigns[0];
+    // A submit or stop acknowledgement can arrive before the next telemetry snapshot.
+    if (localCampaign && (!serverLatest || localCampaign.updated_at > serverLatest.updated_at)) {
+      return localCampaign;
     }
-    if (serverCampaigns.length > 0) return serverCampaigns[0];
-    return localCampaign;
+    return serverLatest ?? null;
   }, [continuousRuns, localCampaign]);
 
   const parentOptions = useMemo(() => {
@@ -178,11 +179,19 @@ export function CdrWaveIntakeCard({
           : 'Copied declarative C×D×R intent.json to clipboard.',
       });
     } catch {
-      setSubmitState({ tone: 'info', message: 'Clipboard unavailable — copy the JSON block directly.' });
+      setSubmitState({ tone: 'info', message: 'Clipboard unavailable. Expand Run request JSON to copy it manually.' });
     }
   };
 
   const handleSubmitSingleWave = async () => {
+    if (isTailnetCockpit()) {
+      if (!shapeSummary || shapeSummary.total > 256) {
+        setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 256 deliveries.' });
+        return;
+      }
+      await startCockpitRun(1, shapeSummary.total, false);
+      return;
+    }
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
@@ -203,7 +212,7 @@ export function CdrWaveIntakeCard({
         setSubmitState({
           tone: 'info',
           message:
-            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy JSON" to launch via Studio or CLI.',
+            'This Cockpit is read-only. Use Copy run request to export your request for Studio or the CLI.',
         });
         return;
       }
@@ -220,33 +229,30 @@ export function CdrWaveIntakeCard({
     } catch (err) {
       setSubmitState({
         tone: 'info',
-        message: `Direct POST unavailable (${err instanceof Error ? err.message : String(err)}). Copy JSON below to dispatch.`,
+        message: `Direct POST unavailable (${err instanceof Error ? err.message : String(err)}). Use Copy run request to export your request.`,
       });
     }
   };
 
-  const handleStartContinuousRun = async () => {
+  const startCockpitRun = async (iterations: number, deliveries: number, carryOver: boolean) => {
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
     }
-    const clampedK = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
-    const clampedN = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
-    setIterationsK(clampedK);
-    setDeliveriesPerRun(clampedN);
+    setSubmitting(true);
     setSubmitState({
       tone: 'info',
-      message: `Launching Continuous Run (${clampedK} iterations × ${clampedN} deliveries, carry_over_best=${carryOverBest ? 'latest' : 'off'})...`,
+      message: `Submitting ${iterations} × ${deliveries} deliveries to Cockpit...`,
     });
     try {
       const res = await cockpitApi.startContinuousRun({
         prompt: prompt.trim(),
         target_profile: targetProfile,
-        iterations_k: clampedK,
-        deliveries_per_run: clampedN,
+        iterations_k: iterations,
+        deliveries_per_run: deliveries,
         ...profiling,
         dimension_shape: intentPayload.dimension_shape,
-        carry_over_best: carryOverBest,
+        carry_over_best: carryOver,
         initial_parent_winner: parentWinner || null,
       });
       if (res.ok && res.campaign) {
@@ -257,21 +263,37 @@ export function CdrWaveIntakeCard({
         });
         return;
       }
-      if (res.status === 403) {
+      if (res.status === 401 || res.status === 403) {
+        const readOnly = res.status === 403 && /read.only|disabled/i.test(res.detail ?? '');
         setSubmitState({
           tone: 'info',
-          message:
-            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy JSON" or launch on writable Studio to run all K iterations.',
+          message: readOnly
+            ? 'This Cockpit is read-only. Use Copy run request to export your request.'
+            : 'You need operator access to start a run. Open the operator Cockpit and sign in, then try again.',
         });
         return;
       }
-      setSubmitState({ tone: 'err', message: res.detail || `Failed to start Continuous Run (HTTP ${res.status}).` });
-    } catch (err) {
+      if (res.status === 400 && /already running/i.test(res.detail ?? '')) {
+        setSubmitState({ tone: 'err', message: 'A run is already active. Wait for it to finish, then try again.' });
+        return;
+      }
+      setSubmitState({ tone: 'err', message: 'The Cockpit could not start your run. Check the run status before trying again.' });
+    } catch {
       setSubmitState({
         tone: 'err',
-        message: `Continuous Run request failed: ${err instanceof Error ? err.message : String(err)}`,
+        message: 'The Cockpit could not confirm your run. Refresh the run status before trying again.',
       });
+    } finally {
+      setSubmitting(false);
     }
+  };
+
+  const handleStartContinuousRun = async () => {
+    const iterations = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
+    const deliveries = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
+    setIterationsK(iterations);
+    setDeliveriesPerRun(deliveries);
+    await startCockpitRun(iterations, deliveries, carryOverBest);
   };
 
   const handleStopAfterCurrent = async () => {
@@ -389,7 +411,7 @@ export function CdrWaveIntakeCard({
               <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
                 Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
                 {activeCampaign.status === 'running'
-                  ? 'Running'
+                  ? activeCampaign.phase ?? 'Running'
                   : activeCampaign.status === 'stopping_after_current'
                     ? 'Stopping after current run'
                     : activeCampaign.status === 'stopped_gracefully'
@@ -402,7 +424,7 @@ export function CdrWaveIntakeCard({
                 {activeCampaign.campaign_id} · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
               </span>
             </div>
-            {isRunningCampaign && (
+            {isRunningCampaign && !activeCampaign.observed && (
               <button
                 type="button"
                 className="ck-btn"
@@ -477,6 +499,7 @@ export function CdrWaveIntakeCard({
             <textarea
               rows={3}
               value={prompt}
+              aria-label="Plain-English Optimization Prompt"
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="Describe the target model, hardware profile, and decode/TTFT objective..."
               style={{
@@ -489,7 +512,7 @@ export function CdrWaveIntakeCard({
                 fontFamily: 'inherit',
                 resize: 'vertical',
               }}
-              data-testid="wave-intake-prompt"
+              data-testid="factory-runs-wave-intake-prompt"
             />
           </label>
 
@@ -635,11 +658,9 @@ export function CdrWaveIntakeCard({
                   type="checkbox"
                   checked={carryOverBest}
                   onChange={(e) => setCarryOverBest(e.target.checked)}
-                  data-testid="continuous-run-carryover-checkbox"
+                  data-testid="factory-runs-continuous-run-carryover-checkbox"
                 />
-                <span>
-                  Carry over previous run&apos;s best (<code>parent_winner = latest</code> on iterations 2..{iterationsK}; Iter 1 anchored to start)
-                </span>
+                <span>Start each later iteration from the previous iteration&apos;s best result</span>
               </label>
             </div>
           )}
@@ -676,7 +697,7 @@ export function CdrWaveIntakeCard({
           )}
 
           <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-            {continuousMode ? 'Iteration 1 Anchor (parent_winner)' : 'Parent Winner Carryover (parent_winner)'}
+            Starting point
             <select
               value={parentWinner}
               onChange={(e) => setParentWinner(e.target.value)}
@@ -688,7 +709,7 @@ export function CdrWaveIntakeCard({
                 border: '1px solid #cbd5e1',
                 fontSize: 11,
               }}
-              data-testid="wave-intake-parent"
+              data-testid="factory-runs-wave-intake-starting-point"
             >
               {parentOptions.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -704,9 +725,9 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign}
+                disabled={isRunningCampaign || submitting}
                 onClick={() => void handleStartContinuousRun()}
-                data-testid="continuous-run-submit"
+                data-testid="factory-runs-continuous-run-submit"
               >
                 <Repeat size={11} aria-hidden />
                 <span>Start Continuous Run ({iterationsK} Iterations)</span>
@@ -716,8 +737,9 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
+                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
                 onClick={() => void handleSubmitSingleWave()}
-                data-testid="wave-intake-submit"
+                data-testid="factory-runs-wave-intake-submit"
               >
                 <Play size={11} aria-hidden />
                 <span>Launch C×D×R Wave</span>
@@ -728,44 +750,37 @@ export function CdrWaveIntakeCard({
               className="ck-btn ck-btn-ghost"
               style={{ padding: '6px 12px', fontSize: 11.2 }}
               onClick={() => void handleCopyJson()}
-              data-testid="wave-intake-copy"
+              data-testid="factory-runs-wave-intake-copy"
             >
               <Copy size={11} aria-hidden />
-              <span>{continuousMode ? 'Copy continuous_run.json' : 'Copy intent.json'}</span>
+              <span>Copy run request</span>
             </button>
-            {submitState.message && (
-              <span
-                style={{
-                  fontSize: 10.8,
-                  fontWeight: 650,
-                  color:
-                    submitState.tone === 'ok'
-                      ? '#059669'
-                      : submitState.tone === 'err'
-                        ? '#dc2626'
-                        : '#b45309',
-                }}
-              >
-                {submitState.message}
-              </span>
-            )}
+            <span
+              role="status"
+              data-testid="factory-runs-wave-intake-feedback"
+              style={{
+                fontSize: 10.8,
+                fontWeight: 650,
+                color:
+                  submitState.tone === 'ok'
+                  ? 'var(--ck-l2)'
+                    : submitState.tone === 'err'
+                      ? 'var(--ck-danger)'
+                      : 'var(--ck-amber)',
+              }}
+            >
+              {submitState.message}
+            </span>
           </div>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="ck-roof-box" style={{ margin: 0 }}>
-            <div className="ck-roof-box-title" style={{ color: continuousMode ? '#047857' : '#1d4ed8' }}>
-              <span>
-                {continuousMode
-                  ? `Continuous Run Plan (${iterationsK}×${deliveriesPerRun} = ${iterationsK * deliveriesPerRun} deliveries)`
-                  : 'Declarative Wave Intent Preview (intent.json)'}
-              </span>
-              <span className="ck-mono" style={{ fontSize: 9.8 }}>{targetProfile}</span>
-            </div>
+          <details className="ck-roof-box" style={{ margin: 0 }}>
+            <summary data-testid="factory-runs-wave-request-preview">Run request JSON</summary>
             <pre className="ck-code-block" style={{ margin: 0, fontSize: 10.3, maxHeight: 175, overflow: 'auto' }}>
               {JSON.stringify(intentPayload, null, 2)}
             </pre>
-          </div>
+          </details>
 
           {continuousMode && (
             <div

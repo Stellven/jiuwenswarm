@@ -120,7 +120,7 @@ export function FactoryOverviewPanel({
               <span>1. Intent Compiler — Active Contract</span>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                 <span className="ck-pill ck-pill-l1">
-                  {fKpi?.active_intents ? `${fKpi.active_intents} COMPILING` : 'planner_compatible: true ✓'}
+                  {fKpi?.active_intents ? `${fKpi.active_intents} COMPILING` : 'Ready for planning'}
                 </span>
                 {renderStage && (
                   <button

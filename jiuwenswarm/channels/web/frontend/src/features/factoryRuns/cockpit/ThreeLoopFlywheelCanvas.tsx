@@ -1,6 +1,8 @@
+import { cockpitHref } from '../softwareFactoryNav';
 import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cockpitApi';
 import {
   E2E_STEPS,
+  activeContinuousCampaign,
   shortSha,
   type CockpitLoopTab,
 } from './cockpitModel';
@@ -31,6 +33,7 @@ export function ThreeLoopFlywheelCanvas({
   const p = stepObj.loop;
   const activeArc = stepObj.arc;
 
+  const campaign = activeContinuousCampaign(snapshot);
   const genLabel = selectedPoint?.generation_label ?? (selectedLineage ? selectedLineage.lineage_id.slice(0, 12) : 'Standby');
   const planId = selectedPoint?.plan_id ?? selectedLineage?.plan_id ?? '—';
   const releaseDigest = selectedPoint?.release_digest ?? selectedLineage?.deliveries?.[0]?.release_digest ?? null;
@@ -75,7 +78,7 @@ export function ThreeLoopFlywheelCanvas({
         return labBlockedNow
           ? `Lab Agent BLOCKED promotion on hard guard failure — triggering RSI diagnosis.`
           : compositePct !== null
-            ? `Lab Agent certified ${genLabel} at ${compositePct.toFixed(1)}% of Roofline (swap=0) — benchmark updated.`
+            ? `Lab Agent certified ${genLabel} with a legacy RSI composite of ${compositePct.toFixed(1)}% (swap=0) — benchmark updated.`
             : `Lab Agent executing isolated hardware verification on Spark GB10.`;
       case 5:
         return handoffState
@@ -280,7 +283,7 @@ export function ThreeLoopFlywheelCanvas({
           <g opacity={activeArc === 2 ? 1 : 0.6}>
             <rect x="312" y="63" width="196" height="21" rx="10.5" fill="#064e3b" stroke="#34d399" strokeWidth={activeArc === 2 ? 1.8 : 1} />
             <text x="410" y="77" textAnchor="middle" fill="#d1fae5" fontSize="9.6" fontWeight="750">
-              ← ② Verdict ({compositePct !== null ? `${compositePct.toFixed(1)}% Roofline` : 'Awaiting Lab'})
+              ← ② Verdict ({compositePct !== null ? `RSI ${compositePct.toFixed(1)}%` : 'Awaiting Lab'})
             </text>
           </g>
           <g opacity={activeArc === 3 ? 1 : 0.6}>
@@ -315,7 +318,7 @@ export function ThreeLoopFlywheelCanvas({
               fontWeight="800"
               fontFamily="SF Mono,Menlo,monospace"
             >
-              {compositePct !== null ? `${compositePct.toFixed(1)}% Roofline` : `${stepObj.short} Focus`}
+              {compositePct !== null ? `RSI ${compositePct.toFixed(1)}%` : `${stepObj.short} Focus`}
             </text>
             <text x="410" y="199" textAnchor="middle" fill="#93c5fd" fontSize="8" fontWeight="700" fontFamily="SF Mono,Menlo,monospace">
               {headroomPct !== null ? `${ie1h.toFixed(1)} IE/h · ${headroomPct.toFixed(1)}% gap` : `${ie1h.toFixed(1)} IE/h · standby`}
@@ -323,14 +326,14 @@ export function ThreeLoopFlywheelCanvas({
           </g>
 
           {/* POD 1: SOFTWARE FACTORY */}
-          <g className={`ck-pod-clickable ${p === 0 ? 'ck-active-glow-l1' : ''}`} onClick={() => onNavigate('factory', 'summary')}>
+          <g className={`ck-pod-clickable ${p === 0 ? 'ck-active-glow-l1' : ''}`} onClick={() => onNavigate('factory', campaign ? 'intent' : 'summary')}>
             <rect x="14" y="36" width="248" height="128" rx="14" fill="rgba(15,23,42,0.94)" stroke="#3b82f6" strokeWidth={p === 0 ? 3 : 1.8} />
             <rect x="14" y="36" width="248" height="27" rx="12" fill="#1d4ed8" />
             <text x="26" y="53" fill="#ffffff" fontSize="10.2" fontWeight="800">
               SOFTWARE FACTORY
             </text>
             <text x="250" y="53" textAnchor="end" fill="#bfdbfe" fontSize="8.8" fontWeight="800">
-              {p === 0 ? `${stepObj.short.toUpperCase()} ●` : completedStep >= 2 ? 'SEALED ✓' : 'LIVE'}
+              {campaign ? '● LIVE' : p === 0 ? `${stepObj.short.toUpperCase()} ●` : completedStep >= 2 ? 'SEALED ✓' : 'LIVE'}
             </text>
             <text x="26" y="81" fontSize="10.8" fontWeight="750">
               <tspan fill={s === 0 ? '#60a5fa' : completedStep >= 0 ? '#34d399' : '#94a3b8'}>
@@ -348,12 +351,31 @@ export function ThreeLoopFlywheelCanvas({
             <text x="26" y="102" fill="#93c5fd" fontSize="10">
               ● {snapshot?.kpi.factory.delivery_count ?? 0} deliveries · {snapshot?.kpi.factory.sealed_release_count ?? 0} sealed
             </text>
-            <text x="26" y="122" fill="#cbd5e1" fontSize="9.8">
-              ● Plan: {planId} · Active {snapshot?.kpi.factory.active_schedulers ?? 0}
-            </text>
-            <text x="26" y="146" fill="#94a3b8" fontSize="9.1" fontFamily="SF Mono,Menlo,monospace">
-              {releaseDigest ? `sha256:${shortSha(releaseDigest, 16)}` : 'awaiting sealed release…'}
-            </text>
+            {campaign ? (
+              <a href={cockpitHref('factory', { sub: 'intent' })} onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onNavigate('factory', 'intent');
+              }} data-testid="factory-runs-active-campaign">
+                <rect x="22" y="109" width="232" height="45" fill="transparent" />
+                <text x="26" y="122" fill="#bfdbfe" fontSize="10" fontWeight="800" className="ck-mono">
+                  {campaign.campaign_id}
+                </text>
+                <text x="26" y="146" fill="#e2e8f0" fontSize="10" fontWeight="700">
+                  Iter {campaign.current_iteration}/{campaign.iterations_k} · {campaign.phase ??
+                    (campaign.status === 'stopping_after_current' ? 'Stopping after current' : 'Running')}
+                </text>
+              </a>
+            ) : (
+              <>
+                <text x="26" y="122" fill="#cbd5e1" fontSize="9.8">
+                  ● Plan: {planId} · Active {snapshot?.kpi.factory.active_schedulers ?? 0}
+                </text>
+                <text x="26" y="146" fill="#94a3b8" fontSize="9.1" className="ck-mono">
+                  {releaseDigest ? `sha256:${shortSha(releaseDigest, 16)}` : 'awaiting sealed release…'}
+                </text>
+              </>
+            )}
           </g>
 
           {/* POD 2: LAB */}
@@ -464,7 +486,7 @@ export function ThreeLoopFlywheelCanvas({
             {latestCard && latestCard.composite_pct !== null ? (
               <>
                 <strong>
-                  Latest Certified ({latestCard.generation_label}): {latestCard.composite_pct.toFixed(1)}% Roofline
+                  Latest Certified ({latestCard.generation_label}): RSI composite {latestCard.composite_pct.toFixed(1)}%
                 </strong>{' '}
                 · Decode {measuredDims?.decode.measured ? `${measuredDims.decode.pct}%` : 'N/A'} · TTFT{' '}
                 {measuredDims?.ttft.measured ? `${measuredDims.ttft.pct}%` : 'N/A'} · Mem{' '}

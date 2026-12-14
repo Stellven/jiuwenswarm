@@ -311,6 +311,7 @@ export interface KernelProfileSummary {
 export interface CdrWaveCandidate {
   kernel_profile?: KernelProfileSummary;
   id: string;
+  gpu?: number | string | null;
   quant: string;
   control: boolean;
   evaluated: boolean;
@@ -449,6 +450,8 @@ export interface ContinuousRunCampaign {
   carry_over_best: boolean;
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  phase?: string | null;
+  observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
   stop_after_current: boolean;
@@ -462,6 +465,17 @@ export interface ContinuousRunCampaign {
 export interface ContinuousRunsPayload {
   active_campaign_id: string | null;
   campaigns: ContinuousRunCampaign[];
+}
+
+export interface KernelProfile {
+  profiler_tier: 'tier3a_nsys' | 'tier3a_cuda_events' | 'tier3b_ncu';
+  achieved_gbps: number | null;
+  bottleneck_class: string;
+  top_kernels: { name: string; op_type: string; pct_of_decode: number }[];
+  recommended_cc_targets: { cc_id: string; slot: string }[];
+  provenance?: { target_profile?: string; dram_source?: string };
+  source?: string;
+  recorded_at?: string;
 }
 
 export interface CockpitSnapshot {
@@ -551,6 +565,7 @@ export interface CockpitSnapshot {
   slots: CockpitSlot[];
   cdr_waves?: CdrWavesPayload;
   continuous_runs?: ContinuousRunsPayload;
+  kernel_profile?: KernelProfile;
 }
 
 function apiUrl(path: string): string {

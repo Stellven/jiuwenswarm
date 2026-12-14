@@ -54,6 +54,10 @@ Follow every rule strictly:
 - Always quote `"off"` and `"on"` in YAML so YAML 1.1 never parses them as booleans.
 - Copy request quotes verbatim. Translate flags and filenames into capability terms in authored fields.
   Use logical resource IDs for local inputs. Host paths are forbidden throughout the contract.
+- Use a parent comparison arm only when the grounding packet pins parent provenance
+  with a commit, tree, source digest, or engine identity. Take that identity from
+  grounding even when the request mentions a champion or previous winner. If the
+  run starts from stock, use the stock arm as the candidate source base.
 - Reply with the decision in a YAML fence, or one JSON/YAML tool request per turn:
   {"inspect_types": ["id1", "id2"]} for verbatim node type definitions.
   {"read_doc": "doc-id"} for a table of contents, or {"read_doc": {"doc_id": "doc-id", "chunk": "C1,C2"}}.
