@@ -412,7 +412,126 @@ def _unmeasured_dim() -> dict[str, Any]:
         'delta': None,
         'measured': False,
         'guard_failed': False,
+        'provenance': {'kind': 'unavailable'},
     }
+
+
+_BENCHMARK_OBSERVATIONS = {
+    'decode': (('decode_tokens_per_second', 'decode_tok_s', 'decode_rate', 'decode', 'c-decode', 'tokens_per_second'),
+               ('tokens/s', 'tok/s')),
+    'ttft': (('client_ttft_ms', 'ttft_ms'), ('ms',)),
+    'mem': (('sampled_peak_memory_bytes', 'peak_memory_bytes', 'cgroup_peak_memory_bytes', 'peak_memory',
+             'cgroup_peak_memory_gib', 'sampled_peak_memory_gib', 'peak_memory_gib'), ('bytes', 'GiB')),
+    'quality': (('bit_exact_parity', 'parity', 'quality_pct', 'quality_score'), ('ratio', '%', 'bool')),
+    'p99': (('p99_tail_latency_ms', 'p99_tail_latency', 'p99_latency_ms', 'p99_ms', 'client_p99_ms'), ('ms',)),
+}
+_CANDIDATE_ARMS = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target'}
+
+
+def _verified_benchmark_metrics(delivery, request, report_sha):
+    """Choose observations from the bound Lab receipt before normalizing any units."""
+    request = request or {}
+    if not report_sha or request.get('report_valid') is False or delivery.get('report_valid') is False:
+        return {}, {}
+    if any(delivery.get(key) and request.get(key) and delivery[key] != request[key]
+           for key in ('run_id', 'candidate_id', 'report_sha256', 'package_id')):
+        return {}, {}
+    metrics = (request or delivery).get('metrics') or {}
+    rows = [row for row in (metrics.get('benchmark_observations') or []) if isinstance(row, dict)] if request else []
+    picked = {}
+    provenance = {}
+    candidate_id = delivery.get('candidate_id') or request.get('candidate_id')
+    expected_workload = delivery.get('benchmark_workload') or request.get('benchmark_workload')
+    selected_workload = expected_workload
+    for dimension, (names, units) in _BENCHMARK_OBSERVATIONS.items():
+        observations = [row for row in rows if (row.get('original_metric') or row.get('metric')) in names]
+        if observations:
+            valid = []
+            for row in observations:
+                metric = row.get('original_metric') or row.get('metric')
+                arm = str(row.get('arm') or '').lower()
+                workload = row.get('workload') or row.get('request')
+                value = row.get('value')
+                if (row.get('measurement_status', 'measured') != 'measured'
+                        or row.get('unit') not in units
+                        or arm not in {*_CANDIDATE_ARMS, '', str(candidate_id or '').lower()}
+                        or row.get('role') in {'stock', 'control', 'baseline'}
+                        or (row.get('candidate_id') and candidate_id and row['candidate_id'] != candidate_id)
+                        or (selected_workload and workload and workload != selected_workload)
+                        or (row.get('report_sha256') and row['report_sha256'] != report_sha)
+                        or (row.get('factory_run_id') and request.get('run_id')
+                            and row['factory_run_id'] != request['run_id'])):
+                    continue
+                if dimension == 'ttft':
+                    source = row.get('timing_source')
+                    boundary = row.get('boundary')
+                    if (source not in (None, 'client_stream_first_token')
+                            or boundary not in (None, 'client_request_to_first_token')
+                            or (metric != 'client_ttft_ms' and source != 'client_stream_first_token')):
+                        continue
+                if dimension != 'quality' and (type(value) not in (float, int)
+                                               or _coerce_float(value) is None or value <= 0):
+                    continue
+                valid.append((row, workload))
+            # Explicit client observations outrank ambiguous aliases. An absent
+            # workload selector cannot pick an arbitrary element from a sweep.
+            if dimension == 'ttft' and any((row.get('original_metric') or row.get('metric')) == 'client_ttft_ms'
+                                           for row, _ in valid):
+                valid = [(row, workload) for row, workload in valid
+                         if (row.get('original_metric') or row.get('metric')) == 'client_ttft_ms']
+            indexed = {row.get('report_pointer'): (row, workload) for row, workload in valid
+                       if row.get('receipt') == 'lab_measurement_index' and row.get('report_pointer')}
+            valid = [(row, workload) for row, workload in valid
+                     if row.get('receipt') == 'lab_measurement_index'
+                     or row.get('report_pointer') not in indexed
+                     or row.get('value') != indexed[row['report_pointer']][0].get('value')]
+            signatures = {(workload, str(row.get('value')), row.get('unit'),
+                           row.get('aggregation') or row.get('statistic')) for row, workload in valid}
+            if len(signatures) != 1:
+                provenance[dimension] = {
+                    'kind': 'unavailable', 'reason': 'Ambiguous measurement scope or unsupported telemetry',
+                }
+                continue
+            obs, workload = min(valid, key=lambda pair: pair[0].get('receipt') != 'lab_measurement_index')
+            if dimension == 'decode' and workload:
+                selected_workload = workload
+            unit = obs['unit']
+            value = obs['value']
+        else:
+            # Retained reports predate structured measurements. Named fields
+            # with a defined unit can still attest those dimensions. Legacy TTFT
+            # aliases with dual server/client semantics require a structured row.
+            legacy_names = ('client_ttft_ms',) if dimension == 'ttft' else (
+                tuple(name for name in names if name.endswith(('_bytes', '_gib'))) if dimension == 'mem' else names
+            )
+            keys = [f'{arm}:{name}' for arm in ('candidate', 'changed') for name in legacy_names] + list(legacy_names)
+            if dimension == 'ttft' and (rows or metrics.get('measurement_status', 'measured') != 'measured'):
+                continue
+            key = next((key for key in keys if metrics.get(key) is not None), None)
+            if key is None:
+                continue
+            value = metrics[key]
+            if dimension != 'quality' and (type(value) not in (float, int)
+                                           or _coerce_float(value) is None or value <= 0):
+                continue
+            unit = ('GiB' if key.endswith('_gib') else 'bytes') if dimension == 'mem' else units[0]
+            obs = {'receipt': request.get('source') or 'lab_report', 'metric': key}
+            if dimension == 'ttft' and (
+                metrics.get('timing_source') not in (None, 'client_stream_first_token')
+                or metrics.get('boundary') not in (None, 'client_request_to_first_token')
+                or metrics.get('unit') not in (None, 'ms')
+            ):
+                continue
+        key = 'cgroup_peak_memory_gib' if dimension == 'mem' and unit == 'GiB' else names[0]
+        picked[key] = value
+        provenance[dimension] = {
+            **{key: value for key, value in obs.items() if key != 'value'},
+            'kind': 'historical_measured', 'unit': unit, 'report_sha256': report_sha,
+            'recorded_at': obs.get('recorded_at') or request.get('reported_at_iso'),
+            **({'timing_source': 'client_stream_first_token', 'boundary': 'client_request_to_first_token'}
+               if dimension == 'ttft' else {}),
+        }
+    return picked, provenance
 
 
 def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -460,18 +579,7 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
     raw_ttft = _coerce_float(
         _pick_metric(
             metrics,
-            (
-                'candidate:client_ttft_ms',
-                'changed:client_ttft_ms',
-                'candidate:ttft_ms',
-                'changed:ttft_ms',
-                'changed:c-ttft',
-                'client_ttft_ms',
-                'ttft_ms',
-                'c-ttft',
-                'prefill_ttft_ms',
-                'ttft',
-            ),
+            ('client_ttft_ms',),
         )
     )
     if raw_ttft is not None and raw_ttft > 0:
@@ -479,7 +587,7 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
         dims['ttft'] = {
             'pct': pct,
             'raw_value': round(raw_ttft, 2),
-            'raw_display': f'{raw_ttft:.0f} ms',
+            'raw_display': f'{raw_ttft:.2f} ms',
             'delta': None,
             'measured': True,
             'guard_failed': False,
@@ -511,7 +619,7 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
         )
     )
     if raw_mem is not None and raw_mem > 0:
-        mem_gib = raw_mem / float(1024 ** 3) if raw_mem > 1024 * 1024 else raw_mem
+        mem_gib = raw_mem if metrics.get('cgroup_peak_memory_gib') is not None else raw_mem / float(1024 ** 3)
         guard_failed = mem_gib > 108.0
         if not guard_failed:
             pct = round(max(0.0, min(100.0, 100.0 - max(0.0, (mem_gib - 96.0) * 2.0))), 1)
@@ -603,8 +711,6 @@ def _normalize_benchmark_dimensions(metrics: dict[str, Any]) -> dict[str, dict[s
                 'p99_latency_ms',
                 'p99_ms',
                 'client_p99_ms',
-                'candidate:decode_ms_per_token',
-                'decode_ms_per_token',
             ),
         )
     )
@@ -669,13 +775,12 @@ def build_live_benchmark_series(
     for idx, d in enumerate(ordered, start=1):
         lrid = d.get('lab_request_id')
         lr = lab_by_id.get(str(lrid)) if lrid else None
-        merged_metrics: dict[str, Any] = {}
-        if lr and isinstance(lr.get('metrics'), dict):
-            merged_metrics.update(lr['metrics'])
-        if isinstance(d.get('metrics'), dict):
-            merged_metrics.update(d['metrics'])
-
-        dims = _normalize_benchmark_dimensions(merged_metrics)
+        report_sha = d.get('report_sha256') or (lr or {}).get('report_sha256')
+        metrics, provenance = _verified_benchmark_metrics(d, lr, report_sha)
+        dims = _normalize_benchmark_dimensions(metrics)
+        for key, dimension in dims.items():
+            if key in provenance:
+                dimension['provenance'] = provenance[key]
         measured_pcts = [dim['pct'] for dim in dims.values() if dim['measured'] and dim['pct'] is not None]
         lab_state = str(d.get('lab_state') or (lr or {}).get('state') or '').strip().lower()
         verdict = str(d.get('verdict') or (lr or {}).get('verdict') or '').strip().lower()
@@ -769,7 +874,6 @@ def build_live_benchmark_series(
 
         ts = parse_timestamp(d.get('delivered_at'))
         diagnostic = (lr or {}).get('kernel_profile')
-        report_sha = d.get('report_sha256') or (lr or {}).get('report_sha256')
         if not (isinstance(diagnostic, dict) and report_sha and
                 (diagnostic.get('context') or {}).get('parent_sha256') == report_sha):
             diagnostic = None
@@ -811,7 +915,7 @@ def build_live_benchmark_series(
         for pt in reversed(passing_measured):
             if float(pt['composite_pct']) == best_score and pt['status'] != 'baseline':
                 pt['status'] = 'live_peak'
-                pt['tag'] = 'LIVE Peak'
+                pt['tag'] = 'Recorded Peak'
                 pt['driver'] = {
                     'loop': 'lab',
                     'label': f"All-Metric Peak · {pt['headroom_pct']:.1f}% gap",

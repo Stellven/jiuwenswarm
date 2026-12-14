@@ -1,0 +1,314 @@
+"""Offline Cockpit fixtures exercising the #300 benchmark receipt and chart paths."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+import pytest
+from fastapi.testclient import TestClient
+
+import test_cockpit_ux_e2e as ux
+from deploy.factory.cockpit_tailnet_server import create_cockpit_app
+from jiuwenswarm.factory.cockpit_adapters import _extract_metrics_from_report
+from jiuwenswarm.factory.cockpit_schema import build_live_benchmark_series
+from test_cockpit_ux_e2e import browser  # noqa: F401
+
+ORIGIN = 'http://127.0.0.1:5175'
+SNAPSHOT = '/api/factory/cockpit/snapshot'
+CANDIDATE = 'candidate-01__Q2_K_f16kv__cuda_graph'
+CLIENT = {'unit': 'ms', 'timing_source': 'client_stream_first_token', 'boundary': 'client_request_to_first_token'}
+REPORT = 'a' * 64
+
+
+def _board_row(arm, quant, decode, ttft, gpu=0, **extra):
+    return {
+        'id': f'{arm}__{quant}_f16kv__cuda_graph', 'gpu': gpu, 'quant': quant, 'runtime': 'cuda_graph',
+        'fresh_decode_mean': decode, 'fresh_ttft_mean_ms': ttft, 'vram_peak_mib': None,
+        'speedup_vs_same_gpu_stock': 1, 'speedup_vs_q4_stock': None, 'stage1_ok': True,
+        'parity_vs_quant_stock': True, 'choices': {'C_compute': arm}, **extra,
+    }
+
+
+def _streamed(arm, decode, timing, gpu=0):
+    return {
+        'arm': arm, 'runtime': 'cuda_graph', 'gpu': gpu, 'tok_s': decode,
+        'workloads': {'code_gen': {'ttft_ms': timing}},
+        'samples': {'code_gen': [{'ttft_ms': timing, 'tokens': [1, 2], 'itl_ms': [2.0]}]},
+    }
+
+
+@pytest.fixture
+def receipt_client(tmp_path, monkeypatch):
+    for key in os.environ.copy():
+        if key.startswith(('FACTORY_', 'RSI_')):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
+    waves = tmp_path / 'receipt-fixtures'
+    waves.mkdir()
+
+    def write(number, leaderboard, samples):
+        wave_id = f'run5-{number}-evolver'
+        root = waves / wave_id
+        root.mkdir()
+        documents = {
+            f'{wave_id}-leaderboard.json': {'results': leaderboard},
+            'wave-handoff.json': {'campaign_id': wave_id, 'target_profile': 'bluezone-sm89'},
+            'results.json': {'evaluation': {'tier1': samples}, 'completed_at': '2026-12-12T07:18:59Z'},
+        }
+        for name, doc in documents.items():
+            path = root / name
+            path.write_text(json.dumps(doc))
+            os.utime(path, (number, number))
+        os.utime(root, (number, number))
+
+    write(45, [
+        _board_row('stock', 'Q2_K', 307.98, 98.45, vram_peak_mib=3100),
+        _board_row('stock', 'Q2_K', 301.12, 110, gpu=1),
+        _board_row('candidate-01', 'Q2_K', 492.42, 95.87, vram_peak_mib=3800),
+        *[_board_row(f'fixture-history-{i:02d}', 'Q2_K', 350 + i * 0.33, 105 + i * 0.4,
+                     client_ttft_ms=105 + i * 0.4, vram_peak_mib=4100 + i) for i in range(66)],
+    ], [_streamed('stock', 307.98, 98.45), _streamed('candidate-01', 492.42, 95.867)])
+    write(46, [
+        _board_row('legacy-substitution', 'Q4_K_M', 420, 52, vram_peak_mib=4990, speedup_vs_q4_stock=1.2),
+        _board_row('server-prompt-row', 'Q4_K_M', 405, 52.4, client_ttft_ms=52.4,
+                   ttft_provenance={'unit': 'ms', 'timing_source': 'server_timings.prompt_ms'},
+                   parity_vs_quant_stock=False),
+    ], [{'arm': 'legacy-substitution', 'runtime': 'cuda_graph', 'gpu': 0, 'tok_s': 420}])
+    write(48, [
+        _board_row('fixture-exact-client-52', 'Q2_K', 491.6, 52),
+        _board_row('fixture-below-model-floor', 'Q2_K', 400, 12, client_ttft_ms=12),
+    ], [_streamed('fixture-exact-client-52', 491.6, 52.0)])
+    (waves / 'run5-48-evolver' / 'fixture-kernel-profile.json').write_text(json.dumps({
+        'schema': 'factory.kernel-profile/1', 'profiler_tier': 'tier3a_nsys', 'achieved_gbps': 412,
+        'bottleneck_class': 'memory_bw', 'provenance': {'target_profile': 'bluezone-sm89'},
+        'top_kernels': [{'name': 'mul_mat', 'op_type': 'MUL_MAT', 'calls_per_tok': 1,
+                         'total_us': 100, 'pct_of_decode': 60, 'est_dram_bytes': None}],
+        'recommended_cc_targets': [],
+    }))
+    with TestClient(create_cockpit_app(
+        dist_dir=ux.DIST, extra_stores=[waves], lab_url='', rsi_url='', rsi_ops_dir=tmp_path / 'rsi', read_only=True,
+    ), base_url=ORIGIN) as client:
+        yield client
+
+
+def test_wave_row_receipt_keeps_metric_and_hardware_sources_separate(receipt_client):
+    payload = receipt_client.get(SNAPSHOT).json()['cdr_waves']
+    assert payload['active_profile']['source'] == 'wave:run5-48-evolver'
+    waves = {wave['wave_id']: wave for wave in payload['waves']}
+    winner = waves['run5-45-evolver']['candidates'][0]
+    assert (winner['id'], winner['decode_tok_s'], winner['ttft_ms'], winner['speedup_x']) == (
+        CANDIDATE, 492.42, 95.87, 1.5989,
+    )
+    assert winner['benchmark_provenance']['kind'] == 'historical_measured'
+    assert winner['ttft_provenance'] | CLIENT == winner['ttft_provenance']
+    assert winner['ttft_provenance']['report_pointer'] == '/evaluation/tier1/1'
+    assert winner['ttft_provenance']['workload'] == 'code_gen'
+    assert winner['stock_comparison']['decode_tok_s'] == 307.98
+    assert waves['run5-45-evolver']['candidates'][64]['id'].startswith('stock__')
+    row_url = '/api/factory/cockpit/waves/run5-45-evolver/artifact/run5-45-evolver-leaderboard.json'
+    selected = receipt_client.get(row_url, params={'row': 2}).json()
+    assert selected == {'row': 2, 'wave_id': 'run5-45-evolver',
+                        'receipt': 'run5-45-evolver-leaderboard.json', 'result': winner}
+    assert receipt_client.get(row_url, params={'row': 0}).json()['result']['decode_tok_s'] == 307.98
+    assert receipt_client.get(row_url, params={'row': 128}).status_code == 404
+    for candidate in waves['run5-46-evolver']['candidates']:
+        assert candidate['ttft_ms'] is None
+        assert candidate['vram_peak_mib'] is None
+        assert candidate['ttft_provenance']['kind'] == 'unavailable'
+    assert waves['run5-48-evolver']['candidates'][0]['ttft_ms'] == 52.0
+
+
+def _lab_ttft(rows, *, delivery_metrics=None, index_rows=(), selected_workload=None):
+    metrics = _extract_metrics_from_report({'results': rows})
+    observations = metrics.setdefault('benchmark_observations', [])
+    observations.extend(index_rows)
+    point, = build_live_benchmark_series(
+        deliveries=[{'lab_request_id': 'fixture', 'lab_state': 'reported', 'report_sha256': REPORT,
+                     'metrics': delivery_metrics or {}, 'benchmark_workload': selected_workload}],
+        lab_requests=[{'request_id': 'fixture', 'report_sha256': REPORT, 'metrics': metrics}],
+        measurement_index_available=bool(index_rows),
+    )['series']
+    return point['dimensions']['ttft']
+
+
+def _metric(**extra):
+    return {'metric': 'client_ttft_ms', 'arm': 'candidate', 'value': 52.0, **CLIENT, **extra}
+
+
+@pytest.mark.parametrize('row', [
+    _metric(metric='ttft_ms', timing_source='server_timings.prompt_ms', boundary='server_prompt_eval_ms'),
+    _metric(metric='total_request_duration_ms', timing_source='client_request_wall_clock'),
+    _metric(metric='decode_ms_per_token'),
+    _metric(metric='prefill_sweep_max_ttft_ms'),
+    _metric(unit='s', value=0.052),
+    _metric(arm='stock'),
+    _metric(measurement_status='simulated'),
+    _metric(value=0),
+    _metric(boundary='client_request_start_to_response_complete'),
+])
+def test_missing_or_inconsistent_lab_timing_stays_unavailable(row):
+    dimension = _lab_ttft([row], delivery_metrics={'client_ttft_ms': 52})
+    assert (dimension['raw_value'], dimension['pct'], dimension['measured']) == (None, None, False)
+    assert dimension['provenance']['kind'] == 'unavailable'
+
+
+def test_report_and_index_precedence_keeps_unit_scope_and_receipt():
+    report_row = _metric(value=142, request='decode', statistic='median')
+    index_row = {
+        **report_row, 'receipt': 'lab_measurement_index', 'report_sha256': REPORT,
+        'report_pointer': '/body/results/0', 'recorded_at': '2026-12-13T11:00:00Z', 'workload': 'decode',
+    }
+    old_alias = _metric(metric='ttft_ms', timing_source='server_timings.prompt_ms')
+    retained = _lab_ttft([report_row, old_alias], delivery_metrics={'candidate:client_ttft_ms': 52})
+    assert retained['raw_value'] == 142
+    assert retained['provenance']['receipt'] == 'lab_report'
+    latest = _lab_ttft([report_row, old_alias], index_rows=[index_row])
+    assert latest['raw_value'] == 142
+    assert latest['provenance']['receipt'] == 'lab_measurement_index'
+    assert latest['provenance']['kind'] == 'historical_measured'
+    assert latest['provenance']['statistic'] == 'median'
+    assert latest['provenance']['recorded_at'] == '2026-12-13T11:00:00Z'
+    assert _lab_ttft([report_row], index_rows=[dict(index_row, value=52)])['raw_value'] is None
+    assert _lab_ttft([report_row, _metric(request='prefill')])['raw_value'] is None
+    assert _lab_ttft([report_row, _metric(request='prefill')], selected_workload='decode')['raw_value'] == 142
+
+
+def _capture(page, locator, filename):
+    if path := os.environ.get('COCKPIT_300_CAPTURE_DIR'):
+        root = Path(path)
+        root.mkdir(parents=True, exist_ok=True)
+        locator.evaluate("element => element.scrollIntoView({block: 'start'})")
+        page.screenshot(path=root / filename, animations='disabled')
+
+
+@pytest.mark.parametrize('size', ux.VIEWPORTS)
+def test_built_cockpit_benchmark_source_filters_tooltip_and_stale_state(browser, receipt_client, size):
+    from playwright.sync_api import expect
+
+    width, height = ux.VIEWPORTS[size]
+    context = browser.new_context(viewport={'width': width, 'height': height})
+    context.route_web_socket('**/*', lambda ws: ws.close())
+    mode = 'fixture'
+    captured = []
+    page = context.new_page()
+    page.on('pageerror', lambda error: captured.append(str(error)))
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.netloc != urlsplit(ORIGIN).netloc:
+            route.fulfill(json={'runs': []}, headers={'access-control-allow-origin': ORIGIN})
+        elif route.request.method != 'GET':
+            route.abort()
+        elif url.path == SNAPSHOT and mode == 'malformed':
+            route.fulfill(json={'schema': 'factory.cockpit-snapshot/1', 'live_benchmark': {'series': {}}})
+        elif url.path == SNAPSHOT and mode == 'outage':
+            route.fulfill(status=503, json={'detail': 'fixture telemetry unavailable'})
+        else:
+            response = receipt_client.get(url.path + (f'?{url.query}' if url.query else ''))
+            route.fulfill(status=response.status_code, body=response.content,
+                          content_type=response.headers.get('content-type'))
+
+    context.route('**/*', serve)
+    try:
+        page.goto(ORIGIN)
+        overview = page.get_by_test_id('kpi-card-roofline')
+        expect(overview).to_contain_text('492.42 tok/s')
+        expect(overview).to_contain_text('Client TTFT 95.87 ms')
+        expect(overview).to_contain_text('1.599× stock')
+        overview_source = page.get_by_test_id('factory-runs-overview-benchmark-source')
+        expect(overview_source).to_contain_text('Run 5.45')
+        expect(overview_source).to_have_attribute('href', re.compile(r'run5-45-evolver-leaderboard.json\?row=2$'))
+        page.get_by_test_id('cockpit-nav-benchmark').click()
+        chart = page.get_by_test_id('live-roofline-chart-card')
+        source = page.get_by_test_id('factory-runs-benchmark-source-row')
+        profile = page.get_by_test_id('factory-runs-hardware-profile-source')
+        expect(source).to_have_text(re.compile(r'Historical measured · Run 5\.45.*candidate-01.*row 3'))
+        expect(profile).to_have_text('Hardware profile source · Run 5.48')
+        expect(page.get_by_test_id('scorecard-decode')).to_contain_text('492.42 tok/s (1.599× vs stock)')
+        expect(page.get_by_test_id('scorecard-ttft')).to_contain_text('95.87 ms')
+        expect(page.get_by_test_id('factory-runs-benchmark-stock-source')).to_have_text('Same-GPU stock · 307.98 tok/s')
+        href = source.get_attribute('href')
+        with page.expect_popup() as popup:
+            source.click()
+        expect(popup.value.locator('body')).to_contain_text(CANDIDATE)
+        popup.value.close()
+        _capture(page, page.get_by_test_id('hardware-profile-bar'), f'fixture-{size}-source.png')
+        for name in ('throughput', 'ttft'):
+            pane = page.get_by_test_id(f'{name}-roofline-pane')
+            geometry = pane.locator('svg').evaluate("""svg => {
+                const box = svg.getBoundingClientRect();
+                const scale = svg.getScreenCTM().a;
+                const text = [...svg.querySelectorAll('text')].filter(el => el.getBoundingClientRect().width > 0);
+                return {
+                    minSize: Math.min(...text.map(el => parseFloat(getComputedStyle(el).fontSize) * scale)),
+                    clipped: text.filter(el => {
+                        const b = el.getBoundingClientRect();
+                        return b.left < box.left - 1 || b.right > box.right + 1 ||
+                          b.top < box.top - 1 || b.bottom > box.bottom + 1;
+                    }).map(el => el.textContent),
+                    markers: svg.querySelectorAll('[data-roofline-marker]').length,
+                };
+            }""")
+            assert geometry['minSize'] >= 11
+            assert geometry['clipped'] == []
+            assert 1 < geometry['markers'] < 64
+            expect(pane.get_by_role('group')).to_have_accessible_name(re.compile('Roofline'))
+        expect(chart.get_by_test_id('factory-runs-roofline-legend')).to_contain_text('Modeled bound')
+        expect(chart.get_by_test_id('factory-runs-roofline-legend')).to_contain_text('Failed check')
+        expect(chart.get_by_test_id('thr-matched-arrow-Q2_K')).to_be_visible()
+        expect(chart.get_by_test_id('ttft-matched-arrow-Q2_K')).to_be_visible()
+        _capture(page, chart, f'fixture-{size}-rooflines.png')
+        winner = page.get_by_test_id('ttft-latest-point')
+        winner.focus()
+        tip = chart.get_by_test_id('benchmark-chart-tooltip')
+        expect(tip).to_contain_text('95.87 ms')
+        expect(tip).to_contain_text('Historical measured')
+        expect(tip).to_contain_text('client request → first token')
+        assert tip.bounding_box()['y'] >= page.get_by_test_id('ttft-roofline-svg').bounding_box()['y'] + page.get_by_test_id('ttft-roofline-svg').bounding_box()['height'] - 1
+        _capture(page, chart, f'fixture-{size}-tooltip.png')
+        winner.press('Escape')
+        expect(tip).to_have_count(0)
+        winner.locator('circle').last.hover(force=True)
+        expect(tip).to_contain_text('95.87 ms')
+        page.mouse.move(0, 0)
+        winner.press('ArrowLeft')
+        expect(tip).to_be_visible()
+        page.mouse.move(0, 0)
+        page.locator(':focus').press('Escape')
+        kernel = page.get_by_test_id('factory-runs-kernel-profile')
+        expect(kernel).to_contain_text('Modeled bytes × measured decode')
+        _capture(page, kernel, f'fixture-{size}-kernel-profile.png')
+        trajectory = page.get_by_test_id('hill-climb-trajectory-panel')
+        expect(trajectory).to_contain_text('Peak memory (MiB)')
+        expect(trajectory).to_contain_text('Gaps indicate unavailable values')
+        _capture(page, trajectory, f'fixture-{size}-trajectory.png')
+
+        page.get_by_role('button', name='Q2_K', exact=True).click()
+        expect(source).to_have_attribute('href', href)
+        page.get_by_role('button', name='Q4_K_M', exact=True).click()
+        expect(source).to_have_text(re.compile(r'Historical measured · Run 5\.46.*legacy-substitution'))
+        expect(profile).to_have_text('Hardware profile source · Run 5.48')
+        expect(page.get_by_test_id('scorecard-ttft')).to_contain_text('Unavailable')
+        expect(page.get_by_test_id('ttft-roofline-svg').locator('[data-roofline-marker]')).to_have_count(0)
+        expect(page.get_by_test_id('factory-runs-latency-memory-gate')).to_contain_text('UNMEASURED')
+        _capture(page, chart, f'fixture-{size}-missing-ttft.png')
+
+        mode = 'malformed'
+        expect(page.get_by_text(re.compile('Stale snapshot from'))).to_be_visible(timeout=10000)
+        expect(source).to_contain_text('Run 5.46')
+        mode = 'fixture'
+        page.get_by_role('button', name='Retry', exact=True).click()
+        expect(page.get_by_text(re.compile('Stale snapshot from'))).to_have_count(0)
+        mode = 'outage'
+        page.reload()
+        expect(page.get_by_text(re.compile('Benchmark observations unavailable'))).to_be_visible()
+        expect(page.get_by_test_id('throughput-roofline-svg').locator('[data-roofline-marker]')).to_have_count(0)
+        expect(page.get_by_test_id('ttft-roofline-svg').locator('[data-roofline-marker]')).to_have_count(0)
+        _capture(page, chart, f'fixture-{size}-outage.png')
+        assert captured == []
+    finally:
+        context.close()

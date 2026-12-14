@@ -12,6 +12,7 @@ import {
   buildInstantTrackBDemoRun,
   buildTrackBArtifactPayload,
   computeCartridgeBarPcts,
+  computeRepoFactoryBenchmark,
   formatTrackBNavBadge,
   isTrackBRunActive,
   projectTrackBDemoProgress,
@@ -177,4 +178,15 @@ test('buildInstantTrackBDemoRun immediately produces all 5 completed stages and 
   assert.equal(done.run.status, 'completed');
   assert.ok(done.run.stages.every((s) => s.status === 'completed' && s.progress_pct === 100));
   assert.ok(done.run.report && done.run.report.metrics.decode_tokens_per_second > 30);
+});
+
+test('Cockpit benchmark excludes explicit demos with synthesized or copied metrics', () => {
+  const options = { repoUrl: '', synthesisMode: 'fixture', modelFilename: '', useCachedRepo: true };
+  const synthetic = buildInstantTrackBDemoRun(options).run;
+  const copied = buildInstantTrackBDemoRun({ ...options, templateRun: { ...synthetic, demo: undefined } }).run;
+  assert.equal(computeRepoFactoryBenchmark([synthetic, copied]).completedCount, 0);
+  assert.equal(computeRepoFactoryBenchmark([synthetic, copied]).latest, null);
+  const runningDemo = { ...synthetic, status: 'running' };
+  assert.equal(computeRepoFactoryBenchmark([runningDemo]).activeRunning, false);
+  assert.equal(formatTrackBNavBadge([runningDemo], true).text, 'Ready');
 });

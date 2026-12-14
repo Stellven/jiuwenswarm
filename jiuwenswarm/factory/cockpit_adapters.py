@@ -213,6 +213,19 @@ def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _benchmark_observation(row, receipt, pointer=None):
+    keys = (
+        'id', 'original_metric', 'metric', 'unit', 'value', 'boundary', 'timing_source',
+        'measurement_status', 'arm', 'role', 'test_id', 'workload', 'request', 'statistic', 'aggregation',
+        'report_sha256', 'report_pointer', 'recorded_at', 'candidate_id', 'request_id', 'factory_run_id',
+        'target_profile', 'memory_pool',
+    )
+    observation = {key: row[key] for key in keys if isinstance(row.get(key), (str, int, float))}
+    if receipt == 'lab_report' and not row.get('metric'):
+        observation['metric'] = row.get('name') or row.get('id')
+    return {**observation, 'receipt': receipt, 'report_pointer': observation.get('report_pointer') or pointer}
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
@@ -251,9 +264,11 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time',
         'p99_tail_latency', 'bit_exact_parity',
     }
-    for row in report_body.get('results') or []:
+    observations = []
+    for index, row in enumerate(report_body.get('results') or []):
         if not isinstance(row, dict):
             continue
+        observations.append(_benchmark_observation(row, 'lab_report', f'/body/results/{index}'))
         m_status = row.get('measurement_status')
         if m_status is not None and str(m_status).strip().lower() != 'measured':
             # Honesty boundary: simulated / missing / not_run rows must never emit 0 or fabricated values
@@ -273,6 +288,8 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         unified = str(row.get('unified_metric') or '').strip()
         if unified in safe_unified_terms and (arm_l in candidate_arms or not arm_l or unified not in metrics):
             metrics[unified] = val
+    if observations:
+        metrics['benchmark_observations'] = observations
     return metrics
 
 
@@ -1114,6 +1131,33 @@ class FactoryLoopAdapter:
             cand_rows: list[dict[str, Any]] = []
             for cand in wave.candidates:
                 dec = cand.decode
+                timing = cand.ttft_observation
+                if timing is None and certified_id and dec is not None and cand.source == f'{folder.name}-leaderboard.json':
+                    # The GUI Lab producer certifies this board and uses a streamed,
+                    # per-card p95. Require an observation on every pinned card.
+                    paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
+                    cards = handoff_doc.get('gpu_ids') or []
+                    if len(cards) == len(paired) == 2 and {str(row.get('gpu')) for row in paired} == set(map(str, cards)):
+                        observations = [engineering_report._number(row.get('ttft_p95_ms')) for row in paired]
+                        if all(value is not None and value > 0 for value in observations):
+                            timing = {
+                                'value': max(observations), 'unit': 'ms',
+                                'timing_source': 'client_stream_first_token',
+                                'boundary': 'client_request_to_first_token',
+                                'statistic': 'max across cards (p95)',
+                            }
+                provenance = {
+                    'kind': 'historical_measured' if dec is not None else 'unavailable',
+                    'receipt': cand.source,
+                    'row': cand.source_row,
+                    'recorded_at': (timing or {}).get('recorded_at'),
+                }
+                ttft = timing.get('value') if timing else None
+                ttft_provenance = (
+                    {**provenance, **{key: value for key, value in timing.items() if key != 'value'},
+                     'kind': 'historical_measured'} if timing else
+                    {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
+                )
                 ratio = None
                 ci95 = None
                 comp_base = None
@@ -1125,10 +1169,6 @@ class FactoryLoopAdapter:
                         ci95 = [round(iv[0], 4), round(iv[1], 4)] if iv else None
                         comp_base = base_label
                         break
-                if ratio is None and dec is not None and stock_baseline and stock_baseline > 0:
-                    ratio = round(dec / stock_baseline, 4)
-                    comp_base = 'wave stock'
-
                 c_stack, d_stack, r_stack = cand.stack()
                 is_pareto = bool(
                     cand.eligible
@@ -1145,7 +1185,10 @@ class FactoryLoopAdapter:
                     'control': cand.control,
                     'evaluated': cand.evaluated,
                     'decode_tok_s': round(dec, 2) if dec is not None else None,
-                    'ttft_ms': round(cand.ttft, 2) if cand.ttft is not None else None,
+                    'ttft_ms': round(ttft, 2) if ttft is not None else None,
+                    'benchmark_provenance': provenance,
+                    'ttft_provenance': ttft_provenance,
+                    'stock_comparison': cand.baseline if comp_base == 'same-GPU stock' else None,
                     'vram_peak_mib': cand.vram,
                     'speedup_x': ratio,
                     'ci95': ci95,
@@ -1328,6 +1371,17 @@ class FactoryLoopAdapter:
 
             campaign_group = folder.parent.name if folder.parent.name not in {'studio-runs', 'factory-home', ''} else None
 
+            visible_rows = cand_rows[:64]
+            comparison_rows = {
+                (row['source'], row['stock_comparison']['row'])
+                for row in visible_rows if row['stock_comparison'] is not None
+            }
+            # The display cap ranks by decode rate. Keep referenced stock rows
+            # even when that ordering puts them outside the first page.
+            visible_rows.extend(
+                row for row in cand_rows[64:]
+                if (row['source'], row['benchmark_provenance']['row']) in comparison_rows
+            )
             wave_obj = {
                 'wave_id': folder.name,
                 'label': wave.label,
@@ -1360,7 +1414,7 @@ class FactoryLoopAdapter:
                 'cc_actions': cc_actions[:12],
                 'ir_artifacts': ir_artifacts,
                 'report_artifacts': report_artifacts[:6],
-                'candidates': cand_rows[:64],
+                'candidates': visible_rows,
                 'pruned_decisions': pruned_list,
             }
             waves_out.append(wave_obj)
@@ -1648,6 +1702,7 @@ class LabBridgeAdapter:
             'report_valid': raw_report_valid,
             'checks_summary': _summarize_report_checks(report_body),
             'report_sha256': report_sha256,
+            'reported_at_iso': iso_utc(parse_timestamp(report_msg.get('at'))) if report_msg else None,
             'metrics': _extract_metrics_from_report(report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
@@ -1923,6 +1978,10 @@ class LabBridgeAdapter:
                 if not item.get('report_sha256') and mrun.get('report_sha256'):
                     item['report_sha256'] = str(mrun['report_sha256'])
             for row in meas_by_req.get(rid, []):
+                m_dict = item.setdefault('metrics', {})
+                m_dict.setdefault('benchmark_observations', []).append(
+                    _benchmark_observation(row, 'lab_measurement_index')
+                )
                 if not item.get('target_id') and row.get('target_id'):
                     item['target_id'] = str(row['target_id'])
                     item['accepted_by'] = item.get('accepted_by') or str(row['target_id'])
@@ -1941,7 +2000,6 @@ class LabBridgeAdapter:
                 arm = str(row.get('arm') or '').strip()
                 arm_l = arm.lower()
                 val = float(row['value'])
-                m_dict = item.setdefault('metrics', {})
                 if orig_m:
                     if arm:
                         m_dict.setdefault(f'{arm}:{orig_m}', val)
@@ -2050,6 +2108,13 @@ class LabBridgeAdapter:
                         existing[key] = item[key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
                     merged_metrics = {**(existing.get('metrics') or {}), **(item.get('metrics') or {})}
+                    if existing.get('report_sha256') == item.get('report_sha256'):
+                        merged_metrics['benchmark_observations'] = [
+                            *((existing.get('metrics') or {}).get('benchmark_observations') or []),
+                            *((item.get('metrics') or {}).get('benchmark_observations') or []),
+                        ]
+                    elif 'benchmark_observations' not in (item.get('metrics') or {}):
+                        merged_metrics.pop('benchmark_observations', None)
                     for key in ('state', 'verdict', 'valid', 'report_sha256', 'custody_available'):
                         existing[key] = item.get(key)
                     existing['metrics'] = merged_metrics

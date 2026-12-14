@@ -5,6 +5,7 @@
 import type {
   BenchmarkDimensionKey,
   BenchmarkDimensionScore,
+  BenchmarkProvenance,
   CapabilityStatus,
   CdrWaveArtifactRef,
   CdrWaveCandidate,
@@ -874,12 +875,12 @@ export interface DualRooflinePoint {
   decodeRawDisplay: string;
   // TTFT chart (right, log-log, feasible above blue lower bound)
   ttftNormI: number; // modeled estimate I/I* in [0.01 .. 10]
-  ttftNormLatency: number; // observed_ms / floor_ms >= 1 (lower is better)
-  ttftPlottedLatency: number; // clamped to [1 .. 100] for NVIDIA log10 axis display
+  ttftNormLatency: number | null; // observed_ms / floor_ms >= 1 (lower is better)
+  ttftPlottedLatency: number | null; // clamped to [1 .. 100] for NVIDIA log10 axis display
   ttftClippedHigh: boolean; // true when real ratio > 100x floor
   ttftLowerBound: number; // max(1, 1 / ttftNormI)
-  ttftX: number;
-  ttftY: number;
+  ttftX: number | null;
+  ttftY: number | null;
   ttftRawMs: number | null;
   ttftRawDisplay: string;
   // Gate status
@@ -950,6 +951,50 @@ export function classifyRooflineStratum(point: LiveBenchmarkPoint): RooflineStra
  *  - Matched-stratum Baseline -> Candidate arrows only (never connects unrelated configs)
  *  - Pareto frontier flags across (useful decode tok/s, peak memory) so tradeoffs are never hidden in one score.
  */
+export function benchmarkSourceLabel(provenance?: BenchmarkProvenance): string {
+  switch (provenance?.kind) {
+    case 'live_measured': return 'Live measured';
+    case 'historical_measured': return 'Historical measured';
+    case 'modeled': return 'Modeled';
+    default: return 'Unavailable';
+  }
+}
+
+export function benchmarkWaveLabel(waveId: string, label: string): string {
+  const match = /^run(\d+)-(\d+)(?:-|$)/i.exec(waveId);
+  return match ? `Run ${match[1]}.${match[2]}` : label;
+}
+
+export function bestWaveBenchmark<T>(rows: readonly T[], getCandidate: (row: T) => CdrWaveCandidate): T | null {
+  let best: T | null = null;
+  let peak = 0;
+  for (const row of rows) {
+    const candidate = getCandidate(row);
+    const rate = observedValue(candidate.decode_tok_s);
+    if (candidate.evaluated && candidate.eligible && rate !== null && rate > peak) {
+      best = row;
+      peak = rate;
+    }
+  }
+  return best;
+}
+
+function observedValue(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+export function clientTtftValue(
+  value: unknown,
+  provenance?: { kind: string; unit?: string; timing_source?: string; boundary?: string },
+): number | null {
+  if ((provenance?.kind === 'historical_measured' || provenance?.kind === 'live_measured')
+    && provenance.unit === 'ms' && provenance.timing_source === 'client_stream_first_token'
+    && provenance.boundary === 'client_request_to_first_token') {
+    return observedValue(value);
+  }
+  return null;
+}
+
 export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLogLogRooflineGeometry {
   const { plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
   const ridgeX = dualLogX(1);
@@ -968,8 +1013,8 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
 
   const measuredEntries = series
     .map((point, seriesIndex) => ({ point, seriesIndex }))
-    .filter(({ point }) => point.measured && point.dimensions.decode.measured && point.dimensions.decode.pct !== null);
-  const inFlightCount = series.length - measuredEntries.length;
+    .filter(({ point }) => point.measured && (observedValue(point.dimensions.decode.raw_value) !== null || clientTtftValue(point.dimensions.ttft.raw_value, point.dimensions.ttft.provenance) !== null));
+  const inFlightCount = series.filter((point) => point.status === 'running').length;
 
   const stratumCounts: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
   const stratumSeen: Record<RooflineStratum, number> = { iq2_xs: 0, mxfp4: 0, smoke: 0, other: 0 };
@@ -990,7 +1035,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     const taskLow = String(point.task_id ?? '').toLowerCase();
     const isBaseline = taskLow.includes('stock') || taskLow.includes('baseline');
 
-    const decRaw = typeof point.dimensions.decode.raw_value === 'number' ? point.dimensions.decode.raw_value : null;
+    const decRaw = point.dimensions.decode.measured ? observedValue(point.dimensions.decode.raw_value) : null;
     const decPct = Number(point.dimensions.decode.pct ?? 0);
     const decodeNormThr = Number(
       Math.max(0.01, Math.min(1, decRaw !== null ? decRaw / DECODE_CEIL_TOKS : decPct / 100)).toFixed(4),
@@ -1017,16 +1062,11 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
-    // TTFT latency lower bound (right chart): observed_ms / 102.0 ms (>= 1.0, lower is better)
-    const ttftRaw = typeof point.dimensions.ttft.raw_value === 'number' ? point.dimensions.ttft.raw_value : null;
-    const ttftNormLatency =
-      ttftRaw !== null && ttftRaw > 0
-        ? Number(Math.max(1.0, ttftRaw / TTFT_FLOOR_MS).toFixed(2))
-        : point.dimensions.ttft.pct
-          ? Number(Math.max(1.0, 100 / Math.max(1, point.dimensions.ttft.pct)).toFixed(2))
-          : 100.0;
-    const ttftClippedHigh = ttftNormLatency > 100;
-    const ttftPlottedLatency = Math.min(100, Math.max(1, ttftNormLatency));
+    const ttftRaw = point.dimensions.ttft.measured
+      ? clientTtftValue(point.dimensions.ttft.raw_value, point.dimensions.ttft.provenance) : null;
+    const ttftNormLatency = ttftRaw === null ? null : ttftRaw / TTFT_FLOOR_MS;
+    const ttftClippedHigh = ttftNormLatency !== null && ttftNormLatency > 100;
+    const ttftPlottedLatency = ttftNormLatency === null ? null : Math.min(100, Math.max(1, ttftNormLatency));
 
     // Prefill/TTFT typically operates at higher arithmetic intensity (near/above Ridge I/I* = 1)
     // Strictly enforce ttftNormLatency >= max(1, 1/ttftNormI) so feasible results always lie ABOVE blue floor.
@@ -1041,7 +1081,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
       ttftNormI = Math.pow(10, -0.18 + sProg * 0.58); // [0.66 .. 2.51]
     }
     // Guarantee feasible above lower bound: 1 / ttftNormI <= ttftNormLatency -> ttftNormI >= 1 / ttftNormLatency
-    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
+    ttftNormI = Number(Math.max(ttftNormLatency === null ? 0.01 : 1 / Math.max(1, ttftNormLatency), Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
     const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
 
     const peakMemGib = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
@@ -1050,7 +1090,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     const gateVerdict: 'PASS' | 'FAIL' | 'INCONCLUSIVE' =
       !point.guard_passed || memFail || qualFail
         ? 'FAIL'
-        : point.dimensions.quality.measured && point.dimensions.mem.measured
+        : point.dimensions.quality.measured && point.dimensions.mem.measured && ttftRaw !== null
           ? 'PASS'
           : 'INCONCLUSIVE';
 
@@ -1074,8 +1114,8 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
       ttftPlottedLatency,
       ttftClippedHigh,
       ttftLowerBound,
-      ttftX: dualLogX(ttftNormI),
-      ttftY: dualLogYTtft(ttftPlottedLatency),
+      ttftX: ttftPlottedLatency === null ? null : dualLogX(ttftNormI),
+      ttftY: ttftPlottedLatency === null ? null : dualLogYTtft(ttftPlottedLatency),
       ttftRawMs: ttftRaw,
       ttftRawDisplay: point.dimensions.ttft.raw_display,
       peakMemGib,
@@ -1084,7 +1124,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
   });
 
   // Compute Pareto frontier among non-smoke valid full-model candidates (maximize decode tok/s, minimize peak mem)
-  const fullCandidates = rawPoints.filter((p) => p.stratum !== 'smoke' && p.gateVerdict !== 'FAIL' && p.decodeRawTokS !== null);
+  const fullCandidates = rawPoints.filter((p) => p.stratum !== 'smoke' && p.gateVerdict !== 'FAIL' && p.decodeRawTokS !== null && p.peakMemGib !== null);
   for (const cand of fullCandidates) {
     const dominated = fullCandidates.some((other) => {
       if (other === cand) return false;
@@ -1108,8 +1148,8 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
   for (const stratum of ['iq2_xs', 'mxfp4'] as const) {
     const group = rawPoints.filter((p) => p.stratum === stratum);
     if (group.length < 2) continue;
-    const base = group.find((p) => p.isBaseline) ?? group[0];
-    const latestCand = [...group].reverse().find((p) => !p.isBaseline && p !== base) ?? group[group.length - 1];
+    const base = group.find((p) => p.isBaseline);
+    const latestCand = [...group].reverse().find((p) => !p.isBaseline);
     if (base && latestCand && base !== latestCand) {
       matchedArrows.push({
         stratum,
@@ -1405,11 +1445,11 @@ export interface WaveRooflinePoint {
   decodeX: number;
   decodeY: number;
   ttftNormI: number;
-  ttftNormLatency: number;
-  ttftPlottedLatency: number;
+  ttftNormLatency: number | null;
+  ttftPlottedLatency: number | null;
   ttftLowerBound: number;
-  ttftX: number;
-  ttftY: number;
+  ttftX: number | null;
+  ttftY: number | null;
   isLatestWinner: boolean;
   isPareto: boolean;
 }
@@ -1446,7 +1486,7 @@ export function computeWaveDualLogLogRoofline(
   const flatRows: Array<{ wave: CdrWaveSummary; cand: CdrWaveCandidate }> = [];
   for (const w of waves) {
     for (const c of w.candidates) {
-      if (c.evaluated && c.decode_tok_s !== null && c.decode_tok_s > 0) {
+      if (c.evaluated && observedValue(c.decode_tok_s) !== null) {
         flatRows.push({ wave: w, cand: c });
       }
     }
@@ -1492,15 +1532,12 @@ export function computeWaveDualLogLogRoofline(
     const decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, estimate)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
-    const ttftRaw = cand.ttft_ms;
-    const ttftNormLatency =
-      ttftRaw !== null && ttftRaw > 0
-        ? Number(Math.max(1.0, ttftRaw / profile.ttftFloorMs).toFixed(2))
-        : 1.5;
-    const ttftPlottedLatency = Math.min(100, Math.max(1, ttftNormLatency));
+    const ttftRaw = clientTtftValue(cand.ttft_ms, cand.ttft_provenance);
+    const ttftNormLatency = ttftRaw === null ? null : ttftRaw / profile.ttftFloorMs;
+    const ttftPlottedLatency = ttftNormLatency === null ? null : Math.min(100, Math.max(1, ttftNormLatency));
     const baseTtftLogI = q.includes('Q2') || q.includes('IQ2') ? 0.05 : -0.14;
     let ttftNormI = Math.pow(10, baseTtftLogI + prog * 0.50);
-    ttftNormI = Number(Math.max(1 / ttftNormLatency, Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
+    ttftNormI = Number(Math.max(ttftNormLatency === null ? 0.01 : 1 / Math.max(1, ttftNormLatency), Math.max(0.01, Math.min(10, ttftNormI))).toFixed(3));
     const ttftLowerBound = Number(Math.max(1, 1 / ttftNormI).toFixed(3));
 
     return {
@@ -1521,8 +1558,8 @@ export function computeWaveDualLogLogRoofline(
       ttftNormLatency,
       ttftPlottedLatency,
       ttftLowerBound,
-      ttftX: dualLogX(ttftNormI),
-      ttftY: dualLogYTtft(ttftPlottedLatency),
+      ttftX: ttftPlottedLatency === null ? null : dualLogX(ttftNormI),
+      ttftY: ttftPlottedLatency === null ? null : dualLogYTtft(ttftPlottedLatency),
       isLatestWinner: cand.eligible && decodeTokS === bestEligibleDecode,
       isPareto: false,
     };
@@ -1545,11 +1582,16 @@ export function computeWaveDualLogLogRoofline(
       }
     }
 
-    const ctrl = group.find((p) => p.candidate.control);
     const best = group
       .filter((p) => p.candidate.eligible && !p.candidate.control)
       .sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
-    if (ctrl && best && ctrl !== best) {
+    if (!best) continue;
+    const comparison = best.candidate.stock_comparison;
+    const ctrl = group.find((p) => p.waveId === best.waveId &&
+      (comparison
+        ? p.candidate.benchmark_provenance?.row === comparison.row && p.candidate.source === best.candidate.source
+        : p.candidate.control && p.candidate.gpu === best.candidate.gpu && p.candidate.stack?.R === best.candidate.stack?.R));
+    if (ctrl && ctrl !== best) {
       const speedupX =
         ctrl.candidate.decode_tok_s && best.candidate.decode_tok_s
           ? Number((best.candidate.decode_tok_s / ctrl.candidate.decode_tok_s).toFixed(3))
@@ -1668,7 +1710,7 @@ export function extractArmComparisonRows(
       metricName: 'client_ttft_ms',
       directionHint: 'ttft · client_stream_first_token',
       condition: 'submit → 1st tok',
-      refKeys: ['reference:client_ttft_ms', 'baseline:client_ttft_ms', 'reference:ttft_ms'],
+      refKeys: ['reference:client_ttft_ms', 'baseline:client_ttft_ms'],
     },
     {
       key: 'mem',
@@ -2537,7 +2579,7 @@ export function buildHillClimbTrajectory(
     return true;
   });
 
-  const activeWaves = matching.length > 0 ? matching : waves;
+  const activeWaves = matching;
   let runningDeliveries = 0;
   let prevMeasuredDecode: number | null = null;
   let firstMeasuredDecode: number | null = null;

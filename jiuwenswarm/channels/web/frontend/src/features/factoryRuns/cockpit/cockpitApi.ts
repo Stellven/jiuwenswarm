@@ -13,6 +13,23 @@ export type CapabilityStatus =
 
 export type BenchmarkDimensionKey = 'decode' | 'ttft' | 'mem' | 'quality' | 'p99';
 
+export interface BenchmarkProvenance {
+  kind: 'live_measured' | 'historical_measured' | 'modeled' | 'unavailable';
+  receipt?: string;
+  row?: number | null;
+  recorded_at?: string | null;
+  timing_source?: string;
+  boundary?: string;
+  unit?: string;
+  statistic?: string;
+  aggregation?: string;
+  workload?: string;
+  request?: string;
+  report_pointer?: string;
+  report_sha256?: string;
+  reason?: string;
+}
+
 export interface BenchmarkDimensionCeiling {
   label: string;
   unit: string;
@@ -27,6 +44,7 @@ export interface BenchmarkDimensionScore {
   delta: string | null;
   measured: boolean;
   guard_failed: boolean;
+  provenance?: BenchmarkProvenance;
 }
 
 export interface LiveBenchmarkPoint {
@@ -328,6 +346,9 @@ export interface CdrWaveCandidate {
   is_pareto: boolean;
   stack: { C: string; D: string; R: string };
   source: string;
+  benchmark_provenance?: BenchmarkProvenance;
+  ttft_provenance?: BenchmarkProvenance;
+  stock_comparison?: { candidate_id: string; gpu: string | number; decode_tok_s: number; row: number } | null;
 }
 
 export interface CdrWavePrunedDecision {
@@ -573,6 +594,56 @@ function apiUrl(path: string): string {
   return `${base}${path}`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasRecords(value: unknown, keys: string[]): value is Record<string, Record<string, unknown>> {
+  return isRecord(value) && keys.every((key) => isRecord(value[key]));
+}
+
+function recordList(value: unknown): value is Array<Record<string, unknown>> {
+  return Array.isArray(value) && value.every(isRecord);
+}
+
+function isBenchmarkScorecard(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.dimensions)) return false;
+  const dimensions = value.dimensions;
+  return ['decode', 'ttft', 'mem', 'quality', 'p99'].every((key) => {
+    const dim = dimensions[key];
+    return isRecord(dim) && typeof dim.measured === 'boolean' && typeof dim.raw_display === 'string';
+  });
+}
+
+function validateSnapshot(value: unknown): CockpitSnapshot {
+  if (!isRecord(value) || value.schema !== 'factory.cockpit-snapshot/1'
+    || typeof value.generated_at !== 'number' || !Number.isFinite(value.generated_at)
+    || !hasRecords(value.kpi, ['factory', 'lab', 'rsi', 'ie_per_hour'])
+    || !hasRecords(value.kpi.ie_per_hour, ['window_1h', 'window_24h', 'total'])
+    || !hasRecords(value.loops, ['factory', 'lab', 'rsi'])
+    || !['deliveries', 'lineages', 'slots', 'connections'].every((key) => recordList(value[key]))
+    || (value.backend_seams !== undefined && !recordList(value.backend_seams))
+    || !isRecord(value.live_benchmark) || !recordList(value.live_benchmark.series)
+    || !isRecord(value.live_benchmark.roofline)
+    || !value.live_benchmark.series.every(isBenchmarkScorecard)
+    || !isBenchmarkScorecard(value.live_benchmark.latest_scorecard)
+    || (value.cdr_waves !== undefined && (!isRecord(value.cdr_waves) || !recordList(value.cdr_waves.waves)
+      || !value.cdr_waves.waves.every((wave) => typeof wave.wave_id === 'string' && Array.isArray(wave.files)
+        && typeof wave.target_profile === 'string' && typeof wave.model === 'string' && recordList(wave.candidates)
+        && wave.candidates.every((row) => typeof row.id === 'string' && typeof row.quant === 'string'
+          && isRecord(row.stack)
+          && ['decode_tok_s', 'ttft_ms', 'vram_peak_mib', 'speedup_x'].every((key) =>
+            row[key] === null || (typeof row[key] === 'number' && Number.isFinite(row[key])))))))
+    || (value.continuous_runs !== undefined && (!isRecord(value.continuous_runs)
+      || !recordList(value.continuous_runs.campaigns)))
+    || (value.kernel_profile !== undefined && (!isRecord(value.kernel_profile)
+      || typeof value.kernel_profile.bottleneck_class !== 'string'
+      || !recordList(value.kernel_profile.top_kernels) || !recordList(value.kernel_profile.recommended_cc_targets)))) {
+    throw new Error('Invalid Cockpit telemetry snapshot');
+  }
+  return value as unknown as CockpitSnapshot;
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(apiUrl(path), {
     ...init,
@@ -722,7 +793,7 @@ export interface CcFactoryCatalogPayload {
 
 export const cockpitApi = {
   getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
-    return fetchJson<CockpitSnapshot>('/api/factory/cockpit/snapshot', { signal });
+    return fetchJson<unknown>('/api/factory/cockpit/snapshot', { signal }).then(validateSnapshot);
   },
 
   getLineage(refId: string, signal?: AbortSignal): Promise<CockpitLineage> {
@@ -845,8 +916,9 @@ export const cockpitApi = {
     };
   },
 
-  waveArtifactUrl(waveId: string, filename: string): string {
-    return apiUrl(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/artifact/${encodeURIComponent(filename)}`);
+  waveArtifactUrl(waveId: string, filename: string, row?: number | null): string {
+    const query = row == null ? '' : `?row=${row}`;
+    return apiUrl(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/artifact/${encodeURIComponent(filename)}${query}`);
   },
 
   async fetchWaveArtifactText(waveId: string, filename: string): Promise<string> {

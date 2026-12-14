@@ -71,13 +71,13 @@ export const REPO_FACTORY_ROOFLINE_SPEC = {
 
 export function computeRepoFactoryBenchmark(runs: TrackBRun[]): RepoFactoryBenchmarkSummary {
   const activeRunning = runs.some((r) =>
-    ['running', 'queued', 'queued_ssh'].includes(String(r.status || '').toLowerCase()),
+    !r.demo && isTrackBRunActive(String(r.status || '').toLowerCase()),
   );
 
   const completedWithMetrics = runs
     .filter((r) => {
       const dec = r.report?.metrics?.decode_tokens_per_second;
-      return r.status === 'completed' && typeof dec === 'number' && Number.isFinite(dec) && dec > 0;
+      return !r.demo && r.status === 'completed' && typeof dec === 'number' && Number.isFinite(dec) && dec > 0;
     })
     .slice()
     .sort((a, b) => {
@@ -337,6 +337,7 @@ export interface TrackBReport {
 }
 
 export interface TrackBRun {
+  demo?: true;
   run_id: string;
   repo_url: string;
   branch: string;
@@ -423,15 +424,16 @@ export function formatTrackBNavBadge(runs: TrackBRun[], online: boolean): {
   text?: string;
   alert?: boolean;
 } {
-  const activeCount = runs.filter((r) => isTrackBRunActive(r.status)).length;
+  const observedRuns = runs.filter((run) => !run.demo);
+  const activeCount = observedRuns.filter((r) => isTrackBRunActive(r.status)).length;
   if (activeCount > 0) {
     return { text: `${activeCount} Live`, alert: false };
   }
   if (!online) {
     return { text: undefined, alert: false };
   }
-  if (runs.length > 0) {
-    return { text: `${runs.length} Runs`, alert: false };
+  if (observedRuns.length > 0) {
+    return { text: `${observedRuns.length} Runs`, alert: false };
   }
   return { text: 'Ready', alert: false };
 }
@@ -846,6 +848,7 @@ export function buildInstantTrackBDemoRun(params: {
   ];
 
   const run: TrackBRun = {
+    demo: true,
     run_id: runId,
     repo_url: repoUrl,
     branch: tpl?.branch || 'main',

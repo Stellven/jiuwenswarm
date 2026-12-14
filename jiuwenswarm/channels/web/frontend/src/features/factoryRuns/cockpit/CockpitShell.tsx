@@ -814,7 +814,10 @@ export function CockpitShell({
             {tab !== 'track_b' && error && (
               <div className="ck-banner-notice" role="alert">
                 <span>
-                  <strong>Cockpit BFF Notice:</strong> {error} (retaining last verified telemetry snapshot)
+                  <strong>Cockpit telemetry</strong> · {error}{' '}
+                  {snapshot
+                    ? `· Stale snapshot from ${new Date(snapshot.generated_at * 1000).toISOString()}`
+                    : '· Benchmark observations unavailable'}
                 </span>
                 <button type="button" className="ck-btn ck-btn-ghost" onClick={() => void refresh()}>
                   Retry

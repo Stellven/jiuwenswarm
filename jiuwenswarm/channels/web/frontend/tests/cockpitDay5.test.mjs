@@ -29,6 +29,11 @@ import {
   rooflineRampPct,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
 
+const clientTiming = {
+  kind: 'historical_measured', unit: 'ms', timing_source: 'client_stream_first_token',
+  boundary: 'client_request_to_first_token',
+};
+
 test('ROOFLINE_DERIVATIONS covers all 5 physical product dimensions with inputs, formulas, and Q&A', () => {
   assert.deepEqual(DIMENSION_ORDER, ['decode', 'ttft', 'mem', 'quality', 'p99']);
   assert.equal(DIMENSION_META.ttft.title, 'CLIENT TTFT');
@@ -144,7 +149,7 @@ test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and T
       guard_passed: true,
       dimensions: {
         decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
-        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        ttft: { provenance: clientTiming, pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
         mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
         p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
@@ -159,7 +164,7 @@ test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and T
       guard_passed: true,
       dimensions: {
         decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
-        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        ttft: { provenance: clientTiming, pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
         mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
         p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
@@ -194,7 +199,7 @@ test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below 
       guard_passed: true,
       dimensions: {
         decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
-        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        ttft: { provenance: clientTiming, pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
         mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
         p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
@@ -209,7 +214,7 @@ test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below 
       guard_passed: true,
       dimensions: {
         decode: { pct: 23.5, raw_value: 12.88, raw_display: '12.9 tok/s', measured: true, guard_failed: false },
-        ttft: { pct: 7.9, raw_value: 1284.39, raw_display: '1284.4 ms', measured: true, guard_failed: false },
+        ttft: { provenance: clientTiming, pct: 7.9, raw_value: 1284.39, raw_display: '1284.4 ms', measured: true, guard_failed: false },
         mem: { pct: 100, raw_value: 88.5, raw_display: '88.5 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
         p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
@@ -224,7 +229,7 @@ test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below 
       guard_passed: true,
       dimensions: {
         decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
-        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        ttft: { provenance: clientTiming, pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
         mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
         quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
         p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
@@ -358,11 +363,13 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
       candidates: [
         {
           id: 'stock_q4km',
+          benchmark_provenance: { kind: 'historical_measured', row: 0 },
           quant: 'Q4_K_M',
           control: true,
           evaluated: true,
           decode_tok_s: 298.6,
           ttft_ms: 44.6,
+          ttft_provenance: clientTiming,
           vram_peak_mib: 7420,
           speedup_x: 1.0,
           ci95: [0.99, 1.01],
@@ -377,11 +384,13 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
         },
         {
           id: 'q4km_opt',
+          stock_comparison: { candidate_id: 'stock_q4km', gpu: 0, decode_tok_s: 298.6, row: 0 },
           quant: 'Q4_K_M',
           control: false,
           evaluated: true,
           decode_tok_s: 325.2,
           ttft_ms: 43.1,
+          ttft_provenance: clientTiming,
           vram_peak_mib: 7210,
           speedup_x: 1.089,
           ci95: [1.07, 1.11],
@@ -401,6 +410,7 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
           evaluated: true,
           decode_tok_s: 492.8,
           ttft_ms: 46.2,
+          ttft_provenance: clientTiming,
           vram_peak_mib: 6120,
           speedup_x: 1.6504,
           ci95: [1.62, 1.68],
@@ -467,6 +477,19 @@ test('wave Roofline highlights the pooled per-quant memory frontier and deduplic
     geometry.points.filter((point) => point.isPareto).map((point) => point.candidate.id),
     ['efficient', 'faster', 'separate-quant'],
   );
+});
+
+test('Roofline keeps missing, conflicting, and below-floor timing distinct', () => {
+  const candidates = [
+    { id: 'throughput-only', ttft_ms: null },
+    { id: 'server-prompt', ttft_ms: 52, ttft_provenance: { ...clientTiming, timing_source: 'server_timings.prompt_ms' } },
+    { id: 'below-modeled-floor', ttft_ms: 16, ttft_provenance: clientTiming },
+  ].map((row) => ({ quant: 'Q2_K', evaluated: true, eligible: true, decode_tok_s: 400, vram_peak_mib: null, ...row }));
+  const { points } = computeWaveDualLogLogRoofline([{
+    wave_id: 'provenance-fixture', target_profile: 'bluezone-sm89', candidates,
+  }], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.deepEqual(points.map((point) => point.ttftNormLatency), [null, null, 0.5]);
+  assert.deepEqual(points.map((point) => point.ttftY), [null, null, DUAL_ROOFLINE_BOUNDS.plotBottom]);
 });
 
 test('buildContinuousRunSchedule anchors iteration 1 to baseline and sets parent_winner=latest on 2..K (Issue #258)', () => {

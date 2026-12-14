@@ -218,6 +218,8 @@ def _start_mock_lab_gateway():
                             'id': 'm2',
                             'unified_metric': 'ttft',
                             'original_metric': 'ttft_ms',
+                            'timing_source': 'client_stream_first_token',
+                            'boundary': 'client_request_to_first_token',
                             'value': 136.0,
                             'unit': 'ms',
                             'measurement_status': 'measured',
@@ -807,8 +809,10 @@ def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch)
     ]}))
     (wave / 'seed-runtime-results.json').write_text(json.dumps([
         {'id': 'seed', 'quant': 'Q4_K_M', 'decode_tok_s': 552, 'parity': True, 'stage1_ok': True,
-         'gpu_results': {'tier2': [{'peak_vram_mb': 5100, 'ttft_p95_ms': 110},
-                                   {'vram_mib': 5200, 'ttft_p95_ms': 147}]}},
+         'gpu_results': {'tier2': [
+             {'peak_vram_mb': 5100, 'ttft_p95_ms': 110, 'timing_source': 'client_stream_first_token'},
+             {'vram_mib': 5200, 'ttft_p95_ms': 147, 'timing_source': 'client_stream_first_token'},
+         ]}},
     ]))
     measured = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']['waves'][0]
     assert measured['best_vram_mib'] == 5200

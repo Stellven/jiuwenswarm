@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { CdrWaveSummary, CdrWavesPayload } from './cockpitApi';
-import type { HardwareModelProfileSpec } from './cockpitModel';
+import { clientTtftValue, type HardwareModelProfileSpec } from './cockpitModel';
 
 interface CdrWaveCarryoverPanelProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -361,6 +361,7 @@ export function CdrWaveCarryoverPanel({
               </thead>
               <tbody>
                 {activeWave.candidates.map((c) => {
+                  const ttft = clientTtftValue(c.ttft_ms, c.ttft_provenance);
                   const xVal = c.speedup_x ?? 1.0;
                   const barPct = Math.min(100, Math.max(4, (xVal / maxSpeedupX) * 100));
                   const basePct = Math.min(100, (1.0 / maxSpeedupX) * 100);
@@ -445,7 +446,7 @@ export function CdrWaveCarryoverPanel({
                         )}
                       </td>
                       <td className="ck-mono" style={{ color: '#1e40af' }}>
-                        {c.ttft_ms !== null ? `${c.ttft_ms.toFixed(1)} ms` : '—'}
+                        {ttft !== null ? `${ttft.toFixed(2)} ms` : 'Unavailable'}
                       </td>
                       <td className="ck-mono" style={{ color: vramOver ? '#dc2626' : '#0f172a', fontWeight: vramOver ? 800 : 500 }}>
                         {c.vram_peak_mib !== null ? `${c.vram_peak_mib.toLocaleString()} MiB` : '—'}
