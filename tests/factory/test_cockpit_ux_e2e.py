@@ -413,6 +413,43 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         expect(page.get_by_role("button", name="Q4_K_M", exact=True)).to_have_count(0)
 
         page.get_by_role("button", name="All Strata", exact=True).click()
+        active.update(
+            blocker={"kind": "node_check_blocker", "node_id": "inspect", "reason": "Review model is required",
+                     "observed_at": 10, "category": "reviewer_configuration"},
+            last_progress={"label": "Candidate recorded", "at": 11},
+        )
+        page.reload()
+        expect(page.get_by_role("button", name="Blocked iter 3/5", exact=True)).to_have_count(2)
+        page.get_by_role("button", name="Overview", exact=True).click()
+        expect(tile).to_contain_text("Blocked")
+        tile.click()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_have_text("Iteration 3 / 5 · Blocked")
+        blocker = page.get_by_test_id("factory-runs-campaign-blocker")
+        expect(blocker).to_contain_text("Last recorded reviewer configuration blocker")
+        expect(blocker).to_contain_text("Review model is required")
+        expect(blocker.locator("time")).to_have_attribute("datetime", "1970-01-01T00:00:10.000Z")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress")).to_contain_text("Candidate recorded")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress").locator("time")).to_have_attribute(
+            "datetime", "1970-01-01T00:00:11.000Z"
+        )
+        active["operator_paused"] = True
+        page.reload()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_contain_text("Paused by operator")
+        expect(page.get_by_test_id("factory-runs-campaign-blocker")).to_have_count(0)
+        active.pop("operator_paused")
+        active.update(status="paused", factory_pause={
+            "observed_at": 12, "reason": "The reviewer model service rejected a required check.",
+            "action": "Restore the reviewer model service, then resume this Factory task.",
+        })
+        page.reload()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_have_text("Iteration 3 / 5 · Paused")
+        pause = page.get_by_test_id("factory-runs-campaign-pause")
+        expect(pause).to_contain_text("Restore the reviewer model service, then resume this Factory task.")
+        expect(pause.locator("time")).to_have_attribute("datetime", "1970-01-01T00:00:12.000Z")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress")).to_contain_text("Candidate recorded")
+        expect(page.get_by_test_id("continuous-run-stop-after-current")).to_have_count(0)
+        page.get_by_role("button", name=re.compile(r"^Live Benchmarking")).click()
+        expect(page.get_by_role("button", name="Paused iter 3/5", exact=True)).to_have_count(2)
         candidate["vram_peak_mib"] = 16377
         upstream["continuous_runs"]["active_campaign_id"] = None
         page.reload()

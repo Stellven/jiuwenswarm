@@ -9,6 +9,7 @@ import {
 import {
   HARDWARE_MODEL_PROFILES,
   buildContinuousRunSchedule,
+  continuousCampaignStatus,
   type HardwareProfileId,
 } from './cockpitModel';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
@@ -96,6 +97,14 @@ export function CdrWaveIntakeCard({
     }
     return serverLatest ?? null;
   }, [continuousRuns, localCampaign]);
+  const blocker = activeCampaign?.status === 'running' && !activeCampaign.operator_paused
+    ? activeCampaign.blocker
+    : undefined;
+  const blockerTime = blocker && new Date(blocker.observed_at * 1000);
+  const factoryPause = activeCampaign?.factory_pause;
+  const pauseTime = factoryPause && new Date(factoryPause.observed_at * 1000);
+  const lastProgress = activeCampaign?.last_progress;
+  const progressTime = lastProgress && new Date(lastProgress.at * 1000);
 
   const parentOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
@@ -408,17 +417,13 @@ export function CdrWaveIntakeCard({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
+              <span
+                className="ck-mono"
+                style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}
+                data-testid="factory-runs-campaign-status"
+              >
                 Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
-                {activeCampaign.status === 'running'
-                  ? activeCampaign.phase ?? 'Running'
-                  : activeCampaign.status === 'stopping_after_current'
-                    ? 'Stopping after current run'
-                    : activeCampaign.status === 'stopped_gracefully'
-                      ? 'Stopped gracefully'
-                      : activeCampaign.status === 'completed'
-                        ? 'Completed'
-                        : activeCampaign.status}
+                {continuousCampaignStatus(activeCampaign)}
               </span>
               <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
                 {activeCampaign.campaign_id} · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
@@ -448,6 +453,29 @@ export function CdrWaveIntakeCard({
               </button>
             )}
           </div>
+          {blocker && (
+            <p className="ck-pill ck-pill-amber" data-testid="factory-runs-campaign-blocker">
+              {blocker.category === 'reviewer_configuration' && 'Last recorded reviewer configuration blocker · '}
+              {blocker.node_id} · {blocker.reason}
+              {blockerTime && Number.isFinite(blockerTime.getTime()) && (
+                <> · <time dateTime={blockerTime.toISOString()}>{blockerTime.toLocaleString()}</time></>
+              )}
+            </p>
+          )}
+          {factoryPause && (
+            <p className="ck-pill ck-pill-amber" data-testid="factory-runs-campaign-pause">
+              {factoryPause.reason} {factoryPause.action}
+              {pauseTime && Number.isFinite(pauseTime.getTime()) && (
+                <> · <time dateTime={pauseTime.toISOString()}>{pauseTime.toLocaleString()}</time></>
+              )}
+            </p>
+          )}
+          {lastProgress && progressTime && Number.isFinite(progressTime.getTime()) && (
+            <p data-testid="factory-runs-campaign-last-progress">
+              Last progress · {lastProgress.label} ·{' '}
+              <time dateTime={progressTime.toISOString()}>{progressTime.toLocaleString()}</time>
+            </p>
+          )}
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
             {activeCampaign.iterations.map((it) => {
               const bg =
@@ -725,7 +753,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting}
+                disabled={isRunningCampaign || Boolean(factoryPause) || submitting}
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
               >
@@ -737,7 +765,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
+                disabled={isTailnetCockpit() && (isRunningCampaign || Boolean(factoryPause) || submitting)}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >

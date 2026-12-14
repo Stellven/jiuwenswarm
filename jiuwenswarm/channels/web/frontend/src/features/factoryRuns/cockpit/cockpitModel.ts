@@ -13,6 +13,7 @@ import type {
   CockpitLineage,
   CockpitSlot,
   CockpitSnapshot,
+  ContinuousRunCampaign,
   LabRequestDetail,
   LabRequestSummary,
   LiveBenchmarkPoint,
@@ -1336,8 +1337,27 @@ export function activeContinuousCampaign(snapshot: CockpitSnapshot | null) {
   const runs = snapshot?.continuous_runs;
   return runs?.campaigns.find((campaign) =>
     campaign.campaign_id === runs.active_campaign_id &&
-    (campaign.status === 'running' || campaign.status === 'stopping_after_current'),
+    (campaign.status === 'running' || campaign.status === 'stopping_after_current' || campaign.factory_pause),
   );
+}
+
+export function continuousCampaignStatus(campaign: ContinuousRunCampaign, showPhase = true): string {
+  switch (campaign.status) {
+    case 'running':
+      if (campaign.operator_paused) return 'Paused by operator';
+      if (campaign.blocker) return 'Blocked';
+      return (showPhase && campaign.phase) || 'Running';
+    case 'stopping_after_current':
+      return 'Stopping after current run';
+    case 'stopped_gracefully':
+      return 'Stopped gracefully';
+    case 'completed':
+      return 'Completed';
+    case 'paused':
+      return 'Paused';
+    default:
+      return campaign.status;
+  }
 }
 
 export function resolveActiveHardwareProfile(
