@@ -4,10 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
 from .telemetry import Recorder, Sampler, machine_static, summarize_window, proc_io_read_bytes, meminfo_gib, now, CATALOG, NSYS_IDS
-from .engine import (
-    LLAMACPP_RUNTIME_ENV_PREFIXES, Server, healthy, find_pid, speed_probe,
-    token_probs, stream_completion, filler_prompt,
-)
+from .engine import Server, healthy, find_pid, speed_probe, token_probs, stream_completion, filler_prompt
 from . import profile as nsys_profile
 from .gguf_info import expert_summary
 from .benchmarks import estimate_minutes, run_one
@@ -253,15 +250,7 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         manifest['engine']['executable_sha256'] = digest(Path(executable))
     release_path = os.environ.get('FACTORY_LAB_RELEASE')
     if release_path:
-        release = json.loads(Path(release_path).read_text())
-        manifest['release_digest'] = release['digest']
-        arms = ((release.get('document') or {}).get('launch') or {}).get('arms') or {}
-        if arms and not no_server:
-            controlled = {key for arm in arms.values() for key in arm.get('env', {})}
-            actual = {key: value for key, value in os.environ.items()
-                      if key in controlled or key.startswith(LLAMACPP_RUNTIME_ENV_PREFIXES)}
-            settings = json.dumps(actual, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-            manifest['engine']['sealed_launch_environment_sha256'] = hashlib.sha256(settings.encode()).hexdigest()
+        manifest['release_digest'] = json.loads(Path(release_path).read_text())['digest']
     asset_files = set()
     if cfg.get('tokenizer') and Path(cfg['tokenizer']).is_dir():
         asset_files.update(p for p in Path(cfg['tokenizer']).rglob('*') if p.is_file() and '.cache' not in p.parts)
