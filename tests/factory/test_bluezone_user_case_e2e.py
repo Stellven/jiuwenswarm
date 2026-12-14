@@ -17,10 +17,12 @@ Run live against Bluezone production daemons (100.95.174.50:19210):
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from contextlib import nullcontext
 import hashlib
 import json
 import os
+import subprocess
 import time
 import urllib.request
 from pathlib import Path
@@ -30,8 +32,8 @@ import pytest
 import yaml
 
 from jiuwenswarm.factory import (
-    agent_runtime, ai_planner, controller, gui_wave_executor, intent_compiler, lab_build,
-    plan_catalog, plan_ir, requirements, scheduler_handoff, tla_check, variant_matrix,
+    agent_runtime, ai_planner, contract, controller, gui_wave_executor, gui_wave_lab, intent_compiler, lab_build,
+    lab_manager, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph, tla_check, variant_matrix,
 )
 from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, resolve_target_spec
 
@@ -295,7 +297,7 @@ def test_uc3_wave_compiles_batches_within_planning_limits(
     monkeypatch.setattr(ai_planner, "synthesize", planner)
     handoff = Mock(return_value={"task_id": "fixture", "run_id": "fixture-run"})
     monkeypatch.setattr(scheduler_handoff, "ingest_graph_for_scheduler", handoff)
-    factory = Mock(run=AsyncMock())
+    factory = Mock(run=AsyncMock(return_value={"outcome": "partial"}))
     factory.store.get_task.return_value = {"allowed_effects": []}
     monkeypatch.setattr(controller, "Controller", lambda *_a, **_kw: factory)
     monkeypatch.setattr(gui_wave_executor, "_delivery_sources", lambda *_: [])
@@ -304,7 +306,7 @@ def test_uc3_wave_compiles_batches_within_planning_limits(
     wave = tmp_path / gui_wave_executor.wave_id(campaign_id, 1)
     wave.mkdir()
     # The fixture Scheduler returns no candidates, so the lab never starts.
-    with pytest.raises(RuntimeError, match="No admitted candidate built successfully"):
+    with pytest.raises(RuntimeError, match="No usable candidates"):
         asyncio.run(gui_wave_executor.execute_wave({
             "target_profile": BLUEZONE, "campaign_id": campaign_id,
             "prompt": "Improve decode throughput", "dimension_shape": {"C": 1, "D": 1, "R": 1},
@@ -317,6 +319,238 @@ def test_uc3_wave_compiles_batches_within_planning_limits(
     assert roots == {plan_catalog.CCS.resolve()}
     catalog = plan_catalog.load(plan_catalog.CCS)
     assert set(gui_wave_executor.CAPSULES) <= catalog["capsules"].keys()
+
+
+@pytest.fixture
+def managed_batch_wave(tmp_path, monkeypatch):
+    """Use local Git source custody and the real paired Lab with CPU-only measurements."""
+    monkeypatch.delenv("FACTORY_TARGET_SPEC_ROOT", raising=False)
+    monkeypatch.delenv("FACTORY_ONTOLOGY_DIR", raising=False)
+    monkeypatch.setattr(plan_ir, "MAX_STEPS", 16)
+    monkeypatch.setattr(tla_check, "MAX_PARALLEL", 4)
+    campaign = "crun-0123456789ab"
+    wave = tmp_path / gui_wave_executor.wave_id(campaign, 1)
+    wave.mkdir()
+    checkout = tmp_path / "source"
+    checkout.mkdir()
+    lab_build._git(checkout, "init", "-q")
+    code = checkout / "fixture.c"
+    code.write_text("int stock(void) { return 0; }\n")
+    lab_build._git(checkout, "add", code.name)
+    lab_build._git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                   "commit", "-qm", "Pinned stock")
+    revision = lab_build._git(checkout, "rev-parse", "HEAD")
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [16, 1], "gpu_us_per_token": 12.0}]}))
+    stock = tmp_path / "stock"
+    stock.write_bytes(b"fixture stock")
+    gpus = {"fixture-gpu-0": "0", "fixture-gpu-1": "1"}
+    monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gui_wave_executor, "_inputs",
+                        lambda _: {"profile": profile, "stock": stock, "model": stock, "cuda": tmp_path})
+    monkeypatch.setattr(gui_wave_executor, "_source_revision", lambda *_: revision)
+    monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: gpus)
+    monkeypatch.setattr(gui_wave_executor, "check_isolation", lambda: None)
+    monkeypatch.setattr(gui_wave_executor, "gpu_locks", lambda _: nullcontext())
+    monkeypatch.setattr(gui_wave_lab, "gpu_locks", lambda _: nullcontext())
+    requested, builds, measurements = [], [], []
+    homes = {}
+
+    def run(count, outcomes):
+        async def compile_batch(grounding, directory, *, delivery_count, **_kwargs):
+            batch_id = grounding["task_id"]
+            requested.append((batch_id, delivery_count))
+            directory.mkdir()
+            (directory / "contract.yaml").write_text(yaml.safe_dump({
+                "subject": {"machine": {"name": BLUEZONE}, "engine": {"revision": revision}},
+            }))
+            return {"state": "succeeded"}
+
+        async def plan_batch(_contract, path, **_kwargs):
+            attempt = len(requested)
+            outcome = outcomes.get(attempt, "delivered")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            if outcome == "rejected":
+                return {"state": "rejected", "error": "Invalid TaskInput"}
+            if outcome in {"exhausted", "timeout", "unknown", "model_error"}:
+                # Same fields as Planner's retained terminal round result.
+                problems = ["untrusted-provider-detail fixture-secret says timeout"]
+                verification = None
+                if outcome == "timeout":
+                    document = contract.load("star-deepseek-v2")["extensions"]["factory.node-contracts"]
+                    with monkeypatch.context() as patch:
+                        patch.setattr(tla_check, "tools", lambda: ("fixture-java", stock))
+                        patch.setattr(subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("TLC", 1)))
+                        checked = tla_check.check(document, path / "rounds/3/tla", timeout=1)
+                    verification = ai_planner._verification_summary(checked)
+                    assert verification["runs"][0]["error"] == "timeout"
+                    problems = checked["problems"]
+                result = {"layer": "tla" if verification else "parse", "problems": problems,
+                          "verification": verification}
+                if outcome == "unknown":
+                    result.update(layer="tla", error=problems[0])
+                if outcome == "model_error":
+                    result = {"error": problems[0]}
+                ai_planner._write(path / "rounds/3/result.json", result)
+                status = {"state": "failed", "round": 3, "rounds": 3, "last_problems": problems}
+                ai_planner._write(path / "status.json", status)
+                return status
+            return {"state": "succeeded"}
+
+        def handoff(_graph, home, **_kwargs):
+            batch_id, size = requested[-1]
+            outcome = outcomes.get(len(requested), "delivered")
+            if outcome == "invalid_handoff":
+                raise ValueError("Invalid Scheduler proof evidence")
+            task = {"task_id": batch_id, "allowed_effects": [],
+                    "source": {"pre_integration_commit": revision}}
+            store = Mock(home=home)
+            store.get_task.return_value = task
+            nodes, packages, artifacts = [], {}, {}
+            delivered = {"partial": 1, "partial_empty": 0, "over_budget": size + 1}.get(outcome, size)
+            for lane in range(delivered):
+                node_id = f"deliver-{lane}"
+                code.write_text(f"int candidate(void) {{ return {len(requested) * 100 + lane}; }}\n")
+                bundle = home / f"{node_id}.tar"
+                source = lab_build.make_bundle(checkout, revision, bundle)
+                artifacts[node_id] = {"location": bundle.name, "sha256": source["sha256"]}
+                identity = {key: source[key] for key in ("base_commit", "head_tree")}
+                packages[node_id] = {"contract": {"document": {"arms": [{"id": "candidate", "role": "candidate"}]}},
+                                     "lab_task": {"arms": {"candidate": {"subject": "source"}}},
+                                     "subjects": {"source": {"kind": "source", "identity": dict(identity, artifact_id=node_id)}}}
+                nodes.append({"kind": "deliver", "state": "done", "node_id": node_id,
+                              "evidence_ids": [node_id]})
+            nodes.extend({"kind": "deliver", "state": "ready", "node_id": f"deliver-{lane}"}
+                         for lane in range(delivered, size))
+            store.read.side_effect = lambda _task, ident: {"values": {"package_id": ident}}
+            store.artifact_bytes.side_effect = lambda _task, ident: json.dumps(packages[ident.split(":")[1]]).encode()
+            store.read_artifact.side_effect = lambda _task, ident: artifacts[ident]
+            if outcome == "bad_digest":
+                (home / "deliver-0.tar").write_bytes(b"different bytes")
+            if outcome == "bad_pin":
+                task["source"]["pre_integration_commit"] = "a" * 40
+            store.nodes = nodes
+            if outcome == "missing_custody":
+                nodes[0]["evidence_ids"] = []
+            homes[home] = Mock(store=store, run=AsyncMock(return_value={
+                "outcome": (
+                    "delivered" if outcome.startswith("bad_") or outcome in {"missing_custody", "over_budget"}
+                    else "partial" if outcome in {"partial_active", "partial_empty"} else outcome
+                ),
+                "active_jobs": [{"state": "running"}] if outcome == "partial_active" else [],
+            }))
+            return {"task_id": batch_id, "run_id": f"run-{len(requested)}"}
+
+        monkeypatch.setattr(intent_compiler, "compile_intent", compile_batch)
+        monkeypatch.setattr(requirements, "load", lambda path: yaml.safe_load(path.read_text()))
+        monkeypatch.setattr(ai_planner, "synthesize", plan_batch)
+        monkeypatch.setattr(scheduler_handoff, "ingest_graph_for_scheduler", handoff)
+        monkeypatch.setattr(controller, "Controller", lambda home, **_kw: homes[home])
+        monkeypatch.setattr(taskgraph, "plan_get", lambda store, _: {"nodes": store.nodes})
+        monkeypatch.setattr(lab_manager, "custody_receipt", lambda _store, _task, node, *_args:
+                            node["node_id"] if node["evidence_ids"] else None)
+        return asyncio.run(gui_wave_executor.execute_wave({
+            "target_profile": BLUEZONE, "campaign_id": campaign, "prompt": "Improve decode throughput",
+            "dimension_shape": {"C": 1, "D": 1, "R": 1}, "deliveries_per_run": count,
+        }, wave))
+
+    def build(_module, arguments, **_kwargs):
+        _, bundle, cache, _cuda = arguments
+        builds.append(lab_build.read_bundle(bundle)["source"]["head_tree"])
+        binary = cache / "llama-server"
+        binary.write_bytes(b"fixture executable")
+        return {"app": str(cache), "executable_sha256": lab_build.sha256_file(binary)}
+
+    def measure(binary, _inputs, gpu, _device, tier, _vram_limit):
+        measurements.append((binary == stock, gpu, tier))
+        return {"fixture": [{"tokens": [1], "text": "fixture", "stop_type": "eos",
+                             "decode_tok_s": 1.0 if binary == stock else 2.0,
+                             "ttft_ms": 1.0, "itl_p95_ms": 1.0}]}, 1
+
+    monkeypatch.setattr(gui_wave_executor, "lab_python", build)
+    monkeypatch.setattr(gui_wave_lab, "_measure_on_gpu", measure)
+    return run, wave, requested, builds, measurements, gpus
+
+
+@pytest.mark.parametrize(("count", "outcomes", "sizes", "survivors", "failures"), [
+    (5, {}, [4, 1], 5, []),
+    (5, {2: "exhausted"}, [4, 1], 4, [(2, "planner", "rounds_exhausted")]),
+    (6, {2: "model_error"}, [4, 2], 4, [(2, "planner", "model_call_failed")]),
+    (3, {1: "exhausted"}, [3], 0, [(1, "planner", "rounds_exhausted")]),
+    (9, {2: "timeout", 4: "timeout", 5: "timeout"}, [4, 4, 2, 2, 1, 1, 1], 8,
+     [(2, "planner", "tlc_timeout"), (4, "planner", "tlc_timeout"), (5, "planner", "tlc_timeout")]),
+    (7, {2: "timeout"}, [4, 3, 1, 2], 7, [(2, "planner", "tlc_timeout")]),
+    (6, {2: "partial"}, [4, 2], 5, [(2, "scheduler", "partial")]),
+    (6, {2: "partial_empty"}, [4, 2], 4, [(2, "scheduler", "partial")]),
+], ids=["normal", "late-planner-failure", "model-error", "no-candidates", "bounded-typed-timeout", "odd-typed-timeout",
+        "scheduler-partial", "scheduler-partial-empty"])
+def test_managed_batch_recovery(managed_batch_wave, count, outcomes, sizes, survivors, failures):
+    run, wave, requested, builds, measurements, gpus = managed_batch_wave
+    if not survivors:
+        with pytest.raises(RuntimeError, match="No usable candidates"):
+            run(count, outcomes)
+        assert builds == measurements == []
+        assert not (wave / "wave-handoff.json").exists()
+    else:
+        result = run(count, outcomes)
+        assert result["status"] == "completed"
+        handoff = gui_wave_executor.read_object(wave / "wave-handoff.json")
+        assert len(set(builds)) == len(builds) == survivors <= count
+        assert [row["source"]["head_tree"] for row in handoff["deliveries"]] == builds
+        assert lab_build._git(wave / "winner-source", "rev-parse", "HEAD^{tree}") == result["winner"]["head_tree"]
+        assert Counter((gpu, tier) for stock, gpu, tier in measurements if stock) == {
+            (gpu, tier): 1 for gpu in gpus for tier in (1, 2)
+        }
+        assert {row["batch_id"] for row in handoff["deliveries"]} == {
+            batch["batch_id"] for batch in handoff["pipeline"]
+        }
+        for row in handoff["deliveries"]:
+            index = row["batch_id"].rsplit("-batch", 1)[1]
+            bundle = wave / f"factory-{index}" / f'{row["node_id"]}.tar'
+            assert row["bundle_sha256"] == lab_build.sha256_file(bundle)
+    assert requested == [(f"{wave.name}-batch{i}", size) for i, size in enumerate(sizes, 1)]
+    receipts = wave / "batch-failures.json"
+    if failures:
+        evidence = gui_wave_executor.read_object(receipts)["failures"]
+        assert "fixture-secret" not in receipts.read_text()
+        assert [(row["batch_id"], row["requested_size"], row["phase"], row["reason"]) for row in evidence] == [
+            (*requested[i - 1], phase, reason) for i, phase, reason in failures
+        ]
+        if survivors:
+            assert handoff["batch_failures"] == evidence
+        if "timeout" in outcomes.values():
+            all_batches = {row["batch_id"]: row for row in handoff["pipeline"] + evidence}
+            for row in evidence:
+                receipt = wave / row["plan_id"] / "rounds" / str(row["round"]) / "result.json"
+                assert gui_wave_executor.read_object(receipt)["verification"]["runs"][0]["error"] == "timeout"
+                children = [child["requested_size"] for child in all_batches.values()
+                            if child.get("retry_of") == row["batch_id"]]
+                size = row["requested_size"]
+                assert sorted(children) == ([size // 2, size - size // 2] if size > 1 else [])
+    else:
+        assert not receipts.exists()
+
+
+@pytest.mark.parametrize(("outcome", "error", "match"), [
+    ("cancelled", asyncio.CancelledError, None),
+    ("rejected", RuntimeError, "Planner"),
+    ("unknown", RuntimeError, "Planner"),
+    ("invalid_handoff", ValueError, "Invalid Scheduler proof evidence"),
+    ("paused", RuntimeError, "Scheduler"),
+    ("partial_active", RuntimeError, "Scheduler"),
+    ("bad_pin", ValueError, "pinned source revision"),
+    ("over_budget", ValueError, "requested batch delivery budget"),
+    ("missing_custody", ValueError, "custody"),
+    ("bad_digest", ValueError, "stored digest"),
+])
+def test_managed_batch_recovery_fails_closed(managed_batch_wave, outcome, error, match):
+    run, wave, requested, builds, measurements, _gpus = managed_batch_wave
+    with pytest.raises(error, match=match):
+        run(5, {2: outcome})
+    assert [size for _, size in requested] == [4, 1]
+    assert builds == measurements == []
+    assert not (wave / "wave-handoff.json").exists()
 
 
 # ---------------------------------------------------------------------------
