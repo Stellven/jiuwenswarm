@@ -1,6 +1,6 @@
 cc: '2'
 id: runtime.build_mamba_spec_rollback
-version: 1.0.0
+version: 1.0.1
 materials:
   method:
     path: METHOD.md
