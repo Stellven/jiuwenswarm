@@ -9,6 +9,7 @@ MAX_TRACE_BYTES = 32 * 1024
 MAX_PROMPT_BYTES = 128 * 1024
 READS = {'read', 'inspect'}
 CHANGES = {'write', 'edit', 'localcommit', 'apply_input'}
+SOURCE_TOOLS = READS | CHANGES | {'find'}
 
 
 class CoverageError(ValueError):
@@ -147,7 +148,7 @@ def project(packet, traces, archived_call):
     by_native = defaultdict(list)
     aliases = defaultdict(list)
     problems, incidents, local_patches = [], [], []
-    seen_results = set()
+    seen_results, finds = set(), {}
     for row in calls:
         if 'ts' in row and row.get('call_id'):
             by_native[row['call_id']].append(row)
@@ -164,9 +165,20 @@ def project(packet, traces, archived_call):
         if 'local_patch' in row:
             local_patches.append(_fields(row, 'call_id', 'call', 'result_sha256', 'state', 'local_patch'))
             continue
-        if submitted.get('cc') != CC or _cap(submitted) not in READS | CHANGES:
+        cap = _cap(submitted)
+        if submitted.get('cc') != CC or cap not in SOURCE_TOOLS:
             continue
-        if row.get('state') in ('succeeded', 'failed', 'blocked', 'skipped') and row.get('call'):
+        if cap == 'find' and not _negative(row) and (found := row.get('found_source')):
+            if found.get('path') != submitted.get('source_inputs', {}).get('path') or not _sha(found.get('sha256')):
+                incidents.append(dict(_incident(submitted | row), reason='source find identity differs from the request'))
+                problems.append('a scoped source find result has an invalid file identity')
+            else:
+                finds[alias] = dict(call=alias, capability=cap, observed_at=submitted['time'],
+                                    file=_fields(found, 'path', 'sha256'),
+                                    request=submitted['source_inputs'],
+                                    evidence=_fields(found, 'next_line', 'lines', 'matches', 'also_found'),
+                                    **_fields(row, 'result_sha256'))
+        elif row.get('state') in ('succeeded', 'failed', 'blocked', 'skipped') and row.get('call'):
             native_id = row['call']
             aliases[native_id].append(alias)
             if native_id not in by_native:
@@ -177,16 +189,18 @@ def project(packet, traces, archived_call):
             incidents.append(dict(_incident(submitted), reason='missing or unknown source tool result'))
             problems.append('a scoped source tool result is unresolved')
     for alias, row in by_alias.items():
-        if _cap(row) in READS | CHANGES and alias not in seen_results:
+        if _cap(row) in SOURCE_TOOLS and alias not in seen_results:
             incidents.append(dict(_incident(row), reason='no source tool result recorded'))
             problems.append('a scoped source call has no recorded result')
 
-    files, checkouts, citations = _claims(packet, set(by_native) | set(by_alias))
+    files, checkouts, citations = _claims(packet, set(by_native) | set(finds) | {
+        alias for alias, row in by_alias.items() if _cap(row) in SOURCE_TOOLS})
     relevant = set(files)
     for subject in packet['outputs'].values():
         relevant.update(subject.get('file_versions', {}))
     alias_to_native = {alias: native for native, ids in aliases.items() for alias in ids}
     cited_native = {alias_to_native.get(ref, ref) for ref in citations}
+    relevant.update(finds[ref]['file']['path'] for ref in citations if ref in finds)
     authenticated, read_versions, inspect_versions, latest = {}, {}, {}, {}
     selected = set(cited_native)
     ordered = sorted(by_native, key=lambda call: (
@@ -244,9 +258,17 @@ def project(packet, traces, archived_call):
         if not any(row['latest']['release_matches_review'] and all(
                 row['checkout'].get(k) == v for k, v in checkout.items()) for row in inspect_versions.values()):
             problems.append('no authenticated inspection matches a submitted checkout and revision')
+    cited_finds = {}
+    for ref, receipt in finds.items():
+        if ref not in citations:
+            continue
+        supporters = [group['latest'] for group in read_versions.values() if group['latest']['release_matches_review']
+                      and all(group['file'][k] == v for k, v in receipt['file'].items())]
+        if supporters:
+            cited_finds[ref] = dict(receipt, corroborating_read=supporters[-1]['call'])
     for ref, assertions in sorted(citations.items()):
-        receipt = authenticated.get(alias_to_native.get(ref, ref))
-        if not receipt or not receipt['release_matches_review'] or any(
+        receipt = cited_finds.get(ref) or authenticated.get(alias_to_native.get(ref, ref))
+        if not receipt or not receipt.get('release_matches_review', ref in cited_finds) or any(
                 (receipt.get('file', {}).get('path'), receipt.get('file', {}).get('sha256')) != identity
                 for identity in assertions):
             problems.append(f'a cited source receipt could not be matched to the submission: {ref}')
@@ -259,4 +281,5 @@ def project(packet, traces, archived_call):
                                     incidents=len(incidents)),
                 read_versions=list(read_versions.values()), inspections=list(inspect_versions.values()),
                 receipts=[authenticated[call] for call in ordered if call in selected and call in authenticated],
+                source_finds=list(cited_finds.values()),
                 local_patches=local_patches, incidents=incidents), list(dict.fromkeys(problems))

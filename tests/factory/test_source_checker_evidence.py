@@ -100,6 +100,23 @@ def test_missing_citation_is_not_replaced_by_a_successful_read_of_same_path():
     assert problems
 
 
+def test_cited_source_find_is_linked_to_inline_host_evidence():
+    from jiuwenswarm.factory.node_check import _tool_trace
+
+    read = backend(1)
+    find = dict(call_id='find-call', cc=evidence.CC, capability='find', time=2,
+                source_inputs={'path': PATH, 'start_line': 7})
+    payload = dict(path=PATH, sha256=AFTER, lines=[dict(line=7, text='int a;')], next_line=None)
+    observed = _tool_trace('find-call', dict(status='success', result=dict(isError=False, content=[
+        dict(type='text', text=json.dumps(payload))])), source_audit=True, source_find=True)
+    shown, problems = project(packet(calls=['find-call']), trace([read, find], [observed]),
+                              {read['call_id']: source(1)})
+    assert not problems
+    receipt, = shown['source_finds']
+    assert receipt['corroborating_read'] == read['call_id']
+    assert receipt['evidence']['lines'] == payload['lines']
+
+
 def test_overflow_and_audit_are_persisted_before_model_spend(store, monkeypatch):
     store.create_task({'task_id': 'source-review', 'objective': 'Review source evidence'})
     from jiuwenswarm.factory import node_check
@@ -113,8 +130,30 @@ def test_overflow_and_audit_are_persisted_before_model_spend(store, monkeypatch)
         node_check.NodeChecks(store)._bound_source_checker(request, values, packet(), trace(rows))
     assert error.value.code == 'source_evidence_budget'
     artifact = values['source_checker_audit']
-    data = store.artifact_bytes('source-review', artifact['artifact_id'])
+    path = store.home / artifact['location']
+    assert path.stat().st_mode & 0o777 == 0o600
+    data = path.read_bytes()
     assert hashlib.sha256(data).hexdigest() == artifact['sha256']
     saved = json.loads(data)
     assert saved['traces']['calls'] == rows
     assert len(saved['projection']['incidents']) == len(rows)
+
+
+def test_source_checker_declines_same_unjudgeable_request_before_reviewer(store):
+    from test_muse_evidence_bindings import contract
+    from test_node_check_integration import isolated_node
+
+    scope = dict(node_id='sources', kind='inspect', objective='Read engine source',
+                 outputs=[dict(name='map', kind='evidence')],
+                 ccs=[dict(cc=evidence.CC, outputs=['map'], checker={'tools': []})], verifier={'review': True})
+    runner = isolated_node(store, contract(), scope)
+    record = store.append_observation('task', dict(kind='source_map', values={
+        'node_id': 'sources', 'source_files': [dict(path=PATH, sha256=AFTER, bounded_read_call_ids=['missing'])]}))
+    args = dict(candidates={'map': {'refs': {'evidence_ids': [record['obs_id']]}}},
+                step_claim='Read the exact source snapshot', background=False)
+    result = runner.start('task', 'sources', 'cc:' + evidence.CC, **args)
+    assert result['error_kind'] == 'missing_input' and result['evidence_diagnostic'] == 'source_evidence_unresolved'
+    assert not result['passed'] and not runner.reviewer.packets
+    again = runner.start('task', 'sources', 'cc:' + evidence.CC, **args)
+    assert again['cached'] and again['request_seq'] == result['request_seq']
+    assert not runner.reviewer.packets

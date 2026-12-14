@@ -1701,7 +1701,8 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False, source_audit=False):
+def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False, source_audit=False,
+                source_find=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1720,6 +1721,9 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
             receipt['error_code'] = result['error']['code']
         if source_audit and result.get('error'):
             receipt['tool_error'] = True
+        if source_find and 'path' in result and 'sha256' in result:
+            receipt['found_source'] = _trace_fields(result, ('path', 'sha256', 'next_line', 'lines', 'matches', 'also_found'))
+            break
         if result.get('cc') == '2':
             receipt.update(_trace_fields(result, ('call', 'release', 'capability', 'outcome', 'state')))
             if source_audit and result.get('state') not in (None, 'succeeded') and isinstance(result.get('reason'), str):
@@ -1795,6 +1799,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                         owner, capability = 'factory.source_workbench', 'edit'
                     elif tool['name'] == 'cc.cc_source_apply_input':
                         owner, capability = 'factory.source_workbench', 'apply_input'
+                    elif source_audit and tool['name'] == 'cc.cc_source_find':
+                        owner, capability = source_check_evidence.CC, 'find'
                     if not visible(owner, capability):
                         continue
                     turn = event.get('turn')
@@ -1809,7 +1815,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     call_ids[call_id] = owner, capability
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     if source_audit and owner == source_check_evidence.CC:
-                        binding['source_inputs'] = _trace_fields(addressed, ('path', 'prefix', 'offset', 'limit'))
+                        binding['source_inputs'] = _trace_fields(addressed, ('path', 'prefix', 'offset', 'limit', 'start_line'))
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
                                       arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
@@ -1818,7 +1824,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     owner, capability = call_ids[call_id]
                     tool_results.append(_tool_trace(
                         call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
-                        local_patch_check=local_patch_check(owner, capability), source_audit=source_audit))
+                        local_patch_check=local_patch_check(owner, capability), source_audit=source_audit,
+                        source_find=source_audit and capability == 'find'))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -2457,9 +2464,7 @@ class NodeChecks:
                             raise source_check_evidence.CoverageError('source_prompt_budget',
                                 f'Complete Source Workbench prompt requires {len(prompt)} bytes; '
                                 f'limit is {source_check_evidence.MAX_PROMPT_BYTES}')
-                        self.store.put_artifact(task_id, aid, prompt, 'text/plain; charset=utf-8', None)
-                        artifacts.append(aid)
-                        values.update(packet_sha256=_sha(packet), prompt_sha256=_sha(prompt), prompt_artifact=aid)
+                        values.update(packet_sha256=_sha(packet), source_checker_prompt=self._retain_source_review(prompt))
                     else:
                         values['packet_sha256'] = _sha(packet)
                     inconclusive = None
@@ -2525,34 +2530,57 @@ class NodeChecks:
                 pass
         else:
             values['decided_by'] = 'host'
-        if audit := values.get('source_checker_audit'):
-            artifacts.append(audit['artifact_id'])
         return self._record(task_id, node_id, values, artifacts)
 
+    def _retain_source_review(self, data):
+        """Durably retain private checker bytes outside the agent's scoped artifact API."""
+        digest = _sha(data)
+        root = self._root() / 'source-evidence'
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.store._fsync_dir(self.store.home)
+        self.store._fsync_dir(root.parent)
+        target = root / digest
+        if not target.exists():
+            with tempfile.TemporaryDirectory(dir=root) as staging:
+                pending = Path(staging) / 'data'
+                with pending.open('xb') as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(pending, target)
+        elif _sha(target.read_bytes()) != digest:
+            raise ExecutionError('Retained Source Workbench evidence differs from its digest')
+        self.store._fsync_dir(root)
+        return dict(sha256=digest, size=len(data), location=target.relative_to(self.store.home).as_posix())
+
     def _bound_source_checker(self, req, values, packet, traces):
-        from functools import partial
         from jiuwenswarm.ccv2.ccv2 import Host
 
         policy = source_check_evidence
-        projection, problems = policy.project(packet, traces, partial(Host.archived_call, self.store.home / 'ccstore'))
+        ccstore = self.store.home / 'ccstore'
+        if (ccstore / 'calls.sqlite').is_file():
+            with Host.archived_calls(ccstore) as read:
+                projection, problems = policy.project(packet, traces, read)
+        else:
+            def unavailable(call):
+                raise ValueError('Capsule call archive unavailable')
+            projection, problems = policy.project(packet, traces, unavailable)
         # A model turn cannot follow the host's audit link. Save the complete projection inputs
         # and incident list before deciding whether the supplied evidence fits inline.
         audit = dict(format=policy.FORMAT, reservation=_trace_fields(req, ('task_id', 'node_id', 'key', 'request_seq',
                          'binding', 'candidates')), reviewing_release=packet['reviewing_release'],
                      traces=traces, projection=projection, problems=problems)
-        data = policy.encode(audit)
-        aid = f'node-check-source-audit-{_sha(data)}'
-        stored = self.store.put_artifact(req['task_id'], aid, data, 'application/json', None)
-        values['source_checker_audit'] = _trace_fields(stored, ('artifact_id', 'sha256', 'size'))
-        compact = dict(projection, audit=values['source_checker_audit'])
+        values['source_checker_audit'] = self._retain_source_review(policy.encode(audit))
+        compact = dict(projection, audit=_trace_fields(values['source_checker_audit'], ('sha256', 'size')))
         size = len(policy.encode(compact))
         if size > policy.MAX_TRACE_BYTES:
             raise policy.CoverageError('source_evidence_budget',
                 f'Complete Source Workbench trace evidence requires {size} bytes; limit is {policy.MAX_TRACE_BYTES}')
         if problems:
             raise policy.CoverageError('source_evidence_unresolved',
-                f'Source Workbench cannot authenticate the candidate evidence: {problems[0]} '
-                f'({len(problems)} coverage issues; see {aid})')
+                f'Source Workbench cannot authenticate the candidate evidence: {problems[0][:300]} '
+                f'({len(problems)} coverage issues)')
         if any(subject.get('truncated') for subject in packet['outputs'].values()):
             raise policy.CoverageError('source_candidate_truncated', 'The exact source candidate exceeds the diff budget')
         records = [record for subject in packet['outputs'].values() for record in subject.get('records', [])]

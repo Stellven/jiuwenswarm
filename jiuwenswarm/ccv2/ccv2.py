@@ -571,7 +571,21 @@ class Host:
     @classmethod
     def archived_call(cls, store, call_id):
         """Verify the retained request, selected release and exact output without opening a writer."""
+        with cls.archived_calls(store) as read:
+            return read(call_id)
+
+    @classmethod
+    @contextmanager
+    def archived_calls(cls, store):
+        """Verify a set of archived calls using one read-only ledger and release validation per digest."""
         store = Path(store).resolve(strict=True)
+        declarations = {}
+        uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            yield lambda call_id: cls._archived_call(store, db, declarations, call_id)
+
+    @classmethod
+    def _archived_call(cls, store, db, declarations, call_id):
         if not isinstance(call_id, str) or str(uuid.UUID(call_id)) != call_id:
             raise ValueError('Invalid capsule call ID')
         folder = store / 'attempts' / call_id
@@ -585,16 +599,16 @@ class Host:
 
         request, request_sha = read('request.json')
         receipt, receipt_sha = read('receipt.json')
-        uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
+        row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
         provenance = receipt['provenance']
         if (not row or row[0] != request_sha or json.loads(row[1]) != receipt
                 or receipt['call'] != call_id or receipt['state'] != 'succeeded'
                 or request['release'] != receipt['release'] or request['release'] != provenance['source_release']
                 or request['capability'] != receipt['capability'] or request['inputs'] != provenance['inputs']):
             raise ValueError('Capsule call differs from the persisted host request or receipt')
-        declaration, _ = cls.verified_release(store, receipt['release'])
+        if receipt['release'] not in declarations:
+            declarations[receipt['release']], _ = cls.verified_release(store, receipt['release'])
+        declaration = declarations[receipt['release']]
         capability = declaration['capabilities'][receipt['capability']]
         for name, value in receipt['outputs'].items():
             spec = port(capability['gives'][name], declaration['defs'])
