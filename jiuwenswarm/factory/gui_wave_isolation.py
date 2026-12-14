@@ -16,6 +16,23 @@ GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
 @contextmanager
+def file_lease(path, conflict, *, create=False):
+    """Use the incumbent lock inode. Recovery never provisions an ownership lock."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('Ownership lock must be a regular file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(conflict) from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def gpu_locks(gpus):
     root = os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:

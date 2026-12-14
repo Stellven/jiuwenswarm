@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 import yaml
 
 from .contract import atomic_json
-from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
+from .gui_wave_isolation import GPU_UUID, check_isolation, file_lease, gpu_locks, lab_python
 from .redact import sanitize
 
 BLUEZONE = 'bluezone-sm89'
@@ -30,6 +30,7 @@ WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
 WAVE_ID = re.compile(WAVE_PATTERN)
 MANAGED_WINNER = re.compile(rf'({WAVE_PATTERN})-[1-9][0-9]*')
 ACTOR_MODEL = 'gpt-6.2-sol'
+WAVE_CONFLICT = 'Another Cockpit worker owns the wave lab'
 CAPSULES = (
     'profiler.cuda_op_timer', 'compute.kernel_variant_evolver', 'compute.mamba_moe_fusion_methods',
     'runtime.speculative_decode_suite', 'compute.moe_router_fusion_methods',
@@ -116,6 +117,48 @@ def wave_id(campaign_id, iteration):
     return value
 
 
+def worker_environment():
+    env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+    env.pop('COCKPIT_OPERATOR_TOKEN', None)
+    env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
+    env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+    return env
+
+
+def reviewer_configured():
+    from .node_check import default_reviewer
+    try:
+        return default_reviewer() is not None
+    except (OSError, ValueError):
+        return False
+
+
+def worker_preflight():
+    from .agent_runtime import runtime_problems
+    if problems := runtime_problems('actor', model=ACTOR_MODEL):
+        raise ValueError(', '.join(problems))
+    if not reviewer_configured():
+        raise ValueError('Factory reviewer configuration is missing or invalid')
+
+
+def completed_wave(directory, spec):
+    wave = directory.name
+    result = read_object(directory / 'wave-result.json')
+    if result.get('wave_id') != wave or result.get('status') != 'completed' or result.get('error'):
+        raise ValueError('Wave worker did not return matching completion evidence')
+    handoff = read_object(directory / 'wave-handoff.json')
+    board = read_object(directory / f'{wave}-leaderboard.json')
+    if (handoff.get('schema') != 'factory.wave-handoff/1'
+            or handoff.get('campaign_id') != wave or board.get('campaign_id') != wave
+            or handoff.get('target_profile') != spec['target_profile']):
+        raise ValueError('Wave artifacts do not match the active wave')
+    winner = _winner(handoff, board)
+    retained = result.get('winner') or {}
+    if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
+        raise ValueError('Worker winner does not match the certified leaderboard')
+    return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
+
+
 class WaveExecutor:
     def __init__(self, root=None):
         self.root = Path(root).expanduser().resolve() if root else _configured_path(
@@ -157,20 +200,27 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / '.gui-wave.lock').open('a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError('Another Cockpit worker owns the wave lab') from None
-            directory.mkdir(mode=0o700)
+        with file_lease(self.root / '.gui-wave.lock', WAVE_CONFLICT, create=True) as lease:
             request = directory / 'wave-request.json'
             outcome = directory / 'wave-result.json'
             parent = self._parent(campaign, spec)
-            write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
-            env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
-            env.pop('COCKPIT_OPERATOR_TOKEN', None)
-            env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-            env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+            envelope = sanitize(dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
+            if directory.exists():
+                from .gui_wave_recovery import retained_path
+                if read_object(retained_path(request)) != envelope:
+                    raise ValueError('Retained wave request differs from the managed iteration')
+                if not outcome.is_file():
+                    raise ValueError('Retained wave needs explicit campaign recovery')
+                if command == [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                    from .gui_wave_recovery import certify_completion
+                    return certify_completion(directory, envelope)[0]
+                for path in (outcome, directory / 'wave-handoff.json', directory / f'{wave}-leaderboard.json'):
+                    retained_path(path)
+                return completed_wave(directory, envelope)
+            directory.mkdir(mode=0o700)
+            write_json(request, envelope)
+            env = worker_environment()
+            env['FACTORY_GUI_WAVE_LEASE_FD'] = str(lease)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:
@@ -178,6 +228,7 @@ class WaveExecutor:
                         raise RuntimeError('Cockpit is shutting down')
                     child = subprocess.Popen(
                         [*command, str(request), str(outcome)], env=env, start_new_session=True,
+                        pass_fds=(lease,),
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                     )
                     self._process = child
@@ -199,19 +250,7 @@ class WaveExecutor:
             result = read_object(outcome) if outcome.is_file() else {}
             if code or result.get('error'):
                 raise RuntimeError(result.get('error') or f'Wave worker exited {code}; see worker.log')
-            if result.get('wave_id') != wave or result.get('status') != 'completed':
-                raise ValueError('Wave worker did not return matching completion evidence')
-            handoff = read_object(directory / 'wave-handoff.json')
-            board = read_object(directory / f'{wave}-leaderboard.json')
-            if (handoff.get('schema') != 'factory.wave-handoff/1'
-                    or handoff.get('campaign_id') != wave or board.get('campaign_id') != wave
-                    or handoff.get('target_profile') != spec['target_profile']):
-                raise ValueError('Wave artifacts do not match the active wave')
-            winner = _winner(handoff, board)
-            retained = result.get('winner') or {}
-            if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
-                raise ValueError('Worker winner does not match the certified leaderboard')
-            return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
+            return completed_wave(directory, spec)
 
     def _parent(self, campaign, spec):
         candidate = spec.get('resolved_parent_winner')
@@ -275,7 +314,7 @@ def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _delivery_sources(ctrl, task_id, directory):
+def _delivery_sources(ctrl, task_id):
     from . import lab_build, lab_manager, taskgraph
 
     store = ctrl.store
@@ -285,7 +324,7 @@ def _delivery_sources(ctrl, task_id, directory):
     for node in nodes:
         if node.get('kind') != 'deliver' or node.get('state') != 'done':
             continue
-        custody = lab_manager.custody_receipt(store, task, node)
+        custody = lab_manager.custody_receipt(store, task, node, node['evidence_ids'])
         if not custody:
             continue
         custody_row = store.read(task_id, custody)
@@ -316,8 +355,8 @@ def _delivery_sources(ctrl, task_id, directory):
                 raise ValueError('Bluezone source deliveries must ship the pinned Git base bundle')
             if any(source[key] != identity[key] for key in ('base_commit', 'head_tree')):
                 raise ValueError('Lab source bundle differs from the admitted source identity')
-            deliveries.append({'id': f'{directory.name}-{len(deliveries) + 1}', 'source': source,
-                               'bundle': path, 'package_id': package_id, 'node_id': node['node_id']})
+            deliveries.append({'source': source, 'bundle': path, 'bundle_sha256': artifact['sha256'],
+                               'package_id': package_id, 'node_id': node['node_id']})
     if not deliveries:
         raise ValueError('Scheduler produced no completed source deliveries with current Lab custody')
     return deliveries
@@ -372,7 +411,6 @@ def _retain_winner_source(directory, contender):
 
 async def execute_wave(spec, directory):
     from . import ai_planner, intent_compiler, lab_build, plan_catalog, requirements, scheduler_handoff
-    from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
     from .gui_wave_lab import benchmark
@@ -380,8 +418,7 @@ async def execute_wave(spec, directory):
 
     if spec['target_profile'] != BLUEZONE:
         raise ValueError('The integrated GUI lab supports bluezone-sm89')
-    if problems := runtime_problems('actor', model=ACTOR_MODEL):
-        raise ValueError(', '.join(problems))
+    worker_preflight()
     inputs = _inputs(directory.parent)
     gpus = _gpu_ids()
     check_isolation()
@@ -505,7 +542,7 @@ async def execute_wave(spec, directory):
                 ctrl.store.put_artifact(task_id, evidence_id, evidence, 'application/json', None)
                 ctrl.store.append_observation(task_id, dict(sanitize(feedback), source_artifacts=[evidence_id]))
             await ctrl.run(task_id)
-            batch_deliveries = _delivery_sources(ctrl, task_id, directory)
+            batch_deliveries = _delivery_sources(ctrl, task_id)
             for row in batch_deliveries:
                 tree = row['source']['head_tree']
                 if tree in head_trees:
@@ -587,14 +624,40 @@ async def execute_wave(spec, directory):
 
 
 def main():
+    if sys.argv[1:2] == ['recover']:
+        from .gui_wave_recovery import main as recover
+        return recover(sys.argv[2:])
     request, output = map(Path, sys.argv[1:])
+    path = output.parent.parent / '.gui-wave.lock'
+    inherited = os.environ.pop('FACTORY_GUI_WAVE_LEASE_FD', None)
     try:
-        result = asyncio.run(execute_wave(read_object(request), output.parent))
+        if inherited is None:
+            with file_lease(path, WAVE_CONFLICT, create=True):
+                return _run_worker(request, output)
+        fd = int(inherited)
+        if not os.path.samestat(os.fstat(fd), path.lstat()):
+            raise ValueError('Invalid inherited wave lease')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.set_inheritable(fd, False)
+        return _run_worker(request, output)
+    except (OSError, RuntimeError, ValueError):
+        print('Could not acquire the managed wave lease', file=sys.stderr)
+        return 1
+
+
+def _run_worker(request, output):
+    directory = output.parent
+    progress = ('factory-*', 'intent-*', 'plan-*', 'builds', 'lab', 'winner-source', 'wave-handoff.json')
+    if output.exists() or output.is_symlink() or any(any(directory.glob(pattern)) for pattern in progress):
+        print('Retained wave needs explicit campaign recovery', file=sys.stderr)
+        return 1
+    try:
+        result = asyncio.run(execute_wave(read_object(request), directory))
+        write_json(output, result)
+        return 0
     except Exception as exc:
         write_json(output, {'status': 'failed', 'error': sanitize(str(exc))[:600]})
         return 1
-    write_json(output, result)
-    return 0
 
 
 if __name__ == '__main__':

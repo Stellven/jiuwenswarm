@@ -3071,6 +3071,32 @@ class RsiBridgeAdapter:
 # Continuous Run (N-Iteration Sequential Hill-Climb) Controller (Issue #258)
 # ---------------------------------------------------------------------------
 
+def apply_iteration_completion(camp, row, outcome, finished):
+    """Apply the normal iteration completion to the owning campaign record."""
+    idx = row['iteration']
+    row['status'] = str(outcome.get('status') or 'completed')
+    row['intent_id'] = outcome.get('intent_id') or row['intent_id']
+    row['best_candidate_id'] = outcome.get('best_candidate_id') or row['best_candidate_id']
+    if outcome.get('wave_id'):
+        camp['wave_id'] = row['wave_id'] = outcome['wave_id']
+    if outcome.get('best_decode_tok_s') is not None:
+        speed = row['best_decode_tok_s'] = outcome['best_decode_tok_s']
+        if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
+            camp['best_tok_s'] = speed
+    row['note'] = str(outcome.get('note') or row['note'])[:240]
+    row['finished_at'] = camp['updated_at'] = finished
+    camp['updated_at_iso'] = iso_utc(finished)
+    camp['completed_iterations'] = idx
+    if idx == camp['iterations_k']:
+        camp['status'] = 'completed'
+    elif camp['stop_after_current']:
+        for remaining in camp['iterations'][idx:]:
+            if remaining['status'] == 'pending':
+                remaining['status'] = 'skipped'
+                remaining['note'] = 'Halted cleanly via Stop After Current Run'
+        camp['status'] = 'stopped_gracefully'
+
+
 class ContinuousRunController:
     """Manages sequential K-iteration optimization campaigns with parent_winner='latest' carryover
     and graceful Stop-After-Current-Run halting (never corrupts the active iteration).
@@ -3294,30 +3320,10 @@ class ContinuousRunController:
                 if camp is None:
                     return
                 it = camp['iterations'][idx - 1]
-                it['status'] = str(outcome.get('status') or 'completed')
-                it['intent_id'] = outcome.get('intent_id') or it['intent_id']
-                it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
-                if outcome.get('wave_id'):
-                    camp['wave_id'] = it['wave_id'] = outcome['wave_id']
-                if outcome.get('best_decode_tok_s') is not None:
-                    speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
-                    if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
-                        camp['best_tok_s'] = speed
-                it['note'] = str(outcome.get('note') or it['note'])[:240]
-                it['finished_at'] = time.time()
+                apply_iteration_completion(camp, it, outcome, time.time())
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
-                camp['completed_iterations'] = idx
-                camp['updated_at'] = it['finished_at']
-                camp['updated_at_iso'] = iso_utc(camp['updated_at'])
-
-                # Check graceful halt right after iteration i finishes cleanly
-                if camp['stop_after_current'] and idx < camp['iterations_k']:
-                    for rem in camp['iterations'][idx:]:
-                        if rem['status'] == 'pending':
-                            rem['status'] = 'skipped'
-                            rem['note'] = 'Halted cleanly via Stop After Current Run'
-                    camp['status'] = 'stopped_gracefully'
+                if camp['status'] in {'completed', 'stopped_gracefully'}:
                     return
 
         with self._lock:

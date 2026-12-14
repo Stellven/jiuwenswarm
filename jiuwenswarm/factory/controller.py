@@ -667,7 +667,10 @@ class Controller:
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
     async def run(self, task_id):
-        with self._lock():
+        return await self._run(task_id, self._lock())
+
+    async def _run(self, task_id, ownership):
+        with ownership:
             task = self.store.get_task(task_id)
             state = self._load(task_id)
             if 'pending_turn_rev' in state:
