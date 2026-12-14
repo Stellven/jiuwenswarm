@@ -120,6 +120,29 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 await self.service.invoke_governed("one", timeout_s=1)
         self.assertEqual(self.transport.calls, [])
 
+    async def test_governed_submission_phase_and_native_input_items(self):
+        request = self.transport.request
+
+        async def fail_account(method, params):
+            if method == 'account/read':
+                raise CodexError('RUNTIME_DISCONNECTED')
+            return await request(method, params)
+
+        with patch.object(self.transport, 'request', fail_account):
+            with self.assertRaisesRegex(CodexError, 'RUNTIME_DISCONNECTED') as failure:
+                await self.service.invoke_governed(('one', 'two'), timeout_s=1)
+        self.assertIs(failure.exception.turn_submission_started, False)
+
+        self.transport.fail_turn = True
+        self.transport.runtime_version = '0.175.0'
+        with self.assertRaisesRegex(CodexError, 'RUNTIME_ERROR') as failure:
+            await self.service.invoke_governed(('one', 'two'), model='selected', timeout_s=1)
+        self.assertIs(failure.exception.turn_submission_started, True)
+        self.assertEqual(failure.exception.observation['runtime_version'], '0.175.0')
+        self.assertIsNone(failure.exception.observation['turn_id'])
+        turn = next(params for method, params in self.transport.calls if method == 'turn/start')
+        self.assertEqual(turn['input'], [{'type': 'text', 'text': 'one'}, {'type': 'text', 'text': 'two'}])
+
     async def test_unconfigured_governed_effort_preserves_existing_requests(self):
         with patch.dict(os.environ, {"JIUWENSWARM_GOVERNED_REASONING_EFFORT": ""}):
             await self.service.invoke_governed("one", timeout_s=1)

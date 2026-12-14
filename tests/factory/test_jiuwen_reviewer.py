@@ -10,7 +10,7 @@ from jiuwenswarm.factory.node_check import ExecutionError, JiuwenReviewer, _role
 
 
 @pytest.mark.parametrize('failure', [ConnectionError, RuntimeError])
-def test_reviewer_reports_transport_failure_as_retryable_execution_error(monkeypatch, failure):
+def test_reviewer_redacts_unclassified_transport_failure(monkeypatch, failure):
     from jiuwenswarm.factory import deep_agent_runtime
 
     async def unavailable(**settings):
@@ -91,3 +91,81 @@ def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monke
     first, second = transports
     assert first.loop is not second.loop
     assert all(client.closed_on is client.loop and client.loop.is_closed() for client in transports)
+
+
+@pytest.mark.parametrize(('mode', 'attempts'), [
+    ('success', 1), ('transient', 2), ('connect_failure', 2), ('auth', 1),
+    ('uncertain', 1), ('refusal', 1), ('lost_response', 1),
+])
+def test_reviewer_sdk_with_codex_bridge(monkeypatch, mode, attempts):
+    import httpx
+    import openai
+    from platform import system
+    from jiuwenswarm.factory.node_check import PermanentReviewError, _checked_role_reply, _classify_error_kind
+    from jiuwenswarm.factory.review_instructions import review_instruction
+    from jiuwenswarm.server.runtime.codex_subscription.factory_api import create_app
+    from jiuwenswarm.server.runtime.codex_subscription.transport import CodexError
+
+    if mode == 'success':
+        prompt = ('"\n' * 39_342 + '雪' + 'fixture evidence and receipt ' * 40_000)[:991_830]
+    else:
+        prompt = 'test evidence'
+    verdict = {'verdict': 'pass', 'rules': [{'rule': 'fixture', 'status': 'pass', 'evidence': 'fixture receipt'}],
+               'findings': []}
+    dispatched, requests = [], []
+
+    async def invoke(items, **options):
+        dispatched.append(1)
+        assert options['deny_native_tools'] and review_instruction('checker') in options['system']
+        assert prompt in items[0] and review_instruction('checker') not in items[0]
+        if mode == 'transient' and len(dispatched) == 1:
+            exc = CodexError('RUNTIME_DISCONNECTED')
+            exc.turn_submission_started = False
+            raise exc
+        if mode == 'uncertain':
+            raise CodexError('DELIVERY_UNKNOWN')
+        if mode == 'refusal':
+            text = '{"refusal":"Unable to judge"}'
+        else:
+            text = json.dumps(verdict)
+        return {'text': text, 'identity': {'effective': 'fixture'},
+                'usage': {'input_tokens': 250_000, 'output_tokens': 30}}
+
+    app = create_app(invoke, model='fixture', token='fixture-token')
+    native = httpx.ASGITransport(app=app)
+
+    async def send(request):
+        requests.append(1)
+        assert str(request.url) == 'http://127.0.0.1:5175/v1/chat/completions'
+        if mode == 'lost_response':
+            raise httpx.ReadTimeout('Response lost after request submission', request=request)
+        if mode == 'connect_failure' and len(requests) == 1:
+            raise httpx.ConnectError('Connection unavailable before HTTP submission', request=request)
+        return await native.handle_async_request(request)
+
+    class LocalClient(httpx.AsyncClient):
+        def __init__(self, **options):
+            super().__init__(**dict(options, proxy=None, trust_env=False, transport=httpx.MockTransport(send)))
+
+    sdk_init = openai.AsyncOpenAI.__init__
+
+    def initialize_sdk(client, *args, **options):
+        sdk_init(client, *args, **options)
+        # Set the diagnostic OS header without the SDK's worker-thread wakeup.
+        # The managed test sandbox denies socketpair writes by asyncio.
+        client._platform = system()
+
+    monkeypatch.setattr(openai.AsyncOpenAI, '__init__', initialize_sdk)
+    monkeypatch.setattr(httpx, 'AsyncClient', LocalClient)
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'wrong-token' if mode == 'auth' else 'fixture-token')
+    monkeypatch.setenv('FACTORY_TRANSPORT_RETRY_BASE_SEC', '0')
+    reviewer = JiuwenReviewer('http://127.0.0.1:5175/v1', 'fixture', timeout=10)
+    if mode in ('success', 'transient', 'connect_failure'):
+        reply = reviewer(prompt, role='checker')
+        assert _checked_role_reply(reply, 'checker', {}) == (verdict, True)
+    else:
+        with pytest.raises(PermanentReviewError) as caught:
+            reviewer(prompt, role='checker')
+        assert _classify_error_kind(caught.value) == 'stable_defect'
+    assert len(requests) == attempts
+    assert len(dispatched) == (0 if mode in ('auth', 'lost_response') else 1 if mode == 'connect_failure' else attempts)

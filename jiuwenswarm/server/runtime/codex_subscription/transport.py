@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import subprocess
 from importlib.metadata import version
 from pathlib import Path
@@ -97,6 +98,7 @@ class AppServerTransport:
         self._write_lock = asyncio.Lock()
         self._reader = None
         self._ownership_handle = None
+        self.runtime_version = None
 
     def _claim_profile(self):
         handle = (self.root / "app-server.lock").open("a+b")
@@ -187,7 +189,13 @@ class AppServerTransport:
                     stderr=asyncio.subprocess.DEVNULL, limit=4 * 1024 * 1024, **kwargs,
                 )
                 self._reader = asyncio.create_task(self._read(self.process))
-                await self.request("initialize", {"clientInfo": {"name": "ai4r", "version": "0.1.0"}, "capabilities": {"experimentalApi": True}})
+                self.runtime_version = None
+                initialized = await self.request("initialize", {"clientInfo": {"name": "ai4r", "version": "0.1.0"}, "capabilities": {"experimentalApi": True}})
+                user_agent = initialized.get('userAgent')
+                if isinstance(user_agent, str):
+                    reported = re.match(r'^[A-Za-z0-9_-]+/(\d+\.\d+\.\d+(?:[-+][.\w-]+)?)(?: |$)', user_agent, re.ASCII)
+                    if reported:
+                        self.runtime_version = reported[1]
                 await self._send({"method": "initialized"})
             except BaseException as exc:
                 await self.close()
@@ -198,7 +206,9 @@ class AppServerTransport:
     async def _send(self, message, *, wire_observer=None):
         async with self._write_lock:
             if not self.process or self.process.returncode is not None:
-                raise CodexError("RUNTIME_DISCONNECTED")
+                error = CodexError("RUNTIME_DISCONNECTED")
+                error.before_write = True
+                raise error
             try:
                 raw = (json.dumps(message) + "\n").encode()
                 if wire_observer is not None:
@@ -221,7 +231,9 @@ class AppServerTransport:
         except asyncio.TimeoutError:
             # A timed-out mutation may have been accepted. Close instead of replay.
             await self.close()
-            raise CodexError("DELIVERY_UNKNOWN") from None
+            error = CodexError("DELIVERY_UNKNOWN")
+            error.operation = method
+            raise error from None
         except CodexError as error:
             error.operation = method
             raise

@@ -20,7 +20,7 @@ from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
 
-from .transport import retry_model_call
+from .transport import ModelRefusal, retry_model_call
 
 DEFAULT_MAX_TOOL_OUTPUT_BYTES = 8192
 SCHEDULER_SOFT_BUDGET = 12
@@ -190,7 +190,10 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
 class _TransportRetryModel(Model):
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
-        return await retry_model_call(lambda: invoke(*args, **kwargs))
+        reply = await retry_model_call(lambda: invoke(*args, **kwargs))
+        if reply.finish_reason == 'content_filter':
+            raise ModelRefusal('Model refused the completion')
+        return reply
 
 
 def build_openai_model(

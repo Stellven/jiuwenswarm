@@ -15,14 +15,21 @@ class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
+class ModelRefusal(RuntimeError):
+    """The provider explicitly refused the completion."""
+
+
 def is_transient_transport(exc):
     """Classify structured provider errors, including causes wrapped by openJiuwen."""
     while exc is not None:
-        if isinstance(exc, (TimeoutError, ConnectionResetError, httpx.TimeoutException,
-                            httpx.RemoteProtocolError, openai.APIConnectionError)):
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
             return True
+        # An SDK connection wrapper can also mean a read/write failure after
+        # submission. Only its typed pre-connection cause establishes safety.
         if isinstance(exc, (openai.APIStatusError, httpx.HTTPStatusError)):
             status = exc.response.status_code
+            if exc.response.headers.get('x-should-retry') == 'false':
+                return False
             return status in {429, 502, 503, 504} or (
                 isinstance(exc, openai.InternalServerError) and 500 <= status < 600)
         exc = exc.__cause__

@@ -331,7 +331,7 @@ class SubscriptionService:
             raise CodexError("RUNTIME_TIMEOUT") from None
         return {"success": True, "interrupted": True, "session_id": session_id, "request_id": request_id}
 
-    async def invoke_governed(self, prompt: str, *, model=None, timeout_s: float = 120,
+    async def invoke_governed(self, prompt: str | tuple[str, ...], *, model=None, timeout_s: float = 120,
                               system: str | None = None, _trace=None, local_conversation=False,
                               reasoning_effort: str | None = None, expected_account_fingerprint=None,
                               deny_native_tools=False):
@@ -346,7 +346,9 @@ class SubscriptionService:
         turn is submitted. The environment pin applies only to governed research,
         while local conversation retains its existing behavior unless explicit.
         """
-        if not isinstance(prompt, str) or not prompt.strip() or not 0 < timeout_s <= 600:
+        texts = (prompt,) if isinstance(prompt, str) else prompt
+        if (not isinstance(texts, tuple) or not texts or not all(isinstance(text, str) for text in texts)
+                or not any(text.strip() for text in texts) or not 0 < timeout_s <= 600):
             raise CodexError("INVALID_INPUT")
         requested_effort = reasoning_effort
         if requested_effort is None and not local_conversation:
@@ -369,7 +371,10 @@ class SubscriptionService:
         run = {"request_id": key[1], "queue": queue, "turn": None,
                "thread": None, "cancel": False, "done": asyncio.Event()}
         completed = False
+        submission_started = False
         effective_model = None
+        runtime_version = None
+        effective_effort = None
         usage = {"input_tokens": None, "output_tokens": None,
                  "cost_amount": None, "currency": None, "unavailable_reasons": []}
         parts = {}
@@ -394,12 +399,13 @@ class SubscriptionService:
             return await self.transport.request(method, params, wire_observer=_trace.request_observer(method))
 
         def observed_failure():
-            if not run['turn'] and not effective_model and not any(usage[key] is not None for key in ('input_tokens','output_tokens')):
+            if not run['thread'] and not runtime_version and not any(usage[key] is not None for key in ('input_tokens','output_tokens')):
                 return None
             observed_usage=dict(usage)
             observed_usage['unavailable_reasons']=[f'{field}: not reported by packaged Codex'
                 for field in ('input_tokens','output_tokens','cost_amount','currency') if usage[field] is None]
-            return {'identity':{'requested':model or 'codex-default','effective':effective_model,
+            return {'thread_id': run['thread'], 'turn_id': run['turn'], 'runtime_version': runtime_version,
+                'reasoning_effort': effective_effort, 'identity':{'requested':model or 'codex-default','effective':effective_model,
                     'basis':'packaged app-server thread/start resolved model' if effective_model else 'effective model not reported'},
                 'usage':observed_usage,'provider_request_id':None,'observed_runtime':True}
 
@@ -416,6 +422,7 @@ class SubscriptionService:
             async with asyncio.timeout(timeout_s):
                 async with self._account_lock:
                     status = await self._status()
+                    runtime_version = getattr(self.transport, 'runtime_version', None)
                     if status["state"] != "ready":
                         raise CodexError("SUBSCRIPTION_REQUIRED" if status["state"] == "subscription_required" else "SIGN_IN_REQUIRED")
                     if not self.account_fingerprint:
@@ -440,15 +447,17 @@ class SubscriptionService:
                     if _trace is not None:
                         _trace.bind_thread(run['thread'])
                     effective_model = result.get("model")
+                    effective_effort = result.get('reasoningEffort')
                     if model and effective_model != model:
                         raise CodexError('MODEL_IDENTITY_MISMATCH')
                     # Match the pinned host helper's canonical app-server
                     # ThreadStartResponse field, never infer a default effort.
-                    if requested_effort is not None and result.get("reasoningEffort") != requested_effort:
+                    if requested_effort is not None and effective_effort != requested_effort:
                         raise CodexError("REASONING_EFFORT_MISMATCH")
                     self.transport.listeners.add(receive)
+                submission_started = True
                 result = await native_request("turn/start", {
-                    "threadId": run["thread"], "input": [{"type": "text", "text": prompt}],
+                    "threadId": run["thread"], "input": [{"type": "text", "text": text} for text in texts],
                     "model": model, "approvalPolicy": "never",
                     **({"effort": requested_effort} if requested_effort is not None else {}),
                 })
@@ -483,6 +492,18 @@ class SubscriptionService:
                         turn = params["turn"]
                         completed = True
                         if turn.get("status") != "completed":
+                            detail = (turn.get('error') or {}).get('codexErrorInfo')
+                            if detail == 'contextWindowExceeded':
+                                raise CodexError('CONTEXT_WINDOW_EXCEEDED')
+                            if detail == 'unauthorized':
+                                raise CodexError('SIGN_IN_REQUIRED')
+                            if detail == 'modelNotFound':
+                                raise CodexError('MODEL_IDENTITY_MISMATCH')
+                            if detail in ('usageLimitExceeded', 'sessionBudgetExceeded', 'apiKeySpendLimitExceeded',
+                                          'projectSpendLimitExceeded', 'organizationSpendLimitExceeded'):
+                                raise CodexError('USAGE_LIMIT_EXCEEDED')
+                            if detail in ('cyberPolicy', 'bioPolicy', 'misalignmentPolicyViolation', 'tooManyDenials'):
+                                raise CodexError('MODEL_POLICY_REFUSAL')
                             raise CodexError("TURN_FAILED")
                         messages = [item["text"] for item in turn.get("items", [])
                                     if item.get("type") == "agentMessage" and isinstance(item.get("text"), str)]
@@ -493,7 +514,8 @@ class SubscriptionService:
                                                          for field in ("input_tokens", "output_tokens", "cost_amount", "currency")
                                                          if usage[field] is None]
                         return {"text": text, "thread_id": run["thread"], "turn_id": run["turn"],
-                                "provider_request_id": None, "usage": usage,
+                                "provider_request_id": None, "usage": usage, "runtime_version": runtime_version,
+                                "reasoning_effort": effective_effort,
                                 "identity": {"requested": model or "codex-default",
                                              "effective": effective_model,
                                              "basis": "packaged app-server thread/start resolved model" if effective_model else "effective model not reported"},
@@ -534,6 +556,8 @@ class SubscriptionService:
                 raise failure from None
             finally:
                 if failure is not None:
+                    failure.turn_submission_started = submission_started and not (
+                        getattr(failure, 'operation', None) == 'turn/start' and getattr(failure, 'before_write', False))
                     observation=observed_failure()
                     if observation is not None:failure.observation=observation
                 self.transport.listeners.discard(receive)
