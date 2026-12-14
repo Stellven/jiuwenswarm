@@ -23,3 +23,11 @@
 | AC-003, AC-005 | Against M2 `7e8100b5b` and the hardening of `44e7272eb`, the project Python 3.12 environment ran `python -m pytest -o addopts="" -q tests/factory/{test_cockpit_tailnet_server,test_factory_cockpit_http,test_cc_roster_bluezone,test_evolution_capsules,test_roofline_and_draft_spec_ccs}.py`. All 44 passed with zero skips. The additional `test_cockpit_delivery_origin.py` file passed all six checks. |
 | AC-005 | A temporary Git source bundle built a C fixture through the Bubblewrap Lab worker. An isolated loopback fixture exercised completion and streaming timings. An NVIDIA query inside the sandbox saw the one mounted card. These checks used fixtures and device discovery. |
 | AC-005 live qualification | The shell had neither `FACTORY_AGENT_OPENAI_BASE_URL` nor `FACTORY_GPU_LOCK_DIR`. A live model-driven CUDA campaign remains unverified. |
+
+## Issue #275
+
+| Acceptance | Check and observed result |
+| --- | --- |
+| AC-005 compiler admission | `/home/tcpuser01/jiuwenswarm-m2/.venv/bin/pytest -o addopts="" -v tests/factory/test_bluezone_user_case_e2e.py` on Python 3.12.16. Six passed and three live-only cases skipped. The stock and both winner cases use deterministic semantic replies and run actual grounding, assembly, all 16 checks and Planner admission. Each froze a digest-matched contract with zero findings. |
+| AC-005 live qualification | With `BLUEZONE_LIVE=1`, seven cases passed and two failed. Cockpit displayed the connection banner and Studio reported `launch_enabled=false` on both the candidate and the base `60acf44b8`. The live checks did not submit a model-driven campaign. |
+| AC-005 connected checks | The related Factory suites ran with `-o asyncio_mode=auto`, Java 17, TLC and pypdf in an isolated test environment. Across those suites, 683 passed and seven failed. Each failing test also failed on `60acf44b8`. All four runtime compiler verification drives passed. The formal pipeline model reproduced its existing `DeliveryObligationConsistent` counterexample on both revisions. |

@@ -31,6 +31,11 @@ own sm_89 recipe and measures paired Tier-1 screening and Tier-2 certification.
 The Cockpit reuses EVOLUTION-01-IF-001@r1 with a managed wave directory and
 only publishes a winner after both GPUs pass both tiers.
 
+Issue #275 covers Intent Compiler admission for plain-English Bluezone requests.
+The stock wave uses the pinned stock source, and follow-up waves bind the
+certified winner's commit and tree. Both produce a verified contract with a
+logical model checkpoint.
+
 The standalone writable daemon authenticates the operator. Filesystem access and
 GPU admission stay with the host. Agent-facing profile tools consume captured
 JSON or a host-bound checkout. The operator CLI captures live CUDA profiles.
