@@ -19,9 +19,11 @@ from tempfile import NamedTemporaryFile
 
 from . import perf_predictor, tactics_ledger as ledger
 from .redact import sanitize
+from .release import digest_of
 
 
 EXPERT_OFFLOAD = 'expert_offload'
+SCREENING_CONTEXT_FIELDS = ('base_commit', 'pack_manifest_sha256', 'target_profile')
 
 
 @dataclass(frozen=True)
@@ -446,7 +448,18 @@ def _is_expert_offload(slot_name, option_name):
     return option_name != 'stock' and EXPERT_OFFLOAD in (slot_name, option_name)
 
 
-def _screened_out_choices(screened_out):
+def screening_option_sha256(slot, option):
+    """Identify the sealed option and its slot for reuse of a measured rejection."""
+    return digest_of(dict(
+        slot=slot.name, owned_paths=sorted(slot.owned_paths), option=option.name,
+        patch_sha256=hashlib.sha256(option.patch).hexdigest(), env_flags=dict(option.env_flags),
+        launch_flags=dict(option.launch_flags), prediction_inputs=dict(option.prediction_inputs),
+        tactic_ids=option.tactic_ids, cdr_traits=option.cdr_traits, requires_traits=option.requires_traits,
+        conflicts_with_traits=option.conflicts_with_traits, gate_policy=option.gate_policy,
+    ))
+
+
+def _screened_out_choices(screened_out, screening_context):
     if screened_out is None:
         return set()
     if not isinstance(screened_out, (list, tuple)):
@@ -457,20 +470,25 @@ def _screened_out_choices(screened_out):
             not isinstance(row.get(key), str) or not row[key].strip() for key in ('slot', 'option', 'reason')
         ) or row['option'] == 'stock':
             raise ValueError('screened_out rows require a slot, a non-stock option and a reason')
-        choices.add((row['slot'], row['option']))
+        if (isinstance(screening_context, Mapping)
+                and all(isinstance(row.get(key), str) and row[key] and row[key] == screening_context.get(key)
+                        for key in SCREENING_CONTEXT_FIELDS)
+                and isinstance(row.get('option_sha256'), str)):
+            choices.add((row['slot'], row['option'], row['option_sha256']))
     return choices
 
 
-def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_out=None):
+def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_out=None, screening_context=None):
     if model_fully_resident is not None and type(model_fully_resident) is not bool:
         raise ValueError('model_fully_resident must be a boolean when supplied')
-    excluded = _screened_out_choices(screened_out)
+    excluded = _screened_out_choices(screened_out, screening_context)
     if not model_fully_resident and not excluded:
         return slots
 
     eligible = []
     for slot in slots:
-        options = tuple(option for option in slot.options if (slot.name, option.name) not in excluded
+        options = tuple(option for option in slot.options
+                        if not (excluded and (slot.name, option.name, screening_option_sha256(slot, option)) in excluded)
                         and not (model_fully_resident and _is_expert_offload(slot.name, option.name)))
         if len(options) != len(slot.options):
             # An excluded option may have supplied the slot's only dimension trait.
@@ -484,6 +502,7 @@ def plan_exploration_batch(
     slots: Sequence[SlotSpec], *, tactics_store=None,
     measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
     max_combos: int = 16, phase: str = 'auto', model_fully_resident: bool | None = None, screened_out=None,
+    screening_context=None,
 ) -> list[VariantCombo]:
     """Return stock/ablations first, then a bounded, order-stratified interaction batch.
 
@@ -497,7 +516,8 @@ def plan_exploration_batch(
     if type(max_combos) is not int or max_combos < 0:
         raise ValueError('max_combos must be a nonnegative integer')
     validate_slot_disjointness(slots)
-    slots = sorted(_eligible_slots(slots, model_fully_resident, screened_out=screened_out),
+    slots = sorted(_eligible_slots(slots, model_fully_resident, screened_out=screened_out,
+                                  screening_context=screening_context),
                    key=lambda slot: slot.name)
     effects = measured_main_effects or {}
     stock = {slot.name: next(option for option in slot.options if option.name == 'stock') for slot in slots}
@@ -670,7 +690,7 @@ def plan_dimensional_wave(
     tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
     ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
     include_stock_control: bool = True, telemetry_out: dict | None = None,
-    model_fully_resident: bool | None = None, screened_out=None,
+    model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -690,7 +710,8 @@ def plan_dimensional_wave(
         shape = parse_dimension_shape(dimension_shape)
 
     validate_slot_disjointness(slots)
-    ordered = sorted(_eligible_slots(slots, model_fully_resident, dimensional=True, screened_out=screened_out),
+    ordered = sorted(_eligible_slots(slots, model_fully_resident, dimensional=True, screened_out=screened_out,
+                                    screening_context=screening_context),
                      key=lambda slot: slot.name)
     options = {slot.name: {option.name: option for option in slot.options} for slot in ordered}
     if parent_winner is not None and (not isinstance(parent_winner, Mapping) or any(
@@ -900,6 +921,12 @@ def export_screening_handoff(
 
         tier1_combos = [combo for combo in tier1_combos if not uses_expert_offload(combo)]
         tier2_combos = [combo for combo in tier2_combos if not uses_expert_offload(combo)]
+    declared_options = {(slot.name, option.name): screening_option_sha256(slot, option)
+                        for slot in slots for option in slot.options}
+    for combo in (*tier1_combos, *tier2_combos):
+        if any(declared_options.get((slot.name, option.name)) != screening_option_sha256(slot, option)
+               for slot, option in combo.selections):
+            raise ValueError('A screening combo differs from its declared slot options')
     slot_rows = []
     for slot in sorted(slots, key=lambda s: s.name):
         slot_rows.append({
@@ -912,6 +939,7 @@ def export_screening_handoff(
                     'env_flags': dict(opt.env_flags),
                     'launch_flags': dict(opt.launch_flags),
                     'tactic_ids': list(opt.tactic_ids),
+                    'option_sha256': declared_options[slot.name, opt.name],
                 }
                 for opt in slot.options
             ],

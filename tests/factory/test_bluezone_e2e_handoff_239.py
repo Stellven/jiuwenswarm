@@ -331,10 +331,10 @@ def performance_contract(stage, prompts=None):
     return contract, [test]
 
 
-def campaign(tmp_path, count=10):
+def campaign(tmp_path, count=10, *, delivery_offset=0):
     manager = FakeManager()
     options = (SlotOption('stock'), *(SlotOption(f'choice{i}') for i in range(count)))
-    slot = SlotSpec('C_kernel', (), options)
+    slot = SlotSpec('C_kernel', ('kernel.cpp',), options)
     pack_sha = '1' * 64
     stock_sha = '2' * 64
     manifest = export_screening_handoff(
@@ -345,24 +345,34 @@ def campaign(tmp_path, count=10):
     plan = dict(handoff_manifest=manifest, deliveries=[])
     for i, option in enumerate(options[1:]):
         choices = {'C_kernel': option.name}
-        request_ids = {stage: f'labreq-{3 * i + j:016x}' for j, stage in enumerate(STAGES)}
+        slot_index = i + delivery_offset
+        request_ids = {stage: f'labreq-{3 * slot_index + j:016x}' for j, stage in enumerate(STAGES)}
         plan['deliveries'].append(dict(choices=choices, requests=request_ids))
         for stage, request_id in request_ids.items():
             record = dict(
-                package_schema=PACKAGE_V2_SCHEMA, target_profile='bluezone-sm89', target_id=f'gpu-slot-{i % 2}',
+                request_id=request_id, package_id='package-' + request_id, task_id='screening-fixture',
+                package_schema=PACKAGE_V2_SCHEMA, target_profile='bluezone-sm89', target_id=f'gpu-slot-{slot_index % 2}',
                 agent_request_id=request_id, candidate_id=option.name, engine_id=f'engine{i}', role='candidate',
-                model={'pack_manifest_sha256': pack_sha}, release={'document': {'pack': {'members': []}}},
-                assembly_receipt={'executable': {'sha256': f'{i:064x}'}},
-                arm={'id': 'candidate', 'args': ['--ctx-size', '9216'], 'env': {'ENABLE_KERNEL': '1'}},
+                model={'pack_manifest_sha256': pack_sha},
+                release={'document': {'pack': {'members': []}, 'launch': {'arms': {'candidate': {}, 'stock': {}}}},
+                         'digest': '3' * 64},
+                assembly_receipt={'executable': {'sha256': f'{i:064x}'}, 'image_digest': 'sha256:' + '3' * 64,
+                                  'container_entrypoint': '/opt/llamacpp/llama-server'},
+                arm={'id': 'candidate', 'args': ['--ctx-size', '9216'], 'env': {'LLAMA_ENABLE_KERNEL': '1'}},
                 stages={name: {'status': status} for name, status in (
                     ('image_assembly', 'completed'), ('model_readiness', 'completed'), ('runtime_evaluation', 'pending'),
                 )}, extensions={},
             )
             if stage == 'stage1':
-                contract = dict(workload={'requests': [
-                    {'params': {'prompt': prompt, 'n_predict': 16}} for prompt in ('probe', 'probe extended')
+                contract = dict(schema='factory.contract/2', contract_id='stage1', target=dict(profile='bluezone-sm89'),
+                                arms=[dict(id='stock', role='baseline'), dict(id='candidate', role='candidate')],
+                                correctness=dict(equivalence='bit_exact_tokens', reference=dict(arm='stock'), checks=[]),
+                                measurement=dict(metrics={}), workload={'tool': 'llama-server', 'requests': [
+                    {'id': f'probe-{index}', 'params': dict(prompt=prompt, n_predict=16, temperature=0, seed=42)}
+                    for index, prompt in enumerate(('probe', 'probe extended'))
                 ]}, extensions={PAIRED_VERIFICATION_EXTENSION: dict(
-                    handoff_manifest=manifest, handoff_choices=choices, env_gate='ENABLE_KERNEL',
+                    handoff_manifest=manifest, handoff_choices=choices, env_gate='LLAMA_ENABLE_KERNEL',
+                    marker='fixture marker', pack_sha256=pack_sha,
                     baseline_image_id=f'sha256:{stock_sha}',
                 )})
                 record['tests'] = []
@@ -372,7 +382,7 @@ def campaign(tmp_path, count=10):
                     screening_stage=stage, gate_policy='bit_exact',
                     baseline=dict(id='stock', executable_sha256=stock_sha, args=[], env={}),
                 )
-            record['contract'] = {'document': contract}
+            record['contract'] = {'id': stage, 'document': contract, 'sha256': digest_of(contract)}
             manager.deliveries[request_id] = record
     return manager, plan
 
@@ -432,7 +442,7 @@ def test_screening_advances_only_gated_candidates_and_confirms_three_finalists(t
         seconds=None, single_slot_candidates=10, complete=True, meets_target=True,
     )
     assert [midpoint['candidates'][key]['candidate_id'] for key in midpoint['finalists']] == ['choice8', 'choice7', 'choice6']
-    assert midpoint['screened_out'] == [
+    assert [{key: row[key] for key in ('slot', 'option', 'reason')} for row in midpoint['screened_out']] == [
         {'slot': 'C_kernel', 'option': 'choice0', 'reason': 'stage1_gate_failed'},
         {'slot': 'C_kernel', 'option': 'choice1', 'reason': 'no_positive_main_effect'},
     ]
@@ -534,7 +544,7 @@ def test_performance_packages_seal_valid_stage_contracts_without_mutating_source
         request['id'] = f'probe-{index}'
     contract_v2.validate(document)
     arm = deepcopy(record['arm'])
-    arm['env']['ENABLE_KERNEL'] = '0'
+    arm['env']['LLAMA_ENABLE_KERNEL'] = '0'
     stage1 = seal_lab_package_v2(dict(
         schema=PACKAGE_V2_SCHEMA, origin=dict(run_id='run', task_id='task', node_id='node', candidate_id='choice0'),
         contract=dict(id='stage1', sha256=digest_of(document), document=document),
@@ -552,14 +562,14 @@ def test_performance_packages_seal_valid_stage_contracts_without_mutating_source
               for stage in PERFORMANCE_STAGES}
     packages = performance_packages(stage1, stock, panels, 'f' * 64)
     assert set(packages) == set(PERFORMANCE_STAGES)
-    assert validate_lab_package_v2(stage1)['arm']['env']['ENABLE_KERNEL'] == '0'
+    assert validate_lab_package_v2(stage1)['arm']['env']['LLAMA_ENABLE_KERNEL'] == '0'
     assert len({stage1['package_id'], *(package['package_id'] for package in packages.values())}) == 3
     for stage, package in packages.items():
         receipt = validate_lab_package_v2(package)
         document = contract_v2.validate(receipt['contract']['document'])
         assert document['correctness']['reference']['arm'] == 'stock'
         assert receipt['model'] == stage1['lab_task']['model']
-        assert receipt['arm']['env']['ENABLE_KERNEL'] == '1'
+        assert receipt['arm']['env']['LLAMA_ENABLE_KERNEL'] == '1'
         assert receipt['extensions'][WAVE_COMPARISON_EXTENSION]['screening_stage'] == stage
         assert receipt['tests'][0]['benchmark']['sha256'] == 'f' * 64
         assert len(performance_panel(document, receipt['tests'], stage)) == 3

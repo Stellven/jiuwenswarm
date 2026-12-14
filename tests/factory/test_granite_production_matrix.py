@@ -17,6 +17,7 @@ from jiuwenswarm.factory.variant_matrix import (
     compose_variant_tree,
     export_screening_handoff,
     rebase_matrix_on_winner,
+    screening_option_sha256,
     validate_slot_disjointness,
 )
 
@@ -182,18 +183,21 @@ def test_scheduler_prunes_only_the_screened_out_choices_before_composition():
         SlotSpec('C_kernel', (), tuple(SlotOption(name) for name in ('stock', 'suspect', 'fast'))),
         SlotSpec('D_memory', (), tuple(SlotOption(name) for name in ('stock', 'suspect', 'legacy'))),
     )
-    screened_out = [dict(slot='C_kernel', option='suspect', reason='stage1_gate_failed'),
-                    dict(slot='D_memory', option='legacy', reason='no_positive_main_effect')]
+    context = dict(base_commit='a' * 40, pack_manifest_sha256='b' * 64, target_profile='bluezone-sm89')
+    screened_out = [dict(slot=slot.name, option=option.name, reason=reason,
+                         option_sha256=screening_option_sha256(slot, option), **context)
+                    for slot, option, reason in ((slots[0], slots[0].options[1], 'stage1_gate_failed'),
+                                                 (slots[1], slots[1].options[2], 'no_positive_main_effect'))]
     effects = {(slot.name, option.name): dict(decode_gain_pct=5, parity_passed=True, ttft_passed=True,
                                               memory_passed=True)
                for slot in slots for option in slot.options if option.name != 'stock'}
     expected = {'C_kernel': 'fast', 'D_memory': 'suspect'}
     interaction = scheduler_direct.plan_matrix_batch(slots, phase='interactions', measured_main_effects=effects,
-                                                      screened_out=screened_out)
+                                                      screened_out=screened_out, screening_context=context)
     assert [combo.choices for combo in interaction] == [expected]
     for ranking in ('per_dimension', 'post_cartesian'):
         wave = scheduler_direct.plan_matrix_batch(slots, dimension_shape='3x3x1', ranking_mode=ranking,
-                                                  screened_out=screened_out)
+                                                  screened_out=screened_out, screening_context=context)
         assert len(wave) == 4
         assert all(combo.choices['C_kernel'] in {'stock', 'fast'} for combo in wave)
         assert all(combo.choices['D_memory'] in {'stock', 'suspect'} for combo in wave)

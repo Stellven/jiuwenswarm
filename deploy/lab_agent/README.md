@@ -266,9 +266,9 @@ record `inapplicable_fully_resident`.
    must be available on each worker at `FACTORY_LAB_STOCK_BINARY`.
 3. Generate the two performance packages for each Stage 1 package. Point
    `--runner` at the exact adapter version deployed on the workers so the
-   packages pin the correct benchmark digest. After updating the adapter,
-   prepare fresh performance packages and use their new request IDs for the
-   next campaign.
+   packages pin the correct benchmark digest. Use the new adapter when
+   preparing a new campaign after an upgrade. Retain old adapter bytes for
+   existing request IDs as described under [compiled benchmark pins](#compiled-benchmark-pins).
 
    ```bash
    python -m jiuwenswarm.factory.lab_screening_wave stage1.json stock.json panels.json \
@@ -287,6 +287,9 @@ record `inapplicable_fully_resident`.
    `stage2a` and `stage2b` to the prepared v2 request IDs. Poll
    `GET /v1/screenings/<screening_id>` with the same token. Resubmitting the
    same plan returns the original campaign. The Manager resumes it on restart.
+   If a target is removed, its current delivery keeps its request ID and
+   reports `retry_error`. Re-enroll the same target ID with the original
+   mailbox to resume that delivery. Other targets keep reconciling.
 
 The Manager dispatches Stage 2A after the fast gate passes. Its warmed
 stock and candidate arms run on the same physical GPU with three repeats
@@ -295,8 +298,22 @@ effects and runs Stage 2B automatically for up to three non-dominated
 candidates. Stage 2B uses five repeats of 256 output tokens and reports a
 paired 95% confidence interval over prompt-level medians. The receipt tracks
 stage report digests, elapsed screening time, and `screened_out` entries for
-verified gate rejections or negative effects. The next Scheduler call can pass
-those entries using `plan_matrix_batch(..., screened_out=receipt['screened_out'])`.
+verified gate rejections, complete Stage 2A token parity failures, or
+non-positive main effects. Each usable exclusion pins the sealed option,
+source base, verified pack manifest, and target profile. Pass the receipt rows
+and the independently selected next-wave pins to the Scheduler.
+
+```python
+plan_matrix_batch(
+    slots,
+    screened_out=receipt['screened_out'],
+    screening_context=dict(base_commit=base_commit, pack_manifest_sha256=pack_sha256,
+                           target_profile=target_profile),
+)
+```
+
+Exclusions from older receipts without these pins remain visible in campaign
+history and are ignored during option selection.
 A performance pass for a quality-policy delivery leaves its #228 quality gate
 pending. A campaign with a failed or cancelled Lab request reports
 `completed_with_errors` when the other requests finish.
@@ -418,7 +435,37 @@ Assembly retains the image and release digests. Before fresh dispatch, the Manag
 
 For an object-form contract, pin the canonical JSON SHA-256 or register the exact source snapshot on the Manager so its file SHA-256 can be verified. A sender that carries the exact UTF-8 snapshot can continue to pin its file bytes. A pack manifest may list tokenizers and sidecars alongside the model shards. The Manager and Agent verify their roles and byte identities from the same manifest.
 
+#### Compiled benchmark pins
+
 Each compiled Spark test runs independently. The `llama-server` benchmark pin is the SHA-256 of the deployed `spark_command_adapter.py`, and a workload pin identifies the exact UTF-8 input used by a request in the sealed contract. Spark runs the declared repeats and records samples for each request. Unavailable benchmark pins, inputs, and profilers produce a `not_run` reason for that test.
+
+Before replacing the worker adapter, inventory the pins in queued and prepared
+compiled deliveries, including unfinished screening and Tier 3 work. Let
+in-flight work finish on the running worker. For any remaining package with a
+single historical `llama-server` pin, retain the exact trusted adapter source
+under that digest in a worker-owned directory. For instance, on the worker
+before upgrade, set `adapter` to the adapter currently used to serve that pin.
+
+```bash
+retained="$HOME/.local/share/lab-loop/benchmark-adapters"
+install -d -m 0700 "$retained"
+digest=$(sha256sum < "$adapter")
+digest=${digest%% *}
+install -m 0600 "$adapter" "$retained/$digest.py"
+sha256sum "$retained/$digest.py"
+```
+
+Check the printed digest against the outstanding package pins. The worker
+operator can also recover the exact bytes from the trusted build revision.
+Set `FACTORY_LAB_BENCHMARK_ADAPTERS` to the absolute directory in the worker's
+`worker.env`. Provisioning uses `spark_benchmark_router.py` for both preflight
+and execution. For a manually configured command Agent, substitute that file
+in both command templates. The router checks the installed copy's digest
+before starting it, and the selected adapter enforces the sealed per-test
+digest. A package carrying several different benchmark version pins keeps the
+current adapter's per-test behavior. Drain such work with its existing worker
+before upgrade if it depends on the old adapter. Retain each file until there
+are no outstanding packages or campaigns pinned to it.
 
 ### Measurement index, shared vocabulary, and N-Spark deployment
 

@@ -4,6 +4,6 @@ This program implements the screening funnel in [issue #226](https://github.com/
 
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
-| [SCREENING-226](SCREENING-226/TASK.md) | Lab Manager | Stage 1 and 2A screening, held-out Stage 2B, and verified pack staging | [Work and verification](SCREENING-226/tasks.md) |
+| [SCREENING-226](SCREENING-226/TASK.md) | Lab Manager | Stage 1 and 2A screening, held-out Stage 2B, verified pack staging, and pinned Scheduler exclusions (`SCREENING-IF-001@r2`) | [Work and verification](SCREENING-226/tasks.md) |
 
 AC-001 covers issue scope 1 and both acceptance criteria. AC-002 covers issue scope 2. AC-003 covers issue scope 3 and the Scheduler consumer for screened-out options. The integrated journey covers the prepared delivery, Manager, Agent, report and Scheduler handoff.

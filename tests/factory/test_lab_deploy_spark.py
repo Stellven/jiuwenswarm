@@ -34,6 +34,7 @@ def provision(tmp_path):
         '''import http.client
 import os
 from pathlib import Path
+import socket
 import time
 
 Path.home = classmethod(lambda cls: cls(os.environ['LAB_PROVISION_TEST_HOME']))
@@ -71,6 +72,8 @@ class FakeMailboxConnection:
         pass
 
 http.client.HTTPConnection = FakeMailboxConnection
+if os.environ.get("LAB_PROVISION_TEST_MOCK_BIND"):
+    socket.socket.bind = lambda self, address: None
 if os.environ.get("LAB_PROVISION_TEST_NO_LISTENER") or os.environ.get("LAB_PROVISION_TEST_FOREIGN_LISTENER"):
     monotonic = time.monotonic
     time.monotonic = lambda: monotonic() * 100
@@ -157,6 +160,18 @@ def _argv(unit):
     line = next(line for line in text.splitlines() if line.startswith('ExecStart='))
     assert line.startswith('ExecStart=:/usr/bin/env -- ')
     return shlex.split(line.removeprefix('ExecStart=:/usr/bin/env -- ').replace('%%', '%'))
+
+
+def test_provision_uses_pin_router_for_preflight_and_execution(provision):
+    run, scratch_home, checkout, _ = provision
+    router = checkout / 'deploy/lab_agent/spark_benchmark_router.py'
+    router.touch()
+    result = run(port='5175', LAB_PROVISION_TEST_MOCK_BIND='1')
+    assert result.returncode == 0, result.stderr
+    worker_args = _argv(scratch_home / '.config/systemd/user/lab-loop-agent.service')
+    for flag, args in [('--preflight-command', ['--preflight', '{package}']),
+                       ('--command', ['{package}', '{output}', '{payloads}'])]:
+        assert shlex.split(worker_args[worker_args.index(flag) + 1]) == [sys.executable, str(router), *args]
 
 
 def test_provision_uses_distinct_tokens_and_keeps_them_on_local_reconfigure(provision, tmp_path):
