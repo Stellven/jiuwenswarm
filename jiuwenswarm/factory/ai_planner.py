@@ -204,11 +204,12 @@ async def codex_invoke(prompt, system):
     return dict(text=result['text'], identity=result.get('identity'), usage=result.get('usage'))
 
 
-def default_model_invoke():
+def default_model_invoke(*, environ=None):
     """Always invoke the configured OpenAI-compatible completions endpoint (never Codex as an agent)."""
     from . import agent_runtime
-    base_url = (os.environ.get('FACTORY_AGENT_OPENAI_BASE_URL') or '').strip()
-    model_name = (os.environ.get('FACTORY_PLANNER_MODEL') or '').strip()
+    env = os.environ if environ is None else environ
+    base_url = (env.get(agent_runtime.BASE_URL) or '').strip()
+    model_name = (env.get(agent_runtime.MODEL['planner']) or '').strip()
     if not (base_url and model_name and agent_runtime.valid_model_endpoint(base_url)):
         raise ValueError(
             'Planner requires FACTORY_AGENT_OPENAI_BASE_URL and FACTORY_PLANNER_MODEL '

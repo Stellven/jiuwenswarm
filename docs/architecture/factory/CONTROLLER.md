@@ -47,6 +47,7 @@ capabilities admitted for the dispatch. The actor uses the source workbench for
 workspace edits and the LabManager capsule to seal and send the package.
 
 ```bash
+set -e
 cd ~/projects/jiuwenswarm
 export FACTORY_HOME="$PWD/artifacts/factory-demo"
 export FACTORY_SOURCE_REPO=/absolute/path/to/local/llama.cpp-with-e14b87603
@@ -59,6 +60,7 @@ factory_cli() { factory_operator launch developer -- "$@"; }
 factory_operator check developer scheduler
 factory_operator check developer actor
 factory_operator check developer checker
+factory_operator check developer node-verifier
 FACTORY_DEMO_TASK=$(factory_cli init jiuwenswarm/factory/tasks/star-spark-expert_weight_cache.json)
 printf '%s\n' "$FACTORY_DEMO_TASK" > "$FACTORY_HOME/demo-task-id"
 factory_cli run "$FACTORY_DEMO_TASK" \
@@ -79,6 +81,11 @@ agent must never edit/freeze the contract itself.
 After a controller restart, use the saved task ID and repeat the operator grants:
 
 ```bash
+set -e
+factory_operator check developer scheduler
+factory_operator check developer actor
+factory_operator check developer checker
+factory_operator check developer node-verifier
 FACTORY_DEMO_TASK=$(cat "$FACTORY_HOME/demo-task-id")
 factory_cli resume "$FACTORY_DEMO_TASK" \
   --grant process.exec --grant workspace.read --grant workspace.write --grant gpu.use

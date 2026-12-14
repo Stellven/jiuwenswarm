@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from base64 import b64encode
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
-import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,187 +13,26 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import urlsplit
 import uuid
 
 from . import agent_runtime
-from .redact import sanitize
+from .operator_http import ACCESS_DEADLINE, MODEL_DEADLINE, ProbeError, request as _request
+from .operator_preflight import (
+    AGENT_ROLES, COCKPIT_TOKEN, LAUNCH_ENVIRONMENT, REVIEW_ROLES,
+    model_route, problem as _problem, public_model, redact_receipt, route_credential,
+)
+from .operator_provenance import full_revision, source_revision
 from .wave_worker_env import executor_override, without_cockpit_auth, worker_environment
 
 SCHEMA = 'factory.operator-receipt/1'
-TIMEOUT = 8
-MAX_RESPONSE_BYTES = 32768
 WORKER_ENVIRONMENTS = ('bluezone-worker', 'developer')
-AGENT_ROLES = ('scheduler', 'actor', 'planner', 'cc-factory')
-REVIEW_ROLES = ('checker', 'node-verifier')
 ROLES = {
     'studio': ('access', *AGENT_ROLES, *REVIEW_ROLES),
     'cockpit': ('access', *AGENT_ROLES, *REVIEW_ROLES),
     'bluezone-worker': (*AGENT_ROLES, *REVIEW_ROLES),
     'developer': ('codex', *AGENT_ROLES, *REVIEW_ROLES),
 }
-TOOL_CONTRACT = {
-    'scheduler': 'scoped_cc_tools',
-    'actor': 'scoped_cc_tools',
-    'checker': 'host_runs_checker_tools',
-    'node-verifier': 'evidence_only',
-    'planner': 'text_only',
-    'cc-factory': 'text_only',
-}
 PROBE_TOOL = 'factory_operator_probe'
-
-
-class ProbeError(Exception):
-    """A client failure with a fixed diagnostic code."""
-
-
-def _problem(receipt, code, detail):
-    receipt['problems'].append({'code': code, 'detail': detail})
-
-
-def _revision():
-    root = Path(__file__).resolve().parents[2]
-    if (root / '.git').exists():
-        try:
-            result = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'],
-                                    capture_output=True, text=True, timeout=2)
-            revision = result.stdout.strip() if result.returncode == 0 else ''
-        except (OSError, subprocess.TimeoutExpired):
-            revision = ''
-        source = 'checkout_head'
-    else:
-        revision = os.environ.get('FACTORY_BUILD_REVISION', '')
-        source = 'build_metadata'
-    if re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', revision):
-        return {'sha': revision, 'source': source}
-    return {'sha': None, 'source': 'unavailable'}
-
-
-def _curl(url, *, body=None, bearer=None, basic=None, unix_socket=None):
-    # curl's wall deadline covers DNS and connection setup. The config via stdin keeps
-    # credentials out of process arguments. Disable user curl config and redirects.
-    args = ['curl', '-q', '--silent', '--max-time', str(TIMEOUT),
-            '--max-filesize', str(MAX_RESPONSE_BYTES), '--proto', '=https,http',
-            '--write-out', '\n%{http_code}', '--config', '-']
-    config = [f'url = {json.dumps(url)}']
-    if unix_socket:
-        args += ['--unix-socket', unix_socket, '--noproxy', '*']
-    elif urlsplit(url).scheme == 'http' and agent_runtime.valid_model_endpoint(url):
-        args += ['--noproxy', '*']
-    if body is not None:
-        config += ['header = "Content-Type: application/json"',
-                   f'data-binary = {json.dumps(json.dumps(body))}']
-    if bearer:
-        config.append(f'header = {json.dumps("Authorization: Bearer " + bearer)}')
-    if basic:
-        config.append(f'header = {json.dumps("Authorization: Basic " + basic)}')
-    try:
-        result = subprocess.run(args, input='\n'.join(config) + '\n', capture_output=True,
-                                encoding='utf-8', errors='replace', timeout=TIMEOUT + 2)
-    except FileNotFoundError:
-        raise ProbeError('curl_missing') from None
-    except subprocess.TimeoutExpired:
-        raise ProbeError('route_timeout') from None
-    except OSError:
-        raise ProbeError('route_unreachable') from None
-    if result.returncode:
-        raise ProbeError({5: 'route_unreachable', 6: 'route_unreachable', 7: 'route_unreachable',
-                          28: 'route_timeout', 35: 'tls_failed', 60: 'tls_failed',
-                          63: 'response_too_large'}.get(result.returncode, 'transport_failed'))
-    data, _, code = result.stdout.rpartition('\n')
-    if not re.fullmatch(r'[1-5][0-9]{2}', code):
-        raise ProbeError('invalid_response')
-    if code != '200':
-        return int(code), {}
-    try:
-        payload = json.loads(data)
-    except (ValueError, RecursionError):
-        raise ProbeError('invalid_response') from None
-    if not isinstance(payload, dict):
-        raise ProbeError('invalid_response')
-    return 200, payload
-
-
-def _auth(receipt, env, name, required):
-    receipt['auth'] = 'key_file' if env.get(f'{name}_FILE') else 'environment' if env.get(name) else 'none'
-    try:
-        key = agent_runtime.read_api_key(name, environ=env)
-    except ValueError:
-        _problem(receipt, 'auth_file_unavailable', f'Check that {name}_FILE is readable and nonempty.')
-        return None
-    if '\r' in key or '\n' in key or '\x00' in key or (receipt['auth'] != 'none' and not key.strip()):
-        _problem(receipt, 'auth_invalid', f'Check the credential configured by {name} or {name}_FILE.')
-    if required and receipt['auth'] == 'none':
-        _problem(receipt, 'auth_missing', f'Set {name}_FILE or {name} for this route.')
-    return key if receipt['auth'] != 'none' else None
-
-
-def _public_model(model):
-    if model and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}', model):
-        return sanitize(model)
-    return '<redacted>' if model else None
-
-
-def _model_route(receipt, role, env, require_auth):
-    reviewer = role in REVIEW_ROLES
-    receipt.update(adapter='openjiuwen.deep_agent', model_tool_contract=TOOL_CONTRACT[role],
-                   native_tool_call='not_run' if TOOL_CONTRACT[role] == 'scoped_cc_tools' else 'not_applicable')
-    if reviewer and env.get('FACTORY_REVIEW_CMD'):
-        receipt.update(adapter='factory.command_reviewer', model=None, auth='command_managed')
-        if require_auth:
-            _problem(receipt, 'command_auth_unverifiable', 'Check authentication with the configured reviewer command owner.')
-        try:
-            from .node_check import default_reviewer
-            command = default_reviewer().argv
-            if not command or not shutil.which(command[0]):
-                _problem(receipt, 'review_command_unavailable', 'Check the FACTORY_REVIEW_CMD executable.')
-        except (ImportError, OSError, ValueError):
-            _problem(receipt, 'review_command_unavailable', 'Check reviewer dependencies and FACTORY_REVIEW_CMD.')
-        return None, None, None
-
-    if reviewer:
-        endpoint_var, model_var = 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_MODEL'
-        endpoint, model = env.get(endpoint_var, ''), env.get(model_var, '')
-        key_name = 'FACTORY_REVIEW_API_KEY'
-    else:
-        runtime_role = 'actor' if role == 'cc-factory' else role
-        endpoint_var, model_var = agent_runtime.BASE_URL, agent_runtime.MODEL[runtime_role]
-        override = env.get('FACTORY_CC_FACTORY_MODEL') if role == 'cc-factory' else None
-        if override:
-            model_var = 'FACTORY_CC_FACTORY_MODEL'
-        model = env.get(model_var, '').strip()
-        endpoint = env.get(endpoint_var, '').strip()
-        key_name = 'FACTORY_AGENT_API_KEY'
-
-    if not agent_runtime.valid_model_endpoint(endpoint):
-        code = 'model_endpoint_invalid' if endpoint else 'model_endpoint_missing'
-        _problem(receipt, code, f'Set {endpoint_var} to an HTTPS or HTTP loopback model API.')
-    if not model.strip():
-        _problem(receipt, 'model_missing', f'Set {model_var} for this role.')
-    key = _auth(receipt, env, key_name, require_auth)
-    public_model = _public_model(model)
-    if public_model and key and key in public_model:
-        public_model = '<redacted>'
-    receipt.update(model=public_model, model_setting=model_var)
-    if not receipt['problems']:
-        if reviewer:
-            try:
-                from .node_check import default_reviewer
-                adapter = default_reviewer()
-                endpoint, model = adapter.base_url, adapter.model
-            except (ImportError, ValueError):
-                _problem(receipt, 'review_adapter_unavailable', 'Check the Jiuwen reviewer runtime and timeout.')
-        else:
-            # Resolve using the same settings as the role rather than any subscription or review key.
-            try:
-                _, endpoint, model = agent_runtime.model_api_settings(runtime_role, override, environ=env)
-            except ValueError:
-                _problem(receipt, 'auth_file_unavailable', f'Check the configured {key_name}_FILE.')
-        if importlib.util.find_spec('openjiuwen') is None:
-            _problem(receipt, 'jiuwen_unavailable', 'Use the release Python with openJiuwen installed.')
-    if endpoint and agent_runtime.valid_model_endpoint(endpoint):
-        receipt['endpoint_fingerprint'] = hashlib.sha256(endpoint.rstrip('/').encode()).hexdigest()[:16]
-    return endpoint, model, key
 
 
 def _challenge():
@@ -206,6 +45,7 @@ def _tool_matches(calls, challenge):
     call = calls[0]
     function = call.get('function')
     if not (call.get('type') == 'function' and isinstance(call.get('id'), str) and call['id']
+            and len(call['id']) <= 256 and call['id'].isascii() and call['id'].isprintable()
             and isinstance(function, dict) and function.get('name') == PROBE_TOOL):
         return False
     try:
@@ -214,8 +54,27 @@ def _tool_matches(calls, challenge):
         return False
 
 
-def _model_smoke(receipt, endpoint, model, key):
-    receipt.update(verification='openai_wire', max_completion_tokens=64, deadline_seconds=TIMEOUT)
+def _observe_revision(receipt, response, prefix, expected):
+    receipt[f'{prefix}_revision'] = response.revision
+    receipt[f'{prefix}_revision_source'] = response.revision_source or 'unavailable'
+    receipt[f'{prefix}_revision_status'] = 'reported' if response.revision else 'unavailable'
+    if expected:
+        observed = response.revision
+        if observed != expected:
+            _problem(receipt, 'revision_mismatch' if observed else 'revision_unavailable',
+                     'The responding service must report the expected full release SHA.')
+            return False
+        if response.revision_source not in {'build_metadata', 'checkout_head/clean'}:
+            _problem(receipt, 'revision_tree_unverified', 'The responding checkout must report a clean source tree.')
+            return False
+        receipt[f'{prefix}_revision_status'] = 'matched'
+    return True
+
+
+def _model_smoke(receipt, endpoint, model, key, args):
+    receipt.update(verification='openai_wire', requested_max_completion_tokens=64,
+                   completion_token_limit_enforcement='unverified', deadline_seconds=MODEL_DEADLINE,
+                   bridge_revision=None, bridge_revision_status='unavailable')
     challenge = _challenge()
     expects_tool = receipt['model_tool_contract'] == 'scoped_cc_tools'
     payload = {'model': model, 'max_tokens': 64, 'stream': False}
@@ -227,12 +86,15 @@ def _model_smoke(receipt, endpoint, model, key):
             'parameters': {'type': 'object', 'properties': {'challenge': {'type': 'string'}},
                            'required': ['challenge'], 'additionalProperties': False},
         }}]
+        payload['tool_choice'] = {'type': 'function', 'function': {'name': PROBE_TOOL}}
     payload['messages'] = [{'role': 'user', 'content': prompt}]
     try:
-        status, data = _curl(endpoint.rstrip('/') + '/chat/completions', body=payload, bearer=key or 'not-required')
+        response = _request(endpoint.rstrip('/') + '/chat/completions', body=payload,
+                            bearer=key or 'not-required', deadline=MODEL_DEADLINE)
     except ProbeError as exc:
         _problem(receipt, str(exc), 'Check model endpoint reachability, Tailnet access and TLS.')
         return
+    status, data = response.status, response.body
     receipt['http_status'] = status
     if status != 200:
         code, hint = {
@@ -244,6 +106,17 @@ def _model_smoke(receipt, endpoint, model, key):
         }.get(status, ('model_request_failed', 'Check model availability and request support for this route.'))
         _problem(receipt, code, hint)
         return
+    if not _observe_revision(receipt, response, 'bridge', args.expect_revision):
+        return
+    returned_model = data.get('model')
+    if not isinstance(returned_model, str) or not returned_model:
+        _problem(receipt, 'response_model_missing', 'The completions response must report the model.')
+        return
+    receipt['response_model'] = public_model(returned_model)
+    if returned_model not in (model, args.response_model_alias):
+        _problem(receipt, 'response_model_mismatch', 'The reported model differs from the requested model and its explicit alias.')
+        return
+    receipt['response_model_match'] = 'exact' if returned_model == model else 'explicit_alias'
     try:
         message = data['choices'][0]['message']
         if not isinstance(message, dict):
@@ -252,17 +125,40 @@ def _model_smoke(receipt, endpoint, model, key):
         _problem(receipt, 'invalid_model_response', 'Expected a chat completions message.')
         return
     if expects_tool:
-        receipt['native_tool_call'] = 'observed' if _tool_matches(message.get('tool_calls'), challenge) else 'missing'
-        if receipt['native_tool_call'] == 'missing':
-            _problem(receipt, 'native_tool_call_missing', 'The model must return the requested native tool call and challenge.')
+        calls = message.get('tool_calls')
+        if not _tool_matches(calls, challenge):
+            receipt['wire_function_proposal'] = 'missing'
+            _problem(receipt, 'function_proposal_missing', 'Expected the named function proposal with the matching challenge.')
+            return
+        receipt['wire_function_proposal'] = 'observed'
+        if args.require_tool_execution:
+            _verify_jiuwen_echo(receipt, calls[0], challenge)
     elif message.get('tool_calls') or str(message.get('content', '')).strip() != challenge:
         _problem(receipt, 'text_challenge_failed', 'Expected the text-only challenge response.')
 
 
+def _verify_jiuwen_echo(receipt, call, challenge):
+    from .operator_echo import ECHO_DEADLINE, execute_proposal
+
+    receipt['tool_execution_deadline_seconds'] = ECHO_DEADLINE
+    try:
+        evidence = asyncio.run(execute_proposal(receipt['role'], call, challenge, receipt['receipt_id']))
+    except Exception:
+        evidence = None
+    if evidence is None:
+        receipt['jiuwen_tool_execution'] = 'unverified'
+        _problem(receipt, 'jiuwen_tool_execution_unverified', 'The local DeepAgent echo needs a matching tool result.')
+        return
+    receipt.update(verification='openai_wire_and_jiuwen_echo', jiuwen_tool_execution='observed',
+                   jiuwen_tool_receipt={'method': 'verified_proposal_replay', **evidence})
+
+
 def _access(receipt, args):
     studio = args.environment == 'studio'
+    service = 'studio.scheduler' if studio else 'cockpit.tailnet'
     receipt.update(adapter='studio.factory_http' if studio else 'cockpit.tailnet_http',
-                   verification='configuration', server_revision=None)
+                   verification='configuration', server_revision=None,
+                   server_revision_status='unavailable', server_identity='unavailable')
     url = args.url or (None if studio else os.environ.get('FACTORY_COCKPIT_URL'))
     unix_socket = None
     if studio and not url:
@@ -280,15 +176,9 @@ def _access(receipt, args):
     if not url:
         _problem(receipt, 'cockpit_url_missing', 'Set FACTORY_COCKPIT_URL or pass --url for the Tailnet listener.')
         return
-    try:
-        parsed = urlsplit(url)
-        valid = (parsed.scheme in {'http', 'https'} and parsed.hostname and parsed.port != 0
-                 and parsed.username is None and parsed.password is None
-                 and not parsed.query and not parsed.fragment and not any(c.isspace() or ord(c) < 32 for c in url))
-    except ValueError:
-        valid = False
-    if not valid:
-        _problem(receipt, 'access_url_invalid', 'Use an HTTP(S) base URL without credentials, a query or a fragment.')
+    parsed = agent_runtime.http_destination(url)
+    if parsed is None:
+        _problem(receipt, 'access_url_invalid', 'Use one HTTP(S) base URL without credentials, a query or a fragment.')
         return
 
     receipt['auth'] = 'unix_account' if unix_socket else 'anonymous'
@@ -298,21 +188,23 @@ def _access(receipt, args):
         if parsed.scheme != 'https' and not agent_runtime.valid_model_endpoint(url):
             _problem(receipt, 'cockpit_https_required', 'Use HTTPS for remote authenticated Cockpit access.')
             return
-        key = _auth(receipt, os.environ, 'COCKPIT_OPERATOR_TOKEN', required=True)
+        key = route_credential(receipt, os.environ, COCKPIT_TOKEN, required=True)
         if receipt['problems']:
             return
         basic = b64encode(f'operator:{key}'.encode()).decode()
     path = '/api/factory/scheduler/environment' if studio else '/api/factory/cockpit/slots' if protected else '/healthz'
     if args.command == 'check':
         return
-    receipt.update(verification='service_read', deadline_seconds=TIMEOUT * (2 if protected else 1))
+    receipt.update(verification='service_read', deadline_seconds=ACCESS_DEADLINE * (2 if protected else 1))
     try:
         if protected:
-            anonymous, _ = _curl(url.rstrip('/') + path)
-            if anonymous != 401:
+            anonymous = _request(url.rstrip('/') + path)
+            if anonymous.status != 401:
                 _problem(receipt, 'cockpit_auth_boundary_unverified', 'Expected the protected Cockpit route to refuse an anonymous request with 401.')
                 return
-        status, data = _curl(url.rstrip('/') + path, basic=basic, unix_socket=unix_socket)
+            if not _observe_access_service(receipt, anonymous, service, args.expect_revision):
+                return
+        response = _request(url.rstrip('/') + path, basic=basic, unix_socket=unix_socket)
     except ProbeError as exc:
         code = str(exc)
         if code in {'route_timeout', 'route_unreachable'}:
@@ -320,11 +212,19 @@ def _access(receipt, args):
         hint = 'Check the configured Studio listener and local account access.' if studio else 'Check Tailnet reachability, ACLs and the Cockpit listener.'
         _problem(receipt, code, hint)
         return
+    status, data = response.status, response.body
     receipt['http_status'] = status
+    if protected and (response.revision, response.revision_source, response.service) != (
+        anonymous.revision, anonymous.revision_source, anonymous.service
+    ):
+        _problem(receipt, 'cockpit_revision_changed', 'The protected and anonymous replies must identify the same listener.')
+        return
     if status in {401, 403}:
         _problem(receipt, 'access_auth_rejected', 'The listener requires an authorized service account or Cockpit credential.')
     elif status != 200:
         _problem(receipt, 'service_route_unavailable', 'Check the listener and the configured Factory route.')
+    elif not _observe_access_service(receipt, response, service, args.expect_revision):
+        return
     elif studio and isinstance(data.get('ready_for_live'), bool):
         receipt['scheduler_configured'] = data['ready_for_live'] and not data.get('custom_runner_injected', False)
     elif not studio and not protected and data.get('status') == 'ok' and isinstance(data.get('read_only'), bool):
@@ -335,23 +235,50 @@ def _access(receipt, args):
         _problem(receipt, 'unexpected_service_response', 'The response does not match the selected Factory route.')
 
 
+def _observe_access_service(receipt, response, service, expected):
+    receipt['server_identity'] = response.service or 'unavailable'
+    if not _observe_revision(receipt, response, 'server', expected):
+        return False
+    if response.service != service and (response.service or expected):
+        _problem(receipt, 'service_identity_unverified', 'The response must identify the selected Factory service.')
+        return False
+    return True
+
+
+def _codex_command(codex, *arguments):
+    return subprocess.run([codex, *arguments], capture_output=True, text=True, errors='replace',
+                          timeout=ACCESS_DEADLINE, check=False)
+
+
 def _codex_status(receipt, smoke):
-    receipt.update(adapter='codex.cli', auth='unverified', model=None, model_tool_contract='outside_factory')
+    receipt.update(adapter='codex.cli', auth='unverified', credential_mode='unverified',
+                   model=None, model_tool_contract='outside_factory')
     codex = shutil.which('codex')
     if not codex:
         _problem(receipt, 'codex_unavailable', 'Install the Codex CLI in the current operator environment.')
     elif smoke:
-        receipt.update(verification='local_cli_auth_status', deadline_seconds=TIMEOUT)
+        receipt.update(verification='local_cli_auth_status', deadline_seconds=2 * ACCESS_DEADLINE)
         try:
-            status = subprocess.run([codex, 'login', 'status'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=TIMEOUT, check=False)
+            version = _codex_command(codex, '--version')
+            if version.returncode == 0:
+                match = re.fullmatch(r'codex(?:-cli)? ([0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*)', version.stdout.strip())
+                if match:
+                    receipt['codex_version'] = match[1]
+            status = _codex_command(codex, 'login', 'status')
         except (OSError, subprocess.TimeoutExpired):
             _problem(receipt, 'codex_status_unavailable', 'The Codex CLI could not check local login status.')
             return
         if status.returncode:
             _problem(receipt, 'codex_auth_missing_or_unavailable', 'Check Codex login under your own account.')
+            return
+        lines = {line.strip().lower() for line in (status.stdout + '\n' + status.stderr).splitlines()}
+        subscription = 'logged in using chatgpt' in lines
+        api_key = any(line.startswith(('api key configured', 'logged in using an api key')) for line in lines)
+        if subscription and not api_key:
+            receipt.update(credential_mode='chatgpt_subscription', auth='local_subscription_sign_in')
         else:
-            receipt['auth'] = 'local_cli_authenticated'
+            receipt['credential_mode'] = 'api_key' if api_key and not subscription else 'unknown'
+            _problem(receipt, 'codex_subscription_unverified', 'Use a verified ChatGPT sign-in for personal subscription evidence.')
 
 
 def main(argv=None):
@@ -364,6 +291,11 @@ def main(argv=None):
         command.add_argument('role', choices=sorted({role for roles in ROLES.values() for role in roles}))
         command.add_argument('--url', help='Studio or Cockpit base URL for the access role')
         command.add_argument('--require-auth', action='store_true', help='Require a model key or use the protected Cockpit route')
+        if name == 'smoke':
+            command.add_argument('--expect-revision', help='Require the responding service to report this full source SHA')
+            command.add_argument('--response-model-alias', help='Explicit alternate model identifier accepted from the provider')
+            command.add_argument('--require-tool-execution', action='store_true',
+                                 help='Require a correlated Jiuwen echo for an actor or scheduler proposal')
     launch = commands.add_parser('launch', help='delegate to the existing Factory CLI in this worker environment')
     launch.add_argument('environment', choices=WORKER_ENVIRONMENTS)
     launch.add_argument('factory_args', nargs=argparse.REMAINDER)
@@ -372,13 +304,31 @@ def main(argv=None):
         forwarded = args.factory_args
         if forwarded[:1] == ['--']:
             forwarded = forwarded[1:]
-        os.execve(sys.executable, [sys.executable, '-m', 'jiuwenswarm.factory.cli', *forwarded],
-                  without_cockpit_auth(os.environ))
+        env = without_cockpit_auth(os.environ)
+        env[LAUNCH_ENVIRONMENT] = args.environment
+        os.execve(sys.executable, [sys.executable, '-m', 'jiuwenswarm.factory.cli', *forwarded], env)
 
+    # Jiuwen and adapter imports may initialize console logging on stdout.
+    with redirect_stdout(sys.stderr):
+        receipt, key = _check(args)
+    print(json.dumps(redact_receipt(receipt, os.environ, route_keys=(key,)), sort_keys=True))
+    return 69 if receipt['problems'] else 0
+
+
+def _check(args):
     receipt = {'schema': SCHEMA, 'receipt_id': uuid.uuid4().hex, 'created_at': datetime.now(timezone.utc).isoformat(),
                'environment': args.environment, 'role': args.role, 'verification': 'configuration',
-               'revision': _revision(), 'problems': []}
-    if args.role not in ROLES[args.environment]:
+               'revision': source_revision(), 'problems': []}
+    key = None
+    if args.command == 'smoke' and args.expect_revision and (
+        not full_revision(args.expect_revision) or args.role == 'codex'
+    ):
+        _problem(receipt, 'expected_revision_invalid', 'Supply a full source SHA for an HTTP service or model route.')
+    elif args.command == 'smoke' and args.require_tool_execution and args.role not in {'actor', 'scheduler'}:
+        _problem(receipt, 'tool_execution_option_unavailable', 'Use this option for the scheduler or actor.')
+    elif args.command == 'smoke' and args.response_model_alias and args.role in {'access', 'codex'}:
+        _problem(receipt, 'model_alias_option_unavailable', 'Supply a model alias for a model route.')
+    elif args.role not in ROLES[args.environment]:
         _problem(receipt, 'role_unavailable', 'Select a role implemented in this environment.')
     elif args.url and args.role != 'access':
         _problem(receipt, 'url_requires_access_role', 'Configure model endpoints through their role environment variables.')
@@ -396,15 +346,15 @@ def main(argv=None):
                 _problem(receipt, 'cockpit_worker_unavailable', 'The built-in wave executor is disabled or overridden.')
             env = worker_environment(env)
         if not receipt['problems']:
-            endpoint, model, key = _model_route(receipt, args.role, env, args.require_auth)
+            endpoint, model, key = model_route(receipt, args.role, env, args.require_auth)
             if args.command == 'smoke' and not receipt['problems']:
                 if endpoint is None:
-                    _problem(receipt, 'model_smoke_unavailable', 'A command reviewer has no verifiable model wire route.')
+                    _problem(receipt, 'model_smoke_unavailable',
+                             'This transport has no HTTP model smoke. Check the command or Factory subscription separately.')
                 else:
-                    _model_smoke(receipt, endpoint, model, key)
+                    _model_smoke(receipt, endpoint, model, key, args)
     receipt['status'] = 'unavailable' if receipt['problems'] else 'ok'
-    print(json.dumps(receipt, sort_keys=True))
-    return 69 if receipt['problems'] else 0
+    return receipt, key
 
 
 if __name__ == '__main__':

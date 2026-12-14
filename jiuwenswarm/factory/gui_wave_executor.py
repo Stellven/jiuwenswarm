@@ -22,6 +22,8 @@ import yaml
 
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
+from .operator_preflight import WAVE_ROLES, preflight_failures, worker_preflight
+from .operator_provenance import source_revision
 from .redact import sanitize
 from .wave_worker_env import ACTOR_MODEL, executor_override, worker_environment
 
@@ -365,9 +367,8 @@ def _retain_winner_source(directory, contender):
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
 
-async def execute_wave(spec, directory):
+async def execute_wave(spec, directory, *, worker_revision=None):
     from . import ai_planner, intent_compiler, lab_build, plan_catalog, requirements, scheduler_handoff
-    from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
     from .gui_wave_lab import benchmark
@@ -375,8 +376,11 @@ async def execute_wave(spec, directory):
 
     if spec['target_profile'] != BLUEZONE:
         raise ValueError('The integrated GUI lab supports bluezone-sm89')
-    if problems := runtime_problems('actor', model=ACTOR_MODEL):
-        raise ValueError(', '.join(problems))
+    roles = worker_preflight(WAVE_ROLES)
+    write_json(directory / 'worker-preflight.json',
+               {'worker_revision': worker_revision or source_revision(), 'roles': roles})
+    if failures := preflight_failures(roles):
+        raise ValueError(f'Factory worker preflight failed: {failures}')
     inputs = _inputs(directory.parent)
     gpus = _gpu_ids()
     check_isolation()
@@ -583,12 +587,13 @@ async def execute_wave(spec, directory):
 
 def main():
     request, output = map(Path, sys.argv[1:])
+    revision = source_revision()
     try:
-        result = asyncio.run(execute_wave(read_object(request), output.parent))
+        result = asyncio.run(execute_wave(read_object(request), output.parent, worker_revision=revision))
     except Exception as exc:
-        write_json(output, {'status': 'failed', 'error': sanitize(str(exc))[:600]})
+        write_json(output, {'status': 'failed', 'error': sanitize(str(exc))[:600], 'worker_revision': revision})
         return 1
-    write_json(output, result)
+    write_json(output, dict(result, worker_revision=revision))
     return 0
 
 

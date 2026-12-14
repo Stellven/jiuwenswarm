@@ -65,10 +65,13 @@ On a shared machine run it niced (`nice -n 10 sh deploy/factory/smoke.sh`); the 
 `Dockerfile.studio` (target `studio`, own allow-list `Dockerfile.studio.dockerignore`) is the full app: `jiuwenswarm-start` runs the agent server, the gateway and the web server; only the web server's port 5175 leaves the container. The gateway serves the Factory runs UI, so the factory's routes work in it.
 
 ```bash
+STUDIO_BUILD_REVISION="$(git rev-parse --verify HEAD)"
 # where gitcode.com answers git clients
-docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load .
+docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load \
+    --build-arg REVISION="$STUDIO_BUILD_REVISION" .
 # where it refuses them (the Spark gets HTTP 418): hand in checkouts of the locked commits
 docker buildx build -f deploy/factory/Dockerfile.studio --target studio -t jiuwenswarm-studio:dev --load \
+    --build-arg REVISION="$STUDIO_BUILD_REVISION" \
     --build-context gitdeps=<dir> .      # <dir>/openjiuwen (agent-core), <dir>/intelli-router (agent-protocol/intelli_router)
 docker compose -f deploy/factory/compose.yaml --profile studio up -d studio     # http://127.0.0.1:5175
 ```

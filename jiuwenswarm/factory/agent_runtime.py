@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tomllib
 from urllib.parse import urlsplit
 import uuid
@@ -28,18 +29,41 @@ ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
 
 
 
-def valid_model_endpoint(endpoint):
+def http_destination(endpoint):
+    """Parse one unambiguous HTTP(S) destination without embedded credentials."""
     try:
+        if (not endpoint or not endpoint.isascii()
+                or any(ord(char) <= 32 or ord(char) == 127 or char in '\\{}?#' for char in endpoint)):
+            return None
         url = urlsplit(endpoint)
         host = url.hostname
-        if (not host or url.port == 0 or url.username is not None or url.password is not None or url.query
-                or url.fragment or any(char.isspace() for char in endpoint)):
-            return False
-        if url.scheme == 'https':
-            return True
-        if url.scheme != 'http':
-            return False
-        return host == 'localhost' or ipaddress.ip_address(host).is_loopback
+        if (url.scheme not in {'http', 'https'} or not host or url.port == 0 or url.username is not None
+                or '%' in url.netloc or '[' in url.path or ']' in url.path):
+            return None
+        if ':' in host:
+            ipaddress.IPv6Address(host)
+            authority = f'[{host}]'
+        elif re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9.])?', host):
+            authority = host
+        else:
+            return None
+        if url.netloc.lower() != authority and (
+            url.port is None or url.netloc.lower() != f'{authority}:{url.port}'
+        ):
+            return None
+        return url
+    except ValueError:
+        return None
+
+
+def valid_model_endpoint(endpoint):
+    url = http_destination(endpoint)
+    if url is None:
+        return False
+    if url.scheme == 'https' or url.hostname == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(url.hostname).is_loopback
     except ValueError:
         return False
 
@@ -54,17 +78,47 @@ def runtime_problems(role, *, model=None, environ=None):
     return problems
 
 
-def read_api_key(name, *, environ=None):
+MAX_CREDENTIAL_BYTES = 8192
+
+
+def credential_source(name, env):
+    return 'key_file' if env.get(f'{name}_FILE') else 'environment' if env.get(name) else 'none'
+
+
+def read_api_key(name, *, environ=None, default='not-required'):
     env = os.environ if environ is None else environ
+    setting = name
     if filename := env.get(f'{name}_FILE'):
+        setting = f'{name}_FILE'
         try:
-            secret = Path(filename).read_text(encoding='utf-8').strip()
-        except (OSError, UnicodeError):
-            raise ValueError(f'{name}_FILE must name a readable key file') from None
-        if not secret:
-            raise ValueError(f'{name}_FILE is empty')
-        return secret
-    return env.get(name) or 'not-required'
+            fd = os.open(filename, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOCTTY', 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CREDENTIAL_BYTES:
+                    raise ValueError
+                with os.fdopen(fd, 'rb', closefd=False) as stream:
+                    raw = stream.read(MAX_CREDENTIAL_BYTES + 1)
+            finally:
+                os.close(fd)
+            if len(raw) > MAX_CREDENTIAL_BYTES:
+                raise ValueError
+            secret = raw.decode('utf-8').strip(' \t\r\n')
+        except (OSError, ValueError):
+            raise ValueError(f'{setting} must name a readable regular file of at most {MAX_CREDENTIAL_BYTES} bytes') from None
+    elif not (secret := env.get(name)):
+        return default
+    if (not secret or len(secret) > MAX_CREDENTIAL_BYTES
+            or any(ord(char) <= 32 or ord(char) >= 127 for char in secret)):
+        raise ValueError(f'{setting} must contain a nonempty printable ASCII credential')
+    return secret
+
+
+def cockpit_operator_token(*, environ=None):
+    name = 'COCKPIT_OPERATOR_TOKEN'
+    token = read_api_key(name, environ=environ, default=None)
+    if token is None:
+        raise ValueError(f'Set {name}_FILE or {name} for writable Cockpit access')
+    return token
 
 
 def model_api_settings(role, model=None, *, environ=None):

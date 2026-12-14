@@ -73,7 +73,8 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
             'stage1_ok': True, 'parity_vs_quant_stock': True,
         }],
     }))
-    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-browser-operator-token')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'runs'))
     monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
@@ -84,6 +85,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
     )
     origin = 'http://cockpit.test'
     with TestClient(app, base_url=origin) as client, sync_playwright() as playwright:
+        client.auth = ('operator', 'fixture-browser-operator-token')
         browser = playwright.chromium.launch()
         page = browser.new_page()
         sockets = []
@@ -751,6 +753,12 @@ def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch):
     command = executor.command_for(BLUEZONE)
     with pytest.raises(RuntimeError, match='FACTORY_AGENT_OPENAI_BASE_URL'):
         executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'target_profile': BLUEZONE}, command)
+    wave = tmp_path / 'gui-wave-crun-0123456789ab-iter1'
+    preflight = json.loads((wave / 'worker-preflight.json').read_text())
+    result = json.loads((wave / 'wave-result.json').read_text())
+    assert preflight['worker_revision'] == result['worker_revision']
+    assert preflight['worker_revision']['sha']
+    assert any(role['role'] == 'node-verifier' for role in preflight['roles'])
 
 
 def test_gpu_locks_fail_closed_and_release_the_pair(tmp_path, monkeypatch):
@@ -858,3 +866,43 @@ def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, mon
         assert client.get('/api/factory/cockpit/continuous-runs').json()['active_campaign_id'] == campaign_id
         receipt.write_text(json.dumps(dict(status, status='completed')))
         assert client.get('/api/factory/cockpit/snapshot').json()['continuous_runs']['active_campaign_id'] is None
+
+
+def test_writable_cockpit_refuses_missing_operator_token(monkeypatch):
+    import pytest
+
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    with pytest.raises(ValueError, match='COCKPIT_OPERATOR_TOKEN'):
+        create_cockpit_app(read_only=False, lab_url='', rsi_url='')
+
+
+def test_writable_cockpit_authenticates_with_token_file(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+
+    async def inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', inline)
+    token = tmp_path / 'operator-key'
+    token.write_text('test-cockpit-file-token\n')
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN_FILE', str(token))
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'ignored-by-file-setting')
+    monkeypatch.setattr('cockpit_tailnet_server.source_revision',
+                        lambda: {'sha': 'a' * 40, 'source': 'build_metadata'})
+    app = create_cockpit_app(read_only=False, lab_url='', rsi_url='')
+
+    async def probe():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:5175') as client:
+            assert (await client.get('/healthz')).status_code == 200
+            path = '/api/factory/cockpit/slots'
+            anonymous = await client.get(path)
+            assert anonymous.status_code == 401
+            assert (await client.post(f'{path}/multi-delivery-feed/invoke', content='malformed')).status_code == 401
+            response = await client.get(path, auth=('operator', 'test-cockpit-file-token'))
+            assert response.status_code == 200
+            assert response.headers['x-factory-revision'] == anonymous.headers['x-factory-revision'] == 'a' * 40
+
+    asyncio.run(probe())

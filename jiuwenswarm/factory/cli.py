@@ -4,9 +4,23 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from .migration import check_legacy_config_or_exit
+
+
+def _governed_worker_preflight(*, model=None):
+    from .operator_preflight import (
+        CONTROLLER_ROLES, LAUNCH_ENVIRONMENT, preflight_failures, worker_preflight,
+    )
+
+    if os.environ.get(LAUNCH_ENVIRONMENT) != 'bluezone-worker':
+        return
+    env = dict(os.environ, FACTORY_ACTOR_MODEL=model) if model else os.environ
+    if failures := preflight_failures(worker_preflight(CONTROLLER_ROLES, environ=env)):
+        print(f'Factory worker preflight failed: {failures}', file=sys.stderr)
+        raise SystemExit(69)
 
 
 def format_status(value, plain=False, evidence=None):
@@ -262,7 +276,6 @@ def main(argv=None):
     lab = _lab_agent_args(argv)
     if lab is not None:
         # The lab agent and server have their own options; argparse would swallow them as ours.
-        import os
         if lab[1] == 'cleanup':
             from .cleanup import main as cleanup_main
             raise SystemExit(cleanup_main(lab[2], home=lab[0]))
@@ -511,12 +524,13 @@ def main(argv=None):
                 print(f'deliverable: {directory / "graph.json"} · seed it with: jiuwenswarm-factory init --planner-run {directory / "graph.json"}')
             raise SystemExit(0 if status['state'] in {'succeeded', 'awaiting_cc'} else 1)
         if args.command == 'ask':
+            if not args.dry_run:
+                _governed_worker_preflight(model=args.model)
             task_file, task = ask_task(args, home)
             if args.dry_run:
                 print(json.dumps(task, indent=2))
                 return
             if args.model:
-                import os
                 os.environ['FACTORY_ACTOR_MODEL'] = args.model
             controller = Controller(home, grants=args.grant or task['allowed_effects'])
             task_id = controller.init_task(task_file)
@@ -555,6 +569,10 @@ def main(argv=None):
             lifted = controller.lift_pause(args.task_id, args.reason)
             print(json.dumps(scrub(lifted), indent=2) if lifted else f'{args.task_id} is not paused')
         elif args.command in {'run', 'resume'}:
+            from .operator_preflight import LAUNCH_ENVIRONMENT
+            if os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker':
+                controller.store.get_task(args.task_id)
+                _governed_worker_preflight()
             if args.command == 'resume':
                 controller.lift_pause(args.task_id, args.reason)
             result = asyncio.run(getattr(controller, args.command)(args.task_id))

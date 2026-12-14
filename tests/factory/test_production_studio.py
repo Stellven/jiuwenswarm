@@ -39,6 +39,31 @@ def test_production_start_requires_service_and_exclusive_process_lock(tmp_path, 
     replacement.state.production_studio_lock.close()
 
 
+async def test_scheduler_environment_identifies_the_loaded_studio_service(monkeypatch):
+    import asyncio
+    import httpx
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import operator_provenance
+    from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import attach_scheduler_routes
+
+    async def inline(function, *args):
+        return function(*args)
+
+    monkeypatch.setattr(asyncio, 'to_thread', inline)
+    monkeypatch.setattr(studio, 'attach', lambda app: None)
+    monkeypatch.setattr(operator_provenance, 'source_revision',
+                        lambda: {'sha': 'a' * 40, 'source': 'build_metadata'})
+    app = FastAPI()
+    attach_scheduler_routes(app, SimpleNamespace(environment=lambda: {'ready_for_live': True}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1:5175') as client:
+        response = await client.get('/api/factory/scheduler/environment')
+    assert response.status_code == 200
+    assert response.headers['x-factory-service'] == 'studio.scheduler'
+    assert response.headers['x-factory-revision'] == 'a' * 40
+    assert response.headers['x-factory-revision-source'] == 'build_metadata'
+
+
 def test_production_refuses_misconfigured_missing_or_corrupt_registry(tmp_path, monkeypatch):
     root = tmp_path / 'registry'
     config = dict(registry=str(root))

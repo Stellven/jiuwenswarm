@@ -77,6 +77,7 @@ services:
       args:
         PYPI_INDEX_URL: ${STUDIO_PYPI_INDEX_URL:-}
         NPM_REGISTRY: ${STUDIO_NPM_REGISTRY:-}
+        REVISION: ${STUDIO_BUILD_REVISION:-unknown}
     profiles: ["studio"]
     init: false            # tini is the entrypoint already
     ports:

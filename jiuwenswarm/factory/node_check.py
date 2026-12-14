@@ -15,6 +15,7 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1303,9 +1304,11 @@ def review_passes(review):
     return False, 'reviewer verdict fail: ' + review['summary'][:300]
 
 
-def _clean_env():
+def _clean_env(environ=None):
     """The reviewer gets no handle on the factory: no store, task, workspace or agent wiring."""
-    return {k: v for k, v in os.environ.items() if not k.startswith(('FACTORY_', 'JIUWENSWARM_', 'CCV2_', 'JOBQ_'))}
+    env = os.environ if environ is None else environ
+    return {k: v for k, v in env.items()
+            if not k.startswith(('FACTORY_', 'JIUWENSWARM_', 'CCV2_', 'JOBQ_', 'COCKPIT_'))}
 
 
 STATUS = {'type': 'string', 'enum': ['pass', 'fail', 'cant_tell']}
@@ -1922,11 +1925,25 @@ class CommandReviewer:
         self.argv = shlex.split(command) if isinstance(command, str) else list(command)
         self.timeout, self.identity = timeout, 'cmd:' + ' '.join(self.argv)
 
+    def executable(self, environ=None):
+        if not self.argv:
+            return None
+        name = self.argv[0]
+        if os.path.dirname(name) and not os.path.isabs(name):
+            return None
+        env = _clean_env(environ)
+        path = os.pathsep.join(entry for entry in env.get('PATH', os.defpath).split(os.pathsep)
+                               if os.path.isabs(entry))
+        return shutil.which(name, path=path)
+
     def __call__(self, prompt, *, role='node_verifier', workspace=None):
+        executable = self.executable()
+        if not executable:
+            raise ExecutionError('Reviewer executable unavailable in its isolated working directory')
         with tempfile.TemporaryDirectory(prefix='factory-review-') as empty:
             cwd = str(workspace or empty)
             env = dict(_clean_env(), FACTORY_REVIEW_ROLE=role)
-            argv = self.argv
+            argv = [executable, *self.argv[1:]]
             if role == 'checker':
                 program = ('import sys;sys.path.insert(0,sys.argv[1]);'
                            'from jiuwenswarm.factory.node_check import _exec_checker;_exec_checker(sys.argv[2:])')
@@ -1981,18 +1998,21 @@ class JiuwenReviewer:
         return sanitize(reply['output'], extra_secrets=(key,) if key != 'not-required' else ())
 
 
-def default_reviewer():
+def default_reviewer(*, environ=None):
     """An explicit review command or a Jiuwen agent pointed at the model API."""
-    timeout = float(os.environ.get('FACTORY_REVIEW_TIMEOUT', 600))
-    if os.environ.get('FACTORY_REVIEW_CMD'):
-        return CommandReviewer(os.environ['FACTORY_REVIEW_CMD'], timeout)
-    if os.environ.get('FACTORY_REVIEW_OPENAI_BASE_URL'):
+    env = os.environ if environ is None else environ
+    timeout = float(env.get('FACTORY_REVIEW_TIMEOUT', 600))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise CheckError('FACTORY_REVIEW_TIMEOUT must be a positive finite duration')
+    if env.get('FACTORY_REVIEW_CMD'):
+        return CommandReviewer(env['FACTORY_REVIEW_CMD'], timeout)
+    if endpoint := env.get('FACTORY_REVIEW_OPENAI_BASE_URL', '').strip():
         from .agent_runtime import valid_model_endpoint
-        if not valid_model_endpoint(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL']):
+        if not valid_model_endpoint(endpoint):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint')
-        if not os.environ.get('FACTORY_REVIEW_MODEL'):
+        if not (model := env.get('FACTORY_REVIEW_MODEL', '').strip()):
             raise CheckError('FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL')
-        return JiuwenReviewer(os.environ['FACTORY_REVIEW_OPENAI_BASE_URL'], os.environ['FACTORY_REVIEW_MODEL'], timeout)
+        return JiuwenReviewer(endpoint, model, timeout)
     return None
 
 

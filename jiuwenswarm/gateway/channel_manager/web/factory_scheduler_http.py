@@ -787,8 +787,12 @@ def attach_scheduler_routes(
         except Exception as exc:
             raise HTTPException(500, sanitize(str(exc) or type(exc).__name__)[:400]) from None
 
+    from jiuwenswarm.factory.operator_provenance import SERVICE_HEADER, revision_headers, source_revision
+    provenance = {SERVICE_HEADER: 'studio.scheduler', **revision_headers(source_revision())}
+
     @app.get(PREFIX + '/environment')
-    async def environment():
+    async def environment(response: Response):
+        response.headers.update(provenance)
         return await call(service.environment)
 
     @app.post(PREFIX + '/init', status_code=201)

@@ -33,6 +33,8 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from jiuwenswarm.factory.agent_runtime import cockpit_operator_token
+from jiuwenswarm.factory.operator_provenance import SERVICE_HEADER, revision_headers, source_revision
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
@@ -139,8 +141,8 @@ def create_cockpit_app(
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
 
-    operator_token = os.environ.get('COCKPIT_OPERATOR_TOKEN', '').strip() if not read_only else ''
-    expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
+    expected_auth = None if read_only else b64encode(f'operator:{cockpit_operator_token()}'.encode())
+    provenance = {SERVICE_HEADER: 'cockpit.tailnet', **revision_headers(source_revision())}
     wave_executor = None if read_only else WaveExecutor()
 
     @asynccontextmanager
@@ -163,7 +165,7 @@ def create_cockpit_app(
                 )
             return await call_next(request)
 
-    elif expected_auth is not None:
+    else:
         @app.middleware('http')
         async def _authenticate_operator(request: Request, call_next: Any) -> Response:
             if request.url.path == '/healthz':
@@ -173,6 +175,13 @@ def create_cockpit_app(
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
                                     headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
             return await call_next(request)
+
+    @app.middleware('http')
+    async def _report_listener_revision(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        if request.url.path in {'/healthz', '/api/factory/cockpit/slots'}:
+            response.headers.update(provenance)
+        return response
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
     if extra_roots:

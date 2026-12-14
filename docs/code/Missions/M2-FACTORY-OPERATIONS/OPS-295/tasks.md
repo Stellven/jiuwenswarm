@@ -1,5 +1,66 @@
 # Operator entrypoint work
 
+## Review remediation
+
+- [x] T004 Reproduce the review findings on the implementing checkout and add failing regressions (B01, B02).
+- [x] T005 Implement the worker gate, protected listener startup, probe transport, provenance and capability receipts (B01, B02).
+- [x] T006 Update the launch SOP and check the installed wheel and Compose build metadata (B03).
+- [ ] T007 Verify the built Studio service and live host paths on the committed release (B03).
+
+| Review finding | Acceptance and check | Current evidence |
+| --- | --- | --- |
+| 1. Writable Cockpit auth | AC-002, V01 | PASS offline. Baseline file-only config allowed an anonymous read and reached write validation. The changed app refuses missing-token startup, returns 401 on anonymous reads and writes, and accepts file-backed Basic auth. The runbook covers both private HTTPS and SSH loopback forwarding for the installed HTTP unit. |
+| 2. Worker preflight and Intent | AC-001, AC-002, V01 | PASS offline. The native Bluezone subprocess refuses run and resume when the reviewer model is missing. Native status and missing-task exit 2 pass. The wave fixture stops before lab input and GPU discovery. Intent receipts distinguish API from subscription fallback. |
+| 3. Source provenance | AC-001, V02 | PASS offline for the Git override regression, worker source and Studio/Cockpit response provenance. The pinned model and service response fixtures report a matched revision or fail explicitly. The deployed external bridge and legacy listener may lack revision headers. |
+| 4. Sibling secret redaction | AC-002, AC-003, V01 | PASS. A model identifier containing a sibling's file-backed key is refused and the key is absent from stdout. |
+| 5. Destination and transport isolation | AC-003, V02 | PASS offline. A credentialed loopback fixture makes one direct request, refuses a redirect and rejects ambiguous destinations. The client caps response size. |
+| 6. Studio image and build SHA | AC-003, AC-004, V03 | PARTIAL. Compose renders the supplied full SHA. The installed wheel uses its Python transport with no curl on PATH. Docker daemon access is blocked. Built-image smoke is pending. |
+| 7. Model and tool evidence | AC-003, V02 | PASS offline. Wrong and missing identity cannot qualify. Configured aliases are explicit. A wire proposal stays distinct from the correlated echo executed by a real local DeepAgent on the verified fixture proposal. Live scoped tools remain unverified. |
+| 8. Time and credential budgets | AC-003, V02 | PASS offline. The Python child has a 310-second model wall deadline. The requested token limit is reported with enforcement unverified. FIFO input fails within the bounded subprocess fixture. |
+| 9. Reviewer command and personal Codex | AC-001, AC-003, V02 | PASS offline. A current-directory-relative executable is refused. Codex CLI 0.175.0 in an isolated API-key-only profile reports `api_key` and exits 69 for subscription qualification. Personal subscription access is pending. |
+
+The tested working tree was based on `3814019f75b5458eba6d28eaab221bfee0666150`
+with parent `869019e1ac0186f97dd1915da4a25348aff3a76d`. The SHA-256 of the
+binary Git diff for `jiuwenswarm/`, `deploy/factory/` and `tests/factory/`
+with the four new implementation files appended as binary diffs in path order
+was `344fc5dcb2bd4c8bfc84b288d36b753581ce11c3f3f688e01f6f9bfa1337aaf7`.
+Python 3.12.16 ran the focused suite with isolated data and test directories:
+
+```sh
+python -m pytest --basetemp "$OPS_TEST_DIR/final" -o addopts= -o log_cli=false \
+  --asyncio-mode=auto -q -rs --tb=short \
+  tests/factory/test_operator_entrypoint.py tests/factory/test_factory_agent_runtime.py \
+  tests/factory/test_factory_deep_agent_runtime.py tests/factory/test_openjiuwen_deep_agent_architecture_guard.py \
+  tests/factory/test_node_check.py tests/factory/test_cockpit_tailnet_server.py \
+  tests/factory/test_production_studio.py \
+  -k 'not outgoing_model_request and not jiuwen_scheduler_and_actor_send and not built_spa and not lab_bridge_ingests_runs and not managed_plans_and_handoffs_follow_admission and not spa_html and not cockpit_tailnet_server_serves_spa and not wave_hillclimb_cc and not writable_cockpit_dispatches'
+```
+
+Result was 97 passed, one skipped for unavailable Java/TLC and 12 deselected
+socket, browser or environment-dependent cases. Baseline focused regressions
+failed before fixes. The file-only Cockpit reproduction on `3814019f7`
+returned 200 for an anonymous read and 400 for a malformed anonymous write.
+The changed fixture returned 401 for both and 200 with the file-backed token.
+An earlier broader attempt was interrupted after hanging in an existing
+Cockpit web test under the sandbox.
+
+The wheel was built with `python -m build --wheel --no-isolation` from a
+temporary copy and installed with `uv pip install --offline --no-deps --target`.
+The wheel SHA-256 was
+`ade6aa82009a70c3ebf5000f27de49b97bc6b133edbe87f814279c3ef00129c3`.
+The installed entrypoint returned `factory.operator-receipt/1`. An isolated
+nonexistent Unix socket returned `route_unreachable` with curl absent from
+PATH. `docker compose -f deploy/factory/compose.yaml --profile studio config --format json`
+retained the supplied `STUDIO_BUILD_REVISION`. The Compose image query hit
+permission denied on `/var/run/docker.sock`. Host service configuration,
+Tailnet connectivity, subscription access, live model and CC execution,
+the built Studio image and GPU acceptance remain outside these results.
+
+## Original implementation evidence
+
+The entries below retain the earlier run results. The r2 matrix above
+provides current evidence for the changed behavior.
+
 - [x] T001 Implement role configuration and worker launch reuse (B01).
 - [x] T002 Implement the entrypoint and verify red/green behavior (B02).
 - [x] T003 Reconcile the runbook and attempt bounded own-identity access checks (B03).

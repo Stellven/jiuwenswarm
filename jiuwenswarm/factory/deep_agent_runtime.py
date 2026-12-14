@@ -250,9 +250,10 @@ def build_factory_deep_agent(
     agent_id: str | None = None,
     enable_task_planning: bool | None = None,
     progressive_tool_enabled: bool = False,
+    model_override: Model | None = None,
 ) -> tuple[DeepAgent, list[DeepAgentRail]]:
     """Construct a configured `openjiuwen.harness.deep_agent.DeepAgent` for any Factory role."""
-    model = build_openai_model(
+    model = model_override if model_override is not None else build_openai_model(
         api_key,
         base_url,
         model_name,
