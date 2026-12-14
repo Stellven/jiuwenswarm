@@ -64,8 +64,12 @@ class RoleReviewer:
         packet = json.loads(prompt.split('\n')[-1])
         self.packets.append(packet)
         if role == 'checker':
-            return json.dumps(dict(verdict='pass', rules=[dict(rule=packet['rules'], status='pass',
-                                                               evidence=packet['step_claim'])], findings=[]))
+            rules = [dict(rule=packet['rules'], status='pass', evidence=packet['step_claim'])]
+            if coverage := packet.get('traces', {}).get('required_citations'):
+                cites = sorted({ref for refs in coverage.values() for ref in refs})
+                rules = [dict(rule=number, status='pass', evidence=packet['step_claim'], citations=cites)
+                         for number in ('1', '2')]
+            return json.dumps(dict(verdict='pass', rules=rules, findings=[]))
         return json.dumps(dict(verdict='pass', outputs=[dict(output=k, status='pass', evidence=k)
                                                         for k in packet['artifacts']], issues=[]))
 
