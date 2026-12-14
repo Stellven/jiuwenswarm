@@ -1,0 +1,19 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "rust_custom_engine_workbench/cc.yaml",
+      "from_version": "1.2.0",
+      "from_release": "898fc2dcf2a736d870b3cf9cf57145a8f2346c00aa0500f95412538e40495801",
+      "from_commit": "e9390bd8575db20a924d5846eb7ca77ef9a432d6",
+      "to_version": "1.2.1",
+      "to_release": "6b66a6acd42388b131af135966c2a85f3a5fac46759882dbab6abc6ee7283e1e",
+      "changed_files": [
+        "cc.yaml",
+        "components/rust_granite_kernels/component.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Add builder_spec component.yaml so Planner/TLC offers engine.rust_custom_engine_workbench (v1.2.1)"
+    }
+  ]
+}

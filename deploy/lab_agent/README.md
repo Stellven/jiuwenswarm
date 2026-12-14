@@ -134,6 +134,121 @@ These are preparation and deployment instructions. Docker access, image setup, s
 
 ## Operations and measurement boundaries
 
+### Paired greedy verification on Spark
+
+Enable the benchmark with the `factory.activation-parity-prefix` extension in
+the sealed format-2 contract. Set `env_gate` to the candidate's 0/1 environment
+switch, `marker` to a literal log fragment emitted by the exercised path,
+`baseline_image_id` to the stock image's locally staged OCI config digest
+(`sha256:…`), and `pack_sha256` to the release pack identity. The release
+supplies the candidate OCI image and the pack. Give its declared baseline and
+candidate arms the same launch settings, with the gate set to `1` on the
+candidate. Bind the baseline arm to a `stock` subject whose `identity.id` is
+the stock image digest. Bind the candidate arm to the release's
+`container_image` subject. Use `-m {pack}/<entrypoint> -np 1` and a
+read-only `/pack` mount.
+The runner launches a third instance of the candidate image with the gate set
+to `0`.
+
+For variants that report aggregate engagement at shutdown, set
+`activity_counter` to the counter name on the marker line and add
+`--no-warmup` to both launches. The counter must increase after readiness.
+The attachment attributes this evidence to the isolated arm and its two
+requests.
+
+Declare two `llama-server` requests in order, each with an inline `prompt`,
+`temperature: 0`, an explicit `seed` and `n_predict` between 2 and 256. The
+second prompt must extend the first in both text and token IDs. The protocol
+uses one sequential run and starts timing after readiness. Name
+`candidate_activation`, `candidate_opt_out`, `greedy_token_parity` and
+`exact_prefix_reuse` in the task to surface them as report checks. The
+`client_ttft_ms` metric has separate values for the fresh and extended request
+IDs. Request `warm_decode_tok_s` on the extended request and
+`bit_exact_parity` for the greedy pair. The evidence attachment
+`activation-parity-prefix.json` binds the streams and token IDs to the release,
+pack, arms and request IDs. It records typed diagnostics for missing hooks,
+unsupported requests and admission mismatches. Each engine run has its own log.
+
+For Run 2 acceptance, set `promote_warmed_on_smoke_pass: true` in the paired
+extension and budget four GPU launches. A passing smoke run automatically
+relaunches the admitted candidate with startup warmup and a 4096-token context.
+It measures three shared-prefix pairs with slot caching enabled and at least
+128 tokens of generation budget per turn. The runner erases slot 0 before each
+pair and uses the native reuse counter to verify the fresh and reused requests.
+The sealed report includes `smoke` and `warmed_benchmark` sections with median
+client TTFT, decode rate, server prefill rate and container cgroup peak memory.
+The evidence attachment includes per-request samples and the effective launch.
+
+The stock arm keeps its sealed `--n-cpu-moe` value. The candidate arm can set
+its own value or omit the flag to use dynamic expert placement, and the opt-out
+arm uses the same candidate arguments. When `workload.argv` is present, it
+pins the stock arguments.
+
+### Paired native verification on x86-64 Linux
+
+Use the `x86-64-cpu` Lab profile with the command adapter
+`python -m deploy.lab_agent.spark_command_adapter {package} {output} {payloads}`.
+Keep the Scheduler, Manager, Agent and staged GGUF pack on the same machine.
+Compose the compiled candidate as `factory.lab-package/2` using the
+`llama-cpu-runtime` assembly recipe and the paired format-2 contract. The
+release carries the executable and its companion libraries in a sealed
+`linux/amd64` layer. The Agent verifies and extracts that runtime for local
+execution. The executables must support the host Linux ABI.
+
+Set `FACTORY_LAB_STOCK_BINARY` to the local stock executable and put
+`sha256:<stock-executable-digest>` in the paired contract's
+`baseline_image_id` field. Set `FACTORY_LAB_NATIVE_BINARY` to use a local
+candidate executable that matches the sealed executable SHA-256. The
+`native_x86_64` value of `FACTORY_LAB_EXECUTION_MODE` also selects this path.
+Use the admitted pack and omit container resource limits in the launch.
+
+The Agent starts each instance on its own ephemeral loopback port. With
+`promote_warmed_on_smoke_pass: true`, it uses the same smoke and warmed
+benchmark settings described above and reports native peak RSS from
+`/proc/<pid>/status` as `process_rss_hwm`. The Agent retains combined process
+logs and reaps each instance after its turn.
+
+### Stage 1 policy and Bluezone GPU workers
+
+Set `gate_policy` on the sealed `factory.activation-parity-prefix` contract
+extension to `bit_exact` or `quality_non_inferiority`. To use a Factory
+screening handoff, supply its complete `factory.lab-handoff-manifest/1` as
+`handoff_manifest` and the selected delivery's exact slot-choice map as
+`handoff_choices`. The Lab validates the manifest digest and uses the
+selected delivery's policy. The release independently pins the actual
+execution pack and settings.
+
+An opted-in contract can declare a candidate arm by itself. Omit
+`baseline_image_id` in that case. Exact parity then compares the same
+candidate executable with the feature enabled and disabled. Point
+`correctness.reference.arm` to the candidate arm for that internal test. When the
+contract declares a baseline, the paired runner requires that stock arm
+and its pinned identity. Comparative results require actual baseline
+observations.
+
+A precision or semantic change uses `quality_non_inferiority`. The Agent
+checks activation, opt-out and successful generation, then can advance to
+warmed screening. Output equality is unscored for that policy. The report
+can include screening measurements with model quality pending. Promotion
+requires the held-out evidence defined in issue #228.
+
+For Bluezone, enroll a `bluezone-sm89` target against an existing worker
+mailbox. Configure the worker with `FACTORY_LAB_EXECUTION_MODE=native_x86_64`,
+`FACTORY_LAB_NATIVE_GPU_DEVICE` set to one physical GPU UUID, and
+`FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH` set to the worker's absolute CUDA
+library directory. Separate GPU workers need distinct mailboxes and
+execution slots. For a compiled delivery, seal the
+`llama-bluezone-native-runtime` recipe. It carries the verified amd64
+executable and its companion libraries to the native CUDA 13.2 worker.
+For pre-staged binaries, `FACTORY_LAB_NATIVE_BINARY` selects a
+matching local candidate. A declared stock arm also needs
+`FACTORY_LAB_STOCK_BINARY` with its pinned executable digest. The worker
+verifies the GPU identity, observes the runtime version and checks that
+llama-server offloaded layers before measuring the request.
+If the Stage 1 worker's GPU or CUDA prerequisites are unavailable, the
+delivery waits in `waiting_prep`. Fix the prerequisite and release the delivery
+using the Lab Agent CLI.
+
 ### Asynchronous M2 mailbox
 
 Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
@@ -225,6 +340,16 @@ in the task envelope. Point Scheduler at the gateway in mailbox mode. Run
 with the same mailbox endpoint and Factory role token, independently of Scheduler.
 For one run home, use `--home <run-home>`. The collector writes into the existing
 Factory store so RSI can observe results there.
+
+### Compiled-engine deliveries
+
+For **factory.lab-package/2**, upload the sealed Builder archive, receipt, and model pack manifest through the existing v2 intake. The Manager uses Docker Buildx to assemble the binaries on the recipe’s digest-pinned runtime base. It can export directly to OCI or use the OCI layout included in a modern Docker image archive. The Manager host needs access to the pinned base.
+
+Assembly retains the image and release digests. Before fresh dispatch, the Manager verifies that the target has the exact release blobs. A complete target-side model pack stays in place. The Agent admits that release and returns its report through the linked runtime request.
+
+For an object-form contract, pin the canonical JSON SHA-256 or register the exact source snapshot on the Manager so its file SHA-256 can be verified. A sender that carries the exact UTF-8 snapshot can continue to pin its file bytes. A pack manifest may list tokenizers and sidecars alongside the model shards. The Manager and Agent verify their roles and byte identities from the same manifest.
+
+Each compiled Spark test runs independently. The `llama-server` benchmark pin is the SHA-256 of the deployed `spark_command_adapter.py`, and a workload pin identifies the exact UTF-8 input used by a request in the sealed contract. Spark runs the declared repeats and records samples for each request. Unavailable benchmark pins, inputs, and profilers produce a `not_run` reason for that test.
 
 ### Measurement index, shared vocabulary, and N-Spark deployment
 
@@ -331,6 +456,47 @@ defaults to `docker`. Set `FACTORY_LAB_WORKER_GROUP` to another group or leave
 it empty to use the service user's existing groups. Restart active units while
 idle to load changed settings.
 
+For separate Bluezone GPU workers under one account, use a distinct target ID,
+instance name and explicit unused mailbox port for each worker. Provisioning
+uses `ss` to verify the systemd mailbox process owns the port and checks its
+authenticated health response before reporting readiness. Stop both units
+while idle before changing the service definitions, including the mailbox
+address, port or target ID. For example:
+
+```bash
+FACTORY_LAB_INSTANCE=bluezone-gpu0 FACTORY_LAB_PROFILE=bluezone-sm89 \
+  deploy/lab_agent/deploy-spark-node.sh bluezone-gpu0 127.0.0.1 15176 "$PWD"
+FACTORY_LAB_INSTANCE=bluezone-gpu1 FACTORY_LAB_PROFILE=bluezone-sm89 \
+  deploy/lab_agent/deploy-spark-node.sh bluezone-gpu1 127.0.0.1 15177 "$PWD"
+```
+
+Each pair of `lab-loop-mailbox@INSTANCE.service` and
+`lab-loop-agent@INSTANCE.service` units has its own state under
+`~/.local/state/lab-loop/instances/INSTANCE/`. Set the GPU and CUDA worker
+settings above in `~/.config/lab-loop/instances/INSTANCE/worker.env` before
+enrolling that worker. The worker's physical GPU UUID applies to Stage 1 and
+ordinary native CUDA deliveries. Set `FACTORY_GPU_LOCK_DIR` to the shared
+lock directory used by the Bluezone Cockpit executor and every Bluezone Lab
+worker. Provision a regular `<GPU-uuid>.lock` file for each physical GPU and
+give all worker service accounts read access to the files and search access
+to the directory. Keep the directory and files stable while workers are active.
+Legacy Bluezone workers also need access to the lock for each visible GPU.
+Live IFBench and SOL workloads on Bluezone require a lease-aware launcher;
+the standard worker accepts report-only IFBench bundles on this path.
+
+In `sparks.json`, add a `targets` entry
+for each worker with its `target_id`, `team_id`, `profile: bluezone-sm89`,
+`enabled: true`, `mailbox_url` and absolute `factory_token_file`,
+`lab_token_file` and `rsi_token_file` paths from that instance's config
+directory. Choose a mailbox address reachable from the Manager. Named workers
+use their own HTTP mailbox by default and can also use their own `mailbox/`
+state directory via `FACTORY_LAB_WORKER_MAILBOX`.
+
+Named workers under the same Linux account share that account's filesystem
+permissions. Use this setup for trusted engine deliveries. For workloads that
+require credential or state isolation, run workers under separate service
+accounts or sandbox their candidate processes.
+
 - `backup NEW_PATH` produces a consistent online **journal** backup. Back up the cache index and objects, sealed spool, operator grant state and receiver separately under a consistent quiesced snapshot. Test restore in an isolated directory. Unknown or corrupt schemas fail closed.
 - `evict DIGEST` operates on explicitly selected, unpinned cached assets. `retire ATTEMPT` is operator-triggered for an acknowledged result. An unacknowledged result remains retained even when disk space blocks new work. `record-loss ATTEMPT --operator NAME --reason RECORD` records an exceptional audited loss and requires independent notification to the Manager; it does not manufacture a receipt.
 - On incomplete ownership, ambiguous create/start or readiness failure, inspect the attempt, exact Docker IDs and labels, scratch identity, SSD, independent GPU/port health, receipts, and cache pins. With the service stopped, `reconcile --generation N --reason RECORD` verifies live absence and records the operator's resolution of outstanding rows for the sealed owner. A remaining object, an unsealed owner, or a mismatched generation blocks release. The historical report keeps its original readiness verdict. [Manager handoff after recovery](factory.md#persistence-and-operator-recovery)
@@ -347,6 +513,14 @@ whenever a `factory.lab-report/1` report is collected, including the v2 delivery
 intent without making webhook calls. A separate worker sends the validated stored
 report; the collection response includes a `pending` notification receipt, and
 `GET /v1/runs/<run_id>` shows its current delivery status for legacy experiments.
+
+Each notification and its Markdown report include **Test target** (model,
+engine and hardware) and **Benchmarks / Test cases** (workloads, bounded settings
+and recorded outcomes). These views use the sealed package and retained evidence,
+distinguish requested settings from runner observations, and show unknowns
+explicitly for older or incomplete reports. The new context omits raw prompts,
+local paths, environment values and source code. SOL entries describe the
+submitted standalone kernel and its selected workloads separately from inference.
 
 Keep the Discord webhook URL outside Git (mode `0600` file or environment
 variable):

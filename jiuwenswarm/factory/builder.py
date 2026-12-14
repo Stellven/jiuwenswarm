@@ -99,7 +99,7 @@ class Builder:
             raise ValueError('Build request must be an object')
         target = profile(request.get('target'))
         if set(request) - {'target', 'source', 'patch', 'tag', 'deadline_s', 'env', 'dependency', 'build_target',
-                           'delivery', 'native_cmake_cache', 'verify_image'}:
+                           'delivery', 'native_cmake_cache', 'verify_image', 'incremental'}:
             raise ValueError('Unknown build request fields')
         build_target = request.get('build_target', 'strata-dsv41')
         if not isinstance(build_target,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,100}',build_target):
@@ -201,12 +201,20 @@ class Builder:
                 raise ValueError('Dependency must match a clean Git revision')
             normalized['dependency'] = dict(path=str(path), commit=dep_head, tree=git('rev-parse', 'HEAD^{tree}'))
             path = original_path
+        if 'incremental' in request:
+            if type(request['incremental']) is not bool or not (target == 'x86-64-cpu' or compiled_cross):
+                raise ValueError('incremental must be boolean and applies to native CPU and cross-compiled Spark builds')
+            if request['incremental']:
+                normalized['incremental'] = True
+        if target == 'x86-64-cpu' or compiled_cross:
+            # The native sandbox owns the cache mount and compiler-cache environment.
+            normalized['env'] = {key: value for key, value in env.items() if not key.startswith('CCACHE_')}
         if request.get('patch'):
             patch = Path(request['patch']).expanduser().resolve()
             normalized.update(patch=str(patch), patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest())
         return normalized
 
-    def submit(self, task_id, request, idem_key, node_id=None):
+    def submit(self, task_id, request, idem_key, node_id=None, *, host_worktree=None):
         task = self.store.get_task(task_id)
         from .targets import profile
         if task.get('target') and profile(task['target']) != profile(request.get('target')):
@@ -227,9 +235,9 @@ class Builder:
             owned = (self.store.home / 'agent-workspace' / task['source']['subpath']).resolve()
             from .parallel import settings
             max_nodes, _, worktrees = settings(task)
-            if max_nodes > 1 and worktrees and os.environ.get('FACTORY_NODE_ID'):
+            if host_worktree is not None or (max_nodes > 1 and worktrees and os.environ.get('FACTORY_NODE_ID')):
                 from .source_workbench import Workbench
-                owned = Workbench(self.store, task_id).root
+                owned = Workbench(self.store, task_id, checkout=host_worktree).root
             if Path(request['source']['path']).resolve() != owned:
                 raise ValueError('Build source is outside the task-owned checkout assigned to this actor')
             pinned_dep = constraints.get('build_request', {}).get('dependency')
@@ -442,6 +450,11 @@ class Builder:
                         return result
         # Compiler inputs belong to the isolated command, never the host worker's environment.
         env = dict({} if native else request['env'], FACTORY_HOME=str(self.store.home))
+        if native and not os.environ.get('FACTORY_BRIDGE_DIR'):
+            # Bridged builds inherit this operator setting from the host bridge.
+            from .native_cpu_engine import SHARED_CACHE_ENV
+            if cache := os.environ.get(SHARED_CACHE_ENV):
+                env[SHARED_CACHE_ENV] = str(Path(cache).expanduser().resolve())
         if binding:
             from .execution_binding import worker_environment
             env.update(worker_environment(binding))

@@ -60,6 +60,193 @@ def _star_single():
     return star, cat, sel, ir, doc, plan
 
 
+def _seed_planner_task(store, tmp_path, task, document, plan, *, finalize_ahead=False):
+    contract_path = tmp_path / 'contract.json'
+    plan_path = tmp_path / 'plan.json'
+    contract = req.to_contract(task)
+    contract['extensions'][node_contract.EXTENSION] = document
+    contract_path.write_text(json.dumps(contract), encoding='utf-8')
+    plan_path.write_text(json.dumps(plan), encoding='utf-8')
+    bundle = ai_planner._task_bundle(task, {'node_contracts': document}, contract_path, plan_path)
+    if finalize_ahead:
+        bundle['constraints']['finalize_ahead_of_dependencies'] = True
+    bundle['contract_id'] = str(contract_path)
+    del bundle['plan']
+    store.create_task(bundle)
+    task_id = bundle['task_id']
+    taskgraph.seed_plan(store, store.get_task(task_id), plan=plan)
+    store.advance_decision(task_id, 0, {'hypothesis': 'Work the compiled plan'})
+    return task_id
+
+
+@pytest.mark.parametrize('explicit', [True, False], ids=['explicit', 'matched'])
+def test_writable_integration_freezes_workbench_and_exposes_actor_tools(store, tmp_path, explicit):
+    from jiuwenswarm.factory import node_finalize, node_worker, scheduler
+
+    task, catalog, selection, ir, _, _ = _star_single()
+    integrate, build, deliver = ir['steps'][-3:]
+    integrate['depends_on'] = []
+    ir.update(steps=[integrate, build, deliver], preflight=[])
+    specialist = 'engine.build_expert_weight_cache'
+    workbench = 'factory.source_workbench'
+    if not explicit:
+        integrate.pop('capsules')
+        integrate['parts'] = ['residency-policy']
+    normalized, resolution, problems = plan_ir.resolve_ir(ir, selection, catalog)
+    assert problems == []
+    assert normalized['steps'][0]['capsules'][0] == specialist
+    assert normalized['steps'][0]['capsules'].count(workbench) == 1
+    assert workbench in resolution['step_bindings'][0]['resolved_helper_ccs']
+    assert plan_ir.resolve_ir(normalized, selection, catalog)[0] == normalized
+
+    document, plan, _ = plan_compile.compile_plan(ir, selection, task, catalog=catalog)
+    preliminary = document['nodes'][0]
+    final = node_finalize.deterministic_final(preliminary, {'kind': 'integrate'}, catalog['capsules'])
+    assert node_finalize.check_final(preliminary, final, known_ccs=catalog['capsules'], planner_advice=True) == []
+    bindings = {entry['cc']: entry for entry in final['ccs']}
+    assert set(bindings) == {specialist, workbench}
+    assert bindings[workbench]['checker']['tools'] == [
+        {'tool': f'{workbench}.verify_change', 'outputs': ['change'], 'stage': 'native CC execution'},
+    ]
+    dropped = dict(final, ccs=[bindings[specialist]])
+    assert any(f'{workbench}.verify_change' in problem for problem in
+               node_finalize.check_final(preliminary, dropped, known_ccs=catalog['capsules'], planner_advice=True))
+
+    task_id = _seed_planner_task(store, tmp_path, task, document, plan)
+    node_id = preliminary['node_id']
+    admitted = scheduler.finalize(store, task_id, node_id, final, 'Bind both source capsules')
+    assert admitted['admitted'], admitted
+    graph_node = next(node for node in taskgraph.plan_get(store, task_id)['nodes'] if node['node_id'] == node_id)
+    dispatch = scheduler.bind_dispatch(store, task_id, graph_node)
+    assert {specialist, workbench} <= dispatch['releases'].keys()
+    actor = node_worker.actor_catalog([SHIPPED.with_name('ccs')], store.home / 'ccstore', ['process.exec'],
+                                      tmp_path, store.home, task_id, node_id)
+    release = actor.release_for(workbench)
+    assert release == dispatch['releases'][workbench]['release']
+    assert {'edit', 'localcommit'} <= actor.host.describe(release)['capabilities'].keys()
+    assert 'verify_change' not in actor.host.describe(release)['capabilities']
+
+
+def test_workbench_checker_is_required_only_for_writable_integration(monkeypatch):
+    task, catalog, selection, ir, _, _ = _star_single()
+    monkeypatch.setitem(catalog['capsules']['factory.source_workbench'], 'checker', [])
+    with pytest.raises(plan_compile.CompileError, match=r'factory\.source_workbench\.verify_change'):
+        plan_compile.compile_plan(ir, selection, task, catalog=catalog)
+    integrate = next(step for step in ir['steps'] if step['kind'] == 'integrate')
+    integrate['workspace'] = 'read'
+    resolved, _, problems = plan_ir.resolve_ir(ir, selection, catalog)
+    assert problems == []
+    assert next(step for step in resolved['steps'] if step['kind'] == 'integrate')['capsules'] == integrate['capsules']
+
+
+def test_writable_integration_preserves_custom_outputs_and_checks_a_diff():
+    task, catalog, selection, ir, _, _ = _star_single()
+    ir['steps'][-2]['depends_on'] = ['integrate_followup']
+    ir['steps'].insert(-2, {
+        'id': 'integrate_followup', 'kind': 'integrate', 'objective': 'Integrate the follow-up change.',
+        'depends_on': ['integrate_cache'], 'capsules': ['factory.integration_skill'],
+        'outputs': [{'name': 'change', 'kind': 'evidence'}],
+    })
+    document, _, _ = plan_compile.compile_plan(ir, selection, task, catalog=catalog)
+    node = next(node for node in document['nodes'] if node['node_id'] == 'integrate_followup')
+    assert [(out['name'], out['kind']) for out in node['outputs']] == [
+        ('change', 'evidence'), ('integrate_followup_change', 'diff'),
+    ]
+    assert list(node_contract.checker_tools(node)) == [
+        ('integrate_followup_change', {'tool': 'factory.source_workbench.verify_change',
+                                      'outputs': ['integrate_followup_change'], 'stage': 'native CC execution'}),
+    ]
+
+
+@pytest.mark.parametrize(('explicit_mode', 'active', 'expected'), [
+    (None, None, 'source_only'),
+    (None, 'build', 'built'),
+    (None, 'evaluation', 'built'),
+    (None, 'source_withheld', 'built'),
+    ('built', None, 'built'),
+    ('source_only', 'build', 'source_only'),
+])
+def test_deferred_delivery_policy_reaches_lab_admission(store, tmp_path, monkeypatch, explicit_mode, active, expected):
+    from jiuwenswarm.factory import lab_manager, node_finalize, scheduler
+
+    task, catalog, _, ir, _, _ = _star_single()
+    deferred = {'withheld': 'U-evaluation', 'until_then': 'not judged',
+                'rule_once_decided': 'Check the deferred obligation during target evaluation.'}
+    immediate = {'rule': 'The requested output is available.', 'instrument': 'Output inspection'}
+    task['open'] = {'undecided': [{'id': 'U-evaluation', 'about': ['target evaluation']}]}
+    task['obligations'] = [
+        {'id': 'O1', 'form': 'provide', 'statement': 'Supply the checked source changes.',
+         'deliverable': {'kind': 'source_change'}, 'judged_by': 'inspection',
+         'verdict': deferred if active == 'source_withheld' else immediate},
+        {'id': 'O2', 'form': 'provide', 'statement': 'Build the target artifact.',
+         'deliverable': {'kind': 'build'}, 'judged_by': 'inspection',
+         'verdict': immediate if active == 'build' else deferred},
+        {'id': 'O3', 'form': 'provide', 'statement': 'Measure the target artifact.',
+         'deliverable': {'kind': 'evidence'}, 'judged_by': 'measurement',
+         'verdict': dict(deferred, until_then='report', instrument='Benchmark report') if active == 'evaluation' else deferred},
+    ]
+    if explicit_mode:
+        task['delivery'] = {'mode': explicit_mode}
+    else:
+        assert 'delivery' not in task
+
+    custody = expected == 'source_only'
+    policy = req.delivery_info(task)
+    assert policy['mode'] == expected
+    assert policy['source_only'] is custody
+    if explicit_mode:
+        assert policy['source'] == 'delivery'
+    elif custody:
+        assert policy['source'] == 'obligations.verdict.withheld'
+    selection = plan_select.context(task, catalog)
+    if custody:
+        assert any('build step is disallowed' in problem for problem in plan_ir.problems(ir, selection, catalog))
+        ir['steps'].pop(-2)
+        ir['steps'][-1]['depends_on'] = ['integrate_cache']
+    document, plan, _ = plan_compile.compile_plan(ir, selection, task, catalog=catalog)
+    routes = ai_planner._delivery_routes_from_compiled(ir, {'node_contracts': document}, task)
+    assert routes[0]['delivery_mode'] == expected
+    if explicit_mode == 'built':
+        direct_ir = copy.deepcopy(ir)
+        direct_ir['steps'].pop(-2)
+        direct_ir['steps'][-1]['depends_on'] = ['integrate_cache']
+        direct_doc, _, _ = plan_compile.compile_plan(direct_ir, selection, task, catalog=catalog)
+        routes = ai_planner._delivery_routes_from_compiled(direct_ir, {'node_contracts': direct_doc}, task)
+        assert routes[0]['delivery_mode'] == 'built'
+    task_id = _seed_planner_task(store, tmp_path, task, document, plan, finalize_ahead=True)
+    runtime_task = store.get_task(task_id)
+    assert runtime_task['constraints'].get('lab_delivery') == ('custody' if custody else None)
+    delivery = document['nodes'][-1]
+    node_id = delivery['node_id']
+    final = node_finalize.deterministic_final(delivery, {'kind': 'deliver'}, catalog['capsules'])
+    admitted = scheduler.finalize(store, task_id, node_id, final, 'Bind the lab handoff')
+    assert admitted['admitted'], admitted
+    graph_node = next(node for node in taskgraph.plan_get(store, task_id)['nodes'] if node['node_id'] == node_id)
+    assert bool(lab_manager.custody_delivery(runtime_task, graph_node)) is custody
+    assert any('Lab records local source custody.' in rule for rule in delivery['outputs'][0]['criteria']) is custody
+
+    # Exercise Lab Manager's admission with a local package and an already resolved dispatch.
+    from jiuwenswarm.factory.lab_mailbox import open_mailbox
+
+    manager = lab_manager.LabManager(store, mailbox=open_mailbox(str(tmp_path / 'mailbox')), route='mailbox')
+    contract, digest = manager._contract(runtime_task, runtime_task['contract_id'])
+    package = {
+        'origin': {'node_id': node_id},
+        'contract': {'id': contract['contract_id'], 'sha256': digest},
+        'lab_task': {'arms': {'candidate': {'subject': 'source'}}},
+        'subjects': {'source': {'payload': {'format': 'source-bundle'}}},
+    }
+    pin = {'digest': 'fixture-dispatch'}
+    monkeypatch.setattr(manager, '_delivery_dispatch', lambda *args, **kwargs: pin)
+    args = (task_id, 'local-request', package, False, None, None)
+    if custody:
+        with pytest.raises(lab_manager.ScopeDenied):
+            manager._publication_binding(*args, actor_node='other_node')
+        assert manager._publication_binding(*args, actor_node=node_id) == (pin, dict(pin, custody=True))
+    else:
+        assert manager._publication_binding(*args, actor_node=node_id) == ({}, {})
+
+
 def test_validate_and_reload_resume_with_none_does_not_reject_builtin_helpers(tmp_path):
     """P0: validate_and_reload(None, None) must not reject built-in realizable=False helpers."""
     new_cat, validated_ids, problems = cc_request.validate_and_reload(None, None)
@@ -294,11 +481,14 @@ def test_m1_verifier_bridge_handles_reserved_node_id_colliding_ports_and_60plus_
     assert res['passed'] is True, res
 
 
-def test_planner_http_start_with_intent_provenance_resume_preserves_status_and_hardening(tmp_path):
+def test_planner_http_start_with_intent_provenance_resume_preserves_status_and_hardening(tmp_path, monkeypatch):
     """P0/P1: HTTP start accepts contract_yaml+intent_run_id, resume preserves status.json & validates state/body, origin hardening."""
     star, _, _, good_ir, _, _ = _star_single()
     yaml_text = (SHIPPED / 'star-deepseek-v2.contract.yaml').read_text(encoding='utf-8')
 
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
+    monkeypatch.setattr(production_studio, 'settings', lambda: None)
     app = FastAPI()
     svc = factory_planner_http.FactoryPlannerService(tmp_path, ablation_dir=tmp_path / 'no_ablation')
     factory_planner_http.attach_planner_routes(app, service=svc)

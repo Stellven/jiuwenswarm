@@ -9,12 +9,24 @@ import {
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
+  DUAL_ROOFLINE_BOUNDS,
+  HARDWARE_MODEL_PROFILES,
   ROOFLINE_DERIVATIONS,
   buildCockpitArtifact,
+  buildContinuousRunSchedule,
+  buildHillClimbTrajectory,
+  computeDualLogLogRoofline,
+  computeNormalizedRooflineGeometry,
+  computeWaveDualLogLogRoofline,
   describeStepDetail,
+  dualLogX,
+  dualLogYTtft,
+  dualLogYThroughput,
   extractArmComparisonRows,
   formatRooflineSubstitution,
   isLabRequestBlocked,
+  resolveActiveHardwareProfile,
+  rooflineRampPct,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
 
 test('ROOFLINE_DERIVATIONS covers all 5 physical product dimensions with inputs, formulas, and Q&A', () => {
@@ -114,4 +126,411 @@ test('readFactoryLocation resolves direct /software-factory paths straight into 
     loop: 'lab',
   });
   assert.equal(readFactoryLocation('', '/', ''), undefined);
+});
+
+test('computeNormalizedRooflineGeometry places Decode on left ramp (I*<=1) and TTFT on right ceiling (I*>=1) strictly under y_roof', () => {
+  assert.equal(rooflineRampPct(0), 0);
+  assert.equal(rooflineRampPct(0.5), 50);
+  assert.equal(rooflineRampPct(1.0), 100);
+  assert.equal(rooflineRampPct(1.8), 100);
+
+  const sampleSeries = [
+    {
+      cycle: 1,
+      generation_label: 'Gen #25',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-mxfp4-baseline',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 2,
+      generation_label: 'Gen #30',
+      tag: 'Factory Opt',
+      task_id: 'run1-7-sm121-iq2xs-e2e',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+  ];
+
+  const geom = computeNormalizedRooflineGeometry(sampleSeries);
+  assert.equal(geom.decodePoints.length, 2);
+  assert.equal(geom.ttftPoints.length, 2);
+  for (const pt of geom.decodePoints) {
+    assert.ok(pt.normIntensity > 0 && pt.normIntensity <= 1.0, `Decode I* should be on left ramp: ${pt.normIntensity}`);
+    assert.ok(pt.attainedPct <= pt.localRoofPct, `Decode point must stay under memory ramp: ${pt.attainedPct} <= ${pt.localRoofPct}`);
+  }
+  // IQ2_XS run has higher arithmetic intensity than MXFP4 baseline
+  assert.ok(geom.decodePoints[1].normIntensity > geom.decodePoints[0].normIntensity);
+  for (const pt of geom.ttftPoints) {
+    assert.ok(pt.normIntensity >= 1.0 && pt.normIntensity <= 2.0, `TTFT I* should be on right ceiling: ${pt.normIntensity}`);
+    assert.equal(pt.localRoofPct, 100.0);
+    assert.ok(pt.attainedPct <= pt.localRoofPct);
+  }
+});
+
+test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below roof, TTFT above lower bound, matched arrows only, Pareto frontier)', () => {
+  const series = [
+    {
+      cycle: 1,
+      generation_label: 'Gen #25',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-mxfp4-baseline',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 15.6, raw_value: 8.52, raw_display: '8.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 9.6, raw_value: 1062.76, raw_display: '1062.8 ms', measured: true, guard_failed: false },
+        mem: { pct: 60, raw_value: 100.9, raw_display: '100.9 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 2,
+      generation_label: 'Gen #28',
+      tag: 'Baseline',
+      task_id: 'stock-9048bad8-warmed-bench-iq2xs',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 23.5, raw_value: 12.88, raw_display: '12.9 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 7.9, raw_value: 1284.39, raw_display: '1284.4 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.5, raw_display: '88.5 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+    {
+      cycle: 3,
+      generation_label: 'Gen #30',
+      tag: 'Factory Opt',
+      task_id: 'run1-7-sm121-iq2xs-e2e',
+      measured: true,
+      guard_passed: true,
+      dimensions: {
+        decode: { pct: 24.7, raw_value: 13.54, raw_display: '13.5 tok/s', measured: true, guard_failed: false },
+        ttft: { pct: 8.1, raw_value: 1261.13, raw_display: '1261.1 ms', measured: true, guard_failed: false },
+        mem: { pct: 100, raw_value: 88.4, raw_display: '88.4 GiB', measured: true, guard_failed: false },
+        quality: { pct: 100, raw_value: 1, raw_display: 'PASS', measured: true, guard_failed: false },
+        p99: { pct: null, raw_value: null, raw_display: 'N/A', measured: false, guard_failed: false },
+      },
+    },
+  ];
+
+  const dual = computeDualLogLogRoofline(series);
+  assert.equal(dual.points.length, 3);
+  for (const pt of dual.points) {
+    // Left Throughput Roofline invariant: feasible results lie BELOW red curve (R <= min(I/I*, 1))
+    assert.ok(pt.decodeNormThr <= pt.decodeRoofThr + 1e-6, `Throughput must lie below roof: ${pt.decodeNormThr} <= ${pt.decodeRoofThr}`);
+    // Right TTFT Lower Bound invariant: feasible results lie ABOVE blue curve (T >= max(1, 1/(I/I*)))
+    assert.ok(pt.ttftNormLatency >= pt.ttftLowerBound - 1e-6, `TTFT must lie above lower bound: ${pt.ttftNormLatency} >= ${pt.ttftLowerBound}`);
+  }
+  // Matched arrows ONLY within same stratum (only iq2_xs has 2 points; mxfp4 has 1 -> 1 arrow total, never cross-stratum!)
+  assert.equal(dual.matchedArrows.length, 1);
+  assert.equal(dual.matchedArrows[0].stratum, 'iq2_xs');
+  assert.equal(dual.matchedArrows[0].from.point.generation_label, 'Gen #28');
+  assert.equal(dual.matchedArrows[0].to.point.generation_label, 'Gen #30');
+  // Gen #30 dominates Gen #25 and Gen #28 (faster decode AND lower peak memory) -> Pareto frontier
+  assert.equal(dual.points[2].isPareto, true);
+  assert.equal(dual.points[0].isPareto, false);
+
+  // NVIDIA Nsight Compute log10 decade scale invariants:
+  // X in [0.01 .. 10] (Ridge = 1), Throughput Y in [1% (0.01) .. 100% (1)], TTFT Y in [1x .. 100x]
+  assert.equal(dualLogX(0.01), DUAL_ROOFLINE_BOUNDS.plotLeft);
+  assert.equal(dualLogX(10), DUAL_ROOFLINE_BOUNDS.plotRight);
+  assert.equal(dualLogYThroughput(0.01), DUAL_ROOFLINE_BOUNDS.plotBottom);
+  assert.equal(dualLogYThroughput(1), DUAL_ROOFLINE_BOUNDS.plotTop);
+  assert.equal(dualLogYTtft(100), DUAL_ROOFLINE_BOUNDS.plotTop);
+  assert.equal(dualLogYTtft(1), DUAL_ROOFLINE_BOUNDS.plotBottom);
+  // 10% (0.1) sits at exact vertical midpoint of [1%, 100%] log10 decade axis
+  assert.ok(
+    Math.abs(dualLogYThroughput(0.1) - (DUAL_ROOFLINE_BOUNDS.plotTop + DUAL_ROOFLINE_BOUNDS.plotBottom) / 2) < 0.01,
+  );
+  // Red slope starts at exact bottom-left corner (0.01, 1%) -> Ridge (1, 100%)
+  assert.ok(dual.thrRoofPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotBottom}`));
+  // Blue slope starts at exact top-left corner (0.01, 100x) -> Ridge (1, 1x)
+  assert.ok(dual.ttftFloorPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotTop}`));
+});
+
+test('resolveActiveHardwareProfile detects bluezone-sm89 + Granite vs spark-gb10 + MiMo with zero x86 CPU fallback', () => {
+  const bluezoneSnap = {
+    loops: { lab: { targets: [] } },
+    live_benchmark: { series: [] },
+    cdr_waves: {
+      active_profile: {
+        target_profile: 'bluezone-sm89',
+        model: 'Granite-4.0-H-Tiny',
+        source: 'wave:run5-intent-bigjump-64',
+      },
+      waves: [
+        {
+          wave_id: 'run5-intent-bigjump-64',
+          label: 'Run 5 Big-Jump',
+          objective: 'Granite-4.0-H-Tiny on bluezone-sm89',
+          dimension_shape: '8x2x4',
+          target_profile: 'bluezone-sm89',
+          model: 'Granite-4.0-H-Tiny',
+          parent_winner: 'c4_d1_r2',
+          disjoint: true,
+          tlc_passed: true,
+          updated_at: 1796900000,
+          updated_at_iso: '2026-12-10T10:00:00Z',
+          files: ['wave-handoff.json'],
+          stock_baseline_decode: 298.6,
+          best_candidate_id: 'q2k_bigjump_winner',
+          best_quant: 'Q2_K',
+          best_decode_tok_s: 492.8,
+          best_speedup_x: 1.6504,
+          best_vram_mib: 6120,
+          evaluated_count: 2,
+          total_candidates: 2,
+          pruned_count: 1,
+          candidates: [],
+          pruned_decisions: [],
+        },
+      ],
+      carryover_progression: [],
+      wave_count: 1,
+    },
+  };
+
+  const resolvedBz = resolveActiveHardwareProfile(bluezoneSnap);
+  assert.equal(resolvedBz.profile.id, 'bluezone-sm89');
+  assert.equal(resolvedBz.profile.peakBandwidthGBs, 736.0);
+  assert.equal(resolvedBz.profile.memoryCapValue, 16376);
+  assert.equal(resolvedBz.profile.memoryCapUnit, 'MiB');
+  assert.equal(resolvedBz.profile.memoryKind, 'discrete_vram');
+  assert.match(resolvedBz.profile.hardwareLabel, /RTX 4080 SUPER/);
+  assert.doesNotMatch(resolvedBz.profile.hardwareLabel, /184 GiB|x86/);
+
+  const manualSpark = resolveActiveHardwareProfile(bluezoneSnap, 'spark-gb10');
+  assert.equal(manualSpark.profile.id, 'spark-gb10');
+  assert.equal(manualSpark.profile.peakBandwidthGBs, 273.0);
+  assert.equal(manualSpark.profile.memoryCapValue, 108.0);
+  assert.equal(manualSpark.profile.memoryCapUnit, 'GiB');
+
+  // Spec artifact adapts to active hardware profile
+  const specArt = buildCockpitArtifact('intent_spec', bluezoneSnap, null, null);
+  assert.equal(specArt.filename, 'bluezone-sm89-target-spec.md');
+  assert.match(specArt.content, /736 GB\/s GDDR6X/);
+  assert.match(specArt.content, /16,376 MiB/);
+});
+
+test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves under precision-specific ceilings', () => {
+  const waves = [
+    {
+      wave_id: 'run5-intent-bigjump-64',
+      label: 'Run 5 Big-Jump',
+      objective: 'Maximize decode on bluezone-sm89',
+      dimension_shape: '8x2x4',
+      target_profile: 'bluezone-sm89',
+      model: 'Granite-4.0-H-Tiny',
+      parent_winner: 'run4_winner',
+      disjoint: true,
+      tlc_passed: true,
+      updated_at: 1796900000,
+      updated_at_iso: '2026-12-10T10:00:00Z',
+      files: ['bigjump-cert10-leaderboard.json'],
+      stock_baseline_decode: 298.6,
+      best_candidate_id: 'q2k_winner',
+      best_quant: 'Q2_K',
+      best_decode_tok_s: 492.8,
+      best_speedup_x: 1.6504,
+      best_vram_mib: 6120,
+      evaluated_count: 3,
+      total_candidates: 3,
+      pruned_count: 1,
+      candidates: [
+        {
+          id: 'stock_q4km',
+          quant: 'Q4_K_M',
+          control: true,
+          evaluated: true,
+          decode_tok_s: 298.6,
+          ttft_ms: 44.6,
+          vram_peak_mib: 7420,
+          speedup_x: 1.0,
+          ci95: [0.99, 1.01],
+          comparison_baseline: 'GPU stock',
+          comparison_text: '1.000x',
+          parity: true,
+          stage1: true,
+          eligible: true,
+          is_pareto: false,
+          stack: { C: 'stock', D: 'Q4_K_M', R: 'stock' },
+          source: 'bigjump-cert10-leaderboard.json',
+        },
+        {
+          id: 'q4km_opt',
+          quant: 'Q4_K_M',
+          control: false,
+          evaluated: true,
+          decode_tok_s: 325.2,
+          ttft_ms: 43.1,
+          vram_peak_mib: 7210,
+          speedup_x: 1.089,
+          ci95: [1.07, 1.11],
+          comparison_baseline: 'GPU stock',
+          comparison_text: '1.089x',
+          parity: true,
+          stage1: true,
+          eligible: true,
+          is_pareto: true,
+          stack: { C: 'sm89_mma', D: 'Q4_K_M', R: 'graph_batch' },
+          source: 'bigjump-cert10-leaderboard.json',
+        },
+        {
+          id: 'q2k_winner',
+          quant: 'Q2_K',
+          control: false,
+          evaluated: true,
+          decode_tok_s: 492.8,
+          ttft_ms: 46.2,
+          vram_peak_mib: 6120,
+          speedup_x: 1.6504,
+          ci95: [1.62, 1.68],
+          comparison_baseline: 'GPU stock',
+          comparison_text: '1.650x',
+          parity: true,
+          stage1: true,
+          eligible: true,
+          is_pareto: true,
+          stack: { C: 'sm89_mma', D: 'Q2_K', R: 'graph_batch' },
+          source: 'bigjump-cert10-leaderboard.json',
+        },
+      ],
+      pruned_decisions: [],
+    },
+  ];
+
+  const geom = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.equal(geom.points.length, 3);
+  for (const pt of geom.points) {
+    assert.ok(pt.decodeNormThr <= pt.decodeRoofThr + 1e-6, `Wave throughput must lie below roof: ${pt.decodeNormThr} <= ${pt.decodeRoofThr}`);
+    assert.ok(pt.ttftNormLatency >= pt.ttftLowerBound - 1e-6, `Wave TTFT must lie above lower bound: ${pt.ttftNormLatency} >= ${pt.ttftLowerBound}`);
+    assert.ok(pt.impliedBandwidthGBs !== null && pt.impliedBandwidthGBs > 0 && pt.impliedBandwidthGBs < 736.0);
+  }
+  const q4Pt = geom.points.find((p) => p.candidate.id === 'q4km_opt');
+  const q2Pt = geom.points.find((p) => p.candidate.id === 'q2k_winner');
+  assert.equal(q4Pt.ceilingTokS, 1056.0);
+  assert.equal(q2Pt.ceilingTokS, 1738.0);
+  // Matched arrow exists within Q4_K_M (stock_q4km -> q4km_opt)
+  assert.ok(geom.matchedArrows.some((a) => a.from.candidate.id === 'stock_q4km' && a.to.candidate.id === 'q4km_opt'));
+});
+
+test('buildContinuousRunSchedule anchors iteration 1 to baseline and sets parent_winner=latest on 2..K (Issue #258)', () => {
+  const sched = buildContinuousRunSchedule({
+    iterationsK: 8,
+    deliveriesPerRun: 32,
+    carryOverBest: true,
+    initialParentWinner: null,
+  });
+  assert.equal(sched.length, 8);
+  assert.equal(sched[0].iteration, 1);
+  assert.equal(sched[0].parentWinner, null);
+  assert.equal(sched[0].cumulativeDeliveries, 32);
+  for (let i = 1; i < 8; i += 1) {
+    assert.equal(sched[i].iteration, i + 1);
+    assert.equal(sched[i].parentWinner, 'latest');
+    assert.equal(sched[i].cumulativeDeliveries, (i + 1) * 32);
+  }
+
+  // Clamps iterations into [1, 20]
+  assert.equal(buildContinuousRunSchedule({ iterationsK: 99, deliveriesPerRun: 32, carryOverBest: true }).length, 20);
+  assert.equal(buildContinuousRunSchedule({ iterationsK: 0, deliveriesPerRun: 32, carryOverBest: false }).length, 1);
+});
+
+test('buildHillClimbTrajectory tracks cumulative deliveries, decode deltas, Pareto VRAM gain, CC actions & IR links (Issue #258)', () => {
+  const waves = [
+    {
+      wave_id: 'run5-1-baseline-climb',
+      label: 'Run 5.1',
+      campaign_group: 'run5-hillclimb',
+      objective: 'Baseline hill-climb',
+      dimension_shape: '4 × 4 × 4 = 64',
+      target_profile: 'bluezone-sm89',
+      model: 'Granite-4.0-H-Tiny',
+      parent_winner: null,
+      disjoint: true,
+      tlc_passed: true,
+      updated_at: 1797013000,
+      updated_at_iso: '2026-12-11T13:00:00Z',
+      files: ['wave-handoff.json', 'scheduler_dag_ir.json'],
+      stock_baseline_decode: 298.6,
+      stock_baseline_vram_mib: 4893,
+      best_candidate_id: 'w51_best',
+      best_quant: 'Q2_K',
+      best_decode_tok_s: 340.0,
+      best_speedup_x: 1.1386,
+      best_vram_mib: 3325,
+      planned_deliveries: 64,
+      evaluated_count: 64,
+      total_candidates: 64,
+      pruned_count: 8,
+      cc_actions: [{ cc: 'backend.build_moe_fuser', version: '1.0.0', role: 'Build', action: 'create' }],
+      ir_artifacts: [{ name: 'scheduler_dag_ir.json', kind: 'ir', label: 'DAG IR' }],
+      report_artifacts: [{ name: 'Run_5_1_to_5_4_Engineering_Report.html', kind: 'html', label: 'Engineering Report (HTML)', scope: 'campaign' }],
+      candidates: [],
+      pruned_decisions: [],
+    },
+    {
+      wave_id: 'run5-2-bigjump-blocks',
+      label: 'Run 5.2',
+      campaign_group: 'run5-hillclimb',
+      objective: 'Big-Jump MoE + Mamba2',
+      dimension_shape: '5 × 4 × 4 = 80',
+      target_profile: 'bluezone-sm89',
+      model: 'Granite-4.0-H-Tiny',
+      parent_winner: 'w51_best',
+      disjoint: true,
+      tlc_passed: true,
+      updated_at: 1797014000,
+      updated_at_iso: '2026-12-11T13:15:00Z',
+      files: ['wave-handoff.json', 'scheduler_dag_ir.json'],
+      stock_baseline_decode: 298.6,
+      stock_baseline_vram_mib: 4893,
+      best_candidate_id: 'w52_bigjump',
+      best_quant: 'Q2_K',
+      best_decode_tok_s: 492.8,
+      best_speedup_x: 1.6504,
+      best_vram_mib: 3111,
+      planned_deliveries: 64,
+      evaluated_count: 64,
+      total_candidates: 64,
+      pruned_count: 16,
+      cc_actions: [{ cc: 'backend.build_moe_fuser', version: '1.1.0', role: 'Build', action: 'upgrade' }],
+      ir_artifacts: [{ name: 'scheduler_dag_ir.json', kind: 'ir', label: 'DAG IR' }],
+      report_artifacts: [{ name: 'Run_5_1_to_5_4_Engineering_Report.html', kind: 'html', label: 'Engineering Report (HTML)', scope: 'campaign' }],
+      candidates: [],
+      pruned_decisions: [],
+    },
+  ];
+
+  const traj = buildHillClimbTrajectory(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.equal(traj.points.length, 2);
+  assert.equal(traj.points[0].shortTag, 'Run 5.1');
+  assert.equal(traj.points[1].shortTag, 'Run 5.2');
+  assert.equal(traj.totalCumulativeDeliveries, 128);
+  assert.equal(traj.peakDecodeTokS, 492.8);
+  assert.equal(traj.totalDecodeGainTokS, 152.8);
+  assert.equal(traj.points[1].deltaDecodeTokS, 152.8);
+  assert.equal(traj.points[1].paretoVramGainMib, 1782);
+  assert.equal(traj.points[0].ccActions[0].action, 'create');
+  assert.equal(traj.points[1].ccActions[0].action, 'upgrade');
+  assert.equal(traj.points[1].reportArtifacts[0].kind, 'html');
 });

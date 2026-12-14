@@ -1,0 +1,5 @@
+# Ada sm_89 Norm, Projection and Argmax Fusion
+
+Use `audit_unfused_norms` on the decode capture. Ranks 7 and 8 accounted for 81 RMS_NORM+MUL calls/token at widths 1536 and 3072 (303.7 μs/token). Ranks 3 and 4 cost 531.1 μs/token for the 1536 projection and 100352 LM head. Locate source dispatches with `locate_fusion_hooks`.
+
+Trace the existing guarded RMSNorm + Q8_1 projection prologue. Extend the guarded path to QKV, MoE pre-norm and Mamba post-norm where the consumers share compatible layout and lifetime. Preserve epsilon, FP32 reduction order and Q8_1 scale/sum semantics. Account for QKV fan-out and avoid repeating normalization across projections. For a residual ADD, write the matvec epilogue directly with the residual only after proving alias, stride and precision compatibility. For greedy output, reduce logits on device with the exact host tie and special-value rules, then transfer just the winner rather than the 401,408-byte FP32 vector. Keep the existing route for logits requests, unsupported logit processors, non-greedy sampling and speculative consumers that require the vector.

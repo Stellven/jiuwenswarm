@@ -200,7 +200,17 @@ def test_scheduler_agent_early_exits_after_finalize_admission(tmp_path):
 def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
     """try_direct_source_deliver publishes a verified upstream diff directly in host Python
     without mutating FACTORY_NODE_ID or spending an actor turn."""
+    from test_lab_manager import v2
+
     monkeypatch.delenv('FACTORY_NODE_ID', raising=False)
+    monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
+    contract = v2()
+    contract['extensions'] = {}
+    contract['arms'] = [arm for arm in contract['arms'] if arm['role'] != 'candidate' or arm['id'] == 'C1']
+    for check in contract['correctness']['checks']:
+        check['applies_to'] = ['C1']
+    contract_path = tmp_path / 'contract.json'
+    contract_path.write_text(json.dumps(contract))
     home = tmp_path / 'factory'
     mb = Mailbox(tmp_path / 'mailbox')
     with Store(home) as store:
@@ -209,23 +219,21 @@ def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
         (checkout / 'engine.cpp').write_text('int step() { return 4; }\n', encoding='utf-8')
         _git(checkout, 'add', 'engine.cpp')
         _git(checkout, 'commit', '-qm', 'opt')
-        head_tree = _git(checkout, 'rev-parse', 'HEAD^{tree}')
 
         store.create_task(dict(
             task_id='t-dir',
             objective='Direct custody source delivery',
             source=dict(subpath='llama', pre_integration_commit=base),
-            constraints={'lab_delivery': 'custody'},
+            contract_id=str(contract_path),
+            constraints={'lab_delivery': 'custody', 'local_commits': True},
             allowed_effects=['process.exec', 'workspace.read', 'workspace.write'],
         ))
-        upstream_obs = store.append_observation('t-dir', dict(
-            kind='source_verify',
-            values=dict(checkout=str(checkout), base_commit=base, head_tree=head_tree, diff_sha256='a' * 64, paths=['engine.cpp']),
-        ))
         code_check = dict(
-            outputs=[dict(name='patch', kind='evidence', criteria=['Code changed.'])],
-            ccs=[dict(cc=CC, outputs=['patch'], checker=dict(tools=[]))],
-            verifier=dict(review=True),
+            outputs=[dict(name='patch', kind='diff', criteria=['Code changed.'])],
+            ccs=[dict(cc='factory.source_workbench', outputs=['patch'], checker=dict(tools=[
+                dict(tool='factory.source_workbench.verify_change', outputs=['patch']),
+            ]))],
+            verifier=dict(review=False),
         )
         deliver_check = dict(
             outputs=[dict(name='delivery', kind='lab_request', criteria=['Delivered source bundle.'])],
@@ -247,29 +255,25 @@ def test_host_direct_deliver_runs_with_zero_actor_turns(tmp_path, monkeypatch):
                 seed=True,
                 planner='test',
             )
-        # Finalize and complete code_a cleanly with upstream_obs via NodeChecks, then finalize deliver_a.
-        cnode = _node_by_id(store, 't-dir', 'code_a')
-        cfinal = draft_final(scheduler.preliminary_for(store.get_task('t-dir'), cnode, None))
-        assert scheduler.finalize(store, 't-dir', 'code_a', cfinal, 'Admit code_a')['admitted']
-        checks = NodeChecks(store, reviewer=RoleReviewer())
-        ev_ids, _ = judge_candidate(checks, 't-dir', 'code_a', {'patch': {'refs': {'evidence_ids': [upstream_obs['obs_id']]}}})
+        assert scheduler.auto_finalize_ready(store, 't-dir') == ['code_a']
+        verdict = NodeChecks(store).start('t-dir', 'code_a', 'node', background=False,
+                                          candidates={'patch': {'checkout': str(checkout)}})
+        assert verdict['passed'], verdict['reason']
         with store._transaction():
             _apply_patch(
                 store,
                 't-dir',
-                {'complete': [dict(node_id='code_a', evidence_ids=[upstream_obs['obs_id'], *ev_ids])]},
+                {'complete': [dict(node_id='code_a', evidence_ids=[verdict['obs_id']])]},
                 plan_get(store, 't-dir')['rev'],
                 0,
                 scheduler=True,
             )
-        deliv_node = _node_by_id(store, 't-dir', 'deliver_a')
-        final = draft_final(scheduler.preliminary_for(store.get_task('t-dir'), deliv_node, None))
-        res = scheduler.finalize(store, 't-dir', 'deliver_a', final, 'Admit direct deliver')
-        assert res['admitted'], res
-        # Bind star-deepseek-v2 contract for LabManager.draft_task/compose
-        store._db.execute('UPDATE tasks SET contract_id=? WHERE task_id=?', ('star-deepseek-v2', 't-dir'))
-        store._db.commit()
+        assert scheduler.auto_finalize_ready(store, 't-dir') == ['deliver_a']
 
+        def unexpected_replay(*args, **kwargs):
+            pytest.fail('An accepted Workbench receipt already identifies the checked patch tree')
+
+        monkeypatch.setattr(scheduler_direct, '_archived_source_identity', unexpected_replay)
         lm = LabManager(store, mailbox=mb, route='mailbox')
         deliv_node = _node_by_id(store, 't-dir', 'deliver_a')
         direct = scheduler_direct.execute_direct_node(store, 't-dir', deliv_node, manager=lm)

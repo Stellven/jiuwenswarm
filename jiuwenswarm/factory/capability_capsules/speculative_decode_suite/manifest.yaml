@@ -1,0 +1,10 @@
+id: runtime.speculative_decode_suite
+version: 1.0.0
+description: Tune and verify speculative Granite inference
+declaration: cc.yaml
+entrypoint: run.py
+capabilities:
+- generate_configs
+- verify_rollback
+- tune_acceptance
+- debug_batch_parity

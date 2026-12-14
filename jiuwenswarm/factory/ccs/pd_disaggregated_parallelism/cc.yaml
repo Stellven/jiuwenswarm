@@ -1,0 +1,124 @@
+cc: '2'
+id: serving.pd_disaggregated_parallelism
+version: 1.0.0
+materials:
+  method:
+    path: METHOD.md
+  skill:
+    path: SKILL.md
+  checker:
+    path: CHECKER.md
+  references:
+    path: REFERENCES.md
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  preflight:
+    does: Validate distinct prefill and decode workers, KV compatibility, budgets
+      and gate routes.
+    takes:
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+      gate:
+        kind: json
+        schema:
+          type: object
+        description: Observed routes for unset, 0, 1 and an invalid environment value.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes: []
+  check_patch:
+    does: Check that a bounded text patch applies to its checkout and touches only
+      task-owned paths.
+    takes:
+      checkout:
+        kind: text
+        description: Root of the task-owned checkout.
+      diff_path:
+        kind: text
+        description: Path to the candidate unified diff against that checkout.
+      allowed_paths:
+        kind: json
+        schema:
+          type: array
+        description: Exact task-owned paths pinned by the task.
+      max_changed_lines:
+        kind: json
+        schema:
+          type: integer
+        description: "Task line budget for additions plus removals (1\u20135000)."
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes:
+    - process.exec
+    - workspace.read
+  verify:
+    does: Replay KV transfer, validate received bytes, and check backpressure and
+      fallback.
+    takes:
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+      gate:
+        kind: json
+        schema:
+          type: object
+        description: Observed routes for unset, 0, 1 and an invalid environment value.
+      events:
+        kind: json
+        schema:
+          type: array
+        description: Ordered offers, transfers, acknowledgments and fallback events.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes: []
+defs:
+  done:
+    kind: json
+    schema:
+      type: boolean
+  checks:
+    kind: json
+    schema:
+      type: array
+      items:
+        type: object
+        required:
+        - name
+        - status
+        - stage
+        - detail
+        properties:
+          name:
+            type: string
+          status:
+            enum:
+            - pass
+            - fail
+          stage:
+            const: native CC execution
+          detail:
+            type: string

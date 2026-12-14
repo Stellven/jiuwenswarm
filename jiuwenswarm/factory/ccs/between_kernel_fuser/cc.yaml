@@ -1,13 +1,17 @@
 cc: '2'
 id: backend.build_between_kernel_fuser
-version: 1.0.0
+version: 1.2.0
 materials:
   method:
     path: METHOD.md
+  skill:
+    path: SKILL.md
   source_map:
     path: SOURCE-MAP.md
   between_kernel_fuser:
-    path: components/between_kernel_fuser/component.yaml
+    path: components/between_kernel_fuser/target-profile.yaml
+  component:
+    path: components/granite_moe_fusion/component.yaml
   runner:
     path: run.py
   roles:
@@ -35,6 +39,13 @@ capabilities:
         optional: true
         schema: {type: integer, minimum: 1, maximum: 500}
     gives:
+      checkout: text
+      pattern_count:
+        kind: json
+        schema: {type: integer}
+      files_hit:
+        kind: json
+        schema: {type: array}
       matches:
         kind: json
         schema: {type: array}
@@ -57,6 +68,10 @@ capabilities:
       passed:
         kind: json
         schema: {type: boolean}
+      base_commit: text
+      head: text
+      head_tree: text
+      diff_sha256: text
       paths:
         kind: json
         schema: {type: array}
@@ -69,7 +84,7 @@ capabilities:
     needs: [python]
     changes: [workspace.read, process.exec]
   verify:
-    does: Verify selective adjacent-op between-kernel fusion patch with anti-megakernel safety checks.
+    does: Check selective fusion source for an opt-in gate, PDL launch pairing and protected kernel edits.
     takes:
       checkout: text
       base_commit:

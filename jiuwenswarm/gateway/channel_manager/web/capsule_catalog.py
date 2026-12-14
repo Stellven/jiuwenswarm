@@ -274,8 +274,12 @@ class CapsuleCatalog:
         pins = self.pins('migration.json') | self.pins('star-transport-migration.json')
         migrations = [row for path in sorted(self.root.glob('*-migration.json'))
                       for row in self.pins(path.name, release_key='to_release').values()]
+        for row in migrations:
+            if 'from_release' in row and row['from_release'] is None:
+                pins.setdefault(row['path'], dict(old_release=row['to_release'], new_release=row['to_release'],
+                                                  initial_canonical_release=row['to_release']))
         # Advance only through releases whose previous digest is already pinned.
-        remaining = migrations[:]
+        remaining = [row for row in migrations if row.get('from_release')]
         while remaining:
             pending = []
             for row in remaining:

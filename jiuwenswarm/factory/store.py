@@ -228,8 +228,16 @@ class Store:
 
     def _insert(self, table, record):
         columns = {row['name'] for row in self._db.execute(f'PRAGMA table_info({table})')}
-        if set(record) - columns:
-            raise ValueError('Unknown record fields: ' + ', '.join(sorted(set(record) - columns)))
+        unknown = set(record) - columns
+        if unknown:
+            message = 'Unknown record fields: ' + ', '.join(sorted(unknown))
+            if table == 'observations':
+                # Scoped publication reserves host_run for trusted writers.
+                allowed = ', '.join(sorted(columns - {'host_run'}))
+                message = (f'Allowed top-level fields: {allowed}. '
+                           'Nest payload fields inside "values", e.g. {"kind": "<str>", "values": {...}}. '
+                           + message)
+            raise ValueError(message)
         values = {key: encoded(value) if key in self._json_columns[table] else value for key, value in record.items()}
         quoted_columns = ','.join('"' + column + '"' for column in values)
         self._db.execute(f'INSERT INTO {table} ({quoted_columns}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))

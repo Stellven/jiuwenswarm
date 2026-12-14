@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from base64 import b64encode
+from contextlib import asynccontextmanager
 import http.client
+import hmac
 import mimetypes
 import os
 import socket
@@ -31,6 +34,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
+from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
@@ -134,7 +138,19 @@ def create_cockpit_app(
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
 
-    app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit')
+    operator_token = os.environ.get('COCKPIT_OPERATOR_TOKEN', '').strip() if not read_only else ''
+    expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
+    wave_executor = None if read_only else WaveExecutor()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if wave_executor is not None:
+                wave_executor.close()
+
+    app = FastAPI(title='OpenJiuwenSwarm Software Factory Cockpit', lifespan=lifespan)
 
     if read_only:
         @app.middleware('http')
@@ -144,6 +160,17 @@ def create_cockpit_app(
                     status_code=403,
                     content={'detail': 'This live Cockpit preview port is running in read-only mode.'},
                 )
+            return await call_next(request)
+
+    elif expected_auth is not None:
+        @app.middleware('http')
+        async def _authenticate_operator(request: Request, call_next: Any) -> Response:
+            if request.url.path == '/healthz':
+                return await call_next(request)
+            scheme, _, credential = request.headers.get('authorization', '').partition(' ')
+            if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
+                return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
+                                    headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
             return await call_next(request)
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
@@ -176,6 +203,7 @@ def create_cockpit_app(
         factory_service=factory_service,
         lab_adapter=lab_adapter,
         rsi_adapter=rsi_adapter,
+        wave_executor=wave_executor,
     )
 
     @app.get('/healthz')
@@ -201,7 +229,8 @@ def create_cockpit_app(
                 _proxy_unix_get,
                 resolved_socket,
                 raw_path,
-                dict(request.headers),
+                {key: value for key, value in request.headers.items()
+                 if read_only or key != 'authorization'},
             )
         except OSError as exc:
             raise HTTPException(502, f'Production Studio socket unreachable: {type(exc).__name__}') from None

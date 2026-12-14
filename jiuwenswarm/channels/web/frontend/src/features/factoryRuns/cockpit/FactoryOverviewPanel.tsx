@@ -1,11 +1,14 @@
 import { useState, type ReactNode } from 'react';
-import { FileText } from 'lucide-react';
+import { FileText, Play } from 'lucide-react';
 import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cockpitApi';
 import {
+  resolveActiveHardwareProfile,
   shortSha,
   type CockpitArtifactKind,
   type CockpitLoopTab,
 } from './cockpitModel';
+import { CdrWaveIntakeCard } from './CdrWaveIntakeCard';
+import { PlannerDemoPlayer } from './PlannerDemoPlayer';
 
 export type FactorySubTab = 'summary' | 'intent' | 'planner' | 'scheduler';
 
@@ -31,6 +34,7 @@ export function FactoryOverviewPanel({
   renderStage,
 }: FactoryOverviewPanelProps) {
   const [classicStage, setClassicStage] = useState<'intent' | 'planner' | 'scheduler' | null>(null);
+  const [showPlannerDemo, setShowPlannerDemo] = useState<boolean>(false);
 
   if (classicStage && renderStage) {
     return (
@@ -99,11 +103,17 @@ export function FactoryOverviewPanel({
     'pending';
   const activeGenLabel = selectedPoint?.generation_label ?? 'LIVE';
   const runningSchedulers = schedRuns.filter((r) => String(r.state ?? '').toLowerCase() === 'running');
+  const activeProfile = resolveActiveHardwareProfile(snapshot).profile;
 
   // ==================== SUB-TAB 1: INTENT ====================
   if (subTab === 'intent') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-factory-intent">
+        <CdrWaveIntakeCard
+          cdrWaves={snapshot?.cdr_waves}
+          continuousRuns={snapshot?.continuous_runs}
+          defaultProfile={activeProfile.id}
+        />
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
             <div className="ck-card-title">
@@ -140,12 +150,14 @@ export function FactoryOverviewPanel({
             </div>
             <div className="ck-kv-row">
               <span>Target Machine Profile</span>
-              <span className="ck-mono">hw/dgx-spark · arm64 · GB10 · CUDA 13.0</span>
+              <span className="ck-mono">
+                {activeProfile.id} · {activeProfile.modelLabel.split(' ')[0]} · {activeProfile.peakBandwidthGBs} GB/s
+              </span>
             </div>
             <div className="ck-kv-row">
               <span>Hard Hardware Guards</span>
               <span className="ck-mono" style={{ color: '#059669', fontWeight: 700 }}>
-                cgroup peak mem ≤ 108 GiB · swap=0 · bit-exact parity
+                {activeProfile.memoryGuardLabel} · parity
               </span>
             </div>
             <div className="ck-kv-row">
@@ -171,9 +183,11 @@ export function FactoryOverviewPanel({
                 </thead>
                 <tbody>
                   <tr>
-                    <td className="ck-mono" style={{ fontWeight: 700 }}>spark-target-spec.md</td>
+                    <td className="ck-mono" style={{ fontWeight: 700 }}>
+                      {activeProfile.id === 'bluezone-sm89' ? 'bluezone-sm89-target-spec.md' : 'spark-target-spec.md'}
+                    </td>
                     <td><span className="ck-pill ck-pill-muted">benchmark_spec</span></td>
-                    <td>DGX Spark GB10 Roofline</td>
+                    <td>{activeProfile.shortName} Roofline</td>
                     <td>
                       <button type="button" className="ck-src-btn" onClick={() => onOpenArtifact('intent_spec')}>
                         <FileText size={10} aria-hidden />
@@ -220,7 +234,31 @@ export function FactoryOverviewPanel({
                 <span>Open intent.contract.yaml</span>
               </button>
             </div>
-            <pre className="ck-code-block">{`schema: intent.contract/2
+            <pre className="ck-code-block">{activeProfile.id === 'bluezone-sm89' ? `schema: intent.contract/2
+contract:
+  id: ${activeTaskId}
+  intent_run_id: ${activeIntentId}
+  state: frozen
+objective:
+  kind: improve_inference_engine
+  request: "Maximize fresh decode throughput on bluezone-sm89 (Granite-4.0-H-Tiny)"
+subject:
+  machine: { profile: bluezone-sm89, gpu: "2x RTX 4080 SUPER (sm_89)", peak_bw_gbs: 736 }
+  model: { id: Granite-4.0-H-Tiny, quants: [Q4_K_M, Q2_K] }
+measurement:
+  arms:
+    - { id: reference, is: gpu_stock_pinned }
+    - { id: candidate, is: "C×D×R wave" }
+  observed:
+    - fresh_decode_mean
+    - fresh_ttft_mean_ms
+    - vram_peak_mib
+    - stage1_ok
+    - parity_vs_quant_stock
+guards:
+  max_vram_peak_mib: 16376
+  ttft_regression_pct_max: 5.0
+  parity: required` : `schema: intent.contract/2
 contract:
   id: ${activeTaskId}
   intent_run_id: ${activeIntentId}
@@ -254,11 +292,29 @@ guards:
   if (subTab === 'planner') {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-factory-planner">
+        {showPlannerDemo && (
+          <PlannerDemoPlayer
+            activeProfile={activeProfile}
+            activeIntentId={activeIntentId}
+            activePlanId={activePlanId}
+            onClose={() => setShowPlannerDemo(false)}
+          />
+        )}
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
-            <div className="ck-card-title">
+            <div className="ck-card-title" style={{ flexWrap: 'wrap', gap: 6 }}>
               <span>2. Planner — Formal TaskGraph Verification</span>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-l1"
+                  style={{ padding: '3px 9px', fontSize: 10.5 }}
+                  onClick={() => setShowPlannerDemo((prev) => !prev)}
+                  data-testid="planner-orchestration-play-btn"
+                >
+                  <Play size={10} aria-hidden />
+                  <span>{showPlannerDemo ? 'Hide Synthesis' : 'Play Orchestration'}</span>
+                </button>
                 <span className="ck-pill ck-pill-l2">TLC Pass Rate: {tlcPct}</span>
                 {renderStage && (
                   <button
@@ -572,11 +628,11 @@ guards:
             </div>
             <div className="ck-kv-row">
               <span>Target Hardware</span>
-              <span className="ck-mono">hw/dgx-spark (arm64)</span>
+              <span className="ck-mono">{activeProfile.id} · {activeProfile.modelLabel.split(' ')[0]}</span>
             </div>
             <div className="ck-kv-row">
               <span>Hard Guards</span>
-              <span className="ck-mono" style={{ color: '#059669' }}>mem ≤ 108G · exact ✓</span>
+              <span className="ck-mono" style={{ color: '#059669' }}>{activeProfile.memoryGuardLabel}</span>
             </div>
             <div className="ck-kv-row">
               <span>Active Intent</span>
@@ -639,6 +695,19 @@ guards:
               onClick={() => onChangeSubTab('planner')}
             >
               Inspect TaskGraph →
+            </button>
+            <button
+              type="button"
+              className="ck-btn ck-btn-l1"
+              style={{ padding: '6px 10px', fontSize: 11 }}
+              onClick={() => {
+                setShowPlannerDemo(true);
+                onChangeSubTab('planner');
+              }}
+              data-testid="summary-planner-play-btn"
+            >
+              <Play size={10} aria-hidden />
+              <span>Play</span>
             </button>
             <button
               type="button"

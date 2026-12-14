@@ -11,6 +11,9 @@ change:
     - ggml/src/ggml-cuda/mmvq.cu
     - ggml/src/ggml-cuda/mmvq.cuh
     - ggml/src/ggml-cuda/qmm-switch.cuh
+    - ggml/src/ggml-cpu/arch/arm/quants.c
+    - ggml/src/ggml-cpu/arch/x86/quants.c
+    - ggml/src/ggml-cpu/ggml-cpu.c
 configuration:
   env:
     LLAMA_QMM_SWITCH: {default_off_enable: '1', default_on_disable: '0'}
@@ -25,7 +28,7 @@ correctness_obligations:
   - >-
     On the disabled path (unset under default_off, literal 0 under default_on), take the stock path and do no component work beyond one cached getenv check. Emit zero log lines with the quantized_matmul_kernel: prefix. Active, inactive (<reason>) and stats markers require an enabled gate.
   - >-
-    Change only which kernel path runs, never the arithmetic of a kernel or the dequantize fallback.
+    Preserve the numerical contract and keep the stock fallback as the reference. Switch-only changes alter dispatch. Kernel experiments may change staging and vectorization within the selected target.
   - >-
     Keep every override at or below the kernel ceiling and make all decision sites consult one lookup.
   - >-

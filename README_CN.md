@@ -1,214 +1,109 @@
-> **AI4Research / `ai4r_muk`：** 当前项目架构与 PRD 入口为 [完整 design-package](docs/architecture/design-package/README.md)。[Very condensed design](docs/architecture/very-condensed-design.md) 保持相同 M1 范围，仅压缩设计细节；当前实验只构建意图编译与验证切片。下文是底层 JiuwenSwarm 平台使用文档。
+# 推理引擎软件工厂
 
-<p align="center">
-  <img src="docs/assets/images/logo.svg" alt="JiuwenSwarm Logo" width="160" />
-</p>
+[English](README.md) · **简体中文**  |  [工厂源码][source] · [快速开始](#快速开始) · [DGX Spark 实测](#dgx-spark-实测)
 
-<h1 align="center">JiuwenSwarm</h1>
+**为指定的大语言模型、芯片和工作负载，自动构建并测试定制化推理引擎。** 工厂把性能目标转化为构建计划，由 AI 智能体修改 `llama.cpp` 等引擎，再将候选版本交给实验室，在目标硬件上与基线对比。
 
-<p align="center">
-  <strong>懂你所想自主演进，蜂群协作完成复杂任务</strong>
-</p>
+以需要从存储设备按需加载权重的混合专家模型（MoE）为例。压缩专家权重可以腾出内存，让引擎在预填充（Prefill）阶段一次处理更多 token。处理长提示词所需的批次减少后，引擎就有机会少读几次相同的专家权重。工厂可以组合测试这两项改动，并把结果追溯到具体的代码、权重和启动参数。
 
-<p align="center">
-  <a href="README_CN.md">中文</a>
-  ·
-  <a href="README.md">English</a>
-  ·
-  <a href="docs/README.md">文档</a>
-  ·
-  <a href="docs/README_EN.md">Docs</a>
-  ·
-  <a href="https://openjiuwen.com">官网</a>
-  ·
-  <a href="https://gitcode.com/openJiuwen/jiuwenswarm">GitCode</a>
-</p>
+> **请从 [`M2` 分支][m2] 开始。** 工厂源码、示例和实验室工具都在该分支。仓库默认打开的 `AI4Research-Main` 分支保留了 [AI4Research M1 版本](releases/AI4Research-M1.md)。
 
-<p align="center">
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-Apache--2.0-green.svg" alt="License" />
-  </a>
-  <a href="https://gitcode.com/openJiuwen/jiuwenswarm/releases">
-    <img src="https://img.shields.io/pypi/v/jiuwenswarm.svg" alt="Release" />
-  </a>
-  <img src="https://img.shields.io/badge/python-%E2%89%A53.11-blue.svg" alt="Python Version" />
-  <img src="https://img.shields.io/badge/os-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg" alt="OS Support" />
-  <img src="https://img.shields.io/badge/agent-coordination--engineering-purple.svg" alt="Coordination Engineering" />
-  <img src="https://img.shields.io/badge/skill-self--evolution-teal.svg" alt="Skill Self-Evolution" />
-</p>
+## 工作原理
 
-<p align="center">
-  <img src="docs/assets/images/jiuwenswarm布局概览.png" alt="JiuwenSwarm 产品界面预览" />
-</p>
+```mermaid
+flowchart LR
+    P["任务规划"] --> B["构建与验证"]
+    B --> L["实验室测试"]
+    L --> R["性能报告"]
+    R -.-> S["可选的 RSI"]
+    S -.->|优化后续规划| P
+    S -.->|改进能力胶囊| B
+```
 
----
+1. **明确验收条件。** [意图编译器][intent]借助[系统本体（System Ontology）][ontology]识别模型、引擎、硬件和约束，将需求转成可验证的合同。[规划器（Planner）][planner]生成任务图，明确节点依赖、预期产物和验收条件。
+2. **构建并验证。** 每个节点执行前，[调度器（Scheduler）][nodes]选定能力胶囊及其版本，形成最终节点合同。调度器只能保持或收紧验收条件。[检查][checks]未通过时，工厂可以把具体问题交回执行者修复。
+3. **在目标硬件上实测。** 实验室管理器（[Lab Manager][lab]）核验源码包或引擎镜像及测试输入。Lab Agent 执行指定负载，返回测量结果和日志。交付回执用于确认收到了哪个版本，性能是否改善要看基准测试结果。
+4. **改进后续任务。** 可选的[递归自改进模块（RSI）][rsi]分析历史运行记录和实验室报告，定位失败原因，提出对能力胶囊或规划逻辑的修改。改动通过验证后才能用于后续任务。
 
-## 简介
+**[能力胶囊（Capability Capsule，CC）][ccs]** 把一项工程方法及其操作权限、工具和验证规则封装在一起。一次构建可以同时调整计算、数据和运行时三个方面，例如[选择量化矩阵乘法内核][kernel]、[调整权重打包方式][pack]和[确定预填充批次大小][prefill]。
 
-**JiuwenSwarm** 是一款让多智能体真正协作起来的 Agent 系统，面向需要自动化处理复杂任务的开发者和团队，帮助用户通过自然语言驱动多 Agent 协作、Skill 自演进和工具调用，实现从意图到结果的端到端交付。与同类项目相比，JiuwenSwarm 的核心差异在于：Skill 自演进让能力越用越强、蜂群协作让多 Agent 专业分工、协同完成复杂任务、多端接入覆盖主流 IM 平台。
+## 快速开始
 
-### 为什么选择 JiuwenSwarm
+在 Linux 上准备好 Git 和 Python 3.12。以下两个示例均无需 GPU、模型权重或 API 密钥。
 
-| 能力 | 价值 |
-| --- | --- |
-| 多智能体协作 | 复杂任务不再是一个 Agent 的战场：Leader 自动拆解任务、组建团队，多个 Agent 专业分工、动态协商 |
-| 分布式 Agent Swarm | 突破单机算力瓶颈：Leader/Teammate 跨进程、跨机器部署，多机协同处理大规模任务 |
-| Swarmflow | 用 Python 工作流脚本做确定性多阶段编排：Leader 驱动各阶段 Agent 衔接；支持 **HITL**（`human` / `human_session`）、**Team token 预算**与 TUI **`/swarmflows`** 运行树监控 |
-| Skill 自演进 | 能力越用越强而非越跑越僵：执行出错或用户不满时自动检测信号、优化 Skill 定义 |
-| Skill Hub 流通 | 能力资产一次沉淀、处处复用：Skill 在开发者之间搜索、安装、组合与二次创作 |
-| Auto Harness | 评测驱动、端到端自动优化 Harness：不是训练模型权重，而是让 Harness 在实战中自动学习、自动优化 |
-| AI 基础设施亲和 | 一套系统适配多种推理后端：兼容华为云 MaaS 等主流平台，支持 OpenAI 兼容接口与本地模型 |
-| 工具权限与安全防护 | 每一步操作都在你的掌控中：工具执行前审批、文件访问白名单、敏感操作拦截 |
-
-## 最新动态
-
-- **2026-05-18**：`v0.2.0` 发布，JiuwenClaw 正式升级为 JiuwenSwarm，桌面端发布与自动更新、Swarm 模式与演进能力增强、CLI/TUI 命令扩展。
-- **2026-05-21**：openJiuwen 圆桌派直播，开放式分享 Swarm Skills Hub 生态共建与 Skills 自演进。
-- **2026-06-02**：`v0.2.1` 发布，Swarm 集群模式前端显示优化、TUI 接入 Auto Harness 新指令、自动化演进与定时任务体系完善。
-- **2026-06-12**：受邀参加新加坡 Lorong AI 社区活动。
-
-## 安装与启动
-
-### 桌面版
-
-| 系统 | 下载链接 | 说明 |
-| --- | --- | --- |
-| Windows | [下载 Windows 版本](https://openjiuwen.com/jiuwenswarm) | 适用于 Windows 10 / 11 |
-| macOS | [下载 macOS 版本](https://openjiuwen.com/jiuwenswarm) | 适用于 Intel / Apple Silicon |
-
-下载后按照提示安装使用。
-
-### 命令行版
+**校验 Muse 示例的八节点任务图。** 这一步只使用 Python 标准库。
 
 ```bash
-# 安装 JiuwenSwarm
-## 方式一：默认安装
-pip install jiuwenswarm
-
-## 方式二：使用国内镜像源（推荐）
-# 清华源
-pip install jiuwenswarm -i https://pypi.tuna.tsinghua.edu.cn/simple
-
-# 初始化 JiuwenSwarm（首次启动）
-jiuwenswarm-init
-
-# 启动 JiuwenSwarm
-jiuwenswarm-start
+git clone --depth 1 --branch M2 https://github.com/Stellven/Inferece-Engine-SW-Factory.git
+cd Inferece-Engine-SW-Factory
+python3 scripts/factory/make_muse_2bit_demo_r8.py --check && echo "Muse contract OK"
 ```
 
-启动后访问 http://localhost:5173 打开前端页面即可使用。
+脚本会检查[任务合同][contract]、输入文件的哈希值，以及[任务定义][task]和[执行计划][plan]是否与合同一致。校验成功后会显示 `Muse contract OK`，文件内容保持不变。打开执行计划即可查看从固定输入（`pin_inputs`）到交付实验室（`deliver_to_lab`）的全部步骤。
 
-如需使用 TUI（终端交互界面），在启动 JiuwenSwarm 后另开终端：
+**运行离线演示。** 在同一目录下执行以下命令，安装依赖时需要联网。
 
 ```bash
-# 安装 JiuwenSwarm-tui
-## 方式一：默认安装
-pip install jiuwenswarm-tui
-
-## 方式二：使用国内镜像源（推荐）
-# 清华源
-pip install jiuwenswarm-tui -i https://pypi.tuna.tsinghua.edu.cn/simple
-
-# 启动 JiuwenSwarm-tui
-jiuwenswarm-tui
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r deploy/factory/requirements.txt httpx==0.28.1 openai==2.32.0
+python scripts/factory/demos.py --only muse,repair,delivery,pack-resend
 ```
 
-> 详细安装指导请见：[安装指南](docs/zh/安装指南.md)
+预期看到四行 `PASS`。这组[演示][demos]会校验 Muse 合同、修复不合规的量化方案、在本地交付测试包，并模拟传输中断后的续传。演示使用预设响应和模拟数据，不执行真实模型推理。
 
-## 快速上手
+如需另行运行[调度器冒烟测试][smoke]，还需要安装仓库内的 `jiuwenbox` 包和 `libseccomp`，并使用支持 Landlock 的 Linux 环境。
 
-### 配置模型
+## DGX Spark 实测
 
-JiuwenSwarm 支持多种模型平台：华为云 MaaS、OpenAI、DeepSeek、DashScope、SiliconFlow、OpenRouter 等 OpenAI 兼容接口，也支持本地模型部署。
+在 2026 年 11 月 26 日的 [Muse Spark Open 816B-A42B 实验][muse]中，工厂为单台 NVIDIA DGX Spark（GB10）适配了 `llama.cpp`。它接入每个专家的独立缩放因子，校验混合 2-bit 权重包，并调整预填充批次，使 2,048 个输入 token 能在一个微批次内处理完毕。
 
-![JiuwenSwarm 模型配置](docs/assets/images/jiuwenswarm配置模型.png)
+| 指标 | NVFP4 基线 | 混合 2-bit 量化与预填充优化 |
+| --- | ---: | ---: |
+| 首 token 延迟（TTFT），输入 512 个 token | 201.6 秒 | **71.4 秒** |
+| 首 token 延迟（TTFT），输入 2,048 个 token | 606.7 秒 | **85.7 秒** |
+| 解码吞吐量 | 0.33 tokens/s | **1.59 tokens/s** |
+| 请求总耗时，输入 2,048 个 token | 996.8 秒 | **105.2 秒** |
 
-### 执行对话
+**如何解读结果。** 数据来自单机单次实验，服务已预热，每个请求生成 32 个 token。延迟由客户端计时，解码速度由服务端统计。实验沿用了 11 月 25 日的基线数据，并复用了此前的权重转换和量化记录。仓库提供了结果摘要，未包含原始运行日志。由于量化精度和预填充配置同时改变，无法单独归因，也无法据此判断模型质量是否保持不变。
 
-JiuwenSwarm 支持三种执行模式，按需切换：
+另一项 [DeepSeek V4.1 Flash 专家缓存实验][deepseek]展示了延迟与启动成本之间的取舍。在 60 GiB 专家缓存预算下，研究团队用 2,048 个输入 token 做了 10 组配对测试。与原生缓存相比，预加载专家使首 token 延迟缩短了 **92.07 秒**（配对差值的中位数），但服务启动时间增加约 **88 秒**，解码速度没有明显提升。
 
-| 模式 | 说明 | 适用场景 |
-| --- | --- | --- |
-| 规划模式 | 将需求分解为具体步骤，按计划逐步执行 | 复杂任务、需确认每步结果 |
-| 性能模式 | 灵活处理，支持并行任务 | 简单任务、快速响应 |
-| 集群模式 | Leader 编排多个专业 Agent 分工协同 | 大型复杂任务、需多角色协作 |
+## 在真实硬件上运行与参与贡献
 
-**集群模式**（默认）
+- 先[配置引擎源码和模型文件][sources]，再[部署工厂和 Studio][deploy]，并[接入 Lab Agent][agent]。[Muse 示例说明][muse]列出了该实验所需的额外输入。
+- 查阅[工厂架构][architecture]和[测试用例][tests]。提交性能相关的 [Pull Request][pulls] 时，请附上引擎版本、模型与量化方式、硬件、工作负载、对比基线和正确性检查结果。
+- 底层 JiuwenSwarm 平台提供了[中文使用指南](docs/README.md)。AI4Research M1 的[架构说明](docs/architecture/README.md)和[部署手册](deploy/m1/OPERATIONS.md)也可单独查阅。
 
-示例输入：
+## 许可证
 
-```text
-帮我深度调研新能源汽车行业，并生成一份分析报告。
-```
+[Apache License 2.0](LICENSE) · [第三方开源软件声明](OPEN_SOURCE_SOFTWARE_NOTICE.md)
 
-![JiuwenSwarm 集群模式](docs/assets/images/jiuwenswarm集群模式.png)
+模型权重需另行提供。使用者应遵守相应的模型许可条款和适用法规，包括在适用情形下的《欧盟人工智能法案》。
 
-**规划模式**
-
-示例输入：
-
-```text
-帮我开发一个个人博客网站，从技术选型、页面设计、前后端开发到部署上线，制定完整的开发计划并逐步执行。
-```
-
-![JiuwenSwarm 规划模式](docs/assets/images/jiuwenswarm规划模式.png)
-
-**性能模式**
-
-示例输入：
-
-```text
-帮我查看下北京今天的天气。
-```
-
-![JiuwenSwarm 性能模式](docs/assets/images/jiuwenswarm性能模式.png)
-
-### TUI 界面
-
-在终端中体验 JiuwenSwarm，适合无 GUI 环境或偏好命令行的用户。
-
-示例输入：
-
-```text
-帮我写一个冒泡排序算法代码。
-```
-
-![JiuwenSwarm TUI 界面](docs/assets/images/jiuwenswarm_tui.png)
-
-> 详细操作指南请见：[Quick Start](docs/zh/Quickstart.md)
-
-## 文档导航
-
-如需了解查看JiuwenSwarm 的常用使用说明与功能文档，请见：[文档导航](docs/README.md)
-
-## 常见问题
-
-如需查询使用 JiuwenSwarm 中常见问题的解决方案，请见：[FAQ](docs/zh/FAQ.md)。
-
-## 参与贡献
-
-欢迎开发者参与 JiuwenSwarm 的建设。你可以通过以下方式贡献：
-
-- 提交 Bug、功能建议或使用问题：[Issues](https://gitcode.com/openJiuwen/jiuwenswarm/issues)
-- 提交代码、文档或示例：[Pull Requests](https://gitcode.com/openJiuwen/jiuwenswarm/pulls)
-- 分享 Skill：[Swarm Skills Hub](https://swarmskills.openjiuwen.com/)
-
-贡献前请阅读 [贡献指南](docs/zh/贡献指南.md)，了解调试流程、代码风格和提交规范。贡献路径地图见 [openJiuwen 贡献页面](https://openjiuwen.com/contribute)。
-
-### 贡献者
-
-感谢所有为 JiuwenSwarm 做出贡献的开发者：[查看贡献者列表](https://openjiuwen.com/community/contributors)
-
-## 加入社区
-
-| 入口 | 用途 | 链接 |
-| --- | --- | --- |
-| 官网 | 产品介绍、动态与生态建设 | [访问官网](https://openjiuwen.com) |
-| SIG | 技术路线、工程实践、生态共建 | [加入 SIG](https://openjiuwen.com/community/sig-center) |
-| Swarm Skills Hub | 浏览、发布和复用 JiuwenSwarm Skill | [访问 Swarm Skills Hub](https://swarmskills.openjiuwen.com/) |
-    
-## License  
-
-本项目基于 [Apache License 2.0](LICENSE) 开源。
-
-本产品仅作为流程编排工具，不包含 AI 模型能力；用户在连接 AI 模型用于特定业务场景时，需自行承担欧盟 AI 法案等相关合规义务。
+[source]: https://github.com/Stellven/Inferece-Engine-SW-Factory/tree/M2/jiuwenswarm/factory
+[m2]: https://github.com/Stellven/Inferece-Engine-SW-Factory/tree/M2
+[intent]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/intent_compiler.py
+[ontology]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/system-ontology/README.md
+[planner]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/PLANNER.md
+[nodes]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/NODE-CONTRACTS.md
+[checks]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/NODE-CHECKS.md
+[lab]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/LAB-MANAGER.md
+[rsi]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/packages/software-factory-rsi/README.md
+[ccs]: https://github.com/Stellven/Inferece-Engine-SW-Factory/tree/M2/jiuwenswarm/factory/ccs
+[kernel]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/ccs/quantized_matmul_kernel/GUIDE.md
+[pack]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/ccs/weight_pack_compiler/METHOD.md
+[prefill]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/ccs/prefill_batch_sizing/METHOD.md
+[contract]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/contracts/muse-2bit-demo-r8-rev9.json
+[task]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/tasks/muse-2bit-demo-r8.json
+[plan]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/jiuwenswarm/factory/tasks/muse-2bit-demo-r8.plan.json
+[demos]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/DEMOS.md
+[smoke]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/scripts/factory/smoke_scheduler.py
+[muse]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/167e1a25eb135dfb53bd54e7bae3ef24fe085067/docs/architecture/factory/EXAMPLE-MUSE-2BIT.md
+[deepseek]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/167e1a25eb135dfb53bd54e7bae3ef24fe085067/ops/spark/demo-20261120/README.md
+[sources]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/REPOS.md
+[deploy]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/deploy/factory/README.md
+[agent]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/deploy/lab_agent/README.md
+[architecture]: https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/M2/docs/architecture/factory/README.md
+[tests]: https://github.com/Stellven/Inferece-Engine-SW-Factory/tree/M2/tests/factory
+[pulls]: https://github.com/Stellven/Inferece-Engine-SW-Factory/pulls

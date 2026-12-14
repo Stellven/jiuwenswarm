@@ -9,6 +9,46 @@ Use the actor's deterministic callable tools in your own session before editing 
 3. **Self-verify with `backend.build_quantized_matmul_kernel.local_patch_check`** — validate `base_commit`, `head`, `diff_sha256`, changed paths, UTF-8/size limits, absence of merge-conflict markers, and lightweight syntax directly in your session.
 4. **Source-only delivery boundary** — deliver the verified source diff/commit on your owned checkout for checker and Lab Manager custody; **no Factory Docker image build is required** in this specialist node.
 
+## Run 2.1 kernel experiments
+
+Use [µSmith §4.1 and Appendix H](https://arxiv.org/html/2612.02898v1) to
+identify whether the pinned expert path waits on weight loads, handoff or
+compute. Hold the pack, residency, shape and selected expert IDs fixed for a
+paired trial. Change one mechanism, check numerical outputs, then time the
+un-instrumented run with the same placement.
+
+- **SM121, IQ2_XS and MXFP4.** Follow [SOURCE-MAP.md](SOURCE-MAP.md) from
+  dense and expert dispatch to the MMVQ and MMQ specializations. In MMVQ, try
+  cooperative, aligned vector loads of contiguous weight blocks into a
+  CTA-local shared-memory tile when sibling work can reuse them. In MMQ,
+  compare the pinned loader/precision paths before adding staging around a
+  candidate specialization. Preserve IQ2_XS codebook, signs and sub-block
+  scales, and MXFP4 nibbles, E8M0 scaling and precision selection. Use a
+  block-safe scalar or stock tail for alignment, stride and partial tiles.
+  Keep the stock dot products as the oracle. Measure DRAM transactions,
+  shared footprint, bank conflicts, spills and occupancy. Drop staging when
+  a batch-one path has insufficient reuse or when it reduces occupancy
+  enough to lose step latency. Avoid adding a host sync or lifting an
+  eligibility ceiling to force the candidate to run.
+- **Grace ARM64 CPU offload.** Use `verify` with `target: arm64_cpu` and the
+  actual CPU-resident expert placement. Compare an aligned NEON block loop
+  against stock. Test SVE separately only when the deployment provides it,
+  using vector-length-agnostic predication for tails and retaining NEON
+  or stock dispatch when unavailable. Keep the IQ2_XS/Q8_K and MXFP4/Q8_0
+  contracts and the stock scalar/reference path. Cache the exact
+  `LLAMA_QMM_SWITCH` decision at CPU backend initialization, before worker
+  dispatch. For this target, a plain C getenv in initialization needs
+  checker confirmation that worker calls never repeat it. Do not conflate
+  CPU offload gains with changes in GPU residency.
+
+For both targets, use one fixture group per format and backend, covering
+dense and expert operations, nonaligned and boundary sizes, repeated expert
+IDs across tokens and empty groups. Use `switch_sweep.py cases --block 256`
+for IQ2_XS and `--block 32` for MXFP4. Preserve the configured backend-op
+reference and run the comparator against exact case coverage. Time the
+actual format path after proving path engagement, numerical parity and stock
+fallthrough. The switch-only workflow below still applies to a switch task.
+
 Run these checks in order and retain the diff, source pin, workload identity,
 commands and outputs with the task.
 

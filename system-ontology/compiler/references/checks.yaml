@@ -22,7 +22,7 @@ kinds:
     owes:
       - {item: DECLARE, form: provide, deliverable: description, says: "what was changed, in the node types' terms"}
       - {item: IMPLEMENT, form: provide, deliverable: source_change, says: "the enabling source change (or empty patch + declared conversion/config artifact) against the pinned revision"}
-      - {item: BUILD, form: provide, deliverable: build, says: "the changed engine built for the machine"}
+      - {item: BUILD, when: not_source_only, form: provide, deliverable: build, says: "the changed engine built for the machine"}
       - {item: ENABLE-RUN, form: bound, says: "the engine loads the checkpoint and completes the target workload on the machine"}
       - {item: EVIDENCE, form: provide, deliverable: evidence, says: "evidence recording completion and all observed target requirements"}
   change:
@@ -34,7 +34,7 @@ kinds:
     allow_solo_on_arms_when_multi_change: true
     owes:
       - {item: SOURCE, form: provide, deliverable: source_change, says: "the source change against the pinned revision"}
-      - {item: BUILD, form: provide, deliverable: build, says: "the changed engine built for the machine"}
+      - {item: BUILD, when: not_source_only, form: provide, deliverable: build, says: "the changed engine built for the machine"}
       - {item: EVIDENCE, form: provide, deliverable: evidence, says: "per-arm evidence files covering every observed requirement"}
       - {item: OPT-OFF, when: optional, form: invariant, arms: ["off", reference], says: "with the feature off, output matches the reference arm (bit_exact if reference is deterministic, else within reference spread)"}
       - {item: OPT-ON, when: optional, form: bound, arms: ["on", "off"], quotes_request: true, says: "with the feature on, an observable behavioral sign that the requested change actually occurs and separates arm on from arm off"}
@@ -47,7 +47,7 @@ kinds:
     owes:
       - {item: DECLARE, form: provide, deliverable: description, says: "what was changed, in the node types' terms"}
       - {item: IMPLEMENT, form: provide, deliverable: source_change, says: "the source change against the pinned revision (or empty patch + declared settings/conversion artifact if non-code means)"}
-      - {item: BUILD, form: provide, deliverable: build, says: "the resulting engine built for the machine"}
+      - {item: BUILD, when: not_source_only, form: provide, deliverable: build, says: "the resulting engine built for the machine"}
       - {item: EVIDENCE, form: provide, deliverable: evidence, says: "per-arm evidence files comparing changed against reference across all observed requirements"}
       - {item: AIM, form: bound, per: aimed_requirement, says: "the aimed requirement stands in the stated relation"}
   deliver:

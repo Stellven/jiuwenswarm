@@ -195,29 +195,50 @@ def test_any_reply_sequence_terminates_within_the_turn_budget(tmp_path, seed):
 
 
 # ---------------------------------------------------------------------------
-# Planner intake is recorded, never decides compilation (177f56 rounds 1 and 3)
+# Both Planner intake checks control publication of the verified artifact.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('seed', range(4))
-def test_planner_intake_result_is_recorded_not_enforced(tmp_path, monkeypatch, seed):
-    rng = random.Random(seed)
-    problems = [f'downstream problem {i}' for i in range(rng.randint(0, 3))]
-    monkeypatch.setattr(compiler.req, 'problems', lambda doc: list(problems))
+@pytest.mark.parametrize('problems,grounding', [([], []), (['invalid contract'], []),
+                                                ([], [{'code': 'invalid_grounding'}])])
+def test_planner_intake_gates_publication(tmp_path, monkeypatch, problems, grounding):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService, attach_intent_routes
+    monkeypatch.setattr(compiler.req, 'problems', lambda doc: problems)
+    monkeypatch.setattr(compiler.req, 'grounding_problems', lambda doc, **kw: grounding)
     calls = []
 
     async def invoke(prompt, system):
         calls.append(prompt)
-        return {'text': yaml.safe_dump(base_preload_decision(f'seam-{seed}'), sort_keys=False, allow_unicode=True)}
+        return {'text': yaml.safe_dump(base_preload_decision('seam'), sort_keys=False)}
 
-    run_dir = tmp_path / 'run'
-    status = asyncio.run(compiler.compile_intent(_preload_request(), run_dir, slug=f'seam-{seed}', rounds=3, invoke=invoke))
-    assert status['state'] == 'succeeded', status
+    run_dir = tmp_path / compiler.new_intent_id()
+    status = asyncio.run(compiler.compile_intent(_preload_request(), run_dir, slug='seam', rounds=3, invoke=invoke))
+    ok = not (problems or grounding)
     assert len(calls) == 1
-    assert (run_dir / 'contract.yaml').is_file()
-    assert status['planner_compatible'] is (not problems)
-    assert status['planner_problems'] == problems
+    assert status['state'] == ('succeeded' if ok else 'failed')
+    assert status == json.loads((run_dir / 'status.json').read_text(encoding='utf-8'))
+    terminal = [ev for ev in compiler.footage.read_footage(run_dir)
+                if ev['event'] in {'intent.completed', 'intent.failed'}]
+    assert [ev['event'] for ev in terminal] == ['intent.completed' if ok else 'intent.failed']
     record = json.loads((run_dir / 'intent-record.json').read_text(encoding='utf-8'))
-    assert record['planner_intake']['problems'] == problems
+    raw = (run_dir / 'contract.yaml').read_bytes()
+    digest = compiler.req.contract_digest(yaml.safe_load(raw), raw_yaml=raw)
+    for obj in (status, record, terminal[0]['payload']):
+        assert obj['planner_compatible'] is ok
+        assert obj['planner_problems'] == problems and obj['grounding_problems'] == grounding
+        assert obj['contract_sha256'] == digest['raw_sha256']
+        assert obj['canonical_contract_sha256'] == digest['canonical_sha256']
+        assert bool(obj.get('error')) == (not ok)
+        assert obj['outcome'] == ('accepted' if ok else 'failed')
+    app = FastAPI()
+    attach_intent_routes(app, FactoryIntentService(root=tmp_path))
+    with TestClient(app) as client:
+        prefix = '/api/factory/intent/runs/' + run_dir.name
+        assert client.get(prefix + '/contract.yaml').status_code == (200 if ok else 404)
+        detail = client.get(prefix).json()
+        assert detail['grounding_problems'] == grounding
+        assert detail['planner_compatible'] is ok
 
 
 # ---------------------------------------------------------------------------

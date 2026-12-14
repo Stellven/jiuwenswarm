@@ -1,0 +1,31 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: cae06799b961661097ed3e254a68d39ad52f9f58
+change:
+  touches:
+    - ggml/src/ggml-cuda/ggml-cuda.cu
+    - ggml/src/ggml-cuda/CMakeLists.txt
+    - ggml/src/ggml-cuda/granite-moe-fuse.cu
+    - ggml/src/ggml-cuda/granite-moe-fuse.cuh
+configuration:
+  env:
+    LLAMA_MOE_BLOCK_FUSE: '1'
+  source: >-
+    Integrate the METHOD.md CUDA block on Ada, Hopper and Blackwell. Start from the
+    bluezone-sm89 reference and qualify spark-gb10 independently. Derive target
+    anchors, shapes and quant layouts from the task checkout. The base and paths
+    identify the reference seam.
+engagement_checks:
+  - 'INFO on eligible enabled dispatch: moe_block_fuse: active'
+correctness_obligations:
+  - Substitute RMSNorm, router, top-k gate and up projections, SiLU, down projections, shared expert and residual add as one graph region.
+  - Preserve routing, accumulation, weights, residual semantics and live storage ownership.
+  - Preserve CUDA Graph capture and replay and require exact greedy token parity against same-quant stock.
+  - Fall back to stock without an activation marker when disabled or unsupported.
+rollback:
+  source: Set LLAMA_MOE_BLOCK_FUSE=0 and restart, or revert the candidate block integration.
+  image: Restore the pinned stock binary and environment.
+acceptance:
+  type: performance
+modifies_region: [C_moe_block_fuse]

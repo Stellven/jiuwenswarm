@@ -1,0 +1,15 @@
+{
+  "format": "factory.pack-manifest/1",
+  "files": [
+    {
+      "name": "MiMo-MOPD-asymmetric-00001-of-00002.gguf",
+      "bytes": 5948960,
+      "sha256": "7d38b45f8e70346d0d9d7d88862c1f9b76c655c330fad426889d4bf61b1e6df1"
+    },
+    {
+      "name": "MiMo-MOPD-asymmetric-00002-of-00002.gguf",
+      "bytes": 91664717920,
+      "sha256": "c577cc755c7b57e73acbb96e1923a44c201e3b9fd6c2f500de350cb113095a57"
+    }
+  ]
+}

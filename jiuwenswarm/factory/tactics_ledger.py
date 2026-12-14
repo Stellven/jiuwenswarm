@@ -13,6 +13,7 @@ from pathlib import Path
 import time
 
 TACTIC_KIND = 'tactic_record'
+MATRIX_NEGATIVE_OUTCOMES = {'regressed', 'gate_failed', 'build_failed'}
 
 DEFAULT_GB10_LESSONS = (
     dict(
@@ -117,6 +118,13 @@ def record_tactic(store, task_id: str, tactic: dict) -> dict:
         lesson=str(tactic.get('lesson') or ''),
         evidence_ids=list(tactic.get('evidence_ids') or ()),
     )
+    if 'matrix_options' in tactic:
+        choices = tactic['matrix_options']
+        if not isinstance(choices, dict) or not choices or not all(
+                isinstance(key, str) and key and isinstance(value, str) and value
+                for key, value in choices.items()):
+            raise ValueError('matrix_options must map slot names to option names')
+        entry['matrix_options'] = dict(sorted(choices.items()))
     obs = host.append_observation(task_id, dict(
         kind=TACTIC_KIND,
         values=entry,
@@ -137,19 +145,26 @@ def list_tactics(
     pack_id: str | None = None,
     cc: str | None = None,
     category: str | None = None,
+    task_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     include_defaults: bool = True,
-    limit: int = 20,
+    limit: int | None = 20,
 ) -> list[dict]:
     """Return recorded tactics (newest first) followed by seeded GB10/uSmith negative lessons."""
     rows: list[dict] = []
-    if store is not None:
+    scoped_ids = None if task_ids is None else sorted(set(task_ids))
+    if store is not None and (scoped_ids is None or len(scoped_ids) > 0):
         host = getattr(store, '_store', store)
         try:
-            for row in host._db.execute(
-                'SELECT task_id, obs_id, "values", created FROM observations '
-                'WHERE kind = ? ORDER BY created DESC, rowid DESC LIMIT ?',
-                (TACTIC_KIND, max(limit * 3, 40)),
-            ).fetchall():
+            query = 'SELECT task_id, obs_id, "values", created FROM observations WHERE kind = ?'
+            params: tuple = (TACTIC_KIND,)
+            if scoped_ids is not None:
+                query += ' AND task_id IN (' + ','.join('?' for _ in scoped_ids) + ')'
+                params += tuple(scoped_ids)
+            query += ' ORDER BY created DESC, rowid DESC'
+            if limit is not None:
+                query += ' LIMIT ?'
+                params += (max(limit * 3, 40),)
+            for row in host._db.execute(query, params).fetchall():
                 vals = json.loads(row['values']) if row['values'] else {}
                 vals.setdefault('task_id', row['task_id'])
                 vals.setdefault('obs_id', row['obs_id'])
@@ -171,9 +186,30 @@ def list_tactics(
         if category and r.get('category') and r['category'] != category:
             continue
         filtered.append(r)
-        if len(filtered) >= limit:
+        if limit is not None and len(filtered) >= limit:
             break
     return filtered
+
+
+def matrix_negative_rules(store=None) -> list[dict]:
+    """Use the latest outcome per tactic; older failures can be superseded."""
+    latest = {}
+    for row in list_tactics(store, limit=None):
+        latest.setdefault(row.get('tactic_id'), row)
+    return [row for row in latest.values() if row.get('outcome') in MATRIX_NEGATIVE_OUTCOMES]
+
+
+def matrix_blocked(rules, choices, pack_id, tactic_ids) -> bool:
+    """Apply explicit option conjunctions or explicit links to earlier lessons."""
+    for rule in rules:
+        if rule.get('pack_id') and rule['pack_id'] != pack_id:
+            continue
+        if match := rule.get('matrix_options'):
+            if all(choices.get(slot) == option for slot, option in match.items()):
+                return True
+        elif rule.get('tactic_id') in tactic_ids:
+            return True
+    return False
 
 
 def render_tactics_markdown(store) -> Path:

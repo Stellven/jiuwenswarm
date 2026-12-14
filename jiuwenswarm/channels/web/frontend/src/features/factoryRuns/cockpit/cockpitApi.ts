@@ -297,6 +297,161 @@ export interface CockpitLineage {
   anchors: string[];
 }
 
+export interface CdrWaveCandidate {
+  id: string;
+  quant: string;
+  control: boolean;
+  evaluated: boolean;
+  decode_tok_s: number | null;
+  ttft_ms: number | null;
+  vram_peak_mib: number | null;
+  speedup_x: number | null;
+  ci95: [number, number] | null;
+  comparison_baseline: string | null;
+  comparison_text: string;
+  parity: boolean | null;
+  stage1: boolean | null;
+  eligible: boolean;
+  is_pareto: boolean;
+  stack: { C: string; D: string; R: string };
+  source: string;
+}
+
+export interface CdrWavePrunedDecision {
+  kind: string;
+  candidate_id: string;
+  reason: string;
+}
+
+export interface CdrWaveCcAction {
+  cc: string;
+  version: string;
+  role: string;
+  action: 'create' | 'replace' | 'upgrade' | string;
+  detail?: string;
+}
+
+export interface CdrWaveArtifactRef {
+  name: string;
+  kind: 'ir' | 'html' | 'md' | string;
+  label: string;
+  scope?: 'wave' | 'campaign' | string;
+}
+
+export interface CdrWaveSummary {
+  wave_id: string;
+  label: string;
+  campaign_group?: string | null;
+  objective: string;
+  dimension_shape: string;
+  target_profile: string;
+  model: string;
+  parent_winner: string | null;
+  disjoint: boolean | null;
+  tlc_passed: boolean | null;
+  updated_at: number | null;
+  updated_at_iso: string | null;
+  files: string[];
+  stock_baseline_decode: number | null;
+  stock_baseline_vram_mib?: number | null;
+  best_candidate_id: string | null;
+  best_quant: string | null;
+  best_decode_tok_s: number | null;
+  best_speedup_x: number | null;
+  best_vram_mib: number | null;
+  delta_decode_tok_s?: number | null;
+  delta_speedup_x?: number | null;
+  pareto_vram_gain_mib?: number | null;
+  planned_deliveries?: number;
+  cumulative_deliveries?: number;
+  evaluated_count: number;
+  total_candidates: number;
+  pruned_count: number;
+  cc_actions?: CdrWaveCcAction[];
+  ir_artifacts?: CdrWaveArtifactRef[];
+  report_artifacts?: CdrWaveArtifactRef[];
+  candidates: CdrWaveCandidate[];
+  pruned_decisions: CdrWavePrunedDecision[];
+}
+
+export interface CdrWaveProgressionPoint {
+  wave_id: string;
+  label: string;
+  campaign_group?: string | null;
+  dimension_shape: string;
+  parent_winner: string | null;
+  target_profile: string;
+  model: string;
+  best_candidate_id: string;
+  best_quant: string;
+  best_decode_tok_s: number;
+  best_speedup_x: number | null;
+  delta_decode_tok_s?: number | null;
+  delta_speedup_x?: number | null;
+  pareto_vram_gain_mib?: number | null;
+  stock_baseline_decode: number | null;
+  best_vram_mib: number | null;
+  planned_deliveries?: number;
+  cumulative_deliveries?: number;
+  evaluated_count: number;
+  pruned_count: number;
+  cc_actions?: CdrWaveCcAction[];
+  ir_artifacts?: CdrWaveArtifactRef[];
+  report_artifacts?: CdrWaveArtifactRef[];
+  updated_at_iso: string | null;
+}
+
+export interface CdrWavesPayload {
+  waves: CdrWaveSummary[];
+  carryover_progression: CdrWaveProgressionPoint[];
+  active_profile: {
+    target_profile: string;
+    model: string;
+    source: string;
+  } | null;
+}
+
+export interface ContinuousRunIteration {
+  iteration: number;
+  status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed' | string;
+  parent_winner: string | null;
+  resolved_parent_winner: string | null;
+  deliveries_budget: number;
+  intent_id: string | null;
+  best_candidate_id: string | null;
+  best_decode_tok_s: number | null;
+  started_at: number | null;
+  finished_at: number | null;
+  note: string;
+}
+
+export interface ContinuousRunCampaign {
+  schema: string;
+  campaign_id: string;
+  prompt: string;
+  target_profile: string;
+  dimension_shape: string | { C: number; D: number; R: number };
+  iterations_k: number;
+  deliveries_per_run: number;
+  total_deliveries_budget: number;
+  carry_over_best: boolean;
+  initial_parent_winner: string | null;
+  status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  current_iteration: number;
+  completed_iterations: number;
+  stop_after_current: boolean;
+  created_at: number;
+  created_at_iso: string | null;
+  updated_at: number;
+  updated_at_iso: string | null;
+  iterations: ContinuousRunIteration[];
+}
+
+export interface ContinuousRunsPayload {
+  active_campaign_id: string | null;
+  campaigns: ContinuousRunCampaign[];
+}
+
 export interface CockpitSnapshot {
   schema: string;
   generated_at: number;
@@ -382,6 +537,8 @@ export interface CockpitSnapshot {
   deliveries: CockpitDelivery[];
   lineages: CockpitLineage[];
   slots: CockpitSlot[];
+  cdr_waves?: CdrWavesPayload;
+  continuous_runs?: ContinuousRunsPayload;
 }
 
 function apiUrl(path: string): string {
@@ -478,5 +635,70 @@ export const cockpitApi = {
       return body;
     }
     throw new Error(body.detail || body.error || `HTTP ${resp.status}`);
+  },
+
+  getContinuousRuns(signal?: AbortSignal): Promise<ContinuousRunsPayload> {
+    return fetchJson<ContinuousRunsPayload>('/api/factory/cockpit/continuous-runs', { signal });
+  },
+
+  async startContinuousRun(payload: {
+    prompt: string;
+    target_profile: string;
+    iterations_k: number;
+    deliveries_per_run: number;
+    dimension_shape: string | { C: number; D: number; R: number };
+    carry_over_best: boolean;
+    initial_parent_winner?: string | null;
+  }): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
+    const resp = await fetch(apiUrl('/api/factory/cockpit/continuous-runs'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & { detail?: string; error?: string };
+    if (resp.ok) {
+      return { ok: true, status: resp.status, campaign: body };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      detail: body.detail || body.error || `HTTP ${resp.status}`,
+    };
+  },
+
+  async stopContinuousRunAfterCurrent(
+    campaignId: string,
+  ): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
+    const resp = await fetch(
+      apiUrl(`/api/factory/cockpit/continuous-runs/${encodeURIComponent(campaignId)}/stop-after-current`),
+      {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+      },
+    );
+    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & { detail?: string; error?: string };
+    if (resp.ok) {
+      return { ok: true, status: resp.status, campaign: body };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      detail: body.detail || body.error || `HTTP ${resp.status}`,
+    };
+  },
+
+  waveArtifactUrl(waveId: string, filename: string): string {
+    return apiUrl(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/artifact/${encodeURIComponent(filename)}`);
+  },
+
+  async fetchWaveArtifactText(waveId: string, filename: string): Promise<string> {
+    const resp = await fetch(this.waveArtifactUrl(waveId, filename));
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return await resp.text();
   },
 };

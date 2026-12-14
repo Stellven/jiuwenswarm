@@ -313,7 +313,7 @@ def record(home, table, value, *, store=None):
                     err = value.get('error') if isinstance(value.get('error'), dict) else {}
                     error_kind = values.get('error_kind') or err.get('code') or err.get('kind')
                     decided_by = values.get('decided_by') or (value.get('host_run') or {}).get('by')
-                    is_reviewer = bool(
+                    is_reviewer = decided_by != 'host' and bool(
                         role in {'node_verifier', 'checker', 'reviewer'}
                         or 'subjects' in values
                         or selector == 'node'
@@ -441,7 +441,8 @@ def _compute_metrics(events):
                 seen_reviewer_ids.add(('record_id', e['record_id']))
             if e.get('session_id'):
                 seen_reviewer_ids.add(('session_id', e['session_id']))
-            _tally_reviewer(e)
+            if e.get('decided_by') != 'host':
+                _tally_reviewer(e)
 
     actor_turns = 0
     scheduler_turns = 0
@@ -477,7 +478,7 @@ def _compute_metrics(events):
                 (e.get('record_id') and ('record_id', e['record_id']) in seen_reviewer_ids)
                 or (e.get('session_id') and ('session_id', e['session_id']) in seen_reviewer_ids)
             )
-            if is_rev and not already:
+            if is_rev and not already and e.get('decided_by') != 'host':
                 _tally_reviewer(e)
         elif ev == 'lab.report':
             _note_inference(ts)

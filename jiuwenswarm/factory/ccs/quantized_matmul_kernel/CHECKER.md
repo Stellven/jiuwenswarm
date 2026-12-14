@@ -20,6 +20,19 @@ Apply the pinned activation policy reported by the native verifier. Rule 1 and t
 
 6. Give counters and reporting the same lifetime. For the process aggregate, emit one final stats row after all participating backends retire. An unused probe teardown cannot report early or consume activation. Exercise two backends plus a probe and distinguish host submissions from graph replays.
 
+## Kernel and offload experiments
+
+Use the pinned source map and require paired IQ2_XS and MXFP4 coverage for the
+formats admitted by the task. For CUDA, check alignment, staging capacity,
+tail fallback, unchanged dot semantics and dispatch/capture agreement. For
+`target: arm64_cpu`, verify the gate is decided once at backend initialization
+and that feature detection reaches stock or NEON when SVE is unavailable.
+Trace IQ2_XS with Q8_K and MXFP4 with Q8_0 at the actual CPU offload placement.
+Time the same placement on stock and candidate. The sweep comparator requires
+nonempty exact case coverage and finite, same-length tensors. For kernel-only
+changes, require positive candidate-path engagement and use a stock-output
+fallback case. Switch-change counters apply to switch experiments.
+
 ## Planted faults
 
 - Remove an activation or stats marker or log on the unset branch. Use the activation_markers, stats_fields and gate_unset_silence rows, then resolve indirect guards with rule 1.

@@ -1,0 +1,172 @@
+{
+  "schema": "spark.pack-catalog/1",
+  "physical_target": "tpc-spark-001",
+  "source_reference": "ops/spark/model-packs/README.md (PR #202 / staging issue #104)",
+  "packs": {
+    "uniform-iq2-xs": {
+      "pack_id": "uniform-iq2-xs",
+      "label": "MiMo-V2.6-Flash-MOPD Uniform IQ2_XS",
+      "quant": "Uniform IQ2_XS",
+      "recipe": "uniform-iq2-xs",
+      "model_id": "model/mimo-v2.6-flash-mopd-uniform-iq2-xs",
+      "target_id": "spec/mimo-uniform-iq2-xs-on-dgx-spark/target",
+      "physical_target": "tpc-spark-001",
+      "manifest_sha256": "ad4bbce706df1599a65247a6f958b192532c1b86ae356c210e56a57513ec248c",
+      "verified_pack_identity": "9ab7b33b10433cd246c2e93d8166a4be069deefada82126971bcdbf895cacc18",
+      "total_bytes": 94036254336,
+      "staging_request": "labreq-7b5eaf25c449361298c13dc2",
+      "preflight_request": "labreq-d27d24e981e797b80ae48e4c",
+      "smoke_request": "labreq-b8f7defe8bf3b86e776e7dce",
+      "smoke_report_sha256": "e78ebac83717963e91b5c3f6f0475a81d4d540ed69c6875bf2d2a92710881696",
+      "source_model_revision": null,
+      "aliases": [
+        "uniform-iq2-xs",
+        "Uniform IQ2_XS",
+        "uniform_iq2_xs",
+        "uniform iq2 xs",
+        "iq2_xs",
+        "iq2-xs",
+        "IQ2_XS",
+        "MiMo-V2.6-Flash-MOPD Uniform IQ2_XS",
+        "MiMo-V2.6-Flash Uniform IQ2_XS",
+        "model/mimo-v2.6-flash-mopd-uniform-iq2-xs",
+        "spec/mimo-uniform-iq2-xs-on-dgx-spark/target"
+      ],
+      "manifest": {
+        "format": "factory.pack-manifest/1",
+        "files": [
+          {
+            "name": "MiMo-MOPD-uniform-iq2-xs-00001-of-00002.gguf",
+            "bytes": 5948960,
+            "sha256": "7d38b45f8e70346d0d9d7d88862c1f9b76c655c330fad426889d4bf61b1e6df1"
+          },
+          {
+            "name": "MiMo-MOPD-uniform-iq2-xs-00002-of-00002.gguf",
+            "bytes": 94030305376,
+            "sha256": "2c90f3ac6f5d5cf7d7a8e46005e34e229b6051153252b57b3569c44998629384"
+          }
+        ]
+      }
+    },
+    "headroom-gate-up-mxfp4": {
+      "pack_id": "headroom-gate-up-mxfp4",
+      "label": "MiMo-V2.6-Flash-MOPD Headroom Gate/Up MXFP4",
+      "quant": "headroom-gate-up-mxfp4",
+      "recipe": "headroom-gate-up-mxfp4",
+      "model_id": null,
+      "target_id": null,
+      "physical_target": "tpc-spark-001",
+      "manifest_sha256": "05ddbcc8a9f17b57c8200dd375ddbc1bd719372a0d813875c6308ba8eb9044e4",
+      "verified_pack_identity": "d3ca31a75dacb68c43da3a74a04e81299843bad45bd59b270cee5c0fc740a031",
+      "total_bytes": 109639064992,
+      "staging_request": "labreq-33b56b72b8443db8da33a72e",
+      "preflight_request": null,
+      "smoke_request": null,
+      "smoke_report_sha256": null,
+      "source_model_revision": null,
+      "aliases": [
+        "headroom-gate-up-mxfp4",
+        "headroom_gate_up_mxfp4",
+        "headroom gate up mxfp4",
+        "gate-up-mxfp4",
+        "gate_up_mxfp4",
+        "MiMo-MOPD-headroom-gate-up-mxfp4",
+        "MiMo-V2.6-Flash-MOPD Headroom Gate/Up MXFP4"
+      ],
+      "manifest": {
+        "format": "factory.pack-manifest/1",
+        "files": [
+          {
+            "name": "MiMo-MOPD-headroom-gate-up-mxfp4.gguf",
+            "bytes": 109639064992,
+            "sha256": "c1b29147f743e2ca184542aebc0370c5fe65cdda5b9597da2e9756a2e92d5445"
+          }
+        ]
+      }
+    },
+    "bpw25": {
+      "pack_id": "bpw25",
+      "label": "MiMo-V2.6-Flash-MOPD BPW2.5",
+      "quant": "BPW2.5",
+      "recipe": "bpw25",
+      "model_id": null,
+      "target_id": null,
+      "physical_target": "tpc-spark-001",
+      "manifest_sha256": "d32dce3ce8a57005730922fb7609e2425a64c7885b737e5ddddcb77621260cb1",
+      "verified_pack_identity": "ea65672c33c4b15a6daddce89413c9c897f777d98d9cb6affef209de510f3c83",
+      "total_bytes": 96739871328,
+      "staging_request": "labreq-3167a776baf3f8b642e08625",
+      "preflight_request": null,
+      "smoke_request": null,
+      "smoke_report_sha256": null,
+      "source_model_revision": null,
+      "aliases": [
+        "bpw25",
+        "bpw-2.5",
+        "bpw_2.5",
+        "bpw2.5",
+        "BPW2.5",
+        "BPW25",
+        "2.5bpw",
+        "MiMo-V2.6-Flash-MOPD-BPW2.5",
+        "MiMo-V2.6-Flash-MOPD BPW2.5"
+      ],
+      "manifest": {
+        "format": "factory.pack-manifest/1",
+        "files": [
+          {
+            "name": "MiMo-V2.6-Flash-MOPD-BPW2.5-00001-of-00003.gguf",
+            "bytes": 5948960,
+            "sha256": "6df053289eda85149e675c9fea9ba4af686cc65d222c7aed32908b34ce046b07"
+          },
+          {
+            "name": "MiMo-V2.6-Flash-MOPD-BPW2.5-00002-of-00003.gguf",
+            "bytes": 49505244992,
+            "sha256": "d9f0aaa92061139854a8b2d08efa1a02f468ba19aae11a762487f4111679d9c5"
+          },
+          {
+            "name": "MiMo-V2.6-Flash-MOPD-BPW2.5-00003-of-00003.gguf",
+            "bytes": 47228677376,
+            "sha256": "b85b2fc09303ad08fb48137da832700f0bcf8e557fb8d09c0504fa1c167eb10b"
+          }
+        ]
+      }
+    },
+    "headroom-down-iq3": {
+      "pack_id": "headroom-down-iq3",
+      "label": "MiMo-V2.6-Flash-MOPD Headroom Down IQ3",
+      "quant": "headroom-down-iq3",
+      "recipe": "headroom-down-iq3",
+      "model_id": null,
+      "target_id": null,
+      "physical_target": "tpc-spark-001",
+      "manifest_sha256": "29f5ec66723ede8039e16854fa883d0116b6ae070179ea531734251687b517c7",
+      "verified_pack_identity": "fff982011ff14ecc601ada40b7fec2aeb20f6dbf12269ebd2fc45e2531e9c774",
+      "total_bytes": 99874725280,
+      "staging_request": "labreq-8a9aa0d71428a7e6fe9c7b7b",
+      "preflight_request": null,
+      "smoke_request": null,
+      "smoke_report_sha256": null,
+      "source_model_revision": null,
+      "aliases": [
+        "headroom-down-iq3",
+        "headroom_down_iq3",
+        "headroom down iq3",
+        "down-iq3",
+        "down_iq3",
+        "MiMo-MOPD-headroom-down-iq3",
+        "MiMo-V2.6-Flash-MOPD Headroom Down IQ3"
+      ],
+      "manifest": {
+        "format": "factory.pack-manifest/1",
+        "files": [
+          {
+            "name": "MiMo-MOPD-headroom-down-iq3.gguf",
+            "bytes": 99874725280,
+            "sha256": "cdfbb24674b05a8faccf50304686ccec46fd2d55897da4ce1141870c45595abe"
+          }
+        ]
+      }
+    }
+  }
+}

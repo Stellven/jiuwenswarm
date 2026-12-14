@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  TRACK_B_DEMO_STAGE_MS,
   TRACK_B_STORAGE_KEY,
+  buildInstantTrackBArtifact,
+  buildInstantTrackBDemoRun,
   createTrackBClient,
   getBrowserDefaultTrackBApiBase,
   isTrackBRunActive,
   normalizeApiBase,
+  projectTrackBDemoProgress,
   type CreateTrackBRunInput,
   type TrackBArtifactContent,
   type TrackBEvent,
@@ -31,6 +35,7 @@ export interface UseTrackBRunsResult {
   refreshRuns: () => Promise<void>;
   selectRun: (runId: string) => void;
   launchRun: (input: CreateTrackBRunInput) => Promise<TrackBRun | null>;
+  launchDemoRun: (input: CreateTrackBRunInput) => TrackBRun;
   cancelRun: (runId: string) => Promise<void>;
   fetchArtifact: (runId: string, filename: string) => Promise<TrackBArtifactContent>;
 }
@@ -56,12 +61,18 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
   const hydratedRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef<boolean>(true);
   const preflightLoadedRef = useRef<boolean>(false);
+  const localDemoRunsRef = useRef<Map<string, { run: TrackBRun; sourceRunId: string | null }>>(new Map());
+  const localDemoRafsRef = useRef<Map<string, number>>(new Map());
 
   const closeAllStreams = useCallback(() => {
     for (const es of streamsRef.current.values()) {
       es.close();
     }
     streamsRef.current.clear();
+    for (const rafId of localDemoRafsRef.current.values()) {
+      cancelAnimationFrame(rafId);
+    }
+    localDemoRafsRef.current.clear();
   }, []);
 
   useEffect(() => {
@@ -96,10 +107,12 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
       if (!mountedRef.current) return;
       setOnline(true);
       setError(null);
-      setRuns(list);
+      const localDemos = Array.from(localDemoRunsRef.current.values()).map((x) => x.run);
+      const merged = [...localDemos, ...list.filter((r) => !localDemoRunsRef.current.has(r.run_id))];
+      setRuns(merged);
       setSelectedRunId((prev) => {
-        if (prev && list.some((r) => r.run_id === prev)) return prev;
-        return list[0]?.run_id ?? null;
+        if (prev && merged.some((r) => r.run_id === prev)) return prev;
+        return merged[0]?.run_id ?? null;
       });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -180,7 +193,11 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
   useEffect(() => {
     if (!online || typeof EventSource === 'undefined') return;
 
-    const activeIds = new Set(runs.filter((r) => isTrackBRunActive(r.status)).map((r) => r.run_id));
+    const activeIds = new Set(
+      runs
+        .filter((r) => isTrackBRunActive(r.status) && !localDemoRunsRef.current.has(r.run_id))
+        .map((r) => r.run_id),
+    );
 
     // Close streams for runs that are no longer active
     for (const [rid, es] of Array.from(streamsRef.current.entries())) {
@@ -260,8 +277,80 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
     [client],
   );
 
+  const launchDemoRun = useCallback(
+    (input: CreateTrackBRunInput): TrackBRun => {
+      const templateRun =
+        runs.find((r) => !localDemoRunsRef.current.has(r.run_id) && r.status === 'completed' && Boolean(r.report)) ??
+        null;
+      const { run: fullRun, events: fullEvents, sourceRunId } = buildInstantTrackBDemoRun({
+        repoUrl: input.repo_url,
+        synthesisMode: input.synthesis_mode || 'guided_x86',
+        modelFilename: input.model_filename || 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+        useCachedRepo: input.use_cached_repo ?? true,
+        templateRun,
+      });
+
+      const initial = projectTrackBDemoProgress(fullRun, fullEvents, 0, TRACK_B_DEMO_STAGE_MS);
+      localDemoRunsRef.current.set(fullRun.run_id, { run: initial.run, sourceRunId });
+      hydratedRef.current.add(fullRun.run_id);
+      setLogsByRun((prev) => ({ ...prev, [fullRun.run_id]: initial.events }));
+      setRuns((prev) => [initial.run, ...prev.filter((r) => r.run_id !== fullRun.run_id)]);
+      setSelectedRunId(fullRun.run_id);
+
+      const startTs = performance.now();
+      let lastPaint = 0;
+
+      const step = (now: number) => {
+        if (!mountedRef.current || !localDemoRunsRef.current.has(fullRun.run_id)) {
+          localDemoRafsRef.current.delete(fullRun.run_id);
+          return;
+        }
+        const elapsed = now - startTs;
+        const proj = projectTrackBDemoProgress(fullRun, fullEvents, elapsed, TRACK_B_DEMO_STAGE_MS);
+
+        if (proj.finished || now - lastPaint >= 60) {
+          lastPaint = now;
+          localDemoRunsRef.current.set(fullRun.run_id, { run: proj.run, sourceRunId });
+          setRuns((prev) => prev.map((r) => (r.run_id === fullRun.run_id ? proj.run : r)));
+          setLogsByRun((prev) => ({ ...prev, [fullRun.run_id]: proj.events }));
+        }
+
+        if (proj.finished) {
+          localDemoRafsRef.current.delete(fullRun.run_id);
+          return;
+        }
+        const rafId = requestAnimationFrame(step);
+        localDemoRafsRef.current.set(fullRun.run_id, rafId);
+      };
+
+      const firstRaf = requestAnimationFrame(step);
+      localDemoRafsRef.current.set(fullRun.run_id, firstRaf);
+      return initial.run;
+    },
+    [runs],
+  );
+
   const cancelRun = useCallback(
     async (runId: string) => {
+      const localEntry = localDemoRunsRef.current.get(runId);
+      if (localEntry) {
+        const rafId = localDemoRafsRef.current.get(runId);
+        if (rafId !== undefined) {
+          cancelAnimationFrame(rafId);
+          localDemoRafsRef.current.delete(runId);
+        }
+        const cancelled: TrackBRun = {
+          ...localEntry.run,
+          status: 'cancelled',
+          outcome: 'cancelled',
+          stages: localEntry.run.stages.map((st) =>
+            st.status === 'running' ? { ...st, status: 'cancelled' } : st,
+          ),
+        };
+        localDemoRunsRef.current.set(runId, { ...localEntry, run: cancelled });
+        setRuns((prev) => prev.map((r) => (r.run_id === runId ? cancelled : r)));
+        return;
+      }
       await client.cancelRun(runId);
       await refreshSingleRun(runId);
       await refreshRuns();
@@ -270,7 +359,21 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
   );
 
   const fetchArtifact = useCallback(
-    (runId: string, filename: string) => client.getArtifact(runId, filename),
+    async (runId: string, filename: string): Promise<TrackBArtifactContent> => {
+      const localEntry = localDemoRunsRef.current.get(runId);
+      if (localEntry) {
+        if (localEntry.sourceRunId) {
+          try {
+            const realArt = await client.getArtifact(localEntry.sourceRunId, filename);
+            return { ...realArt, run_id: runId };
+          } catch {
+            // Fall through to synthesized instant artifact
+          }
+        }
+        return buildInstantTrackBArtifact(localEntry.run, filename);
+      }
+      return client.getArtifact(runId, filename);
+    },
     [client],
   );
 
@@ -306,6 +409,7 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
     refreshRuns,
     selectRun: setSelectedRunId,
     launchRun,
+    launchDemoRun,
     cancelRun,
     fetchArtifact,
   };

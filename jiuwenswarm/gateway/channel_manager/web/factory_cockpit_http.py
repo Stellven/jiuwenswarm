@@ -17,6 +17,7 @@ from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import (
     BridgeHttpError,
     CockpitAggregator,
+    ContinuousRunController,
     FactoryLoopAdapter,
     LabBridgeAdapter,
     RsiBridgeAdapter,
@@ -64,21 +65,27 @@ class FactoryCockpitService:
         lab_adapter: LabBridgeAdapter | None = None,
         rsi_adapter: RsiBridgeAdapter | None = None,
         slot_registry: SlotRegistry | None = None,
+        wave_executor: Any = None,
     ):
         self.factory_adapter = FactoryLoopAdapter(
             intent_service=intent_service,
             planner_service=planner_service,
             scheduler_service=scheduler_service,
             factory_service=factory_service,
+            extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
         )
         self.lab_adapter = lab_adapter or LabBridgeAdapter()
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
         self.slot_registry = slot_registry or default_slot_registry()
+        self.continuous_controller = ContinuousRunController(
+            factory_adapter=self.factory_adapter, wave_executor=wave_executor,
+        )
         self.aggregator = CockpitAggregator(
             factory_adapter=self.factory_adapter,
             lab_adapter=self.lab_adapter,
             rsi_adapter=self.rsi_adapter,
             slot_registry=self.slot_registry,
+            continuous_controller=self.continuous_controller,
         )
 
     def _secrets(self) -> tuple[str, ...]:
@@ -170,6 +177,31 @@ class FactoryCockpitService:
         except (ValueError, lab_mailbox.MailboxError) as exc:
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
+    def continuous_runs_status(self) -> dict[str, Any]:
+        return public_cockpit_value(self.continuous_controller.status(), extra_secrets=self._secrets())
+
+    def start_continuous_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = self.continuous_controller.start_campaign(payload)
+            return public_cockpit_value(res, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
+
+    def stop_continuous_run_after_current(self, campaign_id: str) -> dict[str, Any]:
+        try:
+            res = self.continuous_controller.stop_after_current(campaign_id)
+            return public_cockpit_value(res, extra_secrets=self._secrets())
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    def wave_artifact_path(self, wave_id: str, filename: str):
+        try:
+            return self.factory_adapter.resolve_wave_artifact(wave_id, filename)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
 
 def attach_cockpit_routes(
     app: FastAPI,
@@ -182,6 +214,7 @@ def attach_cockpit_routes(
     lab_adapter: LabBridgeAdapter | None = None,
     rsi_adapter: RsiBridgeAdapter | None = None,
     slot_registry: SlotRegistry | None = None,
+    wave_executor: Any = None,
 ) -> FactoryCockpitService:
     """Mount the 3-Loop Cockpit BFF routes under ``/api/factory/cockpit``."""
     resolved_service = service or FactoryCockpitService(
@@ -192,6 +225,7 @@ def attach_cockpit_routes(
         lab_adapter=lab_adapter,
         rsi_adapter=rsi_adapter,
         slot_registry=slot_registry,
+        wave_executor=wave_executor,
     )
 
     async def call(fn, *args):
@@ -264,6 +298,36 @@ def attach_cockpit_routes(
                 status_code=501,
                 content=public_cockpit_value(exc.to_payload(), extra_secrets=resolved_service._secrets()),
             )
+
+    @app.get(PREFIX + '/continuous-runs')
+    async def cockpit_continuous_runs_list():
+        return await call(resolved_service.continuous_runs_status)
+
+    @app.post(PREFIX + '/continuous-runs')
+    async def cockpit_continuous_runs_start(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=16384)
+        return await call(resolved_service.start_continuous_run, payload)
+
+    @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
+    async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):
+        check_origin(request)
+        return await call(resolved_service.stop_continuous_run_after_current, campaign_id)
+
+    @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename}')
+    async def cockpit_wave_artifact(wave_id: str, filename: str):
+        path = await call(resolved_service.wave_artifact_path, wave_id, filename)
+        suffix = path.suffix.lower()
+        media = (
+            'text/html; charset=utf-8' if suffix == '.html'
+            else 'application/json; charset=utf-8' if suffix == '.json'
+            else 'text/markdown; charset=utf-8' if suffix == '.md'
+            else 'text/plain; charset=utf-8'
+        )
+        headers = {'X-Content-Type-Options': 'nosniff'}
+        if suffix == '.html':
+            headers['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+        return FileResponse(path=path, media_type=media, headers=headers)
 
     app.state.factory_cockpit_service = resolved_service
     return resolved_service

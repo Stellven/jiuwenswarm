@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -33,7 +34,7 @@ from jiuwenswarm.factory.lab_discord import (
     should_notify,
     validate_webhook_url,
 )
-from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
+from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox, notification_authorized
 from jiuwenswarm.factory.lab_http import RemoteMailbox, serve as serve_mailbox
 from jiuwenswarm.factory.lab_mailbox import Mailbox
 from jiuwenswarm.factory.lab_manager import LabManager
@@ -116,10 +117,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STAR_CONTRACT = REPO_ROOT / 'jiuwenswarm/factory/contracts/star-deepseek-v2.json'
 
 
-def _make_contract_and_package(store: Store, task_id: str, mailbox, tmp_path: Path) -> tuple[str, str]:
+def _make_contract_and_package(store: Store, task_id: str, mailbox, tmp_path: Path, *,
+                               lab_loop: bool = False) -> tuple[str, str]:
     contract_doc = json.loads(STAR_CONTRACT.read_text(encoding='utf-8'))
     contract_doc['contract_id'] = f'discord-test-{task_id}'
-    contract_doc['extensions'] = {}
+    contract_doc['extensions'] = {'factory.lab-loop': {'fixture': True}} if lab_loop else {}
     contract_path = tmp_path / f'{task_id}.contract.json'
     contract_path.write_text(json.dumps(contract_doc), encoding='utf-8')
 
@@ -1029,3 +1031,163 @@ def test_unbound_legacy_queue_is_not_assigned_to_current_channel(notification_la
     lab.manager._collect_experiment(record)
     assert lab.manager.discord_outbox.process_pending() == []
     assert lab.state['received'] == []
+
+
+def _ready_forwarded_notification_report(lab, tmp_path, task_id):
+    """Persist the gateway's custody shape without granting legacy-run authority."""
+    manager = lab.manager
+    with Store(manager.factory_home) as store:
+        package_id, request_id = _make_contract_and_package(
+            store, task_id, manager._mailbox('spark-01', 'factory'), tmp_path, lab_loop=True)
+        package = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
+    _submit_fixture_report(RemoteMailbox(lab.mailbox_url, token='ltok'), request_id, tmp_path)
+    record = dict(task_id=task_id, request_id=request_id, package_id=package_id,
+                  package_sha256=hashlib.sha256(lab_mailbox.canonical(package).encode()).hexdigest(),
+                  target_id='spark-01', published=True, _forwarded_notification_authorized=True)
+    manager.req_custody[request_id] = record
+    manager.req_to_target[request_id] = 'spark-01'
+    manager._save_state()
+    assert manager.runs == {}
+    return record
+
+
+@pytest.mark.parametrize('change', [
+    None,
+    {'_forwarded_notification_authorized': None},
+    {'_forwarded_notification_authorized': False},
+    {'_forwarded_notification_authorized': 1},
+    {'_forwarded_notification_authorized': 'true'},
+    {'published': False},
+    {'published': 'true'},
+    {'task_id': 'other-task'},
+    {'request_id': 'other-request'},
+    {'package_id': 'other-package'},
+    {'package_sha256': '0' * 64},
+])
+def test_forwarded_admission_requires_persisted_exact_authority(notification_lab, tmp_path, change):
+    from jiuwenswarm.factory.store import NotFound
+    lab = notification_lab
+    record = _ready_forwarded_notification_report(lab, tmp_path, 'forwarded-untrusted')
+    task_id, request_id = record['task_id'], record['request_id']
+    with Store(lab.manager.factory_home) as store:
+        assert notification_authorized(store, task_id, request_id) is True
+    if change is None:
+        # Historical custody, even with a real sealed native package, grants no authority.
+        record.pop('_forwarded_notification_authorized')
+    else:
+        record.update(change)
+    lab.manager._save_state()
+    with Store(lab.manager.factory_home) as store:
+        assert notification_authorized(store, task_id, request_id) is False
+        receipt = lab.manager.discord_outbox.register(task_id, request_id)
+        assert receipt == {'status': 'skipped', 'reason': 'untrusted_legacy_admission'}
+        with pytest.raises(NotFound):
+            store.read(task_id, request_id + ':discord-intent')
+    assert lab.manager.discord_outbox.status(task_id, request_id) is None
+    assert lab.state['received'] == []
+
+
+def test_forwarded_package_without_custody_is_not_legacy_authorized(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_forwarded_notification_report(lab, tmp_path, 'forwarded-no-custody')
+    lab.manager.req_custody.clear()
+    lab.manager._save_state()
+    with Store(lab.manager.factory_home) as store:
+        assert notification_authorized(store, record['task_id'], record['request_id']) is False
+    assert lab.manager.discord_outbox.register(record['task_id'], record['request_id']) == {
+        'status': 'skipped', 'reason': 'untrusted_legacy_admission'}
+    assert lab.state['received'] == []
+
+
+@pytest.mark.parametrize('entrypoint', ['collector', 'manager'])
+def test_forwarded_native_intent_survives_report_commit_restart(
+        notification_lab, tmp_path, monkeypatch, entrypoint):
+    lab = notification_lab
+    record = _ready_forwarded_notification_report(lab, tmp_path, 'forwarded-crash-' + entrypoint)
+    task_id, request_id = record['task_id'], record['request_id']
+    real_report = LabManager.report
+
+    def commit_then_exit(*args, **kwargs):
+        result = real_report(*args, **kwargs)
+        assert result['state'] == 'reported' and result['valid']
+        raise SystemExit('forwarded crash after report commit')
+
+    # Both paths must register before ingesting the report; the native package
+    # deliberately has factory.lab-loop and no manager.runs admission record.
+    with monkeypatch.context() as patch:
+        patch.setattr(LabManager, 'report', commit_then_exit)
+        with pytest.raises(SystemExit, match='forwarded crash'):
+            if entrypoint == 'manager':
+                lab.manager._collect_forwarded_reports()
+            else:
+                with Store(lab.manager.factory_home) as store:
+                    collect_pending(store, manager=LabManager(
+                        store, lab.manager._mailbox('spark-01', 'factory'), route='mailbox'),
+                        notifier=lab.manager.discord, log=lambda _: None)
+    with Store(lab.manager.factory_home) as store:
+        intent = store.read(task_id, request_id + ':discord-intent')['values']
+        assert intent['authorized'] is True
+        assert intent['delivery_key'] == lab.manager.discord.delivery_key
+        assert store.read(task_id, request_id + ':report')['values']['valid']
+    assert lab.manager.discord_outbox.status(task_id, request_id)['status'] == 'pending'
+    assert lab.state['received'] == []
+    restarted = NSparkLabManager(lab.config_path)
+    try:
+        assert restarted.discord_outbox.process_pending()[0]['status'] == 'sent'
+        restarted._collect_forwarded_reports()
+        assert restarted.req_custody[request_id]['forwarded_collection_complete'] is True
+        assert restarted.discord_outbox.process_pending() == []
+        assert len(lab.state['received']) == 1
+        with Store(restarted.factory_home) as store:
+            collect_pending(store, notifier=restarted.discord, log=lambda _: None)
+            assert store._db.execute(
+                "SELECT count(*) FROM observations WHERE kind='lab_discord_intent'"
+            ).fetchone()[0] == 1
+        assert restarted.discord_outbox.process_pending() == []
+        assert len(lab.state['received']) == 1
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize('reason', ['destination_policy_mismatch', 'untrusted_legacy_admission'])
+def test_forwarded_registration_skip_is_recorded_and_retryable(notification_lab, tmp_path, monkeypatch, reason):
+    from jiuwenswarm.factory.store import NotFound
+    lab = notification_lab
+    record = _ready_forwarded_notification_report(lab, tmp_path, 'forwarded-skip')
+    calls = []
+
+    def skipped(*args, **kwargs):
+        calls.append(kwargs)
+        return {'status': 'skipped', 'reason': reason}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab.manager.discord_outbox, 'register', skipped)
+        lab.manager._collect_forwarded_reports()
+    assert calls and calls[0]['authorized'] is True
+    assert record['forwarded_notification'] == {'status': 'skipped', 'reason': reason}
+    assert record['forwarded_collection_complete'] is False
+    assert record['forwarded_collection_error'] == reason
+    with Store(lab.manager.factory_home) as store:
+        with pytest.raises(NotFound):
+            store.read(record['task_id'], record['request_id'] + ':report')
+    persisted = json.loads((lab.manager.factory_home.parent / 'manager-runs.json').read_text())
+    assert persisted['req_custody'][record['request_id']]['forwarded_collection_error'] == reason
+    lab.manager._collect_forwarded_reports()
+    assert record['forwarded_collection_complete'] is True
+    assert 'forwarded_collection_error' not in record
+    assert lab.manager.discord_outbox.process_pending()[0]['status'] == 'sent'
+    assert len(lab.state['received']) == 1
+
+
+def test_forwarded_exact_admission_is_not_shadowed_by_legacy_run(notification_lab, tmp_path):
+    lab = notification_lab
+    record = _ready_forwarded_notification_report(lab, tmp_path, 'forwarded-mixed-task')
+    lab.manager.runs['legacy'] = dict(task_id=record['task_id'], request_id='legacy-other-request')
+    lab.manager._save_state()
+    with Store(lab.manager.factory_home) as store:
+        assert notification_authorized(store, record['task_id'], record['request_id']) is True
+    assert lab.manager.discord_outbox.register(record['task_id'], record['request_id'])['status'] == 'pending'
+    record.pop('_forwarded_notification_authorized')
+    lab.manager._save_state()
+    with Store(lab.manager.factory_home) as store:
+        assert notification_authorized(store, record['task_id'], record['request_id']) is False

@@ -1,0 +1,131 @@
+cc: '2'
+id: backend.cross_gpu_lamport_p2p
+version: 1.0.0
+materials:
+  method:
+    path: METHOD.md
+  skill:
+    path: SKILL.md
+  checker:
+    path: CHECKER.md
+  references:
+    path: REFERENCES.md
+  runner:
+    path: run.py
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  preflight:
+    does: Validate the two-rank SM121 host-staged RoCE configuration.
+    takes:
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes: []
+  check_patch:
+    does: Check that a bounded text patch applies to its checkout and touches only
+      task-owned paths.
+    takes:
+      checkout:
+        kind: text
+        description: Root of the task-owned checkout.
+      diff_path:
+        kind: text
+        description: Path to the candidate unified diff against that checkout.
+      allowed_paths:
+        kind: json
+        schema:
+          type: array
+        description: Exact task-owned paths pinned by the task.
+      max_changed_lines:
+        kind: json
+        schema:
+          type: integer
+        description: "Task line budget for additions plus removals (1\u20135000)."
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes:
+    - process.exec
+    - workspace.read
+  verify:
+    does: Replay both SPSC lanes and validate gates, local PDL and optional all-reduce
+      sums.
+    takes:
+      config:
+        kind: json
+        schema:
+          type: object
+        description: Experiment configuration described in CHECKER.md.
+      gate:
+        kind: json
+        schema:
+          type: object
+        description: Observed routes for unset, 0, 1 and an invalid environment value.
+      launch:
+        kind: json
+        schema:
+          type:
+          - object
+          - 'null'
+        description: Local producer/consumer PDL evidence, or null when disabled.
+      trace:
+        kind: json
+        schema:
+          type: array
+        description: Ordered ring events including transport completion and wraparound.
+      reductions:
+        kind: json
+        schema:
+          type: array
+        description: Two input and output vectors per epoch. Required for all_reduce.
+        optional: true
+    gives:
+      done: $done
+      checks: $checks
+    needs:
+    - python
+    changes: []
+defs:
+  done:
+    kind: json
+    schema:
+      type: boolean
+  checks:
+    kind: json
+    schema:
+      type: array
+      items:
+        type: object
+        required:
+        - name
+        - status
+        - stage
+        - detail
+        properties:
+          name:
+            type: string
+          status:
+            enum:
+            - pass
+            - fail
+          stage:
+            const: native CC execution
+          detail:
+            type: string

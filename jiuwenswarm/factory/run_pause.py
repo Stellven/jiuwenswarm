@@ -66,7 +66,7 @@ def _record(host, task_id, values):
 
 
 def unworked_turns(host, task_id, node_id=None):
-    """Durable transport failures keep their turn identities without charging actor work."""
+    """Unavailable actor turns keep their identities without charging the turn budget."""
     from .scheduler import _host_records
     return {v['turn'] for _, v, _ in _host_records(host, task_id, ACTOR_UNAVAILABLE)
             if node_id is None or v.get('node_id') == node_id}
@@ -82,7 +82,7 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
         if unworked is not None:
             from .scheduler import host_record
             host_record(host, task_id, ACTOR_UNAVAILABLE, unworked, by='controller', module=__name__,
-                        limitations='The actor stream failed before producing work. Its turn reservation is uncharged.')
+                        limitations='The actor service was unavailable. Its turn reservation is uncharged.')
         now = current(host, task_id)
         if now:
             return dict(now, already=True)

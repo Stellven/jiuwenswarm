@@ -43,6 +43,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import re
 import tempfile
 import time
 
@@ -57,6 +58,7 @@ from .store import ArtifactConflict, NotFound, ScopeDenied
 PACKAGE = 'factory.lab-package/1'
 QUEUE_LAB = 'factory-queue'
 DELIVERY_ORIGIN = 'factory.delivery-origin'
+PAIRED_VERIFICATION_EXTENSION = 'factory.activation-parity-prefix'
 
 
 def package_run_id(package):
@@ -126,11 +128,33 @@ def parse_lab_task(value):
     return value
 
 
+def paired_stock_arm(contract, lab_task, subjects):
+    """Resolve only a pre-staged stock subject pinned by the paired contract."""
+    extension = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    image = extension.get('baseline_image_id') if isinstance(extension, dict) else None
+    baseline = [arm['id'] for arm in contract.get('arms', []) if arm['role'] == 'baseline']
+    if len(baseline) != 1 or not isinstance(image, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
+        return None
+    arm, = baseline
+    subject = subjects.get(lab_task['arms'].get(arm, {}).get('subject'), {})
+    if (subject.get('kind') == 'stock' and subject.get('identity', {}).get('id') == image
+            and subject.get('transfer', 'none') == 'none' and not subject.get('build_attempt_id')):
+        return arm
+    return None
+
+
 def task_problems(lab_task, contract, contract_sha256):
     from .contract_v2 import schema_errors
     found = schema_errors(lab_task, 'lab-task-1.schema.json')
     if found:
         return found
+    extension = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    if extension is not None:
+        from .lab_screening import gate_policy
+        try:
+            gate_policy(extension)
+        except ValueError as exc:
+            found.append(str(exc))
     view = contract_view(contract)
     named = lab_task['contract']
     if named['id'] not in {contract['contract_id'], str(getattr(contract, 'path', '')), getattr(getattr(contract, 'path', None), 'stem', None)}:
@@ -205,6 +229,19 @@ def report_problems(report, package):
     if report['contract'] != dict(id=contract['id'], sha256=contract['sha256']):
         found.append('contract: id or sha256 differs from the package')
     view = contract_view(contract['document'])
+    extension = (contract['document'].get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    if extension is not None:
+        from .lab_screening import QUALITY, gate_policy
+        try:
+            if gate_policy(extension) == QUALITY:
+                if report['outcome'] == 'completed':
+                    found.append('outcome: Stage 1 cannot complete held-out non-inferiority')
+                if (any(row['check'] == 'greedy_token_parity' and row['verdict'] != 'not_run'
+                        for row in report['checks'])
+                        or any(row['metric'] == 'bit_exact_parity' for row in report['results'])):
+                    found.append('Stage 1 quality policy does not authorize an exact-token comparison')
+        except ValueError as exc:
+            found.append(str(exc))
     tests = {test['id']: test for test in lab_task['tests']}
     covered = {}
     for row in report['results']:
@@ -651,6 +688,38 @@ class LabManager:
                      subjects=subjects, arms={arm: dict(subject=arm_subjects[arm]) for arm in arms}, tests=tests,
                      deliverables=dict(raw_samples=True, sections=['setup', 'results', 'deviations']),
                      constraints=dict(lab_profile=contract['target']['profile']), questions=dict(allowed=True))
+        # A pinned IFBench plan groups metrics with their own workloads. The
+        # generic all-metric cross-product is unsuitable for mixed benchmarks.
+        extensions = contract.get('extensions') or {}
+        ifbench = extensions.get('factory.ifbench') or {}
+        explicit_tests = ifbench.get('tests') if isinstance(ifbench, dict) else None
+        if isinstance(ifbench, dict) and 'wall_clock_s' in ifbench:
+            budget = ifbench['wall_clock_s']
+            if type(budget) is not int or not 30 <= budget <= 21600:
+                raise ValueError('factory.ifbench.wall_clock_s must be an integer in 30..21600')
+            draft['constraints']['wall_clock_s'] = budget
+        if explicit_tests is not None:
+            if (not isinstance(explicit_tests, list) or not explicit_tests
+                    or len(explicit_tests) > 128
+                    or any(not isinstance(test, dict) for test in explicit_tests)):
+                raise ValueError('factory.ifbench.tests must contain 1..128 test objects')
+            draft['tests'] = json.loads(json.dumps(explicit_tests))
+        if 'factory.sol-execbench' in extensions:
+            from deploy.lab_agent.sol_lab import add_lab_tests
+            add_lab_tests(draft, extensions['factory.sol-execbench'])
+        if explicit_tests is not None:
+            plan_problems = task_problems(draft, contract, digest)
+            if plan_problems:
+                raise ValueError('Invalid sealed benchmark test plan: ' + '; '.join(plan_problems))
+            covered_metrics = {metric for test in draft['tests'] for metric in test.get('measure', [])}
+            covered_checks = {test['check'] for test in draft['tests'] if test.get('check')}
+            covered_requests = {request for test in draft['tests'] for request in test.get('requests', [])}
+            if set(request_ids(contract)) - covered_requests:
+                raise ValueError('Sealed benchmark test plan omits contract workloads')
+            if set(metric_ids(contract)) - covered_metrics:
+                raise ValueError('Sealed benchmark test plan omits contract metrics')
+            if {check['id'] for check in contract['correctness']['checks']} - covered_checks:
+                raise ValueError('Sealed benchmark test plan omits contract correctness checks')
         from .extensions import task_hooks
         for hook, config in task_hooks('lab_draft', task):
             draft = hook(task, config, contract, draft)
@@ -708,7 +777,7 @@ class LabManager:
             raise ValueError('The successful build receipt does not name a retained OCI layout')
         profile = request.get('target')
         executable = oci.get('executable_path')
-        if not executable and (profile, request.get('build_target')) == ('spark-gb10', 'llama-server'):
+        if not executable and profile in {'spark-gb10', 'x86-64-cpu'} and request.get('build_target') == 'llama-server':
             executable = '/opt/llamacpp/llama-server'
         if (receipt.get('request_fingerprint') != attempt['fingerprint'] or receipt.get('target') != profile
                 or profile not in PROFILES or not DIGEST.fullmatch(image_id or '')
@@ -957,7 +1026,10 @@ class LabManager:
             if pinned and pinned != digest:
                 raise ValueError('The release was sealed under another contract digest than the lab task')
             if source_build := (document.get('engine') or {}).get('build_attempt_id'):
-                for arm in lab_task['arms'].values():
+                stock = paired_stock_arm(contract, lab_task, subjects)
+                for arm_id, arm in lab_task['arms'].items():
+                    if arm_id == stock:
+                        continue
                     subject = subjects[arm['subject']]
                     if subject['kind'] != 'container_image' or subject.get('build_attempt_id') != source_build:
                         raise ValueError('The lab arm must cite the successful build that produced the sealed engine')

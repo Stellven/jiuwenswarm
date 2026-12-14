@@ -1,0 +1,28 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+  commit: cae06799b961661097ed3e254a68d39ad52f9f58
+change:
+  touches:
+    - ggml/src/ggml-cuda/ggml-cuda.cu
+    - ggml/src/ggml-cuda/ssm-scan.cu
+    - ggml/src/ggml-cuda/ssm-scan.cuh
+configuration:
+  env:
+    LLAMA_MAMBA_BLOCK_FUSE: '1'
+  source: >-
+    Integrate the whole Mamba2 convolution, SiLU, scan and gated norm per METHOD.md.
+    Cover all 36 Mamba2 layers on Granite-4.0-H-Tiny. Derive the layer count,
+    shapes and state layout on other targets. The base and paths are reference seams.
+engagement_checks:
+  - 'INFO on eligible enabled dispatch: mamba_block_fuse: active'
+correctness_obligations:
+  - Preserve convolution and scan updates and gated normalization in stock arithmetic and state order.
+  - Preserve CUDA Graph capture and replay and require exact greedy token parity against same-quant stock.
+  - Fall back to stock without an activation marker when disabled or unsupported.
+rollback:
+  source: Set LLAMA_MAMBA_BLOCK_FUSE=0 and restart, or revert the candidate block integration.
+  image: Restore the pinned stock binary and environment.
+acceptance:
+  type: performance
+modifies_region: [C_mamba_block_fuse]

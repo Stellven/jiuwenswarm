@@ -1,0 +1,10 @@
+{
+  "format": "factory.pack-manifest/1",
+  "files": [
+    {
+      "name": "MiMo-MOPD-headroom-gate-up-mxfp4-100gb.gguf",
+      "bytes": 99237191072,
+      "sha256": "666a311257389af7e7c1e91f24aaa9dbc741fe4afd450dfd6b0873092838b574"
+    }
+  ]
+}

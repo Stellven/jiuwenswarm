@@ -67,8 +67,10 @@ def _contract_doc(package):
 def lab_profile(package):
     from .lab_manager import contract_view
     task = package['lab_task']
-    return (task.get('lab_profile') or task.get('constraints', {}).get('lab_profile')
-            or contract_view(_contract_doc(package))['target'])
+    if profile := task.get('lab_profile') or (task.get('constraints') or {}).get('lab_profile'):
+        return profile
+    target = contract_view(_contract_doc(package))['target']
+    return target.get('profile') if isinstance(target, dict) else target
 
 
 def accepted_by(thread):
@@ -190,10 +192,15 @@ class LabAgent:
         started = _time.monotonic()
         moved = pull(self.mailbox, request_id, blobs(release['document']), store, progress=progress)
         moved['seconds'] = round(_time.monotonic() - started, 3)
-        receipt = admit(release['document'], release['digest'], store, profile=self.profile or lab_profile(package),
+        from .targets import uses_native_x86
+        profile = self.profile or lab_profile(package)
+        engine = release['document'].get('engine') or {}
+        native = uses_native_x86(profile, engine)
+        receipt = admit(release['document'], release['digest'], store, profile=profile,
                         request_id=request_id, package_id=package['package_id'],
                         contract_sha256=package['contract']['sha256'], lab=self.identity,
-                        verify=verify or bool(package.get('compiled_q2_pack')), docker=docker)
+                        verify=verify or bool(package.get('compiled_q2_pack')), docker=docker,
+                        native_binary=os.environ.get('FACTORY_LAB_NATIVE_BINARY', '') if native else None)
         receipt['transfer'] = moved
         self.admissions[request_id] = receipt
         if self.state:
@@ -843,7 +850,10 @@ class CommandAdapter:
         if phase is None:
             _atomic_write(package_path, package)
             try:
-                fetched = agent.fetch(request_id, self.load_images, self.build_sources, self.build_cache)
+                from .targets import uses_native_x86
+                engine = ((package.get('release') or {}).get('document') or {}).get('engine')
+                native = uses_native_x86(agent.profile or lab_profile(package), engine)
+                fetched = agent.fetch(request_id, self.load_images and not native, self.build_sources, self.build_cache)
             except (ValueError, OSError) as exc:
                 if isinstance(exc, RemoteError) and exc.retryable:
                     raise

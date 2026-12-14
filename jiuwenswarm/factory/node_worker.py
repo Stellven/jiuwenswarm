@@ -103,6 +103,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     from .cc_roles import release_kit
     from .cc_selection import require_selected_runner
     from .final_binding import frozen_binding, require_binding_current
+    from .scheduler import extra_capsules
     from .scheduler_actions import require_running, selected_capsules
     from .store import Store
     from .taskgraph import plan_get
@@ -122,15 +123,19 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         for pin in selected.values():
             registration = store.read(task_id, pin['registration'])['values']
             require_selected_runner(store.home / 'ccstore', pin, registration)
+        extras = extra_capsules(store, pins) if pins and not scheduler else {}
+        bound.update({cc: pin['release'] for cc, pin in extras.items()})
         if node_id:
             from .final_binding import require_final
             final = require_final(store, task_id, node_id, purpose='actor profile')['final']
-    deterministic_only = bool(final and 'ccs' in final and not (final.get('verifier') or {}).get('review', True))
+    from .node_contract import node_review
+    deterministic_only = bool(final and 'ccs' in final and not node_review(final))
     control = ({'factory.evidence', 'factory.node_check', 'factory.node_verifier'}
                if deterministic_only else
                {'factory.evidence', 'factory.node_check', 'factory.capsule_check', 'factory.node_verifier'})
     host = Host(store_dir)
     releases = dict(bound)
+    extra_releases = {pin['release'] for pin in extras.values()}
     for root in roots:
         for path in sorted(set(root.glob('*/cc.yaml')) | set(root.glob('*/components/*/cc.yaml'))):
             # Read the identity first. Unrelated capsules need not be installed for this actor.
@@ -144,7 +149,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     for cc, release in releases.items():
         declaration, bundle = host.release(release)
         kit = release_kit(declaration, bundle, 'actor')
-        pin = selected.get(cc)
+        pin = extras.get(cc) or selected.get(cc)
         if pin and pin['release'] == release:
             kit['capabilities'] = [cap for cap in kit['capabilities'] if cap in pin['capabilities']]
         kits[release] = kit
@@ -216,6 +221,11 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                 require_running(store, task_id)
                 if node_id:
                     require_binding_current(store, task_id, node_id, pins)
+                    if release in extra_releases:
+                        from .node_check import _require_active_release
+                        from .taskgraph import dispatch_precondition
+                        dispatch_precondition(store, task_id, node_id)
+                        _require_active_release(release, capability)
             if final and release in bound.values():
                 # Native calls are also checked by their task API when they submit a job.
                 from .scheduler import check_ceiling

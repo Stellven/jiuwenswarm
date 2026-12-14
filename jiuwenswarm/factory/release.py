@@ -32,7 +32,7 @@ import sys
 import tarfile
 import time
 
-from .blobstore import BlobError, BlobStore, hash_file, safe_relative
+from .blobstore import BlobError, BlobStore, check_digest, hash_file, safe_relative
 
 SCHEMA = 'factory.release/1'
 ADMISSION = 'factory.admission/1'
@@ -148,6 +148,36 @@ def source_section(bundle_path, recipes=None):
 def recipe_digest(recipe):
     """Digest of a build recipe definition: the lab compares it with its own copy."""
     return hashlib.sha256(canonical(recipe).encode()).hexdigest()
+
+
+def pack_manifest_members(document):
+    """Read the ordered model files authorized by a sealed pack manifest."""
+    if not isinstance(document, dict) or (document.get('format') or document.get('schema')) != PACK_MANIFEST:
+        raise ValueError(f'Expected a {PACK_MANIFEST} document')
+    rows = document.get('files') or document.get('members')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('The pack manifest must list its model files')
+    members, names, sizes = [], set(), {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('Each pack manifest file must be an object')
+        name = safe_relative(row.get('name'))
+        if not name or name in names:
+            raise ValueError(f'Invalid or duplicate model file {name!r}')
+        digest = check_digest(row.get('sha256'))
+        size = row.get('bytes')
+        if size is None:
+            size = row.get('size')
+        if type(size) is not int or size < 0 or (row.get('size') is not None and row['size'] != size):
+            raise ValueError(f'Invalid byte size for model file {name!r}')
+        role = row.get('role') or 'shard'
+        if role not in ('shard', 'sidecar', 'tokenizer'):
+            raise ValueError(f'Unsupported role for model file {name!r}: {role!r}')
+        if sizes.setdefault(digest, size) != size:
+            raise ValueError(f'Conflicting byte sizes for model file digest {digest}')
+        names.add(name)
+        members.append(dict(name=name, size=size, sha256=digest, role=role))
+    return members
 
 
 def pack_section(files=None, manifest=None, root=None, trust_manifest=True, sidecars=(), parts=False, *,
@@ -510,12 +540,14 @@ def load_oci(view, tag=None):
 
 
 def admit(document, digest, store, *, profile=None, request_id=None, package_id=None, contract_sha256=None,
-          lab=None, verify=False, docker=None, recipes=None):
+          lab=None, verify=False, docker=None, recipes=None, native_binary=None):
     """Check a release against a verified blob cache; return a ``factory.admission/1`` receipt.
 
     Nothing is loaded or started here. ``verify`` rehashes every cached blob (default: trust the
     hash taken on receipt). ``docker`` is a callable like ``_docker_image`` used to resolve an
     engine named only by digest (default: the local Docker, when present).
+    For a native reference release, ``native_binary`` supplies the local path
+    whose bytes must match the sealed executable digest.
     """
     store = store if isinstance(store, BlobStore) else BlobStore(store)
     problems = []
@@ -558,6 +590,17 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
         from .targets import PROFILES
         wanted = PROFILES.get(profile) if profile else None
         requires = engine.get('requires') or {}
+        mode = requires.get('execution_mode')
+        if mode is not None and (mode != 'native_x86_64' or native_binary is None):
+            problems.append('engine/requires/execution_mode: this release needs a native x86-64 worker')
+        if 'native_cuda_series' in requires:
+            from .lab_compiled_abi import BLUEZONE_NATIVE_CUDA_SERIES
+            if (mode != 'native_x86_64' or profile != 'bluezone-sm89'
+                    or requires.get('profile') != profile
+                    or requires['native_cuda_series'] != BLUEZONE_NATIVE_CUDA_SERIES
+                    or requires.get('sm') != '89'
+                    or (engine.get('platform') or {}) != {'os': 'linux', 'architecture': 'amd64'}):
+                problems.append('engine/requires/native_cuda_series: expected a Bluezone SM89 native CUDA 13.2 release')
         if profile and requires.get('profile') and requires['profile'] != profile:
             problems.append(f'engine/requires/profile: {requires["profile"]} is not this lab ({profile})')
         if wanted:
@@ -565,8 +608,8 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
             if arch and arch != wanted['architecture']:
                 problems.append(f'engine/platform: {arch} cannot run on {profile} ({wanted["architecture"]})')
             for key in ('cuda', 'sm'):
-                if requires.get(key) and str(requires[key]) != wanted[key]:
-                    problems.append(f'engine/requires/{key}: {requires[key]} is not {profile} ({wanted[key]})')
+                if requires.get(key) and str(requires[key]) != wanted.get(key):
+                    problems.append(f'engine/requires/{key}: {requires[key]} is not {profile} ({wanted.get(key)})')
         image = dict(manifest_digest=(engine.get('manifest') or {}).get('digest'),
                      config_digest=(engine.get('config') or {}).get('digest'), platform=engine.get('platform'))
         if engine.get('layers'):
@@ -594,6 +637,18 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
                 else:
                     receipt['executable_sha256'] = found
             image['delivery'] = 'blobs'
+        elif native_binary is not None:
+            executable = (engine.get('executable') or {}).get('sha256')
+            try:
+                with open_payload(payload_path(native_binary)) as stream:
+                    actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            except (OSError, ValueError):
+                actual = None
+            if not executable or actual != executable:
+                problems.append('engine/executable: the local native binary must match the sealed SHA-256')
+            else:
+                receipt['executable_sha256'] = actual
+                image.update(delivery='native_binary', resolved=True)
         else:
             inspect = docker or _docker_image
             local = None
@@ -632,11 +687,17 @@ def admit(document, digest, store, *, profile=None, request_id=None, package_id=
     pack = document.get('pack')
     if pack:
         if pack.get('manifest') and store.has(pack['manifest']['sha256']):
-            listed = json.loads(store.path(pack['manifest']['sha256']).read_bytes())
-            rows = [(r['name'], r['bytes'], r['sha256']) for r in listed.get('files', [])]
-            shards = [(m['name'], m['size'], m['sha256']) for m in pack['members'] if m.get('role', 'shard') == 'shard']
-            if rows != shards:
-                problems.append('pack/manifest: the pack manifest lists other files than the release')
+            try:
+                listed = pack_manifest_members(json.loads(store.path(pack['manifest']['sha256']).read_text(encoding='utf-8')))
+                manifest_names = {row['name'] for row in listed}
+                members = [dict(name=row['name'], size=row['size'], sha256=row['sha256'], role=row.get('role', 'shard'))
+                           for row in pack['members'] if row.get('role', 'shard') == 'shard' or row['name'] in manifest_names]
+                # Historical pack_section called all manifest files shards and appended its sidecars separately.
+                legacy = [dict(row, role='shard') for row in listed]
+                if members not in (listed, legacy):
+                    problems.append('pack/manifest: the pack manifest lists other files than the release')
+            except (OSError, ValueError) as exc:
+                problems.append(f'pack/manifest: {exc}')
         receipt['pack'] = pack_identity(pack)
         if not problems:
             try:

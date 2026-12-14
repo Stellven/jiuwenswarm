@@ -1,0 +1,8 @@
+id: compute.mamba_moe_fusion_methods
+version: 1.0.0
+description: Diagnose Granite fused Mamba and MoE CUDA paths
+declaration: cc.yaml
+entrypoint: run.py
+capabilities:
+- locate_hooks
+- verify_op_delta

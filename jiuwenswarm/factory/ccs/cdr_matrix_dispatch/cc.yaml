@@ -1,0 +1,76 @@
+cc: '2'
+id: scheduler.dispatch_cdr_matrix
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  prepare_dispatch:
+    does: Export a sealed wave bundle (wave-handoff.json + comparison-plan.json) for
+      Lab Manager and RSI.
+    takes:
+      output_dir:
+        kind: text
+      campaign_id:
+        kind: text
+      target_profile:
+        kind: text
+      slots:
+        kind: json
+      selected_choices:
+        kind: json
+      dimension_shape:
+        kind: json
+        optional: true
+      parent_winner:
+        kind: json
+        optional: true
+      model_packs:
+        kind: json
+        optional: true
+    gives:
+      bundle_dir:
+        kind: text
+      delivery_count:
+        kind: json
+      files:
+        kind: json
+    needs:
+    - python
+    changes:
+    - workspace.write
+    - process.exec
+  verify:
+    does: Verify sealed wave-handoff.json and comparison-plan.json integrity on disk.
+    takes:
+      bundle_dir:
+        kind: text
+      expected_count:
+        kind: json
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+    needs:
+    - python
+    changes:
+    - workspace.read
+    - process.exec

@@ -43,9 +43,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from weakref import WeakValueDictionary
 
 from jiuwenswarm.factory import release as release_mod
-from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir, pull as pull_blobs
+from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
 from jiuwenswarm.factory.lab_agent import LabAgent, lab_profile
 from jiuwenswarm.factory.lab_baseline_reuse import BaselineReuseRegistry, compute_metric_comparison
@@ -990,6 +991,7 @@ class NSparkLabManager:
         self.factory_token_file = Path(self.config["factory_token_file"]).expanduser()
         self._lock = threading.RLock()
         self._retry_lock = threading.Lock()
+        self._v2_assembly_locks = WeakValueDictionary()
         self._rr_index = 0
         self._changed = threading.Condition(self._lock)
         self._stop = threading.Event()
@@ -1692,7 +1694,7 @@ class NSparkLabManager:
             result["completed_experiments"] = completed_runs[:50]
         return result
 
-    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict) -> tuple[Path, str]:
+    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict, sol_execbench=None) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
         stream_enabled = bool(lab_loop_ext.get("stream", False))
@@ -1757,6 +1759,9 @@ class NSparkLabManager:
             "execution": {"by": "lab_agent"},
             "extensions": {"factory.lab-loop": lab_loop_ext},
         }
+        if sol_execbench is not None:
+            from deploy.lab_agent.sol_lab import add_contract_tests
+            add_contract_tests(contract_doc, sol_execbench)
         cpath = self.contracts_dir / f"{contract_id}.json"
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
@@ -1783,6 +1788,9 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
+        if "sol_execbench" in payload:
+            from deploy.lab_agent.sol_lab import normalize_submission
+            payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
         diagnostic_tests = self._normalize_diagnostic_tests(payload)
         default_purpose = "diagnostic_profiling" if diagnostic_tests else "fast_screening"
         purpose = payload.get("purpose", default_purpose)
@@ -1876,7 +1884,7 @@ class NSparkLabManager:
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
-        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext)
+        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
         try:
             task = store.get_task(task_id)
         except NotFound:
@@ -1931,6 +1939,9 @@ class NSparkLabManager:
             lab_task_id=f"{task_id}-lab",
             purpose=f"{purpose}: {proposal_id}",
         )
+        if payload.get("sol_execbench") is not None:
+            from deploy.lab_agent.sol_lab import add_lab_tests
+            add_lab_tests(draft["lab_task"], payload["sol_execbench"])
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
         composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))
@@ -2042,6 +2053,61 @@ class NSparkLabManager:
                     self._update_run(run_id, state="failed", summary=str(exc))
             self._stop.wait(1)
 
+    def _collect_forwarded_reports(self):
+        """Collect authenticated native deliveries sharing the Factory Store.
+
+        Historical custody alone never grants notification authority. The normal
+        LabManager verifies the sealed package and immutable send receipt.
+        """
+        with self._lock:
+            records = [dict(row) for row in self.req_custody.values()
+                       if row.get("_forwarded_notification_authorized") is True and row.get("published")
+                       and not row.get("forwarded_collection_complete")]
+        for row in records:
+            rid, task_id, target_id = row["request_id"], row.get("task_id"), row["target_id"]
+            try:
+                with Store(self.factory_home) as store:
+                    store.get_task(task_id)
+                    registration = self.discord_outbox.register(
+                        task_id, rid, authorized=True, target_id=target_id, factory_run_id=row.get("run_id"))
+                    with self._lock:
+                        self.req_custody[rid]["forwarded_notification"] = registration
+                        if registration.get("status") not in ("pending", "sent", "already_sent", "disabled"):
+                            self.req_custody[rid].update(
+                                forwarded_collection_complete=False,
+                                forwarded_collection_error=registration.get("reason") or registration.get("error")
+                                or "notification_registration_incomplete")
+                            self._save_state()
+                            continue
+                        self._save_state()
+                    collected = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox").report(
+                        task_id, rid, expected_node_id=row.get("node_id"))
+                if collected["state"] == "reported":
+                    self.index.index_request(task_id, rid)
+                    self.discord_outbox.wake()
+                elif collected["state"] in TERMINAL:
+                    self.discord_outbox.cancel(task_id, rid)
+                else:
+                    continue
+                with self._lock:
+                    self.req_custody[rid].update(
+                        forwarded_collection_complete=True,
+                        forwarded_report_state=collected["state"])
+                    self.req_custody[rid].pop("forwarded_collection_error", None)
+                    self._save_state()
+            except NotFound:
+                # The Actor may still be committing its receipt after HTTP publication.
+                continue
+            except Exception as exc:
+                with self._lock:
+                    self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
+                    self._save_state()
+
+    def _work_forwarded_reports(self):
+        while not self._stop.is_set():
+            self._collect_forwarded_reports()
+            self._stop.wait(1.0)
+
     def start(self):
         for record in list(self.runs.values()):
             if record.get("request_id") and record.get("_notification_authorized"):
@@ -2058,6 +2124,7 @@ class NSparkLabManager:
             pass
         for publish in (True, False):
             threading.Thread(target=self._work_experiments, args=(publish,), daemon=True).start()
+        threading.Thread(target=self._work_forwarded_reports, daemon=True).start()
 
     def close(self):
         self._stop.set()
@@ -2292,14 +2359,22 @@ class NSparkLabManager:
         # Select target before creating a new custody record so invalid profile/unready targets
         # fail cleanly without leaving an orphan delivery ledger entry.
         existing_rec = self.deliveries.get(req_id)
+        reqs = {"profile": parsed["lab_profile"], "recipes": [], "models": []}
         if existing_rec is not None and existing_rec.get("target_id"):
             target_id = existing_rec["target_id"]
+        elif target_id := payload.get("target_id"):
+            if not isinstance(target_id, str):
+                raise ValueError("target_id must be a string")
+            ok, code, issues, status, details = self._check_target_eligibility(target_id, reqs)
+            if not ok:
+                raise TargetConfigError("; ".join(issues), code=code, target_id=target_id,
+                                        issues=issues, details=details, http_status=status)
         else:
-            target_id = payload.get("target_id") or self._select_target(
+            target_id = self._select_target(
                 profile=parsed["lab_profile"],
                 affinity=(parsed.get("extensions") or {}).get("target_affinity") or payload.get("target_affinity"),
                 team_id=(parsed.get("extensions") or {}).get("team_id") or payload.get("team_id"),
-                reqs={"profile": parsed["lab_profile"], "recipes": [], "models": []},
+                reqs=reqs,
                 check_readiness=True,
             )
 
@@ -2314,9 +2389,12 @@ class NSparkLabManager:
         # Open the v2 package on the bound target mailbox NOW so POST/PUT /v1/requests/<id>/blobs
         # resolves immediately (200) and authorizes archive, builder_receipt, pack_manifest, and shards.
         mb = self._mailbox(bound_target, "factory")
-        mb.open_request(request_id, package)
-        self._bind_request_custody(request_id, bound_target, package, published=False)
+        custody = self._bind_request_custody(request_id, bound_target, package, published=False)
+        if custody["target_id"] != bound_target:
+            bound_target = custody["target_id"]
+            mb = self._mailbox(bound_target, "factory")
         self.deliveries.set_target_binding(request_id, bound_target)
+        mb.open_request(request_id, package)
 
         if not payload.get("auto_prepare"):
             return {
@@ -2364,7 +2442,12 @@ class NSparkLabManager:
         """Verify uploaded v2 blobs, build a real loadable OCI image + factory.release/1,
         bind it to an Agent execution request, upload OCI blobs, and verify release.admit().
         """
-        payload = dict(payload or {})
+        with self._lock:
+            assembly_lock = self._v2_assembly_locks.setdefault(request_id, threading.Lock())
+        with assembly_lock:
+            return self._assemble_v2_delivery(request_id, dict(payload or {}))
+
+    def _assemble_v2_delivery(self, request_id: str, payload: dict) -> dict:
         rec = self.deliveries.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
@@ -2389,29 +2472,15 @@ class NSparkLabManager:
             local_override=payload.get("builder_receipt_path"),
         )
         model_spec = rec["model"]
-        pack_manifest_path: Path | None = None
-        if payload.get("pack_manifest_path") is not None:
+        try:
             pack_manifest_path = self._ensure_v2_blob_local(
                 mb, request_id,
                 {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
                 mgr_blobs,
                 local_override=payload.get("pack_manifest_path"),
             )
-        else:
-            # Pull uploaded pack-manifest.json from target mailbox if Factory already uploaded it.
-            try:
-                pack_manifest_path = self._ensure_v2_blob_local(
-                    mb, request_id,
-                    {"sha256": model_spec["pack_manifest_sha256"], "size": model_spec["pack_manifest_size"], "name": "pack-manifest.json"},
-                    mgr_blobs,
-                    local_override=None,
-                )
-            except StageError:
-                pack_manifest_path = None
-
-        probe = self.probe_target(target_id)
-        caps = probe.get("capabilities") or {}
-        oci_hook_state: dict[str, Any] = {}
+        except StageError as exc:
+            raise StageError("model_readiness", "missing_pack_manifest", str(exc), details=exc.details) from exc
 
         def _bind_and_upload_oci(
             *,
@@ -2468,13 +2537,6 @@ class NSparkLabManager:
                     "Assembled OCI image failed release admission: " + "; ".join(admission.get("problems") or []),
                     details={"admission": admission},
                 )
-            oci_hook_state.update({
-                "agent_request_id": agent_req_id,
-                "release_doc": release_doc,
-                "release_digest": release_digest,
-                "exec_package": exec_package,
-                "oci_sources": oci_sources,
-            })
             return {
                 "agent_request_id": agent_req_id,
                 "admission_decision": admission["decision"],
@@ -2491,78 +2553,16 @@ class NSparkLabManager:
             oci_output_dir=self.factory_home / "oci-images" / request_id,
             on_release_built=_bind_and_upload_oci,
         )
-        model_pack = assembled.get("model_pack") or {
-            "model_id": model_spec["pack_manifest_sha256"][:16],
-            "pack_manifest_sha256": model_spec["pack_manifest_sha256"],
-            "pack_manifest_size": model_spec.get("pack_manifest_size"),
-            "members": [],
-            "total_bytes": 0,
-            "delivery_mode": "staged",
-            "_local_paths": {},
-        }
-        agent_req_id = assembled.get("agent_request_id") or (self.deliveries.get(request_id) or {}).get("agent_request_id")
-
-        # Stage 4: Check Agent's pre-staged store first; on miss, verify/transfer only missing pack shards.
-        if model_pack.get("members") and agent_req_id:
-            missing_shards = mb.blobs_missing(agent_req_id, model_pack["members"])
-            if not missing_shards:
-                model_pack = dict(model_pack, delivery_mode="transfer_blobs")
-                readiness_result = self.deliveries.ensure_model_readiness(
-                    request_id,
-                    model_pack=model_pack,
-                    target_capabilities=caps,
-                    transfer_fn=lambda rid, members, paths: {
-                        "target_id": target_id,
-                        "request_id": agent_req_id,
-                        "total_members": len(members),
-                        "missing_count": 0,
-                        "reused_count": len(members),
-                        "bytes_transferred": 0,
-                        "already_verified_in_blobstore": True,
-                    },
-                )
-            else:
-                readiness_result = self.deliveries.ensure_model_readiness(
-                    request_id,
-                    model_pack=model_pack,
-                    target_capabilities=caps,
-                    transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(target_id, agent_req_id, members, paths),
-                )
-        else:
-            readiness_result = self.deliveries.ensure_model_readiness(
-                request_id,
-                model_pack=model_pack,
-                target_capabilities=caps,
-                transfer_fn=lambda rid, members, paths: self.transfer_model_pack_blobs(
-                    target_id, agent_req_id or rid, members, paths
-                ),
+        rec_now = self.deliveries.get(request_id)
+        agent_req_id = rec_now["agent_request_id"]
+        if rec_now["stages"]["runtime_evaluation"]["status"] == "pending":
+            release_blobs = self._v2_execution_blobs(rec_now, mb.package(agent_req_id))
+            readiness_result = self._prepare_v2_model(
+                request_id, target_id, agent_req_id, mb, release_blobs, assembled["model_pack"],
+                pack_manifest_path, payload.get("local_shard_paths"),
             )
-
-        # If all release blobs (OCI + pack) are now on the target, run full release.admit() (engine + pack + launch).
-        if oci_hook_state.get("release_doc") and agent_req_id:
-            r_doc = oci_hook_state["release_doc"]
-            r_dig = oci_hook_state["release_digest"]
-            e_pkg = oci_hook_state["exec_package"]
-            all_rel = release_mod.blobs(r_doc)
-            if not mb.blobs_missing(agent_req_id, all_rel):
-                verify_store = BlobStore(self.factory_home / "lab-blobs")
-                pull_blobs(mb, agent_req_id, all_rel, verify_store)
-                full_adm = release_mod.admit(
-                    r_doc,
-                    r_dig,
-                    verify_store,
-                    profile=rec["target_profile"],
-                    request_id=agent_req_id,
-                    package_id=e_pkg["package_id"],
-                    contract_sha256=rec["contract"]["sha256"],
-                )
-                if full_adm.get("decision") != "admitted":
-                    raise StageError(
-                        "image_assembly",
-                        "full_release_admission_rejected",
-                        "Assembled release (engine+pack) failed admission: " + "; ".join(full_adm.get("problems") or []),
-                        details={"admission": full_adm},
-                    )
+        else:
+            readiness_result = rec_now["stages"]["model_readiness"]["details"]
 
         dispatch_info = None
         if payload.get("publish"):
@@ -2584,6 +2584,57 @@ class NSparkLabManager:
             "delivery": rec_now,
         }
 
+    @staticmethod
+    def _v2_execution_blobs(record: dict, exec_package: dict) -> list[dict]:
+        """Bind the target package to the assembled release and exact manifest in custody."""
+        stored = record.get("release") or {}
+        release = exec_package.get("release") or {}
+        document = stored.get("document")
+        digest = stored.get("digest")
+        if (not isinstance(document, dict) or digest != record["assembly_receipt"]["release_digest"]
+                or release.get("digest") != digest or release.get("document") != document
+                or release_mod.digest_of(document) != digest):
+            raise StageError("image_assembly", "assembly_release_mismatch", "Target package differs from the assembled release")
+        pack = document.get("pack") or {}
+        manifest = pack.get("manifest") or {}
+        model = record["model"]
+        if (manifest.get("sha256") != model["pack_manifest_sha256"]
+                or manifest.get("size") != model["pack_manifest_size"] or not pack.get("members")):
+            raise StageError("model_readiness", "assembly_pack_mismatch", "Assembled release lacks the exact pinned model pack")
+        return release_mod.blobs(document)
+
+    def _prepare_v2_model(
+        self, request_id, target_id, agent_req_id, mb, release_blobs, model_pack, manifest_path, local_shard_paths,
+    ) -> dict:
+        model_blobs = [row for row in release_blobs if row["role"] in {"pack", "pack-manifest"}]
+        missing = {row["sha256"] for row in mb.blobs_missing(agent_req_id, model_blobs)}
+        manifest_sha = model_pack["pack_manifest_sha256"]
+        if not missing:
+            return self.deliveries.record_cached_model_readiness(
+                request_id, pack_manifest_sha256=manifest_sha, shard_count=len(model_pack["members"]),
+            )
+
+        paths = {**(model_pack.get("_local_paths") or {}), **(local_shard_paths or {}), manifest_sha: str(manifest_path)}
+        disk_free = (self.probe_target(target_id).get("capabilities") or {}).get("disk_free_bytes")
+
+        def transfer_missing(_rid, members, local_paths):
+            manifest = next(row for row in model_blobs if row["role"] == "pack-manifest")
+            manifest_bytes = mb.blob_upload(agent_req_id, manifest, manifest_path) if manifest_sha in missing else 0
+            result = self.transfer_model_pack_blobs(target_id, agent_req_id, members, local_paths)
+            if remaining := mb.blobs_missing(agent_req_id, model_blobs):
+                raise StageError("model_readiness", "target_release_blobs_missing", "Target is missing model blobs",
+                                 details={"missing": remaining})
+            return {**result, "transferred_bytes": result["transferred_bytes"] + manifest_bytes}
+
+        # Space checks apply to the missing bytes. Cache hits need no additional pack space.
+        missing_bytes = sum(row["size"] for row in model_blobs if row["sha256"] in missing)
+        return self.deliveries.ensure_model_readiness(
+            request_id,
+            model_pack=dict(model_pack, total_bytes=missing_bytes, _local_paths=paths),
+            target_capabilities={"disk_free_bytes": disk_free},
+            transfer_fn=transfer_missing,
+        )
+
     def dispatch_v2_delivery(self, request_id: str) -> dict:
         """Publish the assembled v2 execution package to the bound Lab Agent mailbox."""
         rec = self.deliveries.get(request_id)
@@ -2600,27 +2651,45 @@ class NSparkLabManager:
             )
         mb = self._mailbox(target_id, "factory")
         thread = mb.thread(agent_req_id)
-        if not request_published(thread):
+        published = request_published(thread)
+        if not published:
+            if rec["stages"]["image_assembly"]["status"] != "completed":
+                raise StageError("runtime_evaluation", "assembly_required_before_dispatch",
+                                 f"Request {request_id} must complete OCI assembly before dispatching to Lab Agent")
+            if not asm.get("runtime_base"):
+                raise StageError("runtime_evaluation", "runtime_base_required_before_dispatch",
+                                 f"Request {request_id} was assembled without a verified runtime base")
+            if rec["stages"]["model_readiness"]["status"] != "completed":
+                raise StageError("model_readiness", "model_readiness_required_before_dispatch",
+                                 f"Request {request_id} must verify its model pack before dispatching to Lab Agent")
             exec_pkg = mb.package(agent_req_id)
-            mb.post(
-                agent_req_id,
-                "factory",
-                "request",
-                {
-                    "package_id": exec_pkg["package_id"],
-                    "v2_request_id": request_id,
-                    "v2_package_id": rec["package_id"],
-                    "engine_id": rec["engine_id"],
-                    "release_digest": asm["release_digest"],
-                    "lab_profile": rec["target_profile"],
-                },
-            )
+            release_blobs = self._v2_execution_blobs(rec, exec_pkg)
+            if missing := mb.blobs_missing(agent_req_id, release_blobs):
+                raise StageError("model_readiness", "target_release_blobs_missing", "Target is missing release blobs",
+                                 details={"missing": missing})
+            message = {
+                "package_id": exec_pkg["package_id"],
+                "v2_request_id": request_id,
+                "v2_package_id": rec["package_id"],
+                "engine_id": rec["engine_id"],
+                "release_digest": asm["release_digest"],
+                "lab_profile": rec["target_profile"],
+            }
+            try:
+                mb.post(agent_req_id, "factory", "request", message)
+            except MailboxError:
+                # Another send may have won the race, or the response may have been lost.
+                posted = mb.latest(agent_req_id, "request")
+                if not posted or posted.get("body") != message:
+                    raise
         with self._lock:
-            if agent_req_id in self.req_custody:
-                self.req_custody[agent_req_id]["published"] = True
-                self.req_custody[agent_req_id]["updated_at"] = utc_now()
+            custody = self.req_custody.get(agent_req_id)
+            if custody is not None and not custody.get("published"):
+                custody["published"] = True
+                custody["updated_at"] = utc_now()
                 self._save_state()
-        self.deliveries.record_runtime_dispatch(request_id, target_id=target_id, mailbox_request_id=agent_req_id)
+        if not published or rec["stages"]["runtime_evaluation"]["status"] == "pending":
+            self.deliveries.record_runtime_dispatch(request_id, target_id=target_id, mailbox_request_id=agent_req_id)
         return {
             "request_id": request_id,
             "agent_request_id": agent_req_id,
@@ -3202,6 +3271,11 @@ def make_handler(manager: NSparkLabManager):
                     else:
                         tid = manager._select_target_for_package(pkg, check_readiness=True)
                 manager._bind_request_custody(request_id, tid, pkg, published=False)
+                # The package PUT has passed Factory authentication. Persist authority
+                # before forwarding so a restart cannot lose notification intent.
+                with manager._lock:
+                    manager.req_custody[request_id]["_forwarded_notification_authorized"] = True
+                    manager._save_state()
                 self._proxy_stream(tid, "factory", method, path_and_query, preloaded_body=raw)
                 return
 

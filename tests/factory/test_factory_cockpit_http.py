@@ -796,7 +796,10 @@ def test_multi_delivery_ie_per_hour_and_extension_slots_and_security(tmp_path):
         assert client.get('/api/factory/cockpit/rsi/run-evidence/..%2Fsecret').status_code in {400, 404}
 
 
-def test_web_channel_app_mounts_cockpit_routes():
+def test_web_channel_app_mounts_cockpit_routes(monkeypatch):
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
+    monkeypatch.setattr(production_studio, "settings", lambda: None)
     from jiuwenswarm.gateway.channel_manager.web import web_channel_app
 
     class _DummyChannel:

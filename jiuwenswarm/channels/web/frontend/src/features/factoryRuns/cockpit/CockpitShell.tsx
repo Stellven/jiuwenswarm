@@ -19,14 +19,14 @@ import {
   type LiveBenchmarkPoint,
 } from './cockpitApi';
 import {
-  DIMENSION_META,
-  DIMENSION_ORDER,
   E2E_STEPS,
+  ROOFLINE_STRATUM_META,
   buildCockpitArtifact,
   capabilityBadgeMeta,
   deriveCompletedStep,
   describeStepDetail,
   findMatchingLineage,
+  resolveActiveHardwareProfile,
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
@@ -43,7 +43,19 @@ interface CockpitShellProps {
   renderFactoryStage?: (stage: 'intent' | 'planner' | 'scheduler') => ReactNode;
 }
 
-const VALID_BENCH_SUBS = new Set(['all', 'decode', 'ttft', 'mem', 'quality', 'p99', 'repo_factory']);
+const VALID_BENCH_SUBS = new Set([
+  'all',
+  'iq2_xs',
+  'mxfp4',
+  'smoke',
+  'other',
+  'decode',
+  'ttft',
+  'mem',
+  'quality',
+  'p99',
+  'repo_factory',
+]);
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
@@ -273,8 +285,22 @@ export function CockpitShell({
     [selectedLineage, selectedPoint, snapshot],
   );
 
-  const latestComposite = snapshot?.live_benchmark.latest_scorecard.composite_pct ?? null;
-  const latestHeadroom = snapshot?.live_benchmark.latest_scorecard.headroom_pct ?? null;
+  const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
+  const resolvedHw = useMemo(() => resolveActiveHardwareProfile(snapshot), [snapshot]);
+  const peakSm89Decode = useMemo(() => {
+    const waves = snapshot?.cdr_waves?.waves ?? [];
+    const sm89 = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
+    return sm89.reduce<number | null>((best, w) => {
+      if (w.best_decode_tok_s === null) return best;
+      return best === null || w.best_decode_tok_s > best ? w.best_decode_tok_s : best;
+    }, null);
+  }, [snapshot?.cdr_waves?.waves]);
+  const benchmarkNavBadge =
+    resolvedHw.profile.id === 'bluezone-sm89' && peakSm89Decode !== null
+      ? `${peakSm89Decode.toFixed(1)} tok/s`
+      : latestDecodeDim?.measured
+        ? latestDecodeDim.raw_display
+        : 'Pending';
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
 
   const allLive =
@@ -299,7 +325,7 @@ export function CockpitShell({
       id: 'benchmark',
       label: 'Live Benchmarking',
       activeCls: 'active-benchmark',
-      badge: latestComposite !== null ? `${latestComposite.toFixed(1)}%` : 'Pending',
+      badge: benchmarkNavBadge,
     },
     { id: 'factory', label: 'Software Factory', activeCls: 'active-factory' },
     { id: 'lab', label: 'Lab', activeCls: 'active-lab' },
@@ -511,7 +537,7 @@ export function CockpitShell({
         {tab === 'benchmark' && (
           <>
             <div className="ck-sub-tabs">
-              <span className="ck-sub-label">Benchmark Dimension:</span>
+              <span className="ck-sub-label">Grouping Stratum:</span>
               <button
                 type="button"
                 className={`ck-sub-btn ${benchSub === 'all' ? 'on-bench' : ''}`}
@@ -519,25 +545,24 @@ export function CockpitShell({
                   setBenchSub('all');
                   navigate('benchmark', 'all');
                 }}
+                data-testid="bench-sub-all"
               >
-                All-Product Composite ({latestComposite !== null ? `${latestComposite.toFixed(1)}%` : 'Pending'})
+                All Strata
               </button>
-              {DIMENSION_ORDER.map((dimKey) => {
-                const dim = snapshot?.live_benchmark.latest_scorecard.dimensions[dimKey];
-                return (
-                  <button
-                    key={dimKey}
-                    type="button"
-                    className={`ck-sub-btn ${benchSub === dimKey ? 'on-bench' : ''}`}
-                    onClick={() => {
-                      setBenchSub(dimKey);
-                      navigate('benchmark', dimKey);
-                    }}
-                  >
-                    {DIMENSION_META[dimKey].shortLabel} ({dim?.measured && dim.pct !== null ? `${dim.pct}%` : 'N/A'})
-                  </button>
-                );
-              })}
+              {(['iq2_xs', 'mxfp4', 'smoke'] as const).map((stratumKey) => (
+                <button
+                  key={stratumKey}
+                  type="button"
+                  className={`ck-sub-btn ${benchSub === stratumKey ? 'on-bench' : ''}`}
+                  onClick={() => {
+                    setBenchSub(stratumKey);
+                    navigate('benchmark', stratumKey);
+                  }}
+                  data-testid={`bench-sub-${stratumKey}`}
+                >
+                  {ROOFLINE_STRATUM_META[stratumKey].label}
+                </button>
+              ))}
               <button
                 type="button"
                 className={`ck-sub-btn ${benchSub === 'repo_factory' ? 'on-l2' : ''}`}
@@ -547,11 +572,11 @@ export function CockpitShell({
                 }}
                 data-testid="bench-sub-repo_factory"
               >
-                Repo Factory ({repoBench.latest ? `${repoBench.latest.pct.toFixed(0)}%` : 'N/A'})
+                Track B x86 ({repoBench.latest ? `${repoBench.latest.decodeTokS.toFixed(1)} tok/s` : 'N/A'})
               </button>
             </div>
             <span className="ck-sub-meta ck-mono" style={{ color: '#b45309' }}>
-              Roofline: 100% Max · Headroom: {latestHeadroom !== null ? `${latestHeadroom.toFixed(1)}%` : 'Awaiting Lab'}
+              Log-Log Roofline · Throughput (／￣￣￣) &amp; TTFT Bound (＼＿＿＿) · Pareto + 4 Gates
             </span>
           </>
         )}
@@ -857,6 +882,10 @@ export function CockpitShell({
                     }}
                     onOpenArtifact={handleOpenArtifact}
                     onOpenTrackB={() => navigate('track_b')}
+                    onOpenWaveIntake={() => {
+                      setFactorySub('intent');
+                      navigate('factory', 'intent');
+                    }}
                   />
                 )}
 

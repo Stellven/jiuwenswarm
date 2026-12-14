@@ -1,4 +1,5 @@
 """Source bundles: the factory ships a diff, the lab assembles and builds the exact tree."""
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -8,11 +9,41 @@ import tarfile
 import pytest
 
 from jiuwenswarm.factory import lab_build
+from jiuwenswarm.factory import lab_payload
 from jiuwenswarm.factory.lab_agent import CommandAdapter, LabAgent, serve
 from jiuwenswarm.factory.lab_build import BuildError, assemble, make_bundle, read_bundle
 from jiuwenswarm.factory.lab_manager import LabManager, report_problems
 
 from test_lab_manager import lab_task
+
+
+def test_oci_export_with_classic_docker_store(tmp_path, monkeypatch):
+    calls = []
+    layer = "blobs/sha256/" + "a" * 64
+
+    def docker(args, _timeout=None, *, timeout=None):
+        calls.append(args)
+        if "--output" in args and args[1:3] == ["buildx", "build"]:
+            return subprocess.CompletedProcess(args, 1, "", "OCI exporter is not supported for the docker driver")
+        if args[1:3] == ["image", "save"]:
+            archive = args[args.index("--output") + 1]
+            with tarfile.open(archive, "w") as stream:
+                for name in ("oci-layout", "index.json", layer, "manifest.json"):
+                    member = tarfile.TarInfo(name)
+                    member.size = 2
+                    stream.addfile(member, BytesIO(b"{}"))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(lab_payload, "_docker", docker)
+    layout = tmp_path / "layout"
+    lab_build.build_oci_layout(tmp_path, layout, "linux/arm64", reproducible=True)
+    assert "--load" in calls[1]
+    assert calls[1][calls[1].index("--build-arg") + 1] == "SOURCE_DATE_EPOCH=0"
+    assert calls[-1] == ["docker", "image", "rm", calls[2][-1]]
+    assert (layout / layer).read_bytes() == b"{}"
+    assert (layout / "index.json").is_file()
+    assert not (layout / "manifest.json").exists()
+
 
 RECIPES = {'hello': dict(does='test program', machine=None, targets=['hello'], executable='hello', flags=['-DCMAKE_BUILD_TYPE=Release'],
                          env={}, library_roots=[], runtime=None)}

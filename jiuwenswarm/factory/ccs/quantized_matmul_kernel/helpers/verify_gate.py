@@ -71,8 +71,9 @@ def log_guards(source, gate, positions):
         if code[read.start():read.start() + len(read[1])] == read[1]:
             events.append((read.end(), "read", read[1]))
     for alias in aliases:
-        absent = rf"(?:!\s*{alias}\b|{alias}\s*==\s*nullptr|nullptr\s*==\s*{alias})"
-        present = rf"(?:{alias}\b|{alias}\s*!=\s*nullptr|nullptr\s*!=\s*{alias})"
+        null = r"(?:nullptr|NULL)"
+        absent = rf"(?:!\s*{alias}\b|{alias}\s*==\s*{null}|{null}\s*==\s*{alias})"
+        present = rf"(?:{alias}\b|{alias}\s*!=\s*{null}|{null}\s*!=\s*{alias})"
         for match in re.finditer(rf"\bif\s*\(\s*{absent}\s*\)\s*", code):
             tail = code[match.end():]
             early = re.match(r"(?:return\b[^;]*;|\{\s*return\b[^;]*;\s*\})", tail)

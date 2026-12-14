@@ -1234,6 +1234,9 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
             constraints['allowed_effects'] = list(ec['allowed_effects'])
         if 'budget' in ec:
             constraints['budget'] = dict(ec['budget'])
+        for key in ('dimension_shape', 'parent_winner'):
+            if key in ec:
+                constraints[key] = ec[key]
         if constraints:
             norm['constraints'] = constraints
         if ec.get('notes'):

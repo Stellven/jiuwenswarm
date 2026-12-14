@@ -537,3 +537,24 @@ Step 2 connections and owner decisions are in
 [the package README](../../jiuwenswarm/factory/lab_control/README.md#step-2-connection-and-outstanding-decisions).
 Saurav's backend/host recovery choice and Muk's source/shard handoff and final
 interface agreement remain PENDING_SOURCE; no production thresholds are assumed.
+
+## December 9 native x86-64 Lab execution
+
+B05 → LAB-IF-003 → AC-007 → V07. Verified the branch change on base
+`37f991076` under x86_64 Linux and Python 3.12.16. The fixture seals a
+`factory.lab-package/2` archive, assembles and admits the AMD64 release, and
+returns the paired report through Lab Agent validation. Local mock executables
+exercise the launched process, logs, peak RSS, three cached prefix pairs,
+digest mismatch before launch, and teardown after success and HTTP failure.
+
+```bash
+/home/tcpuser01/jiuwenswarm-m2/.venv/bin/pytest --no-cov \
+  tests/unit_tests/lab_agent/test_x86_local_lab_adapter.py \
+  tests/unit_tests/lab_agent/test_warmed_promotion_206.py \
+  tests/unit_tests/lab_agent/test_activation_parity_prefix_141.py \
+  tests/factory/test_e2e_single_pass_reliability.py
+```
+
+Expected all selected tests to pass. Observed 43 passed, zero skipped. The
+fixture uses mock inference responses. Production model performance and
+production service integration were outside this verification.

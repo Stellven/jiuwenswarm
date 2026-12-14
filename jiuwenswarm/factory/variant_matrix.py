@@ -1,0 +1,995 @@
+"""Host-side composition and bounded experiments for sealed engine slot patches."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from functools import lru_cache
+import hashlib
+from itertools import product
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+from tempfile import NamedTemporaryFile
+
+from . import perf_predictor, tactics_ledger as ledger
+from .redact import sanitize
+
+
+@dataclass(frozen=True)
+class SlotOption:
+    """A choice carrying a sealed git format-patch, runtime flags, or both.
+
+    Runtime arguments are keyed by switch so contradictory settings can be rejected.
+    prediction_inputs supplies optional predict_candidate keyword arguments, including pack.
+    """
+
+    name: str
+    patch: bytes = b''
+    patch_sha256: str | None = None
+    env_flags: Mapping[str, str] = field(default_factory=dict)
+    launch_flags: Mapping[str, str | None] = field(default_factory=dict)
+    prediction_inputs: Mapping = field(default_factory=dict)
+    tactic_ids: tuple[str, ...] = ()
+    cdr_traits: tuple[str, ...] = ()
+    requires_traits: tuple[str, ...] = ()
+    conflicts_with_traits: tuple[str, ...] = ()
+    gate_policy: str = 'bit_exact'
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name or not isinstance(self.patch, bytes):
+            raise ValueError('Slot options require a name and immutable patch bytes')
+        if self.name == 'stock' and self.patch:
+            raise ValueError('Stock cannot change the source tree')
+        if self.gate_policy not in ('bit_exact', 'quality_non_inferiority'):
+            raise ValueError(f'Invalid gate_policy for {self.name}')
+        for field_name in ('cdr_traits', 'requires_traits', 'conflicts_with_traits'):
+            traits = getattr(self, field_name)
+            if not isinstance(traits, tuple) or any(not isinstance(trait, str) or not trait for trait in traits):
+                raise ValueError(f'Invalid {field_name} for {self.name}')
+        if self.patch_sha256 is not None and self.patch_sha256 != hashlib.sha256(self.patch).hexdigest():
+            raise ValueError(f'Patch digest mismatch for {self.name}')
+        for field_name in ('env_flags', 'launch_flags'):
+            flags = getattr(self, field_name)
+            if not isinstance(flags, Mapping) or any(
+                not isinstance(key, str) or not key or '\0' in key or '=' in key
+                or not (isinstance(value, str) and '\0' not in value
+                        or field_name == 'launch_flags' and value is None)
+                for key, value in flags.items()
+            ):
+                raise ValueError(f'Invalid {field_name} for {self.name}')
+
+
+@dataclass(frozen=True)
+class SlotSpec:
+    """One component and its repo-relative globs. ** matches zero or more path components.
+
+    An empty ownership tuple permits only options without source patches.
+
+    A trusted host merge_hook can handle an overlapping patch that git am cannot apply.
+    It receives a clean checkout at the pre-patch commit and the sealed patch bytes.
+    It must commit its resolution within this slot's owned paths.
+    """
+
+    name: str
+    owned_paths: tuple[str, ...]
+    options: tuple[SlotOption, ...] = (SlotOption('stock'),)
+    merge_hook: Callable[[Path, bytes], None] | None = None
+    dimension: str | None = None
+
+
+@dataclass(frozen=True)
+class VariantCombo:
+    """A complete selection, including stock options, in canonical slot order."""
+
+    selections: tuple[tuple[SlotSpec, SlotOption], ...]
+
+    @property
+    def choices(self) -> dict[str, str]:
+        return {slot.name: option.name for slot, option in self.selections}
+
+
+def _active_traits(combo: VariantCombo) -> set[str]:
+    return {trait for _, option in combo.selections if option.name != 'stock' for trait in option.cdr_traits}
+
+
+def _trait_problems(combo: VariantCombo, future_traits: set[str]) -> list[str]:
+    active_traits = _active_traits(combo)
+    problems = []
+    for slot, option in combo.selections:
+        if option.name == 'stock':
+            continue
+        missing = sorted(set(option.requires_traits) - active_traits - future_traits)
+        conflicts = sorted(active_traits.intersection(option.conflicts_with_traits))
+        if missing:
+            problems.append(f'{slot.name}={option.name} requires missing traits {missing}')
+        if conflicts:
+            problems.append(f'{slot.name}={option.name} conflicts with active traits {conflicts}')
+    return problems
+
+
+def validate_combo_traits(combo: VariantCombo) -> tuple[bool, list[str]]:
+    """Check the requirements and conflicts of the selected non-stock options."""
+    problems = _trait_problems(combo, set())
+    return not problems, problems
+
+
+def effective_gate_policy(combo: VariantCombo) -> str:
+    """Return the quality gate required by the selected options and their traits."""
+    if any(option.name != 'stock' and option.gate_policy == 'quality_non_inferiority'
+           for _, option in combo.selections):
+        return 'quality_non_inferiority'
+    if any(trait.startswith(('D:D1', 'D:D5', 'D:D8')) for trait in _active_traits(combo)):
+        return 'quality_non_inferiority'
+    return 'bit_exact'
+
+
+@dataclass(frozen=True)
+class CompositionResult:
+    variant_id: str
+    worktree_dir: Path
+    base_commit: str
+    env_flags: dict[str, str]
+    launch_flags: dict[str, str | None]
+    choices: dict[str, str]
+    commit: str | None = None
+    tree: str | None = None
+    conflict_receipt: dict | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.conflict_receipt is None
+
+
+DEFAULT_MIMO_SLOTS = (
+    SlotSpec('compute_intra', ('ggml/src/ggml-cuda/**', 'ggml/src/ggml-cpu/**')),
+    SlotSpec('compute_inter', ('src/llama-graph.*', 'src/llama-model.*', 'src/models/**')),
+    SlotSpec('rust_kernel', ('rust/**', 'crates/**'), dimension='C'),
+    SlotSpec('residency_data', ('src/llama-context.*', 'src/llama-moe-cache.*',
+                                'src/llama-kv-cache*', 'src/llama-memory*'), dimension='D'),
+    SlotSpec('serving_spec', ('tools/server/**', 'src/llama-batch.*', 'common/speculative.*'), dimension='R'),
+)
+
+DEFAULT_GRANITE_HYBRID_SLOTS = (
+    SlotSpec('compute_intra', ('ggml/src/ggml-cpu/arch/x86/quants.c', 'ggml/src/ggml-cpu/vec.cpp')),
+    SlotSpec('rust_kernel', ('rust/bluezone_granite_kernels/**', 'ggml/src/ggml-cpu/CMakeLists.txt',
+                             'ggml/src/ggml-cpu/ops.cpp'), dimension='C'),
+    SlotSpec('compute_inter', ('src/models/granite-hybrid.cpp', 'src/models/mamba-base.cpp',
+                               'src/llama-graph.cpp')),
+    SlotSpec('residency_data', ('src/llama-memory-hybrid.cpp', 'src/llama-memory-recurrent.cpp',
+                                'src/llama-context.cpp'), dimension='D'),
+    SlotSpec('serving_spec', ('tools/server/**', 'common/speculative.*'), dimension='R'),
+)
+
+DEFAULT_GRANITE_GPU_SLOTS = (
+    SlotSpec('C_cuda_quant', ('ggml/src/ggml-cuda/hooks/cuda_mmvq_*.cuh',)),
+    SlotSpec('C_cuda_ssm', ('ggml/src/ggml-cuda/hooks/cuda_ssm_*.cuh',)),
+    SlotSpec('C_graph_fuse', ('src/models/hooks/granite_*.inc',)),
+    SlotSpec('D_hybrid_mem', ('src/hooks/hybrid_*.inc',)),
+    SlotSpec('D_pack', ()),
+    SlotSpec('R_spec', ()),
+    SlotSpec('R_gpu_runtime', ()),
+)
+
+
+@dataclass(frozen=True)
+class StackedMatrixSpec:
+    """A Gen-2+ matrix rebased onto a Lab-selected winning candidate commit."""
+
+    base_commit: str
+    parent_choices: Mapping[str, str]
+    slots: tuple[SlotSpec, ...]
+
+
+def _intersect(left, right, repeat, compatible):
+    """Test two glob languages by visiting pairs of pattern positions."""
+    pending = [(0, 0, False)]
+    seen = set()
+    while pending:
+        i, j, used = state = pending.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        if i == len(left) and j == len(right) and used:
+            return True
+        a = left[i] if i < len(left) else None
+        b = right[j] if j < len(right) else None
+        if a == repeat:
+            pending.append((i + 1, j, used))
+        if b == repeat:
+            pending.append((i, j + 1, used))
+        if a is not None and b is not None and compatible(a, b):
+            pending.append((i + (a != repeat), j + (b != repeat), True))
+    return False
+
+
+@lru_cache(maxsize=2048)
+def _component_overlap(left, right):
+    # A class/range only changes membership at its literal characters or range
+    # endpoints. Test those points and their neighbors, including non-ASCII.
+    points = {1, 46, 48}
+    for char in left + right:
+        points.update(range(max(1, ord(char) - 1), min(0x10ffff, ord(char) + 1) + 1))
+    alphabet = {chr(point) for point in points if point != ord('/')}
+    a, b = _glob_tokens(left), _glob_tokens(right)
+    return _intersect(a, b, '*', lambda x, y: any(
+        fnmatchcase(char, x) and fnmatchcase(char, y) for char in alphabet))
+
+
+def _glob_tokens(pattern):
+    tokens = []
+    i = 0
+    while i < len(pattern):
+        start = i
+        i += 1
+        if pattern[start] == '[':
+            cursor = i + (pattern[i:i + 1] == '!')
+            cursor += pattern[cursor:cursor + 1] == ']'
+            end = pattern.find(']', cursor)
+            if end != -1:
+                i = end + 1
+        tokens.append(pattern[start:i])
+    return tokens
+
+
+def _paths_overlap(left, right):
+    return _intersect(left.split('/'), right.split('/'), '**', _component_overlap)
+
+
+def validate_slot_disjointness(slots: Sequence[SlotSpec]) -> None:
+    """Raise ValueError on an ambiguous declaration before any paths are touched."""
+    ordered = sorted(slots, key=lambda slot: slot.name)
+    names = [slot.name for slot in ordered]
+    if len(names) != len(set(names)) or not all(names):
+        raise ValueError('Slot names must be nonempty and unique')
+    seen = []
+    for slot in ordered:
+        options = [option.name for option in slot.options]
+        if 'stock' not in options or len(options) != len(set(options)):
+            raise ValueError(f'{slot.name} requires unique options including stock')
+        if slot.merge_hook is not None and not callable(slot.merge_hook):
+            raise ValueError(f'{slot.name} merge hook must be callable')
+        if not slot.owned_paths and (slot.merge_hook is not None or any(option.patch for option in slot.options)):
+            raise ValueError(f'{slot.name} requires owned_paths for source patches or a merge hook')
+        if any(
+            '\0' in glob or any(part in {'', '.', '..'} for part in glob.split('/'))
+            for glob in slot.owned_paths
+        ):
+            raise ValueError(f'{slot.name} requires repo-relative owned_paths globs')
+        for other in seen:
+            if slot.merge_hook is not None or other.merge_hook is not None:
+                continue
+            for a in sorted(other.owned_paths):
+                for b in sorted(slot.owned_paths):
+                    if _paths_overlap(a, b):
+                        raise ValueError(f'Slots {other.name} ({a}) and {slot.name} ({b}) overlap')
+        seen.append(slot)
+
+
+def _merge_fields(selections, field_name):
+    merged = {}
+    for slot, option in selections:
+        for key, value in getattr(option, field_name).items():
+            if key in merged and merged[key] != value:
+                raise ValueError(f'{field_name} conflict for {key} at {slot.name}/{option.name}')
+            merged[key] = value
+    return dict(sorted(merged.items()))
+
+
+def _git(repo, *args, data=None, check=True):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+    return subprocess.run(
+        ['git', '-C', str(repo), '-c', 'core.hooksPath=/dev/null',
+         '-c', 'commit.gpgSign=false', '-c', 'am.threeWay=false',
+         '-c', 'core.fsmonitor=false', '-c', 'rerere.enabled=false', '-c', 'user.name=Factory Matrix',
+         '-c', 'user.email=factory-matrix@localhost', *args],
+        input=data, env=env, capture_output=True, check=check, timeout=120,
+    )
+
+
+def _rev(repo, expression):
+    return _git(repo, 'rev-parse', '--verify', '--end-of-options', expression).stdout.decode().strip()
+
+
+def _changed_paths(repo, start, end):
+    """Inspect every commit, including paths that a later mail in the series reverted."""
+    commits = _git(repo, 'rev-list', f'{start}..{end}').stdout.splitlines()
+    changed = set()
+    for commit in commits:
+        paths = _git(repo, 'diff-tree', '-m', '-r', '--no-commit-id', '--name-only',
+                     '--no-renames', '-z', commit.decode()).stdout
+        changed.update(path.decode(errors='surrogateescape') for path in paths.split(b'\0') if path)
+    return sorted(changed)
+
+
+def compose_variant_tree(base_repo, base_ref, combo: VariantCombo, worktree_dir) -> CompositionResult:
+    """Apply an ordered mail series per slot to a fresh detached worktree.
+
+    A failed composition removes only the worktree it created and returns the
+    failed stage and slot. Callers own successful worktrees through build intake.
+    """
+    selections = sorted(combo.selections, key=lambda item: item[0].name)
+    validate_slot_disjointness([slot for slot, _ in selections])
+    for slot, option in selections:
+        if option not in slot.options:
+            raise ValueError(f'{option.name} is not declared by {slot.name}')
+    path = Path(worktree_dir).absolute()
+    base = _rev(base_repo, f'{base_ref}^{{commit}}')
+    identity = [(slot.name, option.name, hashlib.sha256(option.patch).hexdigest(),
+                 dict(option.env_flags), dict(option.launch_flags))
+                for slot, option in selections]
+    env, launch = {}, {}
+    created = False
+    slot_name = option_name = None
+    stage = 'flags'
+    paths = []
+
+    def result(*, commit=None, tree=None, conflict=None):
+        payload = json.dumps([base, identity, env, launch, tree], sort_keys=True).encode()
+        variant_id = 'variant-' + hashlib.sha256(payload).hexdigest()
+        return CompositionResult(variant_id, path, base, env, launch, combo.choices, commit, tree, conflict)
+
+    try:
+        env = _merge_fields(selections, 'env_flags')
+        launch = _merge_fields(selections, 'launch_flags')
+        stage = 'worktree'
+        if path.exists() or path.is_symlink():
+            raise ValueError('Composition requires an unused worktree path')
+        _git(base_repo, 'worktree', 'add', '--detach', '--', str(path), base)
+        created = True
+        for slot, option in selections:
+            slot_name, option_name = slot.name, option.name
+            stage = 'apply'
+            paths = []
+            if option.name == 'stock':
+                continue
+            if not option.patch:
+                if not (option.env_flags or option.launch_flags):
+                    raise ValueError('Non-stock option requires a sealed patch or runtime flags')
+                continue
+            before = _rev(path, 'HEAD')
+            applied = _git(path, 'am', '--no-3way', '--no-utf8', '--committer-date-is-author-date',
+                           data=option.patch, check=False)
+            if applied.returncode:
+                hook = slot.merge_hook or next(
+                    (earlier.merge_hook for earlier, choice in selections if earlier.name < slot.name
+                     and choice.patch and earlier.merge_hook is not None
+                     and any(_paths_overlap(a, b) for a in earlier.owned_paths for b in slot.owned_paths)),
+                    None,
+                )
+                if hook is None:
+                    raise ValueError(applied.stderr.decode(errors='replace').strip() or 'git am rejected the patch')
+                _git(path, 'am', '--abort')
+                stage = 'merge_hook'
+                try:
+                    hook(path, option.patch)
+                except Exception as exc:
+                    raise ValueError(f'Merge hook failed: {exc}') from exc
+            after = _rev(path, 'HEAD')
+            if (after == before or _git(path, 'merge-base', '--is-ancestor', before, after, check=False).returncode
+                    or _git(path, 'status', '--porcelain', '--untracked-files=all').stdout):
+                raise ValueError('Patch resolution must leave clean committed descendants')
+            stage = 'ownership'
+            paths = [name for name in _changed_paths(path, before, after)
+                     if not any(_path_matches(glob, name) for glob in slot.owned_paths)]
+            if paths:
+                raise ValueError('Patch touches paths outside the slot ownership')
+        return result(commit=_rev(path, 'HEAD'), tree=_rev(path, 'HEAD^{tree}'))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        conflict = dict(stage=stage, slot=slot_name, option=option_name,
+                        reason=sanitize(str(exc))[:1000], paths=paths)
+        if created:
+            try:
+                _git(base_repo, 'worktree', 'remove', '--force', '--', str(path))
+            except (OSError, subprocess.SubprocessError):
+                conflict['cleanup_failed'] = True
+        return result(conflict=conflict)
+
+
+def _path_matches(glob, name):
+    # Mark literal path components so a filename of "**" is still literal.
+    return _intersect(glob.split('/'), [(part,) for part in name.split('/')], '**',
+                      lambda pattern, part: fnmatchcase(part[0], pattern))
+
+
+def _prediction_inputs(combo):
+    inputs = {}
+    pack = {}
+    for _, option in combo.selections:
+        for key, value in option.prediction_inputs.items():
+            target, updates = (pack, value) if key == 'pack' else (inputs, {key: value})
+            for field_name, setting in updates.items():
+                if field_name in target and target[field_name] != setting:
+                    return None
+                target[field_name] = setting
+    return dict(inputs, pack=pack)
+
+
+def _admissible_inputs(combo, rules, future_traits=None):
+    traits_ok = (validate_combo_traits(combo)[0] if future_traits is None
+                 else not _trait_problems(combo, future_traits))
+    if not traits_ok:
+        return None
+    try:
+        _merge_fields(combo.selections, 'env_flags')
+        _merge_fields(combo.selections, 'launch_flags')
+    except ValueError:
+        return None
+    inputs = _prediction_inputs(combo)
+    if inputs is None:
+        return None
+    links = {tactic for _, option in combo.selections for tactic in option.tactic_ids}
+    if ledger.matrix_blocked(rules, combo.choices, inputs['pack'].get('id'), links):
+        return None
+    return inputs
+
+
+def _score(row):
+    """Only verified, positive effects are eligible for interactions."""
+    gain = row.get('decode_gain_pct')
+    if (all(row.get(gate) is True for gate in ('parity_passed', 'ttft_passed', 'memory_passed'))
+            and type(gain) in (float, int) and math.isfinite(gain) and gain > 0):
+        return gain
+    return 0
+
+
+def plan_exploration_batch(
+    slots: Sequence[SlotSpec], *, tactics_store=None,
+    measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
+    max_combos: int = 16, phase: str = 'auto',
+) -> list[VariantCombo]:
+    """Return stock/ablations first, then a bounded, order-stratified interaction batch.
+
+    Stage 1 includes every admissible single option. max_combos caps Stage 2.
+    Stage 2 expects rows keyed by (slot name, option name) with decode_gain_pct
+    and explicit parity_passed, ttft_passed and memory_passed gate results.
+    """
+    if phase not in {'auto', 'main_effects', 'interactions'}:
+        raise ValueError('phase must be auto, main_effects or interactions')
+    if type(max_combos) is not int or max_combos < 0:
+        raise ValueError('max_combos must be a nonnegative integer')
+    validate_slot_disjointness(slots)
+    slots = sorted(slots, key=lambda slot: slot.name)
+    effects = measured_main_effects or {}
+    stock = {slot.name: next(option for option in slot.options if option.name == 'stock') for slot in slots}
+
+    def combination(changes):
+        return VariantCombo(tuple((slot, changes.get(slot.name, stock[slot.name])) for slot in slots))
+
+    baseline = combination({})
+    calibration = perf_predictor.latest_calibration(tactics_store)
+    base_inputs = _prediction_inputs(baseline)
+    if base_inputs is None:
+        raise ValueError('Conflicting stock predictor inputs')
+    base_prediction = perf_predictor.predict_candidate(calibration=calibration, **base_inputs)
+    tactics = ledger.matrix_negative_rules(tactics_store)
+
+    def admissible(combo, future_traits=None):
+        inputs = _admissible_inputs(combo, tactics, future_traits)
+        if inputs is None:
+            return False
+        prediction = perf_predictor.predict_candidate(calibration=calibration, **inputs)
+        if not prediction['fits_ram']:
+            return False
+        speed, ttft = prediction['predicted_decode_tok_s'], prediction['predicted_ttft_s']
+        base_speed, base_ttft = base_prediction['predicted_decode_tok_s'], base_prediction['predicted_ttft_s']
+        return not (base_prediction['fits_ram'] and speed <= base_speed and ttft >= base_ttft
+                    and (speed < base_speed or ttft > base_ttft))
+
+    if phase == 'main_effects' or (phase == 'auto' and not effects):
+        batch = [baseline]  # always retain the control, even when prediction cannot explain it
+        for slot in slots:
+            for option in sorted(slot.options, key=lambda option: option.name):
+                if option.name != 'stock' and admissible(combo := combination({slot.name: option})):
+                    batch.append(combo)
+        return batch
+    if not max_combos:
+        return []
+
+    # Retain a bounded beam for each interaction order as slots are added.
+    # Memory and screening scale polynomially with slot count and batch size.
+    winners_by_slot = {}
+    for slot in slots:
+        winners = [(_score(effects.get((slot.name, option.name), {})), option)
+                   for option in slot.options if option.name != 'stock']
+        winners_by_slot[slot.name] = sorted((item for item in winners if item[0] > 0),
+                                           key=lambda item: (-item[0], item[1].name))[:max_combos]
+    # A partial selection can still satisfy a requirement with a later slot.
+    future_traits = set()
+    traits_after_slot = {}
+    for slot in reversed(slots):
+        traits_after_slot[slot.name] = future_traits.copy()
+        future_traits.update(trait for _, option in winners_by_slot[slot.name] for trait in option.cdr_traits)
+
+    beam = {0: [(0, {})]}
+    for slot in slots:
+        future_traits = traits_after_slot[slot.name]
+        expanded = defaultdict(list)
+        for order, states in beam.items():
+            for score, changes in states:
+                if not _trait_problems(combination(changes), future_traits):
+                    expanded[order].append((score, changes))
+                for gain, option in winners_by_slot[slot.name]:
+                    selected = {**changes, slot.name: option}
+                    if admissible(combination(selected), future_traits):
+                        expanded[order + 1].append((score + gain, selected))
+        beam = {order: sorted(states, key=lambda item: (
+            -item[0], tuple((name, option.name) for name, option in item[1].items())
+        ))[:max_combos] for order, states in expanded.items()}
+
+    # Allocate early Lab slots to a stack and to low-order interactions before
+    # filling the remaining budget with alternatives at each order.
+    orders = sorted(order for order in beam if order >= 2)
+    if not orders:
+        return []
+    priority = [orders[-1], *orders[:-1]]
+    batch = []
+    for rank in range(max_combos):
+        for order in priority:
+            if rank < len(beam[order]):
+                batch.append(combination(beam[order][rank][1]))
+                if len(batch) == max_combos:
+                    return batch
+    return batch
+
+
+_DIMENSIONS = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
+
+
+def parse_dimension_shape(spec) -> dict[str, int]:
+    """Normalize a C/D/R shape with three positive integer widths."""
+    if isinstance(spec, str):
+        match = re.fullmatch(r'\s*(?:([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)|'
+                             r'([1-9][0-9]*)\s+([1-9][0-9]*)\s+([1-9][0-9]*))\s*', spec)
+        if match:
+            return dict(zip('CDR', map(int, filter(None, match.groups()))))
+    elif isinstance(spec, Mapping):
+        shape = {_DIMENSIONS.get(str(key).lower()): value for key, value in spec.items()}
+        if len(spec) == 3 and shape.keys() == set('CDR') and all(
+            type(width) is int and width > 0 for width in shape.values()
+        ):
+            return {key: shape[key] for key in 'CDR'}
+    raise ValueError('dimension_shape must specify positive integer widths for C, D and R')
+
+
+def _slot_dimension(slot):
+    def prefix(value):
+        return _DIMENSIONS.get(re.split(r'[:_.-]', value.lower(), maxsplit=1)[0])
+
+    explicit = getattr(slot, 'dimension', None)
+    if explicit is not None:
+        if dimension := _DIMENSIONS.get(str(explicit).lower()):
+            return dimension
+        raise ValueError(f'Invalid dimension for slot {slot.name}: {explicit}')
+    if dimension := prefix(slot.name):
+        return dimension
+    dimensions = {prefix(trait) for option in slot.options for trait in option.cdr_traits} - {None}
+    if len(dimensions) == 1:
+        return dimensions.pop()
+    raise ValueError(f'Slot {slot.name} needs an explicit C, D or R dimension')
+
+
+def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predictor):
+    """Keep a bounded beam per number of changes from the control."""
+    control = tuple((slot, baseline[slot.name]) for slot in slots)
+    if width == 1 or not slots:
+        return [control]  # Check fixed selections together with the completed product.
+
+    def rank(selections):
+        score = 0
+        if predictor is not None:
+            combo = VariantCombo(tuple(sorted((*fixed, *selections), key=lambda pair: pair[0].name)))
+            score = predictor(combo)
+        return -score, tuple(option.name for _, option in selections)
+
+    possible = future_traits.copy()
+    traits_after_slot = {}
+    for slot in reversed(slots):
+        traits_after_slot[slot.name] = possible.copy()
+        possible.update(trait for option in slot.options if option.name != 'stock' for trait in option.cdr_traits)
+
+    beam = {0: [()]}
+    for slot, control_option in control:
+        expanded = defaultdict(list)
+        for changes, states in beam.items():
+            for state in states:
+                for option in slot.options:
+                    candidate = (*state, (slot, option))
+                    combo = VariantCombo((*fixed, *candidate))
+                    if _admissible_inputs(combo, rules, traits_after_slot[slot.name]) is not None:
+                        expanded[changes + (option is not control_option)].append(candidate)
+        beam = {changes: sorted(states, key=rank)[:width] for changes, states in expanded.items()}
+
+    candidates = [(changes, state) for changes, states in beam.items() if changes for state in states]
+
+    def pool_rank(candidate):
+        changes, state = candidate
+        negative_score, names = rank(state)
+        return negative_score, changes, names
+
+    candidates.sort(key=pool_rank)
+    pool = beam.get(0, []).copy()
+    pool.extend(state for _, state in candidates[:width - len(pool)])
+    return pool
+
+
+def plan_dimensional_wave(
+    slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
+    parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
+    tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
+    ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
+    include_stock_control: bool = True, telemetry_out: dict | None = None,
+) -> list[VariantCombo]:
+    """Plan a bounded Cartesian wave from sealed options on the original source base.
+
+    The parent maps slot names to option names and replaces stock as the control.
+    Width-one dimensions keep their control selections. A winner-only request uses
+    the exploration batch's default limit of 16 unless a limit is supplied.
+    The ledger supplies negative rule rows. A predictor can score partial selections
+    within a dimension, with larger scores preferred.
+    """
+    if max_combos is not None and (type(max_combos) is not int or max_combos < 0):
+        raise ValueError('max_combos must be a nonnegative integer')
+    if dimension_shape is None:
+        max_combos = 16 if max_combos is None else max_combos
+        shape = dict.fromkeys('CDR', max_combos)
+    else:
+        shape = parse_dimension_shape(dimension_shape)
+
+    validate_slot_disjointness(slots)
+    ordered = sorted(slots, key=lambda slot: slot.name)
+    options = {slot.name: {option.name: option for option in slot.options} for slot in ordered}
+    if parent_winner is not None and (not isinstance(parent_winner, Mapping) or any(
+        slot not in options or not isinstance(choice, str) or choice not in options[slot]
+        for slot, choice in parent_winner.items()
+    )):
+        raise ValueError('parent_winner must name declared slots and options')
+    if max_combos == 0:
+        return []
+    parent = parent_winner or {}
+    baseline = {name: by_name[parent.get(name, 'stock')] for name, by_name in options.items()}
+    dimensions = {key: [] for key in 'CDR'}
+    for slot in ordered:
+        dimensions[_slot_dimension(slot)].append(slot)
+
+    fixed = tuple((slot, baseline[slot.name]) for key, group in dimensions.items()
+                  if shape[key] == 1 for slot in group)
+    varying_traits = {key: {trait for slot in group for option in slot.options
+                            if option.name != 'stock' for trait in option.cdr_traits}
+                      for key, group in dimensions.items() if shape[key] > 1}
+    rules = tuple(tactics_ledger or ())
+    if ranking_mode not in ('per_dimension', 'post_cartesian'):
+        raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
+
+    if ranking_mode == 'post_cartesian':
+        # Step A (Prune) -> Step B' (Bounded Cartesian Compose) -> Step C' (Joint Predictor & Top-N + Anchor)
+        per_slot_opts = []
+        for slot in ordered:
+            dim = _slot_dimension(slot)
+            if shape[dim] == 1:
+                per_slot_opts.append([(slot, baseline[slot.name])])
+            else:
+                per_slot_opts.append([(slot, opt) for opt in slot.options])
+        raw_total = 1
+        for group in per_slot_opts:
+            raw_total *= max(len(group), 1)
+
+        from itertools import islice
+        if raw_total <= cartesian_cap:
+            raw_iter = product(*per_slot_opts)
+        else:
+            # Strictly bounded guard: cap per-dimension soft width by cube root of cartesian_cap AND islice
+            dim_cap = max(2, int(cartesian_cap ** (1.0 / 3.0)))
+            pools = []
+            for key, group in dimensions.items():
+                future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
+                soft_w = min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
+                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor))
+            raw_iter = islice(
+                (
+                    tuple(sorted((pair for dim_sel in sel for pair in dim_sel), key=lambda p: p[0].name))
+                    for sel in product(*pools)
+                ),
+                cartesian_cap,
+            )
+
+        admissible_combos = []
+        pruned_count = 0
+        for sel in raw_iter:
+            combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
+            if _admissible_inputs(combo, rules) is not None:
+                admissible_combos.append(combo)
+            else:
+                pruned_count += 1
+
+        anchor_choices = {name: opt.name for name, opt in baseline.items()}
+        stock_choices = {name: 'stock' for name in options}
+        anchors, candidates, stock_fallback = [], [], None
+        for combo in admissible_combos:
+            if combo.choices == anchor_choices:
+                anchors.append(combo)
+            elif combo.choices == stock_choices and anchor_choices != stock_choices:
+                if include_stock_control:
+                    anchors.append(combo)
+                else:
+                    stock_fallback = combo  # Skip stock from candidate budget unless parent anchor was pruned
+            else:
+                candidates.append(combo)
+        if not anchors and stock_fallback is not None:
+            anchors.append(stock_fallback)
+
+        scored = []
+        for combo in candidates:
+            sc = float(predictor(combo)) if predictor is not None else 0.0
+            scored.append((sc, combo))
+        scored.sort(key=lambda item: (-item[0], tuple(sorted(item[1].choices.items()))))
+
+        limit = max_combos if max_combos is not None else (shape['C'] * shape['D'] * shape['R'])
+        # 100% of remaining N slots go to top-predicted new candidates + anchor(s)
+        selected = list(anchors[:limit])
+        for _, combo in scored:
+            if len(selected) >= limit:
+                break
+            selected.append(combo)
+
+        if telemetry_out is not None:
+            telemetry_out.update({
+                'ranking_mode': 'post_cartesian',
+                'raw_cartesian_count': raw_total,
+                'pruned_count': pruned_count,
+                'admissible_count': len(admissible_combos),
+                'surviving_count': len(selected),
+                'anchor_count': len(anchors),
+                'new_candidate_count': max(0, len(selected) - len(anchors)),
+                'top_scored': [
+                    {'choices': dict(c.choices), 'score': round(s, 4)} for s, c in scored[:min(12, len(scored))]
+                ],
+            })
+        return selected
+
+    pools = []
+    for key, group in dimensions.items():
+        future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
+        pools.append(_dimension_pool(group, baseline, shape[key], fixed, future, rules, predictor))
+
+    batch = []
+    for selections in product(*pools):
+        combo = VariantCombo(tuple(sorted((pair for dimension in selections for pair in dimension),
+                                          key=lambda pair: pair[0].name)))
+        if _admissible_inputs(combo, rules) is not None:
+            batch.append(combo)
+            if len(batch) == max_combos:
+                break
+    if telemetry_out is not None:
+        telemetry_out.update({
+            'ranking_mode': 'per_dimension',
+            'surviving_count': len(batch),
+        })
+    return batch
+
+
+def rebase_matrix_on_winner(
+    winner_commit: str,
+    parent_choices: Mapping[str, str],
+    new_slots: Sequence[SlotSpec],
+    *,
+    locked_slots: Sequence[SlotSpec] = (),
+) -> StackedMatrixSpec:
+    """Prepare a Gen-2+ disjoint matrix stacked on top of a Lab-selected winner commit.
+
+    Validates disjointness across new_slots, and if locked_slots are provided, verifies
+    that new_slots do not overlap any locked slot's owned paths unless a merge_hook is set.
+    """
+    if not isinstance(winner_commit, str) or not winner_commit.strip():
+        raise ValueError('winner_commit must be a non-empty git commit hash')
+    validate_slot_disjointness(new_slots)
+    if locked_slots:
+        locked_names = {slot.name for slot in locked_slots}
+        new_names = {slot.name for slot in new_slots}
+        overlap_names = sorted(locked_names & new_names)
+        if overlap_names:
+            raise ValueError(f'Locked slots cannot be redefined in new_slots: {", ".join(overlap_names)}')
+        validate_slot_disjointness([*locked_slots, *new_slots])
+    return StackedMatrixSpec(
+        base_commit=winner_commit.strip(),
+        parent_choices=dict(parent_choices),
+        slots=tuple(sorted(new_slots, key=lambda slot: slot.name)),
+    )
+
+
+def _serialize_combo_entry(combo: VariantCombo, compiled_receipts: Mapping[str, Mapping] | None) -> dict:
+    env_flags = _merge_fields(combo.selections, 'env_flags')
+    launch_flags = _merge_fields(combo.selections, 'launch_flags')
+    active_parts = [f'{slot.name}={opt.name}' for slot, opt in combo.selections if opt.name != 'stock']
+    label = '+'.join(opt.name for _, opt in combo.selections if opt.name != 'stock') or 'stock'
+    entry = {
+        'label': label,
+        'active_slots': active_parts,
+        'choices': combo.choices,
+        'env_flags': env_flags,
+        'launch_flags': launch_flags,
+        'cdr_traits': sorted(_active_traits(combo)),
+        'gate_policy': effective_gate_policy(combo),
+        'order': len(active_parts),
+    }
+    if compiled_receipts and label in compiled_receipts:
+        entry['compiled_receipt'] = dict(compiled_receipts[label])
+    return entry
+
+
+def export_screening_handoff(
+    output_path: Path | str,
+    *,
+    campaign_id: str,
+    model_id: str,
+    model_sha256: str,
+    base_commit: str,
+    slots: Sequence[SlotSpec],
+    tier1_combos: Sequence[VariantCombo],
+    tier2_combos: Sequence[VariantCombo] = (),
+    compiled_receipts: Mapping[str, Mapping] | None = None,
+    parent_winner: Mapping | None = None,
+) -> dict:
+    """Emit a canonical Lab handoff manifest with Tier-1 main effects and Tier-2 combinations."""
+    validate_slot_disjointness(slots)
+    slot_rows = []
+    for slot in sorted(slots, key=lambda s: s.name):
+        slot_rows.append({
+            'name': slot.name,
+            'owned_paths': list(slot.owned_paths),
+            'options': [
+                {
+                    'name': opt.name,
+                    'patch_sha256': opt.patch_sha256 or (hashlib.sha256(opt.patch).hexdigest() if opt.patch else None),
+                    'env_flags': dict(opt.env_flags),
+                    'launch_flags': dict(opt.launch_flags),
+                    'tactic_ids': list(opt.tactic_ids),
+                }
+                for opt in slot.options
+            ],
+        })
+    payload = {
+        'schema': 'factory.lab-handoff-manifest/1',
+        'campaign_id': campaign_id,
+        'model_id': model_id,
+        'model_sha256': model_sha256,
+        'base_commit': base_commit,
+        'parent_winner': dict(parent_winner) if parent_winner else None,
+        'slots': slot_rows,
+        'screening_plan': {
+            'strategy': 'phase1_main_effects_then_phase2_topk_interactions',
+            'tier1_main_effects': [_serialize_combo_entry(c, compiled_receipts) for c in tier1_combos],
+            'tier2_combinations': [_serialize_combo_entry(c, compiled_receipts) for c in tier2_combos],
+        },
+        'summary': {
+            'slot_count': len(slot_rows),
+            'tier1_count': len(tier1_combos),
+            'tier2_count': len(tier2_combos),
+            'total_candidates': len(tier1_combos) + len(tier2_combos),
+        },
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    payload['manifest_sha256'] = digest
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+    tmp.replace(out)
+    return payload
+
+
+def export_sealed_wave_bundle(
+    out_dir: Path | str,
+    *,
+    campaign_id: str,
+    target_profile: str,
+    dimension_shape: Mapping[str, int] | str,
+    parent_winner: Mapping[str, str] | None,
+    combos: Sequence[VariantCombo],
+    model_packs: Mapping[str, Mapping],
+    compiled_receipts: Mapping[str, Mapping] | None = None,
+) -> dict:
+    """Seal wave deliveries and a paired decode plan using the shared request ID `decode`.
+
+    The wave control (stock or the parent winner) fills the `stock` arm.
+    Model packs are descriptors keyed by pack ID. Options select a pack via
+    their predictor inputs, or callers can key a descriptor by combo ID.
+    Compiled receipts can be keyed by combo ID or a unique screening label.
+    Each delivery and the manifest hash their canonical fields before adding
+    `sha256`. The manifest also pins the exact companion plan file bytes.
+    """
+    from .lab_mailbox import canonical
+    from .targets import profile
+
+    def digest(value):
+        return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+    shape = parse_dimension_shape(dimension_shape)
+    profile(target_profile)
+    parent = dict(parent_winner or {})
+    selections = [(combo, _serialize_combo_entry(combo, None)) for combo in combos]
+    labels = Counter(row["label"] for _, row in selections)
+    deliveries = {}
+    for combo, row in selections:
+        choices = row["choices"]
+        control = all(choices.get(slot) == option for slot, option in parent.items()) and all(
+            option == parent.get(slot, "stock") for slot, option in choices.items()
+        )
+        label = row["label"]
+        if control:
+            combo_id = "stock"
+        elif label == "stock" or labels[label] > 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._-]{0,63}", label):
+            combo_id = f"combo-{digest(choices)[:40]}"
+        else:
+            combo_id = label
+        if combo_id in deliveries:
+            raise ValueError(f"Duplicate wave combo: {combo_id}")
+
+        inputs = _prediction_inputs(combo)
+        if inputs is None:
+            raise ValueError(f"Conflicting predictor inputs for {combo_id}")
+        pack_id = inputs["pack"].get("id", combo_id)
+        if "id" in inputs["pack"] and pack_id not in model_packs:
+            raise ValueError(f"No sealed model pack for {combo_id}: {pack_id}")
+        if pack_id in model_packs:
+            row["model_pack"] = dict(model_packs[pack_id])
+        if compiled_receipts:
+            receipt = compiled_receipts.get(combo_id)
+            if receipt is None and labels[label] == 1:
+                receipt = compiled_receipts.get(label)
+            if receipt is not None:
+                row["compiled_receipt"] = dict(receipt)
+        row["combo_id"] = combo_id
+        row["sha256"] = digest(row)
+        deliveries[combo_id] = row
+
+    if "stock" not in deliveries:
+        raise ValueError("A sealed wave requires its control combo")
+    candidates = sorted(deliveries.keys() - {"stock"})
+    plan = {
+        "arms": [{"id": "stock", "role": "baseline"}, *(
+            {"id": combo_id, "role": "candidate"} for combo_id in candidates
+        )],
+        "metrics": {"decode_tokens_per_second": {"unit": "tokens/s", "better": "higher"}},
+        "tests": [{
+            "id": combo_id if "+" not in combo_id else f"measure-{digest(combo_id)[:40]}",
+            "arms": ["stock", combo_id],
+            "compare": {"base": "stock", "candidate": combo_id},
+            "requests": ["decode"],
+            "measure": ["decode_tokens_per_second"],
+        } for combo_id in candidates],
+    }
+    plan_bytes = (canonical(plan) + "\n").encode("utf-8")
+    payload = {
+        "schema": "factory.wave-handoff/1",
+        "campaign_id": campaign_id,
+        "target_profile": target_profile,
+        "dimension_shape": shape,
+        "parent_winner": parent or None,
+        "model_packs": dict(model_packs),
+        "deliveries": [deliveries[combo_id] for combo_id in ("stock", *candidates)],
+        "comparison_plan": plan,
+        "comparison_plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+    }
+    payload["sha256"] = digest(payload)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for filename, content in (
+        ("comparison-plan.json", plan_bytes),
+        ("wave-handoff.json", (canonical(payload) + "\n").encode("utf-8")),
+    ):
+        with NamedTemporaryFile(dir=out, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(content)
+                stream.close()
+                temporary.replace(out / filename)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return payload

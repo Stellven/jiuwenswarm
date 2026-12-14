@@ -5,6 +5,7 @@ When a capsule's files change, its ``cc.yaml`` version must be bumped and the ne
 recorded, otherwise the catalog reports a digest mismatch.  This script seals the current capsule
 with the CC-v2 host (``Host.seal``), walks Git history to find the commit and version of the pinned
 release, and writes ``<name>-migration.json`` with ``from_release`` -> ``to_release``.
+First releases can use the same named ledger with a null predecessor.
 
     python scripts/factory/reseal_capsules.py --name factory-worker-reseal \
         --reason "..." builder lab_client
@@ -98,12 +99,17 @@ def reseal(directories, name, reason):
         for directory in directories:
             relative = f'{directory}/cc.yaml'
             pinned = pins.get(relative, {}).get('new_release')
-            if not pinned:
-                raise SystemExit(f'{directory}: no pinned release to advance from')
             release = host.seal(CCS / directory)
+            version = yaml.safe_load((CCS / relative).read_text(encoding='utf-8'))['version']
+            if not pinned:
+                records.append(dict(
+                    path=relative, from_version=None, from_release=None, from_commit=None,
+                    to_version=version, to_release=release,
+                    changed_files=[row['path'] for row in tree_files(CCS / directory)],
+                    unrecorded_versions=[], reason=reason))
+                continue
             if release == pinned:
                 raise SystemExit(f'{directory}: already matches its pinned release')
-            version = yaml.safe_load((CCS / relative).read_text(encoding='utf-8'))['version']
             base, unrecorded = history(directory, pinned)
             if version == base['version']:
                 raise SystemExit(f'{directory}: files changed but version {version} was not bumped')
@@ -164,8 +170,9 @@ def main():
         parser.error('--name and --reason are required unless --initial is given')
     target, document = reseal(args.directories, args.name, args.reason)
     for row in document['releases']:
-        print(f"{row['path']}: {row['from_version']} {row['from_release'][:12]} -> "
-              f"{row['to_version']} {row['to_release'][:12]} ({', '.join(row['changed_files'])})")
+        previous = f"{row['from_version']} {row['from_release'][:12]}" if row['from_release'] else 'first release'
+        print(f"{row['path']}: {previous} -> {row['to_version']} {row['to_release'][:12]} "
+              f"({', '.join(row['changed_files'])})")
     print('wrote', target.relative_to(REPO))
 
 

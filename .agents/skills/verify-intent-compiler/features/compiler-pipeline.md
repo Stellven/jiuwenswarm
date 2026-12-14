@@ -4,6 +4,7 @@ The Intent Compiler CLI (`system-ontology/compiler/intent_compile.py`) grounds a
 
 ## Sub-features
 
+- `compiler-isolation-and-dup-keys` AST-checks `check_core.py` (no imports from `ground_core` / `assemble_core`) and `sheet_core.py` (stdlib + `yaml` only), and proves `so_check.py validate` rejects duplicate YAML description keys with a line/column location.
 - `compiler-doctor` checks Python packages, compiler references, and pinned target health (`READY`).
 - `compiler-ground` normalizes a plain-text request and emits `request.json` and `ground.yaml` with pinned engine match status.
 - `compiler-type` prints exact verbatim node-type definitions (`forms`, `takes`, `gives`, `owns_state`, `rules`) for requested IDs.
@@ -26,6 +27,7 @@ Preconditions:
 
 Run `python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive compiler-pipeline`. It executes these actions in order:
 
+- **Import isolation & duplicate YAML key check.** AST-scans `check_core.py` (forbids `ground_core`/`assemble_core` imports) and `sheet_core.py` (allows stdlib + `yaml` only), then runs `so_check.py --root <scratch> validate` on a disposable workspace containing duplicate key `a` and expects exit `1` with `[schema] duplicate.yaml` and `line 2, column 1: the key 'a' is written twice`.
 - **Doctor check.** Runs `python -B system-ontology/compiler/intent_compile.py doctor`. Expect exit `0` and final line `READY`.
 - **Ground a plain-text request.** Runs `python -B system-ontology/compiler/intent_compile.py ground --text "Add optional startup preloading of top-frequency MoE experts from an offline ranking table into the GPU expert cache for Muse Spark Open NVFP4 on DGX Spark." --id smoke-verify --out-dir <tmp_ground>`. Expect exit `0`, both `ground.yaml` and `request.json` written, and `subject.engine.inventory_matches_pinned: true`.
 - **Inspect node types.** Runs `python -B system-ontology/compiler/intent_compile.py type residency-policy expert-cache`. Expect exit `0`, `missing: []`, and both `expert-cache` and `residency-policy` definitions printed.
@@ -37,5 +39,5 @@ Run `python -B .agents/skills/verify-intent-compiler/verify_compiler.py drive co
 
 - Never run `verify` or fault tampers directly on `system-ontology/compiler/examples/muse-nvfp4-preload`; always work in a disposable temp copy so the committed example stays clean.
 - Always pass `-B` to Python (`PYTHONDONTWRITEBYTECODE=1`) so `__pycache__` files are not left inside `system-ontology/compiler/scripts/`.
-- The repository path contains a space (`d:\huawei\system ontology`); quote path arguments or pass explicit argv lists in subprocesses.
+- Repository checkout paths may contain spaces; quote path arguments or pass explicit argv lists in subprocesses.
 - `check_core.py` returns exit `1` on `[SHAPE]` before running deeper checks if required schema fields are missing; dropping `subject.model.profile` triggers `[SOURCE]` (or `[SHAPE]` if schema requires it), both of which prove the independent validator catches contract tampering.

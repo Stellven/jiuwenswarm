@@ -106,3 +106,18 @@ def default_ccs_for_kind(kind: str, profile: str = DEFAULT_PROFILE) -> list[str]
     if key in by_kind:
         return list(by_kind[key])
     return list(roster.get('generalist_defaults') or [])
+
+
+def list_profiles() -> list[str]:
+    """Return sorted profile names registered in ``mimo_active_roster.json``."""
+    doc = _load_document()
+    return sorted((doc.get('profiles') or {}).keys())
+
+
+def profile_cc_ids(profile: str = DEFAULT_PROFILE, *, include_specialists: bool = True) -> list[str]:
+    """Return the deduplicated, sorted list of CC ids admitted by ``profile``."""
+    roster = load_roster(profile)
+    ids = set(roster.get('generalist_defaults') or [])
+    if include_specialists:
+        ids |= set(roster.get('mimo_specialists') or [])
+    return sorted(ids)

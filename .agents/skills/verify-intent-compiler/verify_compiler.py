@@ -40,7 +40,7 @@ import tempfile
 import yaml
 
 HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parents[2]  # d:\huawei\system ontology
+REPO = HERE.parents[2]  # repository root
 ONTO = REPO / "system-ontology"
 COMPILER = ONTO / "compiler"
 EXAMPLE_DIR = COMPILER / "examples" / "muse-nvfp4-preload"
@@ -680,17 +680,8 @@ def feat_planner_handoff(out: pathlib.Path, log, proof: Proof) -> dict:
     iso_contract = tmp_iso / "contract.yaml"
     iso_sheet = tmp_iso / "isolated_sheet.txt"
     shutil.copy2(EXAMPLE_DIR / "contract.yaml", iso_contract)
-    # Note: sheet_core.py currently defines render_sheet() without an `if __name__ == '__main__':` CLI block;
-    # invoke it in a completely fresh subprocess whose cwd contains ONLY contract.yaml (zero ontology files).
-    inline_runner = (
-        "import sys; "
-        f"sys.path.insert(0, {str(COMPILER / 'scripts')!r}); "
-        "import sheet_core; "
-        "p, n = sheet_core.render_sheet(sys.argv[1], sys.argv[2]); "
-        "print(f'wrote {p} ({n} lines)')"
-    )
     code, stdout, stderr, _ = log(
-        [sys.executable, "-B", "-c", inline_runner, str(iso_contract), str(iso_sheet)],
+        [sys.executable, "-B", str(COMPILER / "scripts" / "sheet_core.py"), str(iso_contract), str(iso_sheet)],
         tmp_iso,
     )
     iso_exists = iso_sheet.exists() and iso_sheet.stat().st_size > 0
@@ -1689,7 +1680,7 @@ def feat_task_input_resources(out: pathlib.Path, log, proof: Proof) -> dict:
                 break
 
     def _tamper_hostpath(d):
-        d["objective"]["not_also"]["because"] = r"Leaked host path D:\secret\path in contract."
+        d["objective"]["not_also"]["because"] = r"Leaked host path Z:\example\secret in contract."
 
     def mark_ranking_met(doc):
         next(n for n in doc["open"]["needs"] if n["id"] == "N-ranking")["met"] = True
@@ -2124,13 +2115,13 @@ def feat_generalization_invariants(out: pathlib.Path, log, proof: Proof) -> dict
     hp1_code, hp1_out, hp1_err, _ = log(
         [
             sys.executable, "-B", str(COMPILER / "intent_compile.py"), "ground",
-            "--text", r"Load weights from /home/alice/model.gguf and C:\Users\dev\a.txt before preload.",
+            "--text", r"Load weights from /mnt/example/model.gguf and Z:\example\a.txt before preload.",
             "--id", "gen-hp-text",
             "--out-dir", str(tmp_hp / "text"),
         ],
         REPO,
     )
-    hp_input = dict(dirty_input, task_id="gen-hp-notes", execution_constraints={"notes": ["Read file:///home/alice/secret.md"]})
+    hp_input = dict(dirty_input, task_id="gen-hp-notes", execution_constraints={"notes": ["Read file:///tmp/example/secret.md"]})
     hp_in_path = tmp_hp / "task-hp.json"
     hp_in_path.write_text(json.dumps(hp_input, indent=2), encoding="utf-8")
     hp2_code, hp2_out, hp2_err, _ = log(
@@ -2164,15 +2155,15 @@ FEATURES = {
     ),
     "ontology-upgrades": (
         feat_ontology_upgrades,
-        "so_docs.py, so_check.py validate/target (5 [risk] defects open), quantities polarity, measure.py flags, and 38-fault so_selftest.py",
+        "so_docs.py, so_check.py validate/target (5 [risk] defects open), quantities polarity, measure.py flags, and 38-fault so_selftest.py (standalone ontology checkout / --profile full only)",
     ),
     "pinned-engine-o1": (
         feat_pinned_engine_o1,
-        "O1 llama.cpp @ 9048bad8 inventory (47 parts), untouched 92192d3 held-out, fresh ground, and stale revision [SCOPE_HONESTY] fault",
+        "O1 llama.cpp @ 9048bad8 inventory (47 parts), untouched 92192d3 held-out, fresh ground, and stale revision [SCOPE_HONESTY] fault (standalone ontology checkout / --profile full only)",
     ),
     "planner-handoff": (
         feat_planner_handoff,
-        "muse-nvfp4-preload contract handoff readiness, isolated zero-ontology sheet render, and read-only origin/M2 planner seam check",
+        "muse-nvfp4-preload contract handoff readiness, isolated zero-ontology sheet_core.py CLI render, and origin/M2 planner seam & intent.contract/2 schema validation",
     ),
     "task-input-resources": (
         feat_task_input_resources,
@@ -2410,7 +2401,7 @@ def main() -> int:
         return 0 if doctor() else 2
     if args[0] == "features":
         for name, (_, desc) in FEATURES.items():
-            print(f"{name:20} {desc}")
+            print(f"{name:26} {desc}")
         return 0
     if args[0] == "cleanup":
         return cleanup()
