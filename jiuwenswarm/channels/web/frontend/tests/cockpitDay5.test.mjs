@@ -448,6 +448,27 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
   assert.ok(geom.matchedArrows.some((a) => a.from.candidate.id === 'stock_q4km' && a.to.candidate.id === 'q4km_opt'));
 });
 
+test('wave Roofline highlights the pooled per-quant memory frontier and deduplicates ties', () => {
+  const candidate = (id, quant, vram, decode) => ({
+    id, quant, evaluated: true, eligible: true, vram_peak_mib: vram, decode_tok_s: decode, ttft_ms: 95,
+  });
+  const first = { wave_id: 'earlier', candidates: [
+    candidate('efficient', 'Q2_K', 3000, 450),
+    candidate('dominated', 'Q2_K', 3100, 430),
+  ] };
+  const latest = { wave_id: 'later', candidates: [
+    candidate('tied', 'Q2_K', 3000, 450),
+    candidate('faster', 'Q2_K', 3500, 490),
+    candidate('separate-quant', 'Q4_K_M', 3900, 410),
+    candidate('missing-vram', 'Q2_K', null, 550),
+  ] };
+  const geometry = computeWaveDualLogLogRoofline([first, latest], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
+  assert.deepEqual(
+    geometry.points.filter((point) => point.isPareto).map((point) => point.candidate.id),
+    ['efficient', 'faster', 'separate-quant'],
+  );
+});
+
 test('buildContinuousRunSchedule anchors iteration 1 to baseline and sets parent_winner=latest on 2..K (Issue #258)', () => {
   const sched = buildContinuousRunSchedule({
     iterationsK: 8,

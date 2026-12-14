@@ -766,3 +766,83 @@ def test_gpu_locks_fail_closed_and_release_the_pair(tmp_path, monkeypatch):
             pass
     with gpu_locks([first, second]):
         pass
+
+
+def test_cockpit_wave_memory_receipt_formats(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    for number in range(39, 50):
+        wave = tmp_path / f'run5-{number}'
+        wave.mkdir()
+        key = ('peak_vram_mb', 'vram_mib', 'memory_mib')[number % 3]
+        row = {'id': 'winner', 'gpu': 0, 'quant': 'Q2_K', 'fresh_decode_mean': 450 + number,
+               'ttft_ms': 95, 'parity': True}
+        (wave / 'leaderboard.json').write_text(json.dumps({'results': [dict(row, vram_peak_mib=None)]}))
+        (wave / 'results.json').write_text(json.dumps({'results': [
+            {'id': 'winner', 'gpu': 0, key: 3100 + number},
+            {'id': 'winner', 'gpu': 1, key: 9900},
+        ]}))
+    scanned = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']
+    assert {row['wave_id']: row['best_vram_mib'] for row in scanned['carryover_progression']} == {
+        f'run5-{number}': 3100 + number for number in range(39, 50)
+    }
+
+
+def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    wave = tmp_path / 'paired-baseline'
+    wave.mkdir()
+    (wave / 'results.json').write_text(json.dumps({'target_profile': 'bluezone-sm89', 'results': [
+        {'id': 'stock', 'role': 'stock', 'quant': 'Q4_K_M', 'decode_tok_s': 300, 'memory_mib': 4800},
+    ]}))
+    (wave / 'seed-runtime-results.json').write_text(json.dumps([
+        {'id': 'seed', 'quant': 'Q4_K_M', 'decode_tok_s': 552, 'parity': True, 'stage1_ok': True,
+         'gpu_results': {'tier2': [{'peak_vram_mb': 5100, 'ttft_p95_ms': 110},
+                                   {'vram_mib': 5200, 'ttft_p95_ms': 147}]}},
+    ]))
+    measured = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']['waves'][0]
+    assert measured['best_vram_mib'] == 5200
+    assert measured['best_candidate_id'] == 'seed'
+    assert measured['candidates'][0]['ttft_ms'] == 147
+
+
+def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    campaign_root = tmp_path / 'climb'
+    sprint = tmp_path / 'sprint'
+    sprint.mkdir()
+    campaign_id = 'crun-012345abcdef'
+    wave_id = f'gui-wave-{campaign_id}-iter2'
+    wave = campaign_root / wave_id
+    wave.mkdir(parents=True)
+    profile = {'schema': 'factory.kernel-profile/1', 'profiler_tier': 'tier3a_nsys',
+               'achieved_gbps': 412, 'bottleneck_class': 'memory_bw',
+               'provenance': {'target_profile': 'bluezone-sm89'}, 'launches_per_tok': None,
+               'launch_overhead_ms': None, 'dram_bytes_per_tok': None, 'arithmetic_intensity': None,
+               'cuda_graph_active': None, 'recommended_cc_targets': [],
+               'top_kernels': [{'name': 'mul_mat', 'op_type': 'MUL_MAT', 'calls_per_tok': 1,
+                                'total_us': 100, 'pct_of_decode': 60, 'est_dram_bytes': None}]}
+    old = sprint / 'live-tier3a-kernel-profile.json'
+    old.write_text(json.dumps(dict(profile, achieved_gbps=300)))
+    os.utime(old, (1, 1))
+    (wave / 'input-kernel-profile.json').write_text(json.dumps(profile))
+    campaigns = campaign_root / '.campaigns'
+    campaigns.mkdir()
+    receipt = campaigns / f'{campaign_id}.json'
+    status = {'schema': 'factory.continuous-run/1', 'campaign_id': campaign_id,
+              'status': 'running', 'current_iteration': 2, 'iterations_k': 5, 'wave_id': wave_id,
+              'updated_at': 10}
+    receipt.write_text(json.dumps(status))
+    intent = wave / 'intent-stage'
+    intent.mkdir()
+    (intent / 'status.json').write_text(json.dumps({'state': 'running', 'phase': 'model'}))
+    with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='',
+                                      rsi_ops_dir=tmp_path / 'rsi')) as client:
+        snap = client.get('/api/factory/cockpit/snapshot').json()
+        assert snap['kernel_profile']['achieved_gbps'] == 412
+        assert snap['kernel_profile']['source'] == f'{wave_id}/input-kernel-profile.json'
+        campaign = snap['continuous_runs']['campaigns'][0]
+        assert snap['continuous_runs']['active_campaign_id'] == campaign_id
+        assert (campaign['current_iteration'], campaign['iterations_k'], campaign['phase']) == (2, 5, 'Intent · Model')
+        assert client.get('/api/factory/cockpit/continuous-runs').json()['active_campaign_id'] == campaign_id
+        receipt.write_text(json.dumps(dict(status, status='completed')))
+        assert client.get('/api/factory/cockpit/snapshot').json()['continuous_runs']['active_campaign_id'] is None

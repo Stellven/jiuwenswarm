@@ -316,3 +316,110 @@ def test_harness_detects_browser_and_layout_regressions(browser, tmp_path):
         for expected in ("sentinel exception", "sentinel console error", "HTTP 503",
                          "Unexpected WebSocket", "Unable to connect", "persisted for over three seconds"):
             assert any(expected in issue for issue in state.health), state.health
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    wave = upstream["cdr_waves"]["waves"][0]
+    candidate = wave["candidates"][0]
+    candidate.update(decode_tok_s=999.9, ttft_ms=99.9, vram_peak_mib=5158, is_pareto=True)
+    wave["candidates"].extend([
+        dict(candidate, id=f"history-{index}", decode_tok_s=298 + index, is_pareto=False)
+        for index in range(32)
+    ])
+    wave.update(best_decode_tok_s=999.9, best_vram_mib=5158)
+    upstream["cdr_waves"]["waves"].insert(0, dict(
+        wave, wave_id="prior", label="prior", best_decode_tok_s=450, best_vram_mib=4700,
+        candidates=[dict(candidate, id="prior-q4", quant="Q4_K_M", decode_tok_s=450, vram_peak_mib=4700)],
+    ))
+    active = {"campaign_id": "crun-012345abcdef", "status": "running", "current_iteration": 3,
+              "iterations_k": 5, "phase": "Intent · Model", "iterations": [], "updated_at": 1}
+    upstream["continuous_runs"] = {"active_campaign_id": active["campaign_id"], "campaigns": [active]}
+    upstream["kernel_profile"] = {
+        "schema": "factory.kernel-profile/1", "profiler_tier": "tier3a_nsys", "achieved_gbps": 412,
+        "bottleneck_class": "memory_bw", "provenance": {"target_profile": "bluezone-sm89"},
+        "top_kernels": [{"name": "mul_mat", "op_type": "MUL_MAT", "pct_of_decode": 60}],
+        "recommended_cc_targets": [{"cc_id": "backend.build_quantized_matmul_kernel"}],
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json=[])
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content,
+                          content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(OFFLINE_ORIGIN)
+        tile = page.get_by_test_id("factory-runs-active-campaign")
+        expect(tile).to_contain_text("crun-012345abcdef")
+        expect(tile).to_contain_text("Iter 3/5")
+        expect(tile).to_contain_text("Intent · Model")
+        tile.click()
+        expect(page.get_by_test_id("continuous-run-progress-banner")).to_contain_text("crun-012345abcdef")
+        page.get_by_role("button", name=re.compile(r"^Live Benchmarking")).click()
+        expect(page.get_by_role("button", name="Running iter 3/5", exact=True)).to_have_count(2)
+        gate = page.get_by_test_id("factory-runs-latency-memory-gate")
+        expect(gate).to_contain_text("PASS ✓")
+        expect(gate).to_contain_text("99.9 ms")
+        expect(gate).to_contain_text("5,158")
+        profile = page.get_by_test_id("factory-runs-kernel-profile")
+        for value in ("tier3a_nsys", "412", "736", "MUL_MAT", "60.0%", "backend.build_quantized_matmul_kernel"):
+            expect(profile).to_contain_text(value)
+        expect(page.get_by_test_id("factory-runs-roofline-calibration")).to_contain_text("tier3a_nsys")
+        expect(page.get_by_role("button", name="Q4_K_M", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Q2_K", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Smoke / Ref", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name=re.compile(r"^Track B x86")).first).to_be_visible()
+        expect(page.get_by_role("button", name="IQ2_XS (2-bit)", exact=True)).to_have_count(0)
+
+        for pane in ("throughput", "ttft"):
+            chart = page.get_by_test_id(f"{pane}-roofline-pane")
+            label = chart.get_by_test_id("factory-runs-roofline-callout")
+            expect(label).to_be_visible()
+            assert label.evaluate("""label => {
+                const box = label.getBBox();
+                const plot = label.ownerSVGElement.querySelector('[data-roofline-plot]').getBBox();
+                const markers = label.ownerSVGElement.querySelectorAll('[data-roofline-marker]');
+                return box.x >= plot.x && box.y >= plot.y &&
+                    box.x + box.width <= plot.x + plot.width &&
+                    box.y + box.height <= plot.y + plot.height &&
+                    [...markers].every(marker => {
+                        const dot = marker.getBBox();
+                        return box.x + box.width <= dot.x || dot.x + dot.width <= box.x ||
+                            box.y + box.height <= dot.y || dot.y + dot.height <= box.y;
+                    });
+            }""")
+            expect(chart.locator('[data-roofline-marker][opacity="0.35"]').first).to_be_visible()
+
+        expect(page.get_by_test_id("hill-climb-runs-table").get_by_text("5,158 MiB", exact=True)).to_be_visible()
+        expect(page.get_by_test_id("factory-runs-hillclimb-memory-envelope")).to_have_attribute("d", re.compile(r"M .+ L "))
+        page.get_by_role("button", name="Q4_K_M", exact=True).click()
+        expect(page.get_by_test_id("throughput-roofline-pane").get_by_test_id("factory-runs-roofline-callout")).to_have_text(
+            "450.0 tok/s (Q4_K_M)"
+        )
+        page.get_by_role("button", name=re.compile(r"SPARK GB10")).click()
+        expect(page.get_by_role("button", name="IQ2_XS (2-bit)", exact=True).first).to_be_visible()
+        expect(page.get_by_role("button", name="Q4_K_M", exact=True)).to_have_count(0)
+
+        page.get_by_role("button", name="All Strata", exact=True).click()
+        candidate["vram_peak_mib"] = 16377
+        upstream["continuous_runs"]["active_campaign_id"] = None
+        page.reload()
+        expect(page.get_by_role("button", name="Start Continuous Run →", exact=True)).to_have_count(2)
+        expect(gate).to_contain_text("FAIL")
+        candidate["vram_peak_mib"] = None
+        page.reload()
+        expect(gate).to_contain_text("UNMEASURED")
+    finally:
+        context.close()

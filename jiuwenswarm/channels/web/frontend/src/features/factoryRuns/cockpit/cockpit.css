@@ -1643,3 +1643,72 @@
 
 
 
+
+.ck-kernel-profile {
+  padding: 14px 16px;
+}
+
+.ck-kernel-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr));
+  gap: 18px;
+  margin-top: 12px;
+}
+
+.ck-kernel-bandwidth {
+  font-size: 23px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.ck-kernel-meta {
+  margin-top: 4px;
+  color: #475569;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ck-kernel-heading {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.ck-kernel-ops,
+.ck-kernel-targets {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 10.5px;
+}
+
+.ck-kernel-ops li {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) 1.4fr 5ch;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+
+.ck-kernel-ops strong {
+  text-align: right;
+}
+
+.ck-kernel-bar {
+  height: 6px;
+  border-radius: 6px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.ck-kernel-bar > span {
+  display: block;
+  height: 100%;
+  background: #2563eb;
+}
+
+.ck-kernel-targets {
+  overflow-wrap: anywhere;
+}

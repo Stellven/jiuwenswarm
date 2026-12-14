@@ -86,6 +86,23 @@ def _number(*values):
     return None
 
 
+def peak_vram_mib(row):
+    """Normalize per-card telemetry. Legacy peak_vram_mb stores nvidia-smi MiB."""
+    for key in ("vram_peak_mib", "peak_vram_mib", "peak_vram_mb", "vram_mib", "memory_mib"):
+        value = _number(row.get(key))
+        if value is not None and value > 0:
+            return value
+    gpu_results = _object(row.get("gpu_results"))
+    for samples in (gpu_results.get("tier2"), row.get("per_gpu"), row.get("results")):
+        if isinstance(samples, dict):
+            samples = list(samples.values())
+        peak = max((peak for sample in _records(samples)
+                    if (peak := peak_vram_mib(sample)) is not None), default=None)
+        if peak is not None:
+            return peak
+    return None
+
+
 def _fmt(value, digits=2):
     return "—" if value is None else f"{value:,.{digits}f}"
 
@@ -168,11 +185,17 @@ class Candidate:
 
     @property
     def vram(self):
-        return _number(self.data.get("vram_peak_mib"), self.data.get("peak_vram_mib"))
+        return peak_vram_mib(self.data)
 
     @property
     def ttft(self):
-        return _number(self.data.get("fresh_ttft_mean_ms"), self.data.get("ttft_ms"))
+        direct = _number(self.data.get("ttft_ms_p95"), self.data.get("ttft_p95_ms"),
+                         self.data.get("fresh_ttft_mean_ms"), self.data.get("ttft_ms"))
+        if direct is not None and direct > 0:
+            return direct
+        samples = _records(_object(self.data.get("gpu_results")).get("tier2"))
+        card_ttft = [_number(sample.get("ttft_p95_ms"), sample.get("ttft_ms")) for sample in samples]
+        return max(card_ttft) if card_ttft and all(value and value > 0 for value in card_ttft) else None
 
     @property
     def markers(self):
@@ -368,6 +391,12 @@ def _is_control(candidate_id, row, roles):
     return bool(re.fullmatch(r"(?:wave[0-9]+_)?stock(?:_(?:control|q[0-9]k\w*))?|q[0-9]k\w*_stock", prefix))
 
 
+def _candidate_receipt_key(row):
+    candidate_id = _text(row.get("id"), row.get("combo_id"), row.get("candidate_id"))
+    gpu = row.get("gpu", row.get("gpu_id"))
+    return (candidate_id, gpu) if candidate_id and (gpu is None or type(gpu) in (str, int)) else None
+
+
 def _candidates(wave, bundle, comparison, boards):
     roles = {arm["id"]: arm.get("role") for arm in _records(comparison.get("arms")) if _text(arm.get("id"))}
     deliveries = {row["combo_id"]: row for row in _records(bundle.get("deliveries")) if _text(row.get("combo_id"))}
@@ -383,9 +412,10 @@ def _candidates(wave, bundle, comparison, boards):
         seen = set()
         for result in _records(board.get("results")):
             candidate_id = _text(result.get("id"), result.get("combo_id"), result.get("candidate_id"))
-            if not candidate_id or candidate_id in seen:
+            identity = _candidate_receipt_key(result)
+            if identity is None or identity in seen:
                 continue
-            seen.add(candidate_id)
+            seen.add(identity)
             unmatched.discard(candidate_id)
             data = {**deliveries.get(candidate_id, {}), **result}
             pack = _object(data.get("model_pack"))
@@ -427,13 +457,79 @@ def _observed_regressions(wave):
             wave.decisions.append(("Lab observation", row.id, " · ".join(reasons)))
 
 
-def _read_wave(directory, labels):
+def _result_board(path):
+    raw = _read_optional_results(path)
+    board = {"results": raw} if isinstance(raw, list) else _object(raw)
+    return board if _records(board.get("results")) else {}
+
+
+def _supplement_result_boards(directory, boards):
+    standard = _result_board(directory / "leaderboard.json")
+    if standard:
+        boards["leaderboard.json"] = standard
+    primary_rows = {}
+    for board in boards.values():
+        for row in _records(board.get("results")):
+            identity = _candidate_receipt_key(row)
+            if identity is not None:
+                primary_rows.setdefault(identity, []).append(row)
+
+    # Older paired evaluation receipts name the same arm, runtime and GPU
+    # separately. Preserve that identity when filling a leaderboard field.
+    legacy = _object(_read_optional_results(directory / "results.json"))
+    tier2 = _records(_object(legacy.get("evaluation")).get("tier2"))
+    legacy_peaks = {(row.get("arm"), row.get("runtime"), row.get("gpu")): peak_vram_mib(row)
+                    for row in tier2 if isinstance(row.get("arm"), str)
+                    and isinstance(row.get("runtime"), str) and type(row.get("gpu")) in (str, int)}
+    if legacy_peaks:
+        for rows in primary_rows.values():
+            for row in rows:
+                arm = _object(row.get("choices")).get("C_compute")
+                runtime, gpu = row.get("runtime"), row.get("gpu")
+                if isinstance(arm, str) and isinstance(runtime, str) and type(gpu) in (str, int):
+                    peak = legacy_peaks.get((arm, runtime, gpu))
+                    if peak is not None and peak_vram_mib(row) is None:
+                        row["vram_peak_mib"] = peak
+
+    for path in (directory / "results.json", *sorted(directory.glob("*-results.json"))):
+        if path.is_symlink() or not (result_board := _result_board(path)):
+            continue
+        unseen = []
+        for receipt in _records(result_board["results"]):
+            identity = _candidate_receipt_key(receipt)
+            if identity is None:
+                continue
+            matches = primary_rows.get(identity, [])
+            peak = peak_vram_mib(receipt)
+            for row in matches:
+                if peak is not None and peak_vram_mib(row) is None:
+                    row["vram_peak_mib"] = peak
+            # A telemetry fragment without decode cannot become a measured candidate.
+            if not matches and Candidate("", "", "", receipt, {}, False, True).decode is not None:
+                unseen.append(receipt)
+                primary_rows[identity] = [receipt]
+        if unseen:
+            boards[path.name] = dict(result_board, results=unseen)
+
+
+def _read_optional_results(path):
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return _load(path)
+    except ValueError:
+        return None
+
+
+def _read_wave(directory, labels, *, supplemental_results=False):
     if not directory.is_dir():
         raise ValueError(f"{directory}: expected a run directory")
     files = {name: _load(directory / name) for name in ARTIFACTS if (directory / name).is_file()}
     boards = {path.name: _load(path) for path in sorted(directory.glob("*-leaderboard.json"))}
     boards = {name: {"results": value} if isinstance(value, list) else _object(value)
               for name, value in boards.items()}
+    if supplemental_results:
+        _supplement_result_boards(directory, boards)
     if not files and not boards:
         raise ValueError(f"{directory}: no recognized Factory artifacts")
     intent = _object(files.get("intent.json"))

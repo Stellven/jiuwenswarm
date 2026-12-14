@@ -15,7 +15,8 @@ import {
   dualLogYTtft,
   dualLogYThroughput,
   formatRooflineSubstitution,
-  resolveActiveHardwareProfile,
+  activeContinuousCampaign,
+  type ResolvedHardwareContext,
   type CockpitArtifactKind,
   type DualRooflinePoint,
   type HardwareProfileId,
@@ -30,12 +31,16 @@ import {
 } from './trackB/trackBApi';
 import { CdrWaveCarryoverPanel } from './CdrWaveCarryoverPanel';
 import { HillClimbTrajectoryPanel } from './HillClimbTrajectoryPanel';
+import { KernelProfileCard } from './KernelProfileCard';
+import { RooflineCallout } from './RooflineCallout';
 
-export type BenchmarkFocusDim = 'all' | BenchmarkDimensionKey | 'repo_factory' | RooflineStratum;
+export type BenchmarkFocusDim = 'all' | BenchmarkDimensionKey | 'repo_factory' | 'q4_k_m' | 'q2_k' | RooflineStratum;
 
 interface LiveBenchmarkingPageProps {
   snapshot: CockpitSnapshot | null;
   focusDim: BenchmarkFocusDim;
+  resolvedHw: ResolvedHardwareContext;
+  onChangeProfile: (profile: HardwareProfileId) => void;
   selectedCycleIndex: number | null;
   trackBRuns?: TrackBRun[];
   trackBOnline?: boolean;
@@ -140,6 +145,8 @@ function renderStratumMarker(
 export function LiveBenchmarkingPage({
   snapshot,
   focusDim,
+  resolvedHw,
+  onChangeProfile,
   selectedCycleIndex,
   trackBRuns = [],
   trackBOnline = false,
@@ -150,8 +157,6 @@ export function LiveBenchmarkingPage({
   onOpenTrackB,
   onOpenWaveIntake,
 }: LiveBenchmarkingPageProps) {
-  const [profileOverride, setProfileOverride] = useState<HardwareProfileId | null>(null);
-  const [waveQuantFilter, setWaveQuantFilter] = useState<string>('ALL');
   const [expandedRoofline, setExpandedRoofline] = useState<Record<'decode' | 'ttft' | 'repo_factory', boolean>>({
     decode: false,
     ttft: false,
@@ -159,12 +164,17 @@ export function LiveBenchmarkingPage({
   });
   const [hovered, setHovered] = useState<DualTooltipState | null>(null);
 
-  const resolvedHw = useMemo(
-    () => resolveActiveHardwareProfile(snapshot, profileOverride),
-    [profileOverride, snapshot],
-  );
   const activeProfile = resolvedHw.profile;
   const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
+  const campaign = activeContinuousCampaign(snapshot);
+  const continuousRunLabel = campaign
+    ? `Running iter ${campaign.current_iteration}/${campaign.iterations_k}`
+    : 'Start Continuous Run →';
+  const kernelProfile = snapshot?.kernel_profile;
+  const activeKernelProfile = kernelProfile &&
+    (kernelProfile.provenance?.target_profile === activeProfile.id ||
+      (!kernelProfile.provenance?.target_profile && isBluezoneSm89))
+    ? kernelProfile : undefined;
 
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackBRuns), [trackBRuns]);
   const bench = snapshot?.live_benchmark;
@@ -181,7 +191,7 @@ export function LiveBenchmarkingPage({
       ),
     [cdrWaves?.waves],
   );
-  const useWavePlot = isBluezoneSm89 && sm89Waves.length > 0;
+  const useWavePlot = isBluezoneSm89;
 
   const activeScorecardPoint = useMemo(() => {
     if (selectedCycleIndex !== null && series[selectedCycleIndex]?.measured) {
@@ -212,20 +222,18 @@ export function LiveBenchmarkingPage({
     return dualGeom.matchedArrows.filter((a) => a.stratum === activeStratumFilter);
   }, [activeStratumFilter, dualGeom.matchedArrows]);
 
-  const visibleWavePoints = useMemo(() => {
-    if (waveQuantFilter === 'ALL') return waveGeom.points;
-    return waveGeom.points.filter((p) => p.quantKey === waveQuantFilter);
-  }, [waveGeom.points, waveQuantFilter]);
-
+  const waveQuantFilter = focusDim === 'q4_k_m' || focusDim === 'q2_k' ? focusDim.toUpperCase() : null;
   const visibleWaveArrows = useMemo(() => {
-    if (waveQuantFilter === 'ALL') return waveGeom.matchedArrows;
-    return waveGeom.matchedArrows.filter((a) => a.quantKey === waveQuantFilter);
-  }, [waveGeom.matchedArrows, waveQuantFilter]);
-
-  const waveQuants = useMemo(
-    () => Array.from(new Set(waveGeom.points.map((p) => p.quantKey))),
-    [waveGeom.points],
-  );
+    if (focusDim === 'smoke') return [];
+    return waveGeom.matchedArrows.filter((arrow) => !waveQuantFilter || arrow.quantKey === waveQuantFilter);
+  }, [focusDim, waveGeom.matchedArrows, waveQuantFilter]);
+  const visibleWavePoints = useMemo(() => waveGeom.points.filter((point) => {
+    if (waveQuantFilter) return point.quantKey === waveQuantFilter;
+    if (focusDim === 'smoke') {
+      return point.candidate.control || /smoke|ref(?:erence)?/i.test(point.quantKey);
+    }
+    return true;
+  }), [focusDim, waveGeom.points, waveQuantFilter]);
 
   const pointByCycle = useMemo(() => {
     const m = new Map<number, DualRooflinePoint>();
@@ -234,18 +242,33 @@ export function LiveBenchmarkingPage({
   }, [dualGeom.points]);
 
   const latestSpark = visibleSparkPoints[visibleSparkPoints.length - 1] ?? null;
-  const bestWavePoint = useMemo(() => {
-    const eligible = waveGeom.points.filter((p) => p.candidate.eligible && p.candidate.decode_tok_s !== null);
-    if (eligible.length === 0) return waveGeom.points[waveGeom.points.length - 1] ?? null;
-    return eligible.sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
-  }, [waveGeom.points]);
+  const bestWavePoint = useMemo(() =>
+    visibleWavePoints.reduce<WaveRooflinePoint | null>((best, point) =>
+      point.candidate.eligible && (point.candidate.decode_tok_s ?? 0) > (best?.candidate.decode_tok_s ?? 0)
+        ? point : best, null),
+  [visibleWavePoints]);
+  const isWaveStock = (node: WaveRooflinePoint) => visibleWaveArrows.some(({ from }) => from === node);
+  const isWaveHighlight = (node: WaveRooflinePoint) =>
+    node === bestWavePoint || node.isPareto ||
+    (focusDim === 'smoke' && node.candidate.control) ||
+    isWaveStock(node);
+  const plottedWavePoints = [...visibleWavePoints].sort((a, b) =>
+    Number(isWaveHighlight(a)) - Number(isWaveHighlight(b)) ||
+    Number(a === bestWavePoint) - Number(b === bestWavePoint),
+  );
+  const sparkCallout = visibleSparkPoints.find((point) => point.isLatest) ?? visibleSparkPoints.at(-1);
+  const isSparkHighlight = (node: DualRooflinePoint) =>
+    node === sparkCallout || node.isPareto || node.isBaseline || selectedCycleIndex === node.seriesIndex;
+  const plottedSparkPoints = [...visibleSparkPoints].sort((a, b) =>
+    Number(isSparkHighlight(a)) - Number(isSparkHighlight(b)) || Number(a === sparkCallout) - Number(b === sparkCallout),
+  );
 
   const paretoCount = useMemo(
     () =>
       useWavePlot
-        ? waveGeom.points.filter((p) => p.candidate.is_pareto).length
+        ? visibleWavePoints.filter((p) => p.isPareto).length
         : dualGeom.points.filter((p) => p.isPareto).length,
-    [dualGeom.points, useWavePlot, waveGeom.points],
+    [dualGeom.points, useWavePlot, visibleWavePoints],
   );
 
   const toggleRooflineCalc = (key: 'decode' | 'ttft' | 'repo_factory') => {
@@ -326,6 +349,14 @@ export function LiveBenchmarkingPage({
       ? ttftDim.pct
       : 0;
 
+  const gate3Candidate = bestWavePoint?.candidate;
+  const gate3Memory = gate3Candidate?.vram_peak_mib ?? null;
+  const gate3Ttft = gate3Candidate?.ttft_ms ?? null;
+  const gate3OverCap = gate3Memory !== null && gate3Memory > activeProfile.memoryCapValue;
+  const gate3Verdict = useWavePlot
+    ? gate3OverCap ? 'FAIL' : gate3Memory !== null && gate3Ttft !== null && gate3Ttft > 0 ? 'PASS' : 'UNMEASURED'
+    : !memDim?.measured ? 'UNMEASURED' : memDim.guard_failed ? 'FAIL' : 'PASS';
+
   const { width, height, plotLeft, plotRight, plotTop, plotBottom } = DUAL_ROOFLINE_BOUNDS;
 
   return (
@@ -346,8 +377,9 @@ export function LiveBenchmarkingPage({
                 type="button"
                 className={`ck-sub-btn ${isActive ? 'on-l1' : ''}`}
                 style={{ fontSize: 10.8, padding: '3px 10px' }}
-                onClick={() => setProfileOverride(pid)}
-                data-testid={`profile-select-${pid}`}
+                onClick={() => onChangeProfile(pid)}
+                aria-pressed={isActive}
+                data-testid={`factory-runs-benchmark-profile-${pid}`}
               >
                 {prof.shortName} · {pid === 'bluezone-sm89' ? 'Granite-4.0-H-Tiny' : 'MiMo'}
                 {hasData ? ' ●' : ''}
@@ -368,8 +400,9 @@ export function LiveBenchmarkingPage({
               className="ck-btn ck-btn-l2"
               style={{ padding: '3px 10px', fontSize: 10.5 }}
               onClick={onOpenWaveIntake}
+              data-testid="factory-runs-benchmark-continuous-run"
             >
-              Continuous Run (K=8) / New Wave →
+              {continuousRunLabel}
             </button>
           )}
         </div>
@@ -607,32 +640,18 @@ export function LiveBenchmarkingPage({
         </div>
 
         <div
-          className={`ck-gate-box ${
-            useWavePlot
-              ? bestWavePoint?.candidate.vram_peak_mib !== null &&
-                bestWavePoint?.candidate.vram_peak_mib !== undefined &&
-                bestWavePoint.candidate.vram_peak_mib <= activeProfile.memoryCapValue
-                ? 'is-pass'
-                : 'is-inconclusive'
-              : !memDim?.measured
-                ? 'is-inconclusive'
-                : memDim.guard_failed
-                  ? 'is-fail'
-                  : 'is-pass'
-          }`}
+          className={`ck-gate-box ${gate3Verdict === 'PASS' ? 'is-pass' : gate3Verdict === 'FAIL' ? 'is-fail' : 'is-inconclusive'}`}
+          data-testid="factory-runs-latency-memory-gate"
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0f172a' }}>
             <span>Gate 3 · Latency &amp; Memory</span>
-            <span className="ck-mono" style={{ color: '#166534' }}>
-              {useWavePlot
-                ? bestWavePoint?.candidate.vram_peak_mib !== null && bestWavePoint?.candidate.vram_peak_mib !== undefined
-                  ? `${bestWavePoint.candidate.vram_peak_mib.toLocaleString()} / 16,376 MiB`
-                  : 'UNMEASURED'
-                : memDim?.measured
-                  ? `${memDim.raw_display} / 108G`
-                  : 'UNMEASURED'}
-            </span>
+            <span className="ck-mono">{gate3Verdict === 'PASS' ? 'PASS ✓' : gate3Verdict}</span>
           </div>
+          <span style={{ color: '#475569' }}>
+            {useWavePlot
+              ? `${gate3Ttft === null ? 'TTFT unmeasured' : `${gate3Ttft.toFixed(1)} ms TTFT`} · ${gate3Memory === null ? 'VRAM unmeasured' : `${gate3Memory.toLocaleString()} MiB peak`}`
+              : memDim?.measured ? memDim.raw_display : 'Memory unmeasured'}
+          </span>
           <span style={{ color: '#475569' }}>{activeProfile.memoryGuardLabel}</span>
         </div>
 
@@ -827,10 +846,21 @@ export function LiveBenchmarkingPage({
             <span>
               Roofline Coordinates — {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]} (Log-Log Axes)
             </span>
-            <span className="ck-pill ck-pill-amber ck-mono" style={{ fontSize: 9.5 }}>
-              {(useWavePlot ? waveGeom.points : dualGeom.points).some((point) => point.decodeIntensitySource === 'measured')
-                ? 'Decode I / I* · measured where marked · TTFT modeled'
-                : 'I / I* · modeled estimate'}
+            <span
+              className={`ck-pill ${
+                activeKernelProfile ||
+                (useWavePlot ? waveGeom.points : dualGeom.points).some((point) => point.decodeIntensitySource === 'measured')
+                  ? 'ck-pill-l2'
+                  : 'ck-pill-amber'
+              } ck-mono`}
+              style={{ fontSize: 9.5 }}
+              data-testid="factory-runs-roofline-calibration"
+            >
+              {activeKernelProfile
+                ? `Profile measured · ${activeKernelProfile.profiler_tier}`
+                : (useWavePlot ? waveGeom.points : dualGeom.points).some((point) => point.decodeIntensitySource === 'measured')
+                  ? 'Decode I / I* · measured where marked · TTFT modeled'
+                  : 'Calibration pending'}
             </span>
             <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>
               {useWavePlot
@@ -844,50 +874,6 @@ export function LiveBenchmarkingPage({
           </div>
 
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 10.6 }}>
-            {useWavePlot ? (
-              <>
-                <button
-                  type="button"
-                  className={`ck-metric-toggle ${waveQuantFilter === 'ALL' ? 'on' : ''}`}
-                  style={waveQuantFilter === 'ALL' ? { background: '#0f172a' } : undefined}
-                  onClick={() => setWaveQuantFilter('ALL')}
-                >
-                  All Quants
-                </button>
-                {waveQuants.map((q) => {
-                  const qColor = activeProfile.quantCeilings[q]?.color ?? '#2563eb';
-                  const isOn = waveQuantFilter === q;
-                  return (
-                    <button
-                      key={q}
-                      type="button"
-                      className={`ck-metric-toggle ${isOn ? 'on' : ''}`}
-                      style={isOn ? { background: qColor } : undefined}
-                      onClick={() => setWaveQuantFilter(isOn ? 'ALL' : q)}
-                    >
-                      {q.includes('Q2') ? '●' : '■'} {q}
-                    </button>
-                  );
-                })}
-              </>
-            ) : (
-              (['iq2_xs', 'mxfp4', 'smoke'] as const).map((s) => {
-                const m = ROOFLINE_STRATUM_META[s];
-                const isSelected = activeStratumFilter === s;
-                return (
-                  <button
-                    key={s}
-                    type="button"
-                    className={`ck-metric-toggle ${isSelected ? 'on' : ''}`}
-                    style={isSelected ? { background: m.color } : undefined}
-                    onClick={() => onChangeFocusDim(isSelected ? 'all' : s)}
-                    data-testid={`stratum-filter-${s}`}
-                  >
-                    {s === 'iq2_xs' ? '●' : s === 'mxfp4' ? '■' : '○'} {m.label}
-                  </button>
-                );
-              })
-            )}
             <button
               type="button"
               className="ck-src-btn ck-src-btn-l2"
@@ -988,6 +974,8 @@ export function LiveBenchmarkingPage({
             )}
 
             <svg viewBox={`0 0 ${width} ${height}`} width="100%" xmlns="http://www.w3.org/2000/svg" data-testid="throughput-roofline-svg">
+              <rect data-roofline-plot x={plotLeft} y={plotTop} width={plotRight - plotLeft} height={plotBottom - plotTop} fill="none" />
+
               <defs>
                 <marker id="ck-arr-thr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a" />
@@ -1095,18 +1083,21 @@ export function LiveBenchmarkingPage({
                       data-testid={`thr-matched-arrow-${arr.quantKey}`}
                     />
                   ))}
-                  {visibleWavePoints.map((node, i) => {
-                    const r = node.isLatestWinner ? 6.2 : 4.8;
+                  {plottedWavePoints.map((node, i) => {
+                    const highlighted = isWaveHighlight(node);
+                    const r = node === bestWavePoint ? 6.2 : highlighted ? 4.5 : 3;
                     const shape = node.quantKey.includes('Q2') ? 'circle' : 'square';
                     return (
                       <g
                         key={`wt-pt-${node.waveId}-${node.candidate.id}-${i}`}
+                        data-roofline-marker
+                        opacity={highlighted ? 1 : 0.35}
                         style={{ cursor: 'pointer' }}
                         onMouseEnter={(e) => handleWaveHover(e, 'throughput', node)}
                         onMouseLeave={() => setHovered(null)}
-                        data-testid={node.isLatestWinner ? 'thr-latest-point' : undefined}
+                        data-testid={node === bestWavePoint ? 'thr-latest-point' : undefined}
                       >
-                        {node.candidate.is_pareto && (
+                        {node.isPareto && (
                           <circle cx={node.decodeX} cy={node.decodeY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
                         )}
                         {renderStratumMarker(
@@ -1115,12 +1106,7 @@ export function LiveBenchmarkingPage({
                           node.decodeY,
                           r,
                           node.candidate.eligible ? node.color : '#dc2626',
-                          '#ffffff',
-                        )}
-                        {node.isLatestWinner && (
-                          <text x={node.decodeX + 9} y={node.decodeY + 3.5} fill="#0f172a" fontSize="9.2" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
-                            {node.candidate.decode_tok_s?.toFixed(1)} tok/s ({node.quantKey})
-                          </text>
+                          isWaveStock(node) ? '#0f172a' : '#ffffff',
                         )}
                       </g>
                     );
@@ -1143,13 +1129,16 @@ export function LiveBenchmarkingPage({
                       data-testid={`thr-matched-arrow-${arr.stratum}`}
                     />
                   ))}
-                  {visibleSparkPoints.map((node) => {
+                  {plottedSparkPoints.map((node) => {
                     const meta = ROOFLINE_STRATUM_META[node.stratum];
                     const isSelected = selectedCycleIndex === node.seriesIndex;
-                    const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
+                    const highlighted = isSparkHighlight(node);
+                    const r = node === sparkCallout || isSelected ? 6.2 : highlighted ? 4.5 : 3;
                     return (
                       <g
                         key={`t-pt-${node.point.cycle}`}
+                        data-roofline-marker
+                        opacity={highlighted ? 1 : 0.35}
                         style={{ cursor: 'pointer' }}
                         onMouseEnter={(e) => handleSparkHover(e, 'throughput', node)}
                         onMouseLeave={() => setHovered(null)}
@@ -1167,16 +1156,20 @@ export function LiveBenchmarkingPage({
                           node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
                           '#ffffff',
                         )}
-                        {node.isLatest && (
-                          <text x={node.decodeX + 9} y={node.decodeY + 3.5} fill="#0f172a" fontSize="9.3" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
-                            {node.point.generation_label} ({node.decodeRawDisplay})
-                          </text>
-                        )}
                       </g>
                     );
                   })}
                 </>
               )}
+              {useWavePlot
+                ? bestWavePoint && (
+                    <RooflineCallout x={bestWavePoint.decodeX} y={bestWavePoint.decodeY}
+                      label={`${bestWavePoint.candidate.decode_tok_s?.toFixed(1)} tok/s (${bestWavePoint.quantKey})`} markers={visibleWavePoints} />
+                  )
+                : sparkCallout && (
+                    <RooflineCallout x={sparkCallout.decodeX} y={sparkCallout.decodeY}
+                      label={`${sparkCallout.point.generation_label} (${sparkCallout.decodeRawDisplay})`} markers={visibleSparkPoints} />
+                  )}
             </svg>
           </div>
 
@@ -1236,6 +1229,8 @@ export function LiveBenchmarkingPage({
             )}
 
             <svg viewBox={`0 0 ${width} ${height}`} width="100%" xmlns="http://www.w3.org/2000/svg" data-testid="ttft-roofline-svg">
+              <rect data-roofline-plot x={plotLeft} y={plotTop} width={plotRight - plotLeft} height={plotBottom - plotTop} fill="none" />
+
               <defs>
                 <marker id="ck-arr-ttft" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a" />
@@ -1328,7 +1323,7 @@ export function LiveBenchmarkingPage({
 
               {useWavePlot ? (
                 <>
-                  {visibleWaveArrows.map((arr) => (
+                  {visibleWaveArrows.filter(({ from, to }) => from.candidate.ttft_ms !== null && to.candidate.ttft_ms !== null).map((arr) => (
                     <line
                       key={`wl-arr-${arr.quantKey}`}
                       x1={arr.from.ttftX}
@@ -1343,18 +1338,21 @@ export function LiveBenchmarkingPage({
                       data-testid={`ttft-matched-arrow-${arr.quantKey}`}
                     />
                   ))}
-                  {visibleWavePoints.map((node, i) => {
-                    const r = node.isLatestWinner ? 6.2 : 4.8;
+                  {plottedWavePoints.filter((point) => point.candidate.ttft_ms !== null).map((node, i) => {
+                    const highlighted = isWaveHighlight(node);
+                    const r = node === bestWavePoint ? 6.2 : highlighted ? 4.5 : 3;
                     const shape = node.quantKey.includes('Q2') ? 'circle' : 'square';
                     return (
                       <g
                         key={`wl-pt-${node.waveId}-${node.candidate.id}-${i}`}
+                        data-roofline-marker
+                        opacity={highlighted ? 1 : 0.35}
                         style={{ cursor: 'pointer' }}
                         onMouseEnter={(e) => handleWaveHover(e, 'ttft', node)}
                         onMouseLeave={() => setHovered(null)}
-                        data-testid={node.isLatestWinner ? 'ttft-latest-point' : undefined}
+                        data-testid={node === bestWavePoint ? 'ttft-latest-point' : undefined}
                       >
-                        {node.candidate.is_pareto && (
+                        {node.isPareto && (
                           <circle cx={node.ttftX} cy={node.ttftY} r={r + 3.5} fill="none" stroke="#f59e0b" strokeWidth="1.8" />
                         )}
                         {renderStratumMarker(
@@ -1363,12 +1361,7 @@ export function LiveBenchmarkingPage({
                           node.ttftY,
                           r,
                           node.candidate.eligible ? node.color : '#dc2626',
-                          '#ffffff',
-                        )}
-                        {node.isLatestWinner && node.candidate.ttft_ms !== null && (
-                          <text x={Math.min(plotRight - 96, node.ttftX + 9)} y={node.ttftY + 3.5} fill="#0f172a" fontSize="9.2" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
-                            {node.candidate.ttft_ms.toFixed(1)} ms
-                          </text>
+                          isWaveStock(node) ? '#0f172a' : '#ffffff',
                         )}
                       </g>
                     );
@@ -1391,13 +1384,16 @@ export function LiveBenchmarkingPage({
                       data-testid={`ttft-matched-arrow-${arr.stratum}`}
                     />
                   ))}
-                  {visibleSparkPoints.map((node) => {
+                  {plottedSparkPoints.map((node) => {
                     const meta = ROOFLINE_STRATUM_META[node.stratum];
                     const isSelected = selectedCycleIndex === node.seriesIndex;
-                    const r = node.isLatest || isSelected ? 6.2 : node.stratum === 'smoke' ? 4.2 : 5.2;
+                    const highlighted = isSparkHighlight(node);
+                    const r = node === sparkCallout || isSelected ? 6.2 : highlighted ? 4.5 : 3;
                     return (
                       <g
                         key={`l-pt-${node.point.cycle}`}
+                        data-roofline-marker
+                        opacity={highlighted ? 1 : 0.35}
                         style={{ cursor: 'pointer' }}
                         onMouseEnter={(e) => handleSparkHover(e, 'ttft', node)}
                         onMouseLeave={() => setHovered(null)}
@@ -1415,16 +1411,20 @@ export function LiveBenchmarkingPage({
                           node.gateVerdict === 'FAIL' ? '#dc2626' : meta.color,
                           '#ffffff',
                         )}
-                        {node.isLatest && (
-                          <text x={Math.min(plotRight - 108, node.ttftX + 9)} y={node.ttftY + 3.5} fill="#0f172a" fontSize="9.3" fontWeight="800" fontFamily="SF Mono,Menlo,monospace">
-                            {node.point.generation_label} ({node.ttftRawDisplay})
-                          </text>
-                        )}
                       </g>
                     );
                   })}
                 </>
               )}
+              {useWavePlot
+                ? bestWavePoint && bestWavePoint.candidate.ttft_ms !== null && (
+                    <RooflineCallout x={bestWavePoint.ttftX} y={bestWavePoint.ttftY}
+                      label={`${bestWavePoint.candidate.ttft_ms?.toFixed(1)} ms`} markers={visibleWavePoints} />
+                  )
+                : sparkCallout && (
+                    <RooflineCallout x={sparkCallout.ttftX} y={sparkCallout.ttftY}
+                      label={`${sparkCallout.point.generation_label} (${sparkCallout.ttftRawDisplay})`} markers={visibleSparkPoints} />
+                  )}
             </svg>
           </div>
         </div>
@@ -1455,12 +1455,17 @@ export function LiveBenchmarkingPage({
         </div>
       </div>
 
+      {activeKernelProfile && (
+        <KernelProfileCard profile={activeKernelProfile} peakBandwidth={activeProfile.peakBandwidthGBs} />
+      )}
+
       {/* Multi-Run Hill-Climb Trajectory View (Issue #258) */}
       {cdrWaves && cdrWaves.waves.length > 0 && (
         <HillClimbTrajectoryPanel
           waves={cdrWaves.waves}
           activeProfile={activeProfile}
           onStartContinuousRun={onOpenWaveIntake}
+          continuousRunLabel={continuousRunLabel}
         />
       )}
 

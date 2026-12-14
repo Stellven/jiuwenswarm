@@ -411,7 +411,7 @@ export function CdrWaveIntakeCard({
               <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
                 Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
                 {activeCampaign.status === 'running'
-                  ? 'Running'
+                  ? activeCampaign.phase ?? 'Running'
                   : activeCampaign.status === 'stopping_after_current'
                     ? 'Stopping after current run'
                     : activeCampaign.status === 'stopped_gracefully'
@@ -424,7 +424,7 @@ export function CdrWaveIntakeCard({
                 {activeCampaign.campaign_id} · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
               </span>
             </div>
-            {isRunningCampaign && (
+            {isRunningCampaign && !activeCampaign.observed && (
               <button
                 type="button"
                 className="ck-btn"
