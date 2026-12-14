@@ -40,31 +40,11 @@ vf = sub.add_parser('verify', help='verify a Lab Agent bundle offline')
 vf.add_argument('folder')
 rq = sub.add_parser('request-analyze', help='offline per-benchmark request counts, truncation and throughput')
 rq.add_argument('folder')
-qp = sub.add_parser('quality-pins', help='derive exact held-out case and scorer pins from verified GSM8K samples')
-qp.add_argument('--run', required=True)
-qp.add_argument('--benchmark', default='gsm8k_sample')
-qp.add_argument('--pins', required=True, help='trusted JSON object with manifest, report, results and samples SHA-256 values')
-qe = sub.add_parser('quality-evidence', help='acquire paired held-out quality evidence for a pinned Factory plan')
-qe.add_argument('--plan', required=True)
-qe.add_argument('--sources', required=True)
-qe.add_argument('--out', required=True)
 a = ap.parse_args()
 if a.cmd == 'request-analyze':
     import json
     from .requests import analyze_run
     print(json.dumps(analyze_run(a.folder), indent=2))
-elif a.cmd in ('quality-pins', 'quality-evidence'):
-    import json
-    from pathlib import Path
-    from .quality import acquire_quality_pair, gsm8k_accuracy
-    if a.cmd == 'quality-pins':
-        task, _ = gsm8k_accuracy(a.run, a.benchmark, json.loads(Path(a.pins).read_text()))
-        ids = [row['id'] for row in task.pop('cases')]
-        print(json.dumps({**task, 'case_ids': ids}, indent=2))
-    else:
-        acquire_quality_pair(json.loads(Path(a.plan).read_text()),
-                             json.loads(Path(a.sources).read_text()), Path(a.out))
-        print(a.out)
 elif a.cmd in ('pack', 'verify'):
     import json
     from .bundle import pack, verify
