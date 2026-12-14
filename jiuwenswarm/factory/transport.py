@@ -9,34 +9,52 @@ import httpx
 import openai
 
 TRANSIENT_TRANSPORT = 'transient_transport'
+MODEL_DELIVERY_UNKNOWN = 'model_delivery_unknown'
 
 
 class TransientTransportError(RuntimeError):
     """A model call exhausted its transport retry budget."""
 
 
+class ModelDeliveryUnknown(RuntimeError):
+    """A submitted completion may have run without returning a usable response."""
+
+
 class ModelRefusal(RuntimeError):
     """The provider explicitly refused the completion."""
 
 
-def is_transient_transport(exc):
-    """Classify structured provider errors, including causes wrapped by openJiuwen."""
+def _transport_outcome(exc, *, allow_unverified_status_retries):
+    """Inspect structured failures and the causes carried by the SDK and openJiuwen."""
+    outcome = None
     while exc is not None:
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
-            return True
-        # An SDK connection wrapper can also mean a read/write failure after
-        # submission. Only its typed pre-connection cause establishes safety.
+            return TRANSIENT_TRANSPORT
         if isinstance(exc, (openai.APIStatusError, httpx.HTTPStatusError)):
             status = exc.response.status_code
-            if exc.response.headers.get('x-should-retry') == 'false':
-                return False
-            return status in {429, 502, 503, 504} or (
-                isinstance(exc, openai.InternalServerError) and 500 <= status < 600)
+            code = getattr(exc, 'code', None)
+            if status == 424 and code == MODEL_DELIVERY_UNKNOWN:
+                return MODEL_DELIVERY_UNKNOWN
+            retry_vetoed = exc.response.headers.get('x-should-retry') == 'false'
+            if status == 503 and code == 'model_unavailable_before_submission':
+                return None if retry_vetoed else TRANSIENT_TRANSPORT
+            if status in {429, 502, 503, 504} or (
+                isinstance(exc, openai.InternalServerError) and 500 <= status < 600
+            ):
+                if not allow_unverified_status_retries:
+                    return MODEL_DELIVERY_UNKNOWN
+                return None if retry_vetoed else TRANSIENT_TRANSPORT
+            return None
+        # A connection wrapper alone cannot distinguish a lost response from
+        # a failure to connect. Look for a typed cause before deciding.
+        if isinstance(exc, (TimeoutError, ConnectionResetError, httpx.TimeoutException, httpx.NetworkError,
+                            httpx.RemoteProtocolError, openai.APIConnectionError)):
+            outcome = MODEL_DELIVERY_UNKNOWN
         exc = exc.__cause__
-    return False
+    return outcome
 
 
-async def retry_model_call(call):
+async def retry_model_call(call, *, allow_unverified_status_retries=False):
     try:
         retries = max(0, int(os.getenv('FACTORY_TRANSPORT_MAX_RETRIES', '4')))
     except ValueError:
@@ -52,7 +70,10 @@ async def retry_model_call(call):
         try:
             return await call()
         except Exception as exc:
-            if not is_transient_transport(exc):
+            outcome = _transport_outcome(exc, allow_unverified_status_retries=allow_unverified_status_retries)
+            if outcome == MODEL_DELIVERY_UNKNOWN:
+                raise ModelDeliveryUnknown(str(exc)) from exc
+            if outcome != TRANSIENT_TRANSPORT:
                 raise
             if attempt == retries:
                 raise TransientTransportError(

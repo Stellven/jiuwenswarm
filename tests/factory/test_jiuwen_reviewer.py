@@ -95,7 +95,7 @@ def test_reviewer_retry_uses_http_client_owned_by_its_event_loop(tmp_path, monke
 
 @pytest.mark.parametrize(('mode', 'attempts'), [
     ('success', 1), ('transient', 2), ('connect_failure', 2), ('auth', 1),
-    ('uncertain', 1), ('refusal', 1), ('lost_response', 1),
+    ('uncertain', 1), ('refusal', 1), ('lost_response', 1), ('gateway_uncertain', 1), ('retry_veto', 1),
 ])
 def test_reviewer_sdk_with_codex_bridge(monkeypatch, mode, attempts):
     import httpx
@@ -141,6 +141,11 @@ def test_reviewer_sdk_with_codex_bridge(monkeypatch, mode, attempts):
             raise httpx.ReadTimeout('Response lost after request submission', request=request)
         if mode == 'connect_failure' and len(requests) == 1:
             raise httpx.ConnectError('Connection unavailable before HTTP submission', request=request)
+        if mode == 'gateway_uncertain':
+            return httpx.Response(502, json={'error': {'message': 'Fixture gateway failure'}})
+        if mode == 'retry_veto':
+            return httpx.Response(503, headers={'x-should-retry': 'false'},
+                                  json={'error': {'code': 'model_unavailable_before_submission'}})
         return await native.handle_async_request(request)
 
     class LocalClient(httpx.AsyncClient):
@@ -168,4 +173,7 @@ def test_reviewer_sdk_with_codex_bridge(monkeypatch, mode, attempts):
             reviewer(prompt, role='checker')
         assert _classify_error_kind(caught.value) == 'stable_defect'
     assert len(requests) == attempts
-    assert len(dispatched) == (0 if mode in ('auth', 'lost_response') else 1 if mode == 'connect_failure' else attempts)
+    if mode in ('auth', 'lost_response', 'gateway_uncertain', 'retry_veto'):
+        assert not dispatched
+    else:
+        assert len(dispatched) == (1 if mode == 'connect_failure' else attempts)

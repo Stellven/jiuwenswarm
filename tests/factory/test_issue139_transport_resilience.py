@@ -35,6 +35,8 @@ def bridge(monkeypatch):
         step = script.pop(0)
         if isinstance(step, Exception):
             raise step
+        if isinstance(step, httpx.Response):
+            return step
         if isinstance(step, int):
             return httpx.Response(step, json={'error': {'message': f'injected bridge HTTP {step}'}})
         finish = 'tool_calls' if 'tool_calls' in step else 'stop'
@@ -121,7 +123,8 @@ def test_scheduler_exhaustion_releases_the_same_logical_attempt(store, failed_re
 
 
 @pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
-def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path, bridge, monkeypatch, parallel):
+@pytest.mark.parametrize('failure', ['pre_submit', 'lost_response', 'bridge_uncertain', 'gateway_uncertain'])
+def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path, bridge, monkeypatch, parallel, failure):
     task, node = 'retained', 'inspect'
     write_task(store, tmp_path, task, [node], parallel=parallel)
     assert scheduler.finalize(store, task, node, proposal(node, 'final'), 'Inspect')['admitted']
@@ -154,24 +157,43 @@ def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path,
 
     monkeypatch.setattr(agent_runtime, '_run', run)
     script, requests = bridge
-    script.extend([
-        tool_message('signoff', 'factory.node_check', 'start', {'output': f'cc:{CC}'}),
-        httpx.RemoteProtocolError('connection reset'), 500, 502, 503, 504,
-    ])
+    verified_unavailable = httpx.Response(503, json={'error': {'code': 'model_unavailable_before_submission'}})
+    unknown_delivery = httpx.Response(424, headers={'x-should-retry': 'false'},
+                                      json={'error': {'code': 'model_delivery_unknown'}})
+    if failure == 'pre_submit':
+        failures = [httpx.ConnectError('connection unavailable'), httpx.ConnectTimeout('connect timeout'),
+                    verified_unavailable, httpx.PoolTimeout('no connection available'),
+                    httpx.ConnectError('connection still unavailable')]
+        expected_code = 'transient_transport'
+    else:
+        failures = [{
+            'lost_response': httpx.RemoteProtocolError('response lost after submission'),
+            'bridge_uncertain': unknown_delivery,
+            'gateway_uncertain': httpx.Response(502, headers={'x-should-retry': 'false'},
+                                                json={'error': {'message': 'Fixture gateway failure'}}),
+        }[failure]]
+        expected_code = 'model_delivery_unknown'
+    script.extend([tool_message('signoff', 'factory.node_check', 'start', {'output': f'cc:{CC}'}), *failures])
     ctrl = Controller(store=store, grants=['process.exec'],
                       facade=lambda req: agent_runtime.runtime_stream(req, None, role='actor'))
     status = asyncio.run(ctrl.run(task))
     assert status['outcome'] == 'paused' and status['budget_used']['turns'] == 0
-    assert len(requests) == 6 and not script
+    assert len(requests) == 1 + len(failures) and not script
+    assert requests[1:] == [requests[1]] * len(failures)
+    assert scheduler_actions.failures(store, task) == []
     signal, = [o['values'] for o in store.dump(task)['observations'] if o['kind'] == run_pause.ACTOR_UNAVAILABLE]
-    assert signal['code'] == 'transient_transport' and signal['node_id'] == node
+    assert signal['code'] == expected_code and signal['node_id'] == node
     signoff, = receipts
     assert checks.status(task, node)['node_verification']['signoff_ids'] == {CC: signoff}
 
-    ctrl.lift_pause(task, 'Bridge restored')
     script.extend([tool_message('verify', 'factory.node_check', 'start', {'output': 'node'}),
                    dict(role='assistant', content='Handoff complete.')])
+    assert asyncio.run(ctrl.resume(task))['outcome'] == 'paused'
+    assert len(requests) == 1 + len(failures)
+    pause = ctrl.lift_pause(task, 'Reconciled the retained sign-off and confirmed the pending handoff')
+    assert pause['action'] == 'resume' and pause['by'] == 'operator'
     asyncio.run(ctrl.resume(task))
+    assert len(requests) == 3 + len(failures) and not script
     completed = graph_node(store, task, node)
     assert completed['state'] == 'done' and completed['evidence_ids'] == receipts
     assert receipts[0] == signoff and [role for role, _ in reviewer.calls] == ['checker', 'node_verifier']

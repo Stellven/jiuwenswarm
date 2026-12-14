@@ -21,7 +21,7 @@ import uuid
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
-from .transport import TRANSIENT_TRANSPORT
+from .transport import MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -184,6 +184,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
 STALL_TURNS = 3
 # Agent turn errors after which the session cannot continue: the controller starts a new session at once.
 SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT', 'TURN_FAILED'}
+ACTOR_TRANSPORT_PAUSES = {TRANSIENT_TRANSPORT, MODEL_DELIVERY_UNKNOWN}
 SCHEDULER_TRIES = 3  # scheduler agent proposals per node before the run pauses on it
 SCHEDULER_MIN_TURN_S = 60  # remaining wall-clock seconds below which no scheduler turn starts
 
@@ -612,22 +613,25 @@ class Controller:
                         tokens.update({key: observed[key] for key in ('input_tokens_details', 'output_tokens_details', 'cached_input_tokens') if key in observed})
                     if kind in {'chat.error', 'error'}:
                         self.last_turn_error = turn_error = payload.get('code') or payload.get('error')
-                        outcome = TRANSIENT_TRANSPORT if turn_error == TRANSIENT_TRANSPORT else 'stream_error'
+                        outcome = turn_error if turn_error in ACTOR_TRANSPORT_PAUSES else 'stream_error'
                         error_detail = str(scrub(payload.get('detail') or payload.get('message') or payload.get('error') or turn_error))[:500]
                 emit({'event': 'turn.end', 'turn': turn})
-                outcome = {TRANSIENT_TRANSPORT: TRANSIENT_TRANSPORT, 'stream_error': 'error'}.get(outcome, 'ok')
+                outcome = {'stream_error': 'error', 'error': 'ok'}.get(outcome, outcome)
         finally:
             telemetry_emit(self.home, 'agent.turn', task_id, turn=turn, start=started,
                            duration_ms=(self.clock() - started) * 1000, tool_calls=calls,
                            tokens=tokens, outcome=outcome)
-        if turn_error == TRANSIENT_TRANSPORT or (
+        if turn_error in ACTOR_TRANSPORT_PAUSES or (
                 turn_error in {'TURN_FAILED', 'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED'}
                 and not produced_work and not (tokens or {}).get('output_tokens')
                 and evidence_signature() == initial_signature):
             from .run_pause import pause
-            reason = (f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
-                      if turn_error == TRANSIENT_TRANSPORT else
-                      f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})')
+            if turn_error == MODEL_DELIVERY_UNKNOWN:
+                reason = f'Actor model delivery uncertain on turn {turn}. Reconcile before resuming. {error_detail}'
+            elif turn_error == TRANSIENT_TRANSPORT:
+                reason = f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
+            else:
+                reason = f'Actor service failed before work on turn {turn}: {turn_error} ({error_detail})'
             pause(self.store, task_id, reason, by='controller',
                   unworked=dict(node_id=node_id, turn=turn, session=session_id or task_id,
                                 code=turn_error, detail=error_detail))

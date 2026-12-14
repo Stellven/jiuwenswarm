@@ -188,9 +188,16 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
 
 
 class _TransportRetryModel(Model):
+    def __init__(self, *, allow_unverified_status_retries: bool, **kwargs):
+        super().__init__(**kwargs)
+        self._allow_unverified_status_retries = allow_unverified_status_retries
+
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
-        reply = await retry_model_call(lambda: invoke(*args, **kwargs))
+        reply = await retry_model_call(
+            lambda: invoke(*args, **kwargs),
+            allow_unverified_status_retries=self._allow_unverified_status_retries,
+        )
         if reply.finish_reason == 'content_filter':
             raise ModelRefusal('Model refused the completion')
         return reply
@@ -206,6 +213,7 @@ def build_openai_model(
     max_retries: int | None = None,
     use_shared_http_client: bool = True,
     retry_transport: bool = False,
+    allow_unverified_status_retries: bool = False,
 ) -> Model:
     """Build an openjiuwen Model pointing strictly at an OpenAI-compatible completions endpoint."""
     client_kwargs: dict[str, Any] = dict(
@@ -227,11 +235,13 @@ def build_openai_model(
     req_kwargs: dict[str, Any] = dict(model=model_name)
     if temperature is not None:
         req_kwargs['temperature'] = float(temperature)
-    model_type = _TransportRetryModel if retry_transport else Model
-    return model_type(
+    model_kwargs = dict(
         model_client_config=ModelClientConfig(**client_kwargs),
         model_config=ModelRequestConfig(**req_kwargs),
     )
+    if retry_transport:
+        return _TransportRetryModel(allow_unverified_status_retries=allow_unverified_status_retries, **model_kwargs)
+    return Model(**model_kwargs)
 
 
 def build_factory_deep_agent(
@@ -264,6 +274,8 @@ def build_factory_deep_agent(
         max_retries=max_retries,
         use_shared_http_client=use_shared_http_client,
         retry_transport=retry_transport,
+        # Preserve the Scheduler's existing HTTP status retry policy.
+        allow_unverified_status_retries=role == 'scheduler',
     )
     if max_iterations is None:
         if role == 'actor':
