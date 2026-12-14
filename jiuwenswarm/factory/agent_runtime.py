@@ -44,17 +44,19 @@ def valid_model_endpoint(endpoint):
         return False
 
 
-def runtime_problems(role, *, model=None):
+def runtime_problems(role, *, model=None, environ=None):
+    env = os.environ if environ is None else environ
     problems = []
-    if not valid_model_endpoint(os.environ.get(BASE_URL, '').strip()):
+    if not valid_model_endpoint(env.get(BASE_URL, '').strip()):
         problems.append(f'{BASE_URL} must name an HTTPS model API or an HTTP loopback endpoint')
-    if not (model or os.environ.get(MODEL[role], '')).strip():
+    if not (model or env.get(MODEL[role], '')).strip():
         problems.append(f'{MODEL[role]} must name the {role} model')
     return problems
 
 
-def read_api_key(name):
-    if filename := os.environ.get(f'{name}_FILE'):
+def read_api_key(name, *, environ=None):
+    env = os.environ if environ is None else environ
+    if filename := env.get(f'{name}_FILE'):
         try:
             secret = Path(filename).read_text(encoding='utf-8').strip()
         except (OSError, UnicodeError):
@@ -62,15 +64,16 @@ def read_api_key(name):
         if not secret:
             raise ValueError(f'{name}_FILE is empty')
         return secret
-    return os.environ.get(name) or 'not-required'
+    return env.get(name) or 'not-required'
 
 
-def model_api_settings(role, model=None):
+def model_api_settings(role, model=None, *, environ=None):
     """Resolve the Factory's model API credentials and model for this role."""
-    if problems := runtime_problems(role, model=model):
+    env = os.environ if environ is None else environ
+    if problems := runtime_problems(role, model=model, environ=env):
         raise ValueError('; '.join(problems))
-    return (read_api_key('FACTORY_AGENT_API_KEY'), os.environ[BASE_URL].strip(),
-            (model or os.environ[MODEL[role]]).strip())
+    return (read_api_key('FACTORY_AGENT_API_KEY', environ=env), env[BASE_URL].strip(),
+            (model or env[MODEL[role]]).strip())
 
 
 MAX_TOOL_RESULT_CHARS = 32000

@@ -23,13 +23,13 @@ import yaml
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
+from .wave_worker_env import ACTOR_MODEL, executor_override, worker_environment
 
 BLUEZONE = 'bluezone-sm89'
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
 WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
 WAVE_ID = re.compile(WAVE_PATTERN)
 MANAGED_WINNER = re.compile(rf'({WAVE_PATTERN})-[1-9][0-9]*')
-ACTOR_MODEL = 'gpt-6.2-sol'
 CAPSULES = (
     'profiler.cuda_op_timer', 'compute.kernel_variant_evolver', 'compute.mamba_moe_fusion_methods',
     'runtime.speculative_decode_suite', 'compute.moe_router_fusion_methods',
@@ -139,12 +139,10 @@ class WaveExecutor:
                 self._terminate(self._process)
 
     def command_for(self, target):
-        configured = os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip()
-        if os.environ.get('FACTORY_CONTINUOUS_RUN_MOCK', '').lower() in {'1', 'true', 'yes'}:
+        configured = executor_override(os.environ)
+        if configured is None:
             return None
-        if configured.lower() in {'off', 'mock', '0'}:
-            return None
-        if configured and configured.lower() not in {'auto', 'builtin', '1', 'true'}:
+        if configured:
             command = shlex.split(configured)
             if command and shutil.which(command[0]):
                 return command
@@ -167,10 +165,7 @@ class WaveExecutor:
             outcome = directory / 'wave-result.json'
             parent = self._parent(campaign, spec)
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
-            env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
-            env.pop('COCKPIT_OPERATOR_TOKEN', None)
-            env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-            env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+            env = worker_environment(os.environ)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:

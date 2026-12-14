@@ -2,7 +2,7 @@
 
 Run the Studio ASGI app as a single worker in the systemd unit
 `factory-production-studio.service`. Keep its existing Factory checkout, model
-configuration and run roots when moving an installation. Set
+configuration and run roots when moving an installation. Use the [M2 operator runbook](operator-runbook.md) to check the Studio service and role adapters. Set
 `FACTORY_PLANNER_RELEASES` to the registry belonging to that checkout.
 
 Install the following JSON at `/etc/jiuwenswarm/production-studio.json` for a
@@ -58,8 +58,8 @@ the saved graph to this same Studio. The equivalent `init /path/to/plan/task.jso
 form follows the same route. Studio looks up the plan in its own planner root,
 checks its active compiler and allocates the scheduler home. The CLI prints
 the task ID on stdout and the Studio run ID and home on stderr. To resume that
-run, use `jiuwenswarm-factory --home STUDIO_RUN_HOME resume TASK_ID` with its
-usual grants. Resume uses the existing handoff and compiler pin.
+run, use the runbook launch command with `--home STUDIO_RUN_HOME resume TASK_ID`
+and its usual grants. Resume uses the existing handoff and compiler pin.
 
 Roll out the CLI and Studio together. The registry binds an admission to the
 Factory host revision, which includes `jiuwenswarm/factory/cli.py`. Initialize

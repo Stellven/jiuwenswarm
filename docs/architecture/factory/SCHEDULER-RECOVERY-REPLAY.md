@@ -1,6 +1,6 @@
 # Spark scheduler recovery and delivery replay
 
-Configure the scheduler, actor and reviewer model APIs as described in [Factory controller](CONTROLLER.md#live-operator-procedure). Prefer the original task home and reconcile its evidence before retrying. Keep operator holds and workload limits in force.
+Configure the scheduler, actor and reviewer model APIs as described in [M2 operator runbook](../../../deploy/factory/operator-runbook.md). Prefer the original task home and reconcile its evidence before retrying. Keep operator holds and workload limits in force.
 
 ## Recover a verified node
 

@@ -37,17 +37,10 @@ contains e14b87603, the component's pre-integration revision. The ordinary
 lab llama.cpp checkout is not assumed to contain that revision.
 Keep the reference repository read-only; clone into the owned workspace.
 
-| Setting | Purpose |
-|---|---|
-| `FACTORY_AGENT_OPENAI_BASE_URL` | OpenAI-compatible model API for scheduler, actor and scheduler-requested replan |
-| `FACTORY_SCHEDULER_MODEL` and `FACTORY_ACTOR_MODEL` | Models for the two agents |
-| `FACTORY_PLANNER_MODEL` | Model for scheduler-requested replans |
-| `FACTORY_AGENT_API_KEY` | Model API credential, when required |
-| `FACTORY_REVIEW_OPENAI_BASE_URL` and `FACTORY_REVIEW_MODEL` | Model API for the capsule checker and node verifier. Set `FACTORY_REVIEW_API_KEY` if required. |
+Follow the [M2 operator runbook](../../../deploy/factory/operator-runbook.md)
+to select the role adapter and check the effective model and credentials.
+The example below prepares a dedicated workspace for this component.
 
-Use HTTPS for remote model APIs. HTTP is supported on loopback for local models and tests.
-The `FACTORY_AGENT_API_KEY_FILE` and `FACTORY_REVIEW_API_KEY_FILE` settings accept
-operator-owned key files and take precedence over their environment values.
 Jiuwen owns the sessions and tool calls. The model API supplies replies. The
 scheduler sees the scheduler capsule, and the actor sees the releases and
 capabilities admitted for the dispatch. The actor uses the source workbench for
@@ -61,12 +54,17 @@ mkdir -p "$FACTORY_HOME/agent-workspace"
 git -C "$FACTORY_SOURCE_REPO" rev-parse --verify 'e14b87603^{commit}'
 git clone --local --no-hardlinks "$FACTORY_SOURCE_REPO" "$FACTORY_HOME/agent-workspace/llama.cpp"
 git -C "$FACTORY_HOME/agent-workspace/llama.cpp" checkout --detach e14b87603
-FACTORY_DEMO_TASK=$(.venv/bin/jiuwenswarm-factory init jiuwenswarm/factory/tasks/star-spark-expert_weight_cache.json)
+factory_operator() { .venv/bin/python -m jiuwenswarm.factory.operator_entrypoint "$@"; }
+factory_cli() { factory_operator launch developer -- "$@"; }
+factory_operator check developer scheduler
+factory_operator check developer actor
+factory_operator check developer checker
+FACTORY_DEMO_TASK=$(factory_cli init jiuwenswarm/factory/tasks/star-spark-expert_weight_cache.json)
 printf '%s\n' "$FACTORY_DEMO_TASK" > "$FACTORY_HOME/demo-task-id"
-.venv/bin/jiuwenswarm-factory run "$FACTORY_DEMO_TASK" \
+factory_cli run "$FACTORY_DEMO_TASK" \
   --grant process.exec --grant workspace.read --grant workspace.write --grant gpu.use
-.venv/bin/jiuwenswarm-factory status "$FACTORY_DEMO_TASK" --json
-.venv/bin/jiuwenswarm-factory show "$FACTORY_DEMO_TASK"
+factory_cli status "$FACTORY_DEMO_TASK" --json
+factory_cli show "$FACTORY_DEMO_TASK"
 ```
 
 The existing durable campaign jobq worker must be available for submitted work;
@@ -82,10 +80,10 @@ After a controller restart, use the saved task ID and repeat the operator grants
 
 ```bash
 FACTORY_DEMO_TASK=$(cat "$FACTORY_HOME/demo-task-id")
-.venv/bin/jiuwenswarm-factory resume "$FACTORY_DEMO_TASK" \
+factory_cli resume "$FACTORY_DEMO_TASK" \
   --grant process.exec --grant workspace.read --grant workspace.write --grant gpu.use
 # In another terminal, to record cancellation intent for active attempts:
-.venv/bin/jiuwenswarm-factory cancel "$FACTORY_DEMO_TASK"
+factory_cli cancel "$FACTORY_DEMO_TASK"
 ```
 
 Resume reconciles attempts before model calls. The controller rebuilds a
@@ -103,7 +101,7 @@ in `--image`. The supervisor starts the controller with the Studio image's
 `/opt/venv/bin/python`. For a custom control image, `--python-bin` selects the
 absolute path to its interpreter with openJiuwen and MCP installed.
 
-Set the model endpoints and model names above in the supervisor's environment.
+Set the model endpoints and names from the operator runbook in the supervisor's environment.
 Use endpoint URLs without embedded credentials, query parameters or fragments.
 When authentication is required, set `FACTORY_AGENT_API_KEY_FILE` or
 `FACTORY_REVIEW_API_KEY_FILE` to a key file outside the Factory workspace

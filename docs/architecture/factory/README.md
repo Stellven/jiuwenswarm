@@ -24,6 +24,8 @@ Inside, one JiuwenSwarm agent improves a piece of software, here an inference en
 | Lab manager, lab mailbox (directory or HTTP), shipped engine images or source, and stand-in lab agents | `lab_manager.py`, `lab_mailbox.py`, `lab_http.py`, `lab_payload.py`, `lab_build.py` (source bundles built in the lab), `lab_agent.py`, `ccs/lab_manager/` | [LAB-MANAGER.md](LAB-MANAGER.md) |
 | CC v2 protocol changes | `jiuwenswarm/ccv2/` | [CCV2-REVISION.md](CCV2-REVISION.md), [../../ccv2/README.md](../../ccv2/README.md) |
 
+For live role configuration and launch, follow the [M2 operator runbook](../../../deploy/factory/operator-runbook.md).
+
 CLI: `jiuwenswarm-factory` (also `jiuwenswarm factory`), with `init`, `run`, `ask`, `story`, `plan`, `export`, `telemetry`, `monitor`, `lab-agent` and `lab-server`.
 
 ## Capsules

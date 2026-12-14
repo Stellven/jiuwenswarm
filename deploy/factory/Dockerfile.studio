@@ -142,7 +142,8 @@ COPY --chmod=0755 deploy/factory/studio-entrypoint.sh /usr/local/bin/studio-entr
 # 5175 is the only port published; gateway, agent server and web socket stay inside the container.
 # JIUWENSWARM_FRONTEND_PORT moves the default instance's base port (start_services writes it into config/.env,
 # which the web server reads); FRONTEND_PORT covers a direct jiuwenswarm-web run.
-ENV FRONTEND_HOST=0.0.0.0 FRONTEND_PORT=5175 JIUWENSWARM_FRONTEND_PORT=5175 HOME=/home/studio
+ENV FRONTEND_HOST=0.0.0.0 FRONTEND_PORT=5175 JIUWENSWARM_FRONTEND_PORT=5175 HOME=/home/studio \
+    FACTORY_BUILD_REVISION=${REVISION}
 USER studio
 WORKDIR /home/studio
 VOLUME ["/home/studio/.jiuwenswarm"]

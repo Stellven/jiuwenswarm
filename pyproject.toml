@@ -140,6 +140,7 @@ test = [
 
 [project.scripts]
 jiuwenswarm-factory = "jiuwenswarm.factory.cli:main"
+jiuwenswarm-factory-operator = "jiuwenswarm.factory.operator_entrypoint:main"
 jiuwenswarm = "jiuwenswarm.channels.cli.main:main"
 jiuwenswarm-process = "jiuwenswarm.channels.process_cli.main:main"
 jiuwenswarm-app = "jiuwenswarm.app:main"

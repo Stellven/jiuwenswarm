@@ -72,6 +72,7 @@ A separate [DeepSeek V4.1 Flash experiment][deepseek] shows why startup time mat
 ## Run on hardware and contribute
 
 - [Configure engine sources and model files][sources], then [deploy the factory and Studio][deploy] and [connect a Lab Agent][agent]. The [Muse walkthrough][muse] lists the additional inputs for that run.
+- Use the [M2 Factory operator runbook](deploy/factory/operator-runbook.md) to check or launch an operator route.
 - Browse the [architecture][architecture] and [factory tests][tests]. For performance changes, include the engine revision, model and quantization, hardware, workload, baseline, and correctness checks in your [pull request][pulls].
 - For the underlying JiuwenSwarm platform, see the [user guide](docs/README_EN.md). For AI4Research M1, see [architecture](docs/architecture/README.md) and [operations](deploy/m1/OPERATIONS.md).
 
