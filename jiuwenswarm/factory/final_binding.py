@@ -325,7 +325,7 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
                              grouped_entries, outputs_of, reached_stage, tool_entries)
     host, task, graph, node = _context(store, task_id, node_id)
     found = require_for_node(host, task, node, purpose='dispatch', graph=graph)
-    spec = found['check'] or node.get('check') or {'outputs': []}
+    spec = found['check'] or effective_spec(task, node) or {'outputs': []}
     releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
     entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
     tools = dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier'))

@@ -1,11 +1,16 @@
 """The normal output and CC sign-off routes use the sealed source verifier."""
 
+import shlex
 import shutil
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
 from jiuwenswarm.ccv2.ccv2 import Host
-from jiuwenswarm.factory import final_binding, node_check, taskgraph
+from jiuwenswarm.factory import final_binding, node_check, parallel, scheduler, taskgraph
+from jiuwenswarm.factory.node_finalize import draft_final
 from test_node_check import Reviewer, PASS, git
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_kit_fixtures import RoleReviewer
@@ -15,7 +20,7 @@ CC = 'factory.engine_inspector'
 TOOL = CC + '.verify_source'
 
 
-def inspect_source(store, task_id, node_id, workspace, monkeypatch):
+def inspect_source(store, task_id, node_id, workspace, monkeypatch, subpath=None):
     binding = final_binding.freeze_binding(store, task_id, node_id)
     release = binding['releases'][CC]['release']
     with monkeypatch.context() as patch:
@@ -26,13 +31,18 @@ def inspect_source(store, task_id, node_id, workspace, monkeypatch):
         patch.setenv('FACTORY_DOCKER', '/bin/false')
         patch.delenv('FACTORY_PYTHON', raising=False)
         host = Host(store.home / 'ccstore', resources={'owned': dict(kind='workspace', path=str(workspace))})
-        receipt = host.call(release, 'inspect', {'source': 'owned'}, grants=['workspace.read', 'process.exec'])
+        inputs = {'source': 'owned'}
+        if subpath is not None:
+            inputs['subpath'] = subpath
+        receipt = host.call(release, 'inspect', inputs, grants=['workspace.read', 'process.exec'])
     assert receipt['state'] == 'succeeded', receipt
     return receipt['outputs']['evidence']['observation_id']
 
 
-@pytest.fixture(params=['output', 'signoff'])
+@pytest.fixture(params=['output', 'signoff', 'node', 'default'])
 def source_check(request, store, tmp_path, monkeypatch):
+    route = request.param
+    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]), prepend=':')
     task_id, node_id, output = 'source-task', 'inspect_engine', 'engine_map'
     checkout = store.home / 'agent-workspace' / 'engine'
     checkout.mkdir(parents=True)
@@ -42,36 +52,52 @@ def source_check(request, store, tmp_path, monkeypatch):
     stage = 'native CC execution'
     entry = dict(tool=TOOL, stage=stage, inputs=dict(expected_commit=commit), outputs=[output])
     task = dict(task_id=task_id, objective='Inspect the pinned source', source=dict(subpath=checkout.name))
-    if request.param == 'signoff':
+    if route == 'worktree':
+        task['constraints'] = {'parallel': {'max_nodes': 2, 'worktrees': True}}
+        task['source']['pre_integration_commit'] = commit
+    check = dict(outputs=[dict(name=output, kind='evidence', verifier=TOOL, stage=stage,
+                               inputs=entry['inputs'], review=True)])
+    if route == 'default':
+        task['constraints'] = {'node_checks': {'inspect': check}}
+    if route in ('signoff', 'node', 'worktree'):
         document = tiny_nodes()
         source, build, _ = document['nodes']
-        source.update(node_id=node_id, kind='inspect',
+        source.update(node_id=node_id, kind='inspect', stage='preliminary',
                       outputs=[dict(name=output, kind='evidence', criteria=['Inspect the current source.'])],
                       work=dict(helpful_ccs=[CC]),
-                      ccs=[dict(cc=CC, outputs=[output], checker=dict(tools=[entry]))])
+                      ccs=[dict(cc=CC, outputs=[output], checker=dict(tools=[entry]))],
+                      verifier=dict(review=route != 'node'))
         build.update(predecessors=[node_id], inputs=[dict(name='source', **{'from': f'{node_id}.{output}'})],
                      ccs=[dict(cc=CC, outputs=['sources'], checker=dict(tools=[]))])
         document['nodes'][-1]['ccs'][0]['cc'] = CC
         task['contract_id'] = write_contract(tmp_path, document)
     task = store.create_task(task)
     store.advance_decision(task_id, 0, dict(hypothesis='Inspect current source'))
-    if request.param == 'signoff':
+    if 'contract_id' in task and task['contract_id']:
         taskgraph.seed_plan(store, task)
+        decision = scheduler.finalize(store, task_id, node_id, draft_final(source), 'Verify the source pin')
+        assert decision['admitted'], decision
     else:
-        taskgraph.plan_patch(store, task_id, dict(add=[dict(node_id=node_id, kind='inspect', title='Inspect',
-                check=dict(outputs=[dict(name=output, kind='evidence', verifier=TOOL, stage=stage,
-                                     inputs=entry['inputs'], review=True)]))]), 0, 1)
+        planned = dict(node_id=node_id, kind='inspect', title='Inspect')
+        if route == 'output':
+            planned['check'] = check
+        taskgraph.plan_patch(store, task_id, dict(add=[planned]), 0, 1)
     monkeypatch.setenv('FACTORY_DOCKER', '/bin/false')
-    obs_id = inspect_source(store, task_id, node_id, checkout, monkeypatch)
-    reviewer = RoleReviewer() if request.param == 'signoff' else Reviewer(PASS)
+    assigned = checkout
+    if route == 'worktree':
+        assigned, failure = parallel.node_worktree(store, task_id, node_id, checkout, commit)
+        assert failure is None
+    obs_id = inspect_source(store, task_id, node_id, assigned, monkeypatch)
+    reviewer = RoleReviewer() if route in ('signoff', 'worktree') else Reviewer(PASS)
 
     def submit(refs, *, given=None, configured=reviewer):
         args = dict(refs=dict(evidence_ids=refs))
         if given is not None:
             args['verifier_inputs'] = given
         checks = node_check.NodeChecks(store, reviewer=configured)
-        if request.param == 'signoff':
-            return checks.start(task_id, node_id, 'cc:' + CC, candidates={output: args},
+        if route in ('signoff', 'node', 'worktree'):
+            selector = 'node' if route == 'node' else 'cc:' + CC
+            return checks.start(task_id, node_id, selector, candidates={output: args},
                                 step_claim='Inspected source', background=False)
         return checks.start(task_id, node_id, output, **args, background=False)
 
@@ -84,46 +110,121 @@ def test_resolves_cited_source_before_dispatch(source_check):
     assert result['passed'], result['reason']
 
 
+@pytest.mark.parametrize('explicit', [False, True])
+def test_start_through_node_check_dispatch(source_check, monkeypatch, explicit):
+    store, task_id, node_id, checkout, commit, obs_id, _ = source_check
+    node = next(n for n in taskgraph.plan_get(store, task_id)['nodes'] if n['node_id'] == node_id)
+    spec = node_check.effective_spec(store.get_task(task_id), node)
+    args = {'refs': {'evidence_ids': [obs_id]}}
+    if explicit:
+        record = store.scoped(task_id).append_observation(
+            task_id, dict(kind='engine_map', values=dict(node_id=node_id, revision=commit)))
+        args = dict(refs={'evidence_ids': [record['obs_id']]}, verifier_inputs={'commit': commit})
+    if 'ccs' in spec:
+        selector = 'cc:' + CC if spec['verifier']['review'] else 'node'
+        inputs = dict(candidates={'engine_map': args}, step_claim='Inspected source')
+    else:
+        selector = 'engine_map'
+        inputs = args
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    monkeypatch.setenv('FACTORY_TASK_ID', task_id)
+    monkeypatch.setenv('FACTORY_WORKSPACE', str(checkout))
+    monkeypatch.delenv('FACTORY_PYTHON', raising=False)
+    program = (
+        'import json,os,sys\n'
+        'prompt = sys.stdin.read()\n'
+        'reply = dict(verdict="pass", findings=[])\n'
+        'if os.environ["FACTORY_REVIEW_ROLE"] == "checker":\n'
+        '    packet = json.loads(prompt.splitlines()[-1])\n'
+        '    reply["rules"] = [dict(rule=packet["rules"], status="pass", evidence="fixture")]\n'
+        'else:\n'
+        '    reply["summary"] = "fixture"\n'
+        'print(json.dumps(reply))\n'
+    )
+    monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join([sys.executable, '-c', program]))
+    start = dict(node_id=node_id, output=selector, **inputs)
+    if selector == 'engine_map':
+        # The host output route predates the scheduler final required by the actor capsule.
+        started = node_check.dispatch(store.scoped(task_id), task_id, 'start', start)
+    else:
+        host = Host(store.home / 'ccstore')
+        release = host.prepare(node_check.capsule_folder('factory.node_check'))
+        receipt = host.call(release, 'start', start, grants=['process.exec'])
+        assert receipt['state'] == 'succeeded', receipt['diagnostics']
+        started = receipt['outputs']['result']
+    assert started['state'] == 'running'
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        checks = node_check.checks_for(store, task_id, node_id, selector)
+        if checks and checks[-1]['state'] == 'finished':
+            assert checks[-1]['passed'], checks[-1]['reason']
+            assert len(node_check.requests_for(store, task_id, node, selector)) == 1
+            status = node_check.dispatch(store.scoped(task_id), task_id, 'status', {'node_id': node_id})
+            if selector == 'node':
+                assert status['node_verdict']['passed']
+            elif selector.startswith('cc:'):
+                assert status['signoffs'][CC]['passed']
+            else:
+                assert status['outputs'][selector]['latest']['passed']
+            return
+        time.sleep(0.05)
+    pytest.fail('The capsule-started check did not finish')
+
+
 def test_missing_commit_is_rejected_before_reviewer_or_child_check(source_check, monkeypatch):
     store, task_id, node_id, _, commit, _, submit = source_check
     actor_record = store.scoped(task_id).append_observation(
         task_id, dict(kind='engine_map', values=dict(node_id=node_id, commit=commit, revision=commit)))
+    imitation = store.scoped(task_id).append_observation(
+        task_id, dict(kind='inspector.inspect', values=dict(node_id=node_id, source=dict(commit=commit))))
 
     def reviewer():
         pytest.fail('Missing source input must be rejected before selecting a reviewer')
 
     monkeypatch.setattr(node_check, 'default_reviewer', reviewer)
-    for _ in range(2):
+    for refs in ([actor_record['obs_id']], [actor_record['obs_id'], imitation['obs_id']]):
         with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
-            submit([actor_record['obs_id']], configured=None)
-    with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
-        submit([actor_record['obs_id']], given={'commit': commit}, configured=None)
+            submit(refs, configured=None)
     assert not node_check.checks_for(store, task_id, node_id)
+    for selector in ('engine_map', 'cc:' + CC, 'node'):
+        assert not node_check.requests_for(store, task_id, {'node_id': node_id}, selector)
 
 
-def test_explicit_commit_must_agree_with_the_observation(source_check):
-    store, task_id, node_id, _, commit, obs_id, submit = source_check
-    with pytest.raises(node_check.CheckError, match='supplied commit disagrees'):
-        submit([obs_id], given={'commit': 'f' * 40})
+@pytest.mark.parametrize('case', ['wrong_commit', 'moved_checkout', 'match'])
+def test_explicit_commit_reaches_independent_native_check(source_check, monkeypatch, case):
+    store, task_id, node_id, checkout, commit, obs_id, submit = source_check
+    def unexpected_archive(*args, **kwargs):
+        pytest.fail('An explicit commit must not consult the inspector archive')
+
+    monkeypatch.setattr(Host, 'archived_call', unexpected_archive)
     with pytest.raises(node_check.CheckError, match='contract pins verifier inputs expected_commit'):
         submit([obs_id], given={'expected_commit': 'f' * 40})
     assert not node_check.checks_for(store, task_id, node_id)
-    assert submit([obs_id], given={'commit': commit})['passed']
+    actor_record = store.scoped(task_id).append_observation(
+        task_id, dict(kind='engine_map', values=dict(node_id=node_id, revision=commit, different='f' * 40)))
+    refs = [actor_record['obs_id']]
+    if case == 'moved_checkout':
+        git(checkout, 'commit', '--allow-empty', '-qm', 'new revision')
+    result = submit(refs, given={'commit': 'f' * 40 if case == 'wrong_commit' else commit})
+    matches = case == 'match'
+    assert result['passed'] == matches, result
+    measurement = next(row for row in result.get('measurements', [result]) if row.get('verifier'))
+    assert measurement['verifier']['checks'][0]['status'] == ('pass' if matches else 'fail')
 
 
-def test_checkout_and_expected_pin_are_verified_independently(source_check, monkeypatch):
+@pytest.mark.parametrize('cite_new_head', [False, True])
+def test_checkout_and_expected_pin_are_verified_independently(source_check, monkeypatch, cite_new_head):
     store, task_id, node_id, checkout, _, original, submit = source_check
     git(checkout, 'commit', '--allow-empty', '-qm', 'new revision')
     updated = inspect_source(store, task_id, node_id, checkout, monkeypatch)
-    for obs_id in (original, updated):
-        result = submit([obs_id])
-        assert result['outcome'] == 'fail', result
-        measurement = result['measurements'][0] if 'measurements' in result else result
-        verifier = measurement['verifier']
-        assert verifier['call'] and verifier['checks'][0]['name'] == 'source_pin'
-        assert verifier['checks'][0]['status'] == 'fail'
     with pytest.raises(node_check.CheckError, match='observations disagree'):
         submit([original, updated])
+    result = submit([updated if cite_new_head else original])
+    assert result['outcome'] == 'fail', result
+    measurement = next(row for row in result.get('measurements', [result]) if row.get('verifier'))
+    verifier = measurement['verifier']
+    assert verifier['call'] and verifier['checks'][0]['name'] == 'source_pin'
+    assert verifier['checks'][0]['status'] == 'fail'
 
 
 @pytest.mark.parametrize('scope', ['other_checkout', 'other_node', 'other_task', 'stale_dispatch'])
@@ -134,7 +235,11 @@ def test_only_current_owned_candidate_evidence_is_accepted(source_check, monkeyp
         shutil.copytree(checkout, other)  # Even an identical HEAD in a different checkout is foreign.
         cited = inspect_source(store, task_id, node_id, other, monkeypatch)
     elif scope == 'stale_dispatch':
+        final = final_binding.current_final(store, task_id, node_id)
         taskgraph.operator_patch(store, task_id, 'reopen', node_id, 'new dispatch')
+        if final:
+            decision = scheduler.finalize(store, task_id, node_id, final['final'], 'Check the new dispatch')
+            assert decision['admitted'], decision
         cited = obs_id
     else:
         producing_task = task_id
@@ -153,3 +258,69 @@ def test_only_current_owned_candidate_evidence_is_accepted(source_check, monkeyp
     with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
         submit([cited])
     assert not node_check.checks_for(store, task_id, node_id)
+
+
+@pytest.mark.parametrize('source_check', ['output', 'worktree'], indirect=True)
+def test_foreign_worktree_receipt_cannot_follow_retargeted_alias(source_check, monkeypatch):
+    store, task_id, node_id, checkout, commit, current, submit = source_check
+    actual = store.read(task_id, current)['host_run']['source_checkout']['path']
+    foreign = checkout.parent / 'foreign-worktree'
+    git(checkout, 'worktree', 'add', '--quiet', '--detach', str(foreign), commit)
+    alias = checkout.parent / '.venv' / 'alias'
+    alias.parent.mkdir()
+    alias.symlink_to(foreign, target_is_directory=True)
+    receipt = inspect_source(store, task_id, node_id, checkout.parent, monkeypatch,
+                             subpath=str(alias.relative_to(checkout.parent)))
+    with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
+        submit([receipt])
+    alias.unlink()
+    alias.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
+        submit([receipt])
+    assert not node_check.checks_for(store, task_id, node_id)
+    result = submit([receipt, current])
+    assert result['passed'], result['reason']
+
+
+@pytest.mark.parametrize('source_check', ['worktree'], indirect=True)
+def test_dirty_assigned_worktree_cannot_pass_on_clean_primary_checkout(source_check):
+    store, task_id, node_id, _, _, obs_id, submit = source_check
+    workspace = Path(store.read(task_id, obs_id)['host_run']['source_checkout']['path'])
+    (workspace / 'untracked.txt').write_text('new content\n')
+    reviewer = RoleReviewer()
+    result = submit([obs_id], configured=reviewer)
+    assert not result['passed']
+    assert 'worktree must still be clean' in result['reason']
+    assert not reviewer.packets
+
+
+@pytest.mark.parametrize('source_check', ['signoff'], indirect=True)
+def test_slow_archive_is_read_once_for_large_inspection_and_repeated_refs(source_check, monkeypatch):
+    store, task_id, node_id, checkout, _, _, submit = source_check
+    # Ignored Git working files still appear in the CC workspace snapshot.
+    (checkout / '.git' / 'info' / 'exclude').write_text('snapshot/\n')
+    extra = checkout / 'snapshot'
+    for level in range(9):
+        extra /= f'{level}-{("directory-" * 16)}'
+    extra.mkdir(parents=True)
+    for index in range(3500):
+        (extra / f'{index:04d}-{("data-" * 20)}').touch()
+    obs_id = inspect_source(store, task_id, node_id, checkout, monkeypatch)
+    call_id = store.read(task_id, obs_id)['host_run']['call_id']
+    receipt = store.home / 'ccstore' / 'attempts' / call_id / 'receipt.json'
+    assert receipt.stat().st_size > 4 << 20
+    read = Host.archived_call
+    reads = []
+
+    def slow_read(*args, **kwargs):
+        reads.append(args[1])
+        time.sleep(0.05)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(Host, 'archived_call', slow_read)
+    reviewer = RoleReviewer()
+    result = submit([obs_id] * 20, configured=reviewer)
+    assert result['passed'], result
+    assert reads == [call_id]
+    assert len(reviewer.packets) == 1
+    assert len(node_check.checks_for(store, task_id, node_id, 'engine_map')) == 1

@@ -11,7 +11,6 @@ from test_node_kit_fixtures import RoleReviewer
 from test_muse_node_verifiers import CCS
 from test_cc_node_v2 import capsule, check, run_node
 from test_node_check import git
-from test_source_check_admission import inspect_source
 
 
 def isolated_node(store, document, original):
@@ -36,7 +35,7 @@ def isolated_node(store, document, original):
 
 
 @pytest.mark.parametrize('name', ['muse-2bit-demo-r8', 'muse-q2-ttft-v2'])
-def test_muse_candidate_outputs(name, store, tmp_path, monkeypatch):
+def test_muse_candidate_outputs(name, store, tmp_path):
     document = contract(name)
     nodes = node_contract.from_contract(document)
     assert node_contract.problems(nodes, document) == []
@@ -58,13 +57,9 @@ def test_muse_candidate_outputs(name, store, tmp_path, monkeypatch):
     assert source['inputs']['expected_commit'] == '9048bad8d6e3a0f9f1726e238e451181c7e02613'
     source['inputs']['expected_commit'] = commit
     runner = isolated_node(store, document, pin)
-    reading = inspect_source(store, 'task', 'pin_inputs', checkout, monkeypatch)
-    monkeypatch.setenv('FACTORY_DOCKER', '/bin/false')
-    checkpoint = obs(store, dict(node_id='pin_inputs', index=str(index)))
-    candidates = {
-        'source_pin': {'refs': {'evidence_ids': [reading]}},
-        'checkpoint_pin': {'refs': {'evidence_ids': [checkpoint]}, 'verifier_inputs': {'index': str(index)}},
-    }
+    candidates = {output:{'refs':{'evidence_ids':[obs(store, dict(node_id='pin_inputs', **ports))]},
+                          'verifier_inputs':ports}
+                  for output,ports in [('source_pin',dict(commit=commit)), ('checkpoint_pin',dict(index=str(index)))]}
     from test_node_kit_fixtures import judge_candidate
     ids, verdict = judge_candidate(runner, 'task', 'pin_inputs', candidates)
     graph = taskgraph.plan_patch(store, 'task', {'update':[dict(node_id='pin_inputs', state='done', evidence_ids=ids)]}, 1, 1)

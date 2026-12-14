@@ -464,6 +464,20 @@ def _candidate_path(root, task_id, node, stamp, resolve):
     return root / task_id / (worktree_key(node) + suffix)
 
 
+def assigned_worktree(host, task_id, node, base):
+    """Locate the registered worktree for the current node attempt without creating it."""
+    from .cleanup import registry
+
+    node_id = node['node_id']
+    _, stamp = merge_plan(host, task_id, node_id, base, read=False)
+    path = _candidate_path(worktree_root(host.home), task_id, node, stamp,
+                           resolving(host, task_id, node_id, stamp, node=node))
+    if any(row.get('kind') == 'worktree' and row.get('task_id') == task_id
+           and row.get('node_id') == node_id and row.get('path') == str(path) for row in registry(host.home)):
+        return path
+    return None
+
+
 def retained_work_digest(host, task_id, task, node, nodes):
     """Fingerprint a bounded, meaningful dirty checkout without editing its index or state."""
     source = task.get('source') or {}

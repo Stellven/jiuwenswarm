@@ -576,15 +576,16 @@ class Host:
             raise ValueError('Invalid capsule call ID')
         folder = store / 'attempts' / call_id
 
-        def read(name):
+        def read(name, limit):
             path = folder / name
-            if path.resolve() != path or path.stat().st_size > 4 << 20:
+            if path.resolve() != path or path.stat().st_size > limit:
                 raise ValueError('Invalid or oversized retained capsule call')
             data = path.read_bytes()
             return json.loads(data), sha(data)
 
-        request, request_sha = read('request.json')
-        receipt, receipt_sha = read('receipt.json')
+        request, request_sha = read('request.json', 4 << 20)
+        # A workspace receipt can contain a full file snapshot.
+        receipt, receipt_sha = read('receipt.json', (64 if include_resources else 4) << 20)
         uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
@@ -607,6 +608,7 @@ class Host:
                     receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'])
         if include_resources:
             call['resources'] = request['resources']
+            call['workspace_before'] = provenance.get('workspace_before', {})
         return call
 
     def bound_executables(self, release, selected):
@@ -820,7 +822,7 @@ class Host:
                                 overlap = os.path.commonpath([current, other]) in {current, other} if Path(current).drive == Path(other).drive else False
                                 require(not overlap, 'RESOURCE_BUSY', 'Overlapping workspace has an active or unreconciled call')
                             db.execute('INSERT OR IGNORE INTO leases VALUES (?,?)', (str(path), receipt['call']))
-                        workspace_before[value] = snapshot(path)
+                        workspace_before[value] = dict(snapshot(path), path=str(path))
                     resources[value] = resource
             for need in set(cap['needs']) - {'python'}:
                 require(any(r['kind'] == need for r in resources.values()), 'MISSING_RESOURCE', f'{need} prerequisite requires a host-bound handle input')
@@ -945,7 +947,7 @@ class Host:
                 receipt['assessment'] = {'verdict': 'not_run', 'checks': [{'id': check, 'verdict': 'UNAVAILABLE'} for check in checks]}
             for handle, before in workspace_before.items():
                 try:
-                    after = snapshot(bound_resources[handle]['path'])
+                    after = snapshot(before['path'])
                     changes = differences(before, after)
                     receipt['effects']['observed'].append({'resource': handle, 'kind': 'workspace.snapshot', 'before': before['digest'], 'after': after['digest'], 'changes': changes})
                     if changes and 'workspace.write' not in grants:

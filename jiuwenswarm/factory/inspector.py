@@ -37,39 +37,94 @@ def _source_path(root, subpath):
     return source
 
 
-def observed_source_commit(home, task, node_id, binding, records):
-    """Read the source commit from cited, dispatch-bound inspector calls for the task checkout."""
-    from jiuwenswarm.ccv2.ccv2 import Host
+def _checkout_identity(path):
+    if path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError('Source checkout must be a canonical directory')
+    stat = path.stat()
+    return dict(path=str(path), device=stat.st_dev, inode=stat.st_ino)
 
+
+def _owned_checkout(home, task):
+    root = (home / 'agent-workspace').resolve()
+    path = root / task['source']['subpath']
+    if not path.is_relative_to(root) or '..' in path.parts:
+        raise ValueError('Source checkout must remain in workspace')
+    return path
+
+
+def _retained_checkout(call, handle, root, checkout, commit):
+    """Older root-only grants can prove the repository from the original workspace snapshot."""
+    from jiuwenswarm.ccv2.ccv2 import IGNORED
+
+    if root != checkout:
+        return False
+    snapshot = call['workspace_before'][handle]
+    if 'path' in snapshot or snapshot['git'].get('head') != commit:
+        return False
+    subpath = Path(call['inputs'].get('subpath', '.'))
+    # The earlier actor could repeat the checkout basename. The sealed grant and Git snapshot both name the root.
+    return subpath == Path('.') or (
+        subpath == Path(root.name) and root.name not in IGNORED
+        and not any(Path(row['path']).parts[:1] == (root.name,) for row in snapshot['files']))
+
+
+def observed_source(host, task, node, binding, records, calls=None):
+    """Resolve cited native observations to the checkout selected for this dispatch."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from .parallel import assigned_worktree, settings
+
+    home, node_id = host.home, node['node_id']
     missing = 'cite a successful inspector.inspect observation for the owned checkout from the current dispatch'
-    if not binding:
+    if (not binding or binding['task_id'] != task['task_id'] or binding['node_id'] != node_id
+            or binding['reopen'] != node.get('checks_after')):
         raise ValueError(missing)
     try:
-        checkout = _source_path(home / 'agent-workspace', task['source']['subpath'])
-    except (KeyError, OSError, TypeError, ValueError) as exc:
+        owned = _owned_checkout(home, task)
+        checkout = owned
+        cap, _, worktrees = settings(task)
+        if cap > 1 and worktrees:
+            checkout = assigned_worktree(host, task['task_id'], node, task['source']['pre_integration_commit'])
+            if checkout is None:
+                raise ValueError(missing)
+        identity = _checkout_identity(checkout)
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
         raise ValueError(missing) from exc
+    calls = {} if calls is None else calls
     commits = set()
     for record in records:
         scope = record.get('host_run') or {}
         if (record.get('kind') != 'inspector.inspect' or record.get('error')
                 or record.get('task_id') != task['task_id'] or scope.get('node_id') != node_id
-                or scope.get('dispatch_digest') != binding['digest']):
+                or scope.get('dispatch_digest') != binding['digest'] or scope.get('cc_attempt') != 1):
             continue
         try:
-            call = Host.archived_call(home / 'ccstore', scope['call_id'], include_resources=True)
+            call_id = scope['call_id']
+            if call_id not in calls:
+                calls[call_id] = None
+                calls[call_id] = Host.archived_call(home / 'ccstore', call_id, include_resources=True)
+            call = calls[call_id]
+            if call is None:
+                continue
             if (call['producer'] != 'factory.engine_inspector' or call['capability'] != 'inspect'
                     or call['release'] != binding['releases']['factory.engine_inspector']['release']):
                 continue
             inputs, outputs = call['inputs'], call['outputs']
             evidence = outputs['evidence']
-            resource = call['resources'][inputs['source']]
+            handle = inputs['source']
+            resource = call['resources'][handle]
             if (evidence['observation_id'] != record['obs_id']
                     or evidence['artifact_id'] not in record['source_artifacts']
+                    or record['values']['node_id'] != node_id
                     or outputs['source'] != record['values']['source']
-                    or resource['kind'] != 'workspace'
-                    or _source_path(resource['path'], inputs.get('subpath', '.')) != checkout):
+                    or resource['kind'] != 'workspace'):
                 continue
             commit = outputs['source']['commit']
+            if 'source_checkout' in scope:
+                workspace = Path(call['workspace_before'][handle]['path'])
+                if scope['source_checkout'] != identity or not checkout.is_relative_to(workspace):
+                    continue
+            elif not _retained_checkout(call, handle, Path(resource['path']), checkout, commit):
+                continue
             if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit):
                 commits.add(commit)
         except (KeyError, OSError, sqlite3.Error, TypeError, ValueError):
@@ -78,7 +133,22 @@ def observed_source_commit(home, task, node_id, binding, records):
         raise ValueError(missing)
     if len(commits) != 1:
         raise ValueError('cited inspector.inspect observations disagree on the checkout commit')
-    return commits.pop()
+    return dict(identity, commit=commits.pop(), worktree=checkout != owned)
+
+
+def require_observed_checkout(home, task, observed):
+    """Recheck the reserved directory and, for a parallel node, its own Git state."""
+    checkout = Path(observed['path'])
+    identity = _checkout_identity(checkout)
+    if any(observed[key] != value for key, value in identity.items()):
+        raise ValueError('The inspected checkout was replaced')
+    if not observed['worktree']:
+        if checkout != _owned_checkout(home, task):
+            raise ValueError('The task no longer owns the inspected checkout')
+        return
+    source = Inspector(home)._git_source(checkout)
+    if source['commit'] != observed['commit'] or source['dirty']:
+        raise ValueError('The inspected worktree must still be clean at the cited commit')
 
 
 class InspectionError(FactoryError):
@@ -155,13 +225,18 @@ class Inspector:
                 raise InspectionError('CLEANUP_FAILED', 'Owned inspector container removal failed')
 
     def inspect(self, inputs, packet):
+        return self._inspect_checkout(inputs, self._checkout(inputs, packet))
+
+    def _checkout(self, inputs, packet):
         if set(inputs) - {'source', 'subpath', 'image'}:
             raise ValueError('Unknown inspect input')
         handle = inputs['source']
         resource = packet.get('resources', {}).get(handle) if isinstance(handle, str) else None
         if not resource or resource.get('kind') != 'workspace':
             raise ValueError('source must be a workspace handle')
-        source = _source_path(resource['path'], inputs.get('subpath', '.'))
+        return _source_path(resource['path'], inputs.get('subpath', '.'))
+
+    def _git_source(self, source):
         def git(*args):
             result = self.run(['git', '-C', str(source), *args])
             if result.returncode:
@@ -171,14 +246,17 @@ class Inspector:
         top = Path(git('rev-parse', '--show-toplevel')).resolve()
         if top != source:
             raise ValueError('subpath must name the repository root')
+        return {'commit': git('rev-parse', 'HEAD'),
+                'dirty': bool(git('status', '--porcelain', '--untracked-files=normal')),
+                'branch': git('branch', '--show-current'), 'applied_patches': []}
+
+    def _inspect_checkout(self, inputs, source):
         l4t = Path('/etc/nv_tegra_release')
         try:
             docker_available = self.docker(['version', '--format', '{{json .Server}}']).returncode == 0
         except OSError:
             docker_available = False
-        output = {'source': {'commit': git('rev-parse', 'HEAD'),
-                             'dirty': bool(git('status', '--porcelain', '--untracked-files=normal')),
-                             'branch': git('branch', '--show-current'), 'applied_patches': []},
+        output = {'source': self._git_source(source),
                   'host': {'arch': platform.machine(), 'l4t': l4t.read_text().strip() if l4t.exists() else None,
                            'nvcc_on_path': shutil.which('nvcc') is not None,
                            'docker': docker_available}}
@@ -307,7 +385,10 @@ def dispatch(store, task_id, capability, packet):
                 limits=contract['limits'], status='applicable',
                 limitations='Configured settings; effective engagement requires a retained lab run.')}
         elif capability == 'inspector.inspect':
-            output = inspector.inspect(inputs, packet)
+            source = inspector._checkout(inputs, packet)
+            if scope:
+                scope['source_checkout'] = _checkout_identity(source)
+            output = inspector._inspect_checkout(inputs, source)
         elif capability == 'inspector.preflight':
             output, help_text = inspector.preflight(inputs)
             inspector.stderr += '\n' + help_text

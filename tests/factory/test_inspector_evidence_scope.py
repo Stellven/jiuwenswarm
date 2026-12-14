@@ -80,8 +80,12 @@ def test_direct_citation_of_native_inspector_observation(setup, monkeypatch, tmp
             observation = store.read(task_id, refs[node_id])
             assert observation['values']['node_id'] == node_id
             assert 'attempt_id' not in observation['values']
+            checkout = workspace.resolve()
+            info = checkout.stat()
             assert observation['host_run'] == dict(node_id=node_id, dispatch_digest=binding['digest'],
-                                                   call_id=result['call'], cc_attempt=result['attempt'])
+                                                   call_id=result['call'], cc_attempt=result['attempt'],
+                                                   source_checkout=dict(path=str(checkout), device=info.st_dev,
+                                                                        inode=info.st_ino))
             artifact_id = result['outputs']['evidence']['artifact_id']
             assert observation['source_artifacts'] == [artifact_id]
             assert store.artifact_bytes(task_id, artifact_id)

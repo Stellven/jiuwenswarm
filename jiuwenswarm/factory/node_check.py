@@ -2074,7 +2074,7 @@ class NodeChecks:
         return self._measure(task, node, context, entry, checkout, diff_path, verifier_inputs, refs, background)
 
     def _measure(self, task, node, context, entry, checkout=None, diff_path=None, verifier_inputs=None, refs=None,
-                 background=False):
+                 background=False, source_observation=None):
         from .final_binding import freeze_binding
         task_id, node_id, host = task['task_id'], node['node_id'], self.store
         document, staged = _staged_document(task)
@@ -2091,7 +2091,8 @@ class NodeChecks:
                              'judge it at the staged release (runtime_stage reads the validated lab report).')
         binding = None
         if (not context.get('legacy') or 'ccs' in (context.get('check') or {})
-                or entry.get('verifier') == SOURCE_VERIFIER):
+                or (entry.get('verifier') == SOURCE_VERIFIER and entry['kind'] == 'evidence'
+                    and 'commit' not in (verifier_inputs or {}) and 'commit' not in (entry.get('inputs') or {}))):
             try:
                 binding = freeze_binding(host, task_id, node_id, ccs_roots=self.ccs_roots)
                 if entry.get('verifier'):
@@ -2100,7 +2101,9 @@ class NodeChecks:
             except RetiredVerifier as exc:
                 from .final_binding import frozen_binding
                 frozen = frozen_binding(host, task_id, node_id)
-                check_spec = context['check']
+                if frozen is None:
+                    raise
+                check_spec = context['check'] or effective_spec(task, node)
                 blocked_entries = tool_entries(check_spec) if 'ccs' in check_spec else outputs_of(check_spec)
                 for blocked in blocked_entries:
                     cc, _, cap = (blocked.get('verifier') or '').rpartition('.')
@@ -2144,6 +2147,10 @@ class NodeChecks:
         if verifier_inputs and not entry.get('verifier'):
             raise CheckError(f'Output {entry["name"]} has no capsule verifier to take verifier_inputs')
         verifier_inputs = pin_inputs(entry, verifier_inputs)
+        if entry.get('verifier') == SOURCE_VERIFIER:
+            self._require_source_pin(entry)
+            if entry['kind'] == 'diff' and 'commit' not in (verifier_inputs or {}):
+                raise CheckError('An implicit verify_source commit requires an evidence output citing inspector.inspect')
         if (staged or checkpoint) and verifier_inputs:
             from .config import expand_sources
             verifier_inputs = expand_sources(verifier_inputs)
@@ -2156,7 +2163,8 @@ class NodeChecks:
             if verifier_inputs and not (entry['kind'] == 'evidence' and entry.get('verifier')):
                 raise CheckError(f'Output {entry["name"]} has no capsule verifier to take verifier_inputs')
             if entry['kind'] == 'evidence' and (entry.get('review') or entry.get('verifier')):
-                return self._start_records(task, node, entry, refs, request_context, verifier_inputs)
+                return self._start_records(task, node, entry, refs, request_context, verifier_inputs,
+                                           source_observation)
             return self._result(self.host_check(task, node, entry, refs, request_context))
         if not checkout:
             raise CheckError(f'Output {entry["name"]} is a diff: pass the checkout')
@@ -2234,15 +2242,20 @@ class NodeChecks:
             raise CheckError(f'{selector} needs candidates for {sorted(required)}; received {sorted(candidates)}')
         subjects = {name: dict(kind=outputs[name]['kind'], inputs=inputs) for name, inputs in candidates.items()}
         snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
+        source_observations = {}
         if selector != 'node' or deterministic_only:
             spec_for_tools = spec if selector == 'node' else dict(spec, ccs=[parts[selector]])
+            calls = {}
             for entry in tool_entries(spec_for_tools):
-                if entry.get('verifier') == SOURCE_VERIFIER and entry['name'] in candidates:
-                    candidate = candidates[entry['name']]
-                    # Refuse incomplete submissions before reserving either a review or a child check.
-                    # The worker validates the citation again against its reserved candidate.
-                    self._source_inputs(task, node, entry, candidate.get('refs'),
-                                        candidate.get('verifier_inputs'), binding)
+                name = entry['name']
+                if entry.get('verifier') != SOURCE_VERIFIER or entry['kind'] != 'evidence' or name not in candidates:
+                    continue
+                candidate = candidates[name]
+                self._require_source_pin(entry)
+                inputs = pin_inputs(entry, candidate.get('verifier_inputs')) or {}
+                if 'commit' not in inputs:
+                    records = self._source_records(task, node, entry, candidate.get('refs'))
+                    source_observations[name] = self._observe_source(task, node, entry, binding, records, calls)
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
@@ -2269,6 +2282,9 @@ class NodeChecks:
                    reviewer=reviewer_id, step_claim=claim, signoffs=signed,
                    runtime_probe_ids=[row['obs_id'] for row in runtime],
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
+        if source_observations:
+            # The host reservation binds these derivations to the exact candidates the worker reopens.
+            req['source_observations'] = source_observations
         req['key'] = _sha(req)
         # Serialize reservation and result lookup for this node, including concurrent retries.
         import fcntl
@@ -2357,7 +2373,9 @@ class NodeChecks:
                 verifier = self._prepare_verifier(entry, binding['releases'])
                 capability, _ = self._capability_spec(verifier)
                 inputs['verifier_inputs'] = {k: v for k, v in supplied.items() if k in capability['takes']}
-            row = self._measurement(task_id, self._measure(task, node, context, entry, **inputs))
+            result = self._measure(task, node, context, entry, **inputs,
+                                   source_observation=req.get('source_observations', {}).get(name))
+            row = self._measurement(task_id, result)
             values['measurements'].append(row)
             if row['kind'] == 'diff' and (row['head'], row['diff_sha256']) != (
                     subjects[name]['head'], subjects[name]['diff_sha256']):
@@ -2569,7 +2587,8 @@ class NodeChecks:
             supplied = dict(req['subjects'][name]['inputs'])
             if 'verifier_inputs' in supplied:
                 supplied['verifier_inputs'] = {k: v for k, v in supplied['verifier_inputs'].items() if k in ports}
-            measured = self._measure(task, node, context, entry, **supplied)
+            measured = self._measure(task, node, context, entry, **supplied,
+                                     source_observation=req.get('source_observations', {}).get(name))
             row = self._measurement(task['task_id'], measured)
             values['measurements'].append(row)
             tool_context = dict(tool=tool, output=name)
@@ -2939,8 +2958,6 @@ class NodeChecks:
     # -- diff outputs --------------------------------------------------------------------
     def _start_diff(self, task, node, entry, checkout, diff_path, verifier_inputs, context):
         task_id, node_id = task['task_id'], node['node_id']
-        if entry.get('verifier') == SOURCE_VERIFIER:
-            raise CheckError('verify_source requires an evidence output citing inspector.inspect')
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are set by the host from the work being checked, not in verifier_inputs')
         checkout = Path(checkout).expanduser().resolve()
@@ -3010,24 +3027,25 @@ class NodeChecks:
                                  'records; the subject a verifier checks must be the output the node cites')
         return keys
 
-    def _source_inputs(self, task, node, entry, refs, inputs, binding):
-        from .inspector import observed_source_commit
-
-        inputs = pin_inputs(entry, inputs) or {}
+    @staticmethod
+    def _require_source_pin(entry):
         if 'expected_commit' not in entry.get('inputs', {}):
             raise CheckError(f'Output {entry["name"]}: the source verifier needs expected_commit pinned by the contract')
+
+    def _source_records(self, task, node, entry, refs):
         try:
             ids = self._evidence(task, node, refs)['evidence_ids']
-            records = [self.store.read(task['task_id'], ref) for ref in ids]
-        except (ValueError, NotFound) as exc:
+            return [self.store.read(task['task_id'], ref) for ref in dict.fromkeys(ids)]
+        except (CheckError, ValueError, NotFound) as exc:
             raise CheckError(f'Output {entry["name"]}: cite valid inspector.inspect evidence: {exc}') from exc
+
+    def _observe_source(self, task, node, entry, binding, records, calls=None):
+        from .inspector import observed_source
+
         try:
-            commit = observed_source_commit(self.store.home, task, node['node_id'], binding, records)
+            return observed_source(self.store, task, node, binding, records, calls)
         except ValueError as exc:
             raise CheckError(f'Output {entry["name"]}: {exc}') from exc
-        if 'commit' in inputs and inputs['commit'] != commit:
-            raise CheckError(f'Output {entry["name"]}: supplied commit disagrees with the cited inspector observation')
-        return dict(inputs, commit=commit), records
 
     def _reviewer_identity(self, entry):
         """Who reviews this output: None without a review. A blocking review needs a configured reviewer; an
@@ -3103,16 +3121,20 @@ class NodeChecks:
         # For structured candidates bind both their values and any local files they reference.
         return _sha(dict(value=value, files=_file_digests({'candidate': value})))
 
-    def _start_records(self, task, node, entry, refs, context, verifier_inputs):
+    def _start_records(self, task, node, entry, refs, context, verifier_inputs, source_observation=None):
         """An evidence output with a capsule verifier, a review or both: the host checks the records exist,
         the capsule's verifier inspects the artifact they name (for example a model pack manifest), then a
         reviewer reads an allowlisted view of the records and the verifier's checks."""
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are not verifier inputs of an evidence output')
-        if entry.get('verifier') == SOURCE_VERIFIER:
+        implicit_source = entry.get('verifier') == SOURCE_VERIFIER and 'commit' not in (verifier_inputs or {})
+        if implicit_source:
             from .final_binding import binding_record
-            binding = binding_record(self.store, task['task_id'], node['node_id'], context['binding'])
-            verifier_inputs, records = self._source_inputs(task, node, entry, refs, verifier_inputs, binding)
+            records = self._source_records(task, node, entry, refs)
+            if source_observation is None:
+                binding = binding_record(self.store, task['task_id'], node['node_id'], context['binding'])
+                source_observation = self._observe_source(task, node, entry, binding, records)
+            verifier_inputs = dict(verifier_inputs or {}, commit=source_observation['commit'])
         else:
             try:
                 self._evidence(task, node, refs)
@@ -3123,8 +3145,9 @@ class NodeChecks:
                               generation=context['generation'], binding=context['binding'])
                 values['request_seq'] = self._request(task['task_id'], node['node_id'], entry['name'], values)
                 return self._result(self._close(task['task_id'], node['node_id'], values, []))
-            records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
         verifier = self._prepare_verifier(entry, context['releases'])
+        if not implicit_source:
+            records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
         if node.get('kind') == 'measure' and entry['name'] == f"{node.get('node_contract')}_out":
             from .muse_q2_pack import require_measurement
             require_measurement(getattr(self.store, '_store', self.store), task, node, records,
@@ -3144,6 +3167,7 @@ class NodeChecks:
                         subject=_sha(subject), candidate_sha256=candidate, file_digests=files, sibling_checks=siblings,
                         verifier=verifier, inputs=verifier_inputs or {}, reviewer=reviewer,
                         generation=context['generation'], binding=context['binding'],
+                        **({'source_observation': source_observation} if implicit_source else {}),
                         **({'runtime_check_revision': provenance} if provenance else {})))
         request = dict(format=FORMAT, key=key, task_id=task['task_id'], node_id=node['node_id'], output=entry['name'],
                        entry=entry, kind='evidence', refs=refs, head=None, working=False, diff_sha256=_sha(subject),
@@ -3151,6 +3175,8 @@ class NodeChecks:
                        inputs_sha256=_sha(verifier_inputs or {}), subject_inputs=subjects, candidate_sha256=candidate,
                        records_sha256=full, file_digests=files, sibling_checks=siblings,
                        generation=context['generation'], binding=context['binding'])
+        if implicit_source:
+            request['source_observation'] = source_observation
         if provenance:
             request['runtime_check_revision'] = provenance
         return self._launch(request, subject, context['background'])
@@ -3484,6 +3510,13 @@ class NodeChecks:
                 raise ExecutionError(str(exc)) from exc
         inputs = dict(request['verifier_inputs'])
         task = self.store.get_task(request['task_id'])
+        observed = request.get('source_observation')
+        if observed:
+            from .inspector import InspectionError, require_observed_checkout
+            try:
+                require_observed_checkout(self.store.home, task, observed)
+            except (OSError, ValueError, RuntimeError, InspectionError) as exc:
+                raise CheckError(str(exc)) from exc
         _apply_engine_source_check_policy(task, request['entry'], verifier, inputs)
         if inputs != request['verifier_inputs']:
             request = dict(request, verifier_inputs=inputs)
