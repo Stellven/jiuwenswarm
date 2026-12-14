@@ -100,7 +100,7 @@ def lookup(store, task_id, node_id, finding_id, query):
     versions = final.get('values', {}).get('cc_versions', {})
     selected = scheduler.selected_catalog(store, task_id, node_id)
     bound = scheduler_actions.selected_capsules(store, task_id, node_id, bound_releases=pins) if pins else {}
-    catalog = scheduler.catalog()
+    catalog = scheduler.catalog(store=store, task_id=task_id)
     route = None
     if finding['kind'] == rsi_cc_requests.ROI_ROUTE:
         route = finding['values']

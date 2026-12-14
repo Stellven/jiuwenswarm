@@ -17,7 +17,7 @@ from jiuwenswarm.ccv2.ccv2 import Host, contained
 from jiuwenswarm.ccv2.roles import read_audience_roles
 
 from . import capsules as inventory
-from .capsules import CCS, canonical_path, check_qualified_overlap, declarations, remember_source
+from .capsules import CCS, canonical_path, declarations, remember_source
 from .cc_declaration import parse_declaration
 from .cc_roles import release_kit
 
@@ -92,6 +92,7 @@ def _component(folder):
 def _read_catalog(roots, qualified=()):
     atlas = _atlas_kinds(roots)
     capsules, seen, digest = {}, {}, hashlib.sha256()
+    pins = dict(qualified)
     sources = [(Path(root), None) for root in roots]
     sources.extend((Path(pin['folder']), pin) for _, pin in qualified)
     for root, pin in sources:
@@ -99,13 +100,11 @@ def _read_catalog(roots, qualified=()):
             root, allow_overlay_aliases=root != inventory.CCS.resolve())
         for manifest in manifests:
             raw = manifest.read_bytes()
-            digest.update(manifest.parent.name.encode() + b'\0' + raw)
             declaration = parse_declaration(raw) or {}
             cc = declaration.get('id')
-            if pin:
-                if cc in seen:
-                    check_qualified_overlap(cc, seen[cc], pin)
-            elif not cc or not remember_source(seen, cc, manifest.parent):
+            if pin or cc not in pins:
+                digest.update(manifest.parent.name.encode() + b'\0' + raw)
+            if not pin and (not cc or not remember_source(seen, cc, manifest.parent, pin=pins.get(cc))):
                 continue
             capabilities = {name: dict(does=(spec or {}).get('does', ''), changes=sorted((spec or {}).get('changes') or []))
                             for name, spec in (declaration.get('capabilities') or {}).items()}

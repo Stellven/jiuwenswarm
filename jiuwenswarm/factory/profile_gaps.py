@@ -18,6 +18,7 @@ MANAGED_KIND = 'cc_managed_decode_profile'
 MANAGED_ORIGIN = {'by': 'lab_manager', 'module': 'jiuwenswarm.factory.gui_wave_executor'}
 OFFER_ORIGIN = {'by': 'scheduler', 'module': __name__}
 OP = re.compile('[A-Z][A-Z0-9_]{0,127}')
+MEASUREMENT_IDENTITY_VERSION = 3
 
 
 def detect_gaps(profile, coverage, *, threshold=10, groups=()):
@@ -119,7 +120,7 @@ def _measurements(store, task_id, evidence_id, source_digest, target):
             yield evidence, measured
 
 
-def _measurement_digest(profile, measured, target, *, canonical=True):
+def _measurement_digest(profile, measured, target, *, version=MEASUREMENT_IDENTITY_VERSION):
     provenance = profile['provenance']
     if (any(measured.get(key) != provenance.get(key) for key in ('arm', 'quant', 'workload_request_id'))
             or not provenance.get('decode_window_us') or not provenance.get('capture_decode_tokens')):
@@ -127,13 +128,16 @@ def _measurement_digest(profile, measured, target, *, canonical=True):
 
     def number(value):
         # JSON distinguishes 100000 from 100000.0. Preserve exact large integers and nonintegral timings.
-        return int(value) if canonical and isinstance(value, float) and value.is_integer() else value
+        return int(value) if version >= 2 and isinstance(value, float) and value.is_integer() else value
 
+    # Operator labels guide nominations. Kernel names, timings and multiplicity identify the measurement.
+    timing = [(row['name'], number(row['calls_per_tok']), number(row['total_us']))
+              for row in profile['top_kernels']]
+    if version < MEASUREMENT_IDENTITY_VERSION:
+        timing = [(row['op_type'], *kernel) for row, kernel in zip(profile['top_kernels'], timing)]
     identity = dict(source=measured['source_sha256'], tree=measured.get('source_tree'), quant=measured['quant'],
                     target=target, window=number(provenance['decode_window_us']),
-                    tokens=provenance['capture_decode_tokens'],
-                    timing=sorted((row['op_type'], row['name'], number(row['calls_per_tok']), number(row['total_us']))
-                                  for row in profile['top_kernels']))
+                    tokens=provenance['capture_decode_tokens'], timing=sorted(timing))
     return hashlib.sha256(encoded(identity).encode()).hexdigest()
 
 
@@ -184,14 +188,16 @@ def _same_measurement(store, task_id, old, gap):
     previous = old.get('measurement_sha256', old.get('profile_sha256'))
     if previous == gap.get('measurement_sha256', gap['profile_sha256']):
         return True
-    if old.get('measurement_identity_version') == 2:
+    version = old.get('measurement_identity_version', 1)
+    if version not in (1, 2):
         return False
-    # Reconcile attempts written before numeric canonicalization using the original sealed artifact.
+    # Reopen the original sealed measurement to upgrade its identity. Native projections may
+    # classify the original bytes differently now, so their retained artifact digest anchors the upgrade.
     target = gap['target_profile']
     for evidence, measured in _measurements(store, task_id, old['evidence_id'], old['parent_source_digest'], target):
         if (evidence['sha256'] == old['profile_sha256']
-                and (previous == evidence['sha256'] or previous == _measurement_digest(
-                    evidence['profile'], measured, target, canonical=False))
+                and ('context' in measured or previous == evidence['sha256'] or previous == _measurement_digest(
+                    evidence['profile'], measured, target, version=version))
                 and _measurement_digest(evidence['profile'], measured, target) == gap['measurement_sha256']):
             return True
     return False
@@ -242,7 +248,7 @@ def lock_attempt(store, task_id, node_id, config, gap):
         raise ValueError('Profile gap intake must pin the source, one mapped target and mutants for every operation')
     source = cc_factory._source_receipt(spec['source'])
     gap.update(intake_sha256=cc_factory._digest(spec), admitted_at=clock(), attempt=len(previous) + 1,
-               measurement_identity_version=2,
+               measurement_identity_version=MEASUREMENT_IDENTITY_VERSION,
                source_anchors=dict(file=source['file'], revision=source['revision'], symbol=target['symbol']))
     return None
 
@@ -310,7 +316,11 @@ def offer_releases(store, task_id, entries):
 
 def task_releases(store, task_id):
     from .cc_selection import resolve
+    from .store import ScopedStore
 
+    if isinstance(store, ScopedStore):
+        store._check(task_id)
+        store = store._store
     rows = store._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? AND host_run=?',
                              (task_id, OFFER, encoded(OFFER_ORIGIN)))
     entries = {}

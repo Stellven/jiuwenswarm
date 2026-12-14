@@ -841,6 +841,7 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
     from . import plan_catalog
     from .cc_roles import release_kit
     from .node_check import _require_active_release
+    from .profile_gaps import task_releases
     from .scheduler_actions import require_running
     from .scheduler_brief import ccs_root
     from .taskgraph import dispatch_precondition
@@ -874,8 +875,8 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
             return {}
 
         reserved = selected_catalog(host, task_id, node_id)
-        installed = catalog(include_nested=True)
-        builtin = plan_catalog.load()['capsules']
+        installed = catalog(include_nested=True, store=host, task_id=task_id)
+        builtin = plan_catalog.load(qualified=task_releases(host, task_id))['capsules']
         capsules = Host(host.home / 'ccstore')
         allowed = set(task.get('allowed_effects', []))
         admitted = {}
@@ -967,12 +968,14 @@ def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
     active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
     """
     import yaml
-    from .capsules import check_qualified_overlap, declarations, remember_source
+    from .capsules import declarations, remember_source
     from .cc_declaration import parse_declaration
+    from .profile_gaps import task_releases
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
 
     root = ccs_root()
+    qualified = task_releases(store, task_id) if store is not None and task_id is not None else {}
     found, seen = {}, {}
     for path in declarations(root, include_nested=include_nested):
         try:
@@ -980,7 +983,7 @@ def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
         except (OSError, yaml.YAMLError):
             continue
         if isinstance(declaration, dict) and declaration.get('id'):
-            if not remember_source(seen, declaration['id'], path.parent):
+            if not remember_source(seen, declaration['id'], path.parent, pin=qualified.get(declaration['id'])):
                 continue
             purpose = declaration.get('purpose') or declaration.get('does') or declaration.get('summary') \
                 or doc_purpose(path.parent, declaration)
@@ -999,14 +1002,9 @@ def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
     if profile:
         from . import cc_roster
         found = cc_roster.filter_catalog(found, profile=profile)
-    if store is not None and task_id is not None:
-        from .profile_gaps import task_releases
-
-        for cc, pin in task_releases(store, task_id).items():
-            if cc in seen:
-                check_qualified_overlap(cc, seen[cc], pin)
-            found[cc] = dict(pin, purpose='Qualified fixture operations offered for this task',
-                             capability_roles={op: 'actor' for op in pin['capabilities']})
+    for cc, pin in qualified.items():
+        found[cc] = dict(pin, purpose='Qualified fixture operations offered for this task',
+                         capability_roles={op: 'actor' for op in pin['capabilities']})
     return found
 
 
@@ -1102,7 +1100,7 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
         found += worker_brief_problems(host, task['task_id'], worker_brief, selected=selected)
         if found:
             return found, 'malformed', {}
-        known = catalog()
+        known = catalog(store=host, task_id=task['task_id'])
         known.update({cc: dict(pin, purpose='Qualified capsule offered to this node') for cc, pin in selected.items()})
         for entry in final.get('ccs', ()):
             if selected.get(entry['cc'], {}).get('origin_task') and entry['checker'].get('tools'):
@@ -1628,7 +1626,7 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=(), work
     graph = plan_get(host, task_id)
     nodes = {n['node_id']: n for n in graph['nodes']}
     contracts = _contracts(host, task)
-    known = catalog()
+    known = catalog(store=host, task_id=task_id)
     finalized = []
     for item in candidates:
         key = item['node_id']

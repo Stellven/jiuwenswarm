@@ -60,8 +60,11 @@ def declarations(root=CCS, *, include_nested=False, allow_overlay_aliases=False)
             yield path
 
 
-def remember_source(seen, cc, folder):
-    """Ignore another path to the same source and reject competing sources for one ID."""
+def remember_source(seen, cc, folder, *, pin=None):
+    """Keep one source per ID, deferring exact copies to their verified qualified pin."""
+    if pin is not None:
+        _check_qualified_overlap(cc, folder, pin)
+        return False
     path = Path(folder).resolve()
     if cc not in seen:
         seen[cc] = path
@@ -71,7 +74,7 @@ def remember_source(seen, cc, folder):
     return False
 
 
-def check_qualified_overlap(cc, installed, pin):
+def _check_qualified_overlap(cc, installed, pin):
     """An installed source can share an explicit qualification only for the same release."""
     from .final_binding import release_digest
 

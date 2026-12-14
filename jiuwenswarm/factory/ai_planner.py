@@ -349,7 +349,7 @@ async def _handle_capability_gaps(
         return catalog, selection, True
 
     new_catalog, validated_ids, val_problems = cc_request.validate_and_reload(
-        resp, cc_root, previous_catalog=catalog,
+        resp, cc_root, previous_catalog=catalog, qualified_capsules=record.get('qualified_capsules'),
     )
     if val_problems:
         req_entry['validation_problems'] = val_problems
@@ -379,8 +379,6 @@ async def _handle_capability_gaps(
         )
         return catalog, selection, True
 
-    if record.get('qualified_capsules'):
-        new_catalog = plan_catalog.load(new_catalog.get('roots'), qualified=record['qualified_capsules'])
     new_selection = plan_select.context(task_input, new_catalog, cc_lifecycle=record.get('cc_lifecycle'))
     _write(run.directory / 'selection.json', new_selection)
     _write(run.directory / 'cc_resolution.json', new_selection['cc_resolution'])
@@ -1272,7 +1270,10 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='failed', error=f'TLC unavailable: {exc}', finished=time.time())
         return run.status
 
-    catalog, validated_ids, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
+    qualified = record.get('qualified_capsules') if qualified_capsules is None else qualified_capsules
+    catalog, validated_ids, val_problems = cc_request.validate_and_reload(
+        None, effective_cc_root, qualified_capsules=qualified,
+    )
     plan_id = run.directory.name
     intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     tid = req.input_id(task_input)
@@ -1298,8 +1299,6 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         record['cc_lifecycle'] = cc_lifecycle
     if qualified_capsules is not None:
         record['qualified_capsules'] = qualified_capsules
-    if record.get('qualified_capsules'):
-        catalog = plan_catalog.load(effective_cc_root, qualified=record['qualified_capsules'])
     selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
     blockers = selection.get('lifecycle_blockers')
     if parked_for_lifecycle and (not selection.get('lifecycle_offers') or selection.get('missing_capabilities')):

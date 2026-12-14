@@ -61,7 +61,7 @@ def enroll(store, tmp_path, intake, target=TARGET_PROFILE):
 
 
 def profile_report(store, suffix, *, intake=None, delta=0, bottleneck=None, quant=10, mismatch=False,
-                   target=TARGET_PROFILE, window=100000, tokens=20):
+                   target=TARGET_PROFILE, window=100000, tokens=20, additional_kernels=()):
     from jiuwenswarm.factory.lab_agent import LabAgent
     from jiuwenswarm.factory.lab_mailbox import Mailbox
     from jiuwenswarm.factory.lab_manager import LabManager
@@ -72,7 +72,7 @@ def profile_report(store, suffix, *, intake=None, delta=0, bottleneck=None, quan
     lab.mkdir(parents=True)
     profile = measured_profile()
     profile['top_kernels'] = [dict(profile['top_kernels'][0], total_us=48000 + delta,
-                                   pct_of_decode=100 * (48000 + delta) / window)]
+                                   pct_of_decode=100 * (48000 + delta) / window), *additional_kernels]
     profile['provenance'].update(target_profile=target, decode_window_us=window, capture_decode_tokens=tokens,
                                  arm='C3', workload_request_id='p512', measured_tok_s=200,
                                  quant='q2_k' if quant == 10 else None)

@@ -277,13 +277,15 @@ def capsule_read(cc_id, path=None, offset=0):
     """factory.scheduler.capsule: the files of one catalog capsule, or one text file from it (FILE_CHARS from
     ``offset``). Read-only; the path stays inside the capsule folder."""
     from .scheduler import catalog, selected_catalog
-    known = catalog()
     keys = ('FACTORY_HOME', 'FACTORY_TASK_ID', 'FACTORY_SCHEDULER_NODE_ID')
     if os.environ.get('FACTORY_AGENT_ROLE') == 'scheduler' and all(os.environ.get(k) for k in keys):
         from .store import Store
         home, task_id, node_id = (os.environ[k] for k in keys)
         with Store(home) as host:
+            known = catalog(store=host, task_id=task_id)
             known.update(selected_catalog(host, task_id, node_id))
+    else:
+        known = catalog()
     if not isinstance(cc_id, str) or cc_id not in known:
         raise ValueError(f'Unknown capsule: {cc_id}')
     root = (ccs_root() / known[cc_id]['folder']).resolve()
@@ -881,11 +883,14 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     except (OSError, ValueError) as exc:
         raise ContractUnavailable(f'Cannot read task contract {task["contract_id"]} for the scheduler brief: {exc}') from exc
     plan, neighbours = _plan_view(host, task_id, graph, contracts, node_id, prelim)
-    known = catalog()
+    known = catalog(store=host, task_id=task_id)
     from . import cc_performance, plan_catalog
     performance = cc_performance.context(host, task_id, contract)
     if performance:
-        declared = cc_performance.declarations(plan_catalog.load(ccs_root(), include_builtin=False)['capsules'])
+        from .profile_gaps import task_releases
+
+        installed = plan_catalog.load(ccs_root(), include_builtin=False, qualified=task_releases(host, task_id))
+        declared = cc_performance.declarations(installed['capsules'])
         known = {cc: dict(entry, **({'performance_scope': declared[cc]} if cc in declared else {}))
                  for cc, entry in known.items()}
     from .scheduler import planner_binding_advice, selected_catalog

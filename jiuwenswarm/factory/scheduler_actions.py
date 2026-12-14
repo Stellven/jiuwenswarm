@@ -886,7 +886,7 @@ def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
     entry = known.get(cc_id)
     if not entry:
         return None, None
-    return entry.get('version'), release_digest(ccs_root() / entry['folder'])
+    return entry.get('version'), entry.get('release') or release_digest(ccs_root() / entry['folder'])
 
 
 def request_profile_gap(store, task_id, node_id, evidence_id, op_type, *, turn=None):
@@ -967,7 +967,7 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
                 return decision
             if node.get('hold'):
                 found.append('The node already has an active hold')
-        known = catalog()
+        known = catalog(store=host, task_id=task_id)
         selected = selected_capsules(host, task_id, node_id)
         available = known.keys() | selected.keys()
         if isinstance(cc, str):

@@ -388,7 +388,7 @@ def build_agent_context(host, task, node, final=None):
     from .redact import sanitize
     from .scheduler import catalog
     from .tactics_ledger import list_tactics
-    known = catalog()
+    known = catalog(store=host, task_id=task.get('task_id'))
     callable_tools = {}
     for entry in (final or {}).get('ccs') or ():
         cc_id = entry.get('cc')
