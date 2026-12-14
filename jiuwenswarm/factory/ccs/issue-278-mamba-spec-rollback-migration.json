@@ -1,0 +1,25 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "mamba_spec_rollback/cc.yaml",
+      "from_version": "1.0.0",
+      "from_release": "96c77130ea4ca131c000702733cafa9d16bcad644b3ebffaaf4d9e0376d5b247",
+      "from_commit": "56a4dcf3569fd7e3153d0c94c39d518b72a5027c",
+      "to_version": "1.0.1",
+      "to_release": "2c0dc11bed01be02e7b63ff9f77701d5cef7f429ffc81060a1e79e6abdbedcde",
+      "changed_files": [
+        "METHOD.md",
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [
+        {
+          "commit": "27c82db40a13b813bb7adacfa461edc3cb441c21",
+          "version": "1.0.0",
+          "release": "51a789a56820da52980fc51d9d5e166717ca764c031fc7959974df89e25a73dd"
+        }
+      ],
+      "reason": "Release the sealed METHOD.md parity guidance added by issue #278."
+    }
+  ]
+}

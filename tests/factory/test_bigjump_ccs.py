@@ -15,11 +15,11 @@ from jiuwenswarm.gateway.channel_manager.web.capsule_catalog import CapsuleCatal
 from test_node_finalize import good_final, planned  # noqa: F401
 
 BUILDERS = [
-    ('moe_block_fuser', 'backend.build_moe_block_fuser', 'C_moe_block_fuse',
+    ('moe_block_fuser', 'backend.build_moe_block_fuser', '1.0.0', 'C_moe_block_fuse',
      'LLAMA_MOE_BLOCK_FUSE', 'moe_block_fuse: active', 'build_moe_ffn'),
-    ('mamba_block_fuser', 'backend.build_mamba_block_fuser', 'C_mamba_block_fuse',
+    ('mamba_block_fuser', 'backend.build_mamba_block_fuser', '1.0.0', 'C_mamba_block_fuse',
      'LLAMA_MAMBA_BLOCK_FUSE', 'mamba_block_fuse: active', 'build_mamba2_layer'),
-    ('mamba_spec_rollback', 'runtime.build_mamba_spec_rollback', 'R_spec',
+    ('mamba_spec_rollback', 'runtime.build_mamba_spec_rollback', '1.0.1', 'R_spec',
      'LLAMA_M6_MAMBA_SPEC', 'm6_mamba_spec: active', 'n_rs_seq'),
 ]
 GRANTS = ['workspace.read', 'process.exec']
@@ -41,13 +41,32 @@ def source_checkout(tmp_path):
     return source, git('rev-parse', 'HEAD')
 
 
-@pytest.mark.parametrize('folder,cc_id,region,gate,marker,hook', BUILDERS)
+def test_mamba_spec_rollback_preserves_original_release_pin():
+    catalog = CapsuleCatalog()
+    path = 'mamba_spec_rollback/cc.yaml'
+    original_release = '96c77130ea4ca131c000702733cafa9d16bcad644b3ebffaaf4d9e0376d5b247'
+    current_release = '2c0dc11bed01be02e7b63ff9f77701d5cef7f429ffc81060a1e79e6abdbedcde'
+
+    original = catalog.pins('run5-bigjump-ccs-migration.json', release_key='to_release')[path]
+    assert original['from_release'] is None
+    assert (original['to_version'], original['to_release']) == ('1.0.0', original_release)
+
+    migration = catalog.pins('issue-278-mamba-spec-rollback-migration.json', release_key='to_release')[path]
+    assert migration['from_commit'] == '56a4dcf3569fd7e3153d0c94c39d518b72a5027c'
+    assert (migration['from_version'], migration['from_release']) == ('1.0.0', original_release)
+    assert (migration['to_version'], migration['to_release']) == ('1.0.1', current_release)
+
+    pin = catalog.release_pins()[path]
+    assert (pin['old_release'], pin['new_release']) == (original_release, current_release)
+
+
+@pytest.mark.parametrize('folder,cc_id,version,region,gate,marker,hook', BUILDERS)
 def test_bigjump_sealed_builder_and_tools(
-    tmp_path, monkeypatch, source_checkout, folder, cc_id, region, gate, marker, hook,
+    tmp_path, monkeypatch, source_checkout, folder, cc_id, version, region, gate, marker, hook,
 ):
     root = plan_catalog.CCS / folder
     declaration = load(root / 'cc.yaml')
-    assert (declaration['id'], declaration['version']) == (cc_id, '1.0.0')
+    assert (declaration['id'], declaration['version']) == (cc_id, version)
 
     # Native calls run from their attempt directory and import the shared Factory tools.
     monkeypatch.setenv('PYTHONPATH', str(plan_catalog.CCS.parents[2]))
