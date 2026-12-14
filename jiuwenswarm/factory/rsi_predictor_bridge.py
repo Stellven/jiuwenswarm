@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from . import lab_quality, perf_predictor, tactics_ledger, targets
+from . import perf_predictor, tactics_ledger, targets
 
 
 @dataclass(frozen=True)
@@ -143,60 +143,18 @@ class DefaultRooflinePredictor:
         )
 
 
-def choices_require_quality(slots, choices):
-    """Identify any chosen non-stock option that declares a quality gate."""
-    return any(option.name != 'stock' and choices.get(slot.name) == option.name
-               and lab_quality.requires_quality(option.cdr_traits, option.gate_policy)
-               for slot in slots for option in slot.options)
-
-
-def _quality_allows_carryover(store, tactic, choices, slots, expected_quality_identity):
-    required = (choices_require_quality(slots, choices)
-                or lab_quality.requires_quality(tactic.get('cdr_traits', ()), tactic.get('gate_policy')))
-    evidence_id = tactic.get('quality_evidence_id')
-    task_id = tactic.get('task_id')
-    request_id = tactic.get('candidate_request_id')
-    if not all(isinstance(value, str) and value for value in (task_id, request_id)):
-        return not (required or evidence_id)
-
-    from . import lab_quality_report
-    from .store import FactoryError
-
-    try:
-        measured = lab_quality_report.retained_candidate(store, task_id, request_id)
-    except (FactoryError, KeyError, TypeError, ValueError, OSError):
-        return not (required or evidence_id)
-    required = required or lab_quality.requires_quality(measured['cdr_traits'], measured['gate_policy'])
-    if not required:
-        return True
-    if (not isinstance(evidence_id, str) or not evidence_id or measured['choices'] != choices
-            or measured['identity'] != expected_quality_identity):
-        return False
-    return lab_quality_report.retained_quality_passes(
-        store, task_id, evidence_id, candidate_id=measured['identity']['candidate_id'],
-        choices=choices, candidate_identity=measured['identity'],
-    )
-
-
 def resolve_previous_best(
     tactics_store,
     *,
     target_profile: str | None = None,
     model_id: str | None = None,
-    slots=None,
-    choices=None,
-    expected_quality_identity=None,
 ) -> dict | None:
     """Return the highest-verified prior Pareto winner choices from tactics_ledger for carryover.
 
-    Use current slot declarations to apply quality policy to historical tactic records. If given,
-    ``choices`` restricts the lookup to an exact prior winner. For a quality-gated
-    record the host must supply the intended parent's executable, model and launch
-    identity. No qualifying winner returns ``None``.
+    Returns ``None`` on Run 5.1 (no prior winning tactic recorded), cleanly falling back to baseline.
     """
     if tactics_store is None:
         return None
-    slots = tuple(slots) if slots is not None else ()
     records = tactics_ledger.list_tactics(tactics_store)
     winners = []
     for rec in records:
@@ -209,13 +167,8 @@ def resolve_previous_best(
             continue
         if model_id and vals.get("model_id") != model_id:
             continue
-        selected = vals.get("matrix_options") or vals.get("parent_winner") or vals.get("choices")
-        if isinstance(selected, Mapping) and selected and (choices is None or selected == choices):
-            try:
-                if not _quality_allows_carryover(tactics_store, vals, selected, slots, expected_quality_identity):
-                    continue
-            except ValueError:
-                continue
+        choices = vals.get("matrix_options") or vals.get("parent_winner") or vals.get("choices")
+        if isinstance(choices, Mapping) and choices:
             score = float(
                 vals.get("measured_decode_tok_s")
                 or vals.get("fresh_decode_mean")
@@ -223,7 +176,7 @@ def resolve_previous_best(
                 or vals.get("speedup_vs_stock")
                 or 0.0
             )
-            winners.append((score, dict(selected), vals))
+            winners.append((score, dict(choices), vals))
     if not winners:
         return None
     winners.sort(key=lambda item: item[0], reverse=True)

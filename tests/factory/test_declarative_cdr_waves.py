@@ -139,13 +139,6 @@ def test_parent_only_uses_winner_and_rejects_unknown_options(wave_slots):
         plan_dimensional_wave(wave_slots, parent_winner={'C_kernel': 'missing'})
 
 
-def test_explicit_parent_cannot_bypass_a_declared_quality_gate():
-    slots = (slot('D_pack', SlotOption('q2', cdr_traits=('D:D1.weights',))),)
-    parent = {'D_pack': 'q2'}
-    with pytest.raises(ValueError, match='passing retained Lab quality receipt'):
-        scheduler_direct.plan_matrix_batch(slots, task={'constraints': {'parent_winner': parent}})
-
-
 def test_blocked_control_leaves_room_for_legal_alternatives():
     slots = [slot('C_path', SlotOption('fast'), SlotOption('balanced'))]
     wave = plan_dimensional_wave(

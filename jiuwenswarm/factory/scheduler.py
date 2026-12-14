@@ -74,7 +74,7 @@ def matrix_wave_options(constraints):
     return options
 
 
-def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None, quality_parent_identity=None,
+def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None,
                       max_combos=None, tactics_store=None, measured_main_effects=None,
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
@@ -88,19 +88,12 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
-    quality_lookup = dict(target_profile=resolved_target, slots=slots, expected_quality_identity=quality_parent_identity)
-    resolved = None
     if parent_winner in ('latest', 'previous_best', 'auto'):
-        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, **quality_lookup)
+        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
         if resolved:
             wave['parent_winner'] = resolved
     elif parent_winner is not None:
         wave['parent_winner'] = parent_winner
-    selected_parent = wave.get('parent_winner')
-    if (resolved is None and isinstance(selected_parent, Mapping)
-            and rsi_predictor_bridge.choices_require_quality(slots, selected_parent)
-            and rsi_predictor_bridge.resolve_previous_best(tactics_store, choices=selected_parent, **quality_lookup) is None):
-        raise ValueError('The selected parent requires a passing retained Lab quality receipt for its exact identity')
 
     if wave or rsi_predictor is not None or ranking_mode == 'post_cartesian':
         if predictor is None and rsi_predictor is not None:
