@@ -321,13 +321,19 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     from jiuwenswarm.ccv2.ccv2 import Host
     from .contract import load_for_task
     from .node_contract import require_checker_runner
-    from .node_check import (CheckError, _require_active_release, accepted_entries, effective_spec,
+    from .node_check import (CheckError, SOURCE_VERIFIER, _require_active_release, accepted_entries, effective_spec,
                              grouped_entries, outputs_of, reached_stage, tool_entries)
     host, task, graph, node = _context(store, task_id, node_id)
     found = require_for_node(host, task, node, purpose='dispatch', graph=graph)
     spec = found['check'] or effective_spec(task, node) or {'outputs': []}
-    releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
     entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
+    source_cc = SOURCE_VERIFIER.rpartition('.')[0]
+    if (pins is not None and source_cc not in pins and not (found['check'] or node.get('check'))
+            and any(entry.get('verifier') == SOURCE_VERIFIER for entry in entries)):
+        raise ValueError(f'The frozen dispatch lacks the {source_cc} release pin for its task-default source check. '
+                         f'Cancel any running attempts, then run jiuwenswarm-factory --home <factory-home> reopen '
+                         f'{task_id} {node_id} "Refresh task-default source verifier pin" and dispatch and check again.')
+    releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
     tools = dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier'))
     capsules = Host(host.home / 'ccstore') if tools else None
     for tool in tools:

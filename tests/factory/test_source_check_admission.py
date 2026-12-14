@@ -1,5 +1,6 @@
 """The normal output and CC sign-off routes use the sealed source verifier."""
 
+import json
 import shlex
 import shutil
 import sys
@@ -42,6 +43,8 @@ def inspect_source(store, task_id, node_id, workspace, monkeypatch, subpath=None
 @pytest.fixture(params=['output', 'signoff', 'node', 'default'])
 def source_check(request, store, tmp_path, monkeypatch):
     route = request.param
+    worktree = route.startswith('worktree')
+    signoff = route in ('signoff', 'worktree', 'worktree-explicit')
     monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]), prepend=':')
     task_id, node_id, output = 'source-task', 'inspect_engine', 'engine_map'
     checkout = store.home / 'agent-workspace' / 'engine'
@@ -52,14 +55,14 @@ def source_check(request, store, tmp_path, monkeypatch):
     stage = 'native CC execution'
     entry = dict(tool=TOOL, stage=stage, inputs=dict(expected_commit=commit), outputs=[output])
     task = dict(task_id=task_id, objective='Inspect the pinned source', source=dict(subpath=checkout.name))
-    if route == 'worktree':
+    if worktree:
         task['constraints'] = {'parallel': {'max_nodes': 2, 'worktrees': True}}
         task['source']['pre_integration_commit'] = commit
     check = dict(outputs=[dict(name=output, kind='evidence', verifier=TOOL, stage=stage,
                                inputs=entry['inputs'], review=True)])
-    if route == 'default':
+    if route in ('default', 'default-frozen'):
         task['constraints'] = {'node_checks': {'inspect': check}}
-    if route in ('signoff', 'node', 'worktree'):
+    if signoff or route == 'node':
         document = tiny_nodes()
         source, build, _ = document['nodes']
         source.update(node_id=node_id, kind='inspect', stage='preliminary',
@@ -79,23 +82,24 @@ def source_check(request, store, tmp_path, monkeypatch):
         assert decision['admitted'], decision
     else:
         planned = dict(node_id=node_id, kind='inspect', title='Inspect')
-        if route == 'output':
+        if route in ('output', 'worktree-output-explicit'):
             planned['check'] = check
         taskgraph.plan_patch(store, task_id, dict(add=[planned]), 0, 1)
     monkeypatch.setenv('FACTORY_DOCKER', '/bin/false')
     assigned = checkout
-    if route == 'worktree':
+    if worktree:
         assigned, failure = parallel.node_worktree(store, task_id, node_id, checkout, commit)
         assert failure is None
-    obs_id = inspect_source(store, task_id, node_id, assigned, monkeypatch)
-    reviewer = RoleReviewer() if route in ('signoff', 'worktree') else Reviewer(PASS)
+    obs_id = (None if route.endswith('-explicit') or route == 'default-frozen'
+              else inspect_source(store, task_id, node_id, assigned, monkeypatch))
+    reviewer = RoleReviewer() if signoff else Reviewer(PASS)
 
     def submit(refs, *, given=None, configured=reviewer):
         args = dict(refs=dict(evidence_ids=refs))
         if given is not None:
             args['verifier_inputs'] = given
         checks = node_check.NodeChecks(store, reviewer=configured)
-        if route in ('signoff', 'node', 'worktree'):
+        if signoff or route == 'node':
             selector = 'node' if route == 'node' else 'cc:' + CC
             return checks.start(task_id, node_id, selector, candidates={output: args},
                                 step_claim='Inspected source', background=False)
@@ -292,6 +296,121 @@ def test_dirty_assigned_worktree_cannot_pass_on_clean_primary_checkout(source_ch
     assert not result['passed']
     assert 'worktree must still be clean' in result['reason']
     assert not reviewer.packets
+
+
+@pytest.mark.parametrize('source_check', ['worktree-output-explicit', 'worktree-explicit'], indirect=True)
+@pytest.mark.parametrize('case', ['clean', 'replaced', 'dirty', 'stale_head', 'wrong_pin'])
+def test_explicit_commit_checks_assigned_worktree(source_check, monkeypatch, case):
+    store, task_id, node_id, _, commit, _, submit = source_check
+    node = next(n for n in taskgraph.plan_get(store, task_id)['nodes'] if n['node_id'] == node_id)
+    workspace = parallel.assigned_worktree(store, task_id, node, commit)
+    if case == 'dirty':
+        (workspace / 'untracked.txt').write_text('new content\n')
+    if case in ('stale_head', 'wrong_pin'):
+        git(workspace, 'commit', '--allow-empty', '-qm', 'new revision')
+    supplied = git(workspace, 'rev-parse', 'HEAD') if case == 'wrong_pin' else commit
+    actor_record = store.scoped(task_id).append_observation(
+        task_id, dict(kind='engine_map', values=dict(node_id=node_id, revision=supplied)))
+    monkeypatch.setattr(Host, 'archived_call', lambda *a, **kw: pytest.fail('Explicit input loaded an archive'))
+    signoff = 'ccs' in node['check']
+    reviewer = RoleReviewer() if signoff else Reviewer(PASS)
+    result = submit([actor_record['obs_id']], given={'commit': supplied}, configured=reviewer)
+    assert result['passed'] == (case in ('clean', 'replaced')), result['reason']
+    if not result['passed']:
+        assert 'worktree must still be clean at the cited and pinned commit' in result['reason']
+        assert not (reviewer.packets if signoff else reviewer.prompts)
+        return
+    check = next(row for row in result.get('measurements', [result]) if row.get('verifier'))
+    request_file = store.home / 'node-checks' / check['key'][:32] / 'request.json'
+    original = request_file.read_bytes()
+    packet = json.loads(original)
+    identity = packet['source_observation']
+    assert (identity['path'], identity['device'], identity['inode']) == (
+        str(workspace), workspace.stat().st_dev, workspace.stat().st_ino)
+    patch = dict(update=[dict(node_id=node_id, state='done', evidence_ids=[result['obs_id']])])
+    if case == 'replaced':
+        parked = workspace.with_name('parked-worktree')
+        git(workspace, 'worktree', 'move', str(workspace), str(parked))
+        git(parked, 'worktree', 'add', '--detach', str(workspace), commit)
+        expected = 'checkout was replaced'
+    else:
+        identity['inode'] += 1
+        request_file.write_text(json.dumps(packet))
+        with pytest.raises(node_check.ExecutionError, match='differs from the host reservation'):
+            with node_check.closure_checks(store, task_id, patch):
+                pytest.fail('Closure accepted a changed custody packet')
+        request_file.write_bytes(original)
+        (workspace / 'untracked.txt').write_text('changed after sign-off\n')
+        expected = 'worktree must still be clean'
+    with pytest.raises(node_check.CheckError, match=expected):
+        with node_check.closure_checks(store, task_id, patch):
+            pytest.fail(f'Closure accepted stale source evidence {check["obs_id"]}')
+
+
+@pytest.mark.parametrize('source_check', ['default-frozen'], indirect=True)
+def test_operator_reopens_baseline_task_default_binding(source_check, monkeypatch):
+    from jiuwenswarm.factory.cli import main
+
+    store, task_id, node_id, checkout, commit, _, submit = source_check
+    actor_record = store.scoped(task_id).append_observation(
+        task_id, dict(kind='engine_map', values=dict(node_id=node_id, revision=commit)))
+    old = submit([actor_record['obs_id']], given={'commit': commit})
+    assert old['passed'], old
+    old_observation = store.read(task_id, old['obs_id'])
+    old_call = old_observation['values']['verifier']['call']
+    archive = store.home / 'ccstore' / 'attempts' / old_call / 'receipt.json'
+    old_receipt = archive.read_bytes()
+
+    # Emitted by freeze_binding on baseline M2 3f4c70d38748e468ed0edfd356a4acf59c4f8593
+    # for this task and node. The task default was omitted from the baseline release selection.
+    baseline = dict(
+        format='factory.dispatch-binding/1', task_id='source-task', node_id='inspect_engine',
+        node_contract=None, final_digest=None, preliminary_digest=None, generation=None, reopen=None,
+        dependencies=[], inputs={}, contract_sha256=None, releases={},
+        source=dict(digest='daaedecf90d0990ca2c278354c0439c0da09aa683e158c033659c339ef12e7b3'),
+        digest='775a908adbeba3a67d022cfbb4196bb553d76adfab992865479f91b0945d8f26',
+        compat_digest='dd8f6fef2021563edca5a9833bff12acb89325a443bff2e5aa72bf0db318b0bd',
+    )
+    binding_id = f'{task_id}:binding:{node_id}:{baseline["digest"][:16]}'
+    with store._transaction():
+        store._insert('observations', dict(
+            obs_id=binding_id, task_id=task_id, source_artifacts=[], kind=final_binding.BINDING_KIND,
+            values=baseline, error={}, host_run=dict(by='host'), confidence=None, limitations='',
+            created=time.time()))
+    old_binding = store.read(task_id, binding_id)
+    guidance = 'reopen source-task inspect_engine'
+    with pytest.raises(ValueError, match=guidance):
+        final_binding.freeze_binding(store, task_id, node_id)
+    with pytest.raises(node_check.CheckError, match=guidance):
+        submit([actor_record['obs_id']], given={'commit': commit})
+    assert final_binding.frozen_binding(store, task_id, node_id) == baseline
+
+    main(['--home', str(store.home), 'reopen', task_id, node_id, 'Refresh task-default source verifier pin'])
+    graph = taskgraph.plan_get(store, task_id)
+    node = next(n for n in graph['nodes'] if n['node_id'] == node_id)
+    assert final_binding.frozen_binding(store, task_id, node_id) is None
+    assert node_check.decisive(store, task_id, node, 'engine_map')[0] is None
+
+    def close(obs_id):
+        return taskgraph.plan_patch(store, task_id, dict(update=[
+            dict(node_id=node_id, state='done', evidence_ids=[obs_id])]), graph['rev'], 1)
+
+    with pytest.raises(ValueError, match='needs a passing node check'):
+        close(old['obs_id'])
+    current_obs = inspect_source(store, task_id, node_id, checkout, monkeypatch)
+    binding = final_binding.frozen_binding(store, task_id, node_id)
+    assert binding['reopen'] == node['checks_after']
+    assert binding['digest'] != baseline['digest']
+    assert binding['releases'][CC]['release']
+    new = submit([current_obs])
+    assert new['passed'], new
+    check = store.read(task_id, new['obs_id'])['values']
+    assert check['binding'] == binding['digest']
+    assert check['verifier']['call'] != old_call
+    assert next(n for n in close(new['obs_id'])['nodes'] if n['node_id'] == node_id)['state'] == 'done'
+    assert store.read(task_id, binding_id) == old_binding
+    assert store.read(task_id, old['obs_id']) == old_observation
+    assert archive.read_bytes() == old_receipt
 
 
 @pytest.mark.parametrize('source_check', ['signoff'], indirect=True)

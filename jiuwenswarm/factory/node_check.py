@@ -2075,7 +2075,7 @@ class NodeChecks:
 
     def _measure(self, task, node, context, entry, checkout=None, diff_path=None, verifier_inputs=None, refs=None,
                  background=False, source_observation=None):
-        from .final_binding import freeze_binding
+        from .final_binding import freeze_binding, frozen_binding
         task_id, node_id, host = task['task_id'], node['node_id'], self.store
         document, staged = _staged_document(task)
         port = f'{node.get("node_contract")}.{entry["name"]}'
@@ -2090,9 +2090,11 @@ class NodeChecks:
                              'graph run without target hardware or a full model. Deliver through the lab manager and '
                              'judge it at the staged release (runtime_stage reads the validated lab report).')
         binding = None
+        source_evidence = entry.get('verifier') == SOURCE_VERIFIER and entry['kind'] == 'evidence'
+        explicit_commit = 'commit' in (verifier_inputs or {}) or 'commit' in (entry.get('inputs') or {})
         if (not context.get('legacy') or 'ccs' in (context.get('check') or {})
-                or (entry.get('verifier') == SOURCE_VERIFIER and entry['kind'] == 'evidence'
-                    and 'commit' not in (verifier_inputs or {}) and 'commit' not in (entry.get('inputs') or {}))):
+                or (source_evidence and (not explicit_commit or node.get('checks_after')
+                                         or frozen_binding(host, task_id, node_id) is not None))):
             try:
                 binding = freeze_binding(host, task_id, node_id, ccs_roots=self.ccs_roots)
                 if entry.get('verifier'):
@@ -2256,6 +2258,8 @@ class NodeChecks:
                 if 'commit' not in inputs:
                     records = self._source_records(task, node, entry, candidate.get('refs'))
                     source_observations[name] = self._observe_source(task, node, entry, binding, records, calls)
+                elif custody := self._explicit_source_checkout(task, node, inputs['commit']):
+                    source_observations[name] = custody
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
@@ -3047,6 +3051,14 @@ class NodeChecks:
         except ValueError as exc:
             raise CheckError(f'Output {entry["name"]}: {exc}') from exc
 
+    def _explicit_source_checkout(self, task, node, commit):
+        from .inspector import explicit_source_checkout
+
+        try:
+            return explicit_source_checkout(self.store, task, node, commit)
+        except (KeyError, OSError, ValueError, RuntimeError) as exc:
+            raise CheckError(str(exc)) from exc
+
     def _reviewer_identity(self, entry):
         """Who reviews this output: None without a review. A blocking review needs a configured reviewer; an
         advisory one runs without (the check records that no reviewer was there)."""
@@ -3148,6 +3160,8 @@ class NodeChecks:
         verifier = self._prepare_verifier(entry, context['releases'])
         if not implicit_source:
             records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
+            if entry.get('verifier') == SOURCE_VERIFIER and source_observation is None:
+                source_observation = self._explicit_source_checkout(task, node, verifier_inputs['commit'])
         if node.get('kind') == 'measure' and entry['name'] == f"{node.get('node_contract')}_out":
             from .muse_q2_pack import require_measurement
             require_measurement(getattr(self.store, '_store', self.store), task, node, records,
@@ -3167,7 +3181,7 @@ class NodeChecks:
                         subject=_sha(subject), candidate_sha256=candidate, file_digests=files, sibling_checks=siblings,
                         verifier=verifier, inputs=verifier_inputs or {}, reviewer=reviewer,
                         generation=context['generation'], binding=context['binding'],
-                        **({'source_observation': source_observation} if implicit_source else {}),
+                        **({'source_observation': source_observation} if source_observation else {}),
                         **({'runtime_check_revision': provenance} if provenance else {})))
         request = dict(format=FORMAT, key=key, task_id=task['task_id'], node_id=node['node_id'], output=entry['name'],
                        entry=entry, kind='evidence', refs=refs, head=None, working=False, diff_sha256=_sha(subject),
@@ -3175,7 +3189,7 @@ class NodeChecks:
                        inputs_sha256=_sha(verifier_inputs or {}), subject_inputs=subjects, candidate_sha256=candidate,
                        records_sha256=full, file_digests=files, sibling_checks=siblings,
                        generation=context['generation'], binding=context['binding'])
-        if implicit_source:
+        if source_observation:
             request['source_observation'] = source_observation
         if provenance:
             request['runtime_check_revision'] = provenance
@@ -3448,6 +3462,15 @@ class NodeChecks:
             _require_siblings(self.store, request['task_id'], self._node(request['task_id'], request['node_id']),
                               request['sibling_checks'])
         if request['kind'] == 'evidence':
+            if request['entry'].get('verifier') == SOURCE_VERIFIER:
+                from .inspector import InspectionError, require_observed_checkout
+                task_id = request['task_id']
+                try:
+                    require_observed_checkout(self.store, self.store.get_task(task_id),
+                                              self._node(task_id, request['node_id']), request.get('source_observation'),
+                                              request['entry']['inputs']['expected_commit'])
+                except (OSError, ValueError, RuntimeError, InspectionError) as exc:
+                    raise CheckError(str(exc)) from exc
             return
         _, base = _diff_base(self.store, self.store.get_task(request['task_id']), request['checkout'])
         if base != request['head']:
@@ -3510,13 +3533,6 @@ class NodeChecks:
                 raise ExecutionError(str(exc)) from exc
         inputs = dict(request['verifier_inputs'])
         task = self.store.get_task(request['task_id'])
-        observed = request.get('source_observation')
-        if observed:
-            from .inspector import InspectionError, require_observed_checkout
-            try:
-                require_observed_checkout(self.store.home, task, observed)
-            except (OSError, ValueError, RuntimeError, InspectionError) as exc:
-                raise CheckError(str(exc)) from exc
         _apply_engine_source_check_policy(task, request['entry'], verifier, inputs)
         if inputs != request['verifier_inputs']:
             request = dict(request, verifier_inputs=inputs)

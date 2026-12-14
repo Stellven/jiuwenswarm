@@ -68,10 +68,28 @@ def _retained_checkout(call, handle, root, checkout, commit):
         and not any(Path(row['path']).parts[:1] == (root.name,) for row in snapshot['files']))
 
 
+def _assigned_source_checkout(host, task, node):
+    from .parallel import assigned_worktree, settings
+
+    cap, _, worktrees = settings(task)
+    if cap <= 1 or not worktrees:
+        return None
+    checkout = assigned_worktree(host, task['task_id'], node, task['source']['pre_integration_commit'])
+    if checkout is None:
+        raise ValueError('No registered source worktree for the current node attempt')
+    return checkout
+
+
+def explicit_source_checkout(host, task, node, commit):
+    """Reserve the worktree selected by the host for an explicit source candidate."""
+    checkout = _assigned_source_checkout(host, task, node)
+    if checkout is not None:
+        return dict(_checkout_identity(checkout), commit=commit, worktree=True)
+
+
 def observed_source(host, task, node, binding, records, calls=None):
     """Resolve cited native observations to the checkout selected for this dispatch."""
     from jiuwenswarm.ccv2.ccv2 import Host
-    from .parallel import assigned_worktree, settings
 
     home, node_id = host.home, node['node_id']
     missing = 'cite a successful inspector.inspect observation for the owned checkout from the current dispatch'
@@ -80,12 +98,7 @@ def observed_source(host, task, node, binding, records, calls=None):
         raise ValueError(missing)
     try:
         owned = _owned_checkout(home, task)
-        checkout = owned
-        cap, _, worktrees = settings(task)
-        if cap > 1 and worktrees:
-            checkout = assigned_worktree(host, task['task_id'], node, task['source']['pre_integration_commit'])
-            if checkout is None:
-                raise ValueError(missing)
+        checkout = _assigned_source_checkout(host, task, node) or owned
         identity = _checkout_identity(checkout)
     except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
         raise ValueError(missing) from exc
@@ -136,19 +149,26 @@ def observed_source(host, task, node, binding, records, calls=None):
     return dict(identity, commit=commits.pop(), worktree=checkout != owned)
 
 
-def require_observed_checkout(home, task, observed):
+def require_observed_checkout(host, task, node, observed, expected_commit):
     """Recheck the reserved directory and, for a parallel node, its own Git state."""
+    assigned = _assigned_source_checkout(host, task, node)
+    if observed is None:
+        if assigned is not None:
+            raise ValueError('The source check predates assigned worktree custody; submit a new check')
+        return
     checkout = Path(observed['path'])
     identity = _checkout_identity(checkout)
     if any(observed[key] != value for key, value in identity.items()):
         raise ValueError('The inspected checkout was replaced')
     if not observed['worktree']:
-        if checkout != _owned_checkout(home, task):
+        if assigned is not None or checkout != _owned_checkout(host.home, task):
             raise ValueError('The task no longer owns the inspected checkout')
         return
-    source = Inspector(home)._git_source(checkout)
-    if source['commit'] != observed['commit'] or source['dirty']:
-        raise ValueError('The inspected worktree must still be clean at the cited commit')
+    if checkout != assigned:
+        raise ValueError('The source worktree is no longer assigned to this node attempt')
+    source = Inspector(host.home)._git_source(checkout)
+    if source['dirty'] or source['commit'] != observed['commit'] or source['commit'] != expected_commit:
+        raise ValueError('The source worktree must still be clean at the cited and pinned commit')
 
 
 class InspectionError(FactoryError):
