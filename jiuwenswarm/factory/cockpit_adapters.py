@@ -549,6 +549,11 @@ class FactoryLoopAdapter:
                     rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
                     else (f'{rp_target}/{rp_profile}' if rp_target and rp_profile else None)
                 )
+                kernel_evidence = None
+                if rp.get('valid') is True:
+                    from .kernel_profiler import profile_artifact
+
+                    kernel_evidence = profile_artifact(store, task_id, rp_entry.get('source_artifacts'), target=rp_profile)
                 stored_lab.append({
                     'request_id': rid,
                     'task_id': task_id,
@@ -584,6 +589,7 @@ class FactoryLoopAdapter:
                     'updated_at_iso': iso_utc(ts),
                     'source': 'factory_sqlite',
                     'custody_available': bool(rp),
+                    **({'kernel_profile': kernel_evidence} if kernel_evidence else {}),
                 })
 
             # 5. Build deliveries[] natively supporting multi-delivery fan-out
@@ -3409,7 +3415,10 @@ class CockpitAggregator:
 
     def snapshot(self, *, now_ts: float | None = None) -> dict[str, Any]:
         factory_data = self.factory.collect()
-        lab_data = self.lab.collect(stored_lab_requests=factory_data.get('stored_lab_requests'))
+        stored_labs = factory_data.get('stored_lab_requests') or []
+        lab_data = self.lab.collect(stored_lab_requests=[
+            {key: value for key, value in row.items() if key != 'kernel_profile'} for row in stored_labs
+        ])
         rsi_data = self.rsi.get_status()
         deliveries, lineages = self._build_lineages(factory_data, lab_data, rsi_data)
         slots = self.slots.list_slots()
@@ -3428,6 +3437,11 @@ class CockpitAggregator:
             continuous_runs=self.continuous.status(),
             now_ts=now_ts,
         )
+        profiled = [row for row in stored_labs if row.get('kernel_profile')]
+        if profiled:
+            latest = max(profiled, key=lambda row: (row.get('updated_at') or 0, row['request_id']))
+            snap['kernel_profile'] = dict(latest['kernel_profile'], request_id=latest['request_id'],
+                                          task_id=latest['task_id'], recorded_at=latest['updated_at_iso'])
         return public_cockpit_value(snap, extra_secrets=self._all_secrets())
 
     def lineage(self, ref_id: str) -> dict[str, Any] | None:

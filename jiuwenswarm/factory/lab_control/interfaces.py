@@ -117,6 +117,17 @@ class LoopTestRequest(JsonMessage):
     time_budget_s: int
     idem_key: str
 
+    profile_tier: str | None = None
+    kernel_profile: bool | None = None
+
+    def to_dict(self):
+        # Preserve the identity of already persisted requests without profiling fields.
+        payload = super().to_dict()
+        for key in ("profile_tier", "kernel_profile"):
+            if payload[key] is None:
+                del payload[key]
+        return payload
+
     def __post_init__(self):
         for key in ('proposal_id', 'team_id', 'hypothesis_id', 'idem_key'):
             identifier(getattr(self, key), key)
@@ -125,6 +136,12 @@ class LoopTestRequest(JsonMessage):
                 identifier(getattr(self, key), key)
         for key in ('changed_components', 'requested_tests', 'requested_telemetry'):
             _ids(getattr(self, key), key)
+        from ..kernel_profiler import profile_tier
+
+        try:
+            profile_tier(self.to_dict())
+        except ValueError as exc:
+            _fail(str(exc))
         if self.purpose not in PURPOSES:
             _fail('purpose: unknown test purpose')
         if self.t3_policy not in {'degrade_to_unavailable', 'require_diagnostic_build'}:

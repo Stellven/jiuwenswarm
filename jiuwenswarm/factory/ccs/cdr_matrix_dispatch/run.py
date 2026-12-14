@@ -30,6 +30,7 @@ def prepare_dispatch(payload: dict) -> dict:
             owned_paths=tuple(s.get("owned_paths") or ()),
             options=opts,
             dimension=s.get("dimension"),
+            cc_id=s.get("cc_id"),
         )
         slots_by_name[spec.name] = (spec, {o.name: o for o in opts})
 
@@ -54,6 +55,7 @@ def prepare_dispatch(payload: dict) -> dict:
         parent_winner=payload.get("parent_winner"),
         combos=combos,
         model_packs=payload.get("model_packs") or {},
+        profile_tier=payload.get("profile_tier"), kernel_profile=payload.get("kernel_profile"),
     )
     return {
         "bundle_dir": str(out_dir),

@@ -145,6 +145,13 @@ def _resolve_request_prompts(req: dict | None, req_id: str | None, loop_ext: dic
 
 def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -> list[dict]:
     """Resolve per-request execution plans: extension override -> request params -> workload defaults."""
+    from jiuwenswarm.factory.kernel_profiler import profile_tier
+
+    task_ext = lab_task.get("extensions") or {}
+    contract_ext = contract_doc.get("extensions") or {}
+    defaults = (task_ext.get("factory.kernel-profile"), lab_task, task_ext.get("factory.wave-comparison"),
+                contract_ext.get("factory.kernel-profile"), loop_ext)
+    default_tier = profile_tier(*defaults)
     stream_default = _resolve_stream_default(contract_doc, loop_ext)
     n_predict_default = _resolve_n_predict_default(contract_doc, loop_ext)
     has_ext_stream = "stream" in loop_ext
@@ -178,6 +185,7 @@ def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -
             "prompts": _resolve_request_prompts(None, None, loop_ext),
             "stream": stream_default,
             "n_predict": n_predict_default,
+            **({"profile_tier": default_tier} if default_tier != "none" else {}),
         }]
 
     plans: list[dict] = []
@@ -205,8 +213,10 @@ def _resolve_request_plans(contract_doc: dict, lab_task: dict, loop_ext: dict) -
                     req_n_predict = int(req[key])
                     break
 
+        tier = profile_tier(params, req, *defaults)
         plans.append({
             "request_id": rid,
+            **({"profile_tier": tier} if tier != "none" else {}),
             "prompts": _resolve_request_prompts(req, rid, loop_ext),
             "stream": req_stream,
             "n_predict": req_n_predict,
@@ -979,18 +989,20 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def gpu_telemetry() -> dict:
+def gpu_telemetry(device=None) -> dict:
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
+                *(["--id", device] if device else []),
                 "--query-gpu=name,driver_version,utilization.gpu,temperature.gpu,power.draw",
                 "--format=csv,noheader",
             ],
             text=True,
             timeout=5,
         ).strip()
-        return {"status": "ok", "raw": out, "host": socket.gethostname()}
+        return {"status": "ok", "raw": out, "host": socket.gethostname(),
+                **({"cuda_visible_devices": device} if device else {})}
     except Exception as exc:
         return {"status": "unavailable", "reason": str(exc), "host": socket.gethostname()}
 
@@ -1292,6 +1304,7 @@ def _pinned_prompt(contract_doc: dict, release_doc: dict, pin: dict) -> str:
 
 def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, benchmark_sha256: str) -> list[dict]:
     from jiuwenswarm.factory.lab_packaging import compiled_workload_requests
+    from jiuwenswarm.factory.kernel_profiler import PROFILE_OPTIONS, profile_tier
 
     if test["profiled"]:
         raise PinnedTestUnavailable("profiler_unavailable: this Spark runner has no verified profiler for the compiled test")
@@ -1310,6 +1323,9 @@ def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, b
     prepared = []
     for request in requests:
         params = dict(request.get("params") or {})
+        tier = profile_tier(params, request)
+        explicit = bool(PROFILE_OPTIONS.intersection(params) or PROFILE_OPTIONS.intersection(request))
+        params = {key: value for key, value in params.items() if key not in PROFILE_OPTIONS}
         if unsupported := params.keys() - PINNED_REQUEST_PARAMS:
             raise PinnedTestUnavailable(f"workload_unsupported: unsupported parameters for {request['id']!r}: {', '.join(sorted(unsupported))}")
         max_tokens = params.pop("max_tokens", None)
@@ -1323,7 +1339,8 @@ def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, b
         if not isinstance(expect, dict) or expect.keys() - {"rendered_prompt_tokens"}:
             raise PinnedTestUnavailable(f"workload_unsupported: unsupported expectations for {request['id']!r}")
         prepared.append({"id": request["id"], "payload": {**params, "prompt": prompt, "n_predict": generation},
-                         "expect": expect, "repeats": test["repeats"]})
+                         "expect": expect, "repeats": test["repeats"],
+                         **({"profile_tier": tier} if explicit else {})})
     return prepared
 
 
@@ -1727,6 +1744,7 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                              gpu: dict | None = None) -> tuple[dict, dict, list[str], dict]:
     """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
     from jiuwenswarm.factory.lab_packaging import WAVE_COMPARISON_EXTENSION
+    from jiuwenswarm.factory.kernel_profiler import profile_tier
 
     task = package["lab_task"]
     origin = package.get("origin") or {}
@@ -1782,6 +1800,10 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task requests differ from the sealed workload")
             if task_test.get("repeats") != test["repeats"]:
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task repeats differ from the sealed test")
+            for spec in prepared:
+                tier = profile_tier(spec, (task.get("extensions") or {}).get("factory.kernel-profile"), comparison)
+                if tier != "none":
+                    spec["profile_tier"] = tier
             exact = len(arms) == 2 and policy == "bit_exact"
             if exact:
                 for spec in prepared:
@@ -1812,6 +1834,8 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                         live, execution = run_native_x86_engine(
                             release_doc, request_id, model_path, [], 0, 99 if cuda else 0, log_path,
                             binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda, gpu=gpu,
+                            **({"profile_requests": prepared} if cuda and (not pair or arm == pair["candidate"])
+                               and any(spec.get("profile_tier", "none") != "none" for spec in prepared) else {}),
                         )
                 else:
                     launch = {"arm_name": arm} if launch_arms else {}
@@ -1859,6 +1883,57 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
     return runs, unavailable, failures, meta
 
 
+def _write_kernel_profile(files_dir, tier, live, model, log_path, telemetry, target_profile, *,
+                          capture=None, diagnostic_log="", request_id=None, arm=None):
+    from jiuwenswarm.factory import kernel_profiler
+    from jiuwenswarm.factory.contract import atomic_json
+
+    if tier == "none":
+        return {"status": "disabled"}
+    try:
+        with log_path.open("rb") as stream:
+            log = stream.read(4 * 1024 * 1024).decode(errors="replace")
+        profile = kernel_profiler.profile_decode(tier, live, target_profile=target_profile, model=model,
+                                                 server_log=log + "\n" + diagnostic_log, telemetry=telemetry, capture=capture)
+        profile["provenance"].update(workload_request_id=request_id, arm=arm)
+        path = files_dir / kernel_profiler.FILENAME
+        if path.exists():
+            stem = hashlib.sha256(f"{log_path.name}:{arm}:{request_id}".encode()).hexdigest()[:16]
+            path = files_dir / f"kernel-profile-{stem}.json"
+        atomic_json(path, profile)
+        return {"status": "completed", "file": path.name, "profiler_tier": profile["profiler_tier"]}
+    except (KeyError, OSError, ValueError) as exc:
+        return {"status": "unavailable", "reason": str(exc)[:300]}
+
+
+def _profiles_requested(plans):
+    return any(plan.get("profile_tier", "none") != "none" for plan in plans or ())
+
+
+def _profile_native_requests(command, env, port, model, log, live, plans, *, target, arm=None, replay=True):
+    from jiuwenswarm.factory.kernel_profiler import capture_native
+
+    for plan in plans or []:
+        tier = plan.get("profile_tier", "none")
+        if tier == "none":
+            continue
+        rid = plan.get("id", plan.get("request_id"))
+        if "id" in plan:
+            payload = plan.get("payload")
+            observed = (live.get("requests") or {}).get(rid, {})
+        else:
+            payload = {"prompt": plan["prompts"][0], "n_predict": plan["n_predict"],
+                       "temperature": 0, "seed": 42, "cache_prompt": False}
+            observed = {"completions": [row for row in live["completions"] if row["request_id"] == rid]}
+        telemetry = live.get("kernel_profile_gpu") or gpu_telemetry((env or os.environ).get("CUDA_VISIBLE_DEVICES"))
+        capture, diagnostic_log = (capture_native(
+            tier, command, env or dict(os.environ), port, payload, workspace=log.parent,
+        ) if replay and payload else (None, ""))
+        result = _write_kernel_profile(log.parent, tier, observed, model, log, telemetry, target,
+                                       capture=capture, diagnostic_log=diagnostic_log, request_id=rid, arm=arm)
+        live.setdefault("kernel_profiles", {})[rid] = result
+
+
 def run_local_llama_server(
     model_path: Path,
     llama_bin: Path,
@@ -1873,6 +1948,7 @@ def run_local_llama_server(
     stream: bool = False,
     diagnostic_tests: list[dict] | None = None,
     request_plans: list[dict] | None = None,
+    profile_target: str = "spark-gb10",
 ) -> dict:
     port = free_port()
     prefix = [sys.executable, str(llama_bin)] if llama_bin.suffix == ".py" else [str(llama_bin)]
@@ -1886,13 +1962,17 @@ def run_local_llama_server(
         "-np", "1", *extra,
     ]
     def benchmark(port, alive, _logs, snapshot):
-        return benchmark_server(
+        measured = benchmark_server(
             port, prompts, n_predict, alive,
             stream=stream, diagnostic_tests=diagnostic_tests, context=context,
             request_plans=request_plans, snapshot_baseline_memory=snapshot,
         )
+        if _profiles_requested(request_plans):
+            measured["kernel_profile_gpu"] = gpu_telemetry((env or os.environ).get("CUDA_VISIBLE_DEVICES"))
+        return measured
 
     live, _, _ = _run_llama_process(cmd, port, log_path, env, benchmark)
+    _profile_native_requests(cmd, env, port, model_path, log_path, live, request_plans, target=profile_target)
     live.update(model=str(model_path), binary=str(llama_bin))
     return live
 
@@ -2185,7 +2265,7 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
                           binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
                           warmed_context=None, pinned_requests=None, stream=False,
                           diagnostic_tests=None, context=2048, request_plans=None, cuda=False, gpu=None,
-                          sealed_gpu_launch=False):
+                          sealed_gpu_launch=False, profile_requests=None, profile_replay=True):
     cuda = cuda or gpu is not None
     if cuda and gpu is None:
         raise ValueError("Native Bluezone CUDA execution requires a physical GPU selection")
@@ -2198,6 +2278,10 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
     _, env_flags, args, meta = _resolve_launch_spec(
         document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
         warmed_context=warmed_context, native=True, native_cuda=cuda, pinned_gpu=sealed_gpu_launch)
+    specs = profile_requests if profile_requests is not None else request_plans
+    should_profile = cuda and _profiles_requested(specs)
+    if should_profile and not profile_replay:
+        args.extend(["-lv", "4"])
     binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
@@ -2229,14 +2313,17 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
                 raise ValueError("Native Bluezone inference did not confirm positive CUDA layer offload")
             gpu_evidence["offloaded_layers"] = int(loaded[1])
         if benchmark is not None:
-            return benchmark(port, alive, logs)
-        if pinned_requests is not None:
-            return _benchmark_pinned_server(port, pinned_requests, alive, launched)
-        return benchmark_server(
-            port, prompts, n_predict, alive,
-            stream=stream, diagnostic_tests=diagnostic_tests, context=context,
-            request_plans=request_plans, snapshot_baseline_memory=snapshot,
-        )
+            observed = benchmark(port, alive, logs)
+        elif pinned_requests is not None:
+            observed = _benchmark_pinned_server(port, pinned_requests, alive, launched)
+        else:
+            observed = benchmark_server(
+                port, prompts, n_predict, alive, stream=stream, diagnostic_tests=diagnostic_tests,
+                context=context, request_plans=request_plans, snapshot_baseline_memory=snapshot,
+            )
+        if should_profile:
+            observed["kernel_profile_gpu"] = gpu_telemetry(env["CUDA_VISIBLE_DEVICES"])
+        return observed
 
     if warmed_context is None:
         live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure, cuda=cuda)
@@ -2246,6 +2333,14 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
             args.extend(["--slot-save-path", directory])
             live, pid, peak = _run_llama_process([str(binary), *args], port, log_path, env, measure, cuda=cuda)
     if cuda:
+        if should_profile:
+            model = model_path
+            for index, arg in enumerate(args):
+                option, separator, value = arg.partition("=")
+                if option in {"-m", "--model"}:
+                    model = Path(value if separator else args[index + 1])
+            _profile_native_requests([str(binary), *args], env, port, model, log_path, live, specs,
+                                     target="bluezone-sm89", arm=arm_name, replay=profile_replay)
         live.pop("peak_memory", None)
         live["peak_memory_boundary"] = "nvidia_smi_sampled_process_vram" if peak is not None else "unavailable"
         if peak is not None:
@@ -2564,6 +2659,7 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
                 stream=stream,
                 diagnostic_tests=server_diagnostics,
                 request_plans=request_plans,
+                **({"profile_target": target_profile} if _profiles_requested(request_plans) else {}),
             )
             model_name = model.model_id
             exec_meta["model"] = str(model.path)
@@ -2631,6 +2727,7 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
                     stream=stream,
                     diagnostic_tests=server_diagnostics,
                     request_plans=request_plans,
+                    **({"profile_target": target_profile} if _profiles_requested(request_plans) else {}),
                 )
             if not any((c.get("content") or "").strip() for c in live_data["completions"]):
                 failure_reasons.append("Empty completion output from llama-server")
@@ -2674,6 +2771,15 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
             }
     if diagnostics_results:
         live_data["diagnostics"] = diagnostics_results
+
+    profile_results = list((live_data.get("kernel_profiles") or {}).values())
+    for arms in compiled_runs.values():
+        for arm_run in arms.values():
+            profile_results.extend((arm_run.get("kernel_profiles") or {}).values())
+    limits.extend(f"Kernel profiling unavailable: {result['reason']}" for result in profile_results
+                  if result["status"] == "unavailable")
+    if not profile_results and _profiles_requested(request_plans):
+        limits.append("Kernel profiling unavailable for the requested Lab execution.")
 
     post_gpu = pre_gpu if native_x86 and not bluezone else gpu_telemetry()
     ended_at = utc_now()

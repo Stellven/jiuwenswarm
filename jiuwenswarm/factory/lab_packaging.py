@@ -1802,6 +1802,16 @@ def build_v2_execution_package(
             },
         },
     }
+    from .kernel_profiler import PROFILE_OPTIONS, profile_tier
+
+    extensions = lab_task["extensions"]
+    sources = (
+        extensions.get("factory.kernel-profile"), extensions.get(WAVE_COMPARISON_EXTENSION),
+        extensions.get("comparison_plan"), (contract_doc.get("extensions") or {}).get("factory.kernel-profile"),
+    )
+    if any(isinstance(source, dict) and PROFILE_OPTIONS.intersection(source) for source in sources):
+        tier = profile_tier(*sources)
+        extensions["factory.kernel-profile"] = {"profile_tier": tier}
     if comparison := _wave_comparison({**rec, "contract": {"document": contract_doc}}):
         stock = comparison["baseline"]
         base_id = stock["id"]

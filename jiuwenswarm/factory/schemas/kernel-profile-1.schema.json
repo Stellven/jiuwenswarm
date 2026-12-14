@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema",
+    "profiler_tier",
+    "top_kernels",
+    "launches_per_tok",
+    "launch_overhead_ms",
+    "dram_bytes_per_tok",
+    "achieved_gbps",
+    "arithmetic_intensity",
+    "cuda_graph_active",
+    "bottleneck_class",
+    "recommended_cc_targets"
+  ],
+  "properties": {
+    "schema": {
+      "const": "factory.kernel-profile/1"
+    },
+    "profiler_tier": {
+      "enum": [
+        "tier3b_ncu",
+        "tier3a_nsys",
+        "tier3a_cuda_events"
+      ]
+    },
+    "top_kernels": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 15,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "op_type",
+          "calls_per_tok",
+          "total_us",
+          "pct_of_decode",
+          "est_dram_bytes"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "op_type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "calls_per_tok": {
+            "type": "number",
+            "minimum": 0
+          },
+          "total_us": {
+            "type": "number",
+            "minimum": 0
+          },
+          "pct_of_decode": {
+            "type": "number",
+            "minimum": 0
+          },
+          "est_dram_bytes": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "launches_per_tok": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "launch_overhead_ms": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "dram_bytes_per_tok": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "achieved_gbps": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "arithmetic_intensity": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "cuda_graph_active": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "bottleneck_class": {
+      "enum": [
+        "memory_bw",
+        "compute",
+        "launch_overhead",
+        "hybrid"
+      ]
+    },
+    "recommended_cc_targets": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "required": [
+          "cc_id",
+          "slot"
+        ],
+        "properties": {
+          "cc_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "slot": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object"
+    }
+  }
+}

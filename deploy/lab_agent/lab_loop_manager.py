@@ -1800,6 +1800,9 @@ class NSparkLabManager:
         timeout_s = float(payload.get("timeout_s", 180))
         if not isinstance(wait, bool) or not math.isfinite(timeout_s) or timeout_s < 0:
             raise ValueError("wait must be boolean and timeout_s must be finite and nonnegative")
+        from jiuwenswarm.factory.kernel_profiler import profile_tier
+
+        profile_tier(payload, payload.get("lab_loop_ext"), payload.get("comparison_plan"))
         instructions = {k: v for k, v in payload.items() if k not in {"wait", "timeout_s"}}
         idem_key = payload.get("idem_key") or uuid.uuid4().hex
         team_id = payload.get("team_id", "team-b")
@@ -1880,6 +1883,12 @@ class NSparkLabManager:
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
+        from jiuwenswarm.factory.kernel_profiler import PROFILE_OPTIONS, profile_tier
+
+        sources = (payload, lab_loop_ext, payload.get("comparison_plan"))
+        if any(isinstance(source, dict) and PROFILE_OPTIONS.intersection(source) for source in sources):
+            tier = profile_tier(*sources)
+            lab_loop_ext.update(profile_tier=tier, kernel_profile=tier != "none")
         diagnostic_tests = self._normalize_diagnostic_tests(payload)
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests

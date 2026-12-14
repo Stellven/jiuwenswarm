@@ -167,6 +167,11 @@ class PlanBuilder:
         if draft['problems']:
             _reject('INVALID_LAB_TASK', '; '.join(draft['problems']))
         lab_task = deepcopy(draft['lab_task'])
+        from ..kernel_profiler import PROFILE_OPTIONS, profile_tier
+
+        options = request.to_dict()
+        if PROFILE_OPTIONS.intersection(options):
+            lab_task.setdefault('extensions', {})['factory.kernel-profile'] = {"profile_tier": profile_tier(options)}
         lab_task['tests'] = []
         passes = []
         for phase, pass_id in (('smoke', 'smoke'), ('benchmark', 'scored'), ('profile', 'profile')):

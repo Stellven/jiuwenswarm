@@ -27,6 +27,7 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
             owned_paths=tuple(s.get("owned_paths") or ()),
             options=opts,
             dimension=s.get("dimension"),
+            cc_id=s.get("cc_id"),
         ))
     return out
 
@@ -49,6 +50,8 @@ def select_wave(payload: dict) -> dict:
         ranking_mode=ranking_mode,
         include_stock_control=(parent_winner is None),
         telemetry_out=telemetry,
+        kernel_profile=payload.get("kernel_profile"),
+        kernel_profile_path=payload.get("kernel_profile_path"),
     )
     return {
         "selected": [{"choices": dict(c.choices)} for c in combos],

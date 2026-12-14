@@ -107,11 +107,14 @@ def _fixture(package, *, native=False):
              and task.get("constraints", {}).get("max_gpu_launches", launches) >= launches,
              f"The paired fixture requires a budget of {launches} isolated launches")
     _require(len({request["id"] for request in requests}) == 2, "Expected distinct request IDs")
+    from jiuwenswarm.factory.kernel_profiler import PROFILE_OPTIONS, profile_tier
+
     for request in requests:
         params = request["params"]
+        profile_tier(params)
         _require(not (set(request) - {"id", "params"}) and set(params) <= {
             "prompt", "n_predict", "temperature", "seed", "cache_prompt", "stream", "return_tokens",
-        }, "Unsupported native completion settings")
+        } | PROFILE_OPTIONS, "Unsupported native completion settings")
         _require(isinstance(params.get("prompt"), str) and 0 < len(params["prompt"]) <= 32768
                  and type(params.get("temperature")) in (int, float) and params["temperature"] == 0
                  and type(params.get("seed")) is int and 0 <= params["seed"] < 2**32 - 1
@@ -391,8 +394,11 @@ def _exercise(port, requests, arm, marker=None, read_logs=None, context=None):
                                       message="The warmed prompts and decode budget must fit the context")
         return
 
+    from jiuwenswarm.factory.kernel_profiler import PROFILE_OPTIONS
+
     for request, row in zip(requests, (fresh, extended), strict=True):
-        params = dict(request["params"], prompt=row["input_ids"], cache_prompt=True,
+        completion_params = {key: value for key, value in request["params"].items() if key not in PROFILE_OPTIONS}
+        params = dict(completion_params, prompt=row["input_ids"], cache_prompt=True,
                       stream=True, return_tokens=True, id_slot=0)
         if read_logs is not None:
             before = read_logs()
@@ -513,6 +519,17 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
         load_image(document)
         _inspect_image(candidate_image)
 
+    from jiuwenswarm.factory.kernel_profiler import profile_tier
+
+    task_extensions = package["lab_task"].get("extensions") or {}
+    target = (package["contract"]["document"].get("target") or {}).get("profile")
+    profile_requests = []
+    if prepare_native is not None and target == "bluezone-sm89":
+        for spec in requests:
+            tier = profile_tier(spec["params"], task_extensions.get("factory.kernel-profile"))
+            if tier != "none":
+                profile_requests.append({"id": spec["id"], "profile_tier": tier})
+
     execution_roles = ("baseline", "candidate", "opt_out") if "baseline" in roles else ("candidate", "opt_out")
     for role in execution_roles:
         baseline = role == "baseline"
@@ -533,12 +550,23 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
             if counter or prepare_native is not None:
                 record["startup_marker_lines"] = _marker_lines("\n".join(read_logs()), extension["marker"])
             _exercise(port, requests, record, extension["marker"], read_logs)
+            if role == "candidate" and profile_requests:
+                return {"requests": {
+                    spec["id"]: {"completions": [row["final"]] if row.get("complete") else []}
+                    for spec in profile_requests if (row := record["requests"].get(spec["id"])) is not None
+                }}
             return {}
 
         try:
-            _, record["launch"] = launch(document, request_id, None, [], 0, 0, log_path,
-                                         arm_name=arm_id, env_override=overrides, pinned_image=image_id,
-                                         benchmark=benchmark)
+            # Stage 1 has a sealed count of physical launches. Its profile uses
+            # the already captured incremental decode and GPU placement logs.
+            options = ({"profile_requests": profile_requests, "profile_replay": False}
+                       if role == "candidate" and profile_requests else {})
+            live, record["launch"] = launch(document, request_id, None, [], 0, 0, log_path,
+                                            arm_name=arm_id, env_override=overrides, pinned_image=image_id,
+                                            benchmark=benchmark, **options)
+            if options and (profiles := live.get("kernel_profiles")):
+                record["kernel_profiles"] = profiles
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             logs = log_path.read_text(errors="replace") if log_path.is_file() else ""
             if re.search(r"unknown (?:argument|option)|invalid argument:|unrecognized (?:argument|option)", logs, re.I):
@@ -854,6 +882,9 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     report = dict(outcome=outcome, summary=summary, setup=setup, results=results, checks=checks, not_run=not_run,
                   limits=[], sections=dict(setup=f"{host}/{profile}", results=summary,
                                            deviations=", ".join(dict.fromkeys(codes)) or "None."))
+    for profile_result in evidence["arms"].get("candidate", {}).get("kernel_profiles", {}).values():
+        if profile_result["status"] == "unavailable":
+            report["limits"].append("Kernel profiling unavailable: " + profile_result["reason"])
     if evidence.get("quality_gate"):
         report["sections"]["quality_gate"] = "Pending held-out non-inferiority evidence (#228)."
         report["limits"].append("Stage 1 screening alone cannot establish model quality non-inferiority.")
