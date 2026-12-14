@@ -287,7 +287,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
     runner = c.scheduler
     admission = {'admit_worker': admit_worker} if admit_worker is not None else {}
 
-    def dispatch(kind, key, worker, *args):
+    def dispatch_worker(kind, key, worker, *args):
         if admit_worker is not None:
             admit_worker()
         inflight[kind, key] = asyncio.create_task(worker(*args))
@@ -506,7 +506,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
                     continue
                 if item['check_id'] in failed_retries or item['attempts'] >= item['max_attempts']:
                     # Reconcile recovered checks and record exhausted attempts before evaluating generic halts.
-                    dispatch('revise', key, scheduler_node, key, item['check_id'])
+                    dispatch_worker('revise', key, scheduler_node, key, item['check_id'])
                     busy.add(key)
             if not checking and not any(kind in {'finalize', 'revise'} for kind, _ in inflight):
                 halted = c._halt(task_id, state)
@@ -533,12 +533,12 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
             for item in work.get('to_finalize', []):
                 key = item['node_id']
                 if key not in busy and key not in stuck and ('finalize', key) not in inflight:
-                    dispatch('finalize', key, scheduler_node, key)
+                    dispatch_worker('finalize', key, scheduler_node, key)
                     busy.add(key)
             for item in failures:
                 key = item['node_id']
                 if key not in busy and key not in stuck:
-                    dispatch('revise', key, scheduler_node, key, item['check_id'])
+                    dispatch_worker('revise', key, scheduler_node, key, item['check_id'])
                     busy.add(key)
             task_jobs = any(a['state'] in ACTIVE and not (a.get('request') or {}).get('node_id')
                             for a in c._snapshot(task_id)['attempts'])
@@ -585,11 +585,11 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
                     dispatch = (item['final_contract'], item.get('generation'))
                     if graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch:
                         direct_dispatches[key] = dispatch
-                        dispatch('direct', key, asyncio.to_thread, run_direct, graph_nodes[key])
+                        dispatch_worker('direct', key, asyncio.to_thread, run_direct, graph_nodes[key])
                         continue
                     direct_fallbacks.pop(key, None)
                     remaining['turns'] -= 1
-                    dispatch('node', key, node_turn, item, remaining['wall_clock_s'], handoff)
+                    dispatch_worker('node', key, node_turn, item, remaining['wall_clock_s'], handoff)
             if stuck or blocked:
                 manage_nodes({**{k: ('blocked', v) for k, v in blocked.items()},
                               **{k: ('stuck', v) for k, v in stuck.items()}})
@@ -631,7 +631,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
             if any(f['node_id'] not in stuck for f in actions.failures(host, task_id, include_running=True)) and (
                     host.get_task(task_id).get('current_decision_rev', 0) > 0):
                 continue  # A background review settled after this iteration's Scheduler scan.
-            dispatch('task', TASK_SESSION, task_turn, remaining['wall_clock_s'])
+            dispatch_worker('task', TASK_SESSION, task_turn, remaining['wall_clock_s'])
             await drain(None)
     finally:
         await cancel_all()
