@@ -3745,7 +3745,7 @@ class NodeChecks:
         evidence, linked = image_evidence(self.store, task['task_id'], build, receipt)
         if evidence:
             found['build_evidence'] = evidence
-            found['artifacts'].extend(linked)
+        found['artifacts'].extend(linked)
         if measured := checkout_measurements(self.store, task['task_id'], build, image, refs):
             found['checkout_measurements'] = measured
             found['artifacts'].extend(item['artifact_id'] for item in measured)

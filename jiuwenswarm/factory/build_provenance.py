@@ -224,11 +224,25 @@ def image_evidence(store, task_id, attempt, receipt):
     """Return optional evidence and its artifact IDs, preserving receipt-only historical builds."""
     request = attempt['request']
     if (attempt['kind'] != 'build' or attempt['state'] != 'succeeded' or request.get('target') != 'spark-gb10'
-            or not request.get('node_id') or request.get('mode') or request.get('repackage')
+            or request.get('mode') or request.get('repackage')
             or not receipt.get('image_id') or not receipt.get('request') or not receipt.get('build_record')):
         return None, []
     attempt_id = attempt['attempt_id']
-    receipt_ref = _result_artifact(store, task_id, attempt, 'receipt')
+    receipt_name = 'receipt'
+    recovered = []
+    if (attempt['resources'].get('shared_source_attempt_id')
+            and receipt['request']['artifact_id'] != f'{attempt_id}:request'):
+        from .builder import _legacy_shared_provenance
+
+        legacy_ref = _result_artifact(store, task_id, attempt, 'receipt')
+        receipt, recovered = _legacy_shared_provenance(store, attempt, legacy_ref)
+        if receipt is None:
+            return None, recovered
+        receipt_name = 'reuse-receipt'
+        attempt = dict(attempt, result_refs=[*attempt['result_refs'], *recovered])
+    if not request.get('node_id'):
+        return None, recovered
+    receipt_ref = _result_artifact(store, task_id, attempt, receipt_name)
     request_ref = _result_artifact(store, task_id, attempt, 'request', receipt['request'])
     record_ref = _result_artifact(store, task_id, attempt, 'build-record', receipt['build_record'])
     admitted = json.loads(store.artifact_bytes(task_id, request_ref['artifact_id']))
@@ -263,7 +277,7 @@ def image_evidence(store, task_id, attempt, receipt):
                     delivery=request.get('delivery', 'image'), verify_image=request.get('verify_image', False))
     compilation = dict(attempt_id=attempt_id, image_id=receipt['image_id'], receipt=receipt_ref,
                        request=request_ref, build_record=record_ref, inputs=pins, settings=settings,
-                       **_fields(receipt, ('reused', 'source_request_fingerprint')),
+                       **_fields(receipt, ('reused', 'source_request_fingerprint', 'source_receipt_sha256')),
                        **_fields(record, ('executable_sha256', 'flags', 'phase_seconds')))
     returned = []
     if delta := receipt.get('source_delta'):
@@ -281,11 +295,12 @@ def image_evidence(store, task_id, attempt, receipt):
         compilation['graph_predecessors'] = dispatch['predecessors']
         if not dispatch['predecessors']:
             compilation['upstream_changes'] = []
+    submission_kind = 'reuse' if receipt.get('reused') else 'compilation'
     document = dict(format='factory.build-provenance/1', task_id=task_id, node_id=request['node_id'],
-                    compilation=compilation, builder_submissions={'compilation': submission} if submission else {})
+                    compilation=compilation, builder_submissions={submission_kind: submission} if submission else {})
     payload = json.dumps(document, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     artifact_id = f'{attempt_id}:build-provenance:{hashlib.sha256(payload).hexdigest()}'
     artifact = store.put_artifact(task_id, artifact_id, payload, 'application/json', attempt_id)
     returned.append(artifact_id)
     return dict(provenance_manifest=dict(**_fields(artifact, ('artifact_id', 'sha256', 'size')), content=document),
-                result_artifact_ids=returned), [*artifacts, *returned]
+                result_artifact_ids=returned), list(dict.fromkeys([*recovered, *artifacts, *returned]))

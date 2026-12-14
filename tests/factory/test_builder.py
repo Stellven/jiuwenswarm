@@ -228,6 +228,7 @@ def _builder_call(store, task, operation, **inputs):
 @pytest.fixture
 def spark_image_build(store, request_build, monkeypatch):
     from jiuwenswarm.factory import build_job
+    from jiuwenswarm.factory.execution_binding import digest, inventory
 
     revision = request_build['source']
     request = dict(request_build, target='spark-gb10', build_target='llama-server',
@@ -239,6 +240,9 @@ def spark_image_build(store, request_build, monkeypatch):
     def finish():
         image_id = 'sha256:' + hashlib.sha256(b'fixture image').hexdigest()
         executable = hashlib.sha256(b'fixture executable').hexdigest()
+        frozen = subprocess.check_output(['git', '-C', revision['path'], 'archive',
+                                          '--format=tar', revision['commit']])
+        frozen_digest = digest(inventory(Path(revision['path'])))
 
         def engine(argv, **kwargs):
             assert Path(argv[1]).name == 'spark_engine.py'
@@ -248,8 +252,13 @@ def spark_image_build(store, request_build, monkeypatch):
                          image_id=image_id, executable_sha256=executable)
             record = dict(status='success', target=request['target'], build_target=request['build_target'],
                           source=attempt['request']['source'], image={'Id': image_id},
-                          executable_sha256=executable, image_check=proof)
+                          executable_sha256=executable, image_check=proof,
+                          **{'frozen-source_sha256': frozen_digest})
             (out / 'build-record.json').write_text(json.dumps(record))
+            (out / 'frozen-source.tar').write_bytes(frozen)
+            for prefix in ('', 'dependency-'):
+                (out / f'{prefix}head.log').write_text(revision['commit'] + '\n')
+                (out / f'{prefix}clean.log').touch()
             return subprocess.CompletedProcess(argv, 0)
 
         store.transition_attempt('t', aid, 'running')
@@ -315,6 +324,8 @@ def test_shared_spark_image_hit_keeps_readable_provenance(store, spark_image_bui
     manifest = read(next(ref for ref in result['result_refs'] if ':build-provenance:' in ref))
     assert manifest['compilation']['source_request_fingerprint'] == producer['fingerprint']
     assert manifest['compilation']['build_record'] == receipt['build_record']
+    assert manifest['compilation']['source_bundle']['artifact_id'] in result['result_refs']
+    assert manifest['compilation']['inputs']['source']['clean']
     pins = admitted['request']
     assert pins['node_id'] == 'build' and pins['deadline_s'] == 45
     for key in ('engine_sha256', 'recipe_sha256'):
@@ -324,6 +335,103 @@ def test_shared_spark_image_hit_keeps_readable_provenance(store, spark_image_bui
     assert receipt['executable_sha256'] == record['executable_sha256'] == check['executable_sha256']
     with pytest.raises(NotFound):
         read(producer['attempt_id'] + ':request')
+
+
+@pytest.fixture
+def legacy_spark_alias(store, spark_image_build):
+    request, producer, finish = spark_image_build
+    finish()
+    store.create_task(dict(task_id='legacy', objective='read pre-fix reused build'))
+    producer_id = producer['attempt_id']
+    seal = store.artifact_bytes('t', producer_id + ':receipt')
+    alias = store.create_attempt('legacy', dict(
+        kind='build', idem_key='legacy', fingerprint='legacy-fingerprint',
+        request=dict(producer['request'], node_id='build'),
+        resources=dict(reused=True, shared_source_attempt_id=producer_id, shared_source_task_id='t'),
+    ))
+    aid = alias['attempt_id']
+    store.put_artifact('legacy', aid + ':receipt', seal, 'application/json', aid)
+    store.transition_attempt('legacy', aid, 'running')
+    store.transition_attempt('legacy', aid, 'succeeded', result_refs=[aid + ':receipt'])
+    return request, producer_id, aid, seal
+
+
+def test_legacy_spark_alias_is_bypassed_as_a_new_producer(store, legacy_spark_alias):
+    request, producer_id, aid, _ = legacy_spark_alias
+    store.create_task(dict(task_id='next', objective='reuse with local evidence'))
+    hit = _builder_call(store, 'next', 'submit', request=request, idem_key='next')
+    assert hit['state'] == 'succeeded' and hit['jobq_id'] is None
+    assert hit['attempt_id'] not in (producer_id, aid)
+    status = _builder_call(store, 'next', 'status', attempt_id=hit['attempt_id'])
+    assert status['resources']['shared_source_attempt_id'] == producer_id
+    receipt = json.loads(store.artifact_bytes('next', hit['attempt_id'] + ':receipt'))
+    assert receipt['build_record']['artifact_id'] in status['result_refs']
+
+
+def test_legacy_spark_alias_public_result_keeps_immutable_receipt(store, legacy_spark_alias):
+    from jiuwenswarm.factory.node_check import NodeChecks
+
+    _, _, aid, original = legacy_spark_alias
+    old_ref = aid + ':receipt'
+    old_attempt = _builder_call(store, 'legacy', 'status', attempt_id=aid)
+    assert old_attempt['state'] == 'succeeded' and old_attempt['result_refs'] == [old_ref]
+
+    result = _builder_call(store, 'legacy', 'result', attempt_id=aid)
+    assert result['attempt_id'] == aid and result['state'] == 'succeeded'
+    assert old_ref in result['result_refs']
+    assert _builder_call(store, 'legacy', 'result', attempt_id=aid) == result
+    assert _builder_call(store, 'legacy', 'status', attempt_id=aid) == old_attempt
+    assert store.artifact_bytes('legacy', old_ref) == original
+
+    def read(artifact_id):
+        assert artifact_id in result['result_refs']
+        record = dispatch(store.scoped('legacy'), 'legacy', 'evidence.read', {'inputs': {'id': artifact_id}})
+        assert record['producer_attempt'] == aid
+        return json.loads(record['text_preview'])
+
+    manifest = read(next(ref for ref in result['result_refs'] if ':build-provenance:' in ref))
+    compilation = manifest['compilation']
+    receipt_ref = compilation['receipt']['artifact_id']
+    assert receipt_ref != old_ref
+    receipt = read(receipt_ref)
+    record = read(receipt['build_record']['artifact_id'])
+    request = read(receipt['request']['artifact_id'])
+    check = read(receipt['image_check']['artifact_id'])
+    assert compilation['source_request_fingerprint'] == json.loads(original)['request_fingerprint']
+    assert receipt['request_fingerprint'] == request['fingerprint'] == old_attempt['fingerprint']
+    assert receipt['image_id'] == record['image']['Id'] == check['image_id']
+    assert receipt['executable_sha256'] == record['executable_sha256'] == check['executable_sha256']
+    assert compilation['source_bundle']['artifact_id'] in result['result_refs']
+    assert compilation['inputs']['source']['clean'] and compilation['inputs']['dependency']['clean']
+    checked = NodeChecks(store).host_check(
+        store.get_task('legacy'), dict(node_id='build'), dict(name='image', kind='image'),
+        dict(build_attempt_id=aid, image_id=receipt['image_id']),
+    )
+    assert checked['passed'], checked
+    assert receipt_ref in checked['found']['artifacts']
+
+
+def test_legacy_spark_alias_reports_unavailable_producer(store, legacy_spark_alias, monkeypatch):
+    from jiuwenswarm.factory.store import Store
+
+    _, producer_id, aid, original = legacy_spark_alias
+    read_artifact = Store.read_artifact
+
+    def missing(self, task_id, artifact_id):
+        if (task_id, artifact_id) == ('t', producer_id + ':build-record'):
+            raise NotFound('Producer build record is unavailable')
+        return read_artifact(self, task_id, artifact_id)
+
+    monkeypatch.setattr(Store, 'read_artifact', missing)
+    result = _builder_call(store, 'legacy', 'result', attempt_id=aid)
+    assert result['attempt_id'] == aid and result['state'] == 'succeeded'
+    assert store.artifact_bytes('legacy', aid + ':receipt') == original
+    status_id = next(ref for ref in result['result_refs'] if ':reuse-provenance-unavailable' in ref)
+    artifact = dispatch(store.scoped('legacy'), 'legacy', 'evidence.read', {'inputs': {'id': status_id}})
+    report = json.loads(artifact['text_preview'])
+    assert report['code'] == 'LEGACY_BUILD_PROVENANCE_UNAVAILABLE'
+    assert report['legacy_receipt']['artifact_id'] == aid + ':receipt'
+    assert report['legacy_receipt']['sha256'] == hashlib.sha256(original).hexdigest()
 
 
 def test_builder_secondary_cache_misses_same_tree_changed_revision(store, spark_image_build):

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from .jobs import Jobs, KeyConflict, fingerprint
-from .store import ScopeDenied, encoded
+from .store import ArtifactConflict, NotFound, PersistenceFailed, ScopeDenied, encoded
 
 from .config import ENGINE, RECIPE, JOBQ_BIN, BUILD_TIMEOUT
 # Explicit environment inputs affecting compilation. Credentials never enter receipts.
@@ -72,14 +72,21 @@ def _build_cache_key(request):
     )
 
 
-def _retain_shared_receipt(store, source, attempt):
+_RECEIPT_ARTIFACTS = (('request', 'request'), ('prep', 'prep'), ('build_record', 'build-record'),
+                      ('image_check', 'image-check'), ('source_delta', 'source.diff'))
+_COMPILE_LOGS = ('engine-head.log', 'engine-clean.log', 'engine-dependency-head.log',
+                 'engine-dependency-clean.log')
+
+
+def _retain_shared_receipt(store, source, attempt, *, receipt_name='receipt'):
     source_id = source['attempt_id']
     source_task = source['task_id']
     task_id, attempt_id = attempt['task_id'], attempt['attempt_id']
     source_receipt = source_id + ':receipt'
     if source_receipt not in source['result_refs']:
         return []
-    receipt = json.loads(store.artifact_bytes(source_task, source_receipt))
+    source_bytes = store.artifact_bytes(source_task, source_receipt)
+    receipt = json.loads(source_bytes)
     refs = []
 
     def retain(name, data, media='application/json', *, expected=None):
@@ -88,25 +95,83 @@ def _retain_shared_receipt(store, source, attempt):
         refs.append(artifact_id)
         return dict(artifact_id=artifact_id, sha256=artifact['sha256'])
 
-    for field, name in (('prep', 'prep'), ('build_record', 'build-record'),
-                        ('image_check', 'image-check'), ('source_delta', 'source.diff')):
-        ref = receipt.get(field)
-        if ref is None:
-            continue
+    def transfer(name, ref):
         artifact_id = f'{source_id}:{name}'
-        if ref['artifact_id'] != artifact_id or artifact_id not in source['result_refs']:
+        if ref['artifact_id'] != artifact_id:
             raise ValueError(f'Shared build receipt does not cite its producer {name}')
         artifact = store.read_artifact(source_task, artifact_id)
         if artifact['producer_attempt'] != source_id or artifact['sha256'] != ref['sha256']:
             raise ValueError(f'Shared build {name} ownership or digest differs from its receipt')
-        receipt[field] = ref | retain(name, store.home / artifact['location'], artifact['media_type'],
-                                      expected=(ref['sha256'], artifact['size']))
+        return retain(name, store.home / artifact['location'], artifact['media_type'],
+                      expected=(ref['sha256'], artifact['size']))
+
+    if source['request'].get('target') == 'spark-gb10' and receipt.get('build_record'):
+        from .build_provenance import _archive, _result_artifact
+
+        record_ref = _result_artifact(store, source_task, source, 'build-record', receipt['build_record'])
+        record = json.loads(store.artifact_bytes(source_task, record_ref['artifact_id']))
+        compilation_evidence = {}
+        for name in _COMPILE_LOGS:
+            if f'{source_id}:{name}' in source['result_refs']:
+                ref = _result_artifact(store, source_task, source, name)
+                compilation_evidence[name] = transfer(name, ref)
+        if bundle := _archive(store, source_task, source, record_ref, record, source['request']['source']):
+            name = 'frozen-source-bundle'
+            compilation_evidence[name] = transfer(name, bundle)
+        if compilation_evidence:
+            receipt['compilation_evidence'] = compilation_evidence
+    for field, name in _RECEIPT_ARTIFACTS:
+        if field == 'request' or not (ref := receipt.get(field)):
+            continue
+        if ref['artifact_id'] not in source['result_refs']:
+            raise ValueError(f'Shared build receipt does not cite its producer {name}')
+        receipt[field] = ref | transfer(name, ref)
     receipt.setdefault('source_request_fingerprint', source['fingerprint'])
+    receipt.setdefault('source_receipt_sha256', hashlib.sha256(source_bytes).hexdigest())
     receipt.update(reused=True, request_fingerprint=attempt['fingerprint'])
     receipt['request'] = retain('request', encoded(dict(
         fingerprint=attempt['fingerprint'], request=attempt['request'])).encode())
-    retain('receipt', encoded(receipt).encode())
+    retain(receipt_name, encoded(receipt).encode())
     return refs
+
+
+def _legacy_shared_provenance(store, attempt, legacy):
+    """Publish current evidence alongside the immutable, pre-fix alias receipt."""
+    host = getattr(store, '_store', store)
+    task_id, aid = attempt['task_id'], attempt['attempt_id']
+    repaired_id = f'{aid}:reuse-receipt'
+    try:
+        try:
+            repaired = json.loads(host.artifact_bytes(task_id, repaired_id))
+        except NotFound:
+            producer = attempt
+            seen = {aid}
+            while source_id := producer['resources'].get('shared_source_attempt_id'):
+                if source_id in seen:
+                    raise ValueError('Shared build source links contain a cycle')
+                seen.add(source_id)
+                producer = host._get('attempts', producer['resources']['shared_source_task_id'], source_id)
+            if (producer['kind'] != 'build' or producer['state'] != 'succeeded'
+                    or work_fingerprint(producer['request']) != work_fingerprint(attempt['request'])):
+                raise ValueError('Original compilation does not match the successful shared request')
+            producer_ref = producer['attempt_id'] + ':receipt'
+            original = host.read_artifact(producer['task_id'], producer_ref)
+            if (producer_ref not in producer['result_refs'] or original['producer_attempt'] != producer['attempt_id']
+                    or original['sha256'] != legacy['sha256']):
+                raise ValueError('Historical receipt differs from the original compilation receipt')
+            refs = _retain_shared_receipt(host, producer, attempt, receipt_name='reuse-receipt')
+            return json.loads(host.artifact_bytes(task_id, repaired_id)), sorted(refs)
+        if repaired.get('source_receipt_sha256') != legacy['sha256']:
+            raise ValueError('Repaired receipt differs from the historical receipt identity')
+        refs = [repaired[key]['artifact_id'] for key, _ in _RECEIPT_ARTIFACTS if repaired.get(key)]
+        refs.extend(ref['artifact_id'] for ref in repaired.get('compilation_evidence', {}).values())
+        return repaired, sorted([*refs, repaired_id])
+    except (ArtifactConflict, NotFound, PersistenceFailed, ValueError, KeyError, TypeError) as exc:
+        report = encoded(dict(code='LEGACY_BUILD_PROVENANCE_UNAVAILABLE', reason=str(exc),
+                              legacy_receipt=legacy)).encode()
+        diagnostic = f'{aid}:reuse-provenance-unavailable:{hashlib.sha256(report).hexdigest()}'
+        host.put_artifact(task_id, diagnostic, report, 'application/json', aid)
+        return None, [diagnostic]
 
 
 def latest_native_submission(store, task_id, node_id, generation):
@@ -320,6 +385,11 @@ class Builder:
         host = getattr(self.store, '_store', self.store)
 
         native = request.get('delivery') == 'native'
+        spark = request.get('target') == 'spark-gb10'
+
+        def _can_produce(attempt):
+            return (not native or attempt['task_id'] == task_id) and (
+                not spark or not attempt['resources'].get('shared_source_attempt_id'))
 
         def _matching_attempts():
             found = {}
@@ -342,7 +412,7 @@ class Builder:
                 att = host._decode('attempts', row)
                 if work_fingerprint(att['request']) == work_fp:
                     found[aid] = att
-            return [attempt for attempt in found.values() if not native or attempt['task_id'] == task_id]
+            return [attempt for attempt in found.values() if _can_produce(attempt)]
 
         # Reconcile matching jobs across tasks before deciding whether completed or in-flight work can be reused.
         for candidate in _matching_attempts():
@@ -435,7 +505,6 @@ class Builder:
                 # Native artifacts and their receipts are owned by the compiling task.
                 cache_key = None if native else _build_cache_key(request)
                 if cache_key is not None:
-                    spark = request.get('target') == 'spark-gb10'
                     cached = build_cache.lookup(host, cache_key, by=f'{task_id}:{node_id or idem_key}')
                     if isinstance(cached, dict):
                         cached_aid = cached.get('attempt_id')
@@ -448,7 +517,8 @@ class Builder:
                                 source = host._decode('attempts', row)
                             else:
                                 source = None
-                            if source is not None and (not spark or work_fingerprint(source['request']) == work_fp):
+                            if source is not None and _can_produce(source) and (
+                                    not spark or work_fingerprint(source['request']) == work_fp):
                                 handle = _handle_for(source, build_key=cache_key)
                                 host.record_reuse(
                                     work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
@@ -605,13 +675,12 @@ class Builder:
         receipt_id = attempt_id + ':receipt'
         if result['state'] != 'succeeded' or receipt_id not in result['result_refs']:
             return result
-        if attempt['request'].get('target') != 'spark-gb10' or not attempt['request'].get('node_id'):
+        if attempt['request'].get('target') != 'spark-gb10':
             return result
         from .build_provenance import image_evidence
 
         task_id = attempt['task_id']
         receipt = json.loads(self.store.artifact_bytes(task_id, receipt_id))
-        evidence, _ = image_evidence(self.store, task_id, attempt, receipt)
-        if evidence:
-            result['result_refs'] = [*result['result_refs'], *evidence['result_artifact_ids']]
+        _, refs = image_evidence(self.store, task_id, attempt, receipt)
+        result['result_refs'] = list(dict.fromkeys([*result['result_refs'], *refs]))
         return result
