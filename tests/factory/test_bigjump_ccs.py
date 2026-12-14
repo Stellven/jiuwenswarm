@@ -41,6 +41,25 @@ def source_checkout(tmp_path):
     return source, git('rev-parse', 'HEAD')
 
 
+def test_mamba_spec_rollback_preserves_original_release_pin():
+    catalog = CapsuleCatalog()
+    path = 'mamba_spec_rollback/cc.yaml'
+    original_release = '96c77130ea4ca131c000702733cafa9d16bcad644b3ebffaaf4d9e0376d5b247'
+    current_release = '2c0dc11bed01be02e7b63ff9f77701d5cef7f429ffc81060a1e79e6abdbedcde'
+
+    original = catalog.pins('run5-bigjump-ccs-migration.json', release_key='to_release')[path]
+    assert original['from_release'] is None
+    assert (original['to_version'], original['to_release']) == ('1.0.0', original_release)
+
+    migration = catalog.pins('issue-278-mamba-spec-rollback-migration.json', release_key='to_release')[path]
+    assert migration['from_commit'] == '56a4dcf3569fd7e3153d0c94c39d518b72a5027c'
+    assert (migration['from_version'], migration['from_release']) == ('1.0.0', original_release)
+    assert (migration['to_version'], migration['to_release']) == ('1.0.1', current_release)
+
+    pin = catalog.release_pins()[path]
+    assert (pin['old_release'], pin['new_release']) == (original_release, current_release)
+
+
 @pytest.mark.parametrize('folder,cc_id,version,region,gate,marker,hook', BUILDERS)
 def test_bigjump_sealed_builder_and_tools(
     tmp_path, monkeypatch, source_checkout, folder, cc_id, version, region, gate, marker, hook,
