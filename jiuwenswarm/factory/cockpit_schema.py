@@ -768,7 +768,13 @@ def build_live_benchmark_series(
             driver = {'loop': 'factory', 'label': f'Factory Certified{diff_str}'}
 
         ts = parse_timestamp(d.get('delivered_at'))
+        diagnostic = (lr or {}).get('kernel_profile')
+        report_sha = d.get('report_sha256') or (lr or {}).get('report_sha256')
+        if not (isinstance(diagnostic, dict) and report_sha and
+                (diagnostic.get('context') or {}).get('parent_sha256') == report_sha):
+            diagnostic = None
         series.append({
+            **({'kernel_profile': diagnostic} if diagnostic else {}),
             'cycle': idx,
             'generation_label': f'Gen #{idx:02d}',
             'tag': tag,

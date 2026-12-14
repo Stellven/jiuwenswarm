@@ -1,5 +1,7 @@
 # Spark Lab Agent
 
+For opt-in post-score Nsight diagnostics, see [Bluezone finalist profiling](TIER3.md).
+
 The Agent accepts an exact, operator-authorized test plan for one engine arm on one Spark. Its persistent worker owns the execution. A caller can disconnect after submission, reconnect with the same attempt ID and retrieve the result. The Agent selects neither test policy nor baselines. The factory can deliver a sealed request through Muk's HTTP mailbox and receive its verified evidence. A direct control client and development receiver are also available.
 
 ```text
@@ -264,7 +266,9 @@ record `inapplicable_fully_resident`.
    must be available on each worker at `FACTORY_LAB_STOCK_BINARY`.
 3. Generate the two performance packages for each Stage 1 package. Point
    `--runner` at the exact adapter version deployed on the workers so the
-   packages pin the correct benchmark digest.
+   packages pin the correct benchmark digest. After updating the adapter,
+   prepare fresh performance packages and use their new request IDs for the
+   next campaign.
 
    ```bash
    python -m jiuwenswarm.factory.lab_screening_wave stage1.json stock.json panels.json \

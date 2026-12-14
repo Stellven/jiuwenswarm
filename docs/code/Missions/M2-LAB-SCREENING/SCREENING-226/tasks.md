@@ -14,3 +14,9 @@ tests. Both ran locally on Python 3.12.3. The worker package-to-report tests use
 simulated CUDA processes and SSE events. The separate CPU smoke used a real
 llama-server to exercise token arrival parsing. Neither run verifies Bluezone
 worker readiness or the 30-minute service target.
+
+After integrating M2 at `6d973332`, all 195 Factory CI tests and 173
+additional Lab Manager, screening, native assembly, and Tier 3 profiling
+regressions passed locally. The offline Bluezone user-case suite had two
+passes, three opt-in live skips, and one expected failure. Live pack staging
+and the Bluezone screening timing target remain pending.

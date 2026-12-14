@@ -1957,6 +1957,8 @@ def validate_lab_package_v2(package: dict) -> dict:
     """
     if not isinstance(package, dict) or package.get("schema") != PACKAGE_V2_SCHEMA:
         raise ValueError(f"Expected {PACKAGE_V2_SCHEMA} package")
+    if "factory.kernel-profile" in ((package.get("lab_task") or {}).get("extensions") or {}):
+        raise ValueError("Only the Manager may derive diagnostics from scored deliveries")
     pkg_id = str(package.get("package_id") or "").strip()
     if not pkg_id:
         raise ValueError("factory.lab-package/2 requires package_id")
