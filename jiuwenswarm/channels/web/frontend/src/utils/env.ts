@@ -8,7 +8,15 @@ function normalizeBase(input: string): string {
   return input.replace(/\/+$/, "");
 }
 
+export function isTailnetCockpit(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    document.querySelector('meta[name="jiuwen-app-mode"]')?.getAttribute('content') === 'tailnet-cockpit'
+  );
+}
+
 export function getApiBase(): string {
+  if (isTailnetCockpit()) return '';
   const desktopApiBase = typeof window !== 'undefined' ? window.jiuwenDesktop?.apiBase : undefined;
   if (desktopApiBase) return normalizeBase(desktopApiBase);
   const raw = import.meta.env.VITE_API_BASE as string | undefined;

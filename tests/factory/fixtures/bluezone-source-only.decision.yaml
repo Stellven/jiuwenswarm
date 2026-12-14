@@ -1,0 +1,139 @@
+schema: intent.decision/1
+request_id: set-by-test
+objective:
+  kind: improve
+  in_target_terms:
+    requirements: [c-decode]
+    aims_at: Increase steady-state decode throughput.
+    relation: above_ref
+    observed_by: Repeated measurements on the representative workloads.
+scope:
+  means_bounded_by: U-allowed
+  parts: []
+arms:
+  list:
+    - id: stock
+      role: stock
+      is: Unmodified engine for stock comparisons.
+      settings: Use Granite Q2_K weights, f16 keys and values, greedy sampling, and seed 42.
+    - id: candidate
+      role: candidate
+      from: stock
+      settings: Enable the guarded optimization for matching workloads.
+  held_equal: [Model and cache precision, workload token IDs, sampling, GPU and CUDA environment.]
+  recorded_settings: [Source revisions, device identity and activation of the optimization.]
+obligations:
+  - id: O1
+    form: provide
+    statement: Reconstruct the engine inventory at the pinned revision.
+    from: {origin: agent, because: The stored inventory does not match the pinned revision.}
+    deliverable: {kind: description}
+    judged_by: inspection
+    verdict:
+      rule: The inventory identifies the pinned revision and maps the decode stages to engine parts.
+      instrument: Ontology description validator.
+  - id: O2
+    form: provide
+    statement: Declare the changed engine parts and their guards.
+    from: {origin: kind, item: DECLARE}
+    deliverable: {kind: description}
+    depends_on: [O1, N-desc]
+    judged_by: inspection
+    verdict:
+      rule: Identify the changed node types and the configurations that activate their changed behavior.
+      instrument: Pinned engine inventory and source inspection.
+  - id: O3
+    form: provide
+    statement: Supply a guarded source change.
+    from: {origin: kind, item: IMPLEMENT}
+    deliverable: {kind: source_change}
+    arms: [candidate]
+    depends_on: [O2]
+    judged_by: inspection
+    verdict:
+      rule: The patch applies to the pinned engine revision and documents its fallback.
+      instrument: Source revision graph and patch application.
+  - id: O4
+    form: provide
+    statement: Supply comparable stock and candidate measurements on both GPUs.
+    from: {origin: kind, item: EVIDENCE}
+    deliverable: {kind: evidence, verifies: [c-decode, c-quality, c-mem, c-quant-lock, c-ttft]}
+    arms: &arms [stock, candidate]
+    depends_on: [O3]
+    judged_by: inspection
+    verdict:
+      rule: Every measurement records the source identity, GPU, workload, repeat and resolved settings.
+      instrument: Benchmark ledger and evidence validator.
+  - id: O5
+    form: bound
+    statement: Improve decode throughput over the reference.
+    from: {origin: target_requirement, requirement: c-decode, as: aim}
+    bound: {relation: above_ref, basis: relative_to_ref, quantity: decode_rate, against: stock}
+    observe: Decode tokens per second after the first token on each GPU.
+    arms: *arms
+    depends_on: [O4, N-baseline]
+    judged_by: measurement
+    verdict:
+      rule: Candidate throughput exceeds the upper end of stock repeatability spread.
+      instrument: Monotonic token timestamps and output token counts.
+  - id: O6
+    form: bound
+    statement: Preserve exact greedy token parity with stock.
+    from: {origin: target_requirement, requirement: c-quality, as: guard}
+    bound: {relation: at_least, basis: absolute, quantity: quality_score, against: "1.0"}
+    observe: Complete generated token sequences and termination positions.
+    arms: *arms
+    depends_on: [O4, N-baseline]
+    judged_by: comparison
+    verdict:
+      rule: All candidate workloads match the stock token IDs and termination positions.
+      instrument: Exact token comparison on matched GPU runs.
+  - id: O7
+    form: bound
+    statement: Stay inside the device memory limit on each GPU.
+    from: {origin: target_requirement, requirement: c-mem, as: guard}
+    bound: {relation: at_most, basis: absolute, quantity: memory_budget, against: "16376 MiB per GPU"}
+    observe: Per-device peak memory from load to workload completion.
+    arms: *arms
+    depends_on: [O4]
+    judged_by: measurement
+    verdict:
+      rule: The per-device high-water mark is at most 16376 MiB.
+      instrument: CUDA allocator and device memory telemetry.
+  - id: O8
+    form: bound
+    statement: Preserve Q2_K weights and f16 keys and values.
+    from: {origin: target_requirement, requirement: c-quant-lock, as: guard}
+    bound: {relation: holds, basis: absolute}
+    observe: Checkpoint quantization and resolved precision of key and value storage.
+    arms: *arms
+    depends_on: [O4]
+    judged_by: inspection
+    verdict:
+      rule: Each arm retains Q2_K model weights and f16 keys and values.
+      instrument: Checkpoint metadata and runtime cache records.
+  - id: O9
+    form: invariant
+    statement: Record exact output equivalence pending approval of transformations.
+    from: {origin: output_level}
+    level: bit_exact
+    observe: Exact token sequences and completion boundaries.
+    arms: *arms
+    depends_on: [O4, N-baseline]
+    judged_by: comparison
+    verdict:
+      withheld: U-allowed
+      until_then: report
+      rule_once_decided: Apply the approved output equivalence level to the recorded sequences.
+      instrument: Matched token traces.
+  - id: O10
+    form: report
+    statement: Report time to first token on both GPUs.
+    from: {origin: target_requirement, requirement: c-ttft, as: report}
+    observe: Time from request admission to first output token.
+    arms: *arms
+    depends_on: [O4]
+    judged_by: measurement
+    verdict:
+      none: The target specifies reporting without a threshold.
+      who_could: Target owner

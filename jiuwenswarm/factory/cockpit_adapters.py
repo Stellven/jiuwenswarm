@@ -336,7 +336,7 @@ class FactoryLoopAdapter:
         )
         self._wave_dir_index: dict[str, Path] = {}
 
-    def _resolved_extra_store_dirs(self) -> list[Path]:
+    def _extra_store_roots(self) -> list[Path]:
         raw_roots: list[Path] = []
         if self._explicit_extra_store_dirs is not None:
             raw_roots.extend(self._explicit_extra_store_dirs)
@@ -346,7 +346,10 @@ class FactoryLoopAdapter:
                 seg = seg.strip()
                 if seg:
                     raw_roots.append(Path(seg).expanduser())
+        return list(dict.fromkeys(raw_roots))
 
+    def _resolved_extra_store_dirs(self) -> list[Path]:
+        raw_roots = self._extra_store_roots()
         discovered: list[Path] = []
         seen: set[Path] = set()
         for root in raw_roots:
@@ -464,12 +467,13 @@ class FactoryLoopAdapter:
                 pass
 
             # Read publication receipts and subsequent Lab outcomes.
+            profile_obs: dict[str, dict[str, Any]] = {}
             req_obs: dict[str, dict[str, Any]] = {}
             rep_obs: dict[str, dict[str, Any]] = {}
             terminal_obs: dict[str, dict[str, Any]] = {}
             for row in store._db.execute(
                 'SELECT obs_id, kind, "values", created, source_artifacts FROM observations '
-                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker') ORDER BY rowid ASC",
+                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker', 'kernel_profile') ORDER BY rowid ASC",
                 (task_id,),
             ).fetchall():
                 entry = dict(row)
@@ -485,7 +489,9 @@ class FactoryLoopAdapter:
                 rid = str(vals.get('request_id') or '')
                 if not rid:
                     continue
-                if kind == 'lab_request':
+                if kind == 'kernel_profile':
+                    profile_obs[rid] = entry
+                elif kind == 'lab_request':
                     req_obs[rid] = entry
                 elif kind == 'lab_report':
                     rep_obs[rid] = entry
@@ -549,7 +555,22 @@ class FactoryLoopAdapter:
                     rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
                     else (f'{rp_target}/{rp_profile}' if rp_target and rp_profile else None)
                 )
+                diagnostic = None
+                if rid in profile_obs and rp.get('valid') is True:
+                    from . import kernel_profile as kp
+                    obs = profile_obs[rid]
+                    try:
+                        raw_report = store.artifact_bytes(task_id, f'{rid}:report.json')
+                        parent_sha = hashlib.sha256(raw_report).hexdigest()
+                        ctx = obs['values']['context']
+                        aid = obs['values']['diagnostic_request_id'] + ':' + kp.FILE
+                        if (ctx['parent_sha256'] == parent_sha == report_sha256 and aid in obs['source_artifacts']
+                                and ctx['candidate_id'] == (sealed.get('origin') or {}).get('candidate_id')):
+                            diagnostic = kp.summary(kp.read(store.artifact_bytes(task_id, aid), ctx))
+                    except (FactoryError, TypeError, KeyError, OSError, ValueError):
+                        pass
                 stored_lab.append({
+                    **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'request_id': rid,
                     'task_id': task_id,
                     'run_id': delivery_run_id,
@@ -749,6 +770,166 @@ class FactoryLoopAdapter:
             'cdr_waves': cdr_waves,
         }
 
+    @staticmethod
+    def _normalize_kernel_profile(doc: Any, *, source: str | None = None, recorded_at: str | None = None) -> dict[str, Any] | None:
+        if not isinstance(doc, dict):
+            return None
+        schema = doc.get('schema')
+        # Format 1: Retained factory.kernel-profile/1 (tier3a_nsys / tier3a_cuda_events / tier3b_ncu)
+        if schema == 'factory.kernel-profile/1' and isinstance(doc.get('profiler_tier'), str):
+            out = dict(doc)
+            if source and not out.get('source'):
+                out['source'] = source
+            elif source:
+                out['source'] = source
+            if recorded_at and not out.get('recorded_at'):
+                out['recorded_at'] = recorded_at
+            return out
+        # Format 2: PR #282 canonical kernel-profile/1 document or summary()
+        tier3a = doc.get('tier3a') if isinstance(doc.get('tier3a'), dict) else None
+        tier3b = doc.get('tier3b') if isinstance(doc.get('tier3b'), dict) else None
+        if schema == 'kernel-profile/1' or (isinstance(doc.get('status'), str) and isinstance(doc.get('top_kernels'), list)):
+            top_raw = (tier3a.get('top_kernels') if tier3a else doc.get('top_kernels')) or []
+            top_kernels = []
+            for row in top_raw[:8]:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get('name') or 'unknown')
+                pct = row.get('pct_of_decode')
+                if pct is None and isinstance(row.get('share'), (int, float)):
+                    pct = round(float(row['share']) * 100.0, 2)
+                if pct is None and isinstance(row.get('pct'), (int, float)):
+                    pct = float(row['pct'])
+                top_kernels.append({
+                    'name': name,
+                    'op_type': str(row.get('op_type') or name.split('(')[0][:32]),
+                    'calls_per_tok': row.get('calls_per_tok'),
+                    'total_us': row.get('total_us'),
+                    'pct_of_decode': float(pct or 0.0),
+                    'est_dram_bytes': row.get('est_dram_bytes'),
+                })
+            achieved = (tier3b.get('achieved_bw_gb_s') if tier3b else doc.get('achieved_bw_gb_s'))
+            counters_status = (tier3b.get('status') if tier3b else doc.get('counters'))
+            tier_src = (tier3a.get('source') if tier3a else doc.get('source')) or 'tier3a_nsys'
+            profiler_tier = 'tier3b_ncu' if counters_status == 'measured' else str(tier_src)
+            ctx = doc.get('context') if isinstance(doc.get('context'), dict) else {}
+            return {
+                'schema': str(schema or 'kernel-profile/1'),
+                'profiler_tier': profiler_tier,
+                'achieved_gbps': float(achieved) if isinstance(achieved, (int, float)) else None,
+                'bottleneck_class': str(doc.get('bottleneck_class') or ('memory_bw' if achieved is not None else 'decode_kernels')),
+                'provenance': {
+                    'target_profile': ctx.get('target_profile') or doc.get('target_profile'),
+                    'dram_source': 'ncu_counters' if counters_status == 'measured' else 'estimated',
+                },
+                'launches_per_tok': (tier3a.get('launches_per_tok') if tier3a else doc.get('launches_per_tok')),
+                'launch_overhead_ms': (tier3a.get('launch_overhead_ms') if tier3a else doc.get('launch_overhead_ms')),
+                'dram_bytes_per_tok': (tier3b.get('dram_bytes_read_per_tok') if tier3b else doc.get('dram_bytes_read_per_tok')),
+                'arithmetic_intensity': (tier3b.get('arithmetic_intensity_ratio') if tier3b else doc.get('measured_ai_ratio')),
+                'cuda_graph_active': (tier3a.get('cuda_graph') if tier3a else doc.get('cuda_graph')),
+                'recommended_cc_targets': doc.get('recommended_cc_targets') if isinstance(doc.get('recommended_cc_targets'), list) else [],
+                'top_kernels': top_kernels,
+                'source': source or (str(doc.get('source')) if doc.get('source') else None),
+                'recorded_at': recorded_at,
+            }
+        return None
+
+    def _retained_kernel_profile(self) -> tuple[float, dict[str, Any]] | None:
+        candidates: dict[Path, float] = {}
+        for root in self._extra_store_roots():
+            for pattern in ('*kernel-profile.json', '*/*kernel-profile.json', '*/*/*kernel-profile.json'):
+                for path in root.glob(pattern):
+                    if any(part.is_symlink() for part in (path, *path.parents) if part != root and root in part.parents):
+                        continue
+                    try:
+                        candidates[path] = path.stat().st_mtime
+                    except OSError:
+                        continue
+        for path, modified in sorted(candidates.items(), key=lambda item: (item[1], item[0]), reverse=True):
+            try:
+                if path.stat().st_size > 262_144:
+                    continue
+                raw = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            profile = self._normalize_kernel_profile(
+                raw,
+                source=f'{path.parent.name}/{path.name}',
+                recorded_at=iso_utc(modified),
+            )
+            if profile:
+                return modified, profile
+        return None
+
+    @staticmethod
+    def _retained_campaign_phase(root: Path, campaign: dict[str, Any]) -> str | None:
+        if isinstance(campaign.get('phase'), str) and campaign['phase']:
+            return campaign['phase']
+        campaign_id = campaign['campaign_id']
+        iteration = campaign['current_iteration']
+        wave = root / f'gui-wave-{campaign_id}-iter{iteration}'
+        if wave.is_symlink():
+            return None
+        for stage in ('scheduler', 'planner', 'intent'):
+            statuses = []
+            for folder in wave.glob(f'{stage}-*'):
+                path = folder / 'status.json'
+                if folder.is_symlink() or path.is_symlink():
+                    continue
+                status = _read_json_file(path)
+                if isinstance(status, dict) and status.get('state') == 'running':
+                    statuses.append(status)
+            if statuses:
+                phase = statuses[-1].get('phase')
+                return f'{stage.title()} · {phase.replace("_", " ").title()}' if isinstance(phase, str) else stage.title()
+        return None
+
+    def _retained_campaigns(self) -> list[dict[str, Any]]:
+        campaigns: dict[str, dict[str, Any]] = {}
+        for root in self._extra_store_roots():
+            for pattern in ('.campaigns/crun-*.json', '*/.campaigns/crun-*.json'):
+                for path in root.glob(pattern):
+                    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                        continue
+                    if not re.fullmatch(r'crun-[a-f0-9]{12}', path.stem):
+                        continue
+                    campaign = _read_json_file(path)
+                    if not isinstance(campaign, dict) or campaign.get('schema') != 'factory.continuous-run/1':
+                        continue
+                    iteration, size = campaign.get('current_iteration'), campaign.get('iterations_k')
+                    updated = engineering_report._number(campaign.get('updated_at'))
+                    if (campaign.get('campaign_id') != path.stem or updated is None
+                            or type(iteration) is not int or type(size) is not int or not 0 <= iteration <= size
+                            or not isinstance(campaign.get('status'), str)):
+                        continue
+                    previous = campaigns.get(path.stem)
+                    if previous is not None and previous['updated_at'] >= updated:
+                        continue
+                    active = campaign['status'] in {'running', 'stopping_after_current'}
+                    phase = self._retained_campaign_phase(path.parent.parent, campaign) if active else None
+                    campaigns[path.stem] = dict(campaign, phase=phase, observed=True,
+                                                iterations=engineering_report._records(campaign.get('iterations')))
+        return sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)[:16]
+
+    @staticmethod
+    def _result_wave_target(path: Path) -> str | None:
+        board = engineering_report._result_board(path / 'results.json')
+        if not board:
+            return None
+        target = board.get('target_profile') or board.get('target')
+        if isinstance(target, str) and target:
+            return target
+        for receipt in sorted(path.glob('*kernel-profile.json')):
+            if receipt.is_symlink():
+                continue
+            profile = _read_json_file(receipt)
+            if isinstance(profile, dict) and profile.get('schema') == 'factory.kernel-profile/1':
+                provenance = engineering_report._object(profile.get('provenance'))
+                target = provenance.get('target_profile')
+                if isinstance(target, str) and target:
+                    return target
+        return None
+
     def _scan_cdr_waves(self) -> dict[str, Any]:
         """Read-only scan of C x D x R wave directories in extra_store_dirs using engineering_report schema."""
         candidate_dirs: list[Path] = []
@@ -764,9 +945,9 @@ class FactoryLoopAdapter:
                         and status.get('wave_id') == path.name)
             if (path / 'wave-handoff.json').is_file() or (path / 'lab-report.json').is_file():
                 return True
-            if any(path.glob('*-leaderboard.json')):
+            if (path / 'leaderboard.json').is_file() or any(path.glob('*-leaderboard.json')):
                 return True
-            return False
+            return (path / 'results.json').is_file() and bool(self._result_wave_target(path))
 
         def _collect_wave_dirs(root: Path, depth: int = 0) -> None:
             if depth > 2 or (depth and root.is_symlink()) or not root.is_dir():
@@ -792,26 +973,15 @@ class FactoryLoopAdapter:
                 if child.is_dir():
                     _collect_wave_dirs(child, depth + 1)
 
-        raw_wave_roots: list[Path] = []
-        if self._explicit_extra_store_dirs is not None:
-            raw_wave_roots.extend(self._explicit_extra_store_dirs)
-        env_raw = (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').strip()
-        if env_raw:
-            for seg in env_raw.split(os.pathsep):
-                seg = seg.strip()
-                if seg:
-                    raw_wave_roots.append(Path(seg).expanduser())
-        raw_wave_roots.extend(self._resolved_extra_store_dirs())
-
-        for ext_root in raw_wave_roots:
-            _collect_wave_dirs(ext_root, 0)
+        for ext_root in (*self._extra_store_roots(), *self._resolved_extra_store_dirs()):
+            _collect_wave_dirs(ext_root)
 
         # Sort chronologically by latest artifact mtime so carryover progression is ordered oldest -> newest
         def _dir_mtime(path: Path) -> float:
             best = 0.0
             try:
                 best = path.stat().st_mtime
-                for name in ('wave-handoff.json', 'lab-report.json', 'intent.json'):
+                for name in ('wave-handoff.json', 'lab-report.json', 'intent.json', 'leaderboard.json', 'results.json'):
                     f = path / name
                     if f.is_file():
                         best = max(best, f.stat().st_mtime)
@@ -841,7 +1011,7 @@ class FactoryLoopAdapter:
             try:
                 if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'):
                     continue
-                wave = engineering_report._read_wave(folder, seen_labels)
+                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=True)
                 seen_labels.add(wave.label)
             except Exception:
                 continue
@@ -878,6 +1048,8 @@ class FactoryLoopAdapter:
                 or str(lab_rep_doc.get('target_profile') or '')
                 or str(dag_ir_doc.get('target_profile') or '')
                 or str((lab_rep_doc.get('hardware') or {}).get('profile') or '')
+                or self._result_wave_target(folder)
+                or ''
             ).strip()
             raw_model = (
                 str(handoff_doc.get('model') or '')
@@ -922,6 +1094,23 @@ class FactoryLoopAdapter:
                 or next((c.vram for c in controls if c.vram is not None), None)
             )
 
+            from .gui_kernel_profile import evidence
+            references = {}
+            outcome = folder / 'wave-result.json'
+            certified_id = None
+            if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
+                from .gui_wave_executor import _winner
+                try:
+                    result = json.loads(outcome.read_text(encoding='utf-8'))
+                    board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
+                    # Stock can beat every delivery but cannot be the source for the next wave.
+                    if (result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
+                            and result['winner']['id'] == _winner(handoff_doc, board)['id']):
+                        certified_id = result['winner']['id']
+                        if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
+                            references = result['kernel_profiles']
+                except (ValueError, AttributeError, OSError, KeyError, TypeError):
+                    pass
             cand_rows: list[dict[str, Any]] = []
             for cand in wave.candidates:
                 dec = cand.decode
@@ -947,14 +1136,17 @@ class FactoryLoopAdapter:
                     and cand.vram is not None
                     and (cand.vram, dec) in frontier_keys
                 )
+                diagnostic = evidence(folder, cand.id, references.get(cand.id))
                 cand_rows.append({
+                    **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'id': cand.id,
+                    'gpu': cand.data.get('gpu', cand.data.get('gpu_id')),
                     'quant': cand.quant,
                     'control': cand.control,
                     'evaluated': cand.evaluated,
                     'decode_tok_s': round(dec, 2) if dec is not None else None,
                     'ttft_ms': round(cand.ttft, 2) if cand.ttft is not None else None,
-                    'vram_peak_mib': round(cand.vram, 1) if cand.vram is not None else None,
+                    'vram_peak_mib': cand.vram,
                     'speedup_x': ratio,
                     'ci95': ci95,
                     'comparison_baseline': comp_base,
@@ -973,7 +1165,8 @@ class FactoryLoopAdapter:
                     -(r['decode_tok_s'] or 0.0),
                 )
             )
-            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None), None)
+            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
+                             and (certified_id is None or r['id'] == certified_id)), None)
             mtime = _dir_mtime(folder)
             pruned_list = [
                 {'kind': k, 'candidate_id': cid, 'reason': reason}
@@ -1064,9 +1257,9 @@ class FactoryLoopAdapter:
             if not cc_actions and best_row:
                 c_part = best_row['stack']['C']
                 r_part = best_row['stack']['R']
-                if c_part and c_part != 'stock':
+                if c_part and c_part not in {'stock', '—'}:
                     _record_cc(f'compute.{c_part}', best_row['quant'], 'C_compute', '', f"best={best_row['id']}")
-                if r_part and r_part != 'stock':
+                if r_part and r_part not in {'stock', '—'}:
                     _record_cc(f'runtime.{r_part}', '1.0', 'R_runtime', '', f"best={best_row['id']}")
 
             # Discover clickable IR & Engineering Report artifacts
@@ -2952,6 +3145,11 @@ class ContinuousRunController:
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
+        from .kernel_profile import policy
+        profiling = policy({key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
+                            if key in payload})
+        if profiling and target_profile != 'bluezone-sm89':
+            raise ValueError('GPU diagnostics require bluezone-sm89')
         carry_over_best = bool(payload.get('carry_over_best', True))
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
@@ -2985,6 +3183,7 @@ class ContinuousRunController:
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
             'total_deliveries_budget': iterations_k * deliveries_per_run,
+            **({'profiling': profiling} if profiling else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
             'status': 'running',
@@ -3065,6 +3264,7 @@ class ContinuousRunController:
                     'target_profile': camp['target_profile'],
                     'dimension_shape': camp['dimension_shape'],
                     'deliveries_per_run': camp['deliveries_per_run'],
+                    **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
@@ -3152,12 +3352,18 @@ class ContinuousRunController:
         return json.loads(json.dumps(camp))
 
     def status(self) -> dict[str, Any]:
+        retained = self._factory._retained_campaigns() if self._factory is not None else []
         with self._lock:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
-            return {
-                'active_campaign_id': self._active_id,
-                'campaigns': campaigns,
-            }
+            active_id = self._active_id
+            managed_ids = set(self._campaigns)
+        retained = [row for row in retained if row['campaign_id'] not in managed_ids]
+        if active_id is None:
+            active_id = next((row['campaign_id'] for row in retained
+                              if row['status'] in {'running', 'stopping_after_current'}), None)
+        campaigns.extend(retained)
+        campaigns.sort(key=lambda row: (row['campaign_id'] == active_id, row.get('updated_at') or 0), reverse=True)
+        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16]}
 
 
 # ---------------------------------------------------------------------------
@@ -3428,6 +3634,19 @@ class CockpitAggregator:
             continuous_runs=self.continuous.status(),
             now_ts=now_ts,
         )
+        stored_labs = factory_data.get('stored_lab_requests') or []
+        retained = self.factory._retained_kernel_profile()
+        profiled = [row for row in stored_labs if row.get('kernel_profile')]
+        latest = max(profiled, key=lambda row: (row.get('updated_at') or 0, row['request_id']), default=None)
+        if latest and (retained is None or (latest.get('updated_at') or 0) >= retained[0]):
+            normalized = self.factory._normalize_kernel_profile(
+                latest['kernel_profile'],
+                recorded_at=latest.get('updated_at_iso'),
+            )
+            if normalized:
+                snap['kernel_profile'] = dict(normalized, request_id=latest['request_id'], task_id=latest['task_id'])
+        elif retained:
+            snap['kernel_profile'] = retained[1]
         return public_cockpit_value(snap, extra_secrets=self._all_secrets())
 
     def lineage(self, ref_id: str) -> dict[str, Any] | None:

@@ -173,7 +173,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._drain()
                 return self._error(403, 'RSI may only read diagnosis requests or post diagnosis_advisory messages')
             if path == '/v1/health' and method == 'GET':
-                return self._send(200, dict(format=FORMAT, role=role))
+                result = dict(format=FORMAT, role=role)
+                if role == 'factory' and (os.environ.get('FACTORY_LAB_PROFILE') == 'bluezone-sm89'
+                                          or os.environ.get('FACTORY_LAB_NSYS_BIN')
+                                          or os.environ.get('FACTORY_LAB_NCU_BIN')):
+                    from .kernel_profile import tool
+                    from .kernel_counters import access
+                    result['capabilities'] = dict(kernel_profile=dict(
+                        nsys=bool(tool('nsys')), ncu=bool(tool('ncu')), counter_access=access()))
+                return self._send(200, result)
             if path == '/v1/requests' and method == 'GET':
                 return self._send(200, dict(requests=mailbox.requests()))
             if path == '/v1/queue' and method == 'GET':
@@ -566,6 +574,9 @@ class RemoteMailbox:
         check_reference(reference)
         self._upload('files', request_id, sha256, size, source, name, progress)
         return reference
+
+    def profile_wave(self, wave_handoff, requests):
+        return self._call('POST', '/v1/kernel-profiles', dict(wave_handoff=wave_handoff, requests=requests))
 
     def submit_compiled_package(self, package, request_id, delivery_key):
         return self._call('POST', '/v1/packages/v2', dict(

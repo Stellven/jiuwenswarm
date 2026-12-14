@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from jiuwenswarm.factory import lab_mailbox
+from jiuwenswarm.factory.cc_catalog import (
+    build_cc_factory_catalog,
+    ingest_external_repo_recipe,
+)
 from jiuwenswarm.factory.cockpit_adapters import (
     BridgeHttpError,
     CockpitAggregator,
@@ -202,6 +207,33 @@ class FactoryCockpitService:
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
 
+    def _cc_factory_store_home(self) -> Path:
+        roots = self.factory_adapter._extra_store_roots()
+        if roots:
+            return roots[0] / '.cc-factory'
+        return Path.home() / '.jiuwenswarm' / 'factory-cc-catalog'
+
+    def cc_factory_catalog(self) -> dict[str, Any]:
+        factory_data = self.factory_adapter.collect()
+        cdr = factory_data.get('cdr_waves') if isinstance(factory_data.get('cdr_waves'), dict) else {}
+        waves = cdr.get('waves') if isinstance(cdr.get('waves'), list) else []
+        rsi_data = self.rsi_adapter.get_status()
+        receipt_dirs = [self._cc_factory_store_home(), *self.factory_adapter._extra_store_roots()]
+        payload = build_cc_factory_catalog(
+            waves=waves,
+            rsi_loop=rsi_data,
+            receipt_dirs=receipt_dirs,
+            operator_enabled=True,
+        )
+        return public_cockpit_value(payload, extra_secrets=self._secrets())
+
+    def cc_factory_ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            preview = ingest_external_repo_recipe(payload, store_home=self._cc_factory_store_home())
+            return public_cockpit_value(preview, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
+
 
 def attach_cockpit_routes(
     app: FastAPI,
@@ -328,6 +360,16 @@ def attach_cockpit_routes(
         if suffix == '.html':
             headers['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'"
         return FileResponse(path=path, media_type=media, headers=headers)
+
+    @app.get(PREFIX + '/cc-factory/catalog')
+    async def cockpit_cc_factory_catalog():
+        return await call(resolved_service.cc_factory_catalog)
+
+    @app.post(PREFIX + '/cc-factory/ingest')
+    async def cockpit_cc_factory_ingest(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=65536)
+        return await call(resolved_service.cc_factory_ingest, payload)
 
     app.state.factory_cockpit_service = resolved_service
     return resolved_service

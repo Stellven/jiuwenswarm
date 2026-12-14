@@ -780,6 +780,69 @@ class Trace:
                                                  node_id=node_id, execution_sha256=document_digest([image, command]),
                                                  evaluation_id=eval_id, attempt_id=attempt, worker_result=raw_ref)
 
+    def kernel_profiles(self, reports):
+        """Return bounded, digest-verified diagnostics outside measurement cells and parity gates."""
+        profiles = []
+        rows = self.db.execute(
+            """SELECT obs_id, "values", source_artifacts FROM observations
+               WHERE task_id=? AND kind='kernel_profile' ORDER BY obs_id""", (self.task,))
+        for row in rows:
+            values = json.loads(row['values'])
+            sources = json.loads(row['source_artifacts'])
+            rid = values.get('diagnostic_request_id')
+            aid = (rid or 'gui') + ':kernel-profile.json'
+            require(aid in sources and row['obs_id'] == (rid + ':kernel-profile' if rid else 'gui-kernel-profile'),
+                    'Missing linked kernel profile')
+            ref, _ = self.artifact(aid)
+            require(ref['size'] <= 512 * 1024, 'Oversize kernel profile')
+            ref, doc = self.artifact(aid, document=True)
+            context = values['context']
+            require(doc['schema'] == 'factory.kernel-profile/1' and doc['context'] == context
+                    and doc['status'] == values['status'] and doc['tier3b']['status'] == values['counters']
+                    and is_digest(context['parent_sha256']), 'Kernel profile binding mismatch')
+            if rid:
+                parent = values['request_id']
+                parent_id, child_id = parent + ':report.json', rid + ':report.json'
+                require(parent_id in sources and child_id in sources, 'Missing diagnostic lineage')
+                parent_ref, original = self.artifact(parent_id, document=True)
+                _, child = self.artifact(child_id, document=True)
+                require(parent_ref['sha256'] == context['parent_sha256'] and original['request_id'] == parent
+                        and child['request_id'] == rid and child['sender'] == 'lab' and child['type'] == 'report'
+                        and any(f['name'] == 'kernel-profile.json' and f['sha256'] == ref['sha256']
+                                for f in child['files']), 'Unbound diagnostic artifact')
+                # A v2 Manager execution has a delivery-derived identity, without a native request observation.
+                # Verify its original package and admission before accepting a diagnostic-only reference.
+                report = reports.get(parent + ':report')
+                if report is not None:
+                    metadata = json.loads(report['values'])
+                    pid = metadata['package_id']
+                    _, package = self.artifact('lab-package:' + pid, document=True)
+                    origin, release = package['origin'], package['release']
+                    expected = digest((origin['v2_request_id'] + '\0' + release['digest'] + '\0agent-exec').encode())
+                    require(parent == 'labreq-' + expected[:24] and origin['task_id'] == self.task
+                            and origin['candidate_id'] == context['candidate_id'] and metadata['valid'] is True
+                            and metadata['verdict'] == 'pass' and parent_id in json.loads(report['source_artifacts'])
+                            and original['body']['package_id'] == pid == package['package_id']
+                            and pid == 'labpkg-' + document_digest({k: v for k, v in package.items()
+                                                                  if k != 'package_id'})[:32]
+                            and original['body']['admission']['release_digest'] == release['digest']
+                            and release['digest'] == document_digest(release['document']),
+                            'Invalid v2 diagnostic parent')
+                    reports.pop(parent + ':report')
+            if self.include_results:
+                counters = doc['tier3b']
+                measured = counters['status'] == 'completed'
+                ratio = counters.get('arithmetic_intensity_ratio') if measured else None
+                require(ratio == values.get('measured_ai_ratio'), 'Different diagnostic intensity')
+                profiles.append(dict(artifact=ref, context=context, status=doc['status'],
+                                     top_kernels=doc['tier3a']['top_kernels'][:5],
+                                     launch_overhead_ms=doc['tier3a'].get('launch_overhead_ms'),
+                                     counters=counters['status'], measured_ai_ratio=ratio,
+                                     achieved_bw_gb_s=counters.get('achieved_bw_gb_s'),
+                                     dram_bytes_read_per_tok=counters.get('dram_bytes_read_per_tok'),
+                                     dram_bytes_write_per_tok=counters.get('dram_bytes_write_per_tok')))
+        return profiles
+
     def read(self):
         state = self.home / 'sessions' / (self.task + '.state.json')
         require(state.resolve() == state, 'Unexpected controller state path')
@@ -810,6 +873,7 @@ class Trace:
         for row in requests:
             rid = json.loads(row['values'])['request_id']
             links.append(self.request(row, reports.pop(rid + ':report', None), releases))
+        profiles = self.kernel_profiles(reports)
         require(not reports, 'Report without matching request')
         native = []
         rows = self.db.execute(
@@ -830,7 +894,8 @@ class Trace:
             native.append(trial)
         return dict(schema='software-factory-rsi/run-trace/1', task_id=self.task, factory_outcome=outcome,
                     finished=outcome in terminal, releases=[dict(release_digest=k, artifact=v) for k, v in releases.items()],
-                    requests=links, native_trials=native, **self.capsule_evidence())
+                    requests=links, native_trials=native, **({'kernel_profiles': profiles} if profiles else {}),
+                    **self.capsule_evidence())
 
     def release(self, sha):
         ref, doc = self.artifact('release:' + sha, document=True)

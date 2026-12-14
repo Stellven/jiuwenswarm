@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import sys
 import threading
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from jiuwenswarm.factory.cockpit_adapters import (
@@ -21,7 +23,126 @@ DEPLOY_FACTORY = Path(__file__).resolve().parents[2] / 'deploy' / 'factory'
 if str(DEPLOY_FACTORY) not in sys.path:
     sys.path.insert(0, str(DEPLOY_FACTORY))
 
-from cockpit_tailnet_server import create_cockpit_app  # noqa: E402
+from cockpit_tailnet_server import create_cockpit_app, default_dist_dir  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _restore_extra_scheduler_homes(monkeypatch):
+    """Prevent create_cockpit_app(extra_stores=...) from leaking env vars into sibling test modules."""
+    prev = os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES')
+    yield
+    if prev is None:
+        os.environ.pop('FACTORY_EXTRA_SCHEDULER_HOMES', None)
+    else:
+        os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = prev
+
+
+def test_spa_html_selects_tailnet_mode_without_modifying_the_build(tmp_path):
+    html = '<html><head></head><body><div id="root"></div></body></html>'
+    index = tmp_path / 'index.html'
+    index.write_text(html, encoding='utf-8')
+    assets = tmp_path / 'assets'
+    assets.mkdir()
+    (assets / 'app.js').write_text('export {};', encoding='utf-8')
+    client = TestClient(create_cockpit_app(dist_dir=tmp_path, lab_url='', rsi_url=''))
+
+    for path in ('/', '/software-factory', '/software-factory/planner', '/index.html'):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers['cache-control'] == 'no-cache'
+        assert '<meta name="jiuwen-app-mode" content="tailnet-cockpit">' in response.text
+    assert index.read_text(encoding='utf-8') == html
+    assert client.get('/assets/app.js').text == 'export {};'
+    assert client.get('/api/unknown').status_code == 404
+
+
+@pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires npm build and Chromium')
+def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path, monkeypatch):
+    from playwright.sync_api import expect, sync_playwright
+
+    dist = default_dist_dir()
+    assert (dist / 'index.html').is_file(), 'Run npm run build in the frontend first'
+    wave = tmp_path / 'wave-browser-fixture'
+    wave.mkdir()
+    (wave / 'wave-handoff.json').write_text(json.dumps({
+        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'deliveries': [{}],
+    }))
+    (wave / 'fixture-leaderboard.json').write_text(json.dumps({
+        'results': [{
+            'id': 'fixture-candidate', 'quant': 'Q2_K', 'fresh_decode_mean': 314.1,
+            'stage1_ok': True, 'parity_vs_quant_stock': True,
+        }],
+    }))
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'runs'))
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
+    monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intents'))
+    app = create_cockpit_app(
+        dist_dir=dist, lab_url='', rsi_url='', rsi_ops_dir=tmp_path / 'rsi',
+        extra_stores=[tmp_path], read_only=False,
+    )
+    origin = 'http://cockpit.test'
+    with TestClient(app, base_url=origin) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        sockets = []
+        requests = []
+        page.on('websocket', lambda websocket: sockets.append(websocket.url))
+        page.on('request', lambda request: requests.append(request.url))
+
+        def forward(route):
+            request = route.request
+            response = client.request(request.method, request.url,
+                                      headers=request.headers, content=request.post_data_buffer)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route(f'{origin}/**', forward)
+        with page.expect_response(lambda response: response.url.endswith('/cockpit/snapshot')) as snapshot:
+            page.goto(f'{origin}/')
+        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
+        expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
+        page.get_by_test_id('cockpit-nav-benchmark').click()
+        expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
+        page.get_by_test_id('cockpit-nav-factory').click()
+        page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
+        prompt = 'Improve greedy decode throughput for this GPU pair'
+        page.get_by_test_id('factory-runs-wave-intake-prompt').fill(prompt)
+
+        page.get_by_test_id('intake-mode-single').click()
+        with page.expect_response(lambda response: response.request.method == 'POST') as single:
+            page.get_by_test_id('factory-runs-wave-intake-submit').click()
+        assert single.value.ok
+        assert single.value.url.endswith('/continuous-runs')
+        assert single.value.request.post_data_json['iterations_k'] == 1
+        assert single.value.request.post_data_json['deliveries_per_run'] == 32
+        assert single.value.request.post_data_json['carry_over_best'] is False
+        assert single.value.request.post_data_json['prompt'] == prompt
+
+        completed_campaign = single.value.json()['campaign_id']
+        page.wait_for_function(
+            """async id => {
+                const response = await fetch('/api/factory/cockpit/continuous-runs');
+                return (await response.json()).campaigns.some(
+                    campaign => campaign.campaign_id === id && campaign.status === 'completed'
+                );
+            }""",
+            arg=completed_campaign,
+        )
+        page.get_by_test_id('intake-mode-continuous').click()
+        with page.expect_response(lambda response: response.request.method == 'POST') as submitted:
+            page.get_by_test_id('factory-runs-continuous-run-submit').click()
+        assert submitted.value.ok
+        assert submitted.value.url.endswith('/continuous-runs')
+        assert submitted.value.request.post_data_json['prompt'] == prompt
+        assert submitted.value.request.post_data_json['iterations_k'] > 1
+        page.goto(f'{origin}/software-factory/cockpit?loop=benchmark')
+        expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
+        expect(page.get_by_test_id('app-connection-toast')).to_have_count(0)
+        expect(page.get_by_text('Unable to connect', exact=False)).to_have_count(0)
+        assert not sockets
+        assert not any(url.startswith(f'{origin}/api/v1/') for url in requests)
 
 
 def _start_mock_lab_gateway():
@@ -656,3 +777,84 @@ def test_gpu_locks_fail_closed_and_release_the_pair(tmp_path, monkeypatch):
             pass
     with gpu_locks([first, second]):
         pass
+
+
+def test_cockpit_wave_memory_receipt_formats(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    for number in range(39, 50):
+        wave = tmp_path / f'run5-{number}'
+        wave.mkdir()
+        key = ('peak_vram_mb', 'vram_mib', 'memory_mib')[number % 3]
+        row = {'id': 'winner', 'gpu': 0, 'quant': 'Q2_K', 'fresh_decode_mean': 450 + number,
+               'ttft_ms': 95, 'parity': True}
+        (wave / 'leaderboard.json').write_text(json.dumps({'results': [dict(row, vram_peak_mib=None)]}))
+        (wave / 'results.json').write_text(json.dumps({'results': [
+            {'id': 'winner', 'gpu': 0, key: 3100 + number},
+            {'id': 'winner', 'gpu': 1, key: 9900},
+        ]}))
+    scanned = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']
+    assert {row['wave_id']: row['best_vram_mib'] for row in scanned['carryover_progression']} == {
+        f'run5-{number}': 3100 + number for number in range(39, 50)
+    }
+
+
+def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch):
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    wave = tmp_path / 'paired-baseline'
+    wave.mkdir()
+    (wave / 'results.json').write_text(json.dumps({'target_profile': 'bluezone-sm89', 'results': [
+        {'id': 'stock', 'role': 'stock', 'quant': 'Q4_K_M', 'decode_tok_s': 300, 'memory_mib': 4800},
+    ]}))
+    (wave / 'seed-runtime-results.json').write_text(json.dumps([
+        {'id': 'seed', 'quant': 'Q4_K_M', 'decode_tok_s': 552, 'parity': True, 'stage1_ok': True,
+         'gpu_results': {'tier2': [{'peak_vram_mb': 5100, 'ttft_p95_ms': 110},
+                                   {'vram_mib': 5200, 'ttft_p95_ms': 147}]}},
+    ]))
+    measured = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']['waves'][0]
+    assert measured['best_vram_mib'] == 5200
+    assert measured['best_candidate_id'] == 'seed'
+    assert measured['candidates'][0]['ttft_ms'] == 147
+
+
+def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    campaign_root = tmp_path / 'climb'
+    sprint = tmp_path / 'sprint'
+    sprint.mkdir()
+    campaign_id = 'crun-012345abcdef'
+    wave_id = f'gui-wave-{campaign_id}-iter2'
+    wave = campaign_root / wave_id
+    wave.mkdir(parents=True)
+    profile = {'schema': 'factory.kernel-profile/1', 'profiler_tier': 'tier3a_nsys',
+               'achieved_gbps': 412, 'bottleneck_class': 'memory_bw',
+               'provenance': {'target_profile': 'bluezone-sm89'}, 'launches_per_tok': None,
+               'launch_overhead_ms': None, 'dram_bytes_per_tok': None, 'arithmetic_intensity': None,
+               'cuda_graph_active': None, 'recommended_cc_targets': [],
+               'top_kernels': [{'name': 'mul_mat', 'op_type': 'MUL_MAT', 'calls_per_tok': 1,
+                                'total_us': 100, 'pct_of_decode': 60, 'est_dram_bytes': None}]}
+    old = sprint / 'live-tier3a-kernel-profile.json'
+    old.write_text(json.dumps(dict(profile, achieved_gbps=300)))
+    os.utime(old, (1, 1))
+    (wave / 'input-kernel-profile.json').write_text(json.dumps(profile))
+    campaigns = campaign_root / '.campaigns'
+    campaigns.mkdir()
+    receipt = campaigns / f'{campaign_id}.json'
+    status = {'schema': 'factory.continuous-run/1', 'campaign_id': campaign_id,
+              'status': 'running', 'current_iteration': 2, 'iterations_k': 5, 'wave_id': wave_id,
+              'updated_at': 10}
+    receipt.write_text(json.dumps(status))
+    intent = wave / 'intent-stage'
+    intent.mkdir()
+    (intent / 'status.json').write_text(json.dumps({'state': 'running', 'phase': 'model'}))
+    with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='',
+                                      rsi_ops_dir=tmp_path / 'rsi')) as client:
+        snap = client.get('/api/factory/cockpit/snapshot').json()
+        assert snap['kernel_profile']['achieved_gbps'] == 412
+        assert snap['kernel_profile']['source'] == f'{wave_id}/input-kernel-profile.json'
+        campaign = snap['continuous_runs']['campaigns'][0]
+        assert snap['continuous_runs']['active_campaign_id'] == campaign_id
+        assert (campaign['current_iteration'], campaign['iterations_k'], campaign['phase']) == (2, 5, 'Intent · Model')
+        assert client.get('/api/factory/cockpit/continuous-runs').json()['active_campaign_id'] == campaign_id
+        receipt.write_text(json.dumps(dict(status, status='completed')))
+        assert client.get('/api/factory/cockpit/snapshot').json()['continuous_runs']['active_campaign_id'] is None

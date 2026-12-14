@@ -1016,6 +1016,8 @@ class NSparkLabManager:
         self.runs: dict[str, dict] = {}
         self.req_to_target: dict[str, str] = {}
         self.req_custody: dict[str, dict] = {}
+        self.profile_waves: dict[str, dict] = {}
+        self.profile_bindings: dict[str, str] = {}
         self.delivery_views: dict[str, dict] = {}
         self.retries: dict[str, dict] = {}
         self.retry_intents: dict[str, dict] = {}
@@ -1043,6 +1045,8 @@ class NSparkLabManager:
             self.runs = data.get("runs", {})
             self.req_to_target = data.get("req_to_target", {})
             self.req_custody = data.get("req_custody", {})
+            self.profile_waves = data.get("profile_waves", {})
+            self.profile_bindings = data.get("profile_bindings", {})
             self.delivery_views = data.get("delivery_views", {})
             self.retries = data.get("retries", {})
             self.retry_intents = data.get("retry_intents", {})
@@ -1051,7 +1055,8 @@ class NSparkLabManager:
         tmp = self.state_file.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as output:
             json.dump({"runs": self.runs, "req_to_target": self.req_to_target,
-                       "req_custody": self.req_custody,
+                       "req_custody": self.req_custody, "profile_waves": self.profile_waves,
+                       "profile_bindings": self.profile_bindings,
                        "delivery_views": self.delivery_views, "retries": self.retries,
                        "retry_intents": self.retry_intents}, output)
             output.flush()
@@ -2103,9 +2108,70 @@ class NSparkLabManager:
                     self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
                     self._save_state()
 
+    def track_profile(self, rid, state):
+        with self._lock:
+            row = self.req_custody[rid]
+            if not row.get("profile_archived"):
+                row["profile_pending"] = state not in TERMINAL or state == "reported"
+                self._save_state()
+
+    def archive_profile(self, rid, package, message, data, summary):
+        from jiuwenswarm.factory import kernel_profile as kp
+        task_id = package["origin"]["task_id"]
+        parent = package["lab_task"]["extensions"][kp.EXTENSION]["parent_request_id"]
+        with self._lock, Store(self.factory_home) as store:
+            if self.req_custody[rid].get("profile_archived"):
+                return
+            if hashlib.sha256(store.artifact_bytes(task_id, parent + ":report.json")).hexdigest() != (
+                    summary["context"]["parent_sha256"]):
+                raise ValueError("Profile parent report changed")
+            aid = rid + ":" + kp.FILE
+            report_id = rid + ":report.json"
+            store.put_artifact(task_id, aid, data, "application/json", None)
+            store.put_artifact(task_id, report_id, (canonical(message) + "\n").encode(), "application/json", None)
+            obs_id = rid + ":kernel-profile"
+            try:
+                store._get("observations", task_id, obs_id)
+            except NotFound:
+                store.append_observation(task_id, dict(
+                    obs_id=obs_id, kind="kernel_profile",
+                    values=dict(summary, request_id=parent, diagnostic_request_id=rid),
+                    source_artifacts=[aid, report_id, parent + ":report.json"],
+                    limitations="Diagnostic replay. Excluded from scored measurement rows.",
+                ))
+            self.req_custody[rid].pop("profile_error", None)
+            self.req_custody[rid].update(profile_pending=False, profile_archived=True)
+            self._save_state()
+
+    def _collect_profiles(self):
+        from jiuwenswarm.factory.kernel_delivery import collect
+        with self._lock:
+            pending = [dict(row) for row in self.req_custody.values() if row.get("profile_pending")]
+        for row in pending:
+            rid = row["request_id"]
+            try:
+                mb = self._mailbox(row["target_id"], "factory")
+                thread = mb.thread(rid)
+                if thread["state"] == "reported":
+                    package = mb.package(rid)
+                    if _package_custody_summary(package)["package_sha256"] != row["package_sha256"]:
+                        raise ValueError("Diagnostic package changed")
+                    collect(self, mb, rid, package, thread)
+                elif thread["state"] in TERMINAL:
+                    self.track_profile(rid, thread["state"])
+            except Exception as exc:
+                # No score changes or notifications. Reconciliation can retry transport failures.
+                with self._lock:
+                    if self.req_custody[rid].get("profile_error") != type(exc).__name__:
+                        self.req_custody[rid]["profile_error"] = type(exc).__name__
+                        if isinstance(exc, (KeyError, ValueError, TypeError)):
+                            self.req_custody[rid]["profile_pending"] = False
+                        self._save_state()
+
     def _work_forwarded_reports(self):
         while not self._stop.is_set():
             self._collect_forwarded_reports()
+            self._collect_profiles()
             self._stop.wait(1.0)
 
     def start(self):
@@ -2698,6 +2764,38 @@ class NSparkLabManager:
             "delivery": self.deliveries.get(request_id),
         }
 
+    def profile_wave(self, body):
+        """Register once, re-post to collect. Scores are read exclusively from Manager custody."""
+        from jiuwenswarm.factory.kernel_delivery import dispatch, verify_wave
+        if not isinstance(body, dict) or set(body) != {"wave_handoff", "requests"}:
+            raise ValueError("Expected wave_handoff and requests")
+        wave, requests = body["wave_handoff"], body["requests"]
+        try:
+            verify_wave(wave)
+            key = wave["sha256"]
+            with self._lock:
+                if self.profile_waves.get(key, body) != body:
+                    raise ValueError("Wave already bound to other deliveries")
+                if not isinstance(requests, dict) or set(requests) != {r["combo_id"] for r in wave["deliveries"][1:]}:
+                    raise ValueError("Expected all candidate requests")
+                for candidate, rid in requests.items():
+                    if not isinstance(rid, str) or (self.deliveries.get(rid) or {}).get("candidate_id") != candidate:
+                        raise ValueError("Invalid profile delivery")
+                binding = hashlib.sha256(canonical(requests).encode()).hexdigest()
+                if self.profile_bindings.get(key, binding) != binding:
+                    raise ValueError("Wave already bound to other deliveries")
+                self.profile_bindings[key] = binding
+                self.profile_waves[key] = body
+                self._save_state()
+            result = dispatch(self, wave, requests)
+            if result["state"] != "waiting":
+                with self._lock:
+                    self.profile_waves.pop(key, None)
+                    self._save_state()
+            return result
+        except (TypeError, KeyError, AttributeError) as exc:
+            raise ValueError("Malformed profiling request or evidence") from exc
+
     def collect_v2_delivery(self, request_id: str) -> dict:
         """Collect and validate the Lab Agent's report for a v2 delivery, index measurements,
         and record a separate correlated runtime_receipt.
@@ -2769,6 +2867,7 @@ class NSparkLabManager:
                     "values": {
                         "request_id": agent_req_id,
                         "v2_request_id": request_id,
+                        "report_sha256": report_sha256,
                         "package_id": exec_pkg["package_id"],
                         "engine_id": rec["engine_id"],
                         "valid": valid,
@@ -2791,7 +2890,17 @@ class NSparkLabManager:
         )
         discord_receipt = dict(discord_receipt, report_sha256=report_sha256)
         self.discord_outbox.wake()
+        with self._lock:
+            waves = [w for w in self.profile_waves.values() if request_id in w["requests"].values()]
+        diagnostics = []
+        for wave in waves:
+            try:
+                diagnostics.append(self.profile_wave(wave))
+            except Exception as exc:
+                # A failed optional diagnostic cannot invalidate the committed parent receipt.
+                diagnostics.append({"state": "unavailable", "reason": type(exc).__name__})
         return {
+            **({"profiling": diagnostics} if waves else {}),
             "request_id": request_id,
             "agent_request_id": agent_req_id,
             "target_id": target_id,
@@ -3234,6 +3343,8 @@ def make_handler(manager: NSparkLabManager):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length > 0 else b""
                 pkg = json.loads(raw.decode("utf-8"))
+                if "factory.kernel-profile" in ((pkg.get("lab_task") or {}).get("extensions") or {}):
+                    raise ValueError("Use /v1/kernel-profiles with sealed parent evidence")
                 pkg_sha = hashlib.sha256(canonical(pkg).encode("utf-8")).hexdigest()
                 with manager._lock:
                     tid = manager.req_to_target.get(request_id)
@@ -3405,7 +3516,7 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 if method == "POST":
-                    if path in ("/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
+                    if path in ("/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments", "/v1/kernel-profiles") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
                         role = manager.auth_role(self.headers.get("Authorization", ""))
                         if role != "factory":
                             self._send_json(
@@ -3414,6 +3525,9 @@ def make_handler(manager: NSparkLabManager):
                             )
                             return
                     body = self._read_json()
+                    if path == "/v1/kernel-profiles":
+                        self._send_json(200, manager.profile_wave(body))
+                        return
                     if path == "/v1/reconcile":
                         self._send_json(200, manager.reconcile_gateway_state())
                         return

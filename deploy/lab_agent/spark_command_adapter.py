@@ -2185,7 +2185,7 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
                           binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
                           warmed_context=None, pinned_requests=None, stream=False,
                           diagnostic_tests=None, context=2048, request_plans=None, cuda=False, gpu=None,
-                          sealed_gpu_launch=False):
+                          sealed_gpu_launch=False, profile_spec=None):
     cuda = cuda or gpu is not None
     if cuda and gpu is None:
         raise ValueError("Native Bluezone CUDA execution requires a physical GPU selection")
@@ -2219,6 +2219,11 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         for key in ("LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT", *NATIVE_MODEL_ENV_OVERRIDES):
             env.pop(key, None)
         meta["cuda_visible_devices"] = env["CUDA_VISIBLE_DEVICES"]
+    if profile_spec is not None:
+        from jiuwenswarm.factory.kernel_profile import collect
+        return collect(profile_spec["context"], profile_spec["tier"], [str(binary), *args], env,
+                       f"http://127.0.0.1:{port}", pinned_requests[0]["payload"], profile_spec["expected"],
+                       workspace=log_path.parent)
     launched = time.monotonic()
 
     def measure(port, alive, logs, snapshot):
@@ -2396,6 +2401,36 @@ def main() -> int:
     return _run_package(package, pkg_path, out_dir, payloads_path, target_profile)
 
 
+def _profile_package(package, request_id, out_dir, gpu):
+    """Only an independently sealed diagnostic may re-use an admitted native image."""
+    from jiuwenswarm.factory import kernel_delivery, kernel_profile as kp
+
+    spec, pin = kernel_delivery.validate_child(package)
+    document = package["release"]["document"]
+    admitted = json.loads(Path(os.environ["FACTORY_LAB_RELEASE"]).read_text(encoding="utf-8"))
+    if (admitted["document"] != document or admitted["digest"] != package["release"]["digest"]
+            or not document["engine"].get("manifest") or not gpu
+            or list(_bluezone_devices(gpu)) != [spec["context"]["gpu_uuid"]]):
+        raise ValueError("Diagnostic requires the original GPU and admitted release")
+    prepared = _compiled_test_requests(package["contract"]["document"], document, pin, kp.file_digest(__file__))
+    with TemporaryDirectory(prefix="profile-runtime-", dir=out_dir) as directory:
+        root = Path(directory)
+        binary = _native_candidate(document, root, cuda=True)
+        doc = run_native_x86_engine(
+            document, request_id, None, [], 0, 99, root / "profile.log", binaries={None: binary},
+            arm_name=spec["arm"], pinned_requests=prepared, cuda=True, gpu=gpu, profile_spec=spec,
+        )
+    note = f"GPU diagnostics only. Timing {doc['tier3a']['status']}, counters {doc['tier3b']['status']}."
+    report = dict(kernel_delivery.report_fields(spec, doc), summary=note,
+                  setup={"profile": "bluezone-sm89", "runner": "spark_command_adapter.py"},
+                  limits=[], sections={"profiling": note})
+    tmp = out_dir / ".kernel-profile.tmp"
+    tmp.write_text(json.dumps(doc, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(out_dir / "files" / kp.FILE)
+    (out_dir / "report.json").write_text(json.dumps(report) + "\n", encoding="utf-8")
+    return 0
+
+
 def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, gpu=None):
     from jiuwenswarm.factory.targets import uses_native_x86
 
@@ -2422,6 +2457,10 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
     if native_cuda_required:
         raise ValueError("The sealed Bluezone CUDA runtime requires a Stage 1 contract")
     compiled_delivery = _is_compiled_delivery(package)
+    if "factory.kernel-profile" in lab_task.get("extensions", {}):
+        if not (compiled_delivery and bluezone and native_x86):
+            raise ValueError("Unsupported diagnostic target")
+        return _profile_package(package, pkg_path.parent.name, out_dir, gpu)
 
     ifb_ext = extensions.get("factory.ifbench")
     if not compiled_delivery and isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):

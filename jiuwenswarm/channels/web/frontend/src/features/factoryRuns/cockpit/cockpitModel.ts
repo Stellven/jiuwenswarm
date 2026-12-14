@@ -18,7 +18,7 @@ import type {
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
-export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'track_b';
+export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
 export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';
@@ -864,7 +864,8 @@ export interface DualRooflinePoint {
   isPareto: boolean;
   isLatest: boolean;
   // Throughput chart (left, log-log, feasible below red roof)
-  decodeNormI: number; // modeled estimate I/I* in [0.01 .. 10]
+  decodeNormI: number;
+  decodeIntensitySource: 'measured' | 'modeled';
   decodeNormThr: number; // achieved normalized throughput in [0.01 .. 1]
   decodeRoofThr: number; // min(decodeNormI, 1)
   decodeX: number;
@@ -1008,7 +1009,12 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
     } else {
       decodeNormI = Math.max(decodeNormThr * 1.35, Math.pow(10, -0.55 + sProg * 0.26));
     }
-    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
+    const diagnostic = point.kernel_profile;
+    const ratio = diagnostic?.measured_ai_ratio;
+    const calibrated = diagnostic?.counters === 'completed' && !isBaseline
+      && !!point.report_sha256 && diagnostic.context.parent_sha256 === point.report_sha256
+      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
+    decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     // TTFT latency lower bound (right chart): observed_ms / 102.0 ms (>= 1.0, lower is better)
@@ -1055,6 +1061,7 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
       isBaseline,
       isPareto: false,
       isLatest: idx === measuredEntries.length - 1,
+      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
       decodeNormI,
       decodeNormThr,
       decodeRoofThr,
@@ -1325,6 +1332,14 @@ export interface ResolvedHardwareContext {
  * Resolves the active target_profile & model from live snapshot data (cdr_waves, Lab targets,
  * benchmark series) without falling back to host x86-64 CPU + 184 GiB DDR5 RAM.
  */
+export function activeContinuousCampaign(snapshot: CockpitSnapshot | null) {
+  const runs = snapshot?.continuous_runs;
+  return runs?.campaigns.find((campaign) =>
+    campaign.campaign_id === runs.active_campaign_id &&
+    (campaign.status === 'running' || campaign.status === 'stopping_after_current'),
+  );
+}
+
 export function resolveActiveHardwareProfile(
   snapshot: CockpitSnapshot | null,
   manualOverride?: HardwareProfileId | null,
@@ -1383,6 +1398,7 @@ export interface WaveRooflinePoint {
   color: string;
   ceilingTokS: number;
   impliedBandwidthGBs: number | null;
+  decodeIntensitySource: 'measured' | 'modeled';
   decodeNormI: number;
   decodeNormThr: number;
   decodeRoofThr: number;
@@ -1395,6 +1411,7 @@ export interface WaveRooflinePoint {
   ttftX: number;
   ttftY: number;
   isLatestWinner: boolean;
+  isPareto: boolean;
 }
 
 export interface WaveDualLogLogGeometry {
@@ -1464,8 +1481,15 @@ export function computeWaveDualLogLogRoofline(
 
     // Modeled arithmetic intensity on NVIDIA log10 bandwidth ramp (Q2_K reads fewer bytes -> higher I/I* than Q4_K_M)
     const baseLogI = q.includes('Q2') || q.includes('IQ2') ? -0.40 : -0.62;
-    let decodeNormI = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
-    decodeNormI = Number(Math.max(0.01, Math.min(10, decodeNormI)).toFixed(3));
+    const diagnostic = cand.kernel_profile;
+    const ratio = diagnostic?.measured_ai_ratio;
+    const calibrated = diagnostic?.counters === 'completed'
+      && diagnostic.context.candidate_id === cand.id
+      && diagnostic.context.target_profile === wave.target_profile
+      && wave.target_profile === profile.id && cand.eligible && !cand.control
+      && typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0;
+    const estimate = Math.max(decodeNormThr * 1.25, Math.pow(10, baseLogI + prog * 0.25));
+    const decodeNormI = calibrated ? ratio : Number(Math.max(0.01, Math.min(10, estimate)).toFixed(3));
     const decodeRoofThr = Number(Math.min(1, decodeNormI).toFixed(4));
 
     const ttftRaw = cand.ttft_ms;
@@ -1487,6 +1511,7 @@ export function computeWaveDualLogLogRoofline(
       color: qSpec.color,
       ceilingTokS,
       impliedBandwidthGBs,
+      decodeIntensitySource: calibrated ? 'measured' : 'modeled',
       decodeNormI,
       decodeNormThr,
       decodeRoofThr,
@@ -1499,6 +1524,7 @@ export function computeWaveDualLogLogRoofline(
       ttftX: dualLogX(ttftNormI),
       ttftY: dualLogYTtft(ttftPlottedLatency),
       isLatestWinner: cand.eligible && decodeTokS === bestEligibleDecode,
+      isPareto: false,
     };
   });
 
@@ -1506,10 +1532,22 @@ export function computeWaveDualLogLogRoofline(
   const matchedArrows: Array<{ quantKey: string; from: WaveRooflinePoint; to: WaveRooflinePoint; speedupX: number | null }> = [];
   for (const q of Object.keys(quantTotals)) {
     const group = points.filter((p) => p.quantKey === q);
-    if (group.length < 2) continue;
-    const ctrl = group.find((p) => p.candidate.control) ?? group[0];
+    const frontier = group
+      .filter(({ candidate }) => candidate.eligible && candidate.vram_peak_mib !== null)
+      .sort((a, b) => a.candidate.vram_peak_mib! - b.candidate.vram_peak_mib! ||
+        b.candidate.decode_tok_s! - a.candidate.decode_tok_s!);
+    let peakDecode = 0;
+    for (const point of frontier) {
+      const decode = point.candidate.decode_tok_s!;
+      if (decode > peakDecode) {
+        point.isPareto = true;
+        peakDecode = decode;
+      }
+    }
+
+    const ctrl = group.find((p) => p.candidate.control);
     const best = group
-      .filter((p) => p.candidate.eligible && p !== ctrl)
+      .filter((p) => p.candidate.eligible && !p.candidate.control)
       .sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
     if (ctrl && best && ctrl !== best) {
       const speedupX =

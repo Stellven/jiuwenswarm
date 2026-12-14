@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { FileText, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
+import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
@@ -30,6 +31,7 @@ import {
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
+  type HardwareProfileId,
   type LabSubTab,
   type RsiSubTab,
 } from './cockpitModel';
@@ -45,6 +47,8 @@ interface CockpitShellProps {
 
 const VALID_BENCH_SUBS = new Set([
   'all',
+  'q4_k_m',
+  'q2_k',
   'iq2_xs',
   'mxfp4',
   'smoke',
@@ -59,6 +63,7 @@ const VALID_BENCH_SUBS = new Set([
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
+const VALID_CC_FACTORY_SUBS = new Set(['catalog', 'ingest', 'receipts']);
 
 export function CockpitShell({
   initialLoop = 'overview',
@@ -68,6 +73,7 @@ export function CockpitShell({
 }: CockpitShellProps) {
   const { snapshot, loading, error, paused, togglePaused, pollIntervalMs, refresh } = useCockpitSnapshot();
 
+  const [benchmarkProfile, setBenchmarkProfile] = useState<HardwareProfileId | null>(null);
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
   const trackB = useTrackBRuns(tab === 'track_b' || tab === 'benchmark' || tab === 'overview');
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
@@ -91,6 +97,11 @@ export function CockpitShell({
     initialLoop === 'rsi' && initialSub && VALID_RSI_SUBS.has(initialSub)
       ? (initialSub as RsiSubTab)
       : 'deck',
+  );
+  const [ccFactorySub, setCcFactorySub] = useState<CcFactorySubTab>(
+    initialLoop === 'cc_factory' && initialSub && VALID_CC_FACTORY_SUBS.has(initialSub)
+      ? (initialSub as CcFactorySubTab)
+      : 'catalog',
   );
   const [rsiSettingsOpen, setRsiSettingsOpen] = useState<boolean>(false);
 
@@ -123,6 +134,8 @@ export function CockpitShell({
         setLabSub(initialSub as LabSubTab);
       } else if (initialLoop === 'rsi' && VALID_RSI_SUBS.has(initialSub)) {
         setRsiSub(initialSub as RsiSubTab);
+      } else if (initialLoop === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(initialSub)) {
+        setCcFactorySub(initialSub as CcFactorySubTab);
       }
     }
   }, [initialLoop, initialSub]);
@@ -145,6 +158,8 @@ export function CockpitShell({
           setLabSub(nextSub as LabSubTab);
         } else if (nextTab === 'rsi' && VALID_RSI_SUBS.has(nextSub)) {
           setRsiSub(nextSub as RsiSubTab);
+        } else if (nextTab === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(nextSub)) {
+          setCcFactorySub(nextSub as CcFactorySubTab);
         }
       }
       const nextHash = cockpitHref(nextTab, {
@@ -287,6 +302,17 @@ export function CockpitShell({
 
   const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
   const resolvedHw = useMemo(() => resolveActiveHardwareProfile(snapshot), [snapshot]);
+  const benchmarkHw = useMemo(
+    () => resolveActiveHardwareProfile(snapshot, benchmarkProfile),
+    [snapshot, benchmarkProfile],
+  );
+  const benchmarkStrata = benchmarkHw.profile.id === 'bluezone-sm89'
+    ? ([['q4_k_m', 'Q4_K_M'], ['q2_k', 'Q2_K'], ['smoke', 'Smoke / Ref']] as const)
+    : (['iq2_xs', 'mxfp4', 'smoke'] as const).map((key) => [key, ROOFLINE_STRATUM_META[key].label] as const);
+  const activeBenchmarkFocus = (
+    ['q4_k_m', 'q2_k', 'iq2_xs', 'mxfp4'].includes(benchSub) &&
+    !benchmarkStrata.some(([key]) => key === benchSub)
+  ) ? 'all' : benchSub;
   const peakSm89Decode = useMemo(() => {
     const waves = snapshot?.cdr_waves?.waves ?? [];
     const sm89 = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
@@ -340,6 +366,11 @@ export function CockpitShell({
             ? 'Synced'
             : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
       alert: pendingApprovals > 0,
+    },
+    {
+      id: 'cc_factory',
+      label: 'CC Factory',
+      activeCls: 'active-factory',
     },
     {
       id: 'track_b',
@@ -397,13 +428,14 @@ export function CockpitShell({
             <input
               type="search"
               className="ck-trace-input"
+              aria-label="Search by trace ID or SHA-256"
               placeholder="Trace ID / SHA-256"
               value={traceQuery}
               onChange={(e) => setTraceQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleTraceSubmit();
               }}
-              data-testid="cockpit-trace-search"
+              data-testid="factory-runs-cockpit-trace-search"
             />
           </div>
 
@@ -514,23 +546,33 @@ export function CockpitShell({
                       }}
                     >
                       {item.generation_label}
-                      {item.measured && item.composite_pct !== null ? ` (${item.composite_pct.toFixed(1)}%)` : ''}
+                      {item.measured && item.composite_pct !== null ? ` (RSI ${item.composite_pct.toFixed(1)}%)` : ''}
                     </button>
                   );
                 })
               )}
             </div>
-            <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
-                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
-                : '● '}
-              {activeStepObj.title}
-              {activeStep === 5 &&
-              selectedLineage?.rsi_handoffs?.[0] &&
-              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
-                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
-                : ''}
-            </span>
+            <div className="ck-overview-actions">
+              <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
+                {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                  ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                  : '● '}
+                {activeStepObj.title}
+                {activeStep === 5 &&
+                selectedLineage?.rsi_handoffs?.[0] &&
+                typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                  ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                onClick={() => navigate('factory', 'intent')}
+                data-testid="factory-runs-open-run-launcher"
+              >
+                Start a run
+              </button>
+            </div>
           </>
         )}
 
@@ -540,27 +582,29 @@ export function CockpitShell({
               <span className="ck-sub-label">Grouping Stratum:</span>
               <button
                 type="button"
-                className={`ck-sub-btn ${benchSub === 'all' ? 'on-bench' : ''}`}
+                className={`ck-sub-btn ${activeBenchmarkFocus === 'all' ? 'on-bench' : ''}`}
                 onClick={() => {
                   setBenchSub('all');
                   navigate('benchmark', 'all');
                 }}
-                data-testid="bench-sub-all"
+                data-testid="factory-runs-stratum-all"
+                aria-pressed={activeBenchmarkFocus === 'all'}
               >
                 All Strata
               </button>
-              {(['iq2_xs', 'mxfp4', 'smoke'] as const).map((stratumKey) => (
+              {benchmarkStrata.map(([stratumKey, label]) => (
                 <button
                   key={stratumKey}
                   type="button"
-                  className={`ck-sub-btn ${benchSub === stratumKey ? 'on-bench' : ''}`}
+                  className={`ck-sub-btn ${activeBenchmarkFocus === stratumKey ? 'on-bench' : ''}`}
                   onClick={() => {
                     setBenchSub(stratumKey);
                     navigate('benchmark', stratumKey);
                   }}
-                  data-testid={`bench-sub-${stratumKey}`}
+                  data-testid={`factory-runs-stratum-${stratumKey}`}
+                  aria-pressed={activeBenchmarkFocus === stratumKey}
                 >
-                  {ROOFLINE_STRATUM_META[stratumKey].label}
+                  {label}
                 </button>
               ))}
               <button
@@ -570,7 +614,8 @@ export function CockpitShell({
                   setBenchSub('repo_factory');
                   navigate('benchmark', 'repo_factory');
                 }}
-                data-testid="bench-sub-repo_factory"
+                data-testid="factory-runs-stratum-repo-factory"
+                aria-pressed={activeBenchmarkFocus === 'repo_factory'}
               >
                 Track B x86 ({repoBench.latest ? `${repoBench.latest.decodeTokS.toFixed(1)} tok/s` : 'N/A'})
               </button>
@@ -687,6 +732,37 @@ export function CockpitShell({
                 <span>Settings</span>
               </button>
             </div>
+          </>
+        )}
+
+        {tab === 'cc_factory' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">CC Factory:</span>
+              {(
+                [
+                  ['catalog', '1. Catalog & ROI'],
+                  ['ingest', '2. External-Repo Intake'],
+                  ['receipts', '3. Qualification Receipts'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`ck-sub-btn ${ccFactorySub === id ? 'on-l1' : ''}`}
+                  onClick={() => {
+                    setCcFactorySub(id);
+                    navigate('cc_factory', id);
+                  }}
+                  data-testid={`cc-factory-sub-${id}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="ck-sub-meta ck-mono" style={{ color: '#2563eb' }}>
+              Unified CCv2 Catalog · Per-CC ROI Scorecard · External-Repo Qualification
+            </span>
           </>
         )}
 
@@ -867,7 +943,9 @@ export function CockpitShell({
                 {tab === 'benchmark' && (
                   <LiveBenchmarkingPage
                     snapshot={snapshot}
-                    focusDim={benchSub}
+                    focusDim={activeBenchmarkFocus}
+                    resolvedHw={benchmarkHw}
+                    onChangeProfile={setBenchmarkProfile}
                     selectedCycleIndex={activeSeriesIndex >= 0 ? activeSeriesIndex : null}
                     trackBRuns={trackB.runs}
                     trackBOnline={trackB.online}
@@ -912,6 +990,19 @@ export function CockpitShell({
                     selectedRequestId={selectedLabRequestId ?? selectedPoint?.lab_request_id ?? null}
                     onSelectRequest={(reqId) => setSelectedLabRequestId(reqId)}
                     onOpenArtifact={handleOpenArtifact}
+                    onNavigate={navigate}
+                    onNotify={showToast}
+                  />
+                )}
+
+                {tab === 'cc_factory' && (
+                  <CcFactoryPanel
+                    subTab={ccFactorySub}
+                    onChangeSubTab={(next) => {
+                      setCcFactorySub(next);
+                      navigate('cc_factory', next);
+                    }}
+                    onOpenArtifactPayload={(payload) => setModalArtifact(payload)}
                     onNavigate={navigate}
                     onNotify={showToast}
                   />

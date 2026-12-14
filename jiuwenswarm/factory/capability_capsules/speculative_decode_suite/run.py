@@ -100,14 +100,17 @@ def tune(rows):
 
 
 def debug_batch_parity(reference, candidates, atol=0):
-    """Find the first divergent probe in traces captured for identical token prefixes."""
+    """Compare matched-prefix probes in the reference's execution order."""
     if type(atol) not in (int, float) or not 0 <= atol <= 1e-3:
         raise ValueError("atol must be between 0 and 1e-3")
 
     def events(capture):
         rows = {}
         for event in capture["events"]:
-            key = tuple(event[field] for field in ("workload", "position", "layer", "op", "probe"))
+            phase = event.get("phase", "forward")
+            if phase not in ("forward", "post_rollback"):
+                raise ValueError("Probe phase must be forward or post_rollback")
+            key = (phase, *(event[field] for field in ("workload", "position", "layer", "op", "probe")))
             values = event["values"]
             if key in rows or not values or any(
                 type(v) not in (int, float) or not math.isfinite(v) for v in values
@@ -127,17 +130,18 @@ def debug_batch_parity(reference, candidates, atol=0):
     seen = set()
     for capture in candidates:
         batch, mode = capture["batch"], capture["mode"]
-        if (type(batch) is not int or not 3 <= batch <= 8 or mode not in MODES
+        if (type(batch) is not int or not 2 <= batch <= 8 or mode not in MODES
                 or str(capture.get("env", {}).get("LLAMA_M6_MAMBA_SPEC")) != "1"
                 or type(capture.get("observed_batch")) is not int or capture["observed_batch"] != batch
                 or (mode, batch) in seen):
-            raise ValueError("Use unique speculative captures with observed verification batch B=3..8")
+            raise ValueError("Use unique speculative captures with observed verification batch B=2..8")
         seen.add((mode, batch))
         actual = events(capture)
         extra = actual.keys() - expected.keys()
         first = None
-        for key, row in expected.items():
-            other = actual.get(key)
+        for (phase, *probe), row in expected.items():
+            key = tuple(probe)
+            other = actual.get((phase, *key))
             if other is None:
                 first = {"probe": key, "reason": "missing_probe"}
             elif row["prefix_sha256"] != other["prefix_sha256"]:
@@ -148,7 +152,15 @@ def debug_batch_parity(reference, candidates, atol=0):
                 error = max(abs(a - b) for a, b in zip(row["values"], other["values"], strict=True))
                 if error > atol:
                     first = {"probe": key, "reason": "numerical_delta", "max_abs_error": error}
+                elif atol == 0 and any(
+                    a == b == 0 and math.copysign(1, a) != math.copysign(1, b)
+                    for a, b in zip(row["values"], other["values"], strict=True)
+                ):
+                    first = {"probe": key, "reason": "different_zero_sign", "max_abs_error": 0}
             if first is not None:
+                first["phase"] = phase
+                if other is not None and row.get("dispatch") and other.get("dispatch"):
+                    first["dispatch"] = {"reference": row["dispatch"], "candidate": other["dispatch"]}
                 break
         token_parity = bool(reference["tokens"]) and reference["tokens"] == capture["tokens"]
         results.append({"batch": batch, "mode": mode, "first_divergence": first,

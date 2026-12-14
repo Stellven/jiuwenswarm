@@ -30,6 +30,7 @@ export interface BenchmarkDimensionScore {
 }
 
 export interface LiveBenchmarkPoint {
+  kernel_profile?: KernelProfileSummary;
   cycle: number;
   generation_label: string;
   tag: string;
@@ -297,8 +298,20 @@ export interface CockpitLineage {
   anchors: string[];
 }
 
+export interface KernelProfileSummary {
+  status: string;
+  counters: string;
+  context: { candidate_id: string; target_profile: string; gpu_uuid: string; parent_sha256: string };
+  measured_ai_ratio: number | null;
+  achieved_bw_gb_s: number | null;
+  launches_per_tok: number | null;
+  top_kernels: Array<{ name: string; pct_of_decode: number }>;
+}
+
 export interface CdrWaveCandidate {
+  kernel_profile?: KernelProfileSummary;
   id: string;
+  gpu?: number | string | null;
   quant: string;
   control: boolean;
   evaluated: boolean;
@@ -437,6 +450,8 @@ export interface ContinuousRunCampaign {
   carry_over_best: boolean;
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  phase?: string | null;
+  observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
   stop_after_current: boolean;
@@ -450,6 +465,17 @@ export interface ContinuousRunCampaign {
 export interface ContinuousRunsPayload {
   active_campaign_id: string | null;
   campaigns: ContinuousRunCampaign[];
+}
+
+export interface KernelProfile {
+  profiler_tier: 'tier3a_nsys' | 'tier3a_cuda_events' | 'tier3b_ncu';
+  achieved_gbps: number | null;
+  bottleneck_class: string;
+  top_kernels: { name: string; op_type: string; pct_of_decode: number }[];
+  recommended_cc_targets: { cc_id: string; slot: string }[];
+  provenance?: { target_profile?: string; dram_source?: string };
+  source?: string;
+  recorded_at?: string;
 }
 
 export interface CockpitSnapshot {
@@ -539,6 +565,7 @@ export interface CockpitSnapshot {
   slots: CockpitSlot[];
   cdr_waves?: CdrWavesPayload;
   continuous_runs?: ContinuousRunsPayload;
+  kernel_profile?: KernelProfile;
 }
 
 function apiUrl(path: string): string {
@@ -565,6 +592,132 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(detail);
   }
   return (await resp.json()) as T;
+}
+
+export interface CcCatalogRoi {
+  dispatches: number;
+  build_pass_rate: number | null;
+  parity_pass_rate: number | null;
+  median_tok_s_delta: number | null;
+  best_speedup: number | null;
+  last_win_wave: string | null;
+  recommended_action: 'promote' | 'keep' | 'repair' | 'archive' | string;
+}
+
+export interface CcCatalogQualification {
+  receipt_id: string | null;
+  outcome: string;
+  verdict: string;
+  release_digest: string;
+  recorded_at: string | null;
+  parity_summary: {
+    verdict?: string;
+    training_passed?: number;
+    training_total?: number;
+    held_out_passed?: number;
+    held_out_total?: number;
+    fault_controls_passed?: number;
+    fault_controls_total?: number;
+  } | null;
+  source_locator: string | null;
+}
+
+export interface CcRsiRepairLink {
+  kind: string;
+  diagnosis_id: string;
+  state: string;
+  summary: string;
+  target_cc: string;
+  patch_receipt: string | null;
+}
+
+export interface CcCatalogEntry {
+  id: string;
+  dir_name: string;
+  version: string;
+  root_kind: 'ccs' | 'capability_capsules' | 'store_ccv2' | string;
+  is_symlink_bridge: boolean;
+  status: 'active' | 'archived' | 'under_repair' | 'experimental' | string;
+  profile_bindings: string[];
+  sealed_sha256: string;
+  capabilities: string[];
+  description: string;
+  has_checker: boolean;
+  has_method: boolean;
+  has_run_py: boolean;
+  roi: CcCatalogRoi;
+  qualification: CcCatalogQualification;
+  rsi_repair: CcRsiRepairLink | null;
+}
+
+export interface CcExternalRepoPreset {
+  id: string;
+  label: string;
+  locator: string;
+  license: string;
+  file: string;
+  cc_id: string;
+  target: string;
+  version: string;
+  symbol: string;
+  profile_bindings: string[];
+  changes: string;
+  preserves: string;
+  operations: Record<string, string>;
+  reference_programs: Record<string, unknown>;
+  training: Array<Record<string, unknown>>;
+  held_out: Array<Record<string, unknown>>;
+}
+
+export interface CcIngestPreviewPayload {
+  schema: string;
+  ok: boolean;
+  receipt_id: string;
+  job_id: string | null;
+  task_id: string;
+  outcome: string;
+  cc_id: string;
+  target: string;
+  version: string;
+  profile_bindings: string[];
+  changes: string;
+  operations: Record<string, string>;
+  sealed_sha256: string;
+  qualification_id: string | null;
+  qualification_verdict: string | null;
+  parity_summary: {
+    verdict?: string;
+    training_passed: number;
+    training_total: number;
+    held_out_passed: number;
+    held_out_total: number;
+    fault_controls_passed: number;
+    fault_controls_total: number;
+  };
+  source_provenance: Record<string, unknown>;
+  manifest: Record<string, unknown> | null;
+  bundle_files: string[];
+  reasons: string[];
+  preview_only: boolean;
+  recorded_at: string;
+}
+
+export interface CcFactoryCatalogPayload {
+  schema: string;
+  generated_at_iso: string;
+  operator_enabled: boolean;
+  summary: {
+    total_count: number;
+    active_count: number;
+    archived_count: number;
+    under_repair_count: number;
+    experimental_count: number;
+    qualified_receipt_count: number;
+    rsi_repair_link_count: number;
+  };
+  entries: CcCatalogEntry[];
+  receipts: CcIngestPreviewPayload[];
+  presets: CcExternalRepoPreset[];
 }
 
 export const cockpitApi = {
@@ -649,6 +802,8 @@ export const cockpitApi = {
     dimension_shape: string | { C: number; D: number; R: number };
     carry_over_best: boolean;
     initial_parent_winner?: string | null;
+    profile_tier?: 'auto' | 'tier3a' | 'tier3b';
+    finalists?: 1 | 3;
   }): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
     const resp = await fetch(apiUrl('/api/factory/cockpit/continuous-runs'), {
       method: 'POST',
@@ -700,5 +855,31 @@ export const cockpitApi = {
       throw new Error(`HTTP ${resp.status}`);
     }
     return await resp.text();
+  },
+
+  async getCcFactoryCatalog(signal?: AbortSignal): Promise<CcFactoryCatalogPayload> {
+    return fetchJson<CcFactoryCatalogPayload>('/api/factory/cockpit/cc-factory/catalog', { signal });
+  },
+
+  async ingestExternalCcRecipe(
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; status: number; preview?: CcIngestPreviewPayload; detail?: string }> {
+    const resp = await fetch(apiUrl('/api/factory/cockpit/cc-factory/ingest'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as CcIngestPreviewPayload & { detail?: string; error?: string };
+    if (resp.ok) {
+      return { ok: true, status: resp.status, preview: body };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      detail: body.detail || body.error || `HTTP ${resp.status}`,
+    };
   },
 };

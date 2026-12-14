@@ -2,7 +2,7 @@
 
 Covers the 6 real user cases from the user's perspective:
   UC1: Main Cockpit (:19210) loads cleanly on Tailnet with zero error banners and live waves.
-  UC2: Studio / Target resolution recognizes bluezone-sm89 and enables launches.
+  UC2: Target resolution recognizes bluezone-sm89 and managed Studio exposes its Planner.
   UC3: Intent Compiler accepts a plain-English bluezone-sm89 prompt (no .gguf/provenance errors).
   UC4: Post-Cartesian C x D x R Scheduler prunes invalid pairs in <1ms and seals wave-handoff.
   UC5: Dual-GPU Lab shared GPU UUID lock directory & live wave visibility in Cockpit snapshot.
@@ -16,6 +16,9 @@ Run live against Bluezone production daemons (100.95.174.50:19210):
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
+import hashlib
 import json
 import os
 import time
@@ -25,7 +28,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from jiuwenswarm.factory import intent_compiler, variant_matrix
+from jiuwenswarm.factory import (
+    agent_runtime, ai_planner, gui_wave_executor, intent_compiler, lab_build, variant_matrix,
+)
 from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, resolve_target_spec
 
 LIVE = os.environ.get("BLUEZONE_LIVE", "").strip().lower() in {"1", "true", "yes"}
@@ -75,8 +80,8 @@ def test_uc1_cockpit_landing_has_no_connection_errors():
 # ---------------------------------------------------------------------------
 # UC2: bluezone-sm89 target resolution & Studio launch readiness
 # ---------------------------------------------------------------------------
-def test_uc2_studio_reports_launch_enabled_and_bluezone_target():
-    """bluezone-sm89 target spec resolves cleanly; live Studio reports launch_enabled=true."""
+def test_uc2_managed_studio_exposes_planner_and_bluezone_target():
+    """The target resolves and managed Studio exposes its campaign admission surface."""
     ontology = intent_compiler.ontology_root()
     spec_path = resolve_target_spec(BLUEZONE, ontology)
     assert spec_path.is_file(), f"Missing target spec: {spec_path}"
@@ -104,26 +109,151 @@ def test_uc2_studio_reports_launch_enabled_and_bluezone_target():
     resp = conn.getresponse()
     body = json.loads(resp.read().decode("utf-8"))
     assert resp.status == 200
-    assert body.get("launch_enabled") is True, (
-        f"Studio /api/factory/runs still reports launch_enabled={body.get('launch_enabled')} (tracked in FIX issue)"
-    )
+    assert body["launch_enabled"] is False
+    assert body["launch_templates"] == []
+    conn.request("GET", "/api/factory/planner/runs")
+    resp = conn.getresponse()
+    assert resp.status == 200
+    assert isinstance(json.load(resp)["runs"], list)
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
-# UC3: Intent Compiler bluezone-sm89 spec hygiene (no forbidden .gguf strings)
+# UC3: Compile and freeze stock and follow-up Bluezone intents
 # ---------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=False,
-    reason="Open FIX #275: bluezone-sm89.target.yaml still contains raw .gguf filename",
-)
-def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt():
-    """Target spec & given ontology must not inject forbidden raw .gguf filenames into contract values."""
-    ontology = intent_compiler.ontology_root()
-    spec_path = resolve_target_spec(BLUEZONE, ontology)
+def test_uc3_bluezone_target_spec_uses_logical_checkpoint(monkeypatch):
+    monkeypatch.delenv("FACTORY_TARGET_SPEC_ROOT", raising=False)
+    monkeypatch.delenv("FACTORY_ONTOLOGY_DIR", raising=False)
+    spec_path = resolve_target_spec(BLUEZONE, intent_compiler.ontology_root())
     raw = spec_path.read_text(encoding="utf-8")
-    assert ".gguf" not in raw.lower(), (
-        "bluezone-sm89.target.yaml contains raw '.gguf' filename which trips Intent Compiler [FORBIDDEN] check (#275)"
-    )
+    assert ".gguf" not in raw.lower()
+    target = yaml.safe_load(raw)
+    assert target["delivery"]["model_checkpoint"]["value"] == target["given"]["model"]
+
+
+@pytest.mark.parametrize(("iteration", "prompt"), [
+    (1, "Speed up text generation on Bluezone from the current champion without changing its answers."),
+    (2, "Build on the previous winner and improve decode throughput while preserving exact token parity."),
+    (3, "Make generation faster from the last winner. Keep granite-4.0-h-tiny-Q2_K.gguf and f16 KV."),
+], ids=["stock", "winner", "later-winner-with-checkpoint-name"])
+def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
+    iteration, prompt, tmp_path, monkeypatch,
+):
+    monkeypatch.delenv("FACTORY_TARGET_SPEC_ROOT", raising=False)
+    monkeypatch.delenv("FACTORY_ONTOLOGY_DIR", raising=False)
+    monkeypatch.setenv("FACTORY_SOURCE_MIRROR_DIR", str(tmp_path / "stock-source"))
+    stock_revision = "1" * 40
+    monkeypatch.setenv("FACTORY_BLUEZONE_ENGINE_REVISION", stock_revision)
+    profile = tmp_path / "op-profile.json"
+    profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [1536, 1, 1, 1], "gpu_us_per_token": 12.0}]}))
+    monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gui_wave_executor, "_inputs", lambda _: {"profile": profile})
+    monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: ["gpu-0", "gpu-1"])
+    monkeypatch.setattr(gui_wave_executor, "check_isolation", lambda: None)
+    monkeypatch.setattr(gui_wave_executor, "gpu_locks", lambda _: nullcontext())
+
+    campaign_id = "crun-0123456789ab"
+    parent = None
+    expected_parent = None
+    revision = stock_revision
+    if iteration > 1:
+        prior = gui_wave_executor.wave_id(campaign_id, iteration - 1)
+        revision, tree = "2" * 40, "3" * 40
+        mirror = tmp_path / prior / "winner-source"
+        mirror.mkdir(parents=True)
+        monkeypatch.setattr(lab_build, "_git", lambda repo, *args: {
+            (mirror, "rev-parse", "HEAD"): revision,
+            (mirror, "rev-parse", "HEAD^{tree}"): tree,
+        }[(repo, *args)])
+        winner = {"id": f"{prior}-1", "commit": revision, "head_tree": tree}
+        gui_wave_executor.write_json(mirror.parent / "wave-result.json", {
+            "status": "completed", "wave_id": prior, "winner": winner,
+        })
+        parent = gui_wave_executor.WaveExecutor(tmp_path)._parent(
+            {"iterations": [{"wave_id": prior, "best_candidate_id": winner["id"]}]},
+            {"iteration": iteration, "resolved_parent_winner": winner["id"]},
+        )
+        expected_parent = {"commit": revision, "tree": tree, "run_id": prior}
+
+    wave = tmp_path / gui_wave_executor.wave_id(campaign_id, iteration)
+    wave.mkdir()
+    decision_fixture = Path(__file__).with_name("fixtures") / "bluezone-source-only.decision.yaml"
+
+    async def invoke(model_prompt, system):
+        # Use a deterministic semantic reply while exercising real grounding and verification.
+        (run_dir,) = wave.glob("intent-*")
+        meta = json.loads((run_dir / "meta.json").read_text())
+        assert prompt in model_prompt
+        assert "Use a parent comparison arm only when the grounding packet pins parent provenance" in system
+        source_basis = (
+            "Base candidate source changes on the certified winner"
+            if parent else "Start from the pinned stock engine."
+        )
+        assert source_basis in model_prompt
+        decision = yaml.safe_load(decision_fixture.read_text())
+        decision["request_id"] = meta["request_id"]
+        if parent:
+            arms = decision["arms"]["list"]
+            arms.insert(1, {"id": "winner", "role": "parent", "from": "stock",
+                            "settings": "Replay the certified winner with Q2_K and f16 caches."})
+            arms[-1]["from"] = "winner"
+            aim = next(row for row in decision["obligations"] if row["id"] == "O5")
+            aim["bound"]["against"] = "winner"
+            aim["arms"] = ["winner", "candidate"]
+            for row in decision["obligations"]:
+                if row.get("arms") == ["stock", "candidate"]:
+                    row["arms"] = ["stock", "winner", "candidate"]
+        return {"text": yaml.safe_dump(decision)}
+
+    monkeypatch.setattr(intent_compiler, "default_model_invoke", lambda: invoke)
+
+    class ReachedPlanner(Exception):
+        pass
+
+    async def receive_contract(contract, _directory, *, raw_contract_yaml, intent_run_id, **_kwargs):
+        status = json.loads((wave / intent_run_id / "status.json").read_text())
+        admission = ai_planner.admit_contract(
+            contract, raw_contract_yaml=raw_contract_yaml, expected_contract_digest=status["contract_sha256"],
+        )
+        assert admission["admitted"], admission
+        raise ReachedPlanner
+
+    monkeypatch.setattr(ai_planner, "synthesize", receive_contract)
+    with pytest.raises(ReachedPlanner):
+        asyncio.run(gui_wave_executor.execute_wave({
+            "target_profile": BLUEZONE, "campaign_id": campaign_id, "parent": parent,
+            "prompt": prompt, "dimension_shape": {"C": 1, "D": 1, "R": 1}, "deliveries_per_run": 1,
+        }, wave))
+
+    (run_dir,) = wave.glob("intent-*")
+    status = json.loads((run_dir / "status.json").read_text())
+    assert status["state"] == "succeeded"
+    assert status["outcome"] == "accepted"
+    assert status["round"] == 1
+    assert status["findings"] == 0
+    summary = (run_dir / "check.txt").read_text()
+    assert "0 findings" in summary
+    assert "[FORBIDDEN]" not in summary
+    assert "[PROVENANCE]" not in summary
+
+    contract_bytes = (run_dir / "contract.yaml").read_bytes()
+    assert hashlib.sha256(contract_bytes).hexdigest() == status["contract_sha256"]
+    contract = yaml.safe_load(contract_bytes)
+    assert contract["schema"] == "intent.contract/2"
+    assert contract["contract"]["state"] == "accepted"
+    assert contract["contract"]["disposition"] == "resolved"
+    assert contract["subject"]["engine"]["revision"] == revision
+    checkpoint = contract["subject"]["model"]["checkpoint"]["value"]
+    assert checkpoint == "model/granite-4.0-h-tiny-q2-k"
+    quality_baseline = contract["measurement"]["observed"]["c-quality"]["definition"]["baseline"]
+    assert checkpoint in quality_baseline
+    assert ".gguf" not in quality_baseline.lower()
+    assert contract.get("provenance", {}).get("parent") == expected_parent
+    ground = yaml.safe_load((run_dir / "ground.yaml").read_text())
+    assert ground.get("grounding", {}).get("provenance", {}).get("parent") == expected_parent
+    arms = {arm["id"]: arm for arm in contract["measurement"]["arms"]}
+    assert arms["candidate"]["from"] == ("winner" if parent else "stock")
+    assert "stock" in arms
 
 
 # ---------------------------------------------------------------------------
