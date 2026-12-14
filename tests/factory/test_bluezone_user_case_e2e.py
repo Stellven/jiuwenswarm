@@ -24,12 +24,14 @@ import os
 import time
 import urllib.request
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
 from jiuwenswarm.factory import (
-    agent_runtime, ai_planner, gui_wave_executor, intent_compiler, lab_build, variant_matrix,
+    agent_runtime, ai_planner, controller, gui_wave_executor, intent_compiler, lab_build,
+    plan_catalog, plan_ir, requirements, scheduler_handoff, tla_check, variant_matrix,
 )
 from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, resolve_target_spec
 
@@ -254,6 +256,67 @@ def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
     arms = {arm["id"]: arm for arm in contract["measurement"]["arms"]}
     assert arms["candidate"]["from"] == ("winner" if parent else "stock")
     assert "stock" in arms
+
+
+@pytest.mark.parametrize(("count", "max_steps", "max_parallel", "expected"), [
+    (128, 16, 4, [4] * 32),
+    (11, 8, 4, [3, 3, 3, 2]),
+    (5, 16, 2, [2, 2, 1]),
+    (1, 4, 1, [1]),
+], ids=["climb-proof-budget", "graph-budget", "lower-concurrency", "single-lane"])
+def test_uc3_wave_compiles_batches_within_planning_limits(
+    count, max_steps, max_parallel, expected, tmp_path, monkeypatch,
+):
+    monkeypatch.delenv("FACTORY_TARGET_SPEC_ROOT", raising=False)
+    monkeypatch.delenv("FACTORY_ONTOLOGY_DIR", raising=False)
+    profile = tmp_path / "op-profile.json"
+    profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [1536, 1], "gpu_us_per_token": 12.0}]}))
+    monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
+    monkeypatch.setattr(gui_wave_executor, "_inputs", lambda _: {"profile": profile, "cuda": tmp_path})
+    monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: ["gpu-0", "gpu-1"])
+    monkeypatch.setattr(gui_wave_executor, "check_isolation", lambda: None)
+    monkeypatch.setattr(gui_wave_executor, "gpu_locks", lambda _: nullcontext())
+    monkeypatch.setattr(gui_wave_executor, "_source_revision", lambda *_: None)
+    monkeypatch.setattr(plan_ir, "MAX_STEPS", max_steps)
+    monkeypatch.setattr(tla_check, "MAX_PARALLEL", max_parallel)
+
+    requested = []
+
+    async def compile_batch(grounding, directory, *, delivery_mode, delivery_count, **_kwargs):
+        assert delivery_mode == "source_only"
+        requested.append((grounding["task_id"], delivery_count))
+        directory.mkdir()
+        (directory / "contract.yaml").write_text("fixture: scheduled\n")
+        return {"state": "succeeded"}
+
+    monkeypatch.setattr(intent_compiler, "compile_intent", compile_batch)
+    monkeypatch.setattr(requirements, "load", lambda _: {"subject": {"machine": {"name": BLUEZONE}}})
+    planner = AsyncMock(return_value={"state": "succeeded"})
+    monkeypatch.setattr(ai_planner, "synthesize", planner)
+    handoff = Mock(return_value={"task_id": "fixture", "run_id": "fixture-run"})
+    monkeypatch.setattr(scheduler_handoff, "ingest_graph_for_scheduler", handoff)
+    factory = Mock(run=AsyncMock())
+    factory.store.get_task.return_value = {"allowed_effects": []}
+    monkeypatch.setattr(controller, "Controller", lambda *_a, **_kw: factory)
+    monkeypatch.setattr(gui_wave_executor, "_delivery_sources", lambda *_: [])
+
+    campaign_id = "crun-0123456789ab"
+    wave = tmp_path / gui_wave_executor.wave_id(campaign_id, 1)
+    wave.mkdir()
+    # The fixture Scheduler returns no candidates, so the lab never starts.
+    with pytest.raises(RuntimeError, match="No admitted candidate built successfully"):
+        asyncio.run(gui_wave_executor.execute_wave({
+            "target_profile": BLUEZONE, "campaign_id": campaign_id,
+            "prompt": "Improve decode throughput", "dimension_shape": {"C": 1, "D": 1, "R": 1},
+            "deliveries_per_run": count,
+        }, wave))
+
+    assert requested == [(f"{wave.name}-batch{i}", size) for i, size in enumerate(expected, 1)]
+    assert factory.run.await_count == handoff.call_count == len(expected)
+    roots = {Path(call.kwargs["cc_root"]).resolve() for call in planner.await_args_list}
+    assert roots == {plan_catalog.CCS.resolve()}
+    catalog = plan_catalog.load(plan_catalog.CCS)
+    assert set(gui_wave_executor.CAPSULES) <= catalog["capsules"].keys()
 
 
 # ---------------------------------------------------------------------------

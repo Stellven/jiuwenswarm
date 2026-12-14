@@ -371,7 +371,7 @@ def _retain_winner_source(directory, contender):
 
 
 async def execute_wave(spec, directory):
-    from . import ai_planner, intent_compiler, lab_build, plan_catalog, requirements, scheduler_handoff
+    from . import ai_planner, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, tla_check
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
@@ -395,8 +395,13 @@ async def execute_wave(spec, directory):
     revision = _source_revision(spec, directory)
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
-    # Each verified Planner graph can currently carry at most 16 deliveries.
-    batches = [min(16, count - offset) for offset in range(0, count, 16)]
+    # Allow two shared steps for inspection and preflight, then two per lane
+    # for integration and source custody. Bound retry interleavings by the
+    # concurrency used in the Scheduler's execution proof.
+    batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
+    if batch_size < 1:
+        raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
+    batches = [min(batch_size, count - offset) for offset in range(0, count, batch_size)]
     ontology = intent_compiler.ontology_root()
     target_spec = resolve_target_spec(BLUEZONE, ontology)
     target_document = yaml.safe_load(target_spec.read_text(encoding='utf-8'))
