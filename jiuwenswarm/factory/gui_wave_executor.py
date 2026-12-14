@@ -308,8 +308,6 @@ def _delivery_sources(ctrl, task_id):
     nodes = taskgraph.plan_get(store, task_id)['nodes']
     deliveries = []
     for node in nodes:
-        if node.get('state') == 'cancelled':
-            raise RuntimeError('Scheduler graph contains cancelled work')
         if node.get('kind') != 'deliver' or node.get('state') != 'done':
             continue
         custody = lab_manager.custody_receipt(store, task, node, node['evidence_ids'])
@@ -605,17 +603,17 @@ async def execute_wave(spec, directory):
                 ('build', row['bundle'], cache, cuda), readonly=(row['bundle'], cuda),
                 writable=(cache,), timeout=7200,
             )
+            binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
+            if not binary.is_relative_to(cache) or not binary.is_file():
+                raise ValueError('Isolated build returned an invalid executable path')
+            if lab_build.sha256_file(binary) != build['executable_sha256']:
+                raise ValueError('Isolated build executable differs from its receipt')
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
             write_json(builds / f"{row['id']}.json", failure)
             failures.append(failure)
             continue
-        binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
-        if not binary.is_relative_to(cache) or not binary.is_file():
-            raise ValueError('Isolated build returned an invalid executable path')
-        if lab_build.sha256_file(binary) != build['executable_sha256']:
-            raise ValueError('Isolated build executable differs from its receipt')
         write_json(builds / f"{row['id']}.json", build)
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
         row['executable_sha256'] = candidate['executable_sha256']

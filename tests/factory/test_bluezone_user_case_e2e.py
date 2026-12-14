@@ -408,7 +408,8 @@ def managed_batch_wave(tmp_path, monkeypatch):
             store = Mock(home=home)
             store.get_task.return_value = task
             nodes, packages, artifacts = [], {}, {}
-            delivered = {"partial": 1, "partial_empty": 0, "over_budget": size + 1}.get(outcome, size)
+            delivered = {"partial": 1, "partial_empty": 0, "retired_lanes": size - 2,
+                         "over_budget": size + 1}.get(outcome, size)
             for lane in range(delivered):
                 node_id = f"deliver-{lane}"
                 code.write_text(f"int candidate(void) {{ return {len(requested) * 100 + lane}; }}\n")
@@ -421,8 +422,10 @@ def managed_batch_wave(tmp_path, monkeypatch):
                                      "subjects": {"source": {"kind": "source", "identity": dict(identity, artifact_id=node_id)}}}
                 nodes.append({"kind": "deliver", "state": "done", "node_id": node_id,
                               "evidence_ids": [node_id]})
-            nodes.extend({"kind": "deliver", "state": "ready", "node_id": f"deliver-{lane}"}
-                         for lane in range(delivered, size))
+            remaining_states = ("cancelled", "superseded") if outcome == "retired_lanes" else (
+                "ready",) * (size - delivered)
+            nodes.extend({"kind": "deliver", "state": state, "node_id": f"deliver-{lane}"}
+                         for lane, state in enumerate(remaining_states, delivered))
             store.read.side_effect = lambda _task, ident: {"values": {"package_id": ident}}
             store.artifact_bytes.side_effect = lambda _task, ident: json.dumps(packages[ident.split(":")[1]]).encode()
             store.read_artifact.side_effect = lambda _task, ident: artifacts[ident]
@@ -435,7 +438,8 @@ def managed_batch_wave(tmp_path, monkeypatch):
                 nodes[0]["evidence_ids"] = []
             homes[home] = Mock(store=store, run=AsyncMock(return_value={
                 "outcome": (
-                    "delivered" if outcome.startswith("bad_") or outcome in {"missing_custody", "over_budget"}
+                    "delivered" if outcome.startswith("bad_")
+                    or outcome in {"missing_custody", "over_budget", "retired_lanes"}
                     else "partial" if outcome in {"partial_active", "partial_empty"} else outcome
                 ),
                 "active_jobs": [{"state": "running"}] if outcome == "partial_active" else [],
@@ -483,8 +487,9 @@ def managed_batch_wave(tmp_path, monkeypatch):
     (7, {2: "timeout"}, [4, 3, 1, 2], 7, [(2, "planner", "tlc_timeout")]),
     (6, {2: "partial"}, [4, 2], 5, [(2, "scheduler", "partial")]),
     (6, {2: "partial_empty"}, [4, 2], 4, [(2, "scheduler", "partial")]),
+    (3, {1: "retired_lanes"}, [3], 1, []),
 ], ids=["normal", "late-planner-failure", "model-error", "no-candidates", "bounded-typed-timeout", "odd-typed-timeout",
-        "scheduler-partial", "scheduler-partial-empty"])
+        "scheduler-partial", "scheduler-partial-empty", "retired-lanes"])
 def test_managed_batch_recovery(managed_batch_wave, count, outcomes, sizes, survivors, failures):
     run, wave, requested, builds, measurements, gpus = managed_batch_wave
     if not survivors:
@@ -551,6 +556,44 @@ def test_managed_batch_recovery_fails_closed(managed_batch_wave, outcome, error,
     assert [size for _, size in requested] == [4, 1]
     assert builds == measurements == []
     assert not (wave / "wave-handoff.json").exists()
+
+
+@pytest.mark.parametrize(("defect", "error"), [
+    ("malformed-receipt", "executable_sha256"),
+    ("escaped-path", "invalid executable path"),
+    ("wrong-digest", "executable differs from its receipt"),
+])
+def test_managed_batch_recovery_isolates_invalid_build(managed_batch_wave, monkeypatch, defect, error):
+    run, wave, _, builds, measurements, gpus = managed_batch_wave
+    build = gui_wave_executor.lab_python
+    failed_id, good_id = f"{wave.name}-1", f"{wave.name}-2"
+
+    def build_with_invalid_first_receipt(module, arguments, **kwargs):
+        receipt = build(module, arguments, **kwargs)
+        cache = arguments[2]
+        if cache.name == f".{failed_id}":
+            if defect == "malformed-receipt":
+                del receipt["executable_sha256"]
+            elif defect == "escaped-path":
+                (cache / "llama-server").rename(cache.parent / "llama-server")
+                receipt["app"] = str(cache.parent)
+            else:
+                receipt["executable_sha256"] = "0" * 64
+        return receipt
+
+    monkeypatch.setattr(gui_wave_executor, "lab_python", build_with_invalid_first_receipt)
+    result = run(2, {})
+    assert len(builds) == 2
+    assert result["status"] == "completed"
+    assert result["winner"]["id"] == good_id
+    assert Counter((gpu, tier) for stock, gpu, tier in measurements if not stock) == {
+        (gpu, tier): 1 for gpu in gpus for tier in (1, 2)
+    }
+    failure = gui_wave_executor.read_object(wave / "builds" / f"{failed_id}.json")
+    assert failure["status"] == "build_failed"
+    assert error in failure["error"]
+    board = gui_wave_executor.read_object(wave / f"{wave.name}-leaderboard.json")
+    assert [row for row in board["results"] if row.get("status") == "build_failed"] == [failure]
 
 
 # ---------------------------------------------------------------------------
