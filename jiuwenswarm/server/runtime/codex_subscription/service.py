@@ -333,7 +333,8 @@ class SubscriptionService:
 
     async def invoke_governed(self, prompt: str, *, model=None, timeout_s: float = 120,
                               system: str | None = None, _trace=None, local_conversation=False,
-                              reasoning_effort: str | None = None, expected_account_fingerprint=None):
+                              reasoning_effort: str | None = None, expected_account_fingerprint=None,
+                              deny_native_tools=False):
         """One fresh, tool-free research turn through the existing owner.
 
         Governed calls use a private provider alias: current Codex reserves
@@ -359,6 +360,8 @@ class SubscriptionService:
             "model_providers.ai4r_governed.request_max_retries": 0,
             "model_providers.ai4r_governed.stream_max_retries": 0,
         }
+        if deny_native_tools:
+            thread_config.update(governed_tool_config())
         if requested_effort is not None:
             thread_config["model_reasoning_effort"] = requested_effort
         key = ("governed", uuid.uuid4().hex)

@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Callable
 
 
+# Codex app-server turn/start counts Unicode scalar values across text items.
+# codex-rs/protocol/src/user_input.rs (including rust-v0.175.0).
+MAX_USER_INPUT_TEXT_CHARS = 1 << 20
+
+
 class CodexError(RuntimeError):
     """Only stable, credential-free error codes cross the product boundary."""
 
@@ -256,12 +261,17 @@ class AppServerTransport:
                             error = CodexError("RUNTIME_ERROR")
                             problem = message.get('error') or {}
                             detail = str(problem.get('message', '')).lower()
+                            error.invalid_parameters = problem.get('code') == -32602
+                            data = problem.get('data')
+                            input_too_large = (error.invalid_parameters and isinstance(data, dict)
+                                               and data.get('input_error_code') == 'input_too_large')
                             # Only a finite classification leaves this private transport.
-                            error.diagnostic_class = ('ephemeral_requires_experimental' if 'ephemeral' in detail or 'experimental' in detail
+                            error.diagnostic_class = ('input_too_large' if input_too_large
+                                else 'ephemeral_requires_experimental' if 'ephemeral' in detail or 'experimental' in detail
                                 else 'configuration_rejected' if 'config' in detail
                                 else 'sandbox_rejected' if 'sandbox' in detail or 'permission' in detail
                                 else 'model_unavailable' if 'model' in detail and any(x in detail for x in ('support', 'available', 'unknown', 'found'))
-                                else 'invalid_protocol_parameters' if problem.get('code') == -32602
+                                else 'invalid_protocol_parameters' if error.invalid_parameters
                                 else 'authentication' if any(x in detail for x in ('unauthoriz', 'authenticat', 'sign in'))
                                 else 'provider_rpc_error')
                             future.set_exception(error)
