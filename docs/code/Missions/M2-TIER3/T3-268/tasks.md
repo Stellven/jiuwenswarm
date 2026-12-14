@@ -2,7 +2,10 @@
 
 - [x] V0 Probe matching native and isolated Nsight Systems runs under the same GPU lease policy.
 - [x] V1 AC2 collector tests and real trace verification. Linux 31 passed including IFBench windows. Real capture on the same model identified 1,359 kernel instances per estimated step and 15 ranked symbols.
-- [ ] V2 AC1–3 plan, Agent, Manager and analyzer checks.
+- [x] V2 AC1–3 plan, Agent, Manager and analyzer checks. 92 existing tests and 3 new tests passed on Linux.
+  The isolated Agent adapter on Bluezone recorded 284.7608 tokens/s, then 32 diagnostic steps with
+  15 kernels. The test used a real binary, model, GPU, mailbox and adapter with fixture admission
+  and a simulated cached release. No production request was sent.
 - [ ] V3 AC3 wave feedback and frontend/RSI checks.
 - [ ] V4 AC4 counters, degradation and regressions.
 

@@ -353,6 +353,13 @@ def build_observed_report(package, request_id, lab, admission, files):
 
 def validate_observed_report(report, package, read_file):
     """Re-check observed values and verdicts on both ends, using locally verified bytes."""
+    if 'factory.kernel-profile' in package['lab_task'].get('extensions', {}):
+        from .kernel_delivery import validate_attachment
+        try:
+            validate_attachment(package, report, read_file)
+        except (ValueError, KeyError, TypeError, OSError, RecursionError) as exc:
+            return [f'files/kernel-profile.json: {exc}']
+        return []
     required = observed_checks(package)
     if not required:
         return []

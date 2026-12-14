@@ -37,6 +37,12 @@ def file_digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def workload_digest(payload):
+    if 'prompt' in payload:
+        payload = dict(payload, prompt=hashlib.sha256(payload['prompt'].encode()).hexdigest())
+    return digest(payload)
+
+
 def policy(options):
     """One canonical representation, absent by default. Never accept command lines."""
     if not isinstance(options, dict) or options.keys() - {'profile_tier', 'kernel_profile', 'finalists', 'strict'}:
@@ -259,7 +265,7 @@ def collect(context, tier, command, env, endpoint, payload, expected=None, *, wo
     """Caller holds the physical device lease. Never use timing from this pass for scoring."""
     validate_context(context)
     if (tier not in ('tier3a', 'tier3b', 'auto') or env.get('CUDA_VISIBLE_DEVICES') != context['gpu_uuid']
-            or file_digest(command[0]) != context['executable_sha256'] or digest(payload) != context['workload_sha256']
+            or file_digest(command[0]) != context['executable_sha256'] or workload_digest(payload) != context['workload_sha256']
             or not re.fullmatch(r'http://127\.0\.0\.[12]:[0-9]{1,5}', endpoint)):
         raise ValueError('unbound diagnostic launch')
     count = payload.get('n_predict')

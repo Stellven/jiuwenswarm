@@ -894,6 +894,7 @@ def export_sealed_wave_bundle(
     combos: Sequence[VariantCombo],
     model_packs: Mapping[str, Mapping],
     compiled_receipts: Mapping[str, Mapping] | None = None,
+    profiling: Mapping | None = None,
 ) -> dict:
     """Seal wave deliveries and a paired decode plan using the shared request ID `decode`.
 
@@ -965,6 +966,12 @@ def export_sealed_wave_bundle(
             "measure": ["decode_tokens_per_second"],
         } for combo_id in candidates],
     }
+    if profiling is not None:
+        from .kernel_profile import policy
+        if options := policy(dict(profiling)):
+            if target_profile != "bluezone-sm89":
+                raise ValueError("Kernel profiling requires bluezone-sm89")
+            plan["profiling"] = options
     plan_bytes = (canonical(plan) + "\n").encode("utf-8")
     payload = {
         "schema": "factory.wave-handoff/1",

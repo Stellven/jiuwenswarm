@@ -51,6 +51,15 @@ def _profile_decode(inp: dict) -> dict:
 
     tok_ms = 1000.0 / tok_s
     achieved_bw = tok_s * active_gb
+    diagnostic = None
+    if "kernel_profile" in inp:
+        from jiuwenswarm.factory import kernel_profile as kp
+        if not inp.get("profile_context") or inp["profile_context"].get("target_profile") != target:
+            raise ValueError("kernel_profile requires matching profile_context")
+        diagnostic = kp.summary(kp.validate(inp["kernel_profile"], inp["profile_context"]))
+        if diagnostic["counters"] == "completed":
+            achieved_bw = diagnostic["achieved_bw_gb_s"]
+            ai_ratio = diagnostic["measured_ai_ratio"]
     bw_util = achieved_bw / peak_bw
     ideal_bw_ms = (active_gb / peak_bw) * 1000.0
     launch_overhead_ms = max(0.0, tok_ms - ideal_bw_ms)
@@ -86,6 +95,17 @@ def _profile_decode(inp: dict) -> dict:
         "arithmetic_intensity_ratio": round(ai_ratio, 3),
         "bottleneck_class": bclass,
     }
+    if diagnostic:
+        calibrated = diagnostic["counters"] == "completed"
+        profile.update(
+            context=diagnostic["context"], calibration="measured" if calibrated else "modeled",
+            top_5_bottleneck_kernels=diagnostic["top_kernels"],
+            modeled_launch_overhead_ms=profile["launch_overhead_ms"],
+            launch_overhead_ms=diagnostic["launch_overhead_ms"],
+            launch_source="nsys_exposed_api" if diagnostic["launch_overhead_ms"] is not None else "unknown",
+            launches_per_tok=diagnostic["launches_per_tok"], cuda_graph=diagnostic["cuda_graph"],
+            counters=diagnostic["counters"],
+        )
     return {"profile": profile, "recommended_ccs": recs}
 
 

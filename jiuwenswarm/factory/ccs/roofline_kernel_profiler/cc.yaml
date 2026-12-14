@@ -1,6 +1,6 @@
 cc: '2'
 id: profiler.roofline_kernel_profiler
-version: 1.0.0
+version: 1.1.0
 materials:
   skill:
     path: SKILL.md
@@ -27,6 +27,12 @@ capabilities:
         kind: json
       active_bytes_gb:
         kind: json
+      kernel_profile:
+        kind: json
+        optional: true
+      profile_context:
+        kind: json
+        optional: true
       arithmetic_intensity_ratio:
         kind: json
         optional: true
