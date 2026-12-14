@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bluezone decode diagnostic",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "requested_tier",
+    "status",
+    "context",
+    "tier3a",
+    "tier3b"
+  ],
+  "properties": {
+    "schema": {
+      "const": "factory.kernel-profile/1"
+    },
+    "requested_tier": {
+      "enum": [
+        "auto",
+        "tier3a",
+        "tier3b"
+      ]
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "partial",
+        "failed",
+        "unavailable"
+      ]
+    },
+    "context": {
+      "type": "object",
+      "required": [
+        "target_profile",
+        "candidate_id",
+        "gpu_uuid",
+        "executable_sha256",
+        "model_sha256",
+        "launch_sha256",
+        "workload_sha256",
+        "parent_sha256"
+      ],
+      "properties": {
+        "target_profile": {
+          "const": "bluezone-sm89"
+        },
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gpu_uuid": {
+          "type": "string",
+          "pattern": "^GPU-[0-9a-f-]{36}$"
+        }
+      },
+      "patternProperties": {
+        "_sha256$": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "tier3a": {
+      "type": "object",
+      "required": [
+        "status",
+        "top_kernels"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "completed",
+            "partial",
+            "failed",
+            "unavailable"
+          ]
+        },
+        "top_kernels": {
+          "type": "array",
+          "maxItems": 15,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "calls_per_tok",
+              "total_us",
+              "us_per_tok",
+              "pct_of_decode"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            },
+            "additionalProperties": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "completed"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "decode_steps",
+          "source",
+          "granularity",
+          "decode_wall_ms_per_tok"
+        ],
+        "properties": {
+          "source": {
+            "const": "nsys"
+          },
+          "granularity": {
+            "const": "kernel"
+          },
+          "decode_steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256
+          },
+          "top_kernels": {
+            "minItems": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "top_kernels": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    "tier3b": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "not_requested",
+            "unavailable",
+            "partial",
+            "failed",
+            "completed"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "completed"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "arithmetic_intensity_ratio",
+          "achieved_bw_gb_s",
+          "dram_bytes_read_per_tok",
+          "dram_bytes_write_per_tok",
+          "flops_per_tok"
+        ]
+      }
+    }
+  }
+}
