@@ -1,5 +1,25 @@
 # Operator entrypoint work
 
+## Governed signed-node recovery
+
+AC-002 / V01 on the correction to `7e7800c96fa65a2a081bba7519d469a88404b9d9`.
+The public `python -m jiuwenswarm.factory.operator_entrypoint launch bluezone-worker -- --home <fixture> run recover --grant process.exec`
+regression failed on that base. It exited 69 with both signed nodes open.
+The corrected launch closes both exact signed candidates and records a paused
+outcome with zero turns before reporting missing roles for the unfinished lane
+with exit 69. The same fixture covers explicit resume, operator pause,
+pause-only resume, a missing grant, held and reopened work, and terminal
+decisions. Its child processes use a private home without role configuration
+and deny provider connections and worker subprocesses.
+
+Offline verification used Python 3.12.16 and `python -m pytest`. The 18
+focused cases covered the public launch, native recovery, stale or superseded
+verdicts, rollback, dispatch and verifier pins, and command guards. The
+operator and ask modules passed 39 cases. The broader scheduler fixture
+`test_controller_turns_repair_and_rerun[repair-in-place-serial]` failed with
+`KeyError: 'deliver'` on both the exact base and the correction. Live smoke
+and release acceptance are outside this verification.
+
 ## Review remediation
 
 - [x] T004 Reproduce the review findings on the implementing checkout and add failing regressions (B01, B02).

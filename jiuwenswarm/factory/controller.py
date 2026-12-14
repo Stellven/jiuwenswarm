@@ -200,6 +200,11 @@ def _call_runner(runner, *args, **extra):
     return runner(*args, **extra)
 ENGINE_CONTRACTS = {'qwen36-bare-greedy-v1', 'qwen36-quick-v1'}
 
+
+class WorkerPreflightFailed(ValueError):
+    """The governed worker is missing configuration for new model work."""
+
+
 class Controller:
     def __init__(self, home=None, *, store=None, jobs=None, grants=(), facade=None,
                  sleep=asyncio.sleep, clock=time.time, scheduler=None, manager=None):
@@ -666,10 +671,13 @@ class Controller:
         return bool(all(custody_receipt(self.store, task, node, node['evidence_ids']) for node in deliveries)
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
-    async def run(self, task_id):
+    async def run(self, task_id, *, resume_reason=None, worker_preflight=None):
         with self._lock():
             task = self.store.get_task(task_id)
             state = self._load(task_id)
+            missing = [] if self.grants else sorted(set(task.get('allowed_effects', [])))
+            if resume_reason is not None and not missing:
+                self.lift_pause(task_id, resume_reason)
             if 'pending_turn_rev' in state:
                 state['missing_decision'] = task['current_decision_rev'] == state['pending_turn_rev']
             # An operator fix (e.g. baseline-import) reopens an inconclusive task; accept/reject stay final.
@@ -682,8 +690,7 @@ class Controller:
                 reopen = resumable_retained_work(self, task, state)
             if state['outcome'] in TERMINAL and not reopen:
                 return self.status(task_id)
-            missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
-            if missing and not self.grants:
+            if missing:
                 # No grants at all: every native capsule call would be denied. Fail before a model turn.
                 # (A deliberate subset of grants is the operator's choice and stays allowed.)
                 raise ValueError('Task allows effects with no operator grant: ' + ', '.join(missing)
@@ -704,14 +711,26 @@ class Controller:
             from . import scheduler as _sched
             from .scheduler_actions import complete_verified_node
             _sched.reconcile_turns(self.store, task_id)
-            while (not self._paused(task_id, state)
-                   and (state.get('operator_notes') or pending(self.home, task_id, state)
-                        or not self._terminal_ready(task_id))):
+            while not self._paused(task_id, state):
+                if not (state.get('operator_notes') or pending(self.home, task_id, state)) and self._terminal_ready(task_id):
+                    if worker_preflight is not None:
+                        decision = self.status(task_id)['latest_decision']
+                        outcome = 'delivered' if self._custody_complete(task) else decision['action']['type']
+                        return self._finish(task_id, state, outcome)
+                    break
                 if self._halt_failed_runs(task_id, state):
                     return self._finish(task_id, state, 'paused')
                 if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
                     state['idle_turns'] = 0
                     continue
+                # Drain signed work under the controller lock before admitting any new governed work.
+                if worker_preflight is not None:
+                    try:
+                        worker_preflight()
+                    except WorkerPreflightFailed as exc:
+                        state['stop_reason'] = str(exc)
+                        self._finish(task_id, state, 'paused')
+                        raise
                 work = _sched.next_work(self.store, task_id)
                 if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
                         self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
@@ -727,6 +746,9 @@ class Controller:
                         state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
                         return self._finish(task_id, state, 'paused')
                 break
+            else:
+                if worker_preflight is not None:
+                    return self._finish(task_id, state, 'paused')
             from .parallel import settings
             cap, per_node, worktrees = settings(task)
             if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop

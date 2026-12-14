@@ -32,9 +32,10 @@ jiuwenswarm-factory-operator check bluezone-worker scheduler &&
 ```
 
 Use `run` or `resume` only for a task authorized to start work, and supply
-its approved grants. The Bluezone launch rechecks model-backed controller
-commands after native parsing and before a run or resume can dispatch. A
-preflight failure exits 69. Native help, status and pause-only resume retain
+its approved grants. The Bluezone controller handles terminal runs and
+recovers current signed work under its lock before checking roles for new work.
+If role configuration blocks dispatch, the controller records a paused outcome
+and the launch exits 69. Native help, status and pause-only resume retain
 their CLI behavior. The built-in Cockpit worker checks the same roles plus
 Planner and Intent before GPU discovery. The controller issues scheduler
 turn tokens and builds scoped MCP profiles after admission.

@@ -342,7 +342,11 @@ def test_worker_launch_blocks_run_but_keeps_status_and_missing_task_exit(tmp_pat
         if expected == 69:
             assert 'checker model_missing' in result.stderr
             assert 'node-verifier model_missing' in result.stderr
-    assert not (home / 'sessions' / 'probe-task.state.json').exists()
+        elif arguments[0] == 'status':
+            retained = json.loads(result.stdout)
+            assert retained['outcome'] == 'paused'
+            assert retained['budget_used']['turns'] == 0
+    assert not list(home.glob('sessions/*.jsonl'))
 
 
 @pytest.mark.parametrize('expected, exit_code, revision_status', [

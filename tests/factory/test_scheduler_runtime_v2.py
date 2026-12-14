@@ -3,6 +3,8 @@ import asyncio
 import copy
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -666,6 +668,84 @@ def test_startup_recovers_all_verified_nodes_before_worker_preflight(tmp_path, m
         assert status['budget_used']['turns'] == 0
         assert all(graph_node(store, task_id, key)['state'] == 'done' for key in verified)
         assert graph_node(store, task_id, unfinished)['state'] != 'done'
+
+
+@pytest.mark.parametrize(('action', 'control', 'closed', 'exit_code'), [
+    ('run', None, ('inspect', 'peer'), 69),
+    ('resume', 'paused', ('inspect', 'peer'), 69),
+    ('run', 'paused', (), 0),
+    ('resume', 'no-run', (), 0),
+    ('resume', 'no-grant', (), 2),
+    ('run', 'held', ('peer',), 69),
+    ('run', 'stale', ('peer',), 69),
+    ('run', 'terminal', (), 0),
+], ids=['run', 'resume', 'paused', 'pause-only', 'missing-grant', 'held', 'stale', 'terminal'])
+def test_governed_launch_recovers_current_signed_nodes_before_model_admission(
+        tmp_path, action, control, closed, exit_code):
+    from jiuwenswarm.factory import run_pause
+
+    task_id, home = 'recover', tmp_path / 'home'
+    with Store(home) as store:
+        write_task(store, tmp_path, task_id, ['inspect', 'peer', 'unfinished'])
+        for key in ('inspect', 'peer', 'unfinished'):
+            assert scheduler.finalize(store, task_id, key, proposal(key, 'final'), 'Inspect')['admitted']
+        checks = NodeChecks(store, reviewer=ScriptedReview(fail_capsule=0, fail_node=False))
+        signatures = {}
+        for key in ('inspect', 'peer'):
+            evidence = store.append_observation(task_id, dict(values=dict(node_id=key)))
+            decisions = [decide(checks, task_id, key, selector, evidence['obs_id']) for selector in ('cc:' + CC, 'node')]
+            assert all(decision['passed'] for decision in decisions)
+            signatures[key] = {decision['obs_id'] for decision in decisions}
+        if control in {'paused', 'no-run', 'no-grant'}:
+            run_pause.pause(store, task_id, 'Inspect the verified outputs')
+        elif control == 'held':
+            operator_patch(store, task_id, 'hold', 'inspect', 'Keep this node held')
+        elif control == 'stale':
+            operator_patch(store, task_id, 'reopen', 'inspect', 'Require a fresh dispatch')
+        elif control == 'terminal':
+            store.advance_decision(task_id, 1, dict(action=dict(type='reject'), evidence_ids=sorted(signatures['inspect'])))
+        before = plan_get(store, task_id)
+        pins = {node['node_id']: node.get('final_contract') for node in before['nodes']}
+
+    # Guard both execs in the documented launch and allow only in-process recovery.
+    (tmp_path / 'sitecustomize.py').write_text(
+        'import os, sys\n'
+        'def deny_external_work(event, args):\n'
+        '    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen"}:\n'
+        '        print(f"Unexpected external work: {event}", file=sys.stderr, flush=True)\n'
+        '        os._exit(86)\n'
+        'sys.addaudithook(deny_external_work)\n')
+    command = [sys.executable, '-m', 'jiuwenswarm.factory.operator_entrypoint',
+               'launch', 'bluezone-worker', '--', '--home', str(home), action, task_id]
+    if action == 'resume':
+        command.append('Continue recovery')
+    if control == 'no-run':
+        command.append('--no-run')
+    if control != 'no-grant':
+        command += ['--grant', 'process.exec']
+    env = dict(HOME=str(tmp_path), PATH=os.defpath, PYTHONPATH=str(tmp_path), PYTHONDONTWRITEBYTECODE='1',
+               JIUWENSWARM_DATA_DIR=str(tmp_path / 'data'), JOBQ_DIR=str(tmp_path / 'jobq'))
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+
+    with Store(home) as store:
+        after = plan_get(store, task_id)
+        assert {node['node_id'] for node in after['nodes'] if node['state'] == 'done'} == set(closed), result.stderr
+        assert {node['node_id']: node.get('final_contract') for node in after['nodes']} == pins
+        assert after['rev'] == before['rev'] + len(closed)
+        for key in closed:
+            assert signatures[key].issubset(graph_node(store, task_id, key)['evidence_ids'])
+        run = Controller(store=store).status(task_id)
+        assert run['budget_used']['turns'] == 0
+        assert not list(home.glob('sessions/*.jsonl'))
+        if control in {'paused', 'no-run', 'no-grant'}:
+            assert bool(run_pause.current(store, task_id)) == (action == 'run' or control == 'no-grant')
+        if exit_code == 69:
+            assert run['outcome'] == 'paused'
+            assert 'checker model_missing' in result.stderr
+            assert 'node-verifier model_missing' in result.stderr
+        elif control == 'terminal':
+            assert run['outcome'] == 'reject'
+    assert result.returncode == exit_code, result.stderr
 
 
 def test_verified_completion_rolls_back_and_respects_busy_hold_and_pause(tmp_path, monkeypatch):

@@ -11,6 +11,7 @@ from .migration import check_legacy_config_or_exit
 
 
 def _governed_worker_preflight(*, model=None):
+    from .controller import WorkerPreflightFailed
     from .operator_preflight import (
         CONTROLLER_ROLES, LAUNCH_ENVIRONMENT, preflight_failures, worker_preflight,
     )
@@ -19,8 +20,7 @@ def _governed_worker_preflight(*, model=None):
         return
     env = dict(os.environ, FACTORY_ACTOR_MODEL=model) if model else os.environ
     if failures := preflight_failures(worker_preflight(CONTROLLER_ROLES, environ=env)):
-        print(f'Factory worker preflight failed: {failures}', file=sys.stderr)
-        raise SystemExit(69)
+        raise WorkerPreflightFailed(f'Factory worker preflight failed: {failures}')
 
 
 def format_status(value, plain=False, evidence=None):
@@ -490,7 +490,7 @@ def main(argv=None):
             print(str(exc), file=sys.stderr)
             raise SystemExit(2) from None
         return
-    from .controller import Controller, factory_home, scrub
+    from .controller import Controller, WorkerPreflightFailed, factory_home, scrub
     from .store import FactoryError
     home = args.home or factory_home()
     controller = None
@@ -570,12 +570,12 @@ def main(argv=None):
             print(json.dumps(scrub(lifted), indent=2) if lifted else f'{args.task_id} is not paused')
         elif args.command in {'run', 'resume'}:
             from .operator_preflight import LAUNCH_ENVIRONMENT
-            if os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker':
-                controller.store.get_task(args.task_id)
-                _governed_worker_preflight()
-            if args.command == 'resume':
-                controller.lift_pause(args.task_id, args.reason)
-            result = asyncio.run(getattr(controller, args.command)(args.task_id))
+            governed = os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker'
+            result = asyncio.run(controller.run(
+                args.task_id,
+                resume_reason=args.reason if args.command == 'resume' else None,
+                worker_preflight=_governed_worker_preflight if governed else None,
+            ))
             print(format_status(scrub(result), args.plain, controller._snapshot(args.task_id)))
         elif args.command == 'note':
             controller.add_note(args.task_id, args.text, node_id=args.node)
@@ -605,6 +605,9 @@ def main(argv=None):
             print(json.dumps(scrub(controller.cancel(args.task_id)), indent=2))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+    except WorkerPreflightFailed as exc:
+        print(scrub(str(exc)), file=sys.stderr)
+        raise SystemExit(69) from None
     except (FactoryError, ValueError, OSError) as exc:
         print(scrub(str(exc)), file=sys.stderr)
         raise SystemExit(2) from None
