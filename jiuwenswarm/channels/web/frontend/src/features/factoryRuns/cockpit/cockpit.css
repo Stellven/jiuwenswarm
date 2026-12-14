@@ -120,10 +120,16 @@
 
 .ck-main-nav {
   display: flex;
-  gap: 3px;
+  gap: 2px;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   min-width: 0;
+}
+
+.ck-main-nav::-webkit-scrollbar {
+  display: none;
 }
 
 .ck-overview-actions {
@@ -138,16 +144,17 @@
   background: transparent;
   color: #94a3b8;
   font-family: var(--ck-sans);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 650;
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-radius: 8px;
   cursor: pointer;
   transition: all 0.18s ease;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .ck-nav-btn:hover {

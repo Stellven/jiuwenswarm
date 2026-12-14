@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { FileText, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
+import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
@@ -62,6 +63,7 @@ const VALID_BENCH_SUBS = new Set([
 const VALID_FACTORY_SUBS = new Set(['summary', 'intent', 'planner', 'scheduler']);
 const VALID_LAB_SUBS = new Set(['split', 'manager', 'agent', 'reports']);
 const VALID_RSI_SUBS = new Set(['deck', 'observer', 'orchestrator', 'iterator']);
+const VALID_CC_FACTORY_SUBS = new Set(['catalog', 'ingest', 'receipts']);
 
 export function CockpitShell({
   initialLoop = 'overview',
@@ -96,6 +98,11 @@ export function CockpitShell({
       ? (initialSub as RsiSubTab)
       : 'deck',
   );
+  const [ccFactorySub, setCcFactorySub] = useState<CcFactorySubTab>(
+    initialLoop === 'cc_factory' && initialSub && VALID_CC_FACTORY_SUBS.has(initialSub)
+      ? (initialSub as CcFactorySubTab)
+      : 'catalog',
+  );
   const [rsiSettingsOpen, setRsiSettingsOpen] = useState<boolean>(false);
 
   const [traceQuery, setTraceQuery] = useState<string>(initialTrace);
@@ -127,6 +134,8 @@ export function CockpitShell({
         setLabSub(initialSub as LabSubTab);
       } else if (initialLoop === 'rsi' && VALID_RSI_SUBS.has(initialSub)) {
         setRsiSub(initialSub as RsiSubTab);
+      } else if (initialLoop === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(initialSub)) {
+        setCcFactorySub(initialSub as CcFactorySubTab);
       }
     }
   }, [initialLoop, initialSub]);
@@ -149,6 +158,8 @@ export function CockpitShell({
           setLabSub(nextSub as LabSubTab);
         } else if (nextTab === 'rsi' && VALID_RSI_SUBS.has(nextSub)) {
           setRsiSub(nextSub as RsiSubTab);
+        } else if (nextTab === 'cc_factory' && VALID_CC_FACTORY_SUBS.has(nextSub)) {
+          setCcFactorySub(nextSub as CcFactorySubTab);
         }
       }
       const nextHash = cockpitHref(nextTab, {
@@ -355,6 +366,11 @@ export function CockpitShell({
             ? 'Synced'
             : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
       alert: pendingApprovals > 0,
+    },
+    {
+      id: 'cc_factory',
+      label: 'CC Factory',
+      activeCls: 'active-factory',
     },
     {
       id: 'track_b',
@@ -719,6 +735,37 @@ export function CockpitShell({
           </>
         )}
 
+        {tab === 'cc_factory' && (
+          <>
+            <div className="ck-sub-tabs">
+              <span className="ck-sub-label">CC Factory:</span>
+              {(
+                [
+                  ['catalog', '1. Catalog & ROI'],
+                  ['ingest', '2. External-Repo Intake'],
+                  ['receipts', '3. Qualification Receipts'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`ck-sub-btn ${ccFactorySub === id ? 'on-l1' : ''}`}
+                  onClick={() => {
+                    setCcFactorySub(id);
+                    navigate('cc_factory', id);
+                  }}
+                  data-testid={`cc-factory-sub-${id}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="ck-sub-meta ck-mono" style={{ color: '#2563eb' }}>
+              Unified CCv2 Catalog · Per-CC ROI Scorecard · External-Repo Qualification
+            </span>
+          </>
+        )}
+
         {tab === 'track_b' && (
           <>
             <div className="ck-sub-tabs">
@@ -943,6 +990,19 @@ export function CockpitShell({
                     selectedRequestId={selectedLabRequestId ?? selectedPoint?.lab_request_id ?? null}
                     onSelectRequest={(reqId) => setSelectedLabRequestId(reqId)}
                     onOpenArtifact={handleOpenArtifact}
+                    onNavigate={navigate}
+                    onNotify={showToast}
+                  />
+                )}
+
+                {tab === 'cc_factory' && (
+                  <CcFactoryPanel
+                    subTab={ccFactorySub}
+                    onChangeSubTab={(next) => {
+                      setCcFactorySub(next);
+                      navigate('cc_factory', next);
+                    }}
+                    onOpenArtifactPayload={(payload) => setModalArtifact(payload)}
                     onNavigate={navigate}
                     onNotify={showToast}
                   />
