@@ -210,10 +210,16 @@ def _access(receipt, args):
         if code in {'route_timeout', 'route_unreachable'}:
             code = 'studio_unreachable' if studio else 'tailnet_or_cockpit_unreachable'
         hint = 'Check the configured Studio listener and local account access.' if studio else 'Check Tailnet reachability, ACLs and the Cockpit listener.'
+        if code == 'tls_trust_configuration_invalid':
+            hint = 'Check that SSL_CERT_FILE points to a readable PEM CA bundle.'
+        elif code in {'tls_certificate_verification_failed', 'tls_failed'}:
+            hint = 'Check the listener TLS certificate, URL hostname and trusted CA bundle.'
         _problem(receipt, code, hint)
         return
     status, data = response.status, response.body
     receipt['http_status'] = status
+    if studio and status == 200:
+        receipt['verification'] = 'reachability'
     if protected and (response.revision, response.revision_source, response.service) != (
         anonymous.revision, anonymous.revision_source, anonymous.service
     ):
@@ -225,8 +231,14 @@ def _access(receipt, args):
         _problem(receipt, 'service_route_unavailable', 'Check the listener and the configured Factory route.')
     elif not _observe_access_service(receipt, response, service, args.expect_revision):
         return
-    elif studio and isinstance(data.get('ready_for_live'), bool):
-        receipt['scheduler_configured'] = data['ready_for_live'] and not data.get('custom_runner_injected', False)
+    elif studio:
+        if response.service is None:
+            return
+        live_ready, custom_runner = data.get('ready_for_live'), data.get('custom_runner_injected')
+        if isinstance(live_ready, bool) and isinstance(custom_runner, bool):
+            receipt.update(verification='service_read', scheduler_configured=live_ready and not custom_runner)
+        else:
+            _problem(receipt, 'unexpected_service_response', 'The response does not match the Studio scheduler environment.')
     elif not studio and not protected and data.get('status') == 'ok' and isinstance(data.get('read_only'), bool):
         receipt['read_only'] = data['read_only']
     elif protected and isinstance(data.get('slots'), list):

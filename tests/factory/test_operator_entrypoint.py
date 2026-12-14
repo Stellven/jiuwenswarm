@@ -114,7 +114,8 @@ def test_studio_access_uses_managed_socket_and_projects_readiness(capsys, monkey
         assert url == 'http://localhost/api/factory/scheduler/environment'
         assert unix_socket == '/studio.sock'
         assert basic is None
-        return ProbeResponse(200, {'ready_for_live': True, 'custom_runner_injected': True, 'private': '/studio-home'})
+        return ProbeResponse(200, {'ready_for_live': True, 'custom_runner_injected': True, 'private': '/studio-home'},
+                             service='studio.scheduler')
 
     monkeypatch.setattr(operator, '_request', probe)
     assert operator.main(['smoke', 'studio', 'access']) == 0
@@ -368,7 +369,7 @@ def test_legacy_studio_response_only_establishes_reachability(capsys, monkeypatc
 
 def test_studio_access_verifies_service_revision_pin(capsys, monkeypatch):
     monkeypatch.setattr(operator, '_request', lambda *a, **kw: ProbeResponse(
-        200, {'ready_for_live': True}, 'a' * 40, 'build_metadata', 'studio.scheduler',
+        200, {'ready_for_live': True, 'custom_runner_injected': False}, 'a' * 40, 'build_metadata', 'studio.scheduler',
     ))
     assert operator.main(['smoke', 'studio', 'access', '--url', 'http://127.0.0.1:5175',
                           '--expect-revision', 'a' * 40]) == 0

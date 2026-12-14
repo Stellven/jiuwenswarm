@@ -76,6 +76,33 @@ permission denied on `/var/run/docker.sock`. Host service configuration,
 Tailnet connectivity, subscription access, live model and CC execution,
 the built Studio image and GPU acceptance remain outside these results.
 
+## Independent rereview findings 2 and 3
+
+| Finding | Acceptance and check | Evidence |
+| --- | --- | --- |
+| 2. TLS verification and explicit trust | AC-003, V02 | PASS for socket-free OpenSSL handshakes with a private CA, hostname mismatch and unrelated CA, plus invalid CA file and default transport settings. The four real loopback TLS cases are blocked by sandbox socket permissions. |
+| 3. Studio reachability and provenance | AC-001, AC-003, V02 | PASS with the actual history and current scheduler ASGI routes. The history route returns HTTP 200 and exit 0 for unpinned reachability, with no scheduler configuration claim. A missing or mismatched revision fails an explicit pin. The current route reports its scheduler flag and matches the exact fixture revision. |
+
+The patch is based on `7e7800c96fa65a2a081bba7519d469a88404b9d9`. Python
+3.12.16 in the Bluezone repository virtualenv ran the following from the
+private checkout with an empty environment, then isolated `HOME`, `TMPDIR`
+and `JIUWENSWARM_DATA_DIR` under the run directory. Exit 0, 38 passed,
+4 socket skips and 4 unrelated worker or tool-execution cases deselected.
+
+```sh
+python -m pytest --basetemp "$TMPDIR/receipts-final" -o addopts= -o log_cli=false \
+  -p no:cacheprovider --asyncio-mode=auto -q -rs --tb=short \
+  tests/factory/test_operator_receipt_http.py tests/factory/test_operator_receipt_studio.py \
+  tests/factory/test_operator_entrypoint.py \
+  -k 'not worker_launch and not builtin_wave and not verified_proposal_executes'
+```
+
+The `test_cockpit_receipt_over_real_tls` fixture generates its own trust
+material and binds only to loopback. It checks the anonymous request and
+subsequent authenticated request on trusted TLS, and checks that the server
+receives no HTTP request on failed TLS. It can run on the authorized host
+without service credentials or live routes.
+
 ## Original implementation evidence
 
 The entries below retain the earlier run results. The r2 matrix above

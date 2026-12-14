@@ -120,8 +120,12 @@ jiuwenswarm-factory-operator smoke bluezone-worker actor --require-auth --requir
 
 - Studio reads the existing managed socket configuration and calls the
   scheduler environment route. Use `--url http://127.0.0.1:5175` for the
-  local Compose gateway. A successful service read reports reachability
-  and the scheduler readiness flag from that deployment.
+  local Compose gateway. The receipt reports `scheduler_configured` when
+  the responder claims `studio.scheduler` and supplies the live readiness
+  and custom runner flags. An HTTP 200 reply without service identity,
+  including the retired Studio history endpoint, yields
+  `verification: reachability` and exit 0 for the unpinned probe. Release
+  qualification requires `--expect-revision` with the exact release SHA.
 - Cockpit reads `/healthz` from the listener. For protected access, set
   `FACTORY_COCKPIT_URL` to the HTTPS Tailnet DNS name served by the
   site's TLS reverse proxy, or use the loopback SSH forward below for
@@ -133,6 +137,11 @@ jiuwenswarm-factory-operator smoke bluezone-worker actor --require-auth --requir
   and the port is available. Use the HTTPS URL printed by Serve. With an
   authorized Cockpit token and `--require-auth`, the probe checks for a
   401 on anonymous slots access before sending Basic authentication.
+  For HTTPS endpoints issued by a private CA, set `SSL_CERT_FILE` to a
+  readable PEM CA bundle in the probe environment. HTTPS verifies the
+  certificate and URL hostname using that bundle when supplied and the
+  default HTTP client trust bundle otherwise. The receipt distinguishes
+  a certificate verification failure from a connectivity failure.
 - The developer Codex smoke reads the binary version and local sign-in mode.
   Only a reported ChatGPT sign-in qualifies for local subscription evidence.
   The check makes no model request.
