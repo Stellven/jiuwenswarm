@@ -344,6 +344,8 @@ def _run_completion_request(
     deadline = t_start + float(timeout)
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     t_first_token: float | None = None
+    t_first_token_id: float | None = None
+    t_last_token_id: float | None = None
     first_nonempty_idx: int | None = None
     chunk_count = 0
     content_parts: list[str] = []
@@ -353,6 +355,8 @@ def _run_completion_request(
     tokens_predicted = None
     tokens_evaluated = None
     token_ids = []
+    truncated = None
+    stop_type = None
     used_sse = False
     terminated = False
     done_received = False
@@ -367,7 +371,7 @@ def _run_completion_request(
 
     def _dispatch_sse_event(data_lines: list[str]) -> None:
         nonlocal t_first_token, first_nonempty_idx, chunk_count, timings, tokens_predicted, tokens_evaluated
-        nonlocal terminated, done_received
+        nonlocal t_first_token_id, t_last_token_id, truncated, stop_type, terminated, done_received
         if not data_lines:
             return
         data_str = "\n".join(data_lines)
@@ -407,6 +411,14 @@ def _run_completion_request(
             tokens_evaluated = chunk["tokens_evaluated"]
         if isinstance(chunk.get("tokens"), list):
             token_ids.extend(chunk["tokens"])
+            if chunk["tokens"]:
+                t_last_token_id = time.monotonic()
+                if t_first_token_id is None:
+                    t_first_token_id = t_last_token_id
+        if "truncated" in chunk:
+            truncated = chunk["truncated"]
+        if "stop_type" in chunk:
+            stop_type = chunk["stop_type"]
         if chunk.get("stop") is True or finish_reason is not None:
             terminated = True
         chunk_count += 1
@@ -505,6 +517,10 @@ def _run_completion_request(
         "tokens_predicted": tokens_predicted,
         "tokens_evaluated": tokens_evaluated,
         "token_ids": token_ids,
+        "first_token_id_ms": (t_first_token_id - t_start) * 1000.0 if t_first_token_id is not None else None,
+        "last_token_id_ms": (t_last_token_id - t_start) * 1000.0 if t_last_token_id is not None else None,
+        "truncated": truncated,
+        "stop_type": stop_type,
         "timings": timings,
         "decode_tps": float(d_tps) if isinstance(d_tps, (int, float)) and d_tps > 0 else None,
         "prefill_tps": float(p_tps) if isinstance(p_tps, (int, float)) and p_tps > 0 else None,
@@ -1290,7 +1306,8 @@ def _pinned_prompt(contract_doc: dict, release_doc: dict, pin: dict) -> str:
     raise PinnedTestUnavailable(f"{reason}: no usable bytes for {reference!r} at SHA-256 {digest}")
 
 
-def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, benchmark_sha256: str) -> list[dict]:
+def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, benchmark_sha256: str,
+                            *, screening_stage: str | None = None) -> list[dict]:
     from jiuwenswarm.factory.lab_packaging import compiled_workload_requests
 
     if test["profiled"]:
@@ -1306,10 +1323,17 @@ def _compiled_test_requests(contract_doc: dict, release_doc: dict, test: dict, b
     requests = compiled_workload_requests(contract_doc, workload["ref"])
     if not requests:
         raise PinnedTestUnavailable(f"workload_unavailable: no sealed contract request uses {workload['ref']!r}")
-    prompt = _pinned_prompt(contract_doc, release_doc, workload)
+    if screening_stage is None:
+        prompts = [_pinned_prompt(contract_doc, release_doc, workload)] * len(requests)
+    else:
+        prompts = [(request.get("params") or {}).get("prompt") for request in requests]
+        if any(len(prompt.encode("utf-8")) > MAX_PINNED_PROMPT_BYTES for prompt in prompts):
+            raise PinnedTestUnavailable("workload_unsupported: a screening prompt exceeds the Spark text input limit")
     prepared = []
-    for request in requests:
+    for request, prompt in zip(requests, prompts, strict=True):
         params = dict(request.get("params") or {})
+        if screening_stage is not None:
+            params.pop("prompt", None)
         if unsupported := params.keys() - PINNED_REQUEST_PARAMS:
             raise PinnedTestUnavailable(f"workload_unsupported: unsupported parameters for {request['id']!r}: {', '.join(sorted(unsupported))}")
         max_tokens = params.pop("max_tokens", None)
@@ -1336,9 +1360,37 @@ def _pinned_completion(port: int, payload: dict) -> tuple[dict, float | None, fl
     return sample, sample["client_ttft_ms"], sample["total_request_duration_ms"]
 
 
-def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launched: float) -> dict:
+def _screening_sample(body: dict, first_ms: float | None, total_ms: float, expected: int, output: int) -> dict:
+    timings = body.get("timings") or {}
+    if (body.get("truncated") is not False or body.get("stop_type") != "limit"
+            or body.get("tokens_predicted") != output or timings.get("prompt_n") != expected
+            or timings.get("cache_n", 0) != 0):
+        raise RuntimeError("Screening requires full uncached prompt evaluation and generation to the token limit")
+    first_token = body.get("first_token_id_ms")
+    last_token = body.get("last_token_id_ms")
+    if (any(type(value) not in (int, float) or not math.isfinite(value)
+            for value in (first_ms, total_ms, first_token, last_token))
+            or not 0 < first_ms <= last_token <= total_ms or not 0 < first_token < last_token):
+        raise RuntimeError("Screening requires client TTFT and complete streamed token-arrival timing")
+    return {
+        "tokens_evaluated": expected,
+        "client_ttft_ms": first_token,
+        "total_request_duration_ms": total_ms,
+        "first_token_id_ms": first_token,
+        "last_token_id_ms": last_token,
+        "decode_tokens_per_second": 1000.0 * (output - 1) / (last_token - first_token),
+    }
+
+
+def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launched: float, *,
+                             screening_stage: str | None = None) -> dict:
     _wait_for_server(port, check_alive)
     live = {"requests": {}, "load_seconds": [time.monotonic() - launched]}
+    if screening_stage is not None:
+        # Warm the engine once without counting the warm-up or caching its prompt for any measured request.
+        check_alive()
+        _pinned_completion(port, {**requests[0]["payload"], "n_predict": 1})
+        live.update(screening_stage=screening_stage, warmup_requests=1, cache_prompt=False)
     for request in requests:
         measured = live["requests"][request["id"]] = {"completions": []}
         for repeat in range(request["repeats"]):
@@ -1352,8 +1404,13 @@ def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launc
                 observed = body.get("tokens_evaluated")
                 if type(expected) is not int or type(observed) is not int or observed != expected:
                     raise RuntimeError(f"Pinned request {request['id']!r} expected {expected!r} prompt tokens, observed {observed!r}")
+            screening_sample = {}
+            if screening_stage is not None:
+                screening_sample = _screening_sample(body, first_ms, total_ms, expected, request["payload"]["n_predict"])
+                first_ms = screening_sample["client_ttft_ms"]
+            decode_tps = screening_sample.get("decode_tokens_per_second", timings.get("predicted_per_second"))
             for metric, value in (
-                ("decode_tokens_per_second", timings.get("predicted_per_second")),
+                ("decode_tokens_per_second", decode_tps),
                 ("prefill_tokens_per_second", timings.get("prompt_per_second")),
                 ("server_prompt_eval_ms", timings.get("prompt_ms")),
                 ("client_ttft_ms", first_ms),
@@ -1363,12 +1420,12 @@ def _benchmark_pinned_server(port: int, requests: list[dict], check_alive, launc
                         and (not metric.endswith("_per_second") or value > 0)):
                     measured.setdefault(metric, []).append(value)
             completion = {"repeat": repeat + 1, "content": body["content"][:200],
-                          "tokens_predicted": body.get("tokens_predicted"), "timings": timings}
+                          "tokens_predicted": body.get("tokens_predicted"), "timings": timings, **screening_sample}
             if request["payload"].get("return_tokens"):
                 tokens = body.get("token_ids") or []
                 if (not tokens or any(type(token) is not int or token < 0 for token in tokens)
                         or len(tokens) != body.get("tokens_predicted")):
-                    raise RuntimeError("Exact parity requires the complete native token sequence")
+                    raise RuntimeError("Pinned measurement requires the complete native token sequence")
                 completion["token_ids"] = tokens
             measured["completions"].append(completion)
     return live
@@ -1463,10 +1520,11 @@ def _check_pack_model(pack: dict, view: Path, name: str | None, *, require_gguf:
         raise ValueError(f"The admitted pack entrypoint {name!r} is missing or does not match the sealed model") from exc
 
 
-def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
-                         arm_name=None, env_override=None,
-                         warmed_context: int | None = None, native=False,
-                         native_cuda=False, pinned_gpu=False) -> tuple[list[str], list[str], list[str], dict]:
+def _resolve_launch_spec(
+    release_doc: dict, fallback_model_path: Path | None, ngl: int, port: int, *,
+    arm_name=None, env_override=None, warmed_context: int | None = None, native=False,
+    native_cuda=False, pinned_gpu=False, screening_context: int | None = None,
+) -> tuple[list[str], list[str], list[str], dict]:
     """Resolve the release's model, environment and server arguments."""
     mounts_flags: list[str] = []
     env_flags: list[str] = []
@@ -1523,6 +1581,13 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
             if option in ("--warmup", "--no-warmup", "--slots", "--no-slots"):
                 i += 1
                 continue
+        if screening_context is not None:
+            if option in ("-c", "--ctx-size", "-np", "--parallel"):
+                i += 1 if equal else 2
+                continue
+            if option in ("--warmup", "--no-warmup"):
+                i += 1
+                continue
         if "{pack}" in tok:
             if pack_dir is None:
                 raise ValueError("The launch refers to a pack but the sealed release declares none")
@@ -1556,7 +1621,7 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         model = str(fallback_model_path.resolve()) if native else f"/models/{fallback_model_path.name}"
         cleaned_argv[:0] = ["-m", model]
 
-    if not raw_argv:
+    if not raw_argv and screening_context is None:
         if not native:
             cleaned_argv.extend(["-ngl", str(ngl)])
         cleaned_argv.extend(["-c", str(warmed_context or 2048), "-np", "1"])
@@ -1564,6 +1629,11 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         if raw_argv:
             cleaned_argv.extend(["-c", str(warmed_context)])
         cleaned_argv.extend(["--warmup", "--slots"])
+    if screening_context is not None:
+        if pack_dir is None or len(model_args) > 1:
+            raise ValueError("Screening requires exactly one model from the admitted pack")
+        model_member = model_args[0].removeprefix(pack_prefix) if model_args else first
+        cleaned_argv.extend(["--ctx-size", str(screening_context), "--parallel", "1", "--warmup"])
 
     if native:
         if pack_dir is not None:
@@ -1587,6 +1657,8 @@ def _resolve_launch_spec(release_doc: dict, fallback_model_path: Path | None, ng
         "launch_digest": launch.get("digest") if isinstance(launch, dict) else None,
         "effective_argv": cleaned_argv,
     }
+    if screening_context is not None:
+        meta.update(model_member=model_member, context=screening_context, parallel=1)
     return mounts_flags, env_flags, cleaned_argv, meta
 
 
@@ -1721,12 +1793,20 @@ def run_docker_oci_engine(
                 raise RuntimeError(f"Container teardown verification failed for {cname}")
 
 
+def _screening_stage(package: dict) -> str | None:
+    from jiuwenswarm.factory.lab_packaging import WAVE_COMPARISON_EXTENSION
+
+    comparison = ((package.get("lab_task") or {}).get("extensions") or {}).get(WAVE_COMPARISON_EXTENSION)
+    return comparison.get("screening_stage") if isinstance(comparison, dict) else None
+
+
 def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id: str, model_path: Path,
                              ngl: int, files_dir: Path, min_decode_tps, *,
                              native_x86: bool = False, cuda: bool = False,
                              gpu: dict | None = None) -> tuple[dict, dict, list[str], dict]:
     """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
     from jiuwenswarm.factory.lab_packaging import WAVE_COMPARISON_EXTENSION
+    from jiuwenswarm.factory.lab_screening import performance_panel
 
     task = package["lab_task"]
     origin = package.get("origin") or {}
@@ -1758,6 +1838,7 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
     contract_doc = package["contract"]["document"]
     launch_arms = (release_doc.get("launch") or {}).get("arms") or {}
     comparison = (task.get("extensions") or {}).get(WAVE_COMPARISON_EXTENSION) or {}
+    screening_stage = _screening_stage(package)
     for index, (task_test, test) in enumerate(zip(tasks, pins), start=1):
         test_id = task_test["id"]
         test_meta = meta["compiled_tests"][test_id] = {"pins": test}
@@ -1776,12 +1857,28 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                 raise PinnedTestUnavailable("sealed_launch_unavailable: test names an undeclared launch arm")
             if policy not in {"bit_exact", "quality_non_inferiority"}:
                 raise PinnedTestUnavailable("unsupported_gate_policy: the compiled test has an unknown gate")
-            prepared = _compiled_test_requests(contract_doc, release_doc, test, benchmark_sha256)
+            if screening_stage is not None and (
+                len(arms) != 2 or not native_x86 or not cuda or not (gpu or {}).get("device_uuid")
+            ):
+                raise PinnedTestUnavailable("screening_launch_unavailable: screening requires a paired test "
+                                           "on a pinned physical Bluezone GPU")
+            if screening_stage is not None:
+                performance_panel(contract_doc, pins, screening_stage)
+            prepared = _compiled_test_requests(contract_doc, release_doc, test, benchmark_sha256,
+                                               screening_stage=screening_stage)
             request_ids = [request["id"] for request in prepared]
             if request_ids != task_test.get("requests", []) or len(set(request_ids)) != len(request_ids):
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task requests differ from the sealed workload")
             if task_test.get("repeats") != test["repeats"]:
                 raise PinnedTestUnavailable("compiled_test_manifest_invalid: task repeats differ from the sealed test")
+            screening_context = None
+            if screening_stage is not None:
+                screening_context = max(spec["expect"]["rendered_prompt_tokens"] + spec["payload"]["n_predict"]
+                                        for spec in prepared) + 32
+                if screening_context > 32768:
+                    raise PinnedTestUnavailable("screening_workload_invalid: the panel exceeds the worker context limit")
+                for spec in prepared:
+                    spec["payload"]["return_tokens"] = True
             exact = len(arms) == 2 and policy == "bit_exact"
             if exact:
                 for spec in prepared:
@@ -1801,6 +1898,11 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
         test_runs = {}
         executions = {}
         try:
+            screening = {
+                "screening_stage": screening_stage,
+                "screening_context": screening_context,
+                "sealed_gpu_launch": True,
+            } if screening_stage is not None else {}
             for arm_index, arm in enumerate(arms, start=1):
                 log_path = files_dir / f"llama-server-test-{index}-arm-{arm_index}.log"
                 if native_x86:
@@ -1808,10 +1910,12 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                         if pair and arm == pair["base"] and (stock_sha := comparison.get("baseline", {}).get("executable_sha256")):
                             binary = _checked_binary(os.environ.get("FACTORY_LAB_STOCK_BINARY"), stock_sha)
                         else:
-                            binary = _native_candidate(release_doc, Path(directory), cuda=cuda)
+                            binary = _native_candidate(release_doc, Path(directory), cuda=cuda,
+                                                       pinned_gpu=screening_stage is not None)
                         live, execution = run_native_x86_engine(
                             release_doc, request_id, model_path, [], 0, 99 if cuda else 0, log_path,
                             binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda, gpu=gpu,
+                            **screening,
                         )
                 else:
                     launch = {"arm_name": arm} if launch_arms else {}
@@ -1820,6 +1924,17 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                     )
                 if set(live.get("requests", {})) != {request["id"] for request in prepared}:
                     raise RuntimeError("The benchmark did not return the sealed requests")
+                if screening_stage is not None:
+                    peak = execution.get("peak_memory_bytes")
+                    observed_gpu = execution.get("native_gpu") or {}
+                    if (execution.get("peak_memory_boundary") != "nvidia_smi_sampled_process_vram"
+                            or type(peak) is not int or peak <= 0
+                            or observed_gpu.get("device_uuid") != gpu["device_uuid"]
+                            or not observed_gpu.get("offloaded_layers") or not execution.get("model_member")):
+                        raise RuntimeError("Screening requires observed CUDA offload and positive process VRAM "
+                                           "measurements on the pinned GPU")
+                    if executions and execution["model_member"] != next(iter(executions.values()))["model_member"]:
+                        raise RuntimeError("Screening requires the same admitted model member in both arms")
                 for spec in prepared:
                     observations = live["requests"][spec["id"]]
                     if len(observations.get("completions", [])) != spec["repeats"]:
@@ -2185,7 +2300,7 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
                           binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
                           warmed_context=None, pinned_requests=None, stream=False,
                           diagnostic_tests=None, context=2048, request_plans=None, cuda=False, gpu=None,
-                          sealed_gpu_launch=False):
+                          sealed_gpu_launch=False, screening_stage=None, screening_context=None):
     cuda = cuda or gpu is not None
     if cuda and gpu is None:
         raise ValueError("Native Bluezone CUDA execution requires a physical GPU selection")
@@ -2197,7 +2312,8 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         raise ValueError("Native x86-64 launch does not support container resource limits")
     _, env_flags, args, meta = _resolve_launch_spec(
         document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
-        warmed_context=warmed_context, native=True, native_cuda=cuda, pinned_gpu=sealed_gpu_launch)
+        warmed_context=warmed_context, native=True, native_cuda=cuda, pinned_gpu=sealed_gpu_launch,
+        screening_context=screening_context)
     binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
@@ -2231,7 +2347,8 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         if benchmark is not None:
             return benchmark(port, alive, logs)
         if pinned_requests is not None:
-            return _benchmark_pinned_server(port, pinned_requests, alive, launched)
+            return _benchmark_pinned_server(port, pinned_requests, alive, launched,
+                                            screening_stage=screening_stage)
         return benchmark_server(
             port, prompts, n_predict, alive,
             stream=stream, diagnostic_tests=diagnostic_tests, context=context,
@@ -2324,6 +2441,7 @@ def preflight(package_path: Path) -> int:
         return 2
     extensions = package["contract"]["document"].get("extensions") or {}
     stage1 = PAIRED_VERIFICATION_EXTENSION in extensions
+    screening = _is_compiled_delivery(package) and _screening_stage(package) is not None
     target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package)
     release_doc = (package.get("release") or {}).get("document") or {}
     expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
@@ -2333,7 +2451,7 @@ def preflight(package_path: Path) -> int:
                 if _is_bluezone_ifbench_import(package, extensions):
                     return 0
                 # Check the same physical devices and lease set as the runtime command.
-                with _bluezone_execution(expected_series, stage1=stage1, preflight=True):
+                with _bluezone_execution(expected_series, stage1=stage1 or screening, preflight=True):
                     pass
             else:
                 _prepare_native_gpu(expected_series, native_gpu=False)
@@ -2391,7 +2509,8 @@ def main() -> int:
         release_doc = (package.get("release") or {}).get("document") or {}
         expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
         stage1 = PAIRED_VERIFICATION_EXTENSION in extensions
-        with _bluezone_execution(expected_series, stage1=stage1) as gpu:
+        screening = _is_compiled_delivery(package) and _screening_stage(package) is not None
+        with _bluezone_execution(expected_series, stage1=stage1 or screening) as gpu:
             return _run_package(package, pkg_path, out_dir, payloads_path, target_profile, gpu=gpu)
     return _run_package(package, pkg_path, out_dir, payloads_path, target_profile)
 
@@ -2408,6 +2527,8 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
     native_x86 = uses_native_x86(target_profile, engine)
     bluezone = target_profile == "bluezone-sm89"
     native_cuda_required = ((engine or {}).get("requires") or {}).get("native_cuda_series") is not None
+    compiled_delivery = _is_compiled_delivery(package)
+    screening_stage = _screening_stage(package) if compiled_delivery else None
 
     if PAIRED_VERIFICATION_EXTENSION in extensions:
         from deploy.lab_agent.activation_parity_prefix import run
@@ -2419,9 +2540,8 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
             run(package, pkg_path.parent.name, out_dir, await_server, run_docker_oci_engine, ensure_oci_image_loaded,
                 prepare_native=prepare)
         return 0
-    if native_cuda_required:
-        raise ValueError("The sealed Bluezone CUDA runtime requires a Stage 1 contract")
-    compiled_delivery = _is_compiled_delivery(package)
+    if native_cuda_required and (not bluezone or screening_stage is None):
+        raise ValueError("The sealed Bluezone CUDA runtime requires a Stage 1 or screening performance contract")
 
     ifb_ext = extensions.get("factory.ifbench")
     if not compiled_delivery and isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
@@ -2816,6 +2936,13 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
             "load_seconds": {"unit": "s", "timing_source": "client_request_wall_clock",
                              "boundary": "container_launch_to_server_ready"},
         })
+    if screening_stage is not None:
+        client_decode = {
+            **measurement_semantics["decode_tokens_per_second"],
+            "timing_source": "client_stream_token_arrival",
+            "boundary": "client_first_to_last_output_token",
+        }
+        measurement_semantics.update(decode_tokens_per_second=client_decode, decode_rate=client_decode)
 
     by_request_live = live_data.get("by_request") if isinstance(live_data.get("by_request"), dict) else {}
     plan_by_id = {str(p["request_id"]): p for p in request_plans if p.get("request_id") is not None}

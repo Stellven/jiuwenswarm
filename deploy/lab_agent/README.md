@@ -232,6 +232,71 @@ warmed screening. Output equality is unscored for that policy. The report
 can include screening measurements with model quality pending. Promotion
 requires the held-out evidence defined in issue #228.
 
+### Three-stage Bluezone screening
+
+Run one campaign per model pack. Stage matching Q4_K_M and Q8_0 Granite packs
+from the pinned IBM revision on Bluezone with the Lab service account:
+
+```bash
+deploy/lab_agent/stage-granite-screening-models.sh "$HOME/models/granite-4.0-h-tiny"
+```
+
+The script verifies the full model digests and prints each pack manifest and
+its digest. If the existing model directory contains a different revision,
+choose a separate directory. Reuse the pack manifest for both stock and
+candidate. Pass the exact pack and target when exporting the screening handoff.
+Set `model_fully_resident=True` only after verifying residency for that pack and
+target. The Scheduler and handoff then omit active `expert_offload` choices and
+record `inapplicable_fully_resident`.
+
+1. Prepare a v2 Stage 1 delivery for each single-slot choice in the sealed
+   `factory.lab-handoff-manifest/1`. Embed the manifest and its exact choices
+   in the Stage 1 extension. Use two 16–32-token probes with the required
+   strict prefix relationship and leave the optional warmed prefix run off.
+2. Use the target tokenizer to pin two disjoint performance panels. The panel
+   JSON has keys `stage2a` and `stage2b`. Each value is an ordered list of
+   objects with `prompt` (the exact text) and `tokens` (its rendered input
+   count). Stage 2A uses three or four distinct prompts. Stage 2B uses one
+   prompt at each of 512, 2,048 and 8,192 tokens. Keep the held-out text
+   disjoint from the Stage 1 probes and Stage 2A. Use the same panels for
+   every candidate in a pack. Identify the stock launch in `stock.json`
+   with `id`, `args`, `env` and `executable_sha256`. The stocked executable
+   must be available on each worker at `FACTORY_LAB_STOCK_BINARY`.
+3. Generate the two performance packages for each Stage 1 package. Point
+   `--runner` at the exact adapter version deployed on the workers so the
+   packages pin the correct benchmark digest.
+
+   ```bash
+   python -m jiuwenswarm.factory.lab_screening_wave stage1.json stock.json panels.json \
+     --runner deploy/lab_agent/spark_command_adapter.py --out screening-packages
+   ```
+
+4. Submit the three v2 packages with the existing `/v1/packages/v2` API, upload
+   their declared blobs and assemble them with `publish` disabled. For each
+   candidate, set the same `target_id` on all three packages. Distribute
+   candidates across the enrolled Bluezone GPUs. The Manager measures the
+   screening interval from campaign start through Stage 2A, after preparation.
+5. Submit the campaign to `POST /v1/screenings` with a Factory bearer token.
+   The body contains `handoff_manifest` (the exact manifest object) and
+   `deliveries` (one object per single-slot choice). Each delivery contains the
+   manifest `choices` object and a `requests` object mapping `stage1`,
+   `stage2a` and `stage2b` to the prepared v2 request IDs. Poll
+   `GET /v1/screenings/<screening_id>` with the same token. Resubmitting the
+   same plan returns the original campaign. The Manager resumes it on restart.
+
+The Manager dispatches Stage 2A after the fast gate passes. Its warmed
+stock and candidate arms run on the same physical GPU with three repeats
+of 128 output tokens per prompt. The Manager prunes non-positive decode
+effects and runs Stage 2B automatically for up to three non-dominated
+candidates. Stage 2B uses five repeats of 256 output tokens and reports a
+paired 95% confidence interval over prompt-level medians. The receipt tracks
+stage report digests, elapsed screening time, and `screened_out` entries for
+verified gate rejections or negative effects. The next Scheduler call can pass
+those entries using `plan_matrix_batch(..., screened_out=receipt['screened_out'])`.
+A performance pass for a quality-policy delivery leaves its #228 quality gate
+pending. A campaign with a failed or cancelled Lab request reports
+`completed_with_errors` when the other requests finish.
+
 For Bluezone, enroll a `bluezone-sm89` target against an existing worker
 mailbox. Configure the worker with `FACTORY_LAB_EXECUTION_MODE=native_x86_64`,
 `FACTORY_LAB_NATIVE_GPU_DEVICE` set to one physical GPU UUID, and

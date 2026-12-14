@@ -78,13 +78,20 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       max_combos=None, tactics_store=None, measured_main_effects=None,
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
-                      target_profile=None, telemetry_out=None, ir_recorder=None):
-    """Plan the sealed options for a Factory task or compiled intent contract."""
+                      target_profile=None, telemetry_out=None, ir_recorder=None,
+                      model_fully_resident=None, screened_out=None):
+    """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
+
+    The host supplies the campaign's screened_out rows explicitly. Intent and
+    task constraints cannot declare a measured screening rejection.
+    """
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
     wave = matrix_wave_options(constraints)
+    if model_fully_resident is None and isinstance(constraints, Mapping):
+        model_fully_resident = constraints.get('model_fully_resident')
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
@@ -113,7 +120,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             slots, **wave, max_combos=max_combos, predictor=predictor,
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
             ranking_mode=ranking_mode, include_stock_control=inc_stock,
-            telemetry_out=telem,
+            telemetry_out=telem, model_fully_resident=model_fully_resident, screened_out=screened_out,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(
@@ -134,6 +141,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     return variant_matrix.plan_exploration_batch(
         slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,
         max_combos=16 if max_combos is None else max_combos, phase=phase,
+        model_fully_resident=model_fully_resident, screened_out=screened_out,
     )
 
 

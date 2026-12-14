@@ -1231,9 +1231,11 @@ class SourceDeliveryPipeline:
                 expected_sha256=recipe_sha,
                 authorized_recipe_doc=authorized_recipe_doc,
             )
-            if recipe_ref == BLUEZONE_NATIVE_RECIPE and _native_paired_fixture(rec) is None:
-                raise StageError("image_assembly", "native_recipe_requires_stage1",
-                                 "The Bluezone native transport recipe requires a Stage 1 contract")
+            if recipe_ref == BLUEZONE_NATIVE_RECIPE:
+                comparison = _wave_comparison(rec) or {}
+                if not comparison.get("screening_stage") and _native_paired_fixture(rec) is None:
+                    raise StageError("image_assembly", "native_recipe_requires_stage1",
+                                     "The Bluezone native transport recipe requires a screening contract")
             try:
                 validate_compiled_runtime(verified_archive, builder_receipt_doc, resolved_recipe,
                                           rec["target_profile"], archive_path)
@@ -1713,6 +1715,12 @@ def _wave_comparison(rec):
             or any(not isinstance(k, str) or not isinstance(v, str) for k, v in stock["env"].items())
             or ("executable_sha256" in stock and not SHA256_RE.fullmatch(str(stock["executable_sha256"])))):
         raise ValueError("A Bluezone wave comparison requires one pinned baseline launch, candidate, and gate policy")
+    if "screening_stage" in comparison:
+        from .lab_screening import performance_panel
+
+        if "executable_sha256" not in stock:
+            raise ValueError("Screening requires a separately pinned stock executable")
+        performance_panel(contract, rec["tests"], comparison["screening_stage"])
     return comparison
 
 
