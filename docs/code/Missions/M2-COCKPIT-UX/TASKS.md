@@ -41,3 +41,7 @@ The audit and visual fixes use the existing Cockpit routes. UX-286 extends the C
 ## System verification and unresolved inputs
 
 [The native verification matrix](UX-281/tasks.md) records results, deployed findings and unfinished coverage. There are no changes to upstream source authority.
+
+## Bluezone M2 release gate allocation
+
+[UX-299](UX-299/TASK.md) owns the #299 gate linked to #248. It depends on protected M2, the #303 managed Bluezone wave and RSI receipt custody. The [native work and evidence](UX-299/tasks.md) record deployment and verification readiness.

@@ -71,12 +71,14 @@ def _gpu_ids():
     return cards
 
 
-def _inputs(root):
+def _inputs(root, *, release=False):
+    from .release_gate.deployment import release_model
+
     paths = {
         'profile': _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json'),
         'stock': _configured_path('FACTORY_BLUEZONE_STOCK_BINARY',
                                   root.parent / 'run4-granite-production/build-cuda-sm89/bin/llama-server'),
-        'model': _configured_path('FACTORY_BLUEZONE_MODEL',
+        'model': release_model() if release else _configured_path('FACTORY_BLUEZONE_MODEL',
                                   Path.home() / 'models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q2_K.gguf'),
         'cuda': _configured_path('FACTORY_BLUEZONE_CUDA_ROOT', Path.home() / 'cuda-13.2'),
     }
@@ -194,6 +196,13 @@ class WaveExecutor:
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
             env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
             env.pop('COCKPIT_OPERATOR_TOKEN', None)
+            env.pop('COCKPIT_RELEASE_TOKEN', None)
+            release = spec.get('release_gate')
+            launch = {}
+            if release:
+                from .release_gate.deployment import ROOT
+                env['PYTHONPATH'] = str(ROOT)
+                launch = {'cwd': ROOT, 'pass_fds': (lock.fileno(),)}
             env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
             env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
@@ -203,7 +212,7 @@ class WaveExecutor:
                         raise RuntimeError('Cockpit is shutting down')
                     child = subprocess.Popen(
                         [*command, str(request), str(outcome)], env=env, start_new_session=True,
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
                     )
                     self._process = child
                 try:
@@ -223,6 +232,9 @@ class WaveExecutor:
                     )
             result = read_object(outcome) if outcome.is_file() else {}
             if code or result.get('error'):
+                if release and result.get('release_error'):
+                    from .release_gate.contract import GateError
+                    raise GateError('failed', result['release_error'])
                 raise RuntimeError(result.get('error') or f'Wave worker exited {code}; see worker.log')
             if result.get('wave_id') != wave or result.get('status') != 'completed':
                 raise ValueError('Wave worker did not return matching completion evidence')
@@ -232,6 +244,9 @@ class WaveExecutor:
                     or handoff.get('campaign_id') != wave or board.get('campaign_id') != wave
                     or handoff.get('target_profile') != spec['target_profile']):
                 raise ValueError('Wave artifacts do not match the active wave')
+            if release:
+                from .release_gate.evidence import wave_evidence
+                return dict(result, release_evidence=wave_evidence(directory, release, campaign['campaign_id']))
             winner = _winner(handoff, board)
             retained = result.get('winner') or {}
             if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
@@ -258,7 +273,7 @@ class WaveExecutor:
         return {'id': candidate}
 
 
-def _ranked(handoff, board):
+def _ranked(handoff, board, *, allow_empty=False):
     deliveries = {row['combo_id'] for row in handoff['deliveries']}
     expected_gpus = set(handoff.get('gpu_ids', []))
     vram_limit = handoff.get('vram_limit_mib')
@@ -287,7 +302,7 @@ def _ranked(handoff, board):
             paired_rate = sum(sample['decode_tok_s'] for sample in tiers['tier2']) / 2
             if math.isclose(paired_rate, row['decode_tok_s'], rel_tol=1e-6):
                 eligible.append(row)
-    if not eligible:
+    if not eligible and not allow_empty:
         raise ValueError('Wave has no parity-qualified Tier-1 and Tier-2 measurement on both GPUs')
     return sorted(eligible, key=lambda row: -row['decode_tok_s'])
 
@@ -396,7 +411,7 @@ def _retain_winner_source(directory, contender):
 
 
 async def execute_wave(spec, directory):
-    from . import ai_planner, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, tla_check
+    from . import ai_planner, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph, tla_check
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
@@ -405,9 +420,24 @@ async def execute_wave(spec, directory):
 
     if spec['target_profile'] != BLUEZONE:
         raise ValueError('The integrated GUI lab supports bluezone-sm89')
+    release = spec.get('release_gate')
+    quant = 'Q2_K'
+    if release:
+        from . import telemetry
+        from .release_gate.contract import CAP, MODEL, SHAPE, campaign_id, prompt, workload
+        from .release_gate.deployment import ROOT, check_window, deployment
+        sha = release['m2_sha']
+        if (release != {**deployment(), **workload(), 'm2_sha': sha}
+                or release['executor_sha'] != sha or spec['campaign_id'] != campaign_id(sha)
+                or spec['prompt'] != prompt() or spec['deliveries_per_run'] != CAP
+                or spec['dimension_shape'] != SHAPE or spec['iteration'] != 1 or spec['iterations_k'] != 1
+                or spec.get('parent') or spec.get('profiling')):
+            raise ValueError('Release wave differs from its pinned deployment or workload')
+        check_window(sha)
+        quant = MODEL['quant']
     if problems := runtime_problems('actor', model=ACTOR_MODEL):
         raise ValueError(', '.join(problems))
-    inputs = _inputs(directory.parent)
+    inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent)
     gpus = _gpu_ids()
     check_isolation()
     with gpu_locks(gpus):
@@ -426,8 +456,14 @@ async def execute_wave(spec, directory):
     if batch_size < 1:
         raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
     batches = deque((min(batch_size, count - offset), None) for offset in range(0, count, batch_size))
-    ontology = intent_compiler.ontology_root()
-    target_spec = resolve_target_spec(BLUEZONE, ontology)
+    if release:
+        from .release_gate.ontology import prepare_ontology, verify_contract, verify_plan
+
+        ontology = directory / 'ontology'
+        target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
+    else:
+        ontology = intent_compiler.ontology_root()
+        target_spec = resolve_target_spec(BLUEZONE, ontology)
     target_document = yaml.safe_load(target_spec.read_text(encoding='utf-8'))
     budgets = [row.get('value') for row in target_document['contract']['requirements']
                if row.get('quantity') == 'memory_budget' and row.get('unit') == 'MiB' and row.get('pool') == 'gpu_vram']
@@ -452,6 +488,8 @@ async def execute_wave(spec, directory):
         write_json(directory / 'batch-failures.json', {'failures': batch_failures})
 
     deliveries = []
+    planned_count = admitted_count = 0
+    observed_tokens = []
     head_trees = set()
     parent = spec.get('parent') or {}
     from . import gui_kernel_profile, kernel_profile
@@ -469,7 +507,7 @@ async def execute_wave(spec, directory):
         )
     profile_context = json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     objective = (
-        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep Q2_K and f16 KV. "
+        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
@@ -505,14 +543,17 @@ async def execute_wave(spec, directory):
         _phase_succeeded(status, 'Intent Compiler')
         contract_path = intent_dir / 'contract.yaml'
         contract = requirements.load(contract_path)
+        if release:
+            verify_contract(contract, delivery_count)
         if revision and requirements.engine_info(contract)['revision'] != revision:
             raise ValueError('Compiled intent changed the pinned source revision')
         if requirements.target_info(contract)['profile'] != BLUEZONE:
             raise ValueError('Compiled intent resolved to a different target')
         plan_dir = directory / ai_planner.new_plan_id()
+        raw_contract = contract_path.read_bytes()
         planned = await ai_planner.synthesize(
             contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
-            raw_contract_yaml=contract_path.read_bytes(),
+            raw_contract_yaml=raw_contract,
             capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
                             for item in CAPSULES],
         )
@@ -529,9 +570,17 @@ async def execute_wave(spec, directory):
                 half = delivery_count // 2
                 batches.extendleft(((delivery_count - half, batch_id), (half, batch_id)))
             continue
+        graph_path = plan_dir / 'graph.json'
+        if release:
+            leaves = verify_plan(read_object(graph_path), delivery_count)
+            planned_count += len(leaves)
+            release_pins = {
+                'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
+                'graph_sha256': lab_build.sha256_file(graph_path),
+            }
         home = directory / f'factory-{batch_index}'
         handoff = scheduler_handoff.ingest_graph_for_scheduler(
-            plan_dir / 'graph.json', home, mode='live', source_intent_id=intent_id,
+            graph_path, home, mode='live', source_intent_id=intent_id,
             prepare_checkout=True,
         )
         task_id = handoff['task_id']
@@ -544,6 +593,10 @@ async def execute_wave(spec, directory):
             raise ValueError('Scheduler task changed the pinned source revision')
         ctrl = Controller(home, grants=task['allowed_effects'])
         try:
+            if release:
+                nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
+                if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
+                    raise ValueError('Scheduler changed the bounded release delivery graph')
             ctrl.store.append_observation(task_id, {
                 'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
                 'values': {'profile': sanitize(agent_profile), 'sha256': hashlib.sha256(profile_bytes).hexdigest()},
@@ -573,8 +626,6 @@ async def execute_wave(spec, directory):
         batch['run_id'] = handoff['run_id']
         if outcome == 'partial':
             record_failure(batch, 'scheduler', 'partial')
-        if batch_deliveries:
-            provenance.append(batch)
         for row in batch_deliveries:
             if revision and row['source']['base_commit'] != revision:
                 raise ValueError('Lab source bundle changed the pinned source revision')
@@ -583,8 +634,19 @@ async def execute_wave(spec, directory):
                 head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 deliveries.append(row)
+        if release:
+            admitted_count += len(batch_deliveries)
+            events = telemetry.read_events(home, task_id)
+            if any(event.get('tokens') for event in events):
+                observed_tokens.append(telemetry.summary(events)['metrics']['model_turns']['total_tokens'])
+        if batch_deliveries:
+            if release:
+                batch.update(task_id=task_id, **release_pins)
+            provenance.append(batch)
     if not deliveries:
         raise RuntimeError('No usable candidates survived batch admission; see retained batch and stage receipts')
+    if len(deliveries) > count:
+        raise ValueError('Scheduler exceeded the requested wave delivery budget')
 
     cuda = inputs['cuda']
     contenders = []
@@ -620,14 +682,17 @@ async def execute_wave(spec, directory):
         contenders.append(candidate)
     if not contenders:
         raise RuntimeError('No admitted candidate built successfully; see build receipts')
-    results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
+    if release:
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
+    else:
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
         'dimension_shape': shape, 'parent_winner': parent.get('id'),
         'gpu_ids': list(gpus), 'vram_limit_mib': vram_limit,
         'deliveries': [
-            {'combo_id': row['id'], 'quant': 'Q2_K', 'source': row['source'],
+            {'combo_id': row['id'], 'quant': quant, 'source': row['source'],
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id']}
@@ -638,6 +703,17 @@ async def execute_wave(spec, directory):
     if batch_failures:
         handoff['batch_failures'] = batch_failures
     board = {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
+    if release:
+        handoff['release_gate'] = release
+        handoff['counts'] = {'planned': planned_count, 'admitted': admitted_count, 'distinct': len(deliveries)}
+        handoff['engine_revision'] = revision
+        handoff['accounting'] = {
+            'scheduler_observed_tokens': sum(observed_tokens) if observed_tokens else None,
+            'cost_usd': None,
+        }
+        write_json(directory / f'{directory.name}-leaderboard.json', board)
+        write_json(directory / 'wave-handoff.json', handoff)
+        return {'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id']}
     ranked = _ranked(handoff, board)
     winner = ranked[0]
     if profiling:
@@ -659,9 +735,14 @@ async def execute_wave(spec, directory):
 
 
 def main():
+    from .release_gate.contract import GateError
+
     request, output = map(Path, sys.argv[1:])
     try:
         result = asyncio.run(execute_wave(read_object(request), output.parent))
+    except GateError as exc:
+        write_json(output, {'status': 'failed', 'release_error': exc.reason})
+        return 1
     except Exception as exc:
         write_json(output, {'status': 'failed', 'error': sanitize(str(exc))[:600]})
         return 1

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Install at /opt/ai4r/m2-release-check/bin/browser-release-check.
+set -eu
+[ "$#" -eq 0 ] || exit 2
+umask 077
+export PLAYWRIGHT_BROWSERS_PATH=/opt/ai4r/m2-release-check/chromium
+exec /opt/ai4r/m2-release-check/venv/bin/python -I -B -c '
+import sys
+sys.path.insert(0, "/opt/ai4r/m2-release-check/source")
+from deploy.factory.release_gate.local_adapter import main
+raise SystemExit(main())
+'

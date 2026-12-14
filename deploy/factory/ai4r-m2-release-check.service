@@ -1,0 +1,22 @@
+[Unit]
+Description=Bluezone outbound M2 release-check poller
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ai4r-m2-release
+Group=ai4r-m2-release
+StateDirectory=ai4r-m2-release-check
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/ai4r-m2-release-check
+ExecStart=/usr/bin/python3 -I /opt/ai4r/m2-release-check/m2_release_poller.py run
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

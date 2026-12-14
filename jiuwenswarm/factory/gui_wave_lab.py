@@ -135,11 +135,14 @@ def _completion(endpoint, workload, *, warmup=False):
             'decode_tok_s': timings.get('client_decode_tok_s', speed), 'server_decode_tok_s': speed, **timings}
 
 
+KV = {'k': 'f16', 'v': 'f16'}
+
+
 def _server(binary, inputs, gpu, host):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
-               '-ctk', 'f16', '-ctv', 'f16', '--host', host, '--port', str(PORT)]
+               '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(PORT)]
     return command, env
 
 
@@ -224,7 +227,7 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
         raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
     return samples, max(usage)
 
-def benchmark(directory, inputs, gpus, contenders, vram_limit):
+def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
 
@@ -233,7 +236,17 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
     evidence = directory / 'lab'
     evidence.mkdir()
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
-    write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': list(gpus)})
+    quant = 'Q2_K'
+    receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
+    if release:
+        from .release_gate.contract import MODEL
+        from .release_gate.deployment import check_window
+        check_window(release['m2_sha'], cover_budget=False)
+        if pins['model'] != MODEL['sha256'] or KV != MODEL['kv']:
+            raise ValueError('Measured model or KV differs from the release pin')
+        quant = MODEL['quant']
+        receipt.update({'kv': KV, 'quant': quant, 'campaign_id': directory.name, 'model_size': inputs['model'].stat().st_size})
+    write_json(evidence / 'inputs.json', receipt)
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
@@ -253,7 +266,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
         write_json(evidence / f"{candidate['id']}-tier{tier}.json", {'results': rows, 'samples': samples})
         return rows, samples
 
-    stock = {'id': 'stock-q2-k', 'binary': inputs['stock']}
+    stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
     candidates = {row['id']: row for row in contenders}
     with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)
@@ -263,11 +276,11 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
         for candidate in contenders:
             rows, _ = measure_pair(pool, candidate, 1, reference1)
             passed = all(row['parity'] for row in rows)
-            results.append({'id': candidate['id'], 'quant': 'Q2_K', 'stage1_ok': passed,
+            results.append({'id': candidate['id'], 'quant': quant, 'stage1_ok': passed,
                             'parity': False, 'gpu_results': {'tier1': rows}})
         finalists = sorted((row for row in results if row['stage1_ok']),
                            key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))[:4]
-        if finalists:
+        if finalists or release:
             stock2, reference2 = measure_pair(pool, stock, 2)
             if not all(row['parity'] for row in stock2):
                 raise RuntimeError('Tier-2 stock measurements failed on the GPU pair')
@@ -282,9 +295,11 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
                     row['itl_ms_p95'] = max(sample['itl_p95_ms'] for sample in pair)
                     row['vram_peak_mib'] = max(sample['vram_peak_mib'] for sample in pair)
                     row['speedup_vs_same_quant'] = row['decode_tok_s'] / stock_rate
-            results.append({'id': stock['id'], 'role': 'baseline', 'quant': 'Q2_K', 'parity': True,
+            results.append({'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
                             'stage1_ok': True, 'decode_tok_s': stock_rate,
                             'gpu_results': {'tier1': stock1, 'tier2': stock2}})
+    if release and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
+        raise ValueError('Wave model or stock executable changed during measurement')
     return results
 
 

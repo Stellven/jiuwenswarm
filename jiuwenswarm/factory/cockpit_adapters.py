@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tarfile
 import threading
 import time
@@ -3086,6 +3087,7 @@ class ContinuousRunController:
         self._factory = factory_adapter
         self._iteration_runner = iteration_runner
         self._wave_executor = wave_executor
+        self.release_campaigns = None
         self._lock = threading.RLock()
         self._campaigns: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -3123,7 +3125,7 @@ class ContinuousRunController:
             ),
         }
 
-    def start_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def start_campaign(self, payload: dict[str, Any], *, release_gate=None) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError('Continuous run payload must be a JSON object')
         prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
@@ -3156,6 +3158,12 @@ class ContinuousRunController:
 
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
+        if release_gate:
+            from .release_gate.contract import GateError, campaign_id as release_id, validate_submission
+            validate_submission(payload)
+            if self.release_campaigns is None:
+                raise GateError('pending', 'release_cockpit_unconfigured')
+            campaign_id = release_id(release_gate['m2_sha'])
         iterations: list[dict[str, Any]] = []
         for idx in range(1, iterations_k + 1):
             pw = initial_parent if idx == 1 else ('latest' if carry_over_best else initial_parent)
@@ -3202,12 +3210,36 @@ class ContinuousRunController:
 
         command = (self._wave_executor.command_for(target_profile)
                    if self._wave_executor is not None and self._iteration_runner is None else None)
+        if release_gate:
+            if command != [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                raise GateError('pending', 'managed_executor_unavailable')
+            campaign['release_gate'] = release_gate
+            if previous := self.release_campaigns.read(release_gate['m2_sha']):
+                return previous
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:
                 active = self._campaigns[self._active_id]
                 if active.get('status') in {'running', 'stopping_after_current'}:
                     raise ValueError(f"Continuous run {self._active_id} is already running; stop it before starting another.")
+            claim = self.release_campaigns.claim() if release_gate else None
+            if claim is not None:
+                claim.__enter__()
+                try:
+                    path = self.release_campaigns.path(release_gate['m2_sha'])
+                    if path.is_file():
+                        from .release_gate.contract import read_object
+                        previous = read_object(path)
+                        claim.__exit__(None, None, None)
+                        return previous
+                    from .release_gate.campaigns import lease
+                    with lease(self.release_campaigns.wave_root / '.gui-wave.lock'):
+                        if (self.release_campaigns.wave_root / f'gui-wave-{campaign_id}-iter1').exists():
+                            raise GateError('failed', 'campaign_identity_collision')
+                    self.release_campaigns.save(campaign)
+                except BaseException:
+                    claim.__exit__(*sys.exc_info())
+                    raise
             self._campaigns[campaign_id] = campaign
             self._order.append(campaign_id)
             if len(self._order) > 16:
@@ -3217,14 +3249,30 @@ class ContinuousRunController:
                     self._threads.pop(evict, None)
             self._active_id = campaign_id
             thread = threading.Thread(
-                target=self._execute_campaign,
-                args=(campaign_id, command),
+                target=self._run_claimed_campaign,
+                args=(campaign_id, command, claim),
                 name=f'cockpit-{campaign_id}',
                 daemon=True,
             )
             self._threads[campaign_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                if claim is not None:
+                    claim.__exit__(*sys.exc_info())
+                raise
             return self._snapshot_campaign(campaign)
+
+    def _run_claimed_campaign(self, campaign_id, command, claim):
+        try:
+            self._execute_campaign(campaign_id, command)
+        finally:
+            if claim is not None:
+                try:
+                    with self._lock:
+                        self.release_campaigns.save(self._campaigns[campaign_id])
+                finally:
+                    claim.__exit__(None, None, None)
 
     def _execute_campaign(self, campaign_id: str, command: list[str] | None = None) -> None:
         runner = self._iteration_runner or self._default_run_iteration
@@ -3268,6 +3316,9 @@ class ContinuousRunController:
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
+                if camp.get('release_gate'):
+                    spec['release_gate'] = camp['release_gate']
+                    self.release_campaigns.save(camp)
                 camp_copy = self._snapshot_campaign(camp)
 
             try:
@@ -3284,6 +3335,9 @@ class ContinuousRunController:
                         it['finished_at'] = time.time()
                         it['note'] = sanitize(str(exc))[:240]
                         camp['error'] = it['note']
+                        if camp.get('release_gate'):
+                            from .release_gate.contract import GateError
+                            camp['release_error'] = exc.reason if isinstance(exc, GateError) else 'wave_failed'
                         camp['status'] = 'failed'
                         camp['updated_at'] = it['finished_at']
                         camp['updated_at_iso'] = iso_utc(camp['updated_at'])
@@ -3308,6 +3362,8 @@ class ContinuousRunController:
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
+                if camp.get('release_gate'):
+                    camp['release_evidence'] = outcome.get('release_evidence')
                 camp['updated_at'] = it['finished_at']
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3323,7 +3379,8 @@ class ContinuousRunController:
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
-                camp['status'] = 'completed'
+                camp['status'] = ('stopped_gracefully' if camp.get('release_gate') and camp['stop_after_current']
+                                  else 'completed')
                 camp['updated_at'] = time.time()
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3337,6 +3394,8 @@ class ContinuousRunController:
                 camp['status'] = 'stopping_after_current'
             camp['updated_at'] = time.time()
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+            if camp.get('release_gate'):
+                self.release_campaigns.save(camp)
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
@@ -3357,6 +3416,8 @@ class ContinuousRunController:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
             managed_ids = set(self._campaigns)
+        if self.release_campaigns is not None:
+            campaigns.extend(row for row in self.release_campaigns.recent() if row['campaign_id'] not in managed_ids)
         retained = [row for row in retained if row['campaign_id'] not in managed_ids]
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained

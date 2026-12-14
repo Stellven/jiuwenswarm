@@ -185,11 +185,16 @@ class FactoryCockpitService:
     def continuous_runs_status(self) -> dict[str, Any]:
         return public_cockpit_value(self.continuous_controller.status(), extra_secrets=self._secrets())
 
-    def start_continuous_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def start_continuous_run(self, payload: dict[str, Any], release_gate=None) -> dict[str, Any]:
         try:
-            res = self.continuous_controller.start_campaign(payload)
+            res = (self.continuous_controller.start_campaign(payload, release_gate=release_gate)
+                   if release_gate else self.continuous_controller.start_campaign(payload))
             return public_cockpit_value(res, extra_secrets=self._secrets())
         except ValueError as exc:
+            from jiuwenswarm.factory.release_gate.contract import GateError
+            if isinstance(exc, GateError):
+                raise HTTPException(409 if exc.state == 'pending' else 400,
+                                    {'state': exc.state, 'reason': exc.reason}) from None
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
     def stop_continuous_run_after_current(self, campaign_id: str) -> dict[str, Any]:
@@ -339,7 +344,11 @@ def attach_cockpit_routes(
     async def cockpit_continuous_runs_start(request: Request):
         check_origin(request)
         payload = await _read_optional_json(request, max_bytes=16384)
-        return await call(resolved_service.start_continuous_run, payload)
+        prepare = getattr(request.state, 'prepare_release', None)
+        if prepare is None:
+            return await call(resolved_service.start_continuous_run, payload)
+        release = await call(prepare, payload)
+        return await call(resolved_service.start_continuous_run, payload, release)
 
     @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
     async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):

@@ -347,7 +347,7 @@ def managed_batch_wave(tmp_path, monkeypatch):
     gpus = {"fixture-gpu-0": "0", "fixture-gpu-1": "1"}
     monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
     monkeypatch.setattr(gui_wave_executor, "_inputs",
-                        lambda _: {"profile": profile, "stock": stock, "model": stock, "cuda": tmp_path})
+                        lambda _, **_kw: {"profile": profile, "stock": stock, "model": stock, "cuda": tmp_path})
     monkeypatch.setattr(gui_wave_executor, "_source_revision", lambda *_: revision)
     monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: gpus)
     monkeypatch.setattr(gui_wave_executor, "check_isolation", lambda: None)
@@ -356,14 +356,31 @@ def managed_batch_wave(tmp_path, monkeypatch):
     requested, builds, measurements = [], [], []
     homes = {}
 
-    def run(count, outcomes):
-        async def compile_batch(grounding, directory, *, delivery_count, **_kwargs):
+    def run(count, outcomes, **spec_overrides):
+        release = spec_overrides.get("release_gate")
+        pack = None
+
+        async def compile_batch(grounding, directory, *, delivery_count, ontology_dir, **_kwargs):
+            nonlocal pack
             batch_id = grounding["task_id"]
             requested.append((batch_id, delivery_count))
             directory.mkdir()
-            (directory / "contract.yaml").write_text(yaml.safe_dump({
+            document = {
                 "subject": {"machine": {"name": BLUEZONE}, "engine": {"revision": revision}},
-            }))
+            }
+            if release:
+                from jiuwenswarm.factory.release_gate.ontology import PACK
+
+                catalog = gui_wave_executor.read_object(ontology_dir / "compiler/references/spark-pack-catalog.json")
+                pack = catalog["packs"][PACK]
+                document["subject"]["model"] = {
+                    "checkpoint": pack["model_id"], "pack_id": PACK, "quant": pack["quant"],
+                    "pack_manifest_sha256": pack["manifest_sha256"], "files": pack["manifest"]["files"],
+                }
+                document["delivery"] = {"mode": "source_only", "min_deliveries": delivery_count,
+                                        "max_deliveries": delivery_count}
+                document["obligations"] = []
+            (directory / "contract.yaml").write_text(yaml.safe_dump(document))
             return {"state": "succeeded"}
 
         async def plan_batch(_contract, path, **_kwargs):
@@ -396,6 +413,18 @@ def managed_batch_wave(tmp_path, monkeypatch):
                 status = {"state": "failed", "round": 3, "rounds": 3, "last_problems": problems}
                 ai_planner._write(path / "status.json", status)
                 return status
+            if release:
+                from jiuwenswarm.factory.release_gate.ontology import PACK
+
+                lanes = [f"deliver-{lane}" for lane in range(requested[-1][1])]
+                ai_planner._write(path / "graph.json", {
+                    "nodes": [{"kind": "deliver", "node_id": lane} for lane in lanes],
+                    "delivery_routes": [
+                        {"deliver_node_id": lane, "delivery_mode": "source_only", "pack_id": PACK,
+                         "pack_manifest_sha256": pack["manifest_sha256"]}
+                        for lane in lanes
+                    ],
+                })
             return {"state": "succeeded"}
 
         def handoff(_graph, home, **_kwargs):
@@ -412,7 +441,8 @@ def managed_batch_wave(tmp_path, monkeypatch):
                          "over_budget": size + 1}.get(outcome, size)
             for lane in range(delivered):
                 node_id = f"deliver-{lane}"
-                code.write_text(f"int candidate(void) {{ return {len(requested) * 100 + lane}; }}\n")
+                variant = 100 if outcome == "duplicate" and lane == 0 else len(requested) * 100 + lane
+                code.write_text(f"int candidate(void) {{ return {variant}; }}\n")
                 bundle = home / f"{node_id}.tar"
                 source = lab_build.make_bundle(checkout, revision, bundle)
                 artifacts[node_id] = {"location": bundle.name, "sha256": source["sha256"]}
@@ -439,12 +469,12 @@ def managed_batch_wave(tmp_path, monkeypatch):
             homes[home] = Mock(store=store, run=AsyncMock(return_value={
                 "outcome": (
                     "delivered" if outcome.startswith("bad_")
-                    or outcome in {"missing_custody", "over_budget", "retired_lanes"}
+                    or outcome in {"missing_custody", "over_budget", "retired_lanes", "duplicate"}
                     else "partial" if outcome in {"partial_active", "partial_empty"} else outcome
                 ),
                 "active_jobs": [{"state": "running"}] if outcome == "partial_active" else [],
             }))
-            return {"task_id": batch_id, "run_id": f"run-{len(requested)}"}
+            return {"task_id": batch_id, "run_id": f"{len(requested):024x}"}
 
         monkeypatch.setattr(intent_compiler, "compile_intent", compile_batch)
         monkeypatch.setattr(requirements, "load", lambda path: yaml.safe_load(path.read_text()))
@@ -456,7 +486,7 @@ def managed_batch_wave(tmp_path, monkeypatch):
                             node["node_id"] if node["evidence_ids"] else None)
         return asyncio.run(gui_wave_executor.execute_wave({
             "target_profile": BLUEZONE, "campaign_id": campaign, "prompt": "Improve decode throughput",
-            "dimension_shape": {"C": 1, "D": 1, "R": 1}, "deliveries_per_run": count,
+            "dimension_shape": {"C": 1, "D": 1, "R": 1}, "deliveries_per_run": count, **spec_overrides,
         }, wave))
 
     def build(_module, arguments, **_kwargs):
@@ -535,6 +565,45 @@ def test_managed_batch_recovery(managed_batch_wave, count, outcomes, sizes, surv
                 assert sorted(children) == ([size // 2, size - size // 2] if size > 1 else [])
     else:
         assert not receipts.exists()
+
+
+def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, monkeypatch):
+    from jiuwenswarm.factory.release_gate import contract as release_contract, deployment
+    from jiuwenswarm.factory.release_gate.evidence import _lineage
+
+    run, wave, requested, builds, _, _ = managed_batch_wave
+    sha = "0123456789ab" + "a" * 28
+    identity = {"executor_sha": sha, "source_tree": "b" * 40, "frontend_sha256": "c" * 64}
+    release = {**identity, **release_contract.workload(), "m2_sha": sha}
+    monkeypatch.setattr(deployment, "deployment", lambda: identity)
+    monkeypatch.setattr(deployment, "check_window", lambda *_a, **_kw: None)
+    benchmark = gui_wave_lab.benchmark
+
+    def fixture_benchmark(*args, release):
+        assert release["model"] == release_contract.MODEL
+        return benchmark(*args)
+
+    monkeypatch.setattr(gui_wave_lab, "benchmark", fixture_benchmark)
+    result = run(
+        release_contract.CAP,
+        {2: "timeout", 3: "duplicate", 4: "partial_empty", **dict.fromkeys(range(5, 19), "exhausted")},
+        release_gate=release, prompt=release_contract.prompt(), dimension_shape=release_contract.SHAPE,
+        iteration=1, iterations_k=1,
+    )
+    assert result["status"] == "completed"
+    assert [size for _, size in requested] == [4, 4, 2, 2] + [4] * 14
+    handoff = gui_wave_executor.read_object(wave / "wave-handoff.json")
+    assert handoff["counts"] == {"planned": 8, "admitted": 6, "distinct": 5}
+    assert len(builds) == len(set(builds)) == 5
+    assert {row["quant"] for row in handoff["deliveries"]} == {"Q4_K_M"}
+    first, retry = handoff["pipeline"]
+    assert (first["batch_id"], retry["batch_id"], retry["retry_of"]) == (
+        requested[0][0], requested[2][0], requested[1][0],
+    )
+    for batch in _lineage(handoff["pipeline"]):
+        assert batch["task_id"] in {first["batch_id"], retry["batch_id"]}
+        assert batch["contract_sha256"] == lab_build.sha256_file(wave / batch["intent_id"] / "contract.yaml")
+        assert batch["graph_sha256"] == lab_build.sha256_file(wave / batch["plan_id"] / "graph.json")
 
 
 @pytest.mark.parametrize(("outcome", "error", "match"), [
