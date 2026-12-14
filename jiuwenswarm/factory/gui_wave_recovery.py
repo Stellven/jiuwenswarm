@@ -119,6 +119,9 @@ class Batch:
     grants: list
     state: str
     sources: list
+    revision: str
+    source_mirror: Path | None
+    parent: dict
 
 
 def _check_intent(directory, request, task_id, metadata, graph, accepted):
@@ -158,7 +161,7 @@ def _check_intent(directory, request, task_id, metadata, graph, accepted):
     count = status.get('delivery_count')
     require(type(count) is int and 0 < count <= request['deliveries_per_run']
             and len(graph['delivery_routes']) == count, 'Invalid admitted delivery count')
-    return contract_digest, count, requirements.engine_info(contract)['revision'], anchor['engine']['revision']
+    return contract_digest, count, requirements.engine_info(contract)['revision'], anchor['engine']['revision'], parent
 
 
 def inspect_batch(directory, request, home):
@@ -188,7 +191,7 @@ def inspect_batch(directory, request, home):
         if expected or (handoff / name).exists():
             require(expected == file_digest(plan_dir / name) == file_digest(handoff / name),
                     'Factory auxiliary input differs from accepted Planner output')
-    intent_sha, count, revision, anchor = _check_intent(
+    intent_sha, count, revision, anchor, parent = _check_intent(
         directory, request, task_id, metadata, graph, record,
     )
     require(file_digest(handoff / 'task_input.yaml') == intent_sha,
@@ -208,6 +211,7 @@ def inspect_batch(directory, request, home):
             and envelope['source']['pre_integration_commit'].startswith(revision),
             'Factory task differs from the admitted source lineage')
     checkout = metadata['checkout']
+    source = None
     if envelope['constraints'].get('local_commits') or checkout.get('prepared'):
         from .lab_build import _git
         workspace = home / 'agent-workspace'
@@ -277,7 +281,8 @@ def inspect_batch(directory, request, home):
     signature = dict(pipeline, intent=intent_sha, admission=receipt, task=digest(encoded(task).encode()),
                      envelope=file_digest(handoff / 'task.json'), session=file_digest(state_path),
                      graph=digest(encoded(current).encode()))
-    return Batch(home, task_id, pipeline, signature, count, task['allowed_effects'], action, sources)
+    return Batch(home, task_id, pipeline, signature, count, task['allowed_effects'], action, sources,
+                 revision, source, parent)
 
 
 def certify_completion(directory, request):
@@ -291,12 +296,17 @@ def certify_completion(directory, request):
             and handoff.get('parent_winner') == (request.get('parent') or {}).get('id'),
             'Completion belongs to a different campaign request')
     batches = [inspect_batch(directory, request, home) for home in batch_dirs(directory)]
+    pipeline = handoff['pipeline']
     require(all(batch.state == 'batch_delivered' for batch in batches)
-            and handoff['pipeline'] == [batch.pipeline for batch in batches]
+            and len(pipeline) == len(batches)
+            and all(all(record.get(key) == value for key, value in batch.pipeline.items())
+                    and record.get('batch_id', batch.task_id) == batch.task_id
+                    and record.get('requested_size', batch.count) == batch.count
+                    for record, batch in zip(pipeline, batches, strict=True))
             and sum(batch.count for batch in batches) == request['deliveries_per_run']
             and result['intent_id'] == batches[0].pipeline['intent_id'],
             'Incomplete or inconsistent Factory batches in wave completion')
-    sources = {(row['package_id'], row['node_id'], encoded(row['source']))
+    sources = {(row['package_id'], row['node_id'], encoded(row['source'])): row['bundle_sha256']
                for batch in batches for row in batch.sources}
     deliveries = handoff['deliveries']
     require(deliveries and len({row['combo_id'] for row in deliveries}) == len(deliveries)
@@ -304,6 +314,9 @@ def certify_completion(directory, request):
             and len(deliveries) <= request['deliveries_per_run']
             and all((row['package_id'], row['node_id'], encoded(row['source'])) in sources for row in deliveries),
             'Wave deliveries differ from the admitted source custody')
+    require(all('bundle_sha256' not in row or row['bundle_sha256']
+                == sources[row['package_id'], row['node_id'], encoded(row['source'])] for row in deliveries),
+            'Wave bundle digest differs from original Factory custody')
     winner = result['winner']
     winning_source = next(row['source'] for row in deliveries if row['combo_id'] == winner['id'])
     require(all(winning_source[key] == winner[key] for key in ('base_commit', 'head_tree')),
@@ -318,6 +331,8 @@ def certify_completion(directory, request):
             'Completion lacks matching paired GPU evidence')
     pins['lab/inputs.json'] = inputs_sha
     board = object_file(directory / f'{wave}-leaderboard.json')
+    require(len({row['id'] for row in board['results']}) == len(board['results']),
+            'Retained leaderboard has duplicate candidate IDs')
     winner_row = next(row for row in board['results'] if row['id'] == winner['id'])
     for tier in ('tier1', 'tier2'):
         receipt = directory / 'lab' / f"{winner['id']}-{tier}.json"
@@ -431,14 +446,8 @@ def recovery(root, campaign_id, iteration, batch_index, *, expected=None, rollba
         require(current == {k: v for k, v in report.items() if k != 'reviewer_configured'}
                 and current['checkpoint'] == expected, 'Recovery checkpoint changed; repeat the diagnostic')
         if action == 'consume_completion':
-            path, campaign, row, _ = _campaign(root, campaign_id, iteration)
-            from .cockpit_adapters import apply_iteration_completion
-            apply_iteration_completion(campaign, row, detail, time.time())
-            campaign.pop('phase', None)
-            if campaign['status'] == 'running':
-                campaign['phase'] = 'Awaiting next iteration'
-            atomic_json(path, campaign)
-            return dict(current, action='completion_consumed', campaign_status=campaign['status'])
+            status = consume_completion(root, campaign_id, iteration, detail)
+            return dict(current, action='completion_consumed', campaign_status=status)
 
         try:
             worker_preflight()
@@ -448,14 +457,32 @@ def recovery(root, campaign_id, iteration, batch_index, *, expected=None, rollba
         pinned, _ = _gpu_pin(directory)
         require(not pinned or set(gpus) == pinned, 'Physical GPUs differ from retained Lab pins')
         locks.enter_context(gpu_locks(gpus))
-        controller = Controller(detail.home, grants=detail.grants)
-        try:
-            result = asyncio.run(controller._run(detail.task_id, nullcontext()))
-        finally:
-            controller.store.close()
+        result = resume_admitted_batch(detail)
         outcome = result.get('outcome')
         return dict(current, action='batch_released', factory_outcome=outcome
                     if outcome in TERMINAL | {'partial', 'paused', 'waiting'} else 'unconfirmed')
+
+
+def consume_completion(root, campaign_id, iteration, result):
+    from .cockpit_adapters import apply_iteration_completion
+
+    path, campaign, row, directory = _campaign(root, campaign_id, iteration)
+    _active_request(campaign, row, directory, iteration)
+    apply_iteration_completion(campaign, row, result, time.time())
+    campaign.pop('phase', None)
+    if campaign['status'] == 'running':
+        campaign['phase'] = 'Awaiting next iteration'
+    atomic_json(path, campaign)
+    return campaign['status']
+
+
+def resume_admitted_batch(batch):
+    # The caller holds this store's existing Controller flock.
+    controller = Controller(batch.home, grants=batch.grants)
+    try:
+        return asyncio.run(controller._run(batch.task_id, nullcontext()))
+    finally:
+        controller.store.close()
 
 
 def main(argv):
@@ -464,6 +491,8 @@ def main(argv):
     parser.add_argument('--campaign', required=True)
     parser.add_argument('--iteration', type=int, required=True)
     parser.add_argument('--batch', type=int, default=1)
+    parser.add_argument('--continue-campaign', action='store_true',
+                        help='Continue the original wave and the remaining campaign schedule')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--apply', metavar='CHECKPOINT')
     mode.add_argument('--rollback-dry-run', action='store_true')
@@ -475,8 +504,13 @@ def main(argv):
         env = worker_environment()
         os.environ.clear()
         os.environ.update(env)
-        report = recovery(root, args.campaign, args.iteration, args.batch,
-                          expected=args.apply, rollback=args.rollback_dry_run)
+        if args.continue_campaign:
+            from .gui_campaign_continuation import continue_campaign
+            report = continue_campaign(root, args.campaign, args.iteration, expected=args.apply,
+                                       rollback=args.rollback_dry_run)
+        else:
+            report = recovery(root, args.campaign, args.iteration, args.batch,
+                              expected=args.apply, rollback=args.rollback_dry_run)
     except RecoveryError as exc:
         print(json.dumps(dict(action='blocked', reason=str(exc))))
         return 2

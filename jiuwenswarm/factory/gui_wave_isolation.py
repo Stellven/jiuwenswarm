@@ -15,6 +15,12 @@ import sysconfig
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
+class _GpuLease:
+    def __init__(self, gpus):
+        self.gpus = frozenset(gpus)
+        self.active = True
+
+
 @contextmanager
 def file_lease(path, conflict, *, create=False):
     """Use the incumbent lock inode. Recovery never provisions an ownership lock."""
@@ -34,6 +40,7 @@ def file_lease(path, conflict, *, create=False):
 
 @contextmanager
 def gpu_locks(gpus):
+    gpus = frozenset(gpus)
     root = os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
@@ -53,6 +60,22 @@ def gpu_locks(gpus):
             raise RuntimeError(f'Bluezone GPU is already reserved ({gpu})') from exc
         except OSError as exc:
             raise RuntimeError('Bluezone GPU lock directory or provisioned lock file is unavailable') from exc
+        lease = _GpuLease(gpus)
+        try:
+            yield lease
+        finally:
+            lease.active = False
+
+
+@contextmanager
+def measurement_lease(gpus, existing=None):
+    """A nested Lab stage may use the campaign's still-open physical lease."""
+    if existing is None:
+        with gpu_locks(gpus):
+            yield
+    else:
+        if not isinstance(existing, _GpuLease) or not existing.active or not set(gpus) <= existing.gpus:
+            raise ValueError('Measurement does not own the requested physical GPU lease')
         yield
 
 

@@ -13,7 +13,7 @@ from jiuwenswarm.factory import gui_wave_recovery as recovery
 from jiuwenswarm.factory import planner, run_pause, scheduler_handoff, taskgraph
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor, wave_id
-from jiuwenswarm.factory.gui_wave_isolation import file_lease, gpu_locks
+from jiuwenswarm.factory.gui_wave_isolation import file_lease, gpu_locks, measurement_lease
 from jiuwenswarm.factory.lab_manager import LabManager
 from jiuwenswarm.factory.store import Store
 
@@ -79,25 +79,33 @@ def retained(tmp_path, monkeypatch, request):
     intent = directory / 'intent-fixture'
     plan_dir = directory / 'plan-fixture'
     home = directory / 'factory-1'
-    for folder in (intent, plan_dir, root / '.campaigns', directory / 'lab'):
+    continuation = getattr(request, 'param', None) == 'continue'
+    for folder in (intent, plan_dir, root / '.campaigns'):
         folder.mkdir(parents=True)
     (root / '.gui-wave.lock').touch()
     prompt = 'Improve fixture decode'
-    spec = dict(prompt=prompt, iteration=1, iterations_k=2, deliveries_per_run=1,
+    count = 2 if continuation else 1
+    iterations = 5 if continuation else 2
+    spec = dict(prompt=prompt, iteration=1, iterations_k=iterations, deliveries_per_run=count,
                 campaign_id=CAMPAIGN, target_profile=BLUEZONE, dimension_shape={'C': 1, 'D': 1, 'R': 1},
                 wave_id=directory.name, parent=None, parent_winner=None, resolved_parent_winner=None)
-    active = dict(iteration=1, status='running', wave_id=directory.name, deliveries_budget=1,
+    active = dict(iteration=1, status='running', wave_id=directory.name, deliveries_budget=count,
                   best_candidate_id=None, best_decode_tok_s=None, intent_id=None, note='')
     campaign = dict(schema='factory.continuous-run/1', campaign_id=CAMPAIGN, status='running',
                     target_profile=BLUEZONE, execution_mode='live', dimension_shape=spec['dimension_shape'],
-                    iterations_k=2, current_iteration=1, completed_iterations=0, wave_id=directory.name,
-                    deliveries_per_run=1, stop_after_current=False, prompt=prompt, error=None, best_tok_s=None,
-                    iterations=[active, dict(iteration=2, status='pending')])
+                    iterations_k=iterations, current_iteration=1, completed_iterations=0, wave_id=directory.name,
+                    deliveries_per_run=count, stop_after_current=False, prompt=prompt, error=None, best_tok_s=None,
+                    carry_over_best=True, initial_parent_winner=None,
+                    iterations=[active, *(dict(iteration=i, status='pending', deliveries_budget=count,
+                                               intent_id=None, best_candidate_id=None, note='')
+                                          for i in range(2, iterations + 1))])
     campaign_path = root / '.campaigns' / f'{CAMPAIGN}.json'
     put(campaign_path, campaign)
     put(directory / 'wave-request.json', spec)
-    put(directory / 'lab/inputs.json', {'gpu_ids': GPUS})
-    put(directory / 'lab/stock-tier1.json', {'results': ['pre-existing synthetic measurement']})
+    if not continuation:
+        (directory / 'lab').mkdir()
+        put(directory / 'lab/inputs.json', dict(gpu_ids=GPUS, quant='Q4_K_M', suite='bluezone-varied-decode-v1'))
+        put(directory / 'lab/stock-tier1.json', {'results': ['pre-existing synthetic measurement']})
 
     checkout = tmp_path / 'engine'
     git(tmp_path, 'init', '-q', str(checkout))
@@ -133,7 +141,7 @@ def retained(tmp_path, monkeypatch, request):
     nodes = dict(format='factory.node-contracts/2', nodes=[declaration])
     write_contract(plan_dir, nodes)
     plan = planner.contract_plan(None, None, nodes)
-    graph_task_id = getattr(request, 'param', plan_dir.name)
+    graph_task_id = 'plan-unrelated' if getattr(request, 'param', None) == 'plan-unrelated' else plan_dir.name
     graph = dict(schema='factory.taskgraph/1', task_id=graph_task_id, nodes=plan['nodes'], planner_run_id=plan_dir.name,
                  graph_id=plan_dir.name, intent_run_id=intent.name, contract_digest=contract_sha,
                  provenance={'parent': {'run_id': seed, 'commit': revision, 'tree': tree}},
@@ -192,6 +200,7 @@ def test_legacy_diagnostic_rollback_and_reviewer_gate(retained):
     assert cli(root, '--rollback-dry-run') == dict(
         report, rollback='quiesce_runner_and_preserve_checkpoints', files_changed=0,
     )
+    assert cli(root, '--continue-campaign')['lab_checkpoint'] == 'legacy_q4_k_m_varied_decode'
     assert 'reviewer' in cli(root, '--apply', report['checkpoint'], code=2)['reason']
     direct = subprocess.run([sys.executable, '-B', '-m', 'jiuwenswarm.factory.gui_wave_executor',
                              str(directory / 'wave-request.json'), str(directory / 'wave-result.json')],
@@ -320,7 +329,7 @@ def test_same_store_resume_and_original_campaign_completion(retained, monkeypatc
     put(directory / 'wave-handoff.json', dict(
         schema='factory.wave-handoff/1', campaign_id=directory.name, continuous_campaign_id=CAMPAIGN,
         target_profile=BLUEZONE, dimension_shape={'C': 1, 'D': 1, 'R': 1},
-        pipeline=[batch.pipeline], gpu_ids=GPUS, vram_limit_mib=200,
+        pipeline=[dict(batch.pipeline, requested_size=1, batch_id=task_id)], gpu_ids=GPUS, vram_limit_mib=200,
         deliveries=[dict(combo_id=winner, source=source['source'], package_id=source['package_id'],
                          node_id=source['node_id'])],
     ))
@@ -346,3 +355,189 @@ def test_same_store_resume_and_original_campaign_completion(retained, monkeypatc
     assert cli(root, '--apply', preview['checkpoint'])['action'] == 'already_consumed'
     assert cli(root, '--rollback-dry-run')['files_changed'] == 0
     assert snapshot(root) == after and calls == [task_id]
+
+
+@pytest.mark.parametrize('retained', ['continue'], indirect=True)
+def test_continuation_runs_only_remaining_batches_and_iterations(retained, monkeypatch, tmp_path, capsys):
+    from jiuwenswarm.factory import ai_planner, controller, gui_campaign_continuation as continuation
+    from jiuwenswarm.factory import gui_wave_executor as worker
+    from jiuwenswarm.factory import gui_wave_lab, intent_compiler, tla_check
+
+    root, directory, home, task_id, campaign_path, _, original_package = retained
+    assert worker.wave_batch_sizes(128 - 4) == [4] * 31
+    monkeypatch.setattr(tla_check, 'MAX_PARALLEL', 1)
+    monkeypatch.setenv('FACTORY_PLANNER_MAX_PARALLEL', '1')
+    monkeypatch.setattr(worker, 'worker_preflight', lambda: None)
+    monkeypatch.setattr(worker, 'check_isolation', lambda: None)
+    monkeypatch.setattr(worker, '_gpu_ids', lambda: dict(zip(GPUS, ('0', '1'))))
+    lease_dir = tmp_path / 'physical-leases'
+    lease_dir.mkdir()
+    for gpu in GPUS:
+        (lease_dir / f'{gpu}.lock').touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(lease_dir))
+    monkeypatch.setenv('FACTORY_SOURCE_MIRROR_DIR', str(tmp_path / 'initial-mirror'))
+    profile = tmp_path / 'profile.json'
+    put(profile, {'top_ops': [{'op': 'MUL_MAT', 'shape': [32], 'gpu_us_per_token': 1}]})
+    monkeypatch.setattr(worker, '_inputs', lambda _: {'profile': profile, 'cuda': tmp_path})
+    templates = {name: json.loads((directory / 'plan-fixture' / f'{name}.json').read_text())
+                 for name in ('contract', 'plan', 'task', 'graph')}
+    original_contract = yaml.safe_load((directory / 'intent-fixture/contract.yaml').read_text())
+    submitted, turned, measured = [], [], []
+
+    async def compile_fixture(grounding, output, **options):
+        submitted.append((grounding['task_id'], options['delivery_count'], options.get('parent_run')))
+        output.mkdir()
+        put(output / 'raw_input.json', grounding)
+        contract = yaml.safe_load(yaml.safe_dump(original_contract))
+        contract['subject']['engine']['revision'] = grounding['anchors']['engine']['revision']
+        payload = yaml.safe_dump(contract).encode()
+        (output / 'contract.yaml').write_bytes(payload)
+        document = dict(state='succeeded', outcome='accepted', delivery_mode='source_only',
+                        contract_sha256=recovery.digest(payload), delivery_count=options['delivery_count'],
+                        **{name: options.get(name) for name in ('parent_run', 'parent_commit', 'parent_tree')})
+        put(output / 'status.json', document)
+        return document
+
+    async def plan_fixture(contract, output, *, intent_run_id, raw_contract_yaml, **_):
+        output.mkdir()
+        intent = output.parent / intent_run_id
+        source_task = json.loads((intent / 'raw_input.json').read_text())
+        revision = source_task['anchors']['engine']['revision']
+        graph = dict(templates['graph'], graph_id=output.name, task_id=output.name, planner_run_id=output.name,
+                     intent_run_id=intent_run_id, contract_digest=recovery.digest(raw_contract_yaml))
+        task = dict(templates['task'], task_id=source_task['task_id'],
+                    source=dict(templates['task']['source'], pre_integration_commit=revision))
+        for name, doc in [('contract', templates['contract']), ('plan', templates['plan']), ('graph', graph), ('task', task)]:
+            put(output / f'{name}.json', doc)
+        (output / 'task_input.yaml').write_bytes(raw_contract_yaml)
+        put(output / 'plan-record.json', dict(format='factory.plan-record/1', outcome='accepted',
+                                             intent_run_id=intent_run_id, contract_digest=graph['contract_digest'],
+                                             outputs={key: recovery.file_digest(output / key)
+                                                      for key in scheduler_handoff.DELIVERABLE}))
+        return {'state': 'succeeded'}
+
+    monkeypatch.setattr(intent_compiler, 'compile_intent', compile_fixture)
+    monkeypatch.setattr(ai_planner, 'synthesize', plan_fixture)
+    ingest = scheduler_handoff.ingest_graph_for_scheduler
+
+    def admit_fixture(graph, destination, **kwargs):
+        receipt = ingest(graph, destination, **kwargs)
+        with Store(destination) as store:
+            finalize_planned_node(store, receipt['task_id'], 'deliver')
+        return receipt
+
+    monkeypatch.setattr(scheduler_handoff, 'ingest_graph_for_scheduler', admit_fixture)
+
+    def factory(owner, *, grants=None):
+        if grants is None:
+            return Controller(owner)
+        ctrl = Controller(owner, grants=grants)
+
+        async def actor(_query):
+            tid, = [row[0] for row in ctrl.store._db.execute('SELECT task_id FROM tasks')]
+            turned.append(tid)
+            with pytest.raises(RuntimeError, match='reserved'), gpu_locks(GPUS):
+                pass
+            manager = LabManager(ctrl.store, route='mailbox')
+            if owner == home:
+                package = original_package
+            else:
+                task = ctrl.store.get_task(tid)
+                checkout = owner / 'agent-workspace' / task['source']['subpath']
+                (checkout / 'code').write_text(tid)
+                shipped = manager.source_bundle(tid, checkout, task['source']['pre_integration_commit'], include_base=True)
+                request = lab_task(dict(stock=shipped['subject'], cache=shipped['subject']))
+                request['contract']['id'] = tid
+                package = manager.compose(tid, request, contract_id=task['contract_id'], node_id='deliver')['package_id']
+            manager.send(tid, package, 'candidate', actor_node='deliver')
+            yield {'event': 'chat.final'}
+
+        ctrl.facade = actor
+        return ctrl
+
+    monkeypatch.setattr(controller, 'Controller', factory)
+    monkeypatch.setattr(recovery, 'Controller', factory)
+
+    def build_fixture(_module, args, **_):
+        action, _, cache, _ = args
+        assert action == 'build'
+        binary = cache / 'llama-server'
+        binary.write_text('offline synthetic build')
+        return {'app': str(cache), 'executable_sha256': recovery.file_digest(binary)}
+
+    def measure_fixture(folder, _inputs, gpus, contenders, _vram_limit, *, lease):
+        assert lease is not None and set(gpus) == set(GPUS)
+        with measurement_lease(gpus, lease), pytest.raises(RuntimeError, match='reserved'), gpu_locks(gpus):
+            pass
+        assert len(contenders) == 2
+        measured.append(folder.name)
+        lab = folder / 'lab'
+        lab.mkdir()
+        put(lab / 'inputs.json', {'gpu_ids': GPUS})
+        rows = []
+        for i, candidate in enumerate(contenders):
+            pair = [dict(gpu=gpu, parity=True, decode_tok_s=200 + i, ttft_p95_ms=1, itl_p95_ms=1, vram_peak_mib=100)
+                    for gpu in GPUS]
+            for tier in ('tier1', 'tier2'):
+                put(lab / f"{candidate['id']}-{tier}.json", {'results': pair})
+            rows.append(dict(id=candidate['id'], parity=True, stage1_ok=True, decode_tok_s=200 + i,
+                             gpu_results={'tier1': pair, 'tier2': pair}))
+        return rows
+
+    monkeypatch.setattr(worker, 'lab_python', build_fixture)
+    monkeypatch.setattr(gui_wave_lab, 'benchmark', measure_fixture)
+    before = snapshot(root)
+    initial = cli(root, '--continue-campaign')
+    assert initial['action'] == 'resume_batch' and initial['planned_batch_sizes'] == [1]
+    assert (initial['iterations_k'], initial['remaining_iterations']) == (5, 4)
+    assert cli(root, '--continue-campaign', '--rollback-dry-run')['files_changed'] == 0
+    assert snapshot(root) == before
+
+    def interrupt_checkpoint(_stage):
+        raise RuntimeError('offline interruption between iterations')
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(continuation, '_begin_iteration', interrupt_checkpoint)
+        with pytest.raises(RuntimeError, match='offline interruption'):
+            continuation.continue_campaign(root, CAMPAIGN, 1, expected=initial['checkpoint'])
+    campaign = json.loads(campaign_path.read_text())
+    assert campaign['completed_iterations'] == 1 and len(measured) == 1
+    assert submitted == [(f'{directory.name}-batch2', 1, 'fixture-original-seed')]
+    assert turned == [task_id, f'{directory.name}-batch2']
+    assert all(snapshot(directory / folder) == {
+        name.removeprefix(f'{directory.name}/{folder}/'): sha for name, sha in before.items()
+        if name.startswith(f'{directory.name}/{folder}/')
+    } for folder in ('intent-fixture', 'plan-fixture'))
+    next_stage = cli(root, '--continue-campaign')
+    assert (next_stage['action'], next_stage['iteration'], next_stage['remaining_iterations']) == (
+        'start_next_iteration', 2, 3,
+    )
+    assert recovery.main(['--root', str(root), '--campaign', CAMPAIGN, '--iteration', '1',
+                          '--continue-campaign', '--apply', next_stage['checkpoint']]) == 0
+    final = json.loads(capsys.readouterr().out.splitlines()[-1])
+    wave_ids = [wave_id(CAMPAIGN, iteration) for iteration in range(1, 6)]
+    assert final['campaign_status'] == 'completed' and final['completed_iterations'] == 5
+    assert measured == wave_ids
+    assert submitted[1:] == [(f'{current}-batch{batch}', 1, previous)
+                             for previous, current in zip(wave_ids, wave_ids[1:]) for batch in (1, 2)]
+    assert turned.count(task_id) == 1 and len(turned) == 10
+    assert sorted(p.name for p in root.glob('gui-wave-*')) == wave_ids
+    assert list(root.glob('.campaigns/*.json')) == [campaign_path]
+    after = snapshot(root)
+    assert cli(root, '--continue-campaign', '--apply', next_stage['checkpoint'])['campaign_status'] == 'completed'
+    assert snapshot(root) == after
+
+
+@pytest.mark.parametrize('retained', ['continue'], indirect=True)
+def test_continuation_stops_at_an_ambiguous_stage(retained):
+    root, directory, *_ = retained
+    (directory / 'builds').mkdir()
+    report = cli(root, '--continue-campaign')
+    assert report['action'] == 'wave_stage_unresolved'
+    before = snapshot(root)
+    assert cli(root, '--continue-campaign', '--apply', report['checkpoint']) == report
+    assert snapshot(root) == before
+    (directory / 'intent-unadmitted').mkdir()
+    assert cli(root, '--continue-campaign', code=2)['reason'] == (
+        'Unadmitted Intent or Planner work requires reconciliation'
+    )

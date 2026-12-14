@@ -116,8 +116,8 @@ def _verify(data, job):
     return doc
 
 
-def capture(directory, inputs, gpus, candidate):
-    from .gui_wave_isolation import gpu_locks, lab_python
+def capture(directory, inputs, gpus, candidate, *, lease=None):
+    from .gui_wave_isolation import lab_python, measurement_lease
     gpu = next(iter(gpus))
     name, binary = candidate['id'], candidate['binary']
     job = _identity(directory, name, gpu)
@@ -127,7 +127,7 @@ def capture(directory, inputs, gpus, candidate):
     else:
         job['tools'], mounts = _tools(job['tier'])
         job['peak'] = os.environ.get('FACTORY_LAB_FP32_PEAK_TFLOPS')
-        with gpu_locks([gpu]):
+        with measurement_lease([gpu], lease):
             doc = lab_python(
                 'jiuwenswarm.factory.gui_wave_lab',
                 ('profile', binary, inputs['model'], inputs['cuda'], json.dumps(job)),
@@ -144,13 +144,13 @@ def capture(directory, inputs, gpus, candidate):
                 status=doc['status'], counters=doc['tier3b']['status'])
 
 
-def finalists(directory, inputs, gpus, contenders, ranked, options):
+def finalists(directory, inputs, gpus, contenders, ranked, options, *, lease=None):
     refs = {}
     for row in ranked[:options['finalists']]:
         name = row['id']
         try:
             candidate = next(c for c in contenders if c['id'] == name)
-            ref = capture(directory, inputs, gpus, candidate)
+            ref = capture(directory, inputs, gpus, candidate, **({'lease': lease} if lease is not None else {}))
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, IndexError, StopIteration,
                 subprocess.SubprocessError) as exc:
             ref = dict(candidate_id=name, status='failed', reason=type(exc).__name__)

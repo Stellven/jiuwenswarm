@@ -14,7 +14,7 @@ from urllib.request import Request
 from pathlib import Path
 
 from .capability_capsules.cuda_op_timer.run import HTTP, _fetch
-from .gui_wave_isolation import gpu_locks, lab_python
+from .gui_wave_isolation import lab_python, measurement_lease
 
 PORT = 5175
 _LONG_CONTEXT_DOC = "\n".join(
@@ -224,14 +224,21 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
         raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
     return samples, max(usage)
 
-def benchmark(directory, inputs, gpus, contenders, vram_limit):
+def benchmark(directory, inputs, gpus, contenders, vram_limit, *, lease=None):
+    with measurement_lease(gpus, lease):
+        return _benchmark(directory, inputs, gpus, contenders, vram_limit, resume=lease is not None)
+
+
+def _benchmark(directory, inputs, gpus, contenders, vram_limit, *, resume):
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
 
     if len(set(gpus)) != 2:
         raise ValueError('The paired lab requires two distinct GPUs')
     evidence = directory / 'lab'
-    evidence.mkdir()
+    evidence.mkdir(exist_ok=resume)
+    if any(evidence.iterdir()):
+        raise ValueError('Paired Lab already has retained evidence')
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
     write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': list(gpus)})
 
@@ -255,7 +262,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
 
     stock = {'id': 'stock-q2-k', 'binary': inputs['stock']}
     candidates = {row['id']: row for row in contenders}
-    with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)
         if not all(row['parity'] for row in stock1):
             raise RuntimeError('Tier-1 stock measurements failed on the GPU pair')
