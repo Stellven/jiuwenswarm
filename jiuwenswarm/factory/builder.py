@@ -41,6 +41,10 @@ def _build_cache_key(request):
     source = request.get('source')
     if not isinstance(source, dict) or not source.get('tree') or not request.get('recipe_sha256'):
         return None
+    if request.get('target') == 'spark-gb10':
+        # Image provenance binds exact revisions and worker inputs, including pins
+        # omitted by the legacy tree-based receipt index.
+        return work_fingerprint(request)
     from . import build_cache
     deps = []
     dep = request.get('dependency')
@@ -66,6 +70,43 @@ def _build_cache_key(request):
         deps=deps,
         packaging=request.get('worker_sha256'),
     )
+
+
+def _retain_shared_receipt(store, source, attempt):
+    source_id = source['attempt_id']
+    source_task = source['task_id']
+    task_id, attempt_id = attempt['task_id'], attempt['attempt_id']
+    source_receipt = source_id + ':receipt'
+    if source_receipt not in source['result_refs']:
+        return []
+    receipt = json.loads(store.artifact_bytes(source_task, source_receipt))
+    refs = []
+
+    def retain(name, data, media='application/json', *, expected=None):
+        artifact_id = f'{attempt_id}:{name}'
+        artifact = store.put_artifact(task_id, artifact_id, data, media, attempt_id, expected=expected)
+        refs.append(artifact_id)
+        return dict(artifact_id=artifact_id, sha256=artifact['sha256'])
+
+    for field, name in (('prep', 'prep'), ('build_record', 'build-record'),
+                        ('image_check', 'image-check'), ('source_delta', 'source.diff')):
+        ref = receipt.get(field)
+        if ref is None:
+            continue
+        artifact_id = f'{source_id}:{name}'
+        if ref['artifact_id'] != artifact_id or artifact_id not in source['result_refs']:
+            raise ValueError(f'Shared build receipt does not cite its producer {name}')
+        artifact = store.read_artifact(source_task, artifact_id)
+        if artifact['producer_attempt'] != source_id or artifact['sha256'] != ref['sha256']:
+            raise ValueError(f'Shared build {name} ownership or digest differs from its receipt')
+        receipt[field] = ref | retain(name, store.home / artifact['location'], artifact['media_type'],
+                                      expected=(ref['sha256'], artifact['size']))
+    receipt.setdefault('source_request_fingerprint', source['fingerprint'])
+    receipt.update(reused=True, request_fingerprint=attempt['fingerprint'])
+    receipt['request'] = retain('request', encoded(dict(
+        fingerprint=attempt['fingerprint'], request=attempt['request'])).encode())
+    retain('receipt', encoded(receipt).encode())
+    return refs
 
 
 def latest_native_submission(store, task_id, node_id, generation):
@@ -335,15 +376,7 @@ class Builder:
                     ))
                     local_aid = local['attempt_id']
                     if source['state'] == 'succeeded':
-                        refs = []
-                        src_rec = source['attempt_id'] + ':receipt'
-                        if src_rec in (source.get('result_refs') or ()):
-                            try:
-                                rbytes = host.artifact_bytes(source['task_id'], src_rec)
-                                host.put_artifact(task_id, local_aid + ':receipt', rbytes, 'application/json', local_aid)
-                                refs = [local_aid + ':receipt']
-                            except Exception:
-                                pass
+                        refs = _retain_shared_receipt(host, source, local)
                         host.transition_attempt(task_id, local_aid, 'running')
                         handle = host.transition_attempt(task_id, local_aid, 'succeeded', result_refs=refs)
                     elif source['state'] == 'running':
@@ -402,6 +435,7 @@ class Builder:
                 # Native artifacts and their receipts are owned by the compiling task.
                 cache_key = None if native else _build_cache_key(request)
                 if cache_key is not None:
+                    spark = request.get('target') == 'spark-gb10'
                     cached = build_cache.lookup(host, cache_key, by=f'{task_id}:{node_id or idem_key}')
                     if isinstance(cached, dict):
                         cached_aid = cached.get('attempt_id')
@@ -412,6 +446,9 @@ class Builder:
                             ).fetchone()
                             if row is not None:
                                 source = host._decode('attempts', row)
+                            else:
+                                source = None
+                            if source is not None and (not spark or work_fingerprint(source['request']) == work_fp):
                                 handle = _handle_for(source, build_key=cache_key)
                                 host.record_reuse(
                                     work_fp, 'build', task_id, node_id or '', handle['attempt_id'], 'succeeded',
@@ -425,6 +462,8 @@ class Builder:
                                     node_id=node_id, source_task_id=source['task_id'], source_record_id=source['attempt_id'],
                                 )
                                 return handle
+                    # Spark image receipts must trace back to a compatible build attempt.
+                    if isinstance(cached, dict) and not spark:
                         attempt = host.create_attempt(task_id, dict(
                             kind='build', idem_key=idem_key, fingerprint=fp, request=request,
                             resources=dict(build_cache_key=cache_key, work_fingerprint=work_fp, reused=True),
@@ -521,28 +560,23 @@ class Builder:
         if src_aid:
             if attempt['state'] in {'succeeded', 'failed', 'cancelled'}:
                 return attempt
-            host = getattr(self.store, '_store', self.store)
             src = self.status(src_aid)
-            if src['state'] == 'running' and attempt['state'] == 'queued':
-                return host.transition_attempt(attempt['task_id'], attempt_id, 'running')
-            if src['state'] == 'succeeded':
-                if attempt['state'] == 'queued':
-                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
-                refs = []
-                src_rec = src_aid + ':receipt'
-                if src_rec in (src.get('result_refs') or ()):
-                    try:
-                        rbytes = host.artifact_bytes(src['task_id'], src_rec)
-                        host.put_artifact(attempt['task_id'], attempt_id + ':receipt', rbytes, 'application/json', attempt_id)
-                        refs = [attempt_id + ':receipt']
-                    except Exception:
-                        pass
-                return host.transition_attempt(attempt['task_id'], attempt_id, 'succeeded', result_refs=refs)
-            if src['state'] in {'failed', 'cancelled'}:
-                if attempt['state'] == 'queued' and src['state'] == 'failed':
-                    host.transition_attempt(attempt['task_id'], attempt_id, 'running')
-                return host.transition_attempt(attempt['task_id'], attempt_id, src['state'])
-            return attempt
+            host = getattr(self.store, '_store', self.store)
+            with self.jobs.locked():
+                attempt = self.jobs._get(attempt_id)
+                if attempt['state'] in {'succeeded', 'failed', 'cancelled'}:
+                    return attempt
+                task_id, state = attempt['task_id'], src['state']
+                if attempt['state'] == 'queued' and state in {'running', 'succeeded', 'failed'}:
+                    attempt = host.transition_attempt(task_id, attempt_id, 'running')
+                if state == 'succeeded':
+                    refs = _retain_shared_receipt(host, src, attempt)
+                    return host.transition_attempt(task_id, attempt_id, state, result_refs=refs)
+                if state == 'cancelled' and attempt['state'] == 'running':
+                    host.transition_attempt(task_id, attempt_id, 'cancel_requested')
+                if state in {'failed', 'cancelled'}:
+                    return host.transition_attempt(task_id, attempt_id, state)
+                return attempt
         # A sealed successful build outlives the worker queue that compiled it.
         if attempt['state'] == 'succeeded' and attempt_id + ':receipt' in attempt['result_refs']:
             return attempt

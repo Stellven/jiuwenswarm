@@ -263,6 +263,7 @@ def image_evidence(store, task_id, attempt, receipt):
                     delivery=request.get('delivery', 'image'), verify_image=request.get('verify_image', False))
     compilation = dict(attempt_id=attempt_id, image_id=receipt['image_id'], receipt=receipt_ref,
                        request=request_ref, build_record=record_ref, inputs=pins, settings=settings,
+                       **_fields(receipt, ('reused', 'source_request_fingerprint')),
                        **_fields(record, ('executable_sha256', 'flags', 'phase_seconds')))
     returned = []
     if delta := receipt.get('source_delta'):
