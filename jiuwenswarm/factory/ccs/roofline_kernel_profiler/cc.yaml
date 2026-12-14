@@ -23,11 +23,17 @@ capabilities:
     takes:
       target_profile:
         kind: text
+        optional: true
       measured_tok_s:
         kind: json
+        optional: true
       active_bytes_gb:
         kind: json
+        optional: true
       arithmetic_intensity_ratio:
+        kind: json
+        optional: true
+      kernel_profile:
         kind: json
         optional: true
     gives:

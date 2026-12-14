@@ -10,6 +10,30 @@ import tempfile
 from pathlib import Path
 
 
+def latest_kernel_profile(host, task_ids, *, target=None):
+    """Load the latest valid Lab profile from Scheduler-readable task reports."""
+    import json
+    from .kernel_profiler import profile_artifact
+
+    store = getattr(host, "_store", host)
+    if not task_ids:
+        return None
+    parameters = ",".join("?" for _ in task_ids)
+    rows = store._db.execute(
+        f"""SELECT task_id, obs_id, "values", source_artifacts FROM observations
+            WHERE task_id IN ({parameters}) AND kind='lab_report'
+            AND json_extract("values", '$.valid') = 1
+            AND EXISTS (SELECT 1 FROM json_each(source_artifacts)
+                        WHERE value LIKE '%:kernel-profile.json')
+            ORDER BY created DESC, rowid DESC LIMIT 32""",
+        tuple(task_ids),
+    )
+    for task_id, obs_id, values, artifacts in rows:
+        if evidence := profile_artifact(store, task_id, json.loads(artifacts), target=target):
+            return dict(evidence, task_id=task_id, observation_id=obs_id, request_id=json.loads(values)["request_id"])
+    return None
+
+
 def plan_matrix_batch(slots, **exploration):
     """Plan an opted-in batch from sealed Actor options and prior Lab measurements."""
     from .scheduler import plan_matrix_batch
@@ -450,6 +474,17 @@ def build_agent_context(host, task, node, final=None):
         branch_objective=node.get('objective') or node.get('title'),
         deterministic_verify=bool(final and not node_review(final)),
     )
+
+    if ordered_allowed and hasattr(getattr(host, "_store", host), "_db"):
+        constraints = task.get("execution_constraints") or task.get("constraints") or {}
+        if evidence := latest_kernel_profile(host, ordered_allowed, target=constraints.get("target_profile")):
+            profile = evidence.pop("profile")
+            context["kernel_profile"] = dict(
+                evidence, profiler_tier=profile["profiler_tier"], bottleneck_class=profile["bottleneck_class"],
+                top_kernels=[dict(row, name=row["name"][:150]) for row in profile["top_kernels"][:5]],
+                recommended_cc_targets=profile["recommended_cc_targets"],
+                timing_source=profile.get("provenance", {}).get("timing_source"),
+            )
 
     if node.get('kind') == 'deliver' and task.get('task_id'):
         from .scheduler import _host_records

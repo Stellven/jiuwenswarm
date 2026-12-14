@@ -42,6 +42,26 @@ def _req_pos_float(val: object, name: str) -> float:
 
 
 def _profile_decode(inp: dict) -> dict:
+    if "kernel_profile" in inp:
+        from jiuwenswarm.factory.kernel_profiler import load_profile
+
+        doc = load_profile(inp["kernel_profile"])
+        if doc is None:
+            raise ValueError("kernel_profile must be a profile document")
+        target = doc.get("provenance", {}).get("target_profile")
+        if inp.get("target_profile") and inp["target_profile"] != target:
+            raise ValueError("Kernel profile target differs from requested target")
+        # Keep model-facing output bounded. Full symbols and the remaining
+        # kernels stay in the original Lab artifact.
+        profile = {key: doc[key] for key in (
+            "schema", "profiler_tier", "bottleneck_class", "launch_overhead_ms", "dram_bytes_per_tok",
+            "achieved_gbps", "arithmetic_intensity",
+        )}
+        profile.update(top_kernels=[dict(row, name=row["name"][:150]) for row in doc["top_kernels"][:5]],
+                       target_profile=target, timing_source=doc.get("provenance", {}).get("timing_source"),
+                       cuda_device_count=doc.get("provenance", {}).get("cuda_device_count", 1))
+        return {"profile": profile,
+                "recommended_ccs": list(dict.fromkeys(row["cc_id"] for row in doc["recommended_cc_targets"]))}
     target = inp.get("target_profile")
     peak_bw, _ = _resolve_hw(target)
     tok_s = _req_pos_float(inp.get("measured_tok_s"), "measured_tok_s")
@@ -94,6 +114,25 @@ def _verify(inp: dict) -> dict:
     recs = inp.get("recommended_ccs")
     if not isinstance(prof, dict):
         return {"done": False, "checks": [{"name": "valid_profile_object", "ok": False}]}
+    if prof.get("schema") == "factory.kernel-profile/1":
+        try:
+            expected_peak, _ = _resolve_hw(prof.get("target_profile"))
+        except ValueError:
+            expected_peak = 0
+        achieved = prof.get("achieved_gbps")
+        count = prof.get("cuda_device_count", 1)
+        expected_peak *= count if type(count) is int and 1 <= count <= 16 else 0
+        checks = [
+            {"name": "valid_target", "ok": bool(expected_peak)},
+            {"name": "valid_bottleneck_class", "ok": prof.get("bottleneck_class") in (
+                "memory_bw", "compute", "launch_overhead", "hybrid")},
+            {"name": "physical_ceiling_plausible", "ok": achieved is None or
+             type(achieved) in (int, float) and 0 <= achieved <= expected_peak * 1.15},
+            {"name": "observed_kernels", "ok": bool(prof.get("top_kernels"))},
+            {"name": "valid_recommendations", "ok": isinstance(recs, list) and
+             all(isinstance(cc, str) and cc for cc in recs)},
+        ]
+        return {"done": all(check["ok"] for check in checks), "checks": checks}
     try:
         expected_peak, _ = _resolve_hw(prof.get("target_profile"))
         peak = _req_pos_float(prof.get("peak_bw_gb_s"), "peak_bw_gb_s")

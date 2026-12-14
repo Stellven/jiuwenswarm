@@ -78,16 +78,25 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       max_combos=None, tactics_store=None, measured_main_effects=None,
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
-                      target_profile=None, telemetry_out=None, ir_recorder=None):
+                      target_profile=None, telemetry_out=None, ir_recorder=None,
+                      kernel_profile=None, kernel_profile_path=None):
     """Plan the sealed options for a Factory task or compiled intent contract."""
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
     wave = matrix_wave_options(constraints)
+    if kernel_profile is None and kernel_profile_path is None and isinstance(constraints, Mapping):
+        kernel_profile = constraints.get("kernel_profile")
+        kernel_profile_path = constraints.get("kernel_profile_path")
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
+    if kernel_profile is None and kernel_profile_path is None and tactics_store is not None and task.get("task_id"):
+        from .scheduler_direct import latest_kernel_profile
+
+        if evidence := latest_kernel_profile(tactics_store, [task["task_id"]], target=resolved_target):
+            kernel_profile = evidence["profile"]
     if parent_winner in ('latest', 'previous_best', 'auto'):
         resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
         if resolved:
@@ -113,7 +122,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             slots, **wave, max_combos=max_combos, predictor=predictor,
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
             ranking_mode=ranking_mode, include_stock_control=inc_stock,
-            telemetry_out=telem,
+            telemetry_out=telem, kernel_profile=kernel_profile, kernel_profile_path=kernel_profile_path,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(
@@ -134,6 +143,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     return variant_matrix.plan_exploration_batch(
         slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,
         max_combos=16 if max_combos is None else max_combos, phase=phase,
+        kernel_profile=kernel_profile, kernel_profile_path=kernel_profile_path,
     )
 
 

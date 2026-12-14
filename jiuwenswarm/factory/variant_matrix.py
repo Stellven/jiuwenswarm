@@ -81,6 +81,7 @@ class SlotSpec:
     options: tuple[SlotOption, ...] = (SlotOption('stock'),)
     merge_hook: Callable[[Path, bytes], None] | None = None
     dimension: str | None = None
+    cc_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,13 +168,13 @@ DEFAULT_GRANITE_HYBRID_SLOTS = (
 )
 
 DEFAULT_GRANITE_GPU_SLOTS = (
-    SlotSpec('C_cuda_quant', ('ggml/src/ggml-cuda/hooks/cuda_mmvq_*.cuh',)),
-    SlotSpec('C_cuda_ssm', ('ggml/src/ggml-cuda/hooks/cuda_ssm_*.cuh',)),
-    SlotSpec('C_graph_fuse', ('src/models/hooks/granite_*.inc',)),
+    SlotSpec('C_cuda_quant', ('ggml/src/ggml-cuda/hooks/cuda_mmvq_*.cuh',), cc_id='backend.build_quantized_matmul_kernel'),
+    SlotSpec('C_cuda_ssm', ('ggml/src/ggml-cuda/hooks/cuda_ssm_*.cuh',), cc_id='backend.build_mamba_block_fuser'),
+    SlotSpec('C_graph_fuse', ('src/models/hooks/granite_*.inc',), cc_id='backend.build_moe_block_fuser'),
     SlotSpec('D_hybrid_mem', ('src/hooks/hybrid_*.inc',)),
     SlotSpec('D_pack', ()),
     SlotSpec('R_spec', ()),
-    SlotSpec('R_gpu_runtime', ()),
+    SlotSpec('R_gpu_runtime', (), cc_id='backend.build_cuda_graph_pipeline'),
 )
 
 
@@ -439,10 +440,32 @@ def _score(row):
     return 0
 
 
+def _kernel_priority(profile):
+    from .kernel_profiler import target_scores
+
+    scores = target_scores(profile["top_kernels"], profile["bottleneck_class"])
+    for index, binding in enumerate(profile["recommended_cc_targets"]):
+        cc, slot = binding["cc_id"], binding["slot"]
+        scores[(cc, slot)] += 0.25 / (index + 1)
+
+    def key(combo):
+        matches = set()
+        for slot, option in combo.selections:
+            if option.name == "stock":
+                continue
+            name = re.sub(r"^[cdr][:_.-]", "", slot.name.lower()).replace("-", "_")
+            for cc, target in scores:
+                if name == target or cc in (slot.cc_id, slot.name, option.name):
+                    matches.add((cc, target))
+        return max((scores[target] for target in matches), default=0.)
+
+    return key
+
+
 def plan_exploration_batch(
     slots: Sequence[SlotSpec], *, tactics_store=None,
     measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
-    max_combos: int = 16, phase: str = 'auto',
+    max_combos: int = 16, phase: str = 'auto', kernel_profile=None, kernel_profile_path=None,
 ) -> list[VariantCombo]:
     """Return stock/ablations first, then a bounded, order-stratified interaction batch.
 
@@ -450,6 +473,10 @@ def plan_exploration_batch(
     Stage 2 expects rows keyed by (slot name, option name) with decode_gain_pct
     and explicit parity_passed, ttft_passed and memory_passed gate results.
     """
+    from .kernel_profiler import load_profile
+
+    profile = load_profile(kernel_profile, path=kernel_profile_path)
+    priority = _kernel_priority(profile) if profile else None
     if phase not in {'auto', 'main_effects', 'interactions'}:
         raise ValueError('phase must be auto, main_effects or interactions')
     if type(max_combos) is not int or max_combos < 0:
@@ -488,6 +515,8 @@ def plan_exploration_batch(
             for option in sorted(slot.options, key=lambda option: option.name):
                 if option.name != 'stock' and admissible(combo := combination({slot.name: option})):
                     batch.append(combo)
+        if priority:
+            batch[1:] = sorted(batch[1:], key=priority, reverse=True)
         return batch
     if not max_combos:
         return []
@@ -520,6 +549,7 @@ def plan_exploration_batch(
                     if admissible(combination(selected), future_traits):
                         expanded[order + 1].append((score + gain, selected))
         beam = {order: sorted(states, key=lambda item: (
+            -priority(combination(item[1])) if priority else 0,
             -item[0], tuple((name, option.name) for name, option in item[1].items())
         ))[:max_combos] for order, states in expanded.items()}
 
@@ -575,18 +605,16 @@ def _slot_dimension(slot):
     raise ValueError(f'Slot {slot.name} needs an explicit C, D or R dimension')
 
 
-def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predictor):
+def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predictor, priority=None):
     """Keep a bounded beam per number of changes from the control."""
     control = tuple((slot, baseline[slot.name]) for slot in slots)
     if width == 1 or not slots:
         return [control]  # Check fixed selections together with the completed product.
 
     def rank(selections):
-        score = 0
-        if predictor is not None:
-            combo = VariantCombo(tuple(sorted((*fixed, *selections), key=lambda pair: pair[0].name)))
-            score = predictor(combo)
-        return -score, tuple(option.name for _, option in selections)
+        combo = VariantCombo(tuple(sorted((*fixed, *selections), key=lambda pair: pair[0].name)))
+        return (-(priority(combo) if priority else 0), -(predictor(combo) if predictor else 0),
+                tuple(option.name for _, option in selections))
 
     possible = future_traits.copy()
     traits_after_slot = {}
@@ -610,8 +638,8 @@ def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predict
 
     def pool_rank(candidate):
         changes, state = candidate
-        negative_score, names = rank(state)
-        return negative_score, changes, names
+        kernel_rank, score, names = rank(state)
+        return kernel_rank, score, changes, names
 
     candidates.sort(key=pool_rank)
     pool = beam.get(0, []).copy()
@@ -625,6 +653,7 @@ def plan_dimensional_wave(
     tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
     ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
     include_stock_control: bool = True, telemetry_out: dict | None = None,
+    kernel_profile=None, kernel_profile_path=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -634,6 +663,10 @@ def plan_dimensional_wave(
     The ledger supplies negative rule rows. A predictor can score partial selections
     within a dimension, with larger scores preferred.
     """
+    from .kernel_profiler import load_profile
+
+    profile = load_profile(kernel_profile, path=kernel_profile_path)
+    priority = _kernel_priority(profile) if profile else None
     if max_combos is not None and (type(max_combos) is not int or max_combos < 0):
         raise ValueError('max_combos must be a nonnegative integer')
     if dimension_shape is None:
@@ -667,7 +700,9 @@ def plan_dimensional_wave(
     if ranking_mode not in ('per_dimension', 'post_cartesian'):
         raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
 
-    if ranking_mode == 'post_cartesian':
+    if ranking_mode == 'post_cartesian' or priority:
+        # Profile-aware ranking compares candidates across dimensions before
+        # spending the wave budget. The same bounded Cartesian guard applies.
         # Step A (Prune) -> Step B' (Bounded Cartesian Compose) -> Step C' (Joint Predictor & Top-N + Anchor)
         per_slot_opts = []
         for slot in ordered:
@@ -681,7 +716,7 @@ def plan_dimensional_wave(
             raw_total *= max(len(group), 1)
 
         from itertools import islice
-        if raw_total <= cartesian_cap:
+        if raw_total <= cartesian_cap and (not priority or ranking_mode == 'post_cartesian'):
             raw_iter = product(*per_slot_opts)
         else:
             # Strictly bounded guard: cap per-dimension soft width by cube root of cartesian_cap AND islice
@@ -689,8 +724,10 @@ def plan_dimensional_wave(
             pools = []
             for key, group in dimensions.items():
                 future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
-                soft_w = min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
-                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor))
+                soft_w = min(shape[key], dim_cap) if priority and ranking_mode == 'per_dimension' else (
+                    min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
+                )
+                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor, priority))
             raw_iter = islice(
                 (
                     tuple(sorted((pair for dim_sel in sel for pair in dim_sel), key=lambda p: p[0].name))
@@ -728,7 +765,12 @@ def plan_dimensional_wave(
         for combo in candidates:
             sc = float(predictor(combo)) if predictor is not None else 0.0
             scored.append((sc, combo))
-        scored.sort(key=lambda item: (-item[0], tuple(sorted(item[1].choices.items()))))
+        scored.sort(key=lambda item: (
+            -priority(item[1]) if priority else 0,
+            -item[0],
+            sum(option is not baseline[slot.name] for slot, option in item[1].selections) if priority else 0,
+            tuple(sorted(item[1].choices.items())),
+        ))
 
         limit = max_combos if max_combos is not None else (shape['C'] * shape['D'] * shape['R'])
         # 100% of remaining N slots go to top-predicted new candidates + anchor(s)
@@ -740,7 +782,8 @@ def plan_dimensional_wave(
 
         if telemetry_out is not None:
             telemetry_out.update({
-                'ranking_mode': 'post_cartesian',
+                'ranking_mode': ranking_mode,
+                **({'kernel_bottleneck': profile['bottleneck_class']} if priority else {}),
                 'raw_cartesian_count': raw_total,
                 'pruned_count': pruned_count,
                 'admissible_count': len(admissible_combos),
@@ -894,6 +937,8 @@ def export_sealed_wave_bundle(
     combos: Sequence[VariantCombo],
     model_packs: Mapping[str, Mapping],
     compiled_receipts: Mapping[str, Mapping] | None = None,
+    profile_tier: str | None = None,
+    kernel_profile: bool | None = None,
 ) -> dict:
     """Seal wave deliveries and a paired decode plan using the shared request ID `decode`.
 
@@ -965,6 +1010,13 @@ def export_sealed_wave_bundle(
             "measure": ["decode_tokens_per_second"],
         } for combo_id in candidates],
     }
+    from .kernel_profiler import profile_tier as resolve_profile_tier
+
+    policy = {key: value for key, value in (("profile_tier", profile_tier), ("kernel_profile", kernel_profile))
+              if value is not None}
+    if policy:
+        tier = resolve_profile_tier(policy)
+        plan.update(profile_tier=tier, kernel_profile=tier != "none")
     plan_bytes = (canonical(plan) + "\n").encode("utf-8")
     payload = {
         "schema": "factory.wave-handoff/1",
