@@ -932,7 +932,14 @@ class FactoryLoopAdapter:
                     ):
                         node_id = values.get('node_id')
                         checks[node_id, values.get('output')] = order
-                        label = 'Check requested' if kind == 'node_check_request' else 'Check finished'
+                        if kind == 'node_check_request':
+                            label = 'Check requested'
+                        elif values['outcome'] == 'pass':
+                            label = 'Check passed'
+                        elif str(values.get('reason') or '').startswith('verifier call blocked: INVALID_INPUT ('):
+                            label = 'Check failed (invalid input)'
+                        else:
+                            label = 'Check failed'
                         node_progress.append((node_id, at, label))
                 graph = taskgraph.replay(task_id, graph_history, component_cc=component_cc)
                 nodes = {node['node_id']: node for node in graph['nodes']}

@@ -998,9 +998,22 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             observe('node_check_blocker', 117.5, dict(blocker, graph_rev=3, diagnostic=endpoint_reason))
             current = projection()['campaigns'][0]
             assert (current['blocker']['reason'], current['blocker']['observed_at']) == (endpoint_reason, 117.5)
-            observe('node_check', 118,
+            observe('node_check', 118, {'node_id': 'inspect', 'output': selector, 'state': 'finished',
+                                        'outcome': 'fail', 'reason': 'verifier call blocked: INVALID_INPUT (Private detail).'})
+            current = projection()['campaigns'][0]
+            assert 'blocker' not in current
+            assert current['last_progress'] == {'label': 'Check failed (invalid input)', 'at': 118}
+            assert 'Private detail' not in json.dumps(current)
+
+            observe('node_check', 119, {'node_id': 'inspect', 'output': selector, 'state': 'finished',
+                                        'outcome': 'fail', 'reason': 'Other private detail'})
+            assert projection()['campaigns'][0]['last_progress'] == {'label': 'Check failed', 'at': 119}
+
+            observe('node_check', 120,
                     {'node_id': 'inspect', 'output': selector, 'state': 'finished', 'outcome': 'pass'})
-            assert 'blocker' not in projection()['campaigns'][0]
+            current = projection()['campaigns'][0]
+            assert 'blocker' not in current
+            assert current['last_progress'] == {'label': 'Check passed', 'at': 120}
             Store(wave / 'factory-2').close()
             assert 'blocker' not in projection()['campaigns'][0]
 
