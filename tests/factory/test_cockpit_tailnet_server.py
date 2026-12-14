@@ -26,6 +26,17 @@ if str(DEPLOY_FACTORY) not in sys.path:
 from cockpit_tailnet_server import create_cockpit_app, default_dist_dir  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _restore_extra_scheduler_homes(monkeypatch):
+    """Prevent create_cockpit_app(extra_stores=...) from leaking env vars into sibling test modules."""
+    prev = os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES')
+    yield
+    if prev is None:
+        os.environ.pop('FACTORY_EXTRA_SCHEDULER_HOMES', None)
+    else:
+        os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = prev
+
+
 def test_spa_html_selects_tailnet_mode_without_modifying_the_build(tmp_path):
     html = '<html><head></head><body><div id="root"></div></body></html>'
     index = tmp_path / 'index.html'
@@ -806,6 +817,7 @@ def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch)
 
 
 def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
     monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
     campaign_root = tmp_path / 'climb'
     sprint = tmp_path / 'sprint'
