@@ -5,6 +5,7 @@ import json
 import threading
 from pathlib import Path
 import runpy
+from types import SimpleNamespace
 
 import pytest
 
@@ -114,11 +115,35 @@ def manager(mb, records):
     return mgr
 
 
+@pytest.mark.parametrize('field', ['workload_sha256', 'target_profile'])
+def test_incomparable_candidates_cannot_share_a_ranking(tmp_path, monkeypatch, field):
+    plan = wave(tmp_path, dict(kernel_profile=True))
+    requests = {r['combo_id']: 'delivery-' + r['combo_id'] for r in plan['deliveries'][1:]}
+    records = {rid: dict(candidate_id=name, runtime_receipt={'valid': True}) for name, rid in requests.items()}
+    context = dict(workload_sha256='a' * 64, target_profile=TARGET, gpu_uuid=GPU)
+
+    def qualified(manager, row, rid, rec):
+        ctx = dict(context)
+        if row == plan['deliveries'][-1]:
+            ctx[field] = 'b' * 64 if field == 'workload_sha256' else 'other'
+        return dict(context=ctx, target='host', score=42)
+
+    monkeypatch.setattr(kd, '_candidate', qualified)
+    with pytest.raises(ValueError, match='incomparable'):
+        kd.dispatch(SimpleNamespace(deliveries=records), plan, requests)
+
+
 @pytest.mark.parametrize('finalists', [1, 3])
-def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
-    mb, records = Mailbox(tmp_path / 'mail'), {}
-    monkeypatch.setattr(mb, 'blobs_missing', lambda *_: [])
-    mgr = manager(mb, records)
+@pytest.mark.parametrize('workers', [1, 2])
+def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, workers):
+    gpus = {'host': GPU, 'second': GPU[:-1] + '0'}
+    targets = list(gpus)[:workers]
+    mail = {target: Mailbox(tmp_path / target) for target in targets}
+    for box in mail.values():
+        monkeypatch.setattr(box, 'blobs_missing', lambda *_: [])
+    records = {}
+    mgr = manager(mail['host'], records)
+    mgr._mailbox = lambda target, role: mail[target]
     plan = wave(tmp_path, dict(kernel_profile=True, finalists=finalists))
     binary = tmp_path / 'llama-server'
     binary.write_bytes(b'engine')
@@ -127,14 +152,16 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
     model.write_bytes(b'GGUF')
     template = setup(tmp_path, binary, model, GPU)
     candidates = [row['combo_id'] for row in plan['deliveries'][1:]]
-    for name, score in zip(candidates, [34, 52, 25, 50], strict=True):
+    for i, (name, score) in enumerate(zip(candidates, [34, 52, 25, 50], strict=True)):
         rec = records['delivery-' + name] = copy.deepcopy(template)
+        target = rec['target_id'] = targets[i % workers]
+        mb = mail[target]
         pkg = package(rec, name)
         report = dict(outcome='completed', summary='Uninstrumented', setup={},
                       results=[dict(test_id='measure', arm='candidate', request='decode',
                                     metric='decode_tokens_per_second', unit='tokens/s', value=score)])
         meta = dict(execution_mode='native_bluezone_cuda', executable_sha256=kp.file_digest(binary),
-                    cuda_visible_devices=GPU)
+                    cuda_visible_devices=gpus[target])
         summary = tmp_path / 'summary.json'
         summary.write_text(json.dumps(dict(
             execution=dict(compiled_tests=dict(measure=dict(arms=dict(candidate=meta)))),
@@ -156,7 +183,7 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
     last = records['delivery-' + candidates[-1]]
     receipt = last.pop('runtime_receipt')
     assert NSparkLabManager.profile_wave(mgr, request)['state'] == 'waiting'
-    assert len(mb.requests()) == 4
+    assert sum(len(box.requests()) for box in mail.values()) == 4
     mgr.profile_waves.clear()
     mgr._load_state()
     assert mgr.profile_waves[plan['sha256']] == request
@@ -165,10 +192,18 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists):
     result = NSparkLabManager.profile_wave(mgr, request)
     assert result == NSparkLabManager.profile_wave(mgr, request)
     jobs = result['diagnostics']
-    assert len(mb.requests()) == 4 + finalists
+    assert sum(len(box.requests()) for box in mail.values()) == 4 + finalists
     assert [j['context']['candidate_id'] for j in jobs] == [candidates[i] for i in [1, 3, 0][:finalists]]
     assert [j['tier'] for j in jobs] == ['auto'] + ['tier3a'] * (finalists - 1)
+    for job in jobs:
+        parent = records[request['requests'][job['context']['candidate_id']]]
+        target = parent['target_id']
+        assert mgr.req_custody[job['request_id']]['target_id'] == target
+        spec, _ = kd.validate_child(mail[target].package(job['request_id']))
+        assert spec['parent_request_id'] == parent['agent_request_id']
+        assert spec['context']['gpu_uuid'] == gpus[target]
     rid = jobs[0]['request_id']
+    mb = mail[mgr.req_custody[rid]['target_id']]
     child = mb.package(rid)
     spec, _ = kd.validate_child(child)
     bad = copy.deepcopy(child)

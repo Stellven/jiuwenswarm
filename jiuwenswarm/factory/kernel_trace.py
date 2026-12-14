@@ -1,5 +1,6 @@
 """Bounded Nsight SQLite analysis. Only the profiled process and decode window count."""
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 import re
@@ -67,7 +68,7 @@ def analyze(path, first, last, steps, *, deadline=None):
         return data
 
 
-def _counter_range(db, lo, hi, pid, device, steps, count):
+def _counter_range(db, lo, hi, pid, device, steps, intervals):
     """NVTX push/pop is per host thread. Select a complete, interior step following warm-up."""
     from .kernel_profile import digest
     try:
@@ -83,12 +84,26 @@ def _counter_range(db, lo, hi, pid, device, steps, count):
     inside = [(i, start, end) for i, (start, end) in enumerate(markers, 1) if lo <= start < end <= hi]
     if len(inside) != steps or inside[0][0] < 2:
         return None
-    ordinal, start, end = inside[len(inside) // 2]
+    # The client window can include neighbouring work. Only count kernels inside a marked step.
+    ends = [end for _, _, end in inside]
+    counts = [0] * steps
+    for left, right in intervals:
+        index = bisect_right(ends, left)
+        if index == steps or right <= inside[index][1]:
+            continue
+        if left < inside[index][1] or right > ends[index]:
+            return None  # A kernel straddles a step boundary.
+        counts[index] += 1
+    typical, support = Counter(counts).most_common(1)[0]
+    if not all(counts) or max(counts) > 20000 or support * 2 <= steps:
+        return None
+    # Prefer the middle of the decode and keep the original ordinal, including warm-up.
+    index = min((i for i, n in enumerate(counts) if n == typical), key=lambda i: abs(i - steps // 2))
+    ordinal, start, end = inside[index]
     events = list(_bounded(db.execute("""
         SELECT k.start,k.end,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName=s.id
         WHERE k.globalPid=? AND k.deviceId=? AND k.start<? AND k.end>?""", (pid, device, end, start))))
-    if (not events or len(events) * steps != count or len(events) > 20000
-            or any(a < start or b > end for a, b, _ in events)):
+    if len(events) != typical or any(a < start or b > end for a, b, _ in events):
         return None
     return dict(marker=MARKER, ordinal=ordinal, kernels=len(events), start_ns=start, end_ns=end,
                 symbols_sha256=digest(sorted(name for _, _, name in events)))
@@ -154,7 +169,7 @@ def _analyze(db, lo, hi, steps):
     # Intersection of launch API time with gaps in measured GPU activity.
     # The remaining gaps are not evidence of launch overhead.
     overlap = _span(gpu + launches) - _span(gpu) if launches else None
-    scope = (_counter_range(db, lo, hi, pid, device, steps, len(intervals)) if 'NVTX_EVENTS' in tables else None)
+    scope = _counter_range(db, lo, hi, pid, device, steps, intervals) if 'NVTX_EVENTS' in tables else None
     return dict(status='completed', source='nsys', granularity='kernel', decode_steps=steps,
                 counter_range=scope,
                 decode_wall_ms_per_tok=duration / per_ms, gpu_busy_ms_per_tok=_span(gpu) / per_ms,

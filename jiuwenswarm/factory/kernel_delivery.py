@@ -261,7 +261,8 @@ def dispatch(manager, wave, requests):
             continue
         if item := _candidate(manager, row, rid, rec):
             ranked.append(item)
-    if len({(i['context']['workload_sha256'], i['context']['gpu_uuid'], i['target']) for i in ranked}) > 1:
+    # Peer workers can score the same workload. Each child still uses its parent's mailbox and GPU.
+    if len({(i['context']['workload_sha256'], i['context']['target_profile']) for i in ranked}) > 1:
         raise ValueError('incomparable diagnostic candidates')
     ranked.sort(key=lambda item: -item['score'])
     diagnostics = [_submit(manager, item, wave, 'tier3a' if rank else options['profile_tier'], options['strict'])

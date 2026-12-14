@@ -167,7 +167,8 @@ def _replay(path):
 def _capture(tool, job, env, ordinal, mode, metrics, deadline):
     root = job.parent
     output = root / (mode + '.csv')
-    cmd = [tool, '--target-processes', 'all', '--nvtx', '--nvtx-include', kernel_trace.MARKER + '/',
+    graph_options = ['--graph-profiling', 'node'] if mode == 'kernel' else []
+    cmd = [tool, '--target-processes', 'all', *graph_options, '--nvtx', '--nvtx-include', kernel_trace.MARKER + '/',
            '--range-filter', f'::{ordinal}', '--replay-mode', mode, '--cache-control', 'none',
            '--clock-control', 'none', '--csv', '--page', 'raw', '--print-units', 'base',
            '--print-kernel-base', 'demangled', '--metrics', ','.join(metrics), '--log-file', str(output),

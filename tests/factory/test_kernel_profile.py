@@ -159,7 +159,8 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     assert calls == ['profile'] and ex._winner(handoff, board) == winner
 
 
-def test_nvtx_complete_interior_step_only(database):
+@pytest.mark.parametrize('edge', [None, (98, 101), (194, 202)])
+def test_nvtx_complete_interior_step_only(database, edge):
     with sqlite3.connect(database) as db:
         db.executescript("""
             CREATE TABLE NVTX_EVENTS(start,end,text,textId,globalTid,eventType);
@@ -168,14 +169,62 @@ def test_nvtx_complete_interior_step_only(database):
             UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=110,end=130 WHERE demangledName=1;
             UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET start=141,end=190 WHERE demangledName=2;
         """)
+        if edge:
+            db.execute('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (?,?,1,0,0,0)', edge)
     db.close()
     state = trace.analyze(database, (1000100, 0), (1000200, 100), 2)
+    assert state['kernels_per_tok'] == (1.5 if edge else 1)
     assert state['counter_range'] == dict(marker=trace.MARKER, ordinal=3, kernels=1, start_ns=138, end_ns=194,
                                           symbols_sha256=kp.digest(['op<float>']))
     with sqlite3.connect(database) as db:
         db.execute("UPDATE NVTX_EVENTS SET end=180 WHERE start=138")
     db.close()
     assert trace.analyze(database, (1000100, 0), (1000200, 100), 2)['counter_range'] is None
+
+
+def test_nvtx_selects_a_representative_step_and_rejects_ambiguous_counts(database):
+    def scope():
+        return trace.analyze(database, (1000100, 0), (1000200, 100), 3)['counter_range']
+
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE NVTX_EVENTS(start,end,text,textId,globalTid,eventType);
+            INSERT INTO NVTX_EVENTS VALUES (10,80,'factory_decode_step',NULL,1,59),
+                (101,130,'factory_decode_step',NULL,1,59),(131,160,'factory_decode_step',NULL,1,59),
+                (161,190,'factory_decode_step',NULL,1,59);
+            DELETE FROM CUPTI_ACTIVITY_KIND_RUNTIME;
+            DELETE FROM CUPTI_ACTIVITY_KIND_KERNEL;
+            INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (105,125,1,0,0,0),(135,145,1,0,0,0),
+                (147,150,2,0,0,0),(165,185,1,0,0,0);
+        """)
+        selected = scope()
+        assert selected['ordinal'] in (2, 4) and selected['kernels'] == 1
+        assert selected['symbols_sha256'] == kp.digest(['op<int>'])
+        # The old global average would accept counts [1, 2, 3] despite no typical step.
+        db.execute('INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (166,175,2,0,0,0),(177,180,2,0,0,0)')
+        db.commit()
+        assert scope() is None
+        db.execute('DELETE FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE start >= 161 OR start = 147')
+        db.commit()
+        assert scope() is None  # An empty marker rules out a complete decode.
+    db.close()
+
+
+@pytest.mark.parametrize('mode', ['app-range', 'kernel'])
+def test_ncu_expands_graph_nodes_only_for_kernel_replay(tmp_path, monkeypatch, mode):
+    from jiuwenswarm.factory import kernel_counters as kc
+
+    def inspect(cmd, **kwargs):
+        assert cmd[cmd.index('--replay-mode') + 1] == mode
+        if mode == 'kernel':
+            assert cmd[cmd.index('--graph-profiling') + 1] == 'node'
+        else:
+            assert '--graph-profiling' not in cmd
+        raise subprocess.TimeoutExpired('ncu', 1)
+
+    monkeypatch.setattr(subprocess, 'Popen', inspect)
+    with pytest.raises(subprocess.TimeoutExpired):
+        kc._capture('ncu', tmp_path / 'job', {}, 3, mode, kc.OPS if mode == 'kernel' else kc.TRAFFIC, 1)
 
 
 def csv_text(metrics, samples):
