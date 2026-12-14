@@ -61,14 +61,14 @@
 
 /* ==================== TIER-1 TOP COMMAND BAR (54px) ==================== */
 .ck-topbar {
-  height: 54px;
+  min-height: 54px;
   flex-shrink: 0;
   background: linear-gradient(90deg, #070d1c 0%, #0f172a 60%, #111c36 100%);
   color: #e2e8f0;
-  padding: 0 14px;
-  display: flex;
+  padding: 6px 14px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   border-bottom: 1px solid rgba(148, 163, 184, 0.18);
   z-index: 30;
@@ -122,7 +122,15 @@
   display: flex;
   gap: 3px;
   align-items: center;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ck-overview-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 .ck-nav-btn {
@@ -195,6 +203,17 @@
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .ck-topbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ck-topbar-right,
+  .ck-overview-actions {
+    flex-wrap: wrap;
+  }
 }
 
 .ck-trace-wrap {
@@ -790,6 +809,19 @@
 .ck-kpi-card.is-clickable:hover {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
   border-color: #93c5fd;
+}
+
+.ck-scorecard-focus {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .ck-kpi-top {

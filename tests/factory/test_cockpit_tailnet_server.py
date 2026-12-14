@@ -97,7 +97,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
         page.get_by_test_id('cockpit-nav-factory').click()
         page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
         prompt = 'Improve greedy decode throughput for this GPU pair'
-        page.get_by_test_id('wave-intake-prompt').fill(prompt)
+        page.get_by_test_id('factory-runs-wave-intake-prompt').fill(prompt)
 
         page.get_by_test_id('intake-mode-single').click()
         with page.expect_response(lambda response: response.request.method == 'POST') as single:
@@ -121,7 +121,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
         )
         page.get_by_test_id('intake-mode-continuous').click()
         with page.expect_response(lambda response: response.request.method == 'POST') as submitted:
-            page.get_by_test_id('continuous-run-submit').click()
+            page.get_by_test_id('factory-runs-continuous-run-submit').click()
         assert submitted.value.ok
         assert submitted.value.url.endswith('/continuous-runs')
         assert submitted.value.request.post_data_json['prompt'] == prompt
