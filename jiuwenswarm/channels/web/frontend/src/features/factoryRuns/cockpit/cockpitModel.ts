@@ -1337,7 +1337,7 @@ export function activeContinuousCampaign(snapshot: CockpitSnapshot | null) {
   const runs = snapshot?.continuous_runs;
   return runs?.campaigns.find((campaign) =>
     campaign.campaign_id === runs.active_campaign_id &&
-    (campaign.status === 'running' || campaign.status === 'stopping_after_current'),
+    (campaign.status === 'running' || campaign.status === 'stopping_after_current' || campaign.factory_pause),
   );
 }
 

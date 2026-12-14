@@ -912,10 +912,11 @@ class FactoryLoopAdapter:
                 rows = con.execute(
                     """SELECT rowid, kind, created, "values", host_run FROM observations
                        WHERE task_id=? AND kind IN ('taskgraph_patch', 'node_dispatch_binding',
-                           'node_check_blocker', 'node_check_request', 'node_check')
+                           'node_check_blocker', 'node_check_request', 'node_check', 'operator_pause')
                        ORDER BY rowid""", (task_id,),
                 )
                 graph_history, blockers, checks, progress, node_progress = [], [], {}, [], []
+                pause = None
                 for order, kind, at, raw, host_run in rows:
                     values = json.loads(raw)
                     if kind == taskgraph.KIND:
@@ -926,20 +927,29 @@ class FactoryLoopAdapter:
                         node_progress.append((values.get('node_id'), at, 'Node dispatched'))
                     elif kind == 'node_check_blocker':
                         blockers.append((order, at, values))
-                    elif (kind == 'node_check_request' and json.loads(host_run or '{}')) or (
-                        kind == 'node_check' and values.get('state') == 'finished'
-                        and values.get('outcome') in ('pass', 'fail')
-                    ):
+                    elif kind == 'operator_pause':
+                        if json.loads(host_run or '{}').get('module') == 'jiuwenswarm.factory.run_pause':
+                            action = values.get('action')
+                            if action in {'pause', 'resume'}:
+                                pause = (at, values) if action == 'pause' else None
+                    elif kind == 'node_check_request' and json.loads(host_run or '{}'):
                         node_id = values.get('node_id')
                         checks[node_id, values.get('output')] = order
-                        if kind == 'node_check_request':
-                            label = 'Check requested'
-                        elif values['outcome'] == 'pass':
+                        node_progress.append((node_id, at, 'Check requested'))
+                    elif kind == 'node_check' and values.get('state') == 'finished':
+                        node_id, outcome = values.get('node_id'), values.get('outcome')
+                        if outcome in {'pass', 'fail'}:
+                            checks[node_id, values.get('output')] = order
+                        if outcome == 'pass':
                             label = 'Check passed'
-                        elif str(values.get('reason') or '').startswith('verifier call blocked: INVALID_INPUT ('):
-                            label = 'Check failed (invalid input)'
-                        else:
+                        elif outcome == 'fail':
                             label = 'Check failed'
+                            if str(values.get('reason') or '').startswith('verifier call blocked: INVALID_INPUT ('):
+                                label = 'Check failed (invalid input)'
+                        elif outcome == 'error':
+                            label = 'Check error'
+                        else:
+                            continue
                         node_progress.append((node_id, at, label))
                 graph = taskgraph.replay(task_id, graph_history, component_cc=component_cc)
                 nodes = {node['node_id']: node for node in graph['nodes']}
@@ -967,6 +977,15 @@ class FactoryLoopAdapter:
                     for node in nodes.values()
                 ):
                     result['operator_paused'] = True
+                if pause and campaign['status'] in {'running', 'stopping_after_current'}:
+                    at, record = pause
+                    if record.get('by') == 'scheduler' and 'model_transport_failed' in str(record.get('reason') or ''):
+                        reason = 'The reviewer model service rejected a required check.'
+                        action = 'Restore the reviewer model service, then resume this Factory task.'
+                    else:
+                        reason = 'The current Factory task is paused.'
+                        action = 'Resolve the pause in Factory, then resume this task.'
+                    result.update(status='paused', factory_pause=dict(observed_at=at, reason=reason, action=action))
                 reviewer_config_reasons = (
                     'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL',
                     'FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint',
@@ -992,7 +1011,8 @@ class FactoryLoopAdapter:
                     if latest_candidate:
                         progress.append((latest_candidate[1], 'Candidate recorded'))
                     scope = (node_id, selector)
-                    if (not running or result.get('operator_paused') or 'blocker' in result or node.get('hold')
+                    if (not running or 'factory_pause' in result or result.get('operator_paused')
+                            or 'blocker' in result or node.get('hold')
                             or scope in seen_blockers
                             or node['state'] in {'done', 'failed', 'cancelled', 'superseded'}
                             or values.get('graph_rev') != graph['rev'] or values.get('decision_rev') != decision_rev
@@ -3501,7 +3521,7 @@ class ContinuousRunController:
         retained = [row for row in retained if row['campaign_id'] not in managed_ids]
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained
-                              if row['status'] in {'running', 'stopping_after_current'}), None)
+                              if row['status'] in {'running', 'stopping_after_current'} or row.get('factory_pause')), None)
         campaigns.extend(retained)
         campaigns.sort(key=lambda row: (row['campaign_id'] == active_id, row.get('updated_at') or 0), reverse=True)
         return {'active_campaign_id': active_id, 'campaigns': campaigns[:16]}

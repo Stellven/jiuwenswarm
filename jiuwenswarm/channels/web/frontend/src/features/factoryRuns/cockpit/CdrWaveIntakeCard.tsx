@@ -101,6 +101,8 @@ export function CdrWaveIntakeCard({
     ? activeCampaign.blocker
     : undefined;
   const blockerTime = blocker && new Date(blocker.observed_at * 1000);
+  const factoryPause = activeCampaign?.factory_pause;
+  const pauseTime = factoryPause && new Date(factoryPause.observed_at * 1000);
   const lastProgress = activeCampaign?.last_progress;
   const progressTime = lastProgress && new Date(lastProgress.at * 1000);
 
@@ -460,6 +462,14 @@ export function CdrWaveIntakeCard({
               )}
             </p>
           )}
+          {factoryPause && (
+            <p className="ck-pill ck-pill-amber" data-testid="factory-runs-campaign-pause">
+              {factoryPause.reason} {factoryPause.action}
+              {pauseTime && Number.isFinite(pauseTime.getTime()) && (
+                <> · <time dateTime={pauseTime.toISOString()}>{pauseTime.toLocaleString()}</time></>
+              )}
+            </p>
+          )}
           {lastProgress && progressTime && Number.isFinite(progressTime.getTime()) && (
             <p data-testid="factory-runs-campaign-last-progress">
               Last progress · {lastProgress.label} ·{' '}
@@ -743,7 +753,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting}
+                disabled={isRunningCampaign || Boolean(factoryPause) || submitting}
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
               >
@@ -755,7 +765,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
+                disabled={isTailnetCockpit() && (isRunningCampaign || Boolean(factoryPause) || submitting)}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >

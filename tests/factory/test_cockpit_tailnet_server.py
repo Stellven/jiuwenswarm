@@ -940,7 +940,7 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             observe('node_check_request', 107.75, {'node_id': 'unrelated', 'output': selector})
             current = projection()['campaigns'][0]
             assert current['blocker'] == expected_blocker
-            assert current['last_progress'] == {'label': 'Check requested', 'at': 107}
+            assert current['last_progress'] == {'label': 'Check error', 'at': 107.5}
             observe('node_check_request', 108, {'node_id': 'inspect', 'output': selector})
             assert 'blocker' not in projection()['campaigns'][0]
 
@@ -1014,6 +1014,39 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             current = projection()['campaigns'][0]
             assert 'blocker' not in current
             assert current['last_progress'] == {'label': 'Check passed', 'at': 120}
+            pause = dict(action='pause', by='scheduler', reason='Check still errored: model_transport_failed secret detail',
+                         at=122, cancel_jobs=False)
+            observe('operator_pause', 121, pause)
+            assert projection()['campaigns'][0]['status'] == 'running'
+            store.append_observation(task_id, dict(kind='operator_pause', created=122, values=pause,
+                                                   host_run={'by': 'scheduler', 'module': 'jiuwenswarm.factory.run_pause'}))
+            paused = projection()
+            current = paused['campaigns'][0]
+            assert paused['active_campaign_id'] == campaign_id
+            assert current['status'] == 'paused'
+            assert current['factory_pause'] == {
+                'observed_at': 122,
+                'reason': 'The reviewer model service rejected a required check.',
+                'action': 'Restore the reviewer model service, then resume this Factory task.',
+            }
+            assert 'blocker' not in current
+            assert 'secret detail' not in json.dumps(current)
+            assert current['last_progress'] == {'label': 'Check passed', 'at': 120}
+            assert json.loads(receipt.read_text())['status'] == 'running'
+
+            receipt.write_text(json.dumps(dict(campaign, status='completed')))
+            assert projection()['campaigns'][0]['status'] == 'completed'
+            assert 'factory_pause' not in projection()['campaigns'][0]
+            receipt.write_text(json.dumps(campaign))
+            observe('operator_pause', 123, dict(action='resume', at=123, by='scheduler'))
+            assert projection()['campaigns'][0]['status'] == 'paused'
+            store.append_observation(task_id, dict(kind='operator_pause', created=124,
+                                                   values=dict(action='resume', at=124, by='operator'),
+                                                   host_run={'by': 'operator', 'module': 'jiuwenswarm.factory.run_pause'}))
+            current = projection()['campaigns'][0]
+            assert current['status'] == 'running' and 'factory_pause' not in current
+            assert current['last_progress'] == {'label': 'Check passed', 'at': 120}
+
             Store(wave / 'factory-2').close()
             assert 'blocker' not in projection()['campaigns'][0]
 

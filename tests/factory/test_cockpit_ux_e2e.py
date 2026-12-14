@@ -436,7 +436,20 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         page.reload()
         expect(page.get_by_test_id("factory-runs-campaign-status")).to_contain_text("Paused by operator")
         expect(page.get_by_test_id("factory-runs-campaign-blocker")).to_have_count(0)
+        active.pop("operator_paused")
+        active.update(status="paused", factory_pause={
+            "observed_at": 12, "reason": "The reviewer model service rejected a required check.",
+            "action": "Restore the reviewer model service, then resume this Factory task.",
+        })
+        page.reload()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_have_text("Iteration 3 / 5 · Paused")
+        pause = page.get_by_test_id("factory-runs-campaign-pause")
+        expect(pause).to_contain_text("Restore the reviewer model service, then resume this Factory task.")
+        expect(pause.locator("time")).to_have_attribute("datetime", "1970-01-01T00:00:12.000Z")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress")).to_contain_text("Candidate recorded")
+        expect(page.get_by_test_id("continuous-run-stop-after-current")).to_have_count(0)
         page.get_by_role("button", name=re.compile(r"^Live Benchmarking")).click()
+        expect(page.get_by_role("button", name="Paused iter 3/5", exact=True)).to_have_count(2)
         candidate["vram_peak_mib"] = 16377
         upstream["continuous_runs"]["active_campaign_id"] = None
         page.reload()

@@ -460,6 +460,7 @@ export interface ContinuousRunCampaign {
   };
   last_progress?: { label: string; at: number };
   operator_paused?: boolean;
+  factory_pause?: { observed_at: number; reason: string; action: string };
   observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
