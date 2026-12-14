@@ -477,6 +477,48 @@ export interface ContinuousRunsPayload {
   campaigns: ContinuousRunCampaign[];
 }
 
+export interface CampaignRecovery {
+  status:
+    | 'unavailable'
+    | 'ready'
+    | 'preview'
+    | 'accepted'
+    | 'pause_released'
+    | 'completed'
+    | 'stopped_gracefully'
+    | 'release_failed'
+    | 'continuation_blocked'
+    | 'continuation_failed';
+  campaign_id?: string;
+  iteration?: number;
+  task_id?: string;
+  protocol?: string;
+  wave_id?: string;
+  pause_id?: string;
+  checkpoint?: string;
+  confirmation?: string;
+  expires_at?: number;
+  receipt_id?: string;
+  release_id?: string;
+  continuation?: string;
+  code?: string;
+  iterations?: number;
+  deliveries_per_iteration?: number;
+  dry_run?: boolean;
+}
+
+async function fetchCampaignRecovery(init: RequestInit): Promise<CampaignRecovery> {
+  const response = await fetch('/api/factory/cockpit/campaign-recovery', {
+    ...init,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+  });
+  if (response.ok) return (await response.json()) as CampaignRecovery;
+  const error = (await response.json().catch(() => ({}))) as { detail?: string };
+  throw new Error(error.detail || `Recovery request returned HTTP ${response.status}`);
+}
+
 export interface KernelProfile {
   profiler_tier: 'tier3a_nsys' | 'tier3a_cuda_events' | 'tier3b_ncu';
   achieved_gbps: number | null;
@@ -802,6 +844,18 @@ export const cockpitApi = {
 
   getContinuousRuns(signal?: AbortSignal): Promise<ContinuousRunsPayload> {
     return fetchJson<ContinuousRunsPayload>('/api/factory/cockpit/continuous-runs', { signal });
+  },
+
+  campaignRecoveryStatus(signal?: AbortSignal): Promise<CampaignRecovery> {
+    return fetchCampaignRecovery({ signal });
+  },
+
+  requestCampaignRecovery(confirmation?: string): Promise<CampaignRecovery> {
+    return fetchCampaignRecovery({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(confirmation ? { action: 'resume', confirmation } : { action: 'preview' }),
+    });
   },
 
   async startContinuousRun(payload: {

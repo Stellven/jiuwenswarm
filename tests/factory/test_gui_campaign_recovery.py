@@ -1,5 +1,6 @@
 """CPU-only regression coverage for the managed wave entry point."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -568,3 +569,338 @@ def test_continuation_stops_at_an_ambiguous_stage(retained):
     assert cli(root, '--continue-campaign', code=2)['reason'] == (
         'Unadmitted Intent or Planner work requires reconciliation'
     )
+
+
+@pytest.fixture
+def operator_recovery(retained, monkeypatch, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from threading import Event
+
+    from jiuwenswarm.factory import gui_wave_executor as wave
+    from jiuwenswarm.factory.cockpit_recovery import RecoveryScope, RecoveryTarget
+    from test_cockpit_tailnet_server import create_cockpit_app
+
+    root, directory, home, task_id, ledger, _, package = retained
+    campaign = json.loads(ledger.read_text())
+    campaign['iterations'] += [dict(campaign['iterations'][-1], iteration=i) for i in (3, 4, 5)]
+    for row in campaign['iterations']:
+        row['deliveries_budget'] = 128
+    campaign.update(iterations_k=5, deliveries_per_run=128, total_deliveries_budget=640, updated_at=1)
+    put(ledger, campaign)
+    request_path = directory / 'wave-request.json'
+    put(request_path, dict(json.loads(request_path.read_text()), iterations_k=5, deliveries_per_run=128))
+    state_path = home / 'sessions' / f'{task_id}.state.json'
+
+    def pause():
+        with Store(home) as store:
+            record = run_pause.pause(store, task_id, 'Fixture scheduler reviewer transport failure', by='scheduler')
+        state = json.loads(state_path.read_text())
+        put(state_path, dict(state, outcome='paused', finished=record['at'],
+                             stop_reason=run_pause.describe(record) + ' (PAUSE.md; retained detail)'))
+        return record['obs_id']
+
+    lock_dir = tmp_path / 'lease'
+    lock_dir.mkdir()
+    for gpu in GPUS:
+        (lock_dir / f'{gpu}.lock').touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(lock_dir))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(root))
+    monkeypatch.setenv('FACTORY_EXTRA_SCHEDULER_HOMES', '')
+    monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intents'))
+    monkeypatch.setenv('FACTORY_SCHEDULER_ROOT', str(tmp_path / 'schedulers'))
+    monkeypatch.setenv('FACTORY_PLANNER_ROOT', str(tmp_path / 'plans'))
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'synthetic-reviewer')
+    for role in ('ACTOR', 'PLANNER', 'SCHEDULER'):
+        model = f'FACTORY_{role}_MODEL'
+        # Register fixture teardown even when the dedicated app sets a default.
+        monkeypatch.setenv(model, wave.ACTOR_MODEL)
+        monkeypatch.delenv(model)
+    monkeypatch.setattr(wave, '_gpu_ids', lambda: dict(zip(GPUS, ('0', '1'))))
+    blocked = Event()
+    started = Event()
+    calls = []
+
+    async def resume_only(self, actual_task_id, _):
+        assert self.home == home and actual_task_id == task_id
+        records = run_pause.records(self.store, task_id)
+        assert [record['action'] for record in records][-2:] == ['pause', 'resume']
+        assert records[-1]['pause'] == records[-2]['obs_id']
+        for lock in (root / '.gui-wave.lock', home / 'controller.lock'):
+            with pytest.raises(RuntimeError, match='fixture owner'):
+                with file_lease(lock, 'fixture owner'):
+                    pytest.fail('lost incumbent lease')
+        with pytest.raises(RuntimeError, match='already reserved'):
+            with gpu_locks(GPUS):
+                pytest.fail('lost physical lease')
+        calls.append(records[-1])
+        started.set()
+        blocked.wait(timeout=15)
+        return {'outcome': 'waiting'}
+
+    async def no_wave(*args, **kwargs):
+        pytest.fail('unsettled native Factory batch must not launch a wave')
+
+    def inspect(stage):
+        assert stage.directory == directory
+        assert stage.request['deliveries_per_run'] == 128
+        assert json.loads((directory / 'lab/inputs.json').read_text())['suite'] == 'bluezone-varied-decode-v1'
+        return 'fixture-q4-target'
+
+    native_run = Controller._run
+    monkeypatch.setattr(Controller, '_run', resume_only)
+    monkeypatch.setattr(wave, 'execute_wave', no_wave)
+    origin = 'http://127.0.0.1:5175'
+    auth = ('operator', 'synthetic-319')
+    route = '/api/factory/cockpit/campaign-recovery'
+    scope = RecoveryScope(root, CAMPAIGN, 1, task_id, origin, 'fixture-q4-target',
+                          RecoveryTarget(inspect, no_wave), dry_run=False)
+
+    def app(*, read_only=False, dist=tmp_path, **changes):
+        return create_cockpit_app(dist_dir=dist, lab_url='', rsi_url='', rsi_ops_dir=tmp_path / 'rsi',
+                                  read_only=read_only, recovery_scope=replace(scope, **changes),
+                                  recovery_operator_token=auth[1])
+
+    fixture = SimpleNamespace(app=app, root=root, home=home, task_id=task_id, origin=origin, auth=auth,
+                              route=route, pause=pause, pause_id=pause(), calls=calls, unblock=blocked.set, started=started,
+                              ledger=ledger, state_path=state_path, lock_dir=lock_dir, request_path=request_path,
+                              native_run=native_run, package=package, inspect_target=inspect)
+    try:
+        yield fixture
+    finally:
+        blocked.set()
+
+
+def test_operator_recovery_auth_scope_and_conflicts(operator_recovery, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    f = operator_recovery
+    with TestClient(f.app(read_only=True), base_url=f.origin) as observer:
+        assert observer.get('/api/factory/cockpit/continuous-runs').status_code == 200
+        assert observer.post(f.route, json={'action': 'preview'}).status_code == 403
+
+    with TestClient(f.app(), base_url=f.origin) as client:
+        def post(data, **headers):
+            return client.post(f.route, auth=f.auth, headers={'origin': f.origin, **headers}, json=data)
+
+        body = {'action': 'preview'}
+        assert client.post(f.route, json=body, headers={'origin': f.origin}).status_code == 401
+        assert client.post(f.route, json=body, auth=f.auth).status_code == 403
+        assert post(body, origin='http://elsewhere.invalid').status_code == 403
+        assert post(dict(body, task_id='another-task')).status_code == 400
+        preview = post(body).json()
+        assert preview['pause_id'] == f.pause_id
+        assert preview['task_id'] == f.task_id
+        assert preview['campaign_id'] == CAMPAIGN and preview['iteration'] == 1
+        assert preview['iterations'] == 5 and preview['deliveries_per_iteration'] == 128
+        apply = {'action': 'resume', 'confirmation': preview['confirmation']}
+
+        for path in (f.root / '.gui-wave.lock', f.home / 'controller.lock', f.lock_dir / f'{GPUS[0]}.lock'):
+            with file_lease(path, 'fixture owner'):
+                assert post(apply).json()['code'] == 'checkpoint_blocked'
+        with monkeypatch.context() as patch:
+            patch.setenv('FACTORY_REVIEW_MODEL', 'different-reviewer')
+            assert post(apply).json()['code'] == 'worker_changed'
+        session = json.loads(f.state_path.read_text())
+        put(f.state_path, dict(session, pending_attempts=['unresolved']))
+        assert post(apply).json()['code'] == 'checkpoint_blocked'
+        put(f.state_path, session)
+        f.request_path.write_bytes(f.request_path.read_bytes() + b'\n')
+        assert post(apply).json()['code'] == 'stale_checkpoint'
+        assert client.post('/api/factory/cockpit/continuous-runs', auth=f.auth, json={}).status_code == 409
+        assert not f.calls
+
+    with TestClient(f.app(task_id='foreign-task'), base_url=f.origin) as client:
+        assert client.post(f.route, auth=f.auth, headers={'origin': f.origin},
+                           json={'action': 'preview'}).json()['code'] == 'pause_unavailable'
+    with TestClient(f.app(dry_run=True), base_url=f.origin) as client:
+        preview = client.post(f.route, auth=f.auth, headers={'origin': f.origin}, json={'action': 'preview'}).json()
+        assert preview['dry_run'] is True
+        assert client.post(f.route, auth=f.auth, headers={'origin': f.origin},
+                           json={'action': 'resume', 'confirmation': preview['confirmation']}).status_code == 409
+
+
+def test_operator_recovery_replays_receipt_after_expiry_and_mutation(operator_recovery, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+    from jiuwenswarm.factory import cockpit_recovery
+
+    f = operator_recovery
+    with TestClient(f.app(), base_url=f.origin) as client:
+        def post(data):
+            return client.post(f.route, auth=f.auth, headers={'origin': f.origin}, json=data)
+
+        first = post({'action': 'preview'}).json()
+        with monkeypatch.context() as patch:
+            patch.setattr(cockpit_recovery, 'time', SimpleNamespace(time=lambda: first['expires_at']))
+            assert post({'action': 'resume', 'confirmation': first['confirmation']}).json()['code'] == 'expired'
+        with Store(f.home) as store:
+            run_pause.resume(store, f.task_id, 'fixture supersession')
+        replacement = f.pause()
+        assert replacement != f.pause_id
+        assert post({'action': 'resume', 'confirmation': first['confirmation']}).json()['code'] == 'stale_checkpoint'
+        current = post({'action': 'preview'}).json()
+        apply = {'action': 'resume', 'confirmation': current['confirmation']}
+        receipt = post(apply).json()
+        assert receipt['status'] == 'pause_released', receipt
+        assert receipt['pause_id'] == replacement
+        assert post(apply).json() == receipt
+        for _ in range(2):
+            start = client.post('/api/factory/cockpit/continuous-runs', auth=f.auth, json={})
+            assert start.status_code == 409
+        f.unblock()
+        for _ in range(100):
+            terminal = client.get(f.route, auth=f.auth).json()
+            if terminal['status'] == 'continuation_blocked':
+                break
+            time.sleep(.03)
+        assert terminal['continuation'] == 'factory_batch_unsettled'
+        assert len(f.calls) == 1 and f.calls[0]['obs_id'] == receipt['release_id']
+
+    # A new API instance returns the persisted receipt even when the original
+    # preview is expired and the native pause and request have since changed.
+    f.pause()
+    f.request_path.write_bytes(b'{}')
+    monkeypatch.setattr(cockpit_recovery, 'time', SimpleNamespace(time=lambda: current['expires_at'] + 1))
+    with TestClient(f.app(), base_url=f.origin) as client:
+        repeated = client.post(f.route, auth=f.auth, headers={'origin': f.origin}, json=apply)
+        assert repeated.json() == terminal
+        assert len(f.calls) == 1
+        assert json.loads(f.ledger.read_text())['completed_iterations'] == 0
+    with TestClient(f.app(read_only=True), base_url=f.origin) as observer:
+        assert observer.get(f.route).json() == terminal
+        assert observer.post(f.route, json=apply).status_code == 403
+
+
+def test_operator_recovery_hands_retained_source_to_the_pinned_runtime(operator_recovery, monkeypatch):
+    import time
+
+    from fastapi.testclient import TestClient
+    from jiuwenswarm.factory.cockpit_recovery import RecoveryTarget
+
+    f = operator_recovery
+    monkeypatch.setattr(Controller, '_run', f.native_run)
+    calls = []
+
+    def controller(home, *, grants):
+        assert home == f.home and grants == ['workspace.read']
+
+        async def actor(_query):
+            assert run_pause.current(ctrl.store, f.task_id) is None
+            manager = LabManager(ctrl.store, route='mailbox')
+            manager.send(f.task_id, f.package, 'candidate', actor_node='deliver')
+            yield {'event': 'chat.final'}
+
+        ctrl = Controller(home, grants=grants, facade=actor)
+        return ctrl
+
+    async def q4_boundary(request, directory, *, retained_batches, physical_gpus, gpu_lease):
+        batch, = retained_batches
+        source, = batch.sources
+        assert batch.state == 'batch_delivered' and batch.task_id == f.task_id and batch.home == f.home
+        assert batch.count == 1 and source['package_id'] == f.package
+        assert request == json.loads(f.request_path.read_text()) and directory == f.home.parent
+        assert set(physical_gpus) == set(GPUS)
+        with measurement_lease(physical_gpus, gpu_lease):
+            for path in (f.root / '.gui-wave.lock', f.home / 'controller.lock'):
+                with pytest.raises(RuntimeError, match='fixture owner'), file_lease(path, 'fixture owner'):
+                    pytest.fail('recovery lost its incumbent lock before handing off to Q4')
+        calls.append(batch.task_id)
+        raise RuntimeError('Synthetic runtime stops before admitting another batch or measuring')
+
+    monkeypatch.setattr(recovery, 'Controller', controller)
+    with TestClient(f.app(target=RecoveryTarget(f.inspect_target, q4_boundary)), base_url=f.origin) as client:
+        options = dict(auth=f.auth, headers={'origin': f.origin})
+        preview = client.post(f.route, json={'action': 'preview'}, **options).json()
+        receipt = client.post(f.route, json={'action': 'resume', 'confirmation': preview['confirmation']}, **options)
+        assert receipt.json()['status'] == 'pause_released'
+        for _ in range(100):
+            terminal = client.get(f.route, auth=f.auth).json()
+            if terminal['status'] == 'continuation_failed':
+                break
+            time.sleep(.03)
+        assert terminal['status'] == 'continuation_failed'
+        assert calls == [f.task_id]
+        assert json.loads(f.ledger.read_text())['completed_iterations'] == 0
+
+
+@pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires built SPA and Chromium')
+def test_operator_recovery_from_built_cockpit(operator_recovery):
+    from base64 import b64encode
+
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect, sync_playwright
+    from test_cockpit_tailnet_server import default_dist_dir
+
+    f = operator_recovery
+    posts = []
+    allow_actions = False
+    assert (default_dist_dir() / 'index.html').is_file()
+    with TestClient(f.app(dist=default_dist_dir()), base_url=f.origin) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+
+        def forward(route):
+            request = route.request
+            if not request.url.startswith(f.origin + '/'):
+                route.abort()
+                return
+            headers = dict(request.headers)
+            if request.method != 'POST' or allow_actions:
+                headers['authorization'] = 'Basic ' + b64encode(':'.join(f.auth).encode()).decode()
+            if request.method == 'POST':
+                posts.append((request.url, request.post_data_json))
+            response = client.request(request.method, request.url, headers=headers, content=request.post_data_buffer)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route('**/*', forward)
+
+        def open_recovery():
+            page.get_by_test_id('cockpit-nav-factory').click()
+            page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
+            return page.get_by_test_id('factory-runs-campaign-recovery')
+
+        page.goto(f.origin)
+        control = open_recovery()
+        preview = control.get_by_test_id('factory-runs-campaign-recovery-preview')
+        expect(preview).to_be_visible()
+        assert posts == []
+        preview.click()
+        expect(control.get_by_role('alert')).to_contain_text('operator authentication required')
+        assert not f.calls
+
+        allow_actions = True
+        preview.click()
+        expect(control).to_contain_text(f.pause_id)
+        expect(control).to_contain_text(f.task_id)
+        expect(control).to_contain_text('5 iterations × 128 deliveries')
+        f.request_path.write_bytes(f.request_path.read_bytes() + b'\n')
+        confirm = control.get_by_test_id('factory-runs-campaign-recovery-confirm')
+        confirm.click()
+        expect(control.get_by_role('alert')).to_contain_text('checkpoint changed')
+        assert not f.calls
+
+        preview.click()
+        expect(confirm).to_be_enabled()
+        # The browser guard coalesces repeated clicks; an explicit POST replay
+        # still has to return the actual server-side receipt.
+        confirm.dblclick()
+        status = control.get_by_test_id('factory-runs-campaign-recovery-status')
+        expect(status).to_contain_text('Host released the exact Factory pause')
+        assert f.started.wait(5) and len(f.calls) == 1
+        assert len(posts) == 5 and all(url == f.origin + f.route for url, _ in posts)
+        successful = posts[-1][1]
+        replay = page.evaluate("(body) => fetch('/api/factory/cockpit/campaign-recovery', {"
+                               "method: 'POST', headers: {'Content-Type': 'application/json'}, "
+                               "body: JSON.stringify(body)}).then(r => r.json())", successful)
+        assert replay['release_id'] == f.calls[0]['obs_id']
+        page.reload()
+        control = open_recovery()
+        expect(control).to_contain_text(replay['receipt_id'])
+        assert len(posts) == 6 and len(f.calls) == 1
+        f.unblock()
+        expect(control.get_by_role('status')).to_contain_text('blocked continuation', timeout=7000)
+        browser.close()

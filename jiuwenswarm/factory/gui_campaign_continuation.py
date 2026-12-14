@@ -6,10 +6,10 @@ from pathlib import Path
 import time
 
 from . import gui_wave_executor as wave
-from . import gui_wave_recovery as recovery
+from . import gui_wave_recovery as recovery, run_pause
 from .contract import atomic_json
 from .gui_wave_isolation import file_lease, gpu_locks
-from .store import encoded
+from .store import Store, encoded
 
 
 @dataclass
@@ -51,7 +51,7 @@ def _lab_boundary(directory):
     return 'lab_already_started'
 
 
-def _stage(root, campaign_id, anchor):
+def _stage(root, campaign_id, anchor, *, q4=False):
     path, campaign, _, _ = recovery._campaign(root, campaign_id, anchor)
     idx = campaign['current_iteration']
     completed = campaign['completed_iterations']
@@ -95,6 +95,9 @@ def _stage(root, campaign_id, anchor):
         stage.request = recovery._active_request(campaign, schema_rows[idx - 1], directory, idx)
         result = directory / 'wave-result.json'
         if result.exists() or result.is_symlink():
+            if q4:
+                recovery.require(_lab_boundary(directory) == 'legacy_q4_k_m_varied_decode',
+                                 'Completion does not use the authorized Q4 Lab protocol')
             stage.completion, evidence = recovery.certify_completion(directory, stage.request)
             report.update(action='consume_completion',
                           checkpoint=recovery.digest(encoded([campaign, stage.request, evidence]).encode()))
@@ -122,7 +125,7 @@ def _stage(root, campaign_id, anchor):
         if stage.batches and stage.batches[-1].state != 'batch_delivered':
             report['action'] = stage.batches[-1].state
         boundary = _lab_boundary(directory)
-        if boundary:
+        if boundary and not (q4 and boundary == 'legacy_q4_k_m_varied_decode'):
             report.update(action='lab_compatibility_blocked', lab_checkpoint=boundary)
         elif any((directory / name).exists() or (directory / name).is_symlink() for name in (
             'builds', 'winner-source', 'wave-handoff.json', f'{directory.name}-leaderboard.json',
@@ -130,9 +133,13 @@ def _stage(root, campaign_id, anchor):
         )):
             report['action'] = 'wave_stage_unresolved'
     report['wave_id'] = stage.directory.name
-    report['checkpoint'] = recovery.digest(encoded([
-        campaign, stage.request, [batch.signature for batch in stage.batches], report,
-    ]).encode())
+    pins = [campaign, stage.request, [batch.signature for batch in stage.batches], report]
+    if q4:
+        pins.append({
+            'gpu_inputs': recovery._gpu_pin(stage.directory)[1] if stage.directory.exists() else None,
+            'pause': stage.batches[-1].pause if stage.batches else None,
+        })
+    report['checkpoint'] = recovery.digest(encoded(pins).encode())
     return stage
 
 
@@ -167,42 +174,102 @@ def continue_campaign(root, campaign_id, anchor, *, expected=None, rollback=Fals
         stage = _stage(root, campaign_id, anchor)
         recovery.require(stage.report == report and stage.report['checkpoint'] == expected,
                          'Recovery checkpoint changed; repeat the diagnostic')
-        gpus = None
-        lease = None
-        while True:
-            action = stage.report['action']
-            if action not in runnable | {'consume_completion'}:
-                return stage.report
-            if action in runnable and gpus is None:
-                try:
-                    wave.worker_preflight()
-                except ValueError as exc:
-                    raise recovery.RecoveryError(str(exc)) from None
-                gpus = wave._gpu_ids()
-                lease = campaign_locks.enter_context(gpu_locks(gpus))
-            with ExitStack() as wave_locks:
-                homes = recovery.batch_dirs(stage.directory) if list(stage.directory.glob('factory-*')) else []
-                for home in homes:
-                    wave_locks.enter_context(file_lease(home / 'controller.lock',
-                                                        'Another controller owns the retained Factory store'))
-                refreshed = _stage(root, campaign_id, anchor)
-                recovery.require(refreshed.report == stage.report, 'Wave state changed while acquiring ownership')
-                stage = refreshed
-                idx = stage.report['iteration']
-                if action == 'consume_completion':
-                    recovery.consume_completion(root, campaign_id, idx, stage.completion)
-                elif action == 'start_next_iteration':
-                    _begin_iteration(stage)
-                elif action == 'resume_batch':
-                    batch = stage.batches[-1]
-                    status = recovery.resume_admitted_batch(batch)
-                    if status.get('outcome') != 'delivered':
-                        return dict(stage.report, action='factory_batch_unsettled')
-                else:
-                    result = asyncio.run(wave.execute_wave(stage.request, stage.directory,
-                                                          retained_batches=stage.batches, physical_gpus=gpus,
-                                                          gpu_lease=lease))
-                    # The result is the handoff to ledger consumption. Earlier
-                    # stage artifacts make any interrupted finalization fail closed.
-                    atomic_json(stage.directory / 'wave-result.json', result)
-            stage = _stage(root, campaign_id, anchor)
+        return _continue_locked(root, campaign_id, anchor, stage, campaign_locks)
+
+
+def _lock_stores(locks, stage, owned):
+    homes = recovery.batch_dirs(stage.directory) if list(stage.directory.glob('factory-*')) else []
+    for home in homes:
+        if home not in owned:
+            locks.enter_context(file_lease(home / 'controller.lock', 'Another controller owns the retained Factory store'))
+            owned.add(home)
+
+
+def _continue_locked(root, campaign_id, anchor, stage, locks, *, runtime=None, gpus=None,
+                     lease=None, owned=None, validate_runtime=None):
+    runnable = {'resume_batch', 'continue_wave', 'start_next_iteration'}
+    execute = runtime.execute_wave if runtime else wave.execute_wave
+    while True:
+        action = stage.report['action']
+        if action not in runnable | {'consume_completion'}:
+            return stage.report
+        if action in runnable and gpus is None:
+            try:
+                wave.worker_preflight()
+            except ValueError as exc:
+                raise recovery.RecoveryError(str(exc)) from None
+            gpus = wave._gpu_ids()
+            lease = locks.enter_context(gpu_locks(gpus))
+        with ExitStack() as wave_locks:
+            if owned is None:
+                _lock_stores(wave_locks, stage, set())
+            else:
+                _lock_stores(locks, stage, owned)
+            refreshed = _stage(root, campaign_id, anchor, q4=runtime is not None)
+            recovery.require(refreshed.report == stage.report, 'Wave state changed while acquiring ownership')
+            stage = refreshed
+            idx = stage.report['iteration']
+            if validate_runtime is not None:
+                validate_runtime(stage)
+                pinned, _ = recovery._gpu_pin(stage.directory)
+                recovery.require(not pinned or set(gpus) == pinned, 'Physical GPUs differ from retained Lab pins')
+            if action == 'consume_completion':
+                recovery.consume_completion(root, campaign_id, idx, stage.completion)
+            elif action == 'start_next_iteration':
+                _begin_iteration(stage)
+            elif action == 'resume_batch':
+                batch = stage.batches[-1]
+                status = recovery.resume_admitted_batch(batch)
+                if status.get('outcome') != 'delivered':
+                    return dict(stage.report, action='factory_batch_unsettled')
+            else:
+                result = asyncio.run(execute(stage.request, stage.directory, retained_batches=stage.batches,
+                                             physical_gpus=gpus, gpu_lease=lease))
+                atomic_json(stage.directory / 'wave-result.json', result)
+        stage = _stage(root, campaign_id, anchor, q4=runtime is not None)
+
+
+def paused_stage(root, campaign_id, anchor, task_id):
+    stage = _stage(root, campaign_id, anchor, q4=True)
+    recovery.require(stage.report['action'] == 'factory_paused', 'No eligible Factory pause is in force')
+    batch = stage.batches[-1]
+    recovery.require(stage.report['iteration'] == anchor and stage.campaign['iterations_k'] == 5
+                     and stage.request['deliveries_per_run'] == 128 and batch.task_id == task_id
+                     and batch.pause is not None, 'The pause is outside the authorized scope or has unresolved work')
+    return stage
+
+
+def resume_paused_campaign(root, campaign_id, anchor, task_id, *, runtime, authorize, claimed, released,
+                           validate_runtime):
+    """Compare, release the native pause, and continue with one incumbent lease owner."""
+    with ExitStack() as locks:
+        locks.enter_context(file_lease(root / '.gui-wave.lock', wave.WAVE_CONFLICT))
+        stage = paused_stage(root, campaign_id, anchor, task_id)
+        owned = set()
+        _lock_stores(locks, stage, owned)
+        stage = paused_stage(root, campaign_id, anchor, task_id)
+        authorize(stage)
+        wave.worker_preflight()
+        gpus = wave._gpu_ids()
+        pinned, _ = recovery._gpu_pin(stage.directory)
+        recovery.require(not pinned or set(gpus) == pinned, 'Physical GPUs differ from retained Lab pins')
+        lease = locks.enter_context(gpu_locks(gpus))
+        batch = stage.batches[-1]
+
+        def verify():
+            current = paused_stage(root, campaign_id, anchor, task_id)
+            recovery.require(current.report == stage.report, 'The native recovery checkpoint changed')
+            authorize(current)
+
+        verify()
+        receipt_id = claimed(stage)
+        with Store(batch.home) as store:
+            release = run_pause.resume(store, task_id, f'Cockpit recovery {receipt_id}',
+                                       expected=batch.pause, verify=verify)
+        resumed = _stage(root, campaign_id, anchor, q4=True)
+        recovery.require(resumed.report['action'] == 'resume_batch'
+                         and resumed.batches[-1].signature.get('pause_release') == release['obs_id'],
+                         'The exact native pause release could not be verified')
+        released(release['obs_id'])
+        return _continue_locked(root, campaign_id, anchor, resumed, locks, runtime=runtime, gpus=gpus,
+                                lease=lease, owned=owned, validate_runtime=validate_runtime)

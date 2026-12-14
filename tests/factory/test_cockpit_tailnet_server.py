@@ -1054,3 +1054,14 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             assert 'blocker' not in projection()['campaigns'][0]
     finally:
         store.close()
+
+
+def test_operator_recovery_is_disabled_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path))
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'synthetic-operator')
+    origin = 'http://127.0.0.1:5175'
+    app = create_cockpit_app(dist_dir=tmp_path, lab_url='', rsi_url='', read_only=False)
+    with TestClient(app, base_url=origin) as client:
+        response = client.get('/api/factory/cockpit/campaign-recovery', auth=('operator', 'synthetic-operator'))
+        assert response.status_code == 200
+        assert response.json() == {'status': 'unavailable'}

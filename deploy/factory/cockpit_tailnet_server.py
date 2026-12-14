@@ -34,12 +34,18 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
-from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
-from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
+from jiuwenswarm.factory.cockpit_recovery import CampaignRecovery, RecoveryScope, Refused
+from jiuwenswarm.factory.gui_wave_executor import WaveExecutor, worker_environment
+from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
+    PREFIX, _read_optional_json, attach_cockpit_routes,
+)
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
 from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import FactoryPlannerService
 from jiuwenswarm.gateway.channel_manager.web.factory_scheduler_http import FactorySchedulerService
+
+RECOVERY_ROUTE = PREFIX + '/campaign-recovery'
+RECOVERY_ORIGINS = {'http://127.0.0.1:5175', 'http://localhost:5175', 'http://[::1]:5175'}
 
 _HOP_BY_HOP_HEADERS = {
     'connection',
@@ -133,15 +139,36 @@ def create_cockpit_app(
     rsi_ops_dir: Path | None = None,
     extra_stores: list[Path] | None = None,
     read_only: bool = True,
+    recovery_scope: RecoveryScope | None = None,
+    recovery_operator_token: str | None = None,
 ) -> FastAPI:
-    """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
+    """Build an isolated Cockpit.
+
+    A dedicated loopback launcher may supply a recovery scope and in-memory
+    authenticator. Its scope defaults to preview-only and requires an explicitly
+    qualified Q4 runtime. The general Cockpit CLI uses neither capability.
+    """
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
 
-    operator_token = os.environ.get('COCKPIT_OPERATOR_TOKEN', '').strip() if not read_only else ''
+    operator_token = ''
+    if not read_only:
+        # A dedicated recovery launcher supplies the authenticator in memory,
+        # outside the environment inherited by Factory/target subprocesses.
+        operator_token = ((recovery_operator_token or '') if recovery_scope else
+                          os.environ.get('COCKPIT_OPERATOR_TOKEN', '')).strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
-    wave_executor = None if read_only else WaveExecutor()
+    if recovery_scope is not None and not read_only and (
+        expected_auth is None or recovery_scope.origin not in RECOVERY_ORIGINS or os.environ.get('COCKPIT_OPERATOR_TOKEN')
+    ):
+        raise ValueError('Cockpit recovery requires an in-memory authenticator and a supported local origin')
+    recovery_enabled = recovery_scope is not None and not read_only
+    wave_executor = None if read_only or recovery_enabled else WaveExecutor()
+    if recovery_enabled:
+        worker_env = worker_environment()
+        for key in ('FACTORY_ACTOR_MODEL', 'FACTORY_PLANNER_MODEL', 'FACTORY_SCHEDULER_MODEL'):
+            os.environ[key] = worker_env[key]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -172,11 +199,17 @@ def create_cockpit_app(
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
                                     headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
+            if (recovery_enabled and request.url.path.startswith('/api/')
+                    and request.method not in {'GET', 'HEAD', 'OPTIONS'}
+                    and (request.method != 'POST' or request.url.path != RECOVERY_ROUTE)):
+                return JSONResponse(status_code=409, content={'detail': 'This Cockpit owns scoped recovery only.'})
             return await call_next(request)
 
-    extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
+    roots = [*(extra_stores or []), recovery_scope.root] if recovery_scope else extra_stores
+    extra_roots = _collect_extra_store_dirs(roots, rsi_ops_dir)
     if extra_roots:
         os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
+    recovery = CampaignRecovery(recovery_scope, operator_token) if recovery_scope else None
 
     # Pure service instances read configured FACTORY_*_ROOT directories without invoking
     # production_studio.attach(app), so they never conflict with factory-production-studio.service.
@@ -206,6 +239,37 @@ def create_cockpit_app(
         rsi_adapter=rsi_adapter,
         wave_executor=wave_executor,
     )
+
+    async def recovery_response(operation, *args):
+        try:
+            payload = await asyncio.to_thread(operation, *args)
+            return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+        except Refused as exc:
+            return JSONResponse({'status': 'refused', 'code': exc.code, 'detail': str(exc)}, status_code=409,
+                                headers={'Cache-Control': 'no-store'})
+
+    @app.get(RECOVERY_ROUTE)
+    async def campaign_recovery_status():
+        if recovery is None:
+            return JSONResponse({'status': 'unavailable'}, headers={'Cache-Control': 'no-store'})
+        return await recovery_response(recovery.status)
+
+    @app.post(RECOVERY_ROUTE)
+    async def campaign_recovery_action(request: Request):
+        if not recovery_enabled:
+            raise HTTPException(403, 'Campaign recovery is disabled.')
+        origin = request.headers.get('origin')
+        if origin != recovery_scope.origin or request.headers.get('host') != recovery_scope.origin.split('://')[1]:
+            raise HTTPException(403, 'Campaign recovery requires the authorized browser origin.')
+        if request.headers.get('content-type', '').split(';', 1)[0] != 'application/json':
+            raise HTTPException(415, 'Campaign recovery requires JSON.')
+        payload = await _read_optional_json(request, max_bytes=1024)
+        if payload == {'action': 'preview'}:
+            return await recovery_response(recovery.preview)
+        if (payload.keys() == {'action', 'confirmation'} and payload['action'] == 'resume'
+                and isinstance(payload['confirmation'], str)):
+            return await recovery_response(recovery.apply, payload['confirmation'])
+        raise HTTPException(400, 'Invalid campaign recovery request.')
 
     @app.get('/healthz')
     async def healthz() -> dict[str, Any]:

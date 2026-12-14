@@ -122,6 +122,7 @@ class Batch:
     revision: str
     source_mirror: Path | None
     parent: dict
+    pause: dict | None = None
 
 
 def _check_intent(directory, request, task_id, metadata, graph, accepted):
@@ -299,6 +300,15 @@ def inspect_batch(directory, request, home):
         sources = _delivery_sources(SimpleNamespace(store=store), task_id) if done else []
         require({row['node_id'] for row in sources} == done, 'Completed Factory delivery lacks source custody')
         paused, pause_release = _factory_pause_checkpoint(store, task_id, state)
+        pause = run_pause.current(store, task_id) if paused else None
+        if pause is not None:
+            native = store._db.execute('SELECT host_run FROM observations WHERE obs_id=?',
+                                       (pause['obs_id'],)).fetchone()
+            if (json.loads(native[0]).get('module') != run_pause.__name__
+                    or outcome != 'paused' or busy or records['attempts'] or state.get('pending_attempts')
+                    or type(state.get('finished')) not in (int, float) or pause['at'] > state['finished']
+                    or not str(state.get('stop_reason') or '').startswith(run_pause.describe(pause) + ' (PAUSE.md;')):
+                pause = None
         if paused:
             action = 'factory_paused'
         elif busy:
@@ -318,7 +328,7 @@ def inspect_batch(directory, request, home):
     if pause_release is not None:
         signature['pause_release'] = pause_release
     return Batch(home, task_id, pipeline, signature, count, task['allowed_effects'], action, sources,
-                 revision, source, parent)
+                 revision, source, parent, pause)
 
 
 def certify_completion(directory, request):

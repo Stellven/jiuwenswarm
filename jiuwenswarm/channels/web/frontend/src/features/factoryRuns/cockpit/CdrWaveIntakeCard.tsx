@@ -13,6 +13,7 @@ import {
   type HardwareProfileId,
 } from './cockpitModel';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
+import { CampaignRecoveryControl } from './CampaignRecoveryControl';
 
 interface CdrWaveIntakeCardProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -389,6 +390,7 @@ export function CdrWaveIntakeCard({
       </div>
 
       {/* Live Continuous Run Progress Banner + Graceful Stop After Current Run */}
+      {isTailnetCockpit() && <CampaignRecoveryControl />}
       {activeCampaign && (
         <div
           style={{
