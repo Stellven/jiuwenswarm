@@ -568,12 +568,16 @@ def main(argv=None):
             print(json.dumps(scrub(lifted), indent=2) if lifted else f'{args.task_id} is not paused')
         elif args.command in {'run', 'resume'}:
             from .operator_preflight import LAUNCH_ENVIRONMENT
-            governed = os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker'
-            result = asyncio.run(controller.run(
-                args.task_id,
-                resume_reason=args.reason if args.command == 'resume' else None,
-                worker_preflight=_governed_worker_preflight if governed else None,
-            ))
+            if os.environ.get(LAUNCH_ENVIRONMENT) == 'bluezone-worker':
+                result = asyncio.run(controller.run(
+                    args.task_id,
+                    resume_reason=args.reason if args.command == 'resume' else None,
+                    worker_preflight=_governed_worker_preflight,
+                ))
+            else:
+                if args.command == 'resume':
+                    controller.lift_pause(args.task_id, args.reason)
+                result = asyncio.run(getattr(controller, args.command)(args.task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(args.task_id)))
         elif args.command == 'note':
             controller.add_note(args.task_id, args.text, node_id=args.node)
