@@ -205,6 +205,23 @@ class WorkerPreflightFailed(ValueError):
     """The governed worker is missing configuration for new model work."""
 
 
+class InvalidBudget(ValueError):
+    """The task cannot authorize bounded work."""
+
+
+def _valid_budget(budget):
+    return (isinstance(budget, dict) and type(budget.get('max_turns')) is int and budget['max_turns'] > 0
+            and type(budget.get('wall_clock_s')) in (int, float)
+            and 0 < budget['wall_clock_s'] <= sys.float_info.max)
+
+
+def _require_budget(budget, *, admit_worker=None):
+    if not _valid_budget(budget):
+        if admit_worker is not None:
+            admit_worker()
+        raise InvalidBudget('budget requires positive max_turns and wall_clock_s')
+
+
 class Controller:
     def __init__(self, home=None, *, store=None, jobs=None, grants=(), facade=None,
                  sleep=asyncio.sleep, clock=time.time, scheduler=None, manager=None):
@@ -257,11 +274,7 @@ class Controller:
                 raise ValueError(f'{key} must be an object')
         for prior in read_tasks(task):
             self.store.get_task(prior)  # must exist; raises NotFound otherwise
-        budget = task['budget']
-        if (type(budget.get('max_turns')) is not int or budget['max_turns'] < 1
-                or type(budget.get('wall_clock_s')) not in (int, float)
-                or not math.isfinite(budget['wall_clock_s']) or budget['wall_clock_s'] <= 0):
-            raise ValueError('budget requires positive max_turns and wall_clock_s')
+        _require_budget(task['budget'])
         source = task['source']
         if not isinstance(source.get('subpath'), str) or not isinstance(source.get('pre_integration_commit'), str):
             raise ValueError('source requires a workspace subpath and pre_integration_commit')
@@ -395,7 +408,10 @@ class Controller:
                 else:
                     self.jobs.status(attempt['attempt_id'])
 
-    def _remaining(self, task, state):
+    def _remaining(self, task, state, *, admit_worker=None):
+        if admit_worker is not None:
+            # A legacy budget failure retains the governed role diagnostic.
+            _require_budget(task.get('budget'), admit_worker=admit_worker)
         charged = state['turns'] - len(unworked_turns(self.store, task['task_id']))
         remaining = {'turns': max(0, task['budget']['max_turns'] - charged),
                      'wall_clock_s': max(0, task['budget']['wall_clock_s'] - self._active(state))}
@@ -685,7 +701,8 @@ class Controller:
             reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
             if ended := self._scheduler_end(task_id, state):
                 return ended
-            if state['outcome'] == 'partial' and not reopen:
+            if (state['outcome'] == 'partial' and not reopen
+                    and (worker_preflight is None or _valid_budget(task.get('budget')))):
                 from .parallel_run import resumable_retained_work
                 reopen = resumable_retained_work(self, task, state)
             if state['outcome'] in TERMINAL and not reopen:
@@ -722,6 +739,7 @@ class Controller:
                         state['stop_reason'] = str(exc)
                         self._finish(task_id, state, 'paused')
                         raise
+                    _require_budget(task.get('budget'))
                     worker_preflight = None
 
             admission = {'admit_worker': admit_worker} if worker_preflight is not None else {}
@@ -763,7 +781,7 @@ class Controller:
                     return self._finish(task_id, state, 'paused')
                 if self._custody_complete(task):
                     return self._finish(task_id, state, 'delivered')
-                remaining = self._remaining(task, state)
+                remaining = self._remaining(task, state, **admission)
                 if remaining['wall_clock_s'] <= 0:
                     return self._finish(task_id, state, 'partial')
                 decisions = self._snapshot(task_id)['decisions']
@@ -1209,11 +1227,7 @@ class Controller:
         """Wall-clock seconds left for a scheduler turn; None when the run has no budget to cap it."""
         if 'budget' not in task or task['budget'] == {}:
             return None
-        budget = task['budget']
-        if (not isinstance(budget, dict) or type(budget.get('max_turns')) is not int or budget['max_turns'] < 1
-                or type(budget.get('wall_clock_s')) not in (int, float)
-                or not math.isfinite(budget['wall_clock_s']) or budget['wall_clock_s'] <= 0):
-            raise ValueError('budget requires positive max_turns and wall_clock_s')
+        _require_budget(task['budget'])
         return self._remaining(task, {'turns': 0, **state})['wall_clock_s']
 
     def _last_turn(self, task_id, node_id):

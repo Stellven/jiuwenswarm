@@ -1383,7 +1383,7 @@ def _replanner():
 def run_replans(store, task_id, *, admit_worker=None):
     """Deliver open requests to the replanner, pausing on failure so the operator can repair and retry."""
     from .contract import load_for_task
-    from .controller import WorkerPreflightFailed
+    from .controller import InvalidBudget, WorkerPreflightFailed
     from .node_contract import for_task
     from .run_pause import current
     from .store import NotFound
@@ -1450,7 +1450,7 @@ def run_replans(store, task_id, *, admit_worker=None):
                         pass
                     result.update(outcome='revised', contract_revision=revision,
                                   graph_rev=plan_get(host, task_id)['rev'])
-        except WorkerPreflightFailed:
+        except (InvalidBudget, WorkerPreflightFailed):
             raise
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])

@@ -460,7 +460,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees, *, adm
                 return c._scheduler_end(task_id, state)
             if not inflight:
                 c._scheduler_requests(task_id, state, **admission)
-            remaining = c._remaining(task, state)
+            remaining = c._remaining(task, state, **admission)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
                 return finish('paused' if c._paused(task_id, state) else 'partial')

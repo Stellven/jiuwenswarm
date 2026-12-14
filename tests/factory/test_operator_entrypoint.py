@@ -323,20 +323,27 @@ def test_builtin_wave_rejects_missing_reviewer_before_gpu(tmp_path, monkeypatch)
         asyncio.run(wave.execute_wave({'target_profile': wave.BLUEZONE}, tmp_path))
 
 
-def test_worker_launch_blocks_run_but_keeps_status_and_missing_task_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize('task_fields, review_model, worker_exit', [
+    ({'budget': {'max_turns': 10, 'wall_clock_s': 60}}, None, 69),
+    ({}, None, 69),
+    ({}, 'review-model', 2),
+], ids=['valid-budget', 'omitted-budget', 'omitted-budget-with-models'])
+def test_worker_launch_blocks_run_but_keeps_status_and_missing_task_exit(
+        tmp_path, monkeypatch, task_fields, review_model, worker_exit):
     from jiuwenswarm.factory.store import Store
 
     home = tmp_path / 'worker'
     with Store(home) as store:
-        store.create_task({'task_id': 'probe-task', 'objective': 'offline launch preflight',
-                           'budget': {'max_turns': 10, 'wall_clock_s': 60}})
+        store.create_task({'task_id': 'probe-task', 'objective': 'offline launch preflight', **task_fields})
     monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'https://worker.example/v1')
     monkeypatch.setenv('FACTORY_ACTOR_MODEL', 'actor-model')
     monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', 'scheduler-model')
     monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'https://review.example/v1')
+    if review_model:
+        monkeypatch.setenv('FACTORY_REVIEW_MODEL', review_model)
     command = [operator.sys.executable, '-m', 'jiuwenswarm.factory.operator_entrypoint',
                'launch', 'bluezone-worker', '--', '--home', str(home)]
-    for arguments, expected in [(('run', 'probe-task'), 69), (('resume', 'probe-task'), 69),
+    for arguments, expected in [(('run', 'probe-task'), worker_exit), (('resume', 'probe-task'), worker_exit),
                                 (('status', 'probe-task', '--json'), 0),
                                 (('run', 'missing-task'), 2)]:
         result = subprocess.run(command + list(arguments), capture_output=True, text=True, timeout=30)
@@ -344,9 +351,12 @@ def test_worker_launch_blocks_run_but_keeps_status_and_missing_task_exit(tmp_pat
         if expected == 69:
             assert 'checker model_missing' in result.stderr
             assert 'node-verifier model_missing' in result.stderr
+        elif expected == 2 and arguments[1] == 'probe-task':
+            assert result.stderr.strip() == 'budget requires positive max_turns and wall_clock_s'
         elif arguments[0] == 'status':
             retained = json.loads(result.stdout)
-            assert retained['outcome'] == 'paused'
+            if worker_exit == 69:
+                assert retained['outcome'] == 'paused'
             assert retained['budget_used']['turns'] == 0
     assert not list(home.glob('sessions/*.jsonl'))
 
