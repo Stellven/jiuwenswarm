@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 import pytest
@@ -658,16 +659,143 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path, mon
 
 
 
-def test_writable_cockpit_dispatches_worker_and_indexes_certified_wave(tmp_path, monkeypatch):
-    import sys
+@pytest.mark.parametrize(('settings', 'detail'), [
+    ({}, 'reviewer model_endpoint_missing (Set FACTORY_REVIEW_OPENAI_BASE_URL to an HTTPS or HTTP loopback model API.); '
+         'reviewer model_missing (Set FACTORY_REVIEW_MODEL for this role.)'),
+    ({'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1'},
+     'reviewer model_missing (Set FACTORY_REVIEW_MODEL for this role.)'),
+    ({'MODEL': 'fixture-review-model', 'custom_executor': True},
+     'reviewer model_endpoint_missing (Set FACTORY_REVIEW_OPENAI_BASE_URL to an HTTPS or HTTP loopback model API.)'),
+    ({'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1', 'MODEL': '   '},
+     'reviewer model_missing (Set FACTORY_REVIEW_MODEL for this role.)'),
+    ({'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1', 'MODEL': 'fixture-parent-model',
+      'drop_worker_model': True}, 'reviewer model_missing (Set FACTORY_REVIEW_MODEL for this role.)'),
+    ({'OPENAI_BASE_URL': 'http://private-reviewer.invalid/v1', 'MODEL': 'fixture-review-model'},
+     'reviewer model_endpoint_invalid (Set FACTORY_REVIEW_OPENAI_BASE_URL to an HTTPS or HTTP loopback model API.)'),
+    ({'CMD': "'private-fixture-command"},
+     'reviewer review_command_unavailable (Check reviewer dependencies, timeout and FACTORY_REVIEW_CMD.)'),
+    ({'CMD': './private-fixture-command', 'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1',
+      'MODEL': 'fixture-review-model'}, 'reviewer review_command_unavailable '
+      '(Use an absolute FACTORY_REVIEW_CMD executable or a name on an absolute PATH entry.)'),
+    ({'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1', 'MODEL': 'fixture-review-model',
+      'TIMEOUT': 'private-fixture-timeout'},
+     'reviewer review_adapter_unavailable (Check the Jiuwen reviewer runtime and FACTORY_REVIEW_TIMEOUT.)'),
+    ({'OPENAI_BASE_URL': 'https://private-reviewer.invalid/v1', 'MODEL': 'fixture-review-model',
+      'API_KEY_FILE': '/nonexistent/private-review-key'},
+     'reviewer auth_file_unavailable (FACTORY_REVIEW_API_KEY_FILE must name a readable regular file '
+     'of at most 8192 bytes)'),
+], ids=['unconfigured', 'missing-model', 'custom-missing-endpoint', 'blank-model', 'worker-model-missing',
+        'unsafe-endpoint', 'malformed-command', 'unavailable-command-overrides-api', 'invalid-timeout',
+        'unavailable-key-file'])
+def test_writable_cockpit_rejects_invalid_reviewer_before_allocation(tmp_path, monkeypatch, settings, detail):
+    from unittest.mock import Mock
+
+    from jiuwenswarm.factory import gui_wave_executor as wave
+
+    wave_root = tmp_path / 'waves'
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', sys.executable if settings.get('custom_executor') else 'builtin')
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    for field in ('CMD', 'OPENAI_BASE_URL', 'MODEL', 'TIMEOUT', 'API_KEY_FILE'):
+        name = f'FACTORY_REVIEW_{field}'
+        if field in settings:
+            monkeypatch.setenv(name, settings[field])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    if settings.get('drop_worker_model'):
+        worker_environment = wave.worker_environment
+
+        def without_worker_model(parent):
+            env = worker_environment(parent)
+            del env['FACTORY_REVIEW_MODEL']
+            return env
+
+        monkeypatch.setattr(wave, 'worker_environment', without_worker_model)
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'fixture-review-key')
+    dispatch = Mock(side_effect=RuntimeError('Test must never launch a wave'))
+    monkeypatch.setattr(wave.WaveExecutor, 'run', dispatch)
+    allocate = Mock(wraps=uuid.uuid4)
+    monkeypatch.setattr('jiuwenswarm.factory.cockpit_adapters.uuid.uuid4', allocate)
+
+    path = '/api/factory/cockpit/continuous-runs'
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+        assert client.post(path, json={'prompt': 'Optimize Granite'}).status_code == 401
+        client.auth = ('operator', 'fixture-token')
+        for _ in range(2):
+            response = client.post(path, json={'prompt': 'Optimize Granite', 'iterations_k': 1})
+            assert response.status_code == 400, response.text
+            assert response.json() == {'detail': f'Factory worker preflight failed: {detail}'}
+            assert client.get(path).json()['campaigns'] == []
+    allocate.assert_not_called()
+    dispatch.assert_not_called()
+    assert not wave_root.exists()
+
+
+@pytest.mark.parametrize(('mode', 'executor', 'target', 'status', 'detail'), [
+    ('readonly', 'builtin', 'bluezone-sm89', 403, 'read-only'),
+    ('mock', 'builtin', 'bluezone-sm89', 200, None),
+    ('live', '/nonexistent/wave-executor', 'bluezone-sm89', 400, 'wave executor is unavailable'),
+    ('live', 'builtin', 'other-target', 400, 'supports bluezone-sm89'),
+])
+def test_cockpit_preserves_existing_execution_capabilities(tmp_path, monkeypatch, mode, executor, target, status, detail):
+    wave_root = tmp_path / 'waves'
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', executor)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1' if mode == 'mock' else '0')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'https://private-reviewer.invalid/v1')
+    monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+    monkeypatch.delenv('FACTORY_REVIEW_MODEL', raising=False)
+
+    app = create_cockpit_app(read_only=mode == 'readonly', lab_url='', rsi_url='')
+    path = '/api/factory/cockpit/continuous-runs'
+    with TestClient(app) as client:
+        if mode != 'readonly':
+            client.auth = ('operator', 'fixture-token')
+        response = client.post(path, json={'prompt': 'Optimize Granite', 'iterations_k': 1, 'target_profile': target})
+        assert response.status_code == status, response.text
+        if detail:
+            assert detail in response.json()['detail']
+            assert client.get(path).json()['campaigns'] == []
+        else:
+            campaign = response.json()
+            assert campaign['execution_mode'] == 'declarative'
+            controller = app.state.factory_cockpit_service.continuous_controller
+            assert controller.wait_for_campaign(campaign['campaign_id'], timeout=3)['status'] == 'completed'
+    assert not wave_root.exists()
+
+
+@pytest.mark.parametrize(('executor', 'reviewer_backend'), [
+    ('custom', 'none'), ('custom', 'api'), ('builtin', 'api'), ('builtin', 'command'),
+])
+def test_writable_cockpit_dispatches_worker_and_indexes_certified_wave(tmp_path, monkeypatch, executor, reviewer_backend):
+    import shlex
     import time
+
+    from jiuwenswarm.factory import gui_wave_executor as wave
 
     wave_root = tmp_path / 'waves'
     script = tmp_path / 'fixture_executor.py'
     script.write_text("""
 import json
+import os
 import sys
 from pathlib import Path
+from jiuwenswarm.factory.node_check import CommandReviewer, JiuwenReviewer, default_reviewer
+
+reviewer = default_reviewer()
+backend = os.environ['FIXTURE_REVIEWER_BACKEND']
+if backend == 'api':
+    assert isinstance(reviewer, JiuwenReviewer)
+    assert reviewer.model == 'fixture-review-model'
+    assert reviewer.model != os.environ['FACTORY_ACTOR_MODEL']
+elif backend == 'command':
+    assert isinstance(reviewer, CommandReviewer)
+    assert reviewer.argv == [sys.executable, 'one argument']
+    assert reviewer.executable()
+else:
+    assert reviewer is None
 
 request, output = map(Path, sys.argv[1:])
 spec = json.loads(request.read_text())
@@ -684,9 +812,35 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
                               'winner': {'id': candidate, 'decode_tok_s': 300}}))
 """, encoding='utf-8')
     monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
-    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', f'{sys.executable} {script}')
+    fixture_command = [sys.executable, str(script)]
+    if executor == 'builtin':
+        run = wave.WaveExecutor.run
+
+        def run_fixture(self, campaign, iteration, spec, command):
+            assert command == [sys.executable, '-m', wave.__name__]
+            return run(self, campaign, iteration, spec, fixture_command)
+
+        monkeypatch.setattr(wave.WaveExecutor, 'run', run_fixture)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin' if executor == 'builtin' else shlex.join(fixture_command))
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
+    monkeypatch.setenv('FIXTURE_REVIEWER_BACKEND', reviewer_backend)
+    for setting in ('FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_MODEL'):
+        monkeypatch.delenv(setting, raising=False)
+    if reviewer_backend != 'none':
+        monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://localhost/v1')
+        worker_environment = wave.worker_environment
+
+        def with_worker_reviewer(parent):
+            env = worker_environment(parent)
+            if reviewer_backend == 'api':
+                env['FACTORY_REVIEW_MODEL'] = 'fixture-review-model'
+            else:
+                env['FACTORY_REVIEW_CMD'] = shlex.join([sys.executable, 'one argument'])
+            return env
+
+        monkeypatch.setattr(wave, 'worker_environment', with_worker_reviewer)
     prefix = '/api/factory/cockpit'
     with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
         assert client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite'}).status_code == 401
@@ -707,13 +861,13 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
         assert campaign['current_iteration'] == 2
         assert campaign['best_tok_s'] == 300
         assert campaign['error'] is None
-        wave = campaign['wave_id']
-        envelope = json.loads((wave_root / wave / 'wave-request.json').read_text())
+        wave_id = campaign['wave_id']
+        envelope = json.loads((wave_root / wave_id / 'wave-request.json').read_text())
         assert envelope['parent']['id'] == campaign['iterations'][0]['best_candidate_id']
-        assert client.get(f'{prefix}/waves/{wave}/artifact/{wave}-leaderboard.json').status_code == 200
+        assert client.get(f'{prefix}/waves/{wave_id}/artifact/{wave_id}-leaderboard.json').status_code == 200
         snapshot = client.get(f'{prefix}/snapshot').json()
-        assert wave in json.dumps(snapshot['continuous_runs'])
-        assert any(row['wave_id'] == wave for row in snapshot['cdr_waves']['waves'])
+        assert wave_id in json.dumps(snapshot['continuous_runs'])
+        assert any(row['wave_id'] == wave_id for row in snapshot['cdr_waves']['waves'])
 
 
 def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
@@ -749,6 +903,9 @@ def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch):
     monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
+    monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:1/v1')
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'fixture-reviewer')
     executor = WaveExecutor(tmp_path)
     command = executor.command_for(BLUEZONE)
     with pytest.raises(RuntimeError, match='FACTORY_AGENT_OPENAI_BASE_URL'):

@@ -3154,6 +3154,8 @@ class ContinuousRunController:
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
 
+        command = (self._wave_executor.command_for(target_profile)
+                   if self._wave_executor is not None and self._iteration_runner is None else None)
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         iterations: list[dict[str, Any]] = []
@@ -3200,8 +3202,6 @@ class ContinuousRunController:
             'iterations': iterations,
         }
 
-        command = (self._wave_executor.command_for(target_profile)
-                   if self._wave_executor is not None and self._iteration_runner is None else None)
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:

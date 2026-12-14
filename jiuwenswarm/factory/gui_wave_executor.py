@@ -22,7 +22,7 @@ import yaml
 
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
-from .operator_preflight import WAVE_ROLES, preflight_failures, worker_preflight
+from .operator_preflight import REVIEW_ROLES, WAVE_ROLES, preflight_failures, worker_preflight
 from .operator_provenance import source_revision
 from .redact import sanitize
 from .wave_worker_env import ACTOR_MODEL, executor_override, worker_environment
@@ -146,12 +146,22 @@ class WaveExecutor:
             return None
         if configured:
             command = shlex.split(configured)
-            if command and shutil.which(command[0]):
-                return command
-            raise ValueError('Configured Cockpit wave executor is unavailable')
-        if target != BLUEZONE:
-            raise ValueError('The integrated Cockpit wave executor supports bluezone-sm89')
-        return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
+            if not command or not shutil.which(command[0]):
+                raise ValueError('Configured Cockpit wave executor is unavailable')
+        else:
+            if target != BLUEZONE:
+                raise ValueError('The integrated Cockpit wave executor supports bluezone-sm89')
+            command = [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
+        env = worker_environment(os.environ)
+        if not configured or any(env.get(name) for name in (
+                'FACTORY_REVIEW_CMD', 'FACTORY_REVIEW_OPENAI_BASE_URL', 'FACTORY_REVIEW_MODEL')):
+            roles = worker_preflight(REVIEW_ROLES, environ=env)
+            # Both roles use the same reviewer settings. Report each configuration problem once.
+            problems = {(item['code'], item['detail']): item for role in roles for item in role['problems']}
+            if problems:
+                failures = preflight_failures([{'role': 'reviewer', 'problems': list(problems.values())}])
+                raise ValueError(f'Factory worker preflight failed: {failures}')
+        return command
 
     def run(self, campaign, iteration, spec, command):
         wave = wave_id(campaign['campaign_id'], iteration)
