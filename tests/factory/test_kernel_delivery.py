@@ -100,7 +100,8 @@ def manager(mb, records):
     return SimpleNamespace(_lock=threading.RLock(), profile_waves={}, _save_state=lambda: None,
                            _mailbox=lambda *_: mb, deliveries=records,
                            _v2_execution_blobs=NSparkLabManager._v2_execution_blobs,
-                           _bind_request_custody=lambda *a, **kw: None)
+                           _bind_request_custody=lambda *a, **kw: None,
+                           track_profile=lambda *_: None, archive_profile=lambda *_: None)
 
 
 @pytest.mark.parametrize('finalists', [1, 3])

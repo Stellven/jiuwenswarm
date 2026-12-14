@@ -464,12 +464,13 @@ class FactoryLoopAdapter:
                 pass
 
             # Read publication receipts and subsequent Lab outcomes.
+            profile_obs: dict[str, dict[str, Any]] = {}
             req_obs: dict[str, dict[str, Any]] = {}
             rep_obs: dict[str, dict[str, Any]] = {}
             terminal_obs: dict[str, dict[str, Any]] = {}
             for row in store._db.execute(
                 'SELECT obs_id, kind, "values", created, source_artifacts FROM observations '
-                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker') ORDER BY rowid ASC",
+                "WHERE task_id=? AND kind IN ('lab_request', 'lab_report', 'lab_delivery_blocker', 'kernel_profile') ORDER BY rowid ASC",
                 (task_id,),
             ).fetchall():
                 entry = dict(row)
@@ -485,7 +486,9 @@ class FactoryLoopAdapter:
                 rid = str(vals.get('request_id') or '')
                 if not rid:
                     continue
-                if kind == 'lab_request':
+                if kind == 'kernel_profile':
+                    profile_obs[rid] = entry
+                elif kind == 'lab_request':
                     req_obs[rid] = entry
                 elif kind == 'lab_report':
                     rep_obs[rid] = entry
@@ -549,7 +552,22 @@ class FactoryLoopAdapter:
                     rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
                     else (f'{rp_target}/{rp_profile}' if rp_target and rp_profile else None)
                 )
+                diagnostic = None
+                if rid in profile_obs and rp.get('valid') is True:
+                    from . import kernel_profile as kp
+                    obs = profile_obs[rid]
+                    try:
+                        raw_report = store.artifact_bytes(task_id, f'{rid}:report.json')
+                        parent_sha = hashlib.sha256(raw_report).hexdigest()
+                        ctx = obs['values']['context']
+                        aid = obs['values']['diagnostic_request_id'] + ':' + kp.FILE
+                        if (ctx['parent_sha256'] == parent_sha == report_sha256 and aid in obs['source_artifacts']
+                                and ctx['candidate_id'] == (sealed.get('origin') or {}).get('candidate_id')):
+                            diagnostic = kp.summary(kp.read(store.artifact_bytes(task_id, aid), ctx))
+                    except (FactoryError, TypeError, KeyError, OSError, ValueError):
+                        pass
                 stored_lab.append({
+                    **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'request_id': rid,
                     'task_id': task_id,
                     'run_id': delivery_run_id,
@@ -922,6 +940,16 @@ class FactoryLoopAdapter:
                 or next((c.vram for c in controls if c.vram is not None), None)
             )
 
+            from .gui_kernel_profile import evidence
+            references = {}
+            outcome = folder / 'wave-result.json'
+            if handoff_doc.get('profiling') and outcome.is_file() and not outcome.is_symlink():
+                try:
+                    result = json.loads(outcome.read_text(encoding='utf-8'))
+                    if result.get('wave_id') == folder.name and isinstance(result.get('kernel_profiles'), dict):
+                        references = result['kernel_profiles']
+                except (ValueError, AttributeError, OSError):
+                    pass
             cand_rows: list[dict[str, Any]] = []
             for cand in wave.candidates:
                 dec = cand.decode
@@ -947,7 +975,9 @@ class FactoryLoopAdapter:
                     and cand.vram is not None
                     and (cand.vram, dec) in frontier_keys
                 )
+                diagnostic = evidence(folder, cand.id, references.get(cand.id))
                 cand_rows.append({
+                    **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'id': cand.id,
                     'quant': cand.quant,
                     'control': cand.control,
@@ -2952,6 +2982,11 @@ class ContinuousRunController:
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
+        from .kernel_profile import policy
+        profiling = policy({key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
+                            if key in payload})
+        if profiling and target_profile != 'bluezone-sm89':
+            raise ValueError('GPU diagnostics require bluezone-sm89')
         carry_over_best = bool(payload.get('carry_over_best', True))
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
@@ -2985,6 +3020,7 @@ class ContinuousRunController:
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
             'total_deliveries_budget': iterations_k * deliveries_per_run,
+            **({'profiling': profiling} if profiling else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
             'status': 'running',
@@ -3065,6 +3101,7 @@ class ContinuousRunController:
                     'target_profile': camp['target_profile'],
                     'dimension_shape': camp['dimension_shape'],
                     'deliveries_per_run': camp['deliveries_per_run'],
+                    **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }

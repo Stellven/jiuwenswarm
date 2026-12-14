@@ -215,13 +215,21 @@ def _submit(manager, item, wave, tier, strict):
                 raise
         thread = mb.thread(rid)
     manager._bind_request_custody(rid, target, pkg, published=True)
-    result = dict(request_id=rid, state=thread['state'], context=item['context'], tier=tier)
+    manager.track_profile(rid, thread['state'])
+    return collect(manager, mb, rid, pkg, thread)
+
+
+def collect(manager, mb, rid, pkg, thread):
+    spec, _ = validate_child(pkg)
+    result = dict(request_id=rid, state=thread['state'], context=spec['context'], tier=spec['tier'])
     if thread['state'] == 'reported':
         report = delivery_report_message(rid, pkg, thread)
         body = report['body']
         if return_problems(body, pkg, rid, report.get('files', [])):
             raise ValueError('invalid diagnostic report')
-        doc = validate_attachment(pkg, body, lambda name, limit: _evidence(mb, rid, report, name, limit))
+        data = _evidence(mb, rid, report, kp.FILE, kp.MAX_BYTES)
+        doc = validate_attachment(pkg, body, lambda *_: data)
+        manager.archive_profile(rid, pkg, report, data, kp.summary(doc))
         result.update(summary=kp.summary(doc), outcome=body['outcome'],
                       file=next(f for f in report['files'] if f['name'] == kp.FILE))
     return result

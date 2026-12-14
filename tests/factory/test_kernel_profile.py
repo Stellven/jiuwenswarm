@@ -87,3 +87,67 @@ def test_timeout_independent_of_score(monkeypatch, tmp_path):
                         'http://127.0.0.2:5175', payload, workspace=tmp_path)
     assert result['status'] == 'failed' and result['tier3a']['reason'] == 'capture_timeout'
     assert set(tmp_path.iterdir()) == existing
+
+
+def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
+    from contextlib import nullcontext
+    import runpy
+    from jiuwenswarm.factory import gui_kernel_profile as gui, gui_wave_executor as ex, gui_wave_isolation as isolation
+    from jiuwenswarm.factory.store import Store
+
+    prior = tmp_path / ex.wave_id('crun-12345678abcd', 1)
+    second = tmp_path / ex.wave_id('crun-12345678abcd', 2)
+    lab = prior / 'lab'
+    lab.mkdir(parents=True)
+    gpu = context()['gpu_uuid']
+    gpus = {gpu: '0', gpu[:-1] + '0': '1'}
+    name = prior.name + '-1'
+    contender = dict(id=name, binary=tmp_path / 'server')
+    options = kp.policy(dict(profile_tier='tier3a'))
+    handoff = dict(campaign_id=prior.name, target_profile='bluezone-sm89', gpu_ids=list(gpus), vram_limit_mib=16000,
+                   deliveries=[dict(combo_id=name, executable_sha256='b'*64)], profiling=options)
+    samples = [dict(gpu=g, decode_tok_s=42, parity=True, vram_peak_mib=14000, ttft_p95_ms=10, itl_p95_ms=3)
+               for g in gpus]
+    winner = dict(id=name, stage1_ok=True, parity=True, decode_tok_s=42, gpu_results=dict(tier1=samples, tier2=samples))
+    board = dict(campaign_id=prior.name, results=[dict(winner, parity=False, decode_tok_s=90), winner])
+    ex.write_json(prior / 'wave-handoff.json', handoff)
+    ex.write_json(prior / (prior.name+'-leaderboard.json'), board)
+    ex.write_json(lab / 'inputs.json', dict(gpu_ids=list(gpus), sha256={'model': 'a'*64}))
+    tokens = [4, 2, 1]
+    ex.write_json(lab / (name + '-tier2.json'), dict(samples={gpu: {gui._workload()[0]: [dict(tokens=tokens)]}}))
+    calls = []
+
+    def capture(module, args, **kwargs):
+        calls.append(args[0])
+        assert args[0] == 'profile' and kwargs['devices'][0] == '/dev/nvidia0'
+        job = json.loads(args[-1])
+        report['tier3a']['token_sha256'] = kp.digest(tokens)
+        return dict(report, context=job['context'])
+
+    monkeypatch.setattr(isolation, 'lab_python', capture)
+    monkeypatch.setattr(isolation, 'gpu_locks', lambda _: nullcontext())
+    args = (prior, dict(model=tmp_path / 'model', cuda=tmp_path / 'cuda'), gpus, [contender],
+            ex._ranked(handoff, board), options)
+    refs = gui.finalists(*args)
+    assert gui.finalists(*args) == refs and calls == ['profile']
+    ex.write_json(prior / 'wave-result.json', dict(wave_id=prior.name, status='completed',
+                                                   winner=dict(id=name, kernel_profile=refs[name])))
+    parent = dict(wave_id=prior.name, id=name, kernel_profile=refs[name])
+    observation = gui.feedback(second, parent)
+    assert observation['values']['top_kernels'][0]['name'] == 'op<int>'
+    assert gui.feedback(second, dict(parent, id=name+'1')) is None
+    evidence = lab / name / kp.FILE
+    home = tmp_path / 'store'
+    trace = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                               'packages/software-factory-rsi/integrations/m2/trace.py'))['Trace']
+    with Store(home) as store:
+        store.create_task(dict(task_id='wave', objective='Use measured costs', contract_id='wave'))
+        aid = 'gui:' + kp.FILE
+        store.put_artifact('wave', aid, evidence.read_bytes(), 'application/json', None)
+        store.append_observation('wave', dict(observation, source_artifacts=[aid]))
+        profiles = trace(store._db, home, 'wave', True).kernel_profiles({})
+        assert profiles[0]['measured_ai_ratio'] is None and len(profiles[0]['top_kernels']) == 2
+    evidence.write_bytes(b'{}')
+    assert gui.feedback(second, parent) is None
+    assert gui.finalists(*args)[name]['status'] == 'failed'
+    assert calls == ['profile'] and ex._winner(handoff, board) == winner

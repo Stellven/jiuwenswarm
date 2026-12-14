@@ -2105,9 +2105,67 @@ class NSparkLabManager:
                     self.req_custody[rid]["forwarded_collection_error"] = type(exc).__name__
                     self._save_state()
 
+    def track_profile(self, rid, state):
+        with self._lock:
+            row = self.req_custody[rid]
+            if not row.get("profile_archived"):
+                row["profile_pending"] = state not in TERMINAL or state == "reported"
+                self._save_state()
+
+    def archive_profile(self, rid, package, message, data, summary):
+        from jiuwenswarm.factory import kernel_profile as kp
+        task_id = package["origin"]["task_id"]
+        parent = package["lab_task"]["extensions"][kp.EXTENSION]["parent_request_id"]
+        with self._lock, Store(self.factory_home) as store:
+            if self.req_custody[rid].get("profile_archived"):
+                return
+            if hashlib.sha256(store.artifact_bytes(task_id, parent + ":report.json")).hexdigest() != (
+                    summary["context"]["parent_sha256"]):
+                raise ValueError("Profile parent report changed")
+            aid = rid + ":" + kp.FILE
+            report_id = rid + ":report.json"
+            store.put_artifact(task_id, aid, data, "application/json", None)
+            store.put_artifact(task_id, report_id, (canonical(message) + "\n").encode(), "application/json", None)
+            obs_id = rid + ":kernel-profile"
+            try:
+                store._get("observations", task_id, obs_id)
+            except NotFound:
+                store.append_observation(task_id, dict(
+                    obs_id=obs_id, kind="kernel_profile",
+                    values=dict(summary, request_id=parent, diagnostic_request_id=rid),
+                    source_artifacts=[aid, report_id, parent + ":report.json"],
+                    limitations="Diagnostic replay. Excluded from scored measurement rows.",
+                ))
+            self.req_custody[rid].update(profile_pending=False, profile_archived=True)
+            self._save_state()
+
+    def _collect_profiles(self):
+        from jiuwenswarm.factory.kernel_delivery import collect
+        with self._lock:
+            pending = [dict(row) for row in self.req_custody.values() if row.get("profile_pending")]
+        for row in pending:
+            rid = row["request_id"]
+            try:
+                mb = self._mailbox(row["target_id"], "factory")
+                thread = mb.thread(rid)
+                if thread["state"] == "reported":
+                    package = mb.package(rid)
+                    if _package_custody_summary(package)["package_sha256"] != row["package_sha256"]:
+                        raise ValueError("Diagnostic package changed")
+                    collect(self, mb, rid, package, thread)
+                elif thread["state"] in TERMINAL:
+                    self.track_profile(rid, thread["state"])
+            except Exception as exc:
+                # No score changes or notifications. Reconciliation can retry transport failures.
+                with self._lock:
+                    if self.req_custody[rid].get("profile_error") != type(exc).__name__:
+                        self.req_custody[rid]["profile_error"] = type(exc).__name__
+                        self._save_state()
+
     def _work_forwarded_reports(self):
         while not self._stop.is_set():
             self._collect_forwarded_reports()
+            self._collect_profiles()
             self._stop.wait(1.0)
 
     def start(self):
@@ -2799,6 +2857,7 @@ class NSparkLabManager:
                     "values": {
                         "request_id": agent_req_id,
                         "v2_request_id": request_id,
+                        "report_sha256": report_sha256,
                         "package_id": exec_pkg["package_id"],
                         "engine_id": rec["engine_id"],
                         "valid": valid,
@@ -2827,7 +2886,8 @@ class NSparkLabManager:
         for wave in waves:
             try:
                 diagnostics.append(self.profile_wave(wave))
-            except (ValueError, OSError, RuntimeError, StageError) as exc:
+            except Exception as exc:
+                # A failed optional diagnostic cannot invalidate the committed parent receipt.
                 diagnostics.append({"state": "unavailable", "reason": type(exc).__name__})
         return {
             **({"profiling": diagnostics} if waves else {}),
