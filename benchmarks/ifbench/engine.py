@@ -8,6 +8,9 @@ from contextlib import contextmanager
 import threading
 from .requests import counts, rates
 
+LLAMACPP_RUNTIME_ENV_PREFIXES = ("LLAMA_", "GGML_")
+
+
 def _post(url, body, timeout=600):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     return urllib.request.urlopen(req, timeout=timeout)

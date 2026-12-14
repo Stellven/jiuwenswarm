@@ -150,6 +150,57 @@ def test_comparison_only_cli_in_stdlib_environment(tmp_path):
     assert "Active-weight traffic estimate unavailable" in html and "No frontier" in md
 
 
+def test_quality_gated_pareto_requires_the_matching_sealed_receipt(tmp_path):
+    from jiuwenswarm.factory.lab_quality import build_quality_receipt
+
+    run = tmp_path / "quality-wave"
+    cases = [dict(id=f"case-{i}", correct=i % 2 == 0) for i in range(400)]
+    candidate = dict(candidate_id="quality-passed", engine_sha256="a" * 64, model_sha256="b" * 64, launch_sha256="c" * 64)
+    reference = dict(candidate, candidate_id="stock", model_sha256="d" * 64)
+    digests = dict(dataset_sha256="e" * 64, scorer_sha256="f" * 64, corpus_sha256="1" * 64)
+    plan = dict(candidate=candidate, reference=reference, case_ids=[row['id'] for row in cases],
+                corpus_token_count=100, perplexity_max_ratio=1.05, **digests)
+    arm = dict(cases=cases, perplexity=dict(value=4, token_count=100), **digests)
+    receipt = build_quality_receipt(plan, reference=dict(arm, identity=reference), candidate=dict(arm, identity=candidate))
+    quality = dict(cdr_traits=["D:D1.quant"], stage1_ok=True, vram_peak_mib=100)
+    write_json(run, "wave-leaderboard.json", {"results": [
+        dict(quality, id="quality-pending", decode_tok_s=999),
+        dict(quality, id="quality-passed", decode_tok_s=500, quality_identity=candidate, quality_receipt=receipt),
+        dict(quality, id="wrong-identity", decode_tok_s=950, quality_identity=candidate, quality_receipt=receipt),
+        dict(quality, id="leaderboard-role-override", role="baseline", decode_tok_s=990),
+    ]})
+    html, md = render(tmp_path, run)
+    matrix, frontier = md.split("## Pareto frontier", 1)
+    assert "Pending" in matrix and "Invalid evidence" in matrix and "+0.00 pp" in matrix
+    assert "Unverified (pass)" in matrix and "quality-passed" not in frontier
+    assert "leaderboard-role-override" not in frontier
+    assert "Quality gate" in html
+
+    shape = {"C": 1, "D": 2, "R": 1}
+    slots = (SlotSpec("D_weights", (), (SlotOption("stock"), SlotOption("quality-passed", cdr_traits=("D:D1.quant",)))),)
+    handoff_args = dict(campaign_id="quality-wave", target_profile="bluezone-sm89", dimension_shape=shape,
+                        parent_winner=None, combos=plan_dimensional_wave(slots, dimension_shape=shape), model_packs={})
+    handoff = export_sealed_wave_bundle(run, **handoff_args,
+                                        compiled_receipts={"quality-passed": {"quality_identity": candidate}})
+    _, md = render(tmp_path, run)
+    frontier = md.split("## Pareto frontier", 1)[1]
+    assert "| quality-wave | quality-passed | 500.00 | 100 | Pass | +0.00 pp | 1.000× |" in frontier
+    assert "quality-pending" not in frontier and "wrong-identity" not in frontier
+
+    handoff["sha256"] = "0" * 64
+    write_json(run, "wave-handoff.json", handoff)
+    _, md = render(tmp_path, run)
+    assert "Unverified (pass)" in md
+    assert "quality-passed" not in md.split("## Pareto frontier", 1)[1]
+
+    wrong_model = dict(candidate, model_sha256="2" * 64)
+    export_sealed_wave_bundle(run, **handoff_args,
+                              compiled_receipts={"quality-passed": {"quality_identity": wrong_model}})
+    _, md = render(tmp_path, run)
+    assert any("quality-passed" in line and "Invalid evidence" in line for line in md.splitlines())
+    assert "quality-passed" not in md.split("## Pareto frontier", 1)[1]
+
+
 def test_failed_tlc_and_malformed_artifact(tmp_path):
     run = tmp_path / "run"
     write_json(run, "planner_handoff.json", {

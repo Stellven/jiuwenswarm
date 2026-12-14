@@ -135,3 +135,61 @@ def test_codex_p1_fixes_roles_envelope_dispatch_and_carryover(tmp_path):
     with patch("jiuwenswarm.factory.tactics_ledger.list_tactics", return_value=fake_records):
         best = resolve_previous_best(_FakeStore(), target_profile="bluezone-sm89")
         assert best == {"C": "bj12"}
+
+
+def test_previous_best_requires_quality_for_measured_candidate(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import lab_quality_report, tactics_ledger
+    from jiuwenswarm.factory.rsi_predictor_bridge import resolve_previous_best
+    from jiuwenswarm.factory.store import Store
+    from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec
+
+    control = {'C': 'fused'}
+    candidate = {'D': 'new_precision'}
+    another = {'D': 'history_reduction'}
+    identity = {'candidate_id': 'candidate', 'engine_sha256': 'a' * 64,
+                'model_sha256': 'b' * 64, 'launch_sha256': 'c' * 64}
+    other_identity = {**identity, 'engine_sha256': 'd' * 64}
+    retained = {
+        'measured-candidate': {'identity': identity, 'choices': candidate, 'cdr_traits': ['D:D1.precision'],
+                               'gate_policy': 'bit_exact'},
+        'measured-other': {'identity': other_identity, 'choices': another, 'cdr_traits': [],
+                           'gate_policy': 'quality_non_inferiority'},
+    }
+    monkeypatch.setattr(lab_quality_report, 'retained_candidate', lambda store, task, req: retained[req])
+
+    with Store(tmp_path / 'factory') as store:
+        def winner(name, score, choices, **values):
+            task = f'task-{name}'
+            store.create_task({'task_id': task, 'objective': 'Fixture tactic'})
+            return tactics_ledger.record_tactic(store, task, dict(
+                tactic_id=name, target_profile='bluezone-sm89', model_id='granite', outcome='winner',
+                measured_decode_tok_s=score, matrix_options=choices, **values,
+            ))
+
+        winner('ordinary', 90, control)
+        winner('declared', 110, candidate, gate_policy='quality_non_inferiority')
+        winner('trait', 120, candidate, cdr_traits=['D:D5.kv'], quality_evidence_id='inline-pass')
+        winner('hidden-policy', 125, candidate, candidate_request_id='measured-candidate')
+
+        def resolve(**lookup):
+            return resolve_previous_best(store, target_profile='bluezone-sm89', model_id='granite', **lookup)
+
+        assert resolve() == control
+        slots = [SlotSpec('D', (), (SlotOption('new_precision', cdr_traits=('D:D1.precision',)),))]
+        winner('undeclared', 115, candidate)
+        assert resolve(slots=slots) == control
+        assert resolve(slots=slots, choices=candidate) is None
+        winner('replayed', 130, another, candidate_request_id='measured-other', quality_evidence_id='passing-proof')
+        winner('verified', 100, candidate, candidate_request_id='measured-candidate', quality_evidence_id='passing-proof')
+
+        def passes(_store, task, evidence_id, *, candidate_id, choices, candidate_identity):
+            return (evidence_id == 'passing-proof' and candidate_id == 'candidate'
+                    and candidate_identity == identity and choices == candidate and task == 'task-verified')
+
+        monkeypatch.setattr(lab_quality_report, 'retained_quality_passes', passes)
+        assert resolve(slots=slots) == control
+        assert resolve(slots=slots, choices=candidate) is None
+        assert resolve(slots=slots, expected_quality_identity=identity) == candidate
+        assert resolve(slots=slots, choices=candidate, expected_quality_identity=identity) == candidate
+        assert resolve(slots=slots, choices=candidate,
+                       expected_quality_identity={**identity, 'model_sha256': 'e' * 64}) is None

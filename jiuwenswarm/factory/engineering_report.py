@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from html import escape
 import json
 import math
@@ -41,8 +42,8 @@ PRUNING_METHOD = (
     "active conflicts, and tactics_ledger rejects combinations covered by negative lessons."
 )
 PARETO_METHOD = (
-    "Higher fresh decode and lower peak VRAM are better. Known parity or Stage 1 failures are "
-    "excluded from the pooled frontier. Rows with unreported checks remain eligible."
+    "The frontier maximizes fresh decode and minimizes peak VRAM. Parity and Stage 1 failures are "
+    "excluded. A quality-gated candidate needs a passing receipt that matches its separately sealed handoff identity."
 )
 ROOFLINE_METHOD = (
     "Implied bandwidth = fresh decode × estimated active-weight GB/token. The gauge compares "
@@ -135,6 +136,8 @@ class Candidate:
     pack: dict
     control: bool
     evaluated: bool
+    quality_pin: dict | None = None
+    quality_control: bool = False
 
     @property
     def quant(self):
@@ -159,7 +162,40 @@ class Candidate:
 
     @property
     def eligible(self):
-        return self.parity is not False and self.stage1 is not False
+        return self.parity is not False and self.stage1 is not False and self.quality[0] in {"—", "Pass"}
+
+    @cached_property
+    def quality(self):
+        policy = self.data.get("gate_policy")
+        traits = self.data.get("cdr_traits")
+        if self.quality_control or (not policy and not traits):
+            return "—", "—", "—"
+        from .lab_quality import requires_quality, verify_quality_receipt
+
+        try:
+            if not requires_quality(traits, policy):
+                return "—", "—", "—"
+        except ValueError:
+            return "Invalid quality policy", "—", "—"
+        receipt = self.data.get("quality_receipt")
+        if receipt is None:
+            return "Pending", "—", "—"
+        try:
+            verified = verify_quality_receipt(receipt, candidate=self.quality_pin)
+        except (KeyError, TypeError, ValueError):
+            return "Invalid evidence", "—", "—"
+        identity = verified["plan"]["candidate"]
+        inline = self.data.get("quality_identity")
+        if identity["candidate_id"] != self.id or (inline is not None and inline != identity):
+            return "Invalid evidence", "—", "—"
+        result = verified["result"]
+        loss = _number(_object(result.get("accuracy")).get("loss_pp"))
+        delta = "—" if loss is None else f"{(-loss or 0.0):+.2f} pp"
+        ratio = _number(_object(result.get("perplexity")).get("ratio"))
+        verdict = result["verdict"].capitalize()
+        if self.quality_pin is None:
+            verdict = f"Unverified ({result['verdict']})"
+        return verdict, delta, "—" if ratio is None else f"{ratio:.3f}×"
 
     @property
     def decode(self):
@@ -368,9 +404,30 @@ def _is_control(candidate_id, row, roles):
     return bool(re.fullmatch(r"(?:wave[0-9]+_)?stock(?:_(?:control|q[0-9]k\w*))?|q[0-9]k\w*_stock", prefix))
 
 
+def _sealed_quality_pins(bundle, deliveries):
+    if bundle.get("schema") != "factory.wave-handoff/1" or not bundle.get("sha256"):
+        return {}
+    from .release import digest_of
+
+    try:
+        if digest_of({key: value for key, value in bundle.items() if key != "sha256"}) != bundle["sha256"]:
+            return {}
+        pins = {}
+        for candidate_id, delivery in deliveries.items():
+            identity = _object(delivery.get("compiled_receipt")).get("quality_identity")
+            if isinstance(identity, dict) and digest_of(
+                {key: value for key, value in delivery.items() if key != "sha256"}
+            ) == delivery.get("sha256"):
+                pins[candidate_id] = identity
+        return pins
+    except (TypeError, ValueError):
+        return {}
+
+
 def _candidates(wave, bundle, comparison, boards):
     roles = {arm["id"]: arm.get("role") for arm in _records(comparison.get("arms")) if _text(arm.get("id"))}
     deliveries = {row["combo_id"]: row for row in _records(bundle.get("deliveries")) if _text(row.get("combo_id"))}
+    quality_pins = _sealed_quality_pins(bundle, deliveries)
     sealed_ids = set(deliveries)
     for arm_id, role in roles.items():
         deliveries.setdefault(arm_id, {"role": role})
@@ -387,19 +444,27 @@ def _candidates(wave, bundle, comparison, boards):
                 continue
             seen.add(candidate_id)
             unmatched.discard(candidate_id)
-            data = {**deliveries.get(candidate_id, {}), **result}
+            delivery = deliveries.get(candidate_id, {})
+            data = {**delivery, **result}
+            if "gate_policy" in delivery:
+                data["gate_policy"] = delivery["gate_policy"]
+            if "cdr_traits" in delivery:
+                data["cdr_traits"] = sorted(set(_strings(delivery["cdr_traits"]) + _strings(result.get("cdr_traits"))))
             pack = _object(data.get("model_pack"))
             evaluated = _text(result.get("status")).lower() not in {
                 "planned", "skipped", "not_run", "pending", "queued",
             }
+            control = _is_control(candidate_id, data, roles)
             wave.candidates.append(Candidate(wave.label, filename, candidate_id, data, pack,
-                                             _is_control(candidate_id, data, roles), evaluated))
+                                             control, evaluated, quality_pin=quality_pins.get(candidate_id),
+                                             quality_control=_is_control(candidate_id, delivery, roles)))
     for candidate_id, data in deliveries.items():
         if candidate_id in unmatched:
             source = "wave-handoff.json" if candidate_id in sealed_ids else "comparison-plan.json"
+            control = _is_control(candidate_id, data, roles)
             wave.candidates.append(Candidate(wave.label, source, candidate_id, data,
-                                             _object(data.get("model_pack")),
-                                             _is_control(candidate_id, data, roles), False))
+                                             _object(data.get("model_pack")), control, False,
+                                             quality_pin=quality_pins.get(candidate_id), quality_control=control))
 
     for test in _records(comparison.get("tests")):
         pair = _object(test.get("compare"))
@@ -572,13 +637,13 @@ def _is_pareto(row, frontier):
 
 MATRIX_HEADERS = (
     "Wave", "Delivery", "Compute", "Data", "Runtime", "Decode tok/s", "Speedup · 95% CI",
-    "TTFT ms", "Peak VRAM MiB", "Parity", "Stage 1", "Markers", "Pareto",
+    "TTFT ms", "Peak VRAM MiB", "Parity", "Stage 1", "Markers", "Quality gate", "Accuracy Δ", "Perplexity", "Pareto",
 )
 
 
 def _matrix_cells(row, frontier):
     return (row.wave, row.id, *row.stack(), _fmt(row.decode), row.comparison, _fmt(row.ttft),
-            _fmt(row.vram, 0), _status(row.parity), _status(row.stage1), _marker_summary(row),
+            _fmt(row.vram, 0), _status(row.parity), _status(row.stage1), _marker_summary(row), *row.quality,
             "Pareto" if _is_pareto(row, frontier) else "—")
 
 
@@ -1206,9 +1271,9 @@ def _render_md(title, waves, rows, kpis, frontier, bandwidth):
                 sections.extend([f"#### {heading}", _md_table(headers, evidence)])
     sections.extend(["## Candidate matrix", _md_table(MATRIX_HEADERS, [_matrix_cells(row, frontier) for row in rows]),
                      "## Pareto frontier", PARETO_METHOD])
-    pareto_rows = [(row.wave, row.id, _fmt(row.decode), _fmt(row.vram, 0))
+    pareto_rows = [(row.wave, row.id, _fmt(row.decode), _fmt(row.vram, 0), *row.quality)
                    for row in rows if _is_pareto(row, frontier)]
-    sections.append(_md_table(("Wave", "Delivery", "Decode tok/s", "Peak VRAM MiB"), pareto_rows)
+    sections.append(_md_table(("Wave", "Delivery", "Decode tok/s", "Peak VRAM MiB", "Quality gate", "Accuracy Δ", "Perplexity"), pareto_rows)
                     if pareto_rows else "No frontier with paired throughput and peak VRAM.")
     sections.extend(["## Roofline bandwidth", ROOFLINE_METHOD,
                      _md_table(ROOFLINE_HEADERS, _roofline_cells(bandwidth))
