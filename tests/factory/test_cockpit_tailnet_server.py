@@ -65,7 +65,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
     wave = tmp_path / 'wave-browser-fixture'
     wave.mkdir()
     (wave / 'wave-handoff.json').write_text(json.dumps({
-        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'deliveries': [{}],
+        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'model': 'Granite-4.0-H-Tiny', 'deliveries': [{}],
     }))
     (wave / 'fixture-leaderboard.json').write_text(json.dumps({
         'results': [{

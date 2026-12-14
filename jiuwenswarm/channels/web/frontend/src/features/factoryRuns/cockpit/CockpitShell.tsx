@@ -28,6 +28,9 @@ import {
   describeStepDetail,
   findMatchingLineage,
   resolveActiveHardwareProfile,
+  bestWaveBenchmark,
+  scopedLabSeries,
+  scopedWaveCandidates,
   type CockpitArtifactKind,
   type CockpitArtifactPayload,
   type CockpitLoopTab,
@@ -300,8 +303,6 @@ export function CockpitShell({
     [selectedLineage, selectedPoint, snapshot],
   );
 
-  const latestDecodeDim = snapshot?.live_benchmark.latest_scorecard.dimensions.decode;
-  const resolvedHw = useMemo(() => resolveActiveHardwareProfile(snapshot), [snapshot]);
   const benchmarkHw = useMemo(
     () => resolveActiveHardwareProfile(snapshot, benchmarkProfile),
     [snapshot, benchmarkProfile],
@@ -313,20 +314,15 @@ export function CockpitShell({
     ['q4_k_m', 'q2_k', 'iq2_xs', 'mxfp4'].includes(benchSub) &&
     !benchmarkStrata.some(([key]) => key === benchSub)
   ) ? 'all' : benchSub;
-  const peakSm89Decode = useMemo(() => {
-    const waves = snapshot?.cdr_waves?.waves ?? [];
-    const sm89 = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
-    return sm89.reduce<number | null>((best, w) => {
-      if (w.best_decode_tok_s === null) return best;
-      return best === null || w.best_decode_tok_s > best ? w.best_decode_tok_s : best;
-    }, null);
-  }, [snapshot?.cdr_waves?.waves]);
-  const benchmarkNavBadge =
-    resolvedHw.profile.id === 'bluezone-sm89' && peakSm89Decode !== null
-      ? `${peakSm89Decode.toFixed(1)} tok/s`
-      : latestDecodeDim?.measured
-        ? latestDecodeDim.raw_display
-        : 'Pending';
+  const navProfile = benchmarkHw.profile;
+  const peakWave = bestWaveBenchmark(
+    (snapshot?.cdr_waves?.waves ?? []).flatMap((wave) => scopedWaveCandidates(wave, navProfile)),
+    (candidate) => candidate,
+  );
+  const latestDecodeDim = scopedLabSeries(snapshot, navProfile).filter((point) => point.measured).at(-1)?.dimensions.decode;
+  const benchmarkNavBadge = navProfile.id === 'bluezone-sm89'
+    ? peakWave?.decode_tok_s != null ? `${peakWave.decode_tok_s.toFixed(1)} tok/s` : 'Pending'
+    : latestDecodeDim?.measured ? latestDecodeDim.raw_display : 'Pending';
   const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
 
   const allLive =

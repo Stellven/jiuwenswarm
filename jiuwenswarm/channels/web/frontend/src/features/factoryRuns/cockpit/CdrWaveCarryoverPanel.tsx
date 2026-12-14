@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { CdrWaveSummary, CdrWavesPayload } from './cockpitApi';
-import { clientTtftValue, type HardwareModelProfileSpec } from './cockpitModel';
+import { clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 
 interface CdrWaveCarryoverPanelProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -13,8 +13,15 @@ export function CdrWaveCarryoverPanel({
   activeProfile,
   onJumpToIntake,
 }: CdrWaveCarryoverPanelProps) {
-  const waves = useMemo(() => cdrWaves?.waves ?? [], [cdrWaves?.waves]);
-  const progression = useMemo(() => cdrWaves?.carryover_progression ?? [], [cdrWaves?.carryover_progression]);
+  const waves = useMemo(
+    () => (cdrWaves?.waves ?? []).filter((wave) => matchesBenchmarkScope(wave, activeProfile)),
+    [cdrWaves?.waves, activeProfile],
+  );
+  const candidatesByWave = useMemo(
+    () => new Map(waves.map((wave) => [wave.wave_id, scopedWaveCandidates(wave, activeProfile)])),
+    [waves, activeProfile],
+  );
+  const progression = (cdrWaves?.carryover_progression ?? []).filter((step) => candidatesByWave.has(step.wave_id));
   const [selectedWaveId, setSelectedWaveId] = useState<string | null>(null);
   const [showPruned, setShowPruned] = useState<boolean>(true);
 
@@ -27,72 +34,27 @@ export function CdrWaveCarryoverPanel({
     return waves[waves.length - 1];
   }, [selectedWaveId, waves]);
 
-  // Build wave-over-wave peak progression starting from 1.000x GPU stock baseline
-  const progPoints = useMemo(() => {
-    if (progression.length === 0) return [];
-    const baselineTok = progression[0]?.stock_baseline_decode ?? 298.6;
-    const pts: Array<{
-      id: string;
-      label: string;
-      shape: string;
-      parent: string | null;
-      speedupX: number;
-      decodeTokS: number;
-      quant: string;
-      isBaseline: boolean;
-      waveId?: string;
-    }> = [
-      {
-        id: 'gpu-stock',
-        label: 'GPU Stock',
-        shape: '1×1×1',
-        parent: null,
-        speedupX: 1.0,
-        decodeTokS: baselineTok,
-        quant: 'Q4_K_M',
-        isBaseline: true,
-      },
-    ];
-    for (const step of progression) {
-      const x =
-        step.best_speedup_x ??
-        (baselineTok > 0 ? Number((step.best_decode_tok_s / baselineTok).toFixed(3)) : 1.0);
-      pts.push({
-        id: step.wave_id,
-        label: step.label,
-        shape: step.dimension_shape,
-        parent: step.parent_winner,
-        speedupX: x,
-        decodeTokS: step.best_decode_tok_s,
-        quant: step.best_quant,
-        isBaseline: false,
-        waveId: step.wave_id,
-      });
-    }
-    return pts;
-  }, [progression]);
-
-  const maxSpeedupX = useMemo(() => {
-    const waveMax = progPoints.reduce((m, p) => Math.max(m, p.speedupX), 1.5);
-    const candMax = (activeWave?.candidates ?? []).reduce(
-      (m, c) => Math.max(m, c.speedup_x ?? 1.0, c.ci95 ? c.ci95[1] : 1.0),
-      waveMax,
-    );
-    return Math.max(1.75, Math.ceil((candMax + 0.1) * 10) / 10);
-  }, [activeWave, progPoints]);
+  const progPoints = progression.map((step) => ({
+    waveId: step.wave_id,
+    label: step.label,
+    shape: step.dimension_shape,
+    speedupX: step.stock_comparison ? step.best_speedup_x : null,
+    stock: step.stock_comparison,
+    decodeTokS: step.best_decode_tok_s,
+    quant: step.best_quant,
+  }));
+  const activeCandidates = activeWave ? candidatesByWave.get(activeWave.wave_id) ?? [] : [];
+  const maxSpeedupX = Math.max(1.75, ...progPoints.map((point) => point.speedupX ?? 0),
+    ...activeCandidates.map((row) => row.stock_comparison ? row.ci95?.[1] ?? row.speedup_x ?? 0 : 0));
+  const hasComparison = progPoints.some((point) => point.speedupX !== null);
 
   if (waves.length === 0) {
     return (
       <div className="ck-card" style={{ borderLeft: '4px solid #2563eb' }} data-testid="cdr-wave-carryover-panel">
         <div className="ck-card-title">
           <span>C × D × R Combinatorial Waves &amp; X-Factor Speedup Carryover</span>
-          <span className="ck-pill ck-pill-muted ck-mono">0 waves scanned from --extra-stores</span>
         </div>
-        <div style={{ fontSize: 11.5, color: '#64748b' }}>
-          No <code>wave-handoff.json</code> or <code>*-leaderboard.json</code> wave artifacts found in configured{' '}
-          <code>--extra-stores</code> yet. Once a combinatorial wave lands in <code>studio-runs/</code>, wave-over-wave{' '}
-          <strong>X-factor speedup</strong>, 95% CI bars, Stage 1 / parity gates, and pruned trait lessons appear here automatically.
-        </div>
+        <p data-testid="factory-runs-carryover-empty">No wave receipts for {activeProfile.shortName} · {activeProfile.model}.</p>
       </div>
     );
   }
@@ -104,7 +66,7 @@ export function CdrWaveCarryoverPanel({
   const pRight = 1130;
   const pTop = 28;
   const pBottom = 166;
-  const yMin = 0.9;
+  const yMin = Math.min(0.9, ...progPoints.flatMap((point) => point.speedupX === null ? [] : [point.speedupX]));
   const yMax = maxSpeedupX;
   const xAt = (idx: number, total: number) =>
     total <= 1 ? (pLeft + pRight) / 2 : Number((pLeft + (idx / (total - 1)) * (pRight - pLeft)).toFixed(1));
@@ -113,7 +75,7 @@ export function CdrWaveCarryoverPanel({
     return Number((pBottom - ((clamped - yMin) / (yMax - yMin)) * (pBottom - pTop)).toFixed(1));
   };
 
-  const latestPeak = progPoints[progPoints.length - 1];
+  const latestPeak = progPoints.at(-1);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cdr-wave-carryover-panel">
@@ -125,7 +87,7 @@ export function CdrWaveCarryoverPanel({
             <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
               {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]}
             </span>
-            {latestPeak && !latestPeak.isBaseline && (
+            {latestPeak?.speedupX != null && (
               <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
                 Peak: {latestPeak.speedupX.toFixed(3)}× ({latestPeak.decodeTokS.toFixed(1)} tok/s · {latestPeak.quant})
               </span>
@@ -139,9 +101,10 @@ export function CdrWaveCarryoverPanel({
                 className={`ck-sub-btn ${activeWave?.wave_id === w.wave_id ? 'on-l1' : ''}`}
                 style={{ fontSize: 10.5, padding: '3px 9px' }}
                 onClick={() => setSelectedWaveId(w.wave_id)}
-                data-testid={`wave-select-${w.wave_id}`}
+                data-testid="factory-runs-carryover-select-wave"
+                data-variant={w.wave_id}
               >
-                {w.label} {w.best_speedup_x ? `(${w.best_speedup_x.toFixed(2)}×)` : ''}
+                {w.label}
               </button>
             ))}
             {onJumpToIntake && activeWave?.best_candidate_id && (
@@ -150,6 +113,7 @@ export function CdrWaveCarryoverPanel({
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '4px 10px', fontSize: 10.8 }}
                 onClick={() => onJumpToIntake(activeWave.best_candidate_id!)}
+                data-testid="factory-runs-carryover-winner"
               >
                 Carry Winner to Next Wave →
               </button>
@@ -157,14 +121,10 @@ export function CdrWaveCarryoverPanel({
           </div>
         </div>
 
-        <svg viewBox={`0 0 ${svgW} ${svgH}`} width="100%" style={{ maxHeight: 235 }} xmlns="http://www.w3.org/2000/svg" data-testid="wave-carryover-svg">
-          <defs>
-            <linearGradient id="ck-x-area" x1="0%" y1="0%" x2="0%" y2="100%">
-              <stop offset="0%" stopColor="#2563eb" stopOpacity="0.18" />
-              <stop offset="100%" stopColor="#2563eb" stopOpacity="0.01" />
-            </linearGradient>
-          </defs>
-
+        {!hasComparison && (
+          <p data-testid="factory-runs-carryover-comparison-unavailable">Stock comparison unavailable for these wave receipts.</p>
+        )}
+        {hasComparison && <svg viewBox={`0 0 ${svgW} ${svgH}`} width="100%" style={{ maxHeight: 235 }} xmlns="http://www.w3.org/2000/svg" data-testid="wave-carryover-svg">
           {/* Horizontal Grid Lines (1.0x, 1.25x, 1.5x, 1.75x...) */}
           {[1.0, 1.25, 1.5, 1.75, 2.0].filter((v) => v <= yMax + 0.01).map((tick) => {
             const y = yAt(tick);
@@ -195,24 +155,15 @@ export function CdrWaveCarryoverPanel({
             );
           })}
 
-          {/* Area fill under carryover climb */}
-          {progPoints.length >= 2 && (
-            <path
-              d={`M ${progPoints.map((pt, i) => `${xAt(i, progPoints.length)} ${yAt(pt.speedupX)}`).join(' L ')} L ${xAt(progPoints.length - 1, progPoints.length)} ${pBottom} L ${xAt(0, progPoints.length)} ${pBottom} Z`}
-              fill="url(#ck-x-area)"
-            />
-          )}
-
-          {/* Carryover Climb Polyline */}
-          {progPoints.length >= 2 && (
-            <path
-              d={`M ${progPoints.map((pt, i) => `${xAt(i, progPoints.length)} ${yAt(pt.speedupX)}`).join(' L ')}`}
-              fill="none"
-              stroke="#2563eb"
-              strokeWidth="3.2"
-              strokeLinejoin="round"
-            />
-          )}
+          {progPoints.map((point, i) => {
+            const previous = progPoints[i - 1];
+            return previous?.speedupX != null && point.speedupX != null && (
+              <line key={point.waveId}
+                x1={xAt(i - 1, progPoints.length)} y1={yAt(previous.speedupX)}
+                x2={xAt(i, progPoints.length)} y2={yAt(point.speedupX)}
+                stroke="#2563eb" strokeWidth="3.2" />
+            );
+          })}
 
           {/* Nodes — smart de-cluttered labels when > 6 waves so labels never collide */}
           {(() => {
@@ -224,7 +175,7 @@ export function CdrWaveCarryoverPanel({
               const isLast = i === progPoints.length - 1;
               const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
               const prev = i > 0 ? progPoints[i - 1] : null;
-              const bigJump = prev ? Math.abs(pt.speedupX - prev.speedupX) >= 0.08 : false;
+              const bigJump = prev?.speedupX != null && pt.speedupX != null && Math.abs(pt.speedupX - prev.speedupX) >= 0.08;
               return isFirst || isLast || isSelected || bigJump;
             });
 
@@ -238,7 +189,7 @@ export function CdrWaveCarryoverPanel({
                 .filter((i) => i !== 0 && i !== progPoints.length - 1 && shouldShowValueLabel[i]),
             ];
             for (const i of priorityOrder) {
-              if (i < 0 || i >= progPoints.length) continue;
+              if (i < 0 || i >= progPoints.length || progPoints[i].speedupX === null) continue;
               const cx = xAt(i, progPoints.length);
               if (labeledX.every((lx) => Math.abs(lx - cx) >= 96)) {
                 finalShowValue[i] = true;
@@ -247,29 +198,30 @@ export function CdrWaveCarryoverPanel({
             }
 
             const shortTick = (pt: (typeof progPoints)[number], i: number) => {
-              if (pt.isBaseline) return 'Stock';
               if (!dense) return pt.label.length > 22 ? `${pt.label.slice(0, 20)}…` : pt.label;
-              return `W${i}`;
+              return `W${i + 1}`;
             };
 
             return progPoints.map((pt, i) => {
               const cx = xAt(i, progPoints.length);
-              const cy = yAt(pt.speedupX);
+              const cy = pt.speedupX === null ? null : yAt(pt.speedupX);
               const isSelected = Boolean(pt.waveId && pt.waveId === activeWave?.wave_id);
-              const isPeak = i === progPoints.length - 1 && !pt.isBaseline;
-              const col = pt.isBaseline ? '#64748b' : isPeak ? '#059669' : '#2563eb';
+              const isPeak = pt === latestPeak;
+              const col = isPeak ? '#059669' : '#2563eb';
               const anchor = i === 0 ? 'start' : i === progPoints.length - 1 ? 'end' : 'middle';
               const labelX = i === 0 ? Math.max(pLeft, cx - 4) : i === progPoints.length - 1 ? Math.min(pRight, cx + 4) : cx;
               return (
                 <g
-                  key={pt.id}
-                  style={{ cursor: pt.waveId ? 'pointer' : 'default' }}
-                  onClick={() => pt.waveId && setSelectedWaveId(pt.waveId)}
+                  key={pt.waveId}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setSelectedWaveId(pt.waveId)}
                 >
-                  <title>{`${pt.label} (${pt.quant}) · ${pt.speedupX.toFixed(3)}× (${pt.decodeTokS.toFixed(1)} tok/s) · shape ${pt.shape}`}</title>
-                  {isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
-                  <circle cx={cx} cy={cy} r={isPeak || isSelected ? 6.5 : 5} fill={col} stroke="#ffffff" strokeWidth="2" />
-                  {finalShowValue[i] && (
+                  <title>{`${pt.label} (${pt.quant}) · ${pt.decodeTokS.toFixed(1)} tok/s · ${pt.stock && pt.speedupX !== null
+                    ? `${pt.speedupX.toFixed(3)}× vs ${pt.stock.decode_tok_s.toFixed(2)} tok/s stock (row ${pt.stock.row + 1})`
+                    : 'Stock comparison unavailable'}`}</title>
+                  {cy !== null && isSelected && <circle cx={cx} cy={cy} r="12" fill="rgba(37,99,235,0.18)" />}
+                  {cy !== null && <circle cx={cx} cy={cy} r={isPeak || isSelected ? 6.5 : 5} fill={col} stroke="#ffffff" strokeWidth="2" />}
+                  {cy !== null && pt.speedupX !== null && finalShowValue[i] && (
                     <text
                       x={labelX}
                       y={cy - 12}
@@ -301,7 +253,7 @@ export function CdrWaveCarryoverPanel({
               );
             });
           })()}
-        </svg>
+        </svg>}
       </div>
 
       {/* 2. Selected Wave Candidate X-Factor Speedup + 95% CI + Stage 1/Parity + Pruned Decisions */}
@@ -360,7 +312,7 @@ export function CdrWaveCarryoverPanel({
                 </tr>
               </thead>
               <tbody>
-                {activeWave.candidates.map((c) => {
+                {activeCandidates.map((c) => {
                   const ttft = clientTtftValue(c.ttft_ms, c.ttft_provenance);
                   const xVal = c.speedup_x ?? 1.0;
                   const barPct = Math.min(100, Math.max(4, (xVal / maxSpeedupX) * 100));
@@ -395,10 +347,10 @@ export function CdrWaveCarryoverPanel({
                         <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
-                        {c.decode_tok_s !== null ? `${c.decode_tok_s.toFixed(1)} tok/s` : 'Planned'}
+                        {c.decode_tok_s !== null ? `${c.decode_tok_s.toFixed(1)} tok/s` : c.evaluated ? 'Unavailable' : 'Planned'}
                       </td>
                       <td style={{ minWidth: 210 }}>
-                        {c.speedup_x !== null ? (
+                        {c.stock_comparison && c.speedup_x !== null ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                             <div style={{ position: 'relative', height: 10, background: '#f1f5f9', borderRadius: 5 }}>
                               <div
@@ -410,7 +362,7 @@ export function CdrWaveCarryoverPanel({
                                   width: 1.5,
                                   background: '#64748b',
                                 }}
-                                title="1.000× stock baseline"
+                                title={`1.000× matched stock · ${c.stock_comparison.decode_tok_s.toFixed(2)} tok/s`}
                               />
                               <div
                                 style={{

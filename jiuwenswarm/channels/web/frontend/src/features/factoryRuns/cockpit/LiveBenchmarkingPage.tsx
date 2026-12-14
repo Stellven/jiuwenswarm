@@ -6,6 +6,8 @@ import {
   benchmarkSourceLabel,
   benchmarkWaveLabel,
   bestWaveBenchmark,
+  matchesBenchmarkScope,
+  scopedLabSeries,
   DUAL_ROOFLINE_BOUNDS,
   HARDWARE_MODEL_PROFILES,
   ROOFLINE_STRATUM_META,
@@ -226,35 +228,25 @@ export function LiveBenchmarkingPage({
     : 'Start Continuous Run →';
   const kernelProfile = snapshot?.kernel_profile;
   const activeKernelProfile = kernelProfile &&
-    (kernelProfile.provenance?.target_profile === activeProfile.id ||
-      (!kernelProfile.provenance?.target_profile && isBluezoneSm89))
+    kernelProfile.provenance?.target_profile === activeProfile.id
     ? kernelProfile : undefined;
 
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackBRuns), [trackBRuns]);
   const bench = snapshot?.live_benchmark;
   const series = useMemo(() => bench?.series ?? [], [bench?.series]);
-  const measuredSeries = useMemo(() => series.filter((pt) => pt.measured), [series]);
-
   const cdrWaves = snapshot?.cdr_waves;
-  const sm89Waves = useMemo(
-    () =>
-      (cdrWaves?.waves ?? []).filter((wave) => wave.target_profile === 'bluezone-sm89'),
+  const useWavePlot = isBluezoneSm89;
+  const sparkSeries = useMemo(
+    () => scopedLabSeries(snapshot, HARDWARE_MODEL_PROFILES['spark-gb10']),
+    [snapshot],
+  );
+  const dualGeom = useMemo(() => computeDualLogLogRoofline(sparkSeries), [sparkSeries]);
+  const waveGeom = useMemo(
+    () => computeWaveDualLogLogRoofline(cdrWaves?.waves ?? [], HARDWARE_MODEL_PROFILES['bluezone-sm89']),
     [cdrWaves?.waves],
   );
-  const useWavePlot = isBluezoneSm89;
-
-  const activeScorecardPoint = useMemo(() => {
-    if (selectedCycleIndex !== null && series[selectedCycleIndex]?.measured) {
-      return series[selectedCycleIndex];
-    }
-    return measuredSeries.length > 0 ? measuredSeries[measuredSeries.length - 1] : null;
-  }, [measuredSeries, selectedCycleIndex, series]);
-
-  const dualGeom = useMemo(() => computeDualLogLogRoofline(series), [series]);
-  const waveGeom = useMemo(
-    () => computeWaveDualLogLogRoofline(sm89Waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']),
-    [sm89Waves],
-  );
+  const unknownScopeCount = series.filter((point) => point.measured && (!point.target_profile || !point.model)).length
+    + (cdrWaves?.waves ?? []).filter((wave) => wave.target_profile === 'unknown' || wave.model === 'unknown').length;
 
   // Spark stratum filtering
   const activeStratumFilter: RooflineStratum | null =
@@ -331,14 +323,14 @@ export function LiveBenchmarkingPage({
   const dismissPoint = () => setHighlight(null);
 
   // Active metrics for top cards & 4-gate promotion strip (100% data-driven from activeProfile!)
-  const selectedSpark = activeScorecardPoint && pointByCycle.get(activeScorecardPoint.cycle);
+  const selectedSpark = selectedCycleIndex !== null ? pointByCycle.get(series[selectedCycleIndex]?.cycle) : undefined;
   const activeDual = selectedSpark && visibleSparkPoints.includes(selectedSpark) ? selectedSpark : latestSpark;
   const decodeDim = activeDual?.point.dimensions.decode;
   const ttftDim = activeDual?.point.dimensions.ttft;
   const memDim = activeDual?.point.dimensions.mem;
   const qualDim = activeDual?.point.dimensions.quality;
   const activeSparkArrow =
-    (activeDual && dualGeom.matchedArrows.find((a) => a.stratum === activeDual.stratum)) ??
+    (activeDual && dualGeom.matchedArrows.find((arrow) => arrow.to === activeDual)) ??
     null;
 
   // Derived display values switching cleanly between bluezone-sm89 (Granite) & spark-gb10 (MiMo)
@@ -380,7 +372,7 @@ export function LiveBenchmarkingPage({
   const waveSource = gate3Candidate?.benchmark_provenance;
   const stock = gate3Candidate?.stock_comparison;
   const profileHint = cdrWaves?.active_profile;
-  const profileSource = profileHint?.target_profile === activeProfile.id ? profileHint.source : resolvedHw.detectedFrom;
+  const profileSource = profileHint && matchesBenchmarkScope(profileHint, activeProfile) ? profileHint.source : resolvedHw.detectedFrom;
   const profileWave = cdrWaves?.waves.find((wave) => profileSource === `wave:${wave.wave_id}`);
   const profileReceipt = profileWave?.files.includes('wave-handoff.json') ? 'wave-handoff.json' : undefined;
   const decodeSources = useWavePlot
@@ -812,7 +804,7 @@ export function LiveBenchmarkingPage({
       {CORE_DERIVE_DIMS.filter((k) => expandedRoofline[k]).map((dimKey) => {
         const spec = activeProfile.derivations[dimKey];
         const dim = dimKey === 'decode' ? decodeDim : ttftRatio !== null ? ttftDim : undefined;
-        const sub = formatRooflineSubstitution(dimKey, dim, activeScorecardPoint);
+        const sub = formatRooflineSubstitution(dimKey, dim, activeDual?.point);
         return (
           <div
             key={`derive-${dimKey}`}
@@ -831,7 +823,7 @@ export function LiveBenchmarkingPage({
                 <button
                   type="button"
                   className="ck-src-btn"
-                  onClick={() => onOpenArtifact('intent_spec', activeScorecardPoint ?? undefined)}
+                  onClick={() => onOpenArtifact('intent_spec', activeDual?.point ?? undefined)}
                 >
                   <FileText size={10} aria-hidden />
                   <span>target-spec.md</span>
@@ -861,7 +853,7 @@ export function LiveBenchmarkingPage({
               </div>
               <div className="ck-roof-box">
                 <div className="ck-roof-box-title" style={{ color: spec.color }}>
-                  <span>3. Receipt Values ({useWavePlot ? bestWavePoint?.waveLabel ?? 'Wave' : activeScorecardPoint?.generation_label ?? 'Standby'})</span>
+                  <span>3. Receipt Values ({useWavePlot ? bestWavePoint?.waveLabel ?? 'Wave' : activeDual?.point?.generation_label ?? 'Standby'})</span>
                 </div>
                 {useWavePlot && bestWavePoint ? (
                   <div className="ck-mono" style={{ fontSize: 10.6, fontWeight: 700, color: spec.color }}>
@@ -1446,6 +1438,12 @@ export function LiveBenchmarkingPage({
         </div>
       </div>
 
+      {unknownScopeCount > 0 && (
+        <p className="ck-muted" data-testid="factory-runs-benchmark-unknown-scope">
+          {unknownScopeCount} benchmark records have an unknown device or model and are excluded from profile comparisons.
+        </p>
+      )}
+
       {activeKernelProfile && (
         <KernelProfileCard profile={activeKernelProfile} peakBandwidth={activeProfile.peakBandwidthGBs} />
       )}
@@ -1471,9 +1469,9 @@ export function LiveBenchmarkingPage({
       {series.length > 0 && (
         <div className="ck-card" data-testid="benchmark-ledger-table">
           <div className="ck-card-title">
-            <span>Spark GB10 Lab Configuration Results &amp; Pareto Ledger (Click Any Row to Focus)</span>
+            <span>Lab Configuration Results &amp; Pareto Ledger (Click Any Row to Focus)</span>
             <span className="ck-pill ck-pill-muted ck-mono">
-              {dualGeom.points.length} measured · {dualGeom.inFlightCount} in flight
+              {dualGeom.points.length} comparable Spark measurements · {series.filter((point) => point.status === 'running').length} in flight
             </span>
           </div>
 
@@ -1529,7 +1527,11 @@ export function LiveBenchmarkingPage({
                             {stratumMeta.label}
                           </span>
                         ) : (
-                          <span className="ck-pill ck-pill-muted">In Flight</span>
+                          <span className="ck-pill ck-pill-muted" data-testid="factory-runs-benchmark-ledger-status" data-variant={item.status}>
+                            {item.measured && item.target_profile && item.model
+                              ? `${item.target_profile} · ${item.model}`
+                              : item.measured ? 'Unknown device or model' : item.tag}
+                          </span>
                         )}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 700, color: '#991b1b' }}>

@@ -50,14 +50,16 @@ def receipt_client(tmp_path, monkeypatch):
     waves = tmp_path / 'receipt-fixtures'
     waves.mkdir()
 
-    def write(number, leaderboard, samples):
+    def write(number, leaderboard, samples, *, handoff=None, raw=None):
         wave_id = f'run5-{number}-evolver'
         root = waves / wave_id
         root.mkdir()
         documents = {
             f'{wave_id}-leaderboard.json': {'results': leaderboard},
-            'wave-handoff.json': {'campaign_id': wave_id, 'target_profile': 'bluezone-sm89'},
-            'results.json': {'evaluation': {'tier1': samples}, 'completed_at': '2026-12-12T07:18:59Z'},
+            'wave-handoff.json': {'campaign_id': wave_id, **(handoff if handoff is not None else {
+                'target_profile': 'bluezone-sm89', 'model': 'Granite-4.0-H-Tiny',
+            })},
+            'results.json': {'evaluation': {'tier1': samples}, 'completed_at': '2026-12-12T07:18:59Z', **(raw or {})},
         }
         for name, doc in documents.items():
             path = root / name
@@ -65,6 +67,27 @@ def receipt_client(tmp_path, monkeypatch):
             os.utime(path, (number, number))
         os.utime(root, (number, number))
 
+    write(30, [_board_row('other-device', 'Q2_K', 820, 52)], [],
+          handoff={'target_profile': 'spark-gb10', 'model': 'MiMo'})
+    write(31, [_board_row('other-model', 'Q2_K', 910, 52)], [],
+          handoff={'target_profile': 'bluezone-sm89', 'model': 'Different Granite Model'})
+    write(32, [_board_row('unknown-scope', 'Q2_K', 950, 52)], [], handoff={})
+    write(33, [_board_row('simulated-receipt', 'Q2_K', 710, 52, vram_peak_mib=3300)],
+          [_streamed('simulated-receipt', 710, 52)], raw={'measurement_status': 'simulated'})
+    sample = _streamed('simulated-sample', 720, 52)
+    sample['samples']['code_gen'][0]['measurement_status'] = 'simulated'
+    write(34, [
+        _board_row('simulated-row', 'Q2_K', 700, 50, vram_peak_mib=3300, speedup_vs_q4_stock=1.2),
+        _board_row('nonstream-row', 'Q2_K', 370, 49),
+        _board_row('simulated-sample', 'Q2_K', 720, 52),
+        _board_row('wrong-timing-unit', 'Q2_K', 360, 52),
+        _board_row('wrong-decode-unit', 'Q2_K', 730, 52, decode_unit='tok/min'),
+        _board_row('modeled', 'Q2_K', 740, 52, benchmark_provenance={'kind': 'modeled'}),
+    ], [
+        dict(_streamed('simulated-row', 700, 50), measurement_status='simulated', vram_peak_mib=3300),
+        dict(_streamed('nonstream-row', 370, 49), stream=False, timing_source='server_timings.prompt_ms'),
+        sample, dict(_streamed('wrong-timing-unit', 360, 52), unit='s'),
+    ])
     write(45, [
         _board_row('stock', 'Q2_K', 307.98, 98.45, vram_peak_mib=3100),
         _board_row('stock', 'Q2_K', 301.12, 110, gpu=1),
@@ -122,6 +145,23 @@ def test_wave_row_receipt_keeps_metric_and_hardware_sources_separate(receipt_cli
     assert waves['run5-48-evolver']['candidates'][0]['ttft_ms'] == 52.0
 
 
+
+def test_wave_receipts_preserve_scope_and_reject_simulated_observations(receipt_client):
+    waves = {wave['wave_id']: wave for wave in receipt_client.get(SNAPSHOT).json()['cdr_waves']['waves']}
+    assert [(waves[f'run5-{n}-evolver']['target_profile'], waves[f'run5-{n}-evolver']['model']) for n in (30, 31, 32)] == [
+        ('spark-gb10', 'MiMo'), ('bluezone-sm89', 'Different Granite Model'), ('unknown', 'unknown'),
+    ]
+    assert all(waves[f'run5-{n}-evolver']['best_speedup_x'] is None for n in (30, 31, 32, 33, 34))
+    rows = {row['id'].split('__')[0]: row for n in (33, 34) for row in waves[f'run5-{n}-evolver']['candidates']}
+    for name in ('simulated-receipt', 'simulated-row', 'simulated-sample', 'wrong-decode-unit', 'modeled'):
+        assert rows[name]['decode_tok_s'] is None
+        assert rows[name]['ttft_ms'] is None
+        assert rows[name]['vram_peak_mib'] is None
+    assert rows['nonstream-row']['decode_tok_s'] == 370
+    assert rows['wrong-timing-unit']['decode_tok_s'] == 360
+    assert rows['nonstream-row']['ttft_ms'] is None
+    assert rows['wrong-timing-unit']['ttft_ms'] is None
+
 def _lab_ttft(rows, *, delivery_metrics=None, index_rows=(), selected_workload=None):
     metrics = _extract_metrics_from_report({'results': rows})
     observations = metrics.setdefault('benchmark_observations', [])
@@ -177,6 +217,24 @@ def test_report_and_index_precedence_keeps_unit_scope_and_receipt():
     assert _lab_ttft([report_row, _metric(request='prefill')], selected_workload='decode')['raw_value'] == 142
 
 
+
+def test_completed_without_observations_is_terminal():
+    simulated = {'measurement_status': 'simulated', 'metrics': {'decode_tok_s': 600, 'client_ttft_ms': 52}}
+    nonstream = {'stream': False, 'results': [dict(_metric(), samples=[{'value': 52, 'stream': True}])]}
+    nested_simulated = {'results': [{'metric': 'decode_tok_s', 'unit': 'tok/s', 'value': 600,
+                                    'samples': [{'measurement_status': 'simulated'}]}]}
+    reports = [simulated, nonstream, nested_simulated]
+    bench = build_live_benchmark_series(
+        deliveries=[{'lab_request_id': str(i), 'lab_state': 'reported', 'report_sha256': REPORT}
+                    for i in range(len(reports))] + [{'lab_request_id': 'queued', 'lab_state': 'queued', 'report_sha256': REPORT}],
+        lab_requests=[{'request_id': str(i), 'state': 'reported', 'report_sha256': REPORT,
+                       'metrics': _extract_metrics_from_report(report)}
+                      for i, report in enumerate(reports)],
+    )
+    assert [point['status'] for point in bench['series']] == ['completed', 'completed', 'completed', 'running']
+    assert not any(point['measured'] for point in bench['series'])
+    assert bench['in_flight_count'] == 1
+
 def _capture(page, locator, filename):
     if path := os.environ.get('COCKPIT_300_CAPTURE_DIR'):
         root = Path(path)
@@ -209,8 +267,22 @@ def test_built_cockpit_benchmark_source_filters_tooltip_and_stale_state(browser,
             route.fulfill(status=503, json={'detail': 'fixture telemetry unavailable'})
         else:
             response = receipt_client.get(url.path + (f'?{url.query}' if url.query else ''))
-            route.fulfill(status=response.status_code, body=response.content,
-                          content_type=response.headers.get('content-type'))
+            if url.path == SNAPSHOT and mode in ('bad-comparison', 'bad-provenance', 'bad-carryover'):
+                snapshot = response.json()
+                winner = next(
+                    row for wave in snapshot['cdr_waves']['waves'] for row in wave['candidates']
+                    if row['id'] == CANDIDATE and row['gpu'] == 0
+                )
+                if mode == 'bad-comparison':
+                    winner['stock_comparison']['decode_tok_s'] = 'invalid'
+                elif mode == 'bad-provenance':
+                    winner['ttft_provenance']['workload'] = {'text': 'invalid'}
+                else:
+                    snapshot['cdr_waves']['carryover_progression'][0]['best_decode_tok_s'] = []
+                route.fulfill(json=snapshot)
+            else:
+                route.fulfill(status=response.status_code, body=response.content,
+                              content_type=response.headers.get('content-type'))
 
     context.route('**/*', serve)
     try:
@@ -297,12 +369,22 @@ def test_built_cockpit_benchmark_source_filters_tooltip_and_stale_state(browser,
         expect(page.get_by_test_id('factory-runs-latency-memory-gate')).to_contain_text('UNMEASURED')
         _capture(page, chart, f'fixture-{size}-missing-ttft.png')
 
-        mode = 'malformed'
-        expect(page.get_by_text(re.compile('Stale snapshot from'))).to_be_visible(timeout=10000)
-        expect(source).to_contain_text('Run 5.46')
-        mode = 'fixture'
-        page.get_by_role('button', name='Retry', exact=True).click()
-        expect(page.get_by_text(re.compile('Stale snapshot from'))).to_have_count(0)
+        page.get_by_role('button', name='All Strata', exact=True).click()
+        expect(source).to_contain_text('Run 5.45')
+        for corrupt in ('bad-comparison', 'bad-provenance', 'bad-carryover', 'malformed'):
+            mode = corrupt
+            page.get_by_test_id('cockpit-refresh-btn').click()
+            stale = page.get_by_text(re.compile('Stale snapshot from'))
+            expect(stale).to_be_visible()
+            expect(stale).to_contain_text(re.compile(r'Stale snapshot from .+'))
+            expect(chart).to_be_visible()
+            expect(source).to_contain_text('Run 5.45')
+            if corrupt == 'bad-comparison':
+                _capture(page, page.get_by_test_id('unified-cockpit-shell'), f'fixture-{size}-nested-stale.png')
+            mode = 'fixture'
+            page.get_by_role('button', name='Retry', exact=True).click()
+            expect(stale).to_have_count(0)
+            expect(source).to_contain_text('Run 5.45')
         mode = 'outage'
         page.reload()
         expect(page.get_by_text(re.compile('Benchmark observations unavailable'))).to_be_visible()

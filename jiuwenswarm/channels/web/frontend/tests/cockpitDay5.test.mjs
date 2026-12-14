@@ -462,11 +462,12 @@ test('wave Roofline highlights the pooled per-quant memory frontier and deduplic
   const candidate = (id, quant, vram, decode) => ({
     id, quant, evaluated: true, eligible: true, vram_peak_mib: vram, decode_tok_s: decode, ttft_ms: 95,
   });
-  const first = { wave_id: 'earlier', candidates: [
+  const scope = { target_profile: 'bluezone-sm89', model: 'Granite-4.0-H-Tiny' };
+  const first = { ...scope, wave_id: 'earlier', candidates: [
     candidate('efficient', 'Q2_K', 3000, 450),
     candidate('dominated', 'Q2_K', 3100, 430),
   ] };
-  const latest = { wave_id: 'later', candidates: [
+  const latest = { ...scope, wave_id: 'later', candidates: [
     candidate('tied', 'Q2_K', 3000, 450),
     candidate('faster', 'Q2_K', 3500, 490),
     candidate('separate-quant', 'Q4_K_M', 3900, 410),
@@ -486,7 +487,7 @@ test('Roofline keeps missing, conflicting, and below-floor timing distinct', () 
     { id: 'below-modeled-floor', ttft_ms: 16, ttft_provenance: clientTiming },
   ].map((row) => ({ quant: 'Q2_K', evaluated: true, eligible: true, decode_tok_s: 400, vram_peak_mib: null, ...row }));
   const { points } = computeWaveDualLogLogRoofline([{
-    wave_id: 'provenance-fixture', target_profile: 'bluezone-sm89', candidates,
+    wave_id: 'provenance-fixture', target_profile: 'bluezone-sm89', model: 'Granite-4.0-H-Tiny', candidates,
   }], HARDWARE_MODEL_PROFILES['bluezone-sm89']);
   assert.deepEqual(points.map((point) => point.ttftNormLatency), [null, null, 0.5]);
   assert.deepEqual(points.map((point) => point.ttftY), [null, null, DUAL_ROOFLINE_BOUNDS.plotBottom]);

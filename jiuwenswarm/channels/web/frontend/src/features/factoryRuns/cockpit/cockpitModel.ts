@@ -713,7 +713,7 @@ export function computeNormalizedRooflineGeometry(
   const ridgeY = rooflineYForAttainment(100);
 
   const measuredEntries = series
-    .map((point, seriesIndex) => ({ point, seriesIndex }))
+    .map((point) => ({ point, seriesIndex: point.cycle - 1 }))
     .filter(({ point }) => point.measured);
   const inFlightCount = series.length - measuredEntries.length;
 
@@ -930,12 +930,10 @@ export function dualLogYTtft(normTtft: number): number {
 export function classifyRooflineStratum(point: LiveBenchmarkPoint): RooflineStratum {
   const taskLow = String(point.task_id ?? '').toLowerCase();
   const memVal = typeof point.dimensions.mem.raw_value === 'number' ? point.dimensions.mem.raw_value : null;
-  const decPct = point.dimensions.decode.pct;
   if (
     taskLow.includes('smoke') ||
     taskLow.includes('probe') ||
-    (memVal !== null && memVal > 0 && memVal < 10) ||
-    (typeof decPct === 'number' && decPct >= 95 && (memVal === null || memVal < 10))
+    (memVal !== null && memVal > 0 && memVal < 10)
   ) {
     return 'smoke';
   }
@@ -1148,8 +1146,9 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
   for (const stratum of ['iq2_xs', 'mxfp4'] as const) {
     const group = rawPoints.filter((p) => p.stratum === stratum);
     if (group.length < 2) continue;
-    const base = group.find((p) => p.isBaseline);
-    const latestCand = [...group].reverse().find((p) => !p.isBaseline);
+    const latestCand = [...group].reverse().find((point) => !point.isBaseline);
+    const base = latestCand && group.find((point) => point.isBaseline &&
+      point.point.target_id === latestCand.point.target_id);
     if (base && latestCand && base !== latestCand) {
       matchedArrows.push({
         stratum,
@@ -1190,6 +1189,7 @@ export interface HardwareModelProfileSpec {
   id: HardwareProfileId;
   shortName: string;
   hardwareLabel: string;
+  model: string;
   modelLabel: string;
   peakBandwidthGBs: number;
   effectiveBandwidthGBs: number;
@@ -1206,7 +1206,6 @@ export interface HardwareModelProfileSpec {
       ceilingTokS: number;
       ceilingRangeLabel: string;
       estActiveWeightGB: number;
-      stockRefTokS?: number;
       color: string;
       soft: string;
       border: string;
@@ -1220,6 +1219,7 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
     id: 'bluezone-sm89',
     shortName: 'BLUEZONE sm_89',
     hardwareLabel: '2× NVIDIA GeForce RTX 4080 SUPER (sm_89 · 736 GB/s GDDR6X · 16,376 MiB VRAM/card)',
+    model: 'Granite-4.0-H-Tiny',
     modelLabel: 'Granite-4.0-H-Tiny (7B-A1B Hybrid Mamba2/MoE)',
     peakBandwidthGBs: 736.0,
     effectiveBandwidthGBs: 662.4,
@@ -1235,7 +1235,6 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
         ceilingTokS: 1056.0,
         ceilingRangeLabel: '981–1,132 tok/s',
         estActiveWeightGB: 0.70,
-        stockRefTokS: 298.6,
         color: '#2563eb',
         soft: '#eff6ff',
         border: '#bfdbfe',
@@ -1244,7 +1243,6 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
         ceilingTokS: 1738.0,
         ceilingRangeLabel: '1,636–1,840 tok/s',
         estActiveWeightGB: 0.42,
-        stockRefTokS: 302.8,
         color: '#059669',
         soft: '#ecfdf5',
         border: '#a7f3d0',
@@ -1276,7 +1274,7 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
           ['Discrete VRAM / Card', '16,376 MiB GDDR6X (NOT host x86 184 GiB DDR5 RAM)'],
           ['Peak Memory Bandwidth', '736.0 GB/s GDDR6X per card (662.4 GB/s @ 90% eff.)'],
           ['Model Workload', 'Granite-4.0-H-Tiny (7B-A1B Hybrid SSM/MoE)'],
-          ['Q4_K_M Decode Ceiling', '981–1,132 tok/s (~0.65–0.75 GB/tok; GPU stock: 298.6 tok/s)'],
+          ['Q4_K_M Decode Ceiling', '981–1,132 tok/s (~0.65–0.75 GB/tok)'],
           ['Q2_K Decode Ceiling', '1,636–1,840 tok/s (~0.40–0.45 GB/tok; Big-Jump: 461.9–492.8 tok/s)'],
         ],
         formulaBlock: `1) Implied Bandwidth Formula (engineering_report.py):
@@ -1286,8 +1284,8 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
    Q4_K_M (~0.65–0.75 GB/tok): 736 ÷ [0.75..0.65] = 981–1,132 tok/s
    Q2_K   (~0.40–0.45 GB/tok): 736 ÷ [0.45..0.40] = 1,636–1,840 tok/s
 
-3) X-Factor Speedup vs GPU Stock Baseline (298.6 tok/s Q4_K_M):
-   X = Observed_Fresh_Decode ÷ 298.6  (e.g. 492.8 ÷ 298.6 = 1.650×)`,
+3) X-Factor Speedup vs Matched GPU Stock:
+   X = Observed_Fresh_Decode ÷ Matched_Stock_Decode`,
         qaTitle: 'Manager Q&A · "Why separate Q4_K_M and Q2_K ceilings instead of one shared line?"',
         qaAnswer:
           'Per Roofline Design §2 & §4, Q2_K and Q4_K_M move different bytes per token and use distinct dequantization kernels. Keeping precision-specific ceilings prevents confusing bandwidth reduction with kernel efficiency.',
@@ -1326,6 +1324,7 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
     id: 'spark-gb10',
     shortName: 'SPARK GB10',
     hardwareLabel: 'NVIDIA DGX Spark GB10 (arm64 · Blackwell · 273 GB/s LPDDR5x · 128 GB Unified RAM)',
+    model: 'MiMo',
     modelLabel: 'MiMo (>200B MoE · MXFP4 / IQ2_XS)',
     peakBandwidthGBs: 273.0,
     effectiveBandwidthGBs: 234.78,
@@ -1361,6 +1360,24 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
   },
 };
 
+export function matchesBenchmarkScope(
+  observation: { target_profile?: string | null; model?: string | null },
+  profile: HardwareModelProfileSpec,
+): boolean {
+  return observation.target_profile === profile.id && observation.model?.toLowerCase() === profile.model.toLowerCase();
+}
+
+export function scopedLabSeries(snapshot: CockpitSnapshot | null, profile: HardwareModelProfileSpec): LiveBenchmarkPoint[] {
+  return (snapshot?.live_benchmark.series ?? []).filter((point) => matchesBenchmarkScope(point, profile));
+}
+
+export function scopedWaveCandidates(wave: CdrWaveSummary, profile: HardwareModelProfileSpec): CdrWaveCandidate[] {
+  return wave.candidates.filter((candidate) => matchesBenchmarkScope({
+    target_profile: candidate.target_profile ?? wave.target_profile,
+    model: candidate.model ?? wave.model,
+  }, profile));
+}
+
 export interface ResolvedHardwareContext {
   profile: HardwareModelProfileSpec;
   detectedFrom: string;
@@ -1385,8 +1402,8 @@ export function resolveActiveHardwareProfile(
   manualOverride?: HardwareProfileId | null,
 ): ResolvedHardwareContext {
   const waves = snapshot?.cdr_waves?.waves ?? [];
-  const bluezoneWaves = waves.filter((w) => w.target_profile.toLowerCase().includes('sm89') || w.model.toLowerCase().includes('granite'));
-  const sparkSeries = (snapshot?.live_benchmark?.series ?? []).filter((p) => p.measured);
+  const bluezoneWaves = waves.filter((wave) => matchesBenchmarkScope(wave, HARDWARE_MODEL_PROFILES['bluezone-sm89']));
+  const sparkSeries = scopedLabSeries(snapshot, HARDWARE_MODEL_PROFILES['spark-gb10']).filter((point) => point.measured);
   const hasBluezoneWaves = bluezoneWaves.length > 0;
   const hasSparkSeries = sparkSeries.length > 0;
 
@@ -1400,9 +1417,12 @@ export function resolveActiveHardwareProfile(
   }
 
   const activeHint = snapshot?.cdr_waves?.active_profile;
-  if (activeHint?.target_profile?.toLowerCase().includes('sm89') || activeHint?.model?.toLowerCase().includes('granite')) {
+  const hintedProfile = activeHint && Object.values(HARDWARE_MODEL_PROFILES).find(
+    (profile) => matchesBenchmarkScope(activeHint, profile),
+  );
+  if (hintedProfile) {
     return {
-      profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
+      profile: hintedProfile,
       detectedFrom: activeHint.source || 'cdr_waves.active_profile',
       hasBluezoneWaves,
       hasSparkSeries,
@@ -1411,7 +1431,7 @@ export function resolveActiveHardwareProfile(
 
   const labTargets = snapshot?.loops.lab.targets ?? [];
   const enabledSm89 = labTargets.find(
-    (t) => t.enabled && `${t.target_id} ${t.profile ?? ''} ${t.hardware ?? ''}`.toLowerCase().includes('sm89'),
+    (t) => t.enabled && t.profile === 'bluezone-sm89',
   );
   if (enabledSm89 || hasBluezoneWaves) {
     return {
@@ -1485,7 +1505,7 @@ export function computeWaveDualLogLogRoofline(
 
   const flatRows: Array<{ wave: CdrWaveSummary; cand: CdrWaveCandidate }> = [];
   for (const w of waves) {
-    for (const c of w.candidates) {
+    for (const c of scopedWaveCandidates(w, profile)) {
       if (c.evaluated && observedValue(c.decode_tok_s) !== null) {
         flatRows.push({ wave: w, cand: c });
       }
@@ -1587,10 +1607,9 @@ export function computeWaveDualLogLogRoofline(
       .sort((a, b) => (b.candidate.decode_tok_s ?? 0) - (a.candidate.decode_tok_s ?? 0))[0];
     if (!best) continue;
     const comparison = best.candidate.stock_comparison;
-    const ctrl = group.find((p) => p.waveId === best.waveId &&
-      (comparison
-        ? p.candidate.benchmark_provenance?.row === comparison.row && p.candidate.source === best.candidate.source
-        : p.candidate.control && p.candidate.gpu === best.candidate.gpu && p.candidate.stack?.R === best.candidate.stack?.R));
+    const ctrl = comparison && group.find((p) => p.waveId === best.waveId &&
+      p.candidate.benchmark_provenance?.row === comparison.row && p.candidate.source === best.candidate.source &&
+      p.candidate.id === comparison.candidate_id);
     if (ctrl && ctrl !== best) {
       const speedupX =
         ctrl.candidate.decode_tok_s && best.candidate.decode_tok_s
@@ -2238,7 +2257,7 @@ export function buildCockpitArtifact(
             `- **Target Hardware**: ${activeProfile.hardwareLabel}`,
             `- **Active Model**: ${activeProfile.modelLabel}`,
             '- **Precision-Specific Theoretical Roofline Ceilings**:',
-            '  1. `Q4_K_M` Decode Ceiling: `981–1,132 tok/s` (`736 GB/s GDDR6X ÷ ~0.65–0.75 GB/tok`; GPU stock baseline `298.6 tok/s`)',
+            '  1. `Q4_K_M` Decode Ceiling: `981–1,132 tok/s` (`736 GB/s GDDR6X ÷ ~0.65–0.75 GB/tok`)',
             '  2. `Q2_K` Decode Ceiling: `1,636–1,840 tok/s` (`736 GB/s GDDR6X ÷ ~0.40–0.45 GB/tok`; Big-Jump winner `461.9–492.8 tok/s`)',
             '  3. Client TTFT Lower Bound: `32.0 ms` (`sm_89` Tensor Core compute floor + launch overhead)',
             '  4. Discrete VRAM Hard Guard: `<= 16,376 MiB` per RTX 4080 SUPER card (explicitly NOT host x86-64 184 GiB DDR5 RAM)',
@@ -2568,18 +2587,7 @@ export function buildHillClimbTrajectory(
   waves: CdrWaveSummary[],
   profile: HardwareModelProfileSpec,
 ): HillClimbTrajectoryData {
-  const matching = waves.filter((w) => {
-    const prof = (w.target_profile || '').toLowerCase();
-    if (profile.id === 'bluezone-sm89') {
-      return prof.includes('sm89') || prof.includes('bluezone') || (w.model || '').toLowerCase().includes('granite');
-    }
-    if (profile.id === 'spark-gb10') {
-      return prof.includes('spark') || prof.includes('gb10') || (w.model || '').toLowerCase().includes('mimo');
-    }
-    return true;
-  });
-
-  const activeWaves = matching;
+  const activeWaves = waves.filter((wave) => matchesBenchmarkScope(wave, profile));
   let runningDeliveries = 0;
   let prevMeasuredDecode: number | null = null;
   let firstMeasuredDecode: number | null = null;
@@ -2641,7 +2649,7 @@ export function buildHillClimbTrajectory(
       dimensionShape: w.dimension_shape || '—',
       parentWinner: w.parent_winner,
       deliveriesStep: stepDeliv,
-      cumulativeDeliveries: w.cumulative_deliveries ?? runningDeliveries,
+      cumulativeDeliveries: runningDeliveries,
       evaluatedCount: w.evaluated_count,
       isMeasured,
       bestCandidateId: w.best_candidate_id,

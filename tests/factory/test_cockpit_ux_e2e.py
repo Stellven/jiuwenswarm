@@ -50,7 +50,7 @@ def cockpit_client(tmp_path, monkeypatch):
     wave = tmp_path / "fixture-wave"
     wave.mkdir()
     (wave / "wave-handoff.json").write_text(json.dumps({
-        "campaign_id": wave.name, "target_profile": "bluezone-sm89", "deliveries": [{}],
+        "campaign_id": wave.name, "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "deliveries": [{}],
     }))
     (wave / "fixture-leaderboard.json").write_text(json.dumps({
         "results": [{
@@ -344,7 +344,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         "schema": "factory.kernel-profile/1", "profiler_tier": "tier3a_nsys", "achieved_gbps": 412,
         "bottleneck_class": "memory_bw", "provenance": {"target_profile": "bluezone-sm89"},
         "top_kernels": [{"name": "mul_mat", "op_type": "MUL_MAT", "pct_of_decode": 60}],
-        "recommended_cc_targets": [{"cc_id": "backend.build_quantized_matmul_kernel"}],
+        "recommended_cc_targets": [{"cc_id": "backend.build_quantized_matmul_kernel", "slot": "C_compute"}],
     }
 
     def serve(route):

@@ -28,6 +28,9 @@ export interface BenchmarkProvenance {
   report_pointer?: string;
   report_sha256?: string;
   reason?: string;
+  target_profile?: string | null;
+  model?: string | null;
+  target_id?: string | null;
 }
 
 export interface BenchmarkDimensionCeiling {
@@ -59,6 +62,10 @@ export interface LiveBenchmarkPoint {
   intent_run_id: string | null;
   release_digest: string | null;
   lab_request_id: string | null;
+  target_profile?: string | null;
+  model?: string | null;
+  target_id?: string | null;
+  lab_state?: string | null;
   report_sha256: string | null;
   timestamp: number | null;
   timestamp_iso: string | null;
@@ -68,7 +75,7 @@ export interface LiveBenchmarkPoint {
   direction: 'up' | 'down' | 'flat';
   guard_passed: boolean;
   measured: boolean;
-  status: 'baseline' | 'live_peak' | 'certified' | 'regression_dip' | 'guard_blocked' | 'running';
+  status: 'baseline' | 'live_peak' | 'certified' | 'regression_dip' | 'guard_blocked' | 'completed' | 'running';
   dimensions: Record<BenchmarkDimensionKey, BenchmarkDimensionScore>;
   driver: { loop: 'factory' | 'lab' | 'rsi'; label: string };
   rsi_driver: { diagnosis_key: string; summary: string } | null;
@@ -326,10 +333,20 @@ export interface KernelProfileSummary {
   top_kernels: Array<{ name: string; pct_of_decode: number }>;
 }
 
+interface WaveStockComparison {
+  candidate_id: string;
+  gpu: string | number | null;
+  decode_tok_s: number;
+  row: number;
+  quant?: string;
+}
+
 export interface CdrWaveCandidate {
   kernel_profile?: KernelProfileSummary;
   id: string;
   gpu?: number | string | null;
+  target_profile?: string;
+  model?: string;
   quant: string;
   control: boolean;
   evaluated: boolean;
@@ -348,7 +365,7 @@ export interface CdrWaveCandidate {
   source: string;
   benchmark_provenance?: BenchmarkProvenance;
   ttft_provenance?: BenchmarkProvenance;
-  stock_comparison?: { candidate_id: string; gpu: string | number; decode_tok_s: number; row: number } | null;
+  stock_comparison?: WaveStockComparison | null;
 }
 
 export interface CdrWavePrunedDecision {
@@ -420,6 +437,7 @@ export interface CdrWaveProgressionPoint {
   best_quant: string;
   best_decode_tok_s: number;
   best_speedup_x: number | null;
+  stock_comparison?: WaveStockComparison | null;
   delta_decode_tok_s?: number | null;
   delta_speedup_x?: number | null;
   pareto_vram_gain_mib?: number | null;
@@ -606,39 +624,136 @@ function recordList(value: unknown): value is Array<Record<string, unknown>> {
   return Array.isArray(value) && value.every(isRecord);
 }
 
-function isBenchmarkScorecard(value: unknown): boolean {
-  if (!isRecord(value) || !isRecord(value.dimensions)) return false;
-  const dimensions = value.dimensions;
-  return ['decode', 'ttft', 'mem', 'quality', 'p99'].every((key) => {
-    const dim = dimensions[key];
-    return isRecord(dim) && typeof dim.measured === 'boolean' && typeof dim.raw_display === 'string';
-  });
-}
+type Check = (value: unknown) => boolean;
+
+const string: Check = (value) => typeof value === 'string';
+const number: Check = (value) => typeof value === 'number' && Number.isFinite(value);
+const boolean: Check = (value) => typeof value === 'boolean';
+const rowIndex: Check = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const positive: Check = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const scalar: Check = (value) => string(value) || number(value) || boolean(value);
+const gpu: Check = (value) => number(value) || string(value);
+const nullable = (check: Check): Check => (value) => value === null || check(value);
+const optional = (check: Check): Check => (value) => value === undefined || check(value);
+const list = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
+const fields = (checks: Record<string, Check>): Check => (value) =>
+  isRecord(value) && Object.entries(checks).every(([key, check]) => check(value[key]));
+
+const provenance = fields({
+  kind: (value) => ['live_measured', 'historical_measured', 'modeled', 'unavailable'].some((kind) => kind === value),
+  row: optional(nullable(rowIndex)),
+  receipt: optional(string),
+  recorded_at: optional(nullable(string)),
+  timing_source: optional(nullable(string)),
+  boundary: optional(nullable(string)),
+  unit: optional(string),
+  statistic: optional(nullable(string)),
+  aggregation: optional(nullable(string)),
+  workload: optional(nullable(string)),
+  request: optional(nullable(string)),
+  report_pointer: optional(nullable(string)),
+  report_sha256: optional(nullable(string)),
+  reason: optional(string),
+  target_profile: optional(nullable(string)),
+  model: optional(nullable(string)),
+  target_id: optional(nullable(string)),
+});
+const dimension = fields({
+  measured: boolean, raw_display: string, raw_value: nullable(scalar),
+  pct: nullable(number), delta: nullable(string), guard_failed: boolean,
+  provenance: optional(provenance),
+});
+const dimensions = fields({ decode: dimension, ttft: dimension, mem: dimension, quality: dimension, p99: dimension });
+const kernelSummary = fields({
+  counters: string,
+  context: fields({ candidate_id: string, target_profile: string, gpu_uuid: string, parent_sha256: string }),
+  measured_ai_ratio: nullable(number), achieved_bw_gb_s: nullable(number), launches_per_tok: nullable(number),
+  top_kernels: list(fields({ name: string, pct_of_decode: number })),
+});
+const benchmarkPoint = fields({
+  cycle: positive, dimensions, generation_label: string, tag: string, status: string, measured: boolean,
+  composite_pct: nullable(number), headroom_pct: nullable(number), delta_pct: nullable(number),
+  target_profile: optional(nullable(string)), model: optional(nullable(string)), target_id: optional(nullable(string)), lab_state: optional(nullable(string)),
+  timestamp_iso: nullable(string), driver: fields({ loop: string, label: string }),
+  rsi_driver: nullable(fields({ diagnosis_key: string, summary: string })),
+  kernel_profile: optional(kernelSummary),
+});
+const stockComparison = fields({ row: rowIndex, candidate_id: string, gpu: nullable(gpu), decode_tok_s: positive, quant: optional(string) });
+const candidate = fields({
+  id: string, quant: string, source: string, gpu: optional(nullable(gpu)),
+  target_profile: optional(string), model: optional(string),
+  stack: fields({ C: string, D: string, R: string }),
+  decode_tok_s: nullable(number), ttft_ms: nullable(number), vram_peak_mib: nullable(number), speedup_x: nullable(number),
+  ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
+  comparison_baseline: nullable(string), comparison_text: string,
+  benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
+  stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),
+});
+const artifact = fields({ name: string, kind: string, label: string, scope: optional(string) });
+const waveDisplay = {
+  wave_id: string, label: string, dimension_shape: string, target_profile: string, model: string,
+  parent_winner: nullable(string), best_candidate_id: nullable(string), best_quant: nullable(string),
+  best_decode_tok_s: nullable(number), best_speedup_x: nullable(number), best_vram_mib: nullable(number),
+  stock_baseline_decode: nullable(number), stock_baseline_vram_mib: optional(nullable(number)),
+  delta_decode_tok_s: optional(nullable(number)), delta_speedup_x: optional(nullable(number)),
+  pareto_vram_gain_mib: optional(nullable(number)), updated_at_iso: nullable(string),
+  planned_deliveries: optional(number), cumulative_deliveries: optional(number), evaluated_count: number, pruned_count: number,
+  cc_actions: optional(list(fields({ cc: string, version: string, role: string, action: string, detail: optional(string) }))),
+  ir_artifacts: optional(list(artifact)), report_artifacts: optional(list(artifact)),
+};
+const cdrWaves = fields({
+  active_profile: nullable(fields({ target_profile: string, model: string, source: string })),
+  waves: list(fields({
+    ...waveDisplay, files: list(string), total_candidates: number, candidates: list(candidate),
+    pruned_decisions: list(fields({ kind: string, candidate_id: string, reason: string })),
+  })),
+  carryover_progression: list(fields({
+    ...waveDisplay, best_decode_tok_s: positive, stock_comparison: optional(nullable(stockComparison)),
+  })),
+});
+const benchmark = fields({
+  series: list(benchmarkPoint),
+  latest_scorecard: fields({
+    dimensions, composite_pct: nullable(number), headroom_pct: nullable(number), delta_pct: nullable(number),
+  }),
+  roofline: fields({ score_pct: number, label: string, dimension_ceilings: isRecord }),
+});
+const continuousRuns = fields({
+  active_campaign_id: nullable(string),
+  campaigns: list(fields({
+    campaign_id: string, status: string, prompt: optional(string), target_profile: optional(string),
+    iterations_k: number, current_iteration: number, created_at: optional(number), updated_at: number,
+    iterations: list(fields({ status: string, iteration: number, note: string, best_decode_tok_s: nullable(number) })),
+  })),
+});
+const kernelProfile = fields({
+  achieved_gbps: nullable(number), bottleneck_class: string, profiler_tier: string,
+  top_kernels: list(fields({ name: string, op_type: string, pct_of_decode: number })),
+  recommended_cc_targets: list(fields({ cc_id: string, slot: string })),
+  provenance: optional(fields({ target_profile: optional(string), dram_source: optional(string) })),
+});
 
 function validateSnapshot(value: unknown): CockpitSnapshot {
   if (!isRecord(value) || value.schema !== 'factory.cockpit-snapshot/1'
-    || typeof value.generated_at !== 'number' || !Number.isFinite(value.generated_at)
+    || !number(value.generated_at) || !nullable(string)(value.generated_at_iso)
     || !hasRecords(value.kpi, ['factory', 'lab', 'rsi', 'ie_per_hour'])
-    || !hasRecords(value.kpi.ie_per_hour, ['window_1h', 'window_24h', 'total'])
+    || !fields({
+      window_1h: fields({ ie_per_hour: number }), window_24h: fields({ ie_per_hour: number }), total: isRecord,
+    })(value.kpi.ie_per_hour)
     || !hasRecords(value.loops, ['factory', 'lab', 'rsi'])
+    || !fields({
+      requests: list(fields({ request_id: string, state: string })),
+      targets: optional(list(fields({ target_id: string, profile: optional(nullable(string)), issues: list(string) }))),
+      queue: optional(fields({ deliveries: optional(recordList), unavailable_targets: optional(list(string)) })),
+    })(value.loops.lab)
+    || !fields({ intents: recordList, plans: recordList, scheduler_runs: recordList })(value.loops.factory)
+    || !fields({ report_handoffs: recordList, diagnoses: recordList })(value.loops.rsi)
     || !['deliveries', 'lineages', 'slots', 'connections'].every((key) => recordList(value[key]))
-    || (value.backend_seams !== undefined && !recordList(value.backend_seams))
-    || !isRecord(value.live_benchmark) || !recordList(value.live_benchmark.series)
-    || !isRecord(value.live_benchmark.roofline)
-    || !value.live_benchmark.series.every(isBenchmarkScorecard)
-    || !isBenchmarkScorecard(value.live_benchmark.latest_scorecard)
-    || (value.cdr_waves !== undefined && (!isRecord(value.cdr_waves) || !recordList(value.cdr_waves.waves)
-      || !value.cdr_waves.waves.every((wave) => typeof wave.wave_id === 'string' && Array.isArray(wave.files)
-        && typeof wave.target_profile === 'string' && typeof wave.model === 'string' && recordList(wave.candidates)
-        && wave.candidates.every((row) => typeof row.id === 'string' && typeof row.quant === 'string'
-          && isRecord(row.stack)
-          && ['decode_tok_s', 'ttft_ms', 'vram_peak_mib', 'speedup_x'].every((key) =>
-            row[key] === null || (typeof row[key] === 'number' && Number.isFinite(row[key])))))))
-    || (value.continuous_runs !== undefined && (!isRecord(value.continuous_runs)
-      || !recordList(value.continuous_runs.campaigns)))
-    || (value.kernel_profile !== undefined && (!isRecord(value.kernel_profile)
-      || typeof value.kernel_profile.bottleneck_class !== 'string'
-      || !recordList(value.kernel_profile.top_kernels) || !recordList(value.kernel_profile.recommended_cc_targets)))) {
+    || !optional(recordList)(value.backend_seams)
+    || !benchmark(value.live_benchmark)
+    || !optional(cdrWaves)(value.cdr_waves)
+    || !optional(continuousRuns)(value.continuous_runs)
+    || !optional(kernelProfile)(value.kernel_profile)) {
     throw new Error('Invalid Cockpit telemetry snapshot');
   }
   return value as unknown as CockpitSnapshot;

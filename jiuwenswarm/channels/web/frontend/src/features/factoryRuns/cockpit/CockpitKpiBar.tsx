@@ -6,6 +6,8 @@ import {
   capabilityBadgeMeta,
   clientTtftValue,
   resolveActiveHardwareProfile,
+  scopedLabSeries,
+  scopedWaveCandidates,
   type CockpitLoopTab,
 } from './cockpitModel';
 
@@ -34,15 +36,17 @@ export function CockpitKpiBar({
   const activeProfile = resolvedHw.profile;
   const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
 
-  const profileWaves = (snapshot?.cdr_waves?.waves ?? []).filter((wave) => wave.target_profile === activeProfile.id);
+  const profileWaves = snapshot?.cdr_waves?.waves ?? [];
   const waveBenchmark = isBluezoneSm89 ? bestWaveBenchmark(
-    profileWaves.flatMap((wave) => wave.candidates.map((candidate) => ({ wave, candidate }))), (row) => row.candidate,
+    profileWaves.flatMap((wave) => scopedWaveCandidates(wave, activeProfile).map((candidate) => ({ wave, candidate }))), (row) => row.candidate,
   ) : null;
   const bestWaveCandidate = waveBenchmark?.candidate;
   const waveTtft = clientTtftValue(bestWaveCandidate?.ttft_ms, bestWaveCandidate?.ttft_provenance);
   const waveSource = bestWaveCandidate?.benchmark_provenance;
 
-  const scorecard = snapshot?.live_benchmark.latest_scorecard;
+  const measuredPoints = scopedLabSeries(snapshot, activeProfile).filter((point) => point.measured);
+  const latestMeasured = measuredPoints.at(-1);
+  const scorecard = latestMeasured;
   const decodeDim = scorecard?.dimensions.decode;
   const ttftDim = scorecard?.dimensions.ttft;
   const decodeMeasured = Boolean(decodeDim?.measured && decodeDim.pct !== null);
@@ -50,8 +54,6 @@ export function CockpitKpiBar({
 
   const labKpi = snapshot?.kpi.lab;
   const labBadge = capabilityBadgeMeta(labKpi?.status ?? 'degraded_offline');
-  const measuredPoints = (snapshot?.live_benchmark.series ?? []).filter((p) => p.measured);
-  const latestMeasured = measuredPoints.length > 0 ? measuredPoints[measuredPoints.length - 1] : null;
   const memDim = latestMeasured?.dimensions.mem;
   const waveVram = bestWaveCandidate?.vram_peak_mib ?? null;
   const waveVramExceeded = isBluezoneSm89 && waveVram !== null && waveVram > activeProfile.memoryCapValue;

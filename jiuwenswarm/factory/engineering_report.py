@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 from statistics import mean
 
+from .benchmark_evidence import client_stream, model_name, observed, receipt_model, receipt_target, sample_records
+
 
 DEFAULT_TITLE = "Factory Engineering Report"
 PEAK_GBS = 736
@@ -89,6 +91,11 @@ def _number(*values):
 
 def peak_vram_mib(row):
     """Normalize per-card telemetry. Legacy peak_vram_mb stores nvidia-smi MiB."""
+    evidence = _object(row.get("vram_provenance"))
+    if (not observed(row, evidence, *sample_records(row.get("samples")))
+            or evidence.get("kind", "historical_measured") not in ("historical_measured", "live_measured")
+            or evidence.get("unit", "MiB") != "MiB" or row.get("memory_unit") not in (None, "MiB", "mib")):
+        return None
     for key in ("vram_peak_mib", "peak_vram_mib", "peak_vram_mb", "vram_mib", "memory_mib"):
         value = _number(row.get(key))
         if value is not None and value > 0:
@@ -104,19 +111,14 @@ def peak_vram_mib(row):
     return None
 
 
-def _client_ttft(row):
+def _client_ttft(row, *parents):
     """Read explicit client timing, including a legacy alias with a declared boundary."""
     evidence = _object(row.get("ttft_provenance"))
     timing = evidence or row
-    if (timing.get("measurement_status", "measured") != "measured"
-            or evidence.get("kind", "historical_measured") not in {"historical_measured", "live_measured"}):
+    if (not client_stream(*parents, row, timing)
+            or evidence.get("kind", "historical_measured") not in ("historical_measured", "live_measured")):
         return None
     source = timing.get("timing_source")
-    boundary = timing.get("boundary")
-    if source not in (None, "client_stream_first_token") or boundary not in (
-        None, "client_request_to_first_token",
-    ) or timing.get("unit", "ms") != "ms" or row.get("stream") is False:
-        return None
     key = "client_ttft_ms"
     if key not in row and source == "client_stream_first_token":
         key = next((field for field in ("ttft_ms_p95", "ttft_p95_ms", "fresh_ttft_mean_ms", "ttft_ms")
@@ -135,25 +137,23 @@ def _client_ttft(row):
     }
 
 
-def _stream_sample_mean(row):
+def _stream_sample_mean(row, *parents):
     """The retained weekend/evolver driver records token-bearing frames and inter-token intervals."""
     workloads = _object(row.get("workloads"))
     samples = _object(row.get("samples"))
-    if not workloads or workloads.keys() != samples.keys():
+    if not client_stream(*parents, row) or not workloads or workloads.keys() != samples.keys():
         return None
     values = []
     for workload, rollup in workloads.items():
         repeats = _records(samples[workload])
-        if not repeats or len(repeats) != len(samples[workload]):
+        if not repeats or len(repeats) != len(samples[workload]) or not client_stream(_object(rollup)):
             return None
         timings = []
         for sample in repeats:
             ttft = _number(sample.get("ttft_ms"))
-            if (ttft is None or ttft <= 0 or not sample.get("tokens") or not sample.get("itl_ms")
-                    or sample.get("stream") is False or sample.get("unit", "ms") != "ms"
-                    or sample.get("measurement_status", "measured") != "measured"
-                    or sample.get("boundary") not in (None, "client_request_to_first_token")
-                    or sample.get("timing_source") not in (None, "client_stream_first_token")):
+            if (ttft is None or ttft <= 0 or not client_stream(sample)
+                    or not isinstance(sample.get("tokens"), list) or not sample["tokens"]
+                    or not isinstance(sample.get("itl_ms"), list) or not sample["itl_ms"]):
                 return None
             timings.append(ttft)
         value = _number(_object(rollup).get("ttft_ms"))
@@ -249,13 +249,15 @@ class Candidate:
 
     @property
     def decode(self):
-        if self.evaluated and self.data.get("measurement_status", "measured") == "measured":
-            return _number(self.data.get("fresh_decode_mean"), self.data.get("decode_tok_s"),
+        if self.evaluated and _valid_decode(self.data):
+            rate = _number(self.data.get("fresh_decode_mean"), self.data.get("decode_tok_s"),
                            self.data.get("decode_tokens_per_second"))
+            if rate is not None and rate > 0:
+                return rate
 
     @property
     def vram(self):
-        if self.evaluated and self.data.get("measurement_status", "measured") == "measured":
+        if self.evaluated:
             return peak_vram_mib(self.data)
 
     @property
@@ -264,12 +266,12 @@ class Candidate:
 
     @property
     def ttft_observation(self):
-        if not self.evaluated or self.data.get("measurement_status", "measured") != "measured":
+        if not self.evaluated or not client_stream(self.data):
             return None
         if timing := self.ttft_evidence or _client_ttft(self.data):
             return timing
         samples = _records(_object(self.data.get("gpu_results")).get("tier2"))
-        timings = [_client_ttft(sample) for sample in samples]
+        timings = [_client_ttft(sample, self.data) for sample in samples]
         if timings and all(timings):
             result = max(timings, key=lambda value: value["value"])
             if all(timing["statistic"] == result["statistic"] and timing.get("workload") == result.get("workload")
@@ -500,6 +502,10 @@ def _candidates(wave, bundle, comparison, boards, observations):
             seen.add(identity)
             unmatched.discard(candidate_id)
             data = {**deliveries.get(candidate_id, {}), **result}
+            # Measured scope comes from the result and its receipt.
+            for field in ("target_profile", "target", "model", "model_name", "model_id"):
+                if field not in result:
+                    data.pop(field, None)
             pack = _object(data.get("model_pack"))
             evaluated = _text(result.get("status")).lower() not in {
                 "planned", "skipped", "not_run", "pending", "queued",
@@ -511,6 +517,18 @@ def _candidates(wave, bundle, comparison, boards, observations):
                         "vram_mib", "memory_mib", "fresh_decode_mean", "decode_tok_s", "decode_tokens_per_second"):
                 if key not in result:
                     data.pop(key, None)
+            for field, reader in (("target_profile", receipt_target), ("model", receipt_model)):
+                observed_key = "_observed_target" if field == "target_profile" else "_observed_model"
+                claims = (reader(board), reader(result), result.get(observed_key))
+                if any(claims):
+                    data[field] = _scoped_value(*claims) or "unknown"
+                    if data[field] == "unknown":
+                        data[f"_{field}_conflict"] = True
+            if not observed(board, result):
+                data["measurement_status"] = "unavailable"
+            for field in ("decode_unit", "memory_unit", "unit", "stream", "boundary", "timing_source"):
+                if field in board:
+                    data[field] = board[field] if result.get(field, board[field]) == board[field] else "conflict"
             timing, baseline = observations.get((filename, identity), (None, None))
             wave.candidates.append(Candidate(
                 wave.label, filename, candidate_id, data, pack,
@@ -561,6 +579,51 @@ def _legacy_receipt_key(arm, runtime, gpu):
     return None
 
 
+def _valid_decode(*rows):
+    return all(
+        observed(row, *sample_records(row.get("samples")))
+        and row.get("decode_unit") in (None, "tok/s", "tokens/s")
+        for row in rows
+    )
+
+
+def _raw_wave_rows(legacy):
+    evaluation = _object(legacy.get("evaluation"))
+    for pointer, tier in (("/rows", legacy.get("rows")), ("/evaluation/tier1", evaluation.get("tier1")),
+                          ("/evaluation/tier2", evaluation.get("tier2"))):
+        for index, row in enumerate(tier if isinstance(tier, list) else []):
+            if isinstance(row, dict):
+                yield row, f"{pointer}/{index}"
+
+
+def _command_model(row):
+    command = _strings(row.get("command"))
+    return next((model_name(arg) for flag, arg in zip(command, command[1:])
+                 if flag in ("-m", "--model") and arg.lower().endswith(".gguf")), None)
+
+
+def _scoped_value(*values):
+    unique = {v.casefold(): v for v in values if v}
+    return next(iter(unique.values())) if len(unique) == 1 else None
+
+
+def _legacy_wave_model(directory, legacy):
+    models = {_command_model(row) for row, _ in _raw_wave_rows(legacy)} - {None}
+    if not models:
+        # The older paired driver kept llama-server's loaded model in its per-card logs.
+        for path in directory.glob("*-gpu[0-9]*.log"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with path.open(errors="replace") as source:
+                    match = re.search(r"load_model: loading model '([^'\n]+\.gguf)'", source.read(8192))
+                if match:
+                    models.add(model_name(match[1]))
+            except OSError:
+                continue
+    return _scoped_value(*models)
+
+
 def _supplement_result_boards(directory, boards):
     standard = _result_board(directory / "leaderboard.json")
     if standard:
@@ -575,64 +638,88 @@ def _supplement_result_boards(directory, boards):
     # Older paired evaluation receipts name the same arm, runtime and GPU
     # separately. Preserve that identity when filling a leaderboard field.
     legacy = _object(_read_optional_results(directory / "results.json"))
-    evaluation = _object(legacy.get("evaluation"))
     raw_rows = {}
-    for pointer, tier in (("/rows", legacy.get("rows")), ("/evaluation/tier1", evaluation.get("tier1")),
-                          ("/evaluation/tier2", evaluation.get("tier2"))):
-        for index, raw in enumerate(tier if isinstance(tier, list) else []):
-            if not isinstance(raw, dict):
-                continue
-            if key := _legacy_receipt_key(raw.get("arm"), raw.get("runtime"), raw.get("gpu")):
-                raw_rows[key] = raw, f"{pointer}/{index}"
+    for raw, pointer in _raw_wave_rows(legacy):
+        if key := _legacy_receipt_key(raw.get("arm"), raw.get("runtime"), raw.get("gpu")):
+            raw_rows.setdefault(key, []).append((raw, pointer))
     observations = {}
     for filename, board in boards.items():
-        stock = {}
-        for index, row in enumerate(board.get("results") or []):
-            if not isinstance(row, dict):
-                continue
-            gpu = row.get("gpu", row.get("gpu_id"))
-            if (_object(row.get("choices")).get("C_compute") == "stock" and row.get("runtime") == "cuda_graph"
-                    and type(gpu) in (str, int) and row.get("measurement_status", "measured") == "measured"):
-                rate = _number(row.get("fresh_decode_mean"))
-                if rate and rate > 0:
-                    stock_key = (row.get("quant"), str(gpu))
-                    if stock_key not in stock:
-                        stock[stock_key] = {
-                            "candidate_id": row.get("id"), "gpu": gpu, "decode_tok_s": rate, "row": index,
-                        }
-                    elif not stock[stock_key] or stock[stock_key]["decode_tok_s"] != rate:
-                        stock[stock_key] = None
-        for row in _records(board.get("results")):
+        rows = _records(board.get("results"))
+        for row in rows:
             gpu = row.get("gpu", row.get("gpu_id"))
             key = _legacy_receipt_key(_object(row.get("choices")).get("C_compute"), row.get("runtime"), gpu)
-            # Legacy driver exports bundle a quant-based memory estimate and inferred CIs.
-            # Their shape identifies the converter even when the original samples are absent.
             converted = (key is not None and "fresh_ttft_mean_ms" in row
                          and "speedup_vs_same_gpu_stock" in row and "speedup_vs_q4_stock" in row)
-            raw, pointer = raw_rows.get(key, ({}, None))
             rate = _number(row.get("fresh_decode_mean"))
-            raw_rate = _number(raw.get("tok_s"))
-            if ((raw.get("quant") and raw["quant"] != row.get("quant"))
-                    or (rate is not None and raw_rate is not None and not math.isclose(rate, raw_rate, abs_tol=0.005))):
-                raw = {}
-            baseline = stock.get((row.get("quant"), str(gpu)))
+            matching = [
+                (raw, pointer) for raw, pointer in raw_rows.get(key, [])
+                if raw.get("quant") in (None, row.get("quant"))
+                and ((raw_rate := _number(raw.get("tok_s"))) is None or rate is None
+                     or math.isclose(rate, raw_rate, abs_tol=0.005, rel_tol=0))
+            ]
+            raw, pointer = matching[-1] if matching else ({}, None)
+            if matching and not observed(legacy, raw):
+                row["measurement_status"] = "unavailable"
+            if matching and not _valid_decode(legacy, raw):
+                row["decode_unit"] = "unavailable"
             if converted and row.get("speedup_vs_q4_stock") is not None:
                 for field in ("vram_peak_mib", "ci95_vs_same_gpu_stock", "ci95_vs_q4_stock",
                               "speedup_vs_same_gpu_stock", "speedup_vs_q4_stock"):
                     row.pop(field, None)
-            if converted:
-                row.pop("speedup_vs_same_gpu_stock", None)
-                if baseline and rate and rate > 0:
-                    row["speedup_vs_same_gpu_stock"] = rate / baseline["decode_tok_s"]
-            if (peak := peak_vram_mib(raw)) is not None and peak_vram_mib(row) is None:
+            if matching:
+                row["_observed_target"] = receipt_target(raw) or receipt_target(legacy)
+                row["_observed_model"] = receipt_model(raw) or _command_model(raw) or receipt_model(legacy)
+            if (observed(board, row, legacy, *sample_records(raw.get("samples")))
+                    and (peak := peak_vram_mib(raw)) is not None
+                    and peak_vram_mib(row) is None and legacy.get("memory_unit") in (None, "MiB", "mib")):
                 row["vram_peak_mib"] = peak
-            identity = _candidate_receipt_key(row)
-            timing = _stream_sample_mean(raw) if raw and not _client_ttft(row) else None
+            timing = (_stream_sample_mean(raw, board, row, legacy)
+                      if raw and not _client_ttft(row, board) else None)
             if timing:
                 timing["recorded_at"] = legacy.get("completed_at")
                 timing["report_pointer"] = pointer
-            if identity:
-                observations[(filename, identity)] = timing, baseline
+            if identity := _candidate_receipt_key(row):
+                observations[(filename, identity)] = timing, None
+
+        for row in rows:
+            identity = _candidate_receipt_key(row)
+            rate = _number(row.get("fresh_decode_mean"), row.get("decode_tok_s"), row.get("decode_tokens_per_second"))
+            if not identity or not _valid_decode(board, row) or not rate or rate <= 0:
+                continue
+            gpu = row.get("gpu", row.get("gpu_id"))
+            quant = row.get("quant")
+            # A same-precision comparison uses the stock row in the same receipt.
+            matches = []
+            for stock_index, stock in enumerate(board.get("results") or []):
+                if not isinstance(stock, dict) or not _valid_decode(board, stock):
+                    continue
+                stock_id = _candidate_receipt_key(stock)
+                if not stock_id or not (_is_control(stock_id[0], stock, {})
+                                        or _object(stock.get("choices")).get("C_compute") == "stock"):
+                    continue
+                stock_quant = stock.get("quant")
+                is_q4 = stock_quant == "Q4_K_M" and _number(row.get("speedup_fresh_vs_q4")) is not None
+                if (stock_id[1] != gpu or stock.get("runtime") != row.get("runtime")
+                        or (stock_quant != quant and not is_q4)
+                        or row.get("kv_type") != stock.get("kv_type")
+                        or any(len({value.casefold() for value in claims if value}) > 1 for claims in (
+                            (receipt_target(board), receipt_target(row), receipt_target(stock),
+                             row.get("_observed_target"), stock.get("_observed_target")),
+                            (receipt_model(board), receipt_model(row), receipt_model(stock),
+                             row.get("_observed_model"), stock.get("_observed_model")),
+                        ))
+                        or stock.get("status") in ("planned", "skipped", "not_run", "pending", "queued")):
+                    continue
+                stock_rate = _number(stock.get("fresh_decode_mean"), stock.get("decode_tok_s"), stock.get("decode_tokens_per_second"))
+                if not stock_rate or stock_rate <= 0:
+                    continue
+                if is_q4 and not math.isclose(rate / stock_rate, row["speedup_fresh_vs_q4"], abs_tol=0.0005):
+                    continue
+                matches.append({"candidate_id": stock_id[0], "gpu": gpu, "decode_tok_s": stock_rate,
+                                "row": stock_index, "quant": stock_quant})
+            if len(matches) == 1:
+                timing, _ = observations.get((filename, identity), (None, None))
+                observations[(filename, identity)] = timing, matches[0]
 
     for path in (directory / "results.json", *sorted(directory.glob("*-results.json"))):
         if path.is_symlink() or not (result_board := _result_board(path)):
@@ -643,9 +730,11 @@ def _supplement_result_boards(directory, boards):
             if identity is None:
                 continue
             matches = primary_rows.get(identity, [])
-            peak = peak_vram_mib(receipt)
+            peak = peak_vram_mib(receipt) if observed(result_board) and result_board.get("memory_unit") in (None, "MiB", "mib") else None
             for row in matches:
-                if peak is not None and peak_vram_mib(row) is None:
+                compatible = all(not (read(row) and read(receipt) and read(row) != read(receipt))
+                                 for read in (receipt_target, receipt_model))
+                if compatible and peak is not None and observed(row) and peak_vram_mib(row) is None:
                     row["vram_peak_mib"] = peak
             # A telemetry fragment without decode cannot become a measured candidate.
             if not matches and Candidate("", "", "", receipt, {}, False, True).decode is not None:

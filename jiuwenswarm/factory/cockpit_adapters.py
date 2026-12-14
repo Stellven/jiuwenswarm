@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
+from .benchmark_evidence import client_stream, observed, receipt_model, receipt_target, sample_records, target_name
 from .cockpit_schema import (
     CapabilityStatus,
     build_cockpit_snapshot,
@@ -218,9 +219,18 @@ def _benchmark_observation(row, receipt, pointer=None):
         'id', 'original_metric', 'metric', 'unit', 'value', 'boundary', 'timing_source',
         'measurement_status', 'arm', 'role', 'test_id', 'workload', 'request', 'statistic', 'aggregation',
         'report_sha256', 'report_pointer', 'recorded_at', 'candidate_id', 'request_id', 'factory_run_id',
-        'target_profile', 'memory_pool',
+        'target_profile', 'target_id', 'model', 'memory_pool', 'stream',
     )
     observation = {key: row[key] for key in keys if isinstance(row.get(key), (str, int, float))}
+    samples = list(sample_records(row.get('samples')))
+    has_status = observed(row, *samples)
+    observation['measurement_status'] = 'measured' if has_status else 'unavailable'
+    if any(not client_stream(sample) for sample in samples):
+        observation['stream'] = False
+    if samples and any(sample.get('unit') not in (None, row.get('unit')) for sample in samples):
+        observation['measurement_status'] = 'unavailable'
+    if model := receipt_model(row):
+        observation['model'] = model
     if receipt == 'lab_report' and not row.get('metric'):
         observation['metric'] = row.get('name') or row.get('id')
     return {**observation, 'receipt': receipt, 'report_pointer': observation.get('report_pointer') or pointer}
@@ -230,6 +240,9 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
         return metrics
+    setup = engineering_report._object(report_body.get('setup'))
+    if not observed(report_body, setup):
+        return {'measurement_status': 'unavailable'}
 
     raw_map = report_body.get('metrics')
     if isinstance(raw_map, dict):
@@ -259,6 +272,7 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
                 elif item.get('value') is not None:
                     metrics[str(cname)] = item['value']
 
+    legacy_metrics = dict(metrics)
     candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target'}
     safe_unified_terms = {
         'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time',
@@ -290,6 +304,15 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
             metrics[unified] = val
     if observations:
         metrics['benchmark_observations'] = observations
+        metrics['benchmark_legacy_metrics'] = legacy_metrics
+    for receipt in (setup, report_body):
+        for key in ('measurement_status', 'stream', 'timing_source', 'boundary', 'unit', 'decode_unit', 'memory_unit'):
+            if key in receipt:
+                metrics[key] = receipt[key] if metrics.get(key, receipt[key]) == receipt[key] else 'conflicting metadata'
+    if target := receipt_target(report_body):
+        metrics['target_profile'] = target
+    if model := receipt_model(report_body):
+        metrics['model'] = model
     return metrics
 
 
@@ -612,7 +635,8 @@ class FactoryLoopAdapter:
                     'accepted_by': str(rp_target) if rp_target else None,
                     'target_id': str(rp_target) if rp_target else None,
                     'hardware': rp_hw_label,
-                    'accepted_profile': rp_profile,
+                    'accepted_profile': receipt_target(merged_rp_doc) or rp_profile,
+                    'model': receipt_model(merged_rp_doc),
                     'admission_ok': _admission_is_ok(merged_rp_doc.get('admission')),
                     'manager_verified': True if (rp or package_id) else None,
                     'diagnosis_count': 0,
@@ -1020,9 +1044,7 @@ class FactoryLoopAdapter:
         seen_cc_by_role: dict[str, tuple[str, str]] = {}
         seen_cc_names: dict[str, str] = {}
         cumulative_deliveries = 0
-        prev_best_decode: float | None = None
-        prev_best_speedup: float | None = None
-        prev_best_vram: float | None = None
+        previous_by_scope = {}
 
         for folder in candidate_dirs[-32:]:
             try:
@@ -1058,50 +1080,41 @@ class FactoryLoopAdapter:
                     except (OSError, ValueError):
                         pass
 
-            raw_target = (
-                wave.target
-                or str(handoff_doc.get('target_profile') or '')
-                or str(intent_doc.get('target_profile') or '')
-                or str(lab_rep_doc.get('target_profile') or '')
-                or str(dag_ir_doc.get('target_profile') or '')
-                or str((lab_rep_doc.get('hardware') or {}).get('profile') or '')
-                or self._result_wave_target(folder)
-                or ''
-            ).strip()
-            raw_model = (
-                str(handoff_doc.get('model') or '')
-                or str(intent_doc.get('model') or '')
-                or str((intent_doc.get('subject') or {}).get('model', {}).get('name') or '')
-                if isinstance(intent_doc.get('subject'), dict) and isinstance(intent_doc.get('subject', {}).get('model'), dict)
-                else ''
-            ) or str(handoff_doc.get('model_name') or intent_doc.get('model_name') or lab_rep_doc.get('model') or '')
-            if isinstance(raw_model, dict):
-                raw_model = str(raw_model.get('name') or raw_model.get('id') or '')
+            lab_hardware = engineering_report._object(lab_rep_doc.get('hardware'))
+            raw = engineering_report._object(engineering_report._read_optional_results(folder / 'results.json'))
+            subject = engineering_report._object(intent_doc.get('subject'))
+            targets = (
+                target_name(wave.target), receipt_target(handoff_doc), receipt_target(raw), receipt_target(lab_rep_doc),
+                target_name(lab_hardware.get('profile')),
+            )
+            target_profile = engineering_report._scoped_value(*targets) or 'unknown'
+            if not any(targets):
+                target_profile = target_name(self._result_wave_target(folder)) or 'unknown'
+            declared_models = (
+                receipt_model(handoff_doc), receipt_model(intent_doc), receipt_model(lab_rep_doc),
+                receipt_model(raw), receipt_model(subject),
+            )
+            # Use the model loaded by the retained driver when its board has no model field.
+            measured_model = engineering_report._legacy_wave_model(folder, raw)
+            candidate_models = {receipt_model(c.data) for c in wave.candidates if c.evaluated} - {None, 'unknown'}
+            model_claims = (*declared_models, measured_model)
+            model_name = engineering_report._scoped_value(
+                *(model_claims if any(model_claims) else candidate_models),
+            ) or 'unknown'
 
-            blob = ' '.join([
-                folder.name,
-                wave.label,
-                wave.objective,
-                raw_target,
-                str(raw_model),
-                ' '.join(c.id for c in wave.candidates[:6]),
-            ]).lower()
+            def candidate_scope(cand):
+                target = 'unknown' if cand.data.get('_target_profile_conflict') else receipt_target(cand.data) or target_profile
+                model = 'unknown' if cand.data.get('_model_conflict') else receipt_model(cand.data) or model_name
+                return target, model
 
-            if any(tok in blob for tok in ('sm89', 'sm_89', 'bluezone-sm89', '4080', 'granite', 'bigjump', 'run4-', 'run5-', 'run6-')):
-                target_profile = 'bluezone-sm89'
-                model_name = 'Granite-4.0-H-Tiny' if ('granite' in blob or not raw_model) else str(raw_model)
-            elif any(tok in blob for tok in ('spark', 'gb10', 'sm121', 'mimo')):
-                target_profile = 'spark-gb10'
-                model_name = 'MiMo' if ('mimo' in blob or not raw_model) else str(raw_model)
-            else:
-                target_profile = raw_target or 'bluezone-sm89'
-                model_name = str(raw_model) or 'Granite-4.0-H-Tiny'
+            def in_wave_scope(cand):
+                return candidate_scope(cand) == (target_profile, model_name)
 
-            eligible = engineering_report._gate_eligible(wave.candidates)
+            eligible = engineering_report._gate_eligible([cand for cand in wave.candidates if in_wave_scope(cand)])
             vram_eligible = [c for c in eligible if c.vram is not None]
             frontier_keys = engineering_report._frontier(vram_eligible)
 
-            controls = [c for c in wave.candidates if c.control and c.decode is not None and c.decode > 0]
+            controls = [c for c in wave.candidates if in_wave_scope(c) and c.control and c.decode is not None and c.decode > 0]
             stock_baseline = (
                 min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
                 or (controls[0].decode if controls else None)
@@ -1132,14 +1145,14 @@ class FactoryLoopAdapter:
             for cand in wave.candidates:
                 dec = cand.decode
                 timing = cand.ttft_observation
-                if timing is None and certified_id and dec is not None and cand.source == f'{folder.name}-leaderboard.json':
+                if timing is None and certified_id and dec is not None and client_stream(cand.data) and cand.source == f'{folder.name}-leaderboard.json':
                     # The GUI Lab producer certifies this board and uses a streamed,
                     # per-card p95. Require an observation on every pinned card.
                     paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
                     cards = handoff_doc.get('gpu_ids') or []
                     if len(cards) == len(paired) == 2 and {str(row.get('gpu')) for row in paired} == set(map(str, cards)):
                         observations = [engineering_report._number(row.get('ttft_p95_ms')) for row in paired]
-                        if all(value is not None and value > 0 for value in observations):
+                        if all(value is not None and value > 0 and client_stream(row) for value, row in zip(observations, paired)):
                             timing = {
                                 'value': max(observations), 'unit': 'ms',
                                 'timing_source': 'client_stream_first_token',
@@ -1158,17 +1171,18 @@ class FactoryLoopAdapter:
                      'kind': 'historical_measured'} if timing else
                     {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
                 )
-                ratio = None
+                stock = cand.baseline if in_wave_scope(cand) and dec is not None and 'unknown' not in (target_profile, model_name) else None
+                ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
+                comp_base = ('same-GPU stock' if stock['quant'] == cand.quant
+                             else 'Q4_K_M stock') if stock else None
                 ci95 = None
-                comp_base = None
-                for ratio_key, ci_key, base_label in engineering_report.COMPARISONS:
-                    r_val = engineering_report._number(cand.data.get(ratio_key))
-                    iv = engineering_report._interval(cand.data.get(ci_key))
-                    if r_val is not None:
-                        ratio = round(r_val, 4)
-                        ci95 = [round(iv[0], 4), round(iv[1], 4)] if iv else None
-                        comp_base = base_label
+                for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
+                    reported = engineering_report._number(cand.data.get(ratio_key))
+                    limits = engineering_report._interval(cand.data.get(ci_key))
+                    if ratio is not None and reported is not None and abs(ratio - reported) < 0.0005 and limits:
+                        ci95 = [round(v, 4) for v in limits]
                         break
+                cand_target, cand_model = candidate_scope(cand)
                 c_stack, d_stack, r_stack = cand.stack()
                 is_pareto = bool(
                     cand.eligible
@@ -1188,12 +1202,14 @@ class FactoryLoopAdapter:
                     'ttft_ms': round(ttft, 2) if ttft is not None else None,
                     'benchmark_provenance': provenance,
                     'ttft_provenance': ttft_provenance,
-                    'stock_comparison': cand.baseline if comp_base == 'same-GPU stock' else None,
+                    'stock_comparison': stock,
+                    'target_profile': cand_target,
+                    'model': cand_model,
                     'vram_peak_mib': cand.vram,
                     'speedup_x': ratio,
                     'ci95': ci95,
                     'comparison_baseline': comp_base,
-                    'comparison_text': cand.comparison,
+                    'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
                     'eligible': cand.eligible,
@@ -1209,6 +1225,7 @@ class FactoryLoopAdapter:
                 )
             )
             best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
+                             and r['target_profile'] == target_profile and r['model'] == model_name
                              and (certified_id is None or r['id'] == certified_id)), None)
             mtime = _dir_mtime(folder)
             pruned_list = [
@@ -1343,6 +1360,8 @@ class FactoryLoopAdapter:
             best_dec = best_row['decode_tok_s'] if best_row else None
             best_spd = best_row['speedup_x'] if best_row else None
             best_vram = best_row['vram_peak_mib'] if best_row else None
+            scope = (target_profile, model_name)
+            prev_best_decode, prev_best_speedup, prev_best_vram = previous_by_scope.get(scope, (None, None, None))
             delta_decode = (
                 round(best_dec - prev_best_decode, 2)
                 if best_dec is not None and prev_best_decode is not None else None
@@ -1352,16 +1371,14 @@ class FactoryLoopAdapter:
                 if best_spd is not None and prev_best_speedup is not None else None
             )
             pareto_vram_gain_mib = (
-                round(stock_vram - best_vram, 1)
-                if stock_vram is not None and best_vram is not None
-                else (round(prev_best_vram - best_vram, 1) if prev_best_vram is not None and best_vram is not None else None)
+                round(prev_best_vram - best_vram, 1)
+                if best_vram is not None and prev_best_vram is not None else None
             )
-            if best_dec is not None:
-                prev_best_decode = best_dec
-            if best_spd is not None:
-                prev_best_speedup = best_spd
-            if best_vram is not None:
-                prev_best_vram = best_vram
+            if 'unknown' not in scope and best_row:
+                previous_by_scope[scope] = tuple(
+                    current if current is not None else previous for current, previous in
+                    zip((best_dec, best_spd, best_vram), (prev_best_decode, prev_best_speedup, prev_best_vram))
+                )
 
             parent_winner_val = wave.parent or handoff_doc.get('parent_winner')
             if isinstance(parent_winner_val, dict):
@@ -1431,6 +1448,7 @@ class FactoryLoopAdapter:
                     'best_quant': best_row['quant'],
                     'best_decode_tok_s': best_row['decode_tok_s'],
                     'best_speedup_x': best_row['speedup_x'],
+                    'stock_comparison': best_row['stock_comparison'],
                     'delta_decode_tok_s': delta_decode,
                     'delta_speedup_x': delta_speedup,
                     'pareto_vram_gain_mib': pareto_vram_gain_mib,
@@ -1445,11 +1463,12 @@ class FactoryLoopAdapter:
                     'report_artifacts': report_artifacts[:4],
                     'updated_at_iso': wave_obj['updated_at_iso'],
                 })
-            active_profile = {
-                'target_profile': target_profile,
-                'model': model_name,
-                'source': f'wave:{folder.name}',
-            }
+            if target_profile != 'unknown':
+                active_profile = {
+                    'target_profile': target_profile,
+                    'model': model_name,
+                    'source': f'wave:{folder.name}',
+                }
 
         self._wave_dir_index = wave_index
         return {
@@ -1613,7 +1632,8 @@ class LabBridgeAdapter:
             or (report_body.get('host') if isinstance(report_body, dict) else None)
         )
         accepted_profile = (
-            accepted_lab.get('profile')
+            receipt_target(report_body or {})
+            or accepted_lab.get('profile')
             or report_hw.get('profile')
             or ((report_body.get('setup') or {}).get('profile') if isinstance(report_body, dict) and isinstance(report_body.get('setup'), dict) else None)
             or (((pkg.get('contract') or {}).get('document') or {}).get('target') or {}).get('profile')
@@ -1689,6 +1709,11 @@ class LabBridgeAdapter:
             'target_id': str(target_id) if target_id else None,
             'hardware': str(hardware_label) if hardware_label else None,
             'accepted_profile': str(accepted_profile) if accepted_profile else None,
+            'model': receipt_model(report_body or {}) or receipt_model(
+                engineering_report._object(engineering_report._object(
+                    engineering_report._object(pkg.get('contract')).get('document')
+                ).get('subject'))
+            ),
             'admission_ok': admission_ok,
             'manager_verified': manager_verified,
             'diagnosis_count': len(diag_messages),
@@ -1937,7 +1962,9 @@ class LabBridgeAdapter:
                 'accepted_by': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
                 'target_id': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
                 'hardware': str(first_row.get('hardware')) if first_row.get('hardware') else None,
-                'accepted_profile': str(first_row.get('target_profile')) if first_row.get('target_profile') else None,
+                'accepted_profile': receipt_target(mrun),
+                'model': receipt_model(mrun),
+                'measurement_status': mrun.get('measurement_status', 'measured'),
                 'admission_ok': True if (mrows or raw_state == 'reported') else None,
                 'manager_verified': True if report_valid is True else None,
                 'diagnosis_count': diag_count,
@@ -1971,6 +1998,12 @@ class LabBridgeAdapter:
                 if not item.get('target_id') and mrun.get('target_id'):
                     item['target_id'] = str(mrun['target_id'])
                     item['accepted_by'] = item.get('accepted_by') or str(mrun['target_id'])
+                if not item.get('accepted_profile'):
+                    item['accepted_profile'] = receipt_target(mrun)
+                if not item.get('model'):
+                    item['model'] = receipt_model(mrun)
+                if not observed(mrun):
+                    item['measurement_status'] = 'unavailable'
                 if not item.get('outcome') and mrun.get('outcome'):
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
@@ -1987,8 +2020,6 @@ class LabBridgeAdapter:
                     item['accepted_by'] = item.get('accepted_by') or str(row['target_id'])
                 if not item.get('hardware') and row.get('hardware'):
                     item['hardware'] = str(row['hardware'])
-                if not item.get('accepted_profile') and row.get('target_profile'):
-                    item['accepted_profile'] = str(row['target_profile'])
                 if not item.get('outcome') and row.get('outcome'):
                     item['outcome'] = str(row['outcome'])
                 if not item.get('release_digest') and (row.get('release_digest') or row.get('admitted_release_digest')):
