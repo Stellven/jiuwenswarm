@@ -18,7 +18,7 @@ import type {
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
-export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'track_b';
+export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';
 export type RsiSubTab = 'deck' | 'observer' | 'orchestrator' | 'iterator';
