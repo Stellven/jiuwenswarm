@@ -883,13 +883,17 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
 
     def observe(kind, created, values, *, obs_id=None):
         row = dict(kind=kind, created=created, values=values)
+        if kind == 'node_check_request':
+            row['host_run'] = {'by': 'node_check'}
         if obs_id:
             row['obs_id'] = obs_id
         return store.append_observation(task_id, row)
 
     observe('taskgraph_patch', 103, {
         'rev': 1, 'parent_rev': 0, 'decision_rev': 0,
-        'patch': {'add': [{'node_id': 'inspect', 'kind': 'inspect', 'title': 'Inspect'}]},
+        'patch': {'add': [{'node_id': 'inspect', 'kind': 'inspect', 'title': 'Inspect', 'check': {
+            'outputs': [{'name': 'engine_map', 'kind': 'evidence'}, {'name': 'engine_summary', 'kind': 'evidence'}],
+        }}]},
     })
     observe('engine_map', 104, {'node_id': 'inspect'}, obs_id='candidate')
     selector = 'cc:fixture.inspector'
@@ -917,16 +921,31 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             assert (current['status'], current['error'], current['updated_at']) == ('running', None, 101)
             assert current['blocker'] == {
                 'kind': 'node_check_blocker', 'node_id': 'inspect', 'observed_at': 105,
-                'reason': 'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL',
+                'reason': blocker['diagnostic'], 'category': 'reviewer_configuration',
             }
+            expected_blocker = current['blocker']
             assert current['last_progress'] == {'label': 'Candidate recorded', 'at': 104}
 
+            # The worker recorded a new candidate without ever starting a matching check.
+            observe('engine_map', 106.5, {'node_id': 'inspect'}, obs_id='newer-before-check')
+            current = projection()['campaigns'][0]
+            assert current['blocker'] == expected_blocker
+            assert current['last_progress'] == {'label': 'Candidate recorded', 'at': 106.5}
+
             observe('node_check_request', 107, {'node_id': 'inspect', 'output': 'cc:fixture.other'})
-            assert projection()['campaigns'][0]['blocker'] == current['blocker']
+            observe('node_check', 107.25,
+                    {'node_id': 'inspect', 'output': selector, 'state': 'finished', 'outcome': 'superseded'})
+            observe('node_check', 107.5,
+                    {'node_id': 'inspect', 'output': selector, 'state': 'finished', 'outcome': 'error'})
+            observe('node_check_request', 107.75, {'node_id': 'unrelated', 'output': selector})
+            current = projection()['campaigns'][0]
+            assert current['blocker'] == expected_blocker
+            assert current['last_progress'] == {'label': 'Check requested', 'at': 107}
             observe('node_check_request', 108, {'node_id': 'inspect', 'output': selector})
             assert 'blocker' not in projection()['campaigns'][0]
 
-            observe('node_check_blocker', 109, dict(blocker, diagnostic='Internal fixture detail with a secret value'))
+            observe('node_check_blocker', 109, dict(blocker, candidate_evidence_id='newer-before-check',
+                                                  diagnostic='Internal fixture detail with a secret value'))
             current = projection()['campaigns'][0]
             assert current['blocker']['reason'] == 'Node check could not start'
             assert 'Internal fixture' not in json.dumps(current)
@@ -964,9 +983,24 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             current = projection()['campaigns'][0]
             assert 'operator_paused' not in current
             assert 'blocker' not in current
+            observe('engine_summary', 114.5, {'node_id': 'inspect'}, obs_id='independent-candidate')
+            observe('engine_summary', 114.75, {'node_id': 'unrelated'}, obs_id='other-lane-candidate')
+            assert projection()['campaigns'][0]['last_progress'] == {'label': 'Candidate recorded', 'at': 114.5}
 
             observe('node_check_blocker', 115, dict(blocker, graph_rev=3, candidate_evidence_id='later-candidate'))
             assert projection()['campaigns'][0]['blocker']['observed_at'] == 115
+            observe('node_check_blocker', 116, dict(blocker, graph_rev=3, candidate_evidence_id=None,
+                                                  diagnostic='A different failure without a candidate binding'))
+            assert 'blocker' not in projection()['campaigns'][0]
+            observe('node_check_blocker', 117, dict(blocker, graph_rev=3, candidate_evidence_id=None))
+            assert projection()['campaigns'][0]['blocker']['observed_at'] == 117
+            endpoint_reason = 'FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint'
+            observe('node_check_blocker', 117.5, dict(blocker, graph_rev=3, diagnostic=endpoint_reason))
+            current = projection()['campaigns'][0]
+            assert (current['blocker']['reason'], current['blocker']['observed_at']) == (endpoint_reason, 117.5)
+            observe('node_check', 118,
+                    {'node_id': 'inspect', 'output': selector, 'state': 'finished', 'outcome': 'pass'})
+            assert 'blocker' not in projection()['campaigns'][0]
             Store(wave / 'factory-2').close()
             assert 'blocker' not in projection()['campaigns'][0]
 

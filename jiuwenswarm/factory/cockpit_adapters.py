@@ -910,29 +910,46 @@ class FactoryLoopAdapter:
                     return {}
                 task_id, decision_rev, component_cc = tasks[0]
                 rows = con.execute(
-                    """SELECT rowid, kind, created, "values" FROM observations
+                    """SELECT rowid, kind, created, "values", host_run FROM observations
                        WHERE task_id=? AND kind IN ('taskgraph_patch', 'node_dispatch_binding',
                            'node_check_blocker', 'node_check_request', 'node_check')
                        ORDER BY rowid""", (task_id,),
                 )
-                graph_history, blockers, checks, progress = [], [], {}, []
-                for order, kind, at, raw in rows:
+                graph_history, blockers, checks, progress, node_progress = [], [], {}, [], []
+                for order, kind, at, raw, host_run in rows:
                     values = json.loads(raw)
                     if kind == taskgraph.KIND:
                         graph_history.append(values)
                         if values.get('origin') != 'operator':
                             progress.append((at, 'Scheduler plan updated'))
                     elif kind == 'node_dispatch_binding':
-                        progress.append((at, 'Node dispatched'))
+                        node_progress.append((values.get('node_id'), at, 'Node dispatched'))
                     elif kind == 'node_check_blocker':
                         blockers.append((order, at, values))
-                    elif kind == 'node_check_request' or (
-                        values.get('state') == 'finished' and values.get('outcome') not in ('superseded', None)
+                    elif (kind == 'node_check_request' and json.loads(host_run or '{}')) or (
+                        kind == 'node_check' and values.get('state') == 'finished'
+                        and values.get('outcome') in ('pass', 'fail')
                     ):
-                        checks[values.get('node_id'), values.get('output')] = order
-                        progress.append((at, 'Check requested' if kind == 'node_check_request' else 'Check finished'))
+                        node_id = values.get('node_id')
+                        checks[node_id, values.get('output')] = order
+                        label = 'Check requested' if kind == 'node_check_request' else 'Check finished'
+                        node_progress.append((node_id, at, label))
                 graph = taskgraph.replay(task_id, graph_history, component_cc=component_cc)
                 nodes = {node['node_id']: node for node in graph['nodes']}
+                progress.extend((at, label) for node_id, at, label in node_progress if node_id in nodes)
+                for node_id, node in nodes.items():
+                    check = engineering_report._object(node.get('check'))
+                    outputs = [output['name'] for output in engineering_report._records(check.get('outputs'))
+                               if output.get('kind') == 'evidence' and isinstance(output.get('name'), str)]
+                    if outputs:
+                        candidate_at, = con.execute(
+                            """SELECT MAX(created) FROM observations WHERE task_id=?
+                               AND json_extract("values", '$.node_id')=?
+                               AND kind IN (SELECT value FROM json_each(?))""",
+                            (task_id, node_id, json.dumps(outputs)),
+                        ).fetchone()
+                        if candidate_at is not None:
+                            progress.append((candidate_at, 'Candidate recorded'))
                 result: dict[str, Any] = {}
                 running = campaign['status'] == 'running' and not campaign.get('stop_after_current')
                 if running and not graph['ready_frontier'] and not any(
@@ -943,6 +960,11 @@ class FactoryLoopAdapter:
                     for node in nodes.values()
                 ):
                     result['operator_paused'] = True
+                reviewer_config_reasons = (
+                    'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL',
+                    'FACTORY_REVIEW_OPENAI_BASE_URL must use HTTPS or an HTTP loopback endpoint',
+                    'No reviewer is configured (FACTORY_REVIEW_OPENAI_BASE_URL and FACTORY_REVIEW_MODEL, or FACTORY_REVIEW_CMD)',
+                )
                 seen_blockers = set()
                 for order, at, values in reversed(blockers):
                     node_id = values.get('node_id')
@@ -950,20 +972,18 @@ class FactoryLoopAdapter:
                     node = nodes.get(node_id)
                     if not node or not isinstance(selector, str) or not selector:
                         continue
-                    candidate_id = values.get('candidate_evidence_id')
-                    candidate = con.execute(
-                        """SELECT rowid, kind, created FROM observations WHERE task_id=? AND obs_id=?
-                           AND rowid < ? AND json_extract("values", '$.node_id')=?""",
-                        (task_id, candidate_id, order, node_id),
-                    ).fetchone()
-                    if not candidate:
-                        continue
                     latest_candidate = con.execute(
-                        """SELECT rowid, created FROM observations WHERE task_id=? AND kind=? AND rowid >= ?
-                           AND json_extract("values", '$.node_id')=? ORDER BY rowid DESC LIMIT 1""",
-                        (task_id, candidate[1], candidate[0], node_id),
+                        """SELECT latest.rowid, latest.created, bound.rowid
+                           FROM observations AS bound JOIN observations AS latest
+                             ON latest.task_id=bound.task_id AND latest.kind=bound.kind AND latest.rowid>=bound.rowid
+                           WHERE bound.task_id=? AND bound.obs_id=? AND bound.rowid<?
+                             AND json_extract(bound."values", '$.node_id')=?
+                             AND json_extract(latest."values", '$.node_id')=?
+                           ORDER BY latest.rowid DESC LIMIT 1""",
+                        (task_id, values.get('candidate_evidence_id'), order, node_id, node_id),
                     ).fetchone()
-                    progress.append((latest_candidate[1], 'Candidate recorded'))
+                    if latest_candidate:
+                        progress.append((latest_candidate[1], 'Candidate recorded'))
                     scope = (node_id, selector)
                     if (not running or result.get('operator_paused') or 'blocker' in result or node.get('hold')
                             or scope in seen_blockers
@@ -973,15 +993,17 @@ class FactoryLoopAdapter:
                         continue
                     seen_blockers.add(scope)
                     # Diagnostic prose can contain endpoints or credentials. Publish recognized messages only.
-                    missing_model = 'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL'
-                    diagnostic = values.get('diagnostic')
-                    config_blocked = isinstance(diagnostic, str) and missing_model in diagnostic
-                    # The wave worker inherits its reviewer configuration once per attempt.
-                    if latest_candidate[0] > candidate[0] and not config_blocked:
+                    configuration_reason = next((reason for reason in reviewer_config_reasons if any(
+                        isinstance(values.get(field), str) and reason in values[field] for field in ('diagnostic', 'reason')
+                    )), None)
+                    # Candidate evidence cannot change inherited worker configuration.
+                    if not configuration_reason and (not latest_candidate or latest_candidate[0] > latest_candidate[2]):
                         continue
-                    reason = missing_model if config_blocked else 'Node check could not start'
+                    reason = configuration_reason or 'Node check could not start'
                     result['blocker'] = {'kind': 'node_check_blocker', 'node_id': node_id,
                                          'observed_at': at, 'reason': reason}
+                    if configuration_reason:
+                        result['blocker']['category'] = 'reviewer_configuration'
                 if progress:
                     at, label = max(progress, key=lambda milestone: milestone[0])
                     result['last_progress'] = {'at': at, 'label': label}

@@ -100,6 +100,7 @@ export function CdrWaveIntakeCard({
   const blocker = activeCampaign?.status === 'running' && !activeCampaign.operator_paused
     ? activeCampaign.blocker
     : undefined;
+  const blockerTime = blocker && new Date(blocker.observed_at * 1000);
   const lastProgress = activeCampaign?.last_progress;
   const progressTime = lastProgress && new Date(lastProgress.at * 1000);
 
@@ -452,7 +453,11 @@ export function CdrWaveIntakeCard({
           </div>
           {blocker && (
             <p className="ck-pill ck-pill-amber" data-testid="factory-runs-campaign-blocker">
+              {blocker.category === 'reviewer_configuration' && 'Last recorded reviewer configuration blocker · '}
               {blocker.node_id} · {blocker.reason}
+              {blockerTime && Number.isFinite(blockerTime.getTime()) && (
+                <> · <time dateTime={blockerTime.toISOString()}>{blockerTime.toLocaleString()}</time></>
+              )}
             </p>
           )}
           {lastProgress && progressTime && Number.isFinite(progressTime.getTime()) && (

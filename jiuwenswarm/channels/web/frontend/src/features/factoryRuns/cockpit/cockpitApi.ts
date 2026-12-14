@@ -451,7 +451,13 @@ export interface ContinuousRunCampaign {
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
   phase?: string | null;
-  blocker?: { kind: 'node_check_blocker'; node_id: string; reason: string; observed_at: number };
+  blocker?: {
+    kind: 'node_check_blocker';
+    node_id: string;
+    reason: string;
+    observed_at: number;
+    category?: 'reviewer_configuration';
+  };
   last_progress?: { label: string; at: number };
   operator_paused?: boolean;
   observed?: boolean;
