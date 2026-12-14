@@ -33,6 +33,7 @@ from .cc_declaration import parse_declaration
 
 from .node_contract import (STAGES, checker_seal_port, checker_tools, dispatched_catalog,
                             duplicate_verifiers, verifier_stage_problem)
+from . import source_check_evidence
 from .store import NotFound
 
 KIND = 'node_check'
@@ -1383,6 +1384,14 @@ def _role_prompt(role, packet):
                    'unmet criterion, cite the evidence, distinguish defects from missing proof, and tell the '
                    'scheduler the smallest observation or repair needed. Use null for node-wide issues.')
     subjects = packet.get('outputs' if role == 'checker' else 'artifacts') or {}
+    if role == 'checker' and packet.get('traces', {}).get('format') == source_check_evidence.FORMAT:
+        instruction += (' Judge from the inline receipts, candidate records and host tool measurements. '
+                        'The trace manifest counts scoped history, and the audit reference is for host replay. '
+                        'Read-version groups report observations at their recorded times; their latest receipt '
+                        'proves the file identity, and its page describes only the bytes covered by that call. '
+                        'Use explicit receipts for cited pages. Source mutations are distinct retained calls. '
+                        'Account for each incident and decide whether it bears on the submitted candidate. '
+                        'A historical error may have been resolved by later verified evidence.')
     if role == 'checker' and packet.get('lab_delivery') == 'custody':
         instruction += (' Use output_scope to judge the admitted criteria and tool stages. For a source diff '
                         'admitted for custody, judge each rule that can be checked at the admitted stage. '
@@ -1692,7 +1701,7 @@ def _trace_fields(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False):
+def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False, source_audit=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1709,8 +1718,12 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
             receipt['status'] = result['status']
         if isinstance(result.get('error'), dict) and 'code' in result['error']:
             receipt['error_code'] = result['error']['code']
+        if source_audit and result.get('error'):
+            receipt['tool_error'] = True
         if result.get('cc') == '2':
             receipt.update(_trace_fields(result, ('call', 'release', 'capability', 'outcome', 'state')))
+            if source_audit and result.get('state') not in (None, 'succeeded') and isinstance(result.get('reason'), str):
+                receipt['reason'] = result['reason']
             if source_workbench and result.get('capability') in {'read', 'write', 'edit'}:
                 output = (result.get('outputs') or {}).get('result')
                 if isinstance(output, dict):
@@ -1728,7 +1741,7 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
                     receipt['local_patch'] = _trace_fields(
                         output, ('passed', 'base_commit', 'head', 'head_tree', 'paths', 'diff_sha256'))
             break
-        if 'isError' in result:
+        if 'isError' in result and not (source_audit and receipt.get('tool_error')):
             receipt['tool_error'] = result['isError']
         if 'status' in result and 'result' in result:
             result = result['result']
@@ -1741,7 +1754,7 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
     return receipt
 
 
-def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False):
+def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False, source_audit=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
     def local_patch_check(owner, capability):
@@ -1795,6 +1808,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     call_id = tool['tool_call_id']
                     call_ids[call_id] = owner, capability
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
+                    if source_audit and owner == source_check_evidence.CC:
+                        binding['source_inputs'] = _trace_fields(addressed, ('path', 'prefix', 'offset', 'limit'))
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
                                       arguments_sha256=_sha(args), **binding,
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
@@ -1803,7 +1818,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     owner, capability = call_ids[call_id]
                     tool_results.append(_tool_trace(
                         call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
-                        local_patch_check=local_patch_check(owner, capability)))
+                        local_patch_check=local_patch_check(owner, capability), source_audit=source_audit))
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -1817,9 +1832,12 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 addressed = event.get('inputs', {}).get('node_id')
                 in_scope = turn in turns if turn in seen_turns else addressed == node_id
                 if addressed in (None, node_id) and in_scope:
-                    calls.append(dict(_trace_fields(event, ('turn', 'call_id', 'seq', 'ts', 'capsule',
+                    row = dict(_trace_fields(event, ('turn', 'call_id', 'seq', 'ts', 'capsule',
                         'capability', 'release_sha256', 'attempt_id', 'attempt_task_id', 'outcome', 'error_code')),
-                        telemetry_sha256=_sha(event)))
+                        telemetry_sha256=_sha(event))
+                    if source_audit and event.get('capsule') == source_check_evidence.CC:
+                        row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
+                    calls.append(row)
     if cc_id is not None:
         return dict(node_id=node_id, since=since, calls=calls, tool_results=tool_results)
     for record in host._db.execute("SELECT * FROM attempts WHERE task_id=? AND json_extract(request, '$.node_id')=?",
@@ -2272,7 +2290,8 @@ class NodeChecks:
                     or node_request_superseded(self.store, task_id, node, last[-1]))
                 if current is None and not stale and (selector == 'node' or last[-1]['key'] == req['key']):
                     raise CheckError(f'{selector}: request {last[-1]["seq"]} is already in progress')
-                if current and current['key'] == req['key'] and current['outcome'] != 'error':
+                if current and current['key'] == req['key'] and (
+                        current['outcome'] != 'error' or current.get('evidence_diagnostic')):
                     active_parts, active_verdict, _ = _decision_state(self.store, task_id, node)
                     active = active_verdict if selector == 'node' else active_parts.get(parts[selector]['cc'])
                     if active and active['obs_id'] == current['obs_id'] and not any(
@@ -2431,6 +2450,16 @@ class NodeChecks:
                             raise ExecutionError(f'Node review exceeds {MAX_REVIEW_BYTES} bytes with complete evidence')
                         self.store.put_artifact(task_id, aid, data, 'application/json', None)
                         artifacts.append(aid)
+                    elif packet['cc'] == source_check_evidence.CC:
+                        packet = self._bound_source_checker(req, values, packet, packet.pop('traces'))
+                        prompt = _role_prompt(role, packet).encode()
+                        if len(prompt) > source_check_evidence.MAX_PROMPT_BYTES:
+                            raise source_check_evidence.CoverageError('source_prompt_budget',
+                                f'Complete Source Workbench prompt requires {len(prompt)} bytes; '
+                                f'limit is {source_check_evidence.MAX_PROMPT_BYTES}')
+                        self.store.put_artifact(task_id, aid, prompt, 'text/plain; charset=utf-8', None)
+                        artifacts.append(aid)
+                        values.update(packet_sha256=_sha(packet), prompt_sha256=_sha(prompt), prompt_artifact=aid)
                     else:
                         values['packet_sha256'] = _sha(packet)
                     inconclusive = None
@@ -2475,6 +2504,9 @@ class NodeChecks:
                     raise SupersededDecision(f'{name}: candidate changed during review')
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
+        except source_check_evidence.CoverageError as exc:
+            values.update(passed=False, outcome='error', error_kind='missing_input',
+                          evidence_diagnostic=exc.code, reason=str(exc))
         except Exception as exc:  # Classify error_kind so Scheduler only retries transient transport failures.
             values.update(passed=False, outcome='error', error_kind=_classify_error_kind(exc),
                           reason=f'{type(exc).__name__}: {exc}', agent_reply=None)
@@ -2493,7 +2525,42 @@ class NodeChecks:
                 pass
         else:
             values['decided_by'] = 'host'
+        if audit := values.get('source_checker_audit'):
+            artifacts.append(audit['artifact_id'])
         return self._record(task_id, node_id, values, artifacts)
+
+    def _bound_source_checker(self, req, values, packet, traces):
+        from functools import partial
+        from jiuwenswarm.ccv2.ccv2 import Host
+
+        policy = source_check_evidence
+        projection, problems = policy.project(packet, traces, partial(Host.archived_call, self.store.home / 'ccstore'))
+        # A model turn cannot follow the host's audit link. Save the complete projection inputs
+        # and incident list before deciding whether the supplied evidence fits inline.
+        audit = dict(format=policy.FORMAT, reservation=_trace_fields(req, ('task_id', 'node_id', 'key', 'request_seq',
+                         'binding', 'candidates')), reviewing_release=packet['reviewing_release'],
+                     traces=traces, projection=projection, problems=problems)
+        data = policy.encode(audit)
+        aid = f'node-check-source-audit-{_sha(data)}'
+        stored = self.store.put_artifact(req['task_id'], aid, data, 'application/json', None)
+        values['source_checker_audit'] = _trace_fields(stored, ('artifact_id', 'sha256', 'size'))
+        compact = dict(projection, audit=values['source_checker_audit'])
+        size = len(policy.encode(compact))
+        if size > policy.MAX_TRACE_BYTES:
+            raise policy.CoverageError('source_evidence_budget',
+                f'Complete Source Workbench trace evidence requires {size} bytes; limit is {policy.MAX_TRACE_BYTES}')
+        if problems:
+            raise policy.CoverageError('source_evidence_unresolved',
+                f'Source Workbench cannot authenticate the candidate evidence: {problems[0]} '
+                f'({len(problems)} coverage issues; see {aid})')
+        if any(subject.get('truncated') for subject in packet['outputs'].values()):
+            raise policy.CoverageError('source_candidate_truncated', 'The exact source candidate exceeds the diff budget')
+        records = [record for subject in packet['outputs'].values() for record in subject.get('records', [])]
+        records.extend(packet['artifact_sources'].values())
+        if any('artifact_id' in record and 'content' not in record for record in records):
+            raise policy.CoverageError('source_artifact_unavailable',
+                'A cited artifact cannot be supplied inline to the Source Workbench reviewer')
+        return dict(packet, traces=compact)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
         from jiuwenswarm.ccv2.ccv2 import Host
@@ -2585,7 +2652,8 @@ class NodeChecks:
                 return None
         artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
         traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
-                                 {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()))
+                                 {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()),
+                                 source_audit=cc_id == source_check_evidence.CC)
         kit_files = workspace / 'checker'
         kit_files.mkdir()
         for path in kit['materials'].values():
@@ -4066,7 +4134,8 @@ def runtime_evidence_source(task):
 def _actor_result(row):
     """Share decisions and repair findings without disclosing checker rules or private packets."""
     keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
-            'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts')
+            'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts',
+            'evidence_diagnostic')
     return {key: row[key] for key in keys if key in row}
 
 
