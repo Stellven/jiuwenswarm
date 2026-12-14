@@ -41,6 +41,7 @@ SHORT_FIELDS = {'verifier', 'stage', 'review'}
 OUTPUT_FIELDS = {'name', 'kind', 'required', 'verifier', 'stage', 'review', 'criteria', 'inputs', 'seal'}
 OUTPUT_KINDS = ('diff', 'source_bundle', 'image', 'lab_request', 'evidence', 'release')
 VERIFIER_GRANTS = ['workspace.read', 'process.exec']
+SOURCE_VERIFIER = 'factory.engine_inspector.verify_source'
 MAX_DIFF = int(os.environ.get('FACTORY_REVIEW_MAX_DIFF', 120_000))
 MAX_MATERIAL = 24_000
 MAX_REVIEW_BYTES = 1_048_576
@@ -2089,7 +2090,8 @@ class NodeChecks:
                              'graph run without target hardware or a full model. Deliver through the lab manager and '
                              'judge it at the staged release (runtime_stage reads the validated lab report).')
         binding = None
-        if not context.get('legacy') or 'ccs' in (context.get('check') or {}):  # the identities this node was dispatched against, frozen once
+        if (not context.get('legacy') or 'ccs' in (context.get('check') or {})
+                or entry.get('verifier') == SOURCE_VERIFIER):
             try:
                 binding = freeze_binding(host, task_id, node_id, ccs_roots=self.ccs_roots)
                 if entry.get('verifier'):
@@ -2232,6 +2234,15 @@ class NodeChecks:
             raise CheckError(f'{selector} needs candidates for {sorted(required)}; received {sorted(candidates)}')
         subjects = {name: dict(kind=outputs[name]['kind'], inputs=inputs) for name, inputs in candidates.items()}
         snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
+        if selector != 'node' or deterministic_only:
+            spec_for_tools = spec if selector == 'node' else dict(spec, ccs=[parts[selector]])
+            for entry in tool_entries(spec_for_tools):
+                if entry.get('verifier') == SOURCE_VERIFIER and entry['name'] in candidates:
+                    candidate = candidates[entry['name']]
+                    # Refuse incomplete submissions before reserving either a review or a child check.
+                    # The worker validates the citation again against its reserved candidate.
+                    self._source_inputs(task, node, entry, candidate.get('refs'),
+                                        candidate.get('verifier_inputs'), binding)
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes
         runtime = match_runtime_probes(self.store, task_id, node_id, binding['digest'],
@@ -2928,6 +2939,8 @@ class NodeChecks:
     # -- diff outputs --------------------------------------------------------------------
     def _start_diff(self, task, node, entry, checkout, diff_path, verifier_inputs, context):
         task_id, node_id = task['task_id'], node['node_id']
+        if entry.get('verifier') == SOURCE_VERIFIER:
+            raise CheckError('verify_source requires an evidence output citing inspector.inspect')
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are set by the host from the work being checked, not in verifier_inputs')
         checkout = Path(checkout).expanduser().resolve()
@@ -2996,6 +3009,25 @@ class NodeChecks:
                 raise CheckError(f'Output {entry["name"]}: verifier inputs {", ".join(unbound)} are not among the cited '
                                  'records; the subject a verifier checks must be the output the node cites')
         return keys
+
+    def _source_inputs(self, task, node, entry, refs, inputs, binding):
+        from .inspector import observed_source_commit
+
+        inputs = pin_inputs(entry, inputs) or {}
+        if 'expected_commit' not in entry.get('inputs', {}):
+            raise CheckError(f'Output {entry["name"]}: the source verifier needs expected_commit pinned by the contract')
+        try:
+            ids = self._evidence(task, node, refs)['evidence_ids']
+            records = [self.store.read(task['task_id'], ref) for ref in ids]
+        except (ValueError, NotFound) as exc:
+            raise CheckError(f'Output {entry["name"]}: cite valid inspector.inspect evidence: {exc}') from exc
+        try:
+            commit = observed_source_commit(self.store.home, task, node['node_id'], binding, records)
+        except ValueError as exc:
+            raise CheckError(f'Output {entry["name"]}: {exc}') from exc
+        if 'commit' in inputs and inputs['commit'] != commit:
+            raise CheckError(f'Output {entry["name"]}: supplied commit disagrees with the cited inspector observation')
+        return dict(inputs, commit=commit), records
 
     def _reviewer_identity(self, entry):
         """Who reviews this output: None without a review. A blocking review needs a configured reviewer; an
@@ -3077,23 +3109,28 @@ class NodeChecks:
         reviewer reads an allowlisted view of the records and the verifier's checks."""
         if set(verifier_inputs or {}) & {'checkout', 'diff_path'}:
             raise CheckError('checkout and diff_path are not verifier inputs of an evidence output')
-        try:
-            self._evidence(task, node, refs)
-        except (CheckError, ValueError) as exc:
-            values = dict(format=FORMAT, node_id=node['node_id'], output=entry['name'], kind='evidence', entry=entry,
-                          key=_sha(dict(node=node['node_id'], entry=entry, refs=refs)), state='finished', passed=False,
-                          outcome='fail', refs=refs, reason=str(exc), seconds={}, started=time.time(),
-                          generation=context['generation'], binding=context['binding'])
-            values['request_seq'] = self._request(task['task_id'], node['node_id'], entry['name'], values)
-            return self._result(self._close(task['task_id'], node['node_id'], values, []))
-        reviewer = self._reviewer_identity(entry)
+        if entry.get('verifier') == SOURCE_VERIFIER:
+            from .final_binding import binding_record
+            binding = binding_record(self.store, task['task_id'], node['node_id'], context['binding'])
+            verifier_inputs, records = self._source_inputs(task, node, entry, refs, verifier_inputs, binding)
+        else:
+            try:
+                self._evidence(task, node, refs)
+            except (CheckError, ValueError) as exc:
+                values = dict(format=FORMAT, node_id=node['node_id'], output=entry['name'], kind='evidence', entry=entry,
+                              key=_sha(dict(node=node['node_id'], entry=entry, refs=refs)), state='finished', passed=False,
+                              outcome='fail', refs=refs, reason=str(exc), seconds={}, started=time.time(),
+                              generation=context['generation'], binding=context['binding'])
+                values['request_seq'] = self._request(task['task_id'], node['node_id'], entry['name'], values)
+                return self._result(self._close(task['task_id'], node['node_id'], values, []))
+            records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
         verifier = self._prepare_verifier(entry, context['releases'])
-        records = [self.store.read(task['task_id'], ref) for ref in refs['evidence_ids']]
         if node.get('kind') == 'measure' and entry['name'] == f"{node.get('node_contract')}_out":
             from .muse_q2_pack import require_measurement
             require_measurement(getattr(self.store, '_store', self.store), task, node, records,
                                 (verifier_inputs or {}).get('evidence'))
         subjects = self._admit_subject_inputs(entry, verifier, verifier_inputs, context['worker_keys'], records)
+        reviewer = self._reviewer_identity(entry)
         subject = json.dumps([review_record(r) for r in records], indent=1, sort_keys=True, default=str).encode()
         provenance = (task.get('constraints') or {}).get('runtime_check_revision')
         if provenance and (node['node_id'] != provenance['measurement']['node_id']
@@ -3425,9 +3462,12 @@ class NodeChecks:
             if binding is None:
                 raise ExecutionError(f'No recorded dispatch binding {request["binding"]} for node {node_id}')
             final = require_final(self.store, task_id, node_id, purpose='verifier execution')
-            if self._node(task_id, node_id).get('check') != final['check']:
+            node = self._node(task_id, node_id)
+            if node.get('check') != final['check']:
                 raise ExecutionError('The graph check differs from the admitted final contract')
-            matches = [e for e in tool_entries(final['check']) if e['name'] == request['output']
+            spec = final['check'] or effective_spec(self.store.get_task(task_id), node)
+            entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
+            matches = [e for e in entries if e['name'] == request['output']
                        and e.get('verifier') == request['entry']['verifier']]
             if len(matches) != 1:
                 raise ExecutionError('The prepared verifier is not a unique entry in the admitted final')

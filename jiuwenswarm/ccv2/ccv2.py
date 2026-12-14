@@ -569,7 +569,7 @@ class Host:
         return manifest['declaration'], root / 'bundle'
 
     @classmethod
-    def archived_call(cls, store, call_id):
+    def archived_call(cls, store, call_id, *, include_resources=False):
         """Verify the retained request, selected release and exact output without opening a writer."""
         store = Path(store).resolve(strict=True)
         if not isinstance(call_id, str) or str(uuid.UUID(call_id)) != call_id:
@@ -602,9 +602,12 @@ class Host:
                 digest = value['sha256']
                 if not re.fullmatch('[0-9a-f]{64}', digest) or file_sha(store / 'artifacts' / digest) != digest:
                     raise ValueError('Retained capsule output differs from the receipt')
-        return dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
+        call = dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
                     release=receipt['release'], capability=receipt['capability'], request_sha256=request_sha,
                     receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'])
+        if include_resources:
+            call['resources'] = request['resources']
+        return call
 
     def bound_executables(self, release, selected):
         declaration, bundle = self.release(release)

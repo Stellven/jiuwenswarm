@@ -38,6 +38,10 @@ node ID, a step claim, and candidates keyed by the capsule's contracted outputs.
 Use a checkout for a diff and refs for recorded evidence. Apply capsule repair
 findings to the candidate and repeat the affected capsule checks.
 
+If an evidence output is checked by factory.engine_inspector.verify_source, cite
+the observation ID returned by factory.engine_inspector.inspect for the assigned
+checkout in refs.evidence_ids. The host supplies commit from that observation.
+
 After all capsule sign-offs pass for the current candidate, submit all contracted
 output candidates together for selector node. The node verifier reports its
 verdict to the scheduler. A failed verdict ends this attempt. With a passing

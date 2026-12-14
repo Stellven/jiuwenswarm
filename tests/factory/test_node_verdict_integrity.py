@@ -22,6 +22,7 @@ from test_node_check_binding import ccs, checkout, new_task, update, node_of
 from test_node_contracts import tiny_nodes
 from test_node_kit_fixtures import RoleReviewer, check_diff, judge_candidate
 from test_muse_node_verifiers import call, CCS
+from test_source_check_admission import inspect_source
 
 
 def test_export_after_integration(pair, store):
@@ -222,19 +223,20 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
     monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: CCS)
     proposal = scheduler.finalize(store, task, 'integrate', final, 'verify source')
     assert proposal['admitted'], proposal
-    obs = store.append_observation(task, dict(kind='source', values=dict(commit=commit)))
+    obs_id = inspect_source(store, task, 'integrate', ws / 'src', monkeypatch)
     reviewer = 'import json; print(json.dumps(dict(verdict="pass", rules=[dict(rule="source", status="pass", evidence="checkout")], findings=[])))'
     monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join([sys.executable, '-c', reviewer]))
     checks = node_check.NodeChecks(store, ccs_roots=[CCS, ccs])
     monkeypatch.setenv('FACTORY_HOME', str(store.home))
     monkeypatch.setenv('FACTORY_TASK_ID', task)
+    monkeypatch.setenv('FACTORY_DOCKER', '/bin/false')
     with monkeypatch.context() as patch:
         patch.setenv('FACTORY_DOCKER', shlex.join([sys.executable, '-c', 'import time; time.sleep(10)']))
         e = checks.start(
             task,
             'integrate',
             output='cc:factory.engine_inspector', step_claim='verified checkout',
-            candidates={'change':{'refs':{'evidence_ids':[obs['obs_id']]}, 'verifier_inputs':{'commit':commit}}},
+            candidates={'change': {'refs': {'evidence_ids': [obs_id]}}},
             background=False,
         )
         assert e['outcome'] == 'error'
@@ -374,7 +376,7 @@ def test_live_source_pin(store, checkout, monkeypatch, subject):
         shutil.copytree(checkout, root)
         commit = git(root, 'rev-parse', 'HEAD')
         entry = dict(verifier='factory.engine_inspector.verify_source', inputs=dict(expected_commit=commit))
-        inputs = dict(commit=commit)
+        inputs = {}
         changed = root / 'a.c'
     else:
         index = muse_pack_fixture.make_checkpoint(store.home / 'checkpoint')
@@ -386,9 +388,13 @@ def test_live_source_pin(store, checkout, monkeypatch, subject):
     taskgraph.plan_patch(
         store, 'live', dict(add=[dict(node_id='pin', kind='inspect', title='pin', check=dict(outputs=[entry]))]), 0, 1
     )
-    obs = store.append_observation('live', dict(values=inputs))
+    if subject == 'checkout':
+        obs_id = inspect_source(store, 'live', 'pin', root, monkeypatch)
+        monkeypatch.setenv('FACTORY_DOCKER', '/bin/false')
+    else:
+        obs_id = store.append_observation('live', dict(values=inputs))['obs_id']
     checks = node_check.NodeChecks(store)
-    args = dict(refs=dict(evidence_ids=[obs['obs_id']]), verifier_inputs=inputs, background=False)
+    args = dict(refs=dict(evidence_ids=[obs_id]), verifier_inputs=inputs, background=False)
     passed = checks.start('live', 'pin', **args)
     assert passed['passed'], passed
     contents = changed.read_bytes()
@@ -405,7 +411,6 @@ def test_live_source_pin(store, checkout, monkeypatch, subject):
 
 def test_foreign_checkout(store, checkout, monkeypatch):
     store.create_task(dict(task_id='missing', objective='inspect', source=dict(subpath='absent')))
-    store.create_task(dict(task_id='other', objective='inspect', source=dict(subpath='other-tree')))
     root = store.home / 'agent-workspace/other-tree'
     shutil.copytree(checkout, root)
     commit = git(root, 'rev-parse', 'HEAD')
@@ -424,18 +429,9 @@ def test_foreign_checkout(store, checkout, monkeypatch):
         0,
         1,
     )
-    obs = store.append_observation('missing', dict(values=dict(commit=commit)))
-    monkeypatch.setenv('FACTORY_HOME', str(store.home))
-    monkeypatch.setenv('FACTORY_TASK_ID', 'other')
-    result = node_check.NodeChecks(store).start(
-        'missing',
-        'pin',
-        refs=dict(evidence_ids=[obs['obs_id']]),
-        verifier_inputs=dict(commit=commit),
-        background=False,
-    )
-    assert result['outcome'] == 'fail', result
-    assert result['verifier']['checks'][0]['detail'] == 'source must remain in workspace'
+    obs_id = inspect_source(store, 'missing', 'pin', root, monkeypatch)
+    with pytest.raises(node_check.CheckError, match='cite.*inspector.inspect'):
+        node_check.NodeChecks(store).start('missing', 'pin', refs=dict(evidence_ids=[obs_id]), background=False)
 
 
 def test_stageless_error_receipt_cannot_close_node(store, tmp_path, ccs, checkout):

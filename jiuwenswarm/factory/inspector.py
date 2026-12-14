@@ -9,6 +9,7 @@ import platform
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -18,6 +19,66 @@ from .store import FactoryError, ScopeDenied
 from .config import PROBE, DOCKER_PREFIX, INSPECT_TIMEOUT
 FLAG = re.compile(r'(?<![\w-])(--?[A-Za-z][A-Za-z0-9_-]*)(?![\w-])')
 from .effective_config import ENV_KEYS, parse_effective
+
+
+def _source_path(root, subpath):
+    root = Path(root).resolve()
+    if not isinstance(subpath, str) or Path(subpath).is_absolute():
+        raise ValueError('subpath must be relative')
+    relative = Path(subpath)
+    parts = relative.parts
+    # A repeated basename is redundant only if it names no entry, including a dangling symlink.
+    # Keep parent components on the original path so normalization cannot change their meaning.
+    if parts[:1] == (root.name,) and '..' not in parts and not os.path.lexists(root / root.name):
+        relative = Path(*parts[1:])
+    source = (root / relative).resolve()
+    if not source.is_relative_to(root) or not source.is_dir():
+        raise ValueError('source must remain in workspace')
+    return source
+
+
+def observed_source_commit(home, task, node_id, binding, records):
+    """Read the source commit from cited, dispatch-bound inspector calls for the task checkout."""
+    from jiuwenswarm.ccv2.ccv2 import Host
+
+    missing = 'cite a successful inspector.inspect observation for the owned checkout from the current dispatch'
+    if not binding:
+        raise ValueError(missing)
+    try:
+        checkout = _source_path(home / 'agent-workspace', task['source']['subpath'])
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise ValueError(missing) from exc
+    commits = set()
+    for record in records:
+        scope = record.get('host_run') or {}
+        if (record.get('kind') != 'inspector.inspect' or record.get('error')
+                or record.get('task_id') != task['task_id'] or scope.get('node_id') != node_id
+                or scope.get('dispatch_digest') != binding['digest']):
+            continue
+        try:
+            call = Host.archived_call(home / 'ccstore', scope['call_id'], include_resources=True)
+            if (call['producer'] != 'factory.engine_inspector' or call['capability'] != 'inspect'
+                    or call['release'] != binding['releases']['factory.engine_inspector']['release']):
+                continue
+            inputs, outputs = call['inputs'], call['outputs']
+            evidence = outputs['evidence']
+            resource = call['resources'][inputs['source']]
+            if (evidence['observation_id'] != record['obs_id']
+                    or evidence['artifact_id'] not in record['source_artifacts']
+                    or outputs['source'] != record['values']['source']
+                    or resource['kind'] != 'workspace'
+                    or _source_path(resource['path'], inputs.get('subpath', '.')) != checkout):
+                continue
+            commit = outputs['source']['commit']
+            if isinstance(commit, str) and re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', commit):
+                commits.add(commit)
+        except (KeyError, OSError, sqlite3.Error, TypeError, ValueError):
+            continue  # This citation cannot establish the observed commit.
+    if not commits:
+        raise ValueError(missing)
+    if len(commits) != 1:
+        raise ValueError('cited inspector.inspect observations disagree on the checkout commit')
+    return commits.pop()
 
 
 class InspectionError(FactoryError):
@@ -100,19 +161,7 @@ class Inspector:
         resource = packet.get('resources', {}).get(handle) if isinstance(handle, str) else None
         if not resource or resource.get('kind') != 'workspace':
             raise ValueError('source must be a workspace handle')
-        root = Path(resource['path']).resolve()
-        subpath = inputs.get('subpath', '.')
-        if not isinstance(subpath, str) or Path(subpath).is_absolute():
-            raise ValueError('subpath must be relative')
-        relative = Path(subpath)
-        parts = relative.parts
-        # A repeated basename is redundant only if it names no entry, including a dangling symlink.
-        # Keep parent components on the original path so normalization cannot change their meaning.
-        if parts[:1] == (root.name,) and '..' not in parts and not os.path.lexists(root / root.name):
-            relative = Path(*parts[1:])
-        source = (root / relative).resolve()
-        if not source.is_relative_to(root) or not source.is_dir():
-            raise ValueError('source must remain in workspace')
+        source = _source_path(resource['path'], inputs.get('subpath', '.'))
         def git(*args):
             result = self.run(['git', '-C', str(source), *args])
             if result.returncode:
