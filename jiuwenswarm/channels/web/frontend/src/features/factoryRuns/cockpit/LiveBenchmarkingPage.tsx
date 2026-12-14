@@ -16,6 +16,7 @@ import {
   dualLogYThroughput,
   formatRooflineSubstitution,
   activeContinuousCampaign,
+  continuousCampaignStatus,
   type ResolvedHardwareContext,
   type CockpitArtifactKind,
   type DualRooflinePoint,
@@ -168,7 +169,7 @@ export function LiveBenchmarkingPage({
   const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
   const campaign = activeContinuousCampaign(snapshot);
   const continuousRunLabel = campaign
-    ? `Running iter ${campaign.current_iteration}/${campaign.iterations_k}`
+    ? `${continuousCampaignStatus(campaign, false)} iter ${campaign.current_iteration}/${campaign.iterations_k}`
     : 'Start Continuous Run →';
   const kernelProfile = snapshot?.kernel_profile;
   const activeKernelProfile = kernelProfile &&

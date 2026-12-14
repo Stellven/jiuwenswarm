@@ -858,3 +858,119 @@ def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, mon
         assert client.get('/api/factory/cockpit/continuous-runs').json()['active_campaign_id'] == campaign_id
         receipt.write_text(json.dumps(dict(status, status='completed')))
         assert client.get('/api/factory/cockpit/snapshot').json()['continuous_runs']['active_campaign_id'] is None
+
+
+def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.store import Store
+
+    for key in ('FACTORY_SCHEDULER_ROOT', 'FACTORY_INTENT_ROOT', 'FACTORY_PLANNER_ROOT'):
+        monkeypatch.setenv(key, str(tmp_path / key.lower()))
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    campaign_id = 'crun-765432abcdef'
+    wave = tmp_path / f'gui-wave-{campaign_id}-iter1'
+    campaigns = tmp_path / '.campaigns'
+    campaigns.mkdir()
+    receipt = campaigns / f'{campaign_id}.json'
+    campaign = {
+        'schema': 'factory.continuous-run/1', 'campaign_id': campaign_id, 'current_iteration': 1,
+        'iterations_k': 2, 'status': 'running', 'error': None, 'created_at': 100, 'updated_at': 101,
+        'target_profile': 'bluezone-sm89', 'iterations': [],
+    }
+    receipt.write_text(json.dumps(campaign))
+    store = Store(wave / 'factory-1')
+    task_id = 'fixture-task'
+    store.create_task({'task_id': task_id, 'objective': 'Synthetic checker checkpoint', 'created': 102})
+
+    def observe(kind, created, values, *, obs_id=None):
+        row = dict(kind=kind, created=created, values=values)
+        if obs_id:
+            row['obs_id'] = obs_id
+        return store.append_observation(task_id, row)
+
+    observe('taskgraph_patch', 103, {
+        'rev': 1, 'parent_rev': 0, 'decision_rev': 0,
+        'patch': {'add': [{'node_id': 'inspect', 'kind': 'inspect', 'title': 'Inspect'}]},
+    })
+    observe('engine_map', 104, {'node_id': 'inspect'}, obs_id='candidate')
+    selector = 'cc:fixture.inspector'
+    blocker = {
+        'node_id': 'inspect', 'graph_rev': 1, 'decision_rev': 0, 'selector': selector,
+        'candidate_evidence_id': 'candidate',
+        'diagnostic': 'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL',
+    }
+    observe('node_check_blocker', 105, blocker)
+    observe('inspector.inspect', 106, {'node_id': 'inspect'})
+
+    try:
+        with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='',
+                                          rsi_ops_dir=tmp_path / 'rsi')) as client:
+            def projection():
+                listed = client.get('/api/factory/cockpit/continuous-runs')
+                snapshot = client.get('/api/factory/cockpit/snapshot')
+                assert listed.status_code == snapshot.status_code == 200
+                assert listed.json() == snapshot.json()['continuous_runs']
+                return listed.json()
+
+            projected = projection()
+            current = projected['campaigns'][0]
+            assert projected['active_campaign_id'] == campaign_id
+            assert (current['status'], current['error'], current['updated_at']) == ('running', None, 101)
+            assert current['blocker'] == {
+                'kind': 'node_check_blocker', 'node_id': 'inspect', 'observed_at': 105,
+                'reason': 'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL',
+            }
+            assert current['last_progress'] == {'label': 'Candidate recorded', 'at': 104}
+
+            observe('node_check_request', 107, {'node_id': 'inspect', 'output': 'cc:fixture.other'})
+            assert projection()['campaigns'][0]['blocker'] == current['blocker']
+            observe('node_check_request', 108, {'node_id': 'inspect', 'output': selector})
+            assert 'blocker' not in projection()['campaigns'][0]
+
+            observe('node_check_blocker', 109, dict(blocker, diagnostic='Internal fixture detail with a secret value'))
+            current = projection()['campaigns'][0]
+            assert current['blocker']['reason'] == 'Node check could not start'
+            assert 'Internal fixture' not in json.dumps(current)
+
+            for status in ('stopping_after_current', 'paused', 'stopped_gracefully', 'completed', 'failed'):
+                receipt.write_text(json.dumps(dict(campaign, status=status)))
+                current = projection()['campaigns'][0]
+                assert current['status'] == status
+                assert 'blocker' not in current
+                assert current['last_progress']['at'] == 108
+
+            receipt.write_text(json.dumps(campaign))
+            observe('engine_map', 110, {'node_id': 'inspect'}, obs_id='new-candidate')
+            current = projection()['campaigns'][0]
+            assert 'blocker' not in current
+            assert current['last_progress']['at'] == 110
+            observe('node_check_blocker', 111, dict(blocker, candidate_evidence_id='new-candidate'))
+            assert projection()['campaigns'][0]['blocker']['observed_at'] == 111
+            observe('engine_map', 112, {'node_id': 'inspect'}, obs_id='later-candidate')
+            current = projection()['campaigns'][0]
+            assert current['blocker']['observed_at'] == 111
+            assert current['last_progress']['at'] == 112
+            observe('taskgraph_patch', 113, {
+                'rev': 2, 'parent_rev': 1, 'decision_rev': 0, 'origin': 'operator',
+                'patch': {'hold': [{'node_id': 'inspect', 'reason': 'Fixture hold'}]},
+            })
+            current = projection()['campaigns'][0]
+            assert current['operator_paused'] is True
+            assert 'blocker' not in current
+            assert current['last_progress']['at'] == 112
+            observe('taskgraph_patch', 114, {
+                'rev': 3, 'parent_rev': 2, 'decision_rev': 0, 'origin': 'operator',
+                'patch': {'release': [{'node_id': 'inspect', 'reason': 'Fixture release'}]},
+            })
+            current = projection()['campaigns'][0]
+            assert 'operator_paused' not in current
+            assert 'blocker' not in current
+
+            observe('node_check_blocker', 115, dict(blocker, graph_rev=3, candidate_evidence_id='later-candidate'))
+            assert projection()['campaigns'][0]['blocker']['observed_at'] == 115
+            Store(wave / 'factory-2').close()
+            assert 'blocker' not in projection()['campaigns'][0]
+
+            receipt.write_text(json.dumps(dict(campaign, current_iteration=2)))
+            assert 'blocker' not in projection()['campaigns'][0]
+    finally:
+        store.close()

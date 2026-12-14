@@ -3,6 +3,7 @@ import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cock
 import {
   E2E_STEPS,
   activeContinuousCampaign,
+  continuousCampaignStatus,
   shortSha,
   type CockpitLoopTab,
 } from './cockpitModel';
@@ -362,8 +363,7 @@ export function ThreeLoopFlywheelCanvas({
                   {campaign.campaign_id}
                 </text>
                 <text x="26" y="146" fill="#e2e8f0" fontSize="10" fontWeight="700">
-                  Iter {campaign.current_iteration}/{campaign.iterations_k} · {campaign.phase ??
-                    (campaign.status === 'stopping_after_current' ? 'Stopping after current' : 'Running')}
+                  Iter {campaign.current_iteration}/{campaign.iterations_k} · {continuousCampaignStatus(campaign)}
                 </text>
               </a>
             ) : (

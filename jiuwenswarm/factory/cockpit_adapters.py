@@ -884,6 +884,113 @@ class FactoryLoopAdapter:
                 return f'{stage.title()} · {phase.replace("_", " ").title()}' if isinstance(phase, str) else stage.title()
         return None
 
+    @staticmethod
+    def _campaign_wave_progress(root: Path, campaign: dict[str, Any]) -> dict[str, Any]:
+        """Project committed evidence from the current GUI wave's latest scheduler batch."""
+        from . import taskgraph
+
+        wave_id = f"gui-wave-{campaign['campaign_id']}-iter{campaign['current_iteration']}"
+        wave = root / wave_id
+        if wave.is_symlink() or campaign.get('wave_id') not in (None, wave_id):
+            return {}
+        batches = [(int(folder.name[8:]), folder) for folder in wave.glob('factory-*')
+                   if re.fullmatch(r'factory-[1-9][0-9]*', folder.name)]
+        if not batches:
+            return {}
+        batch = max(batches)[1]
+        db = batch / 'factory.sqlite'
+        if batch.is_symlink() or db.is_symlink() or not db.is_file():
+            return {}
+        try:
+            con = sqlite3.connect(db.absolute().as_uri() + '?mode=ro', uri=True, timeout=0.1)
+            try:
+                con.execute('BEGIN')  # Keep graph, candidates and checker receipts on one snapshot.
+                tasks = con.execute('SELECT task_id, current_decision_rev, component_cc FROM tasks LIMIT 2').fetchall()
+                if len(tasks) != 1:
+                    return {}
+                task_id, decision_rev, component_cc = tasks[0]
+                rows = con.execute(
+                    """SELECT rowid, kind, created, "values" FROM observations
+                       WHERE task_id=? AND kind IN ('taskgraph_patch', 'node_dispatch_binding',
+                           'node_check_blocker', 'node_check_request', 'node_check')
+                       ORDER BY rowid""", (task_id,),
+                )
+                graph_history, blockers, checks, progress = [], [], {}, []
+                for order, kind, at, raw in rows:
+                    values = json.loads(raw)
+                    if kind == taskgraph.KIND:
+                        graph_history.append(values)
+                        if values.get('origin') != 'operator':
+                            progress.append((at, 'Scheduler plan updated'))
+                    elif kind == 'node_dispatch_binding':
+                        progress.append((at, 'Node dispatched'))
+                    elif kind == 'node_check_blocker':
+                        blockers.append((order, at, values))
+                    elif kind == 'node_check_request' or (
+                        values.get('state') == 'finished' and values.get('outcome') not in ('superseded', None)
+                    ):
+                        checks[values.get('node_id'), values.get('output')] = order
+                        progress.append((at, 'Check requested' if kind == 'node_check_request' else 'Check finished'))
+                graph = taskgraph.replay(task_id, graph_history, component_cc=component_cc)
+                nodes = {node['node_id']: node for node in graph['nodes']}
+                result: dict[str, Any] = {}
+                running = campaign['status'] == 'running' and not campaign.get('stop_after_current')
+                if running and not graph['ready_frontier'] and not any(
+                    node['state'] == 'running' and not node.get('hold') for node in nodes.values()
+                ) and any(
+                    node.get('hold') and node['state'] in {'proposed', 'ready', 'running', 'blocked'}
+                    and all(nodes[dep]['state'] == 'done' for dep in node['depends_on'])
+                    for node in nodes.values()
+                ):
+                    result['operator_paused'] = True
+                seen_blockers = set()
+                for order, at, values in reversed(blockers):
+                    node_id = values.get('node_id')
+                    selector = values.get('selector')
+                    node = nodes.get(node_id)
+                    if not node or not isinstance(selector, str) or not selector:
+                        continue
+                    candidate_id = values.get('candidate_evidence_id')
+                    candidate = con.execute(
+                        """SELECT rowid, kind, created FROM observations WHERE task_id=? AND obs_id=?
+                           AND rowid < ? AND json_extract("values", '$.node_id')=?""",
+                        (task_id, candidate_id, order, node_id),
+                    ).fetchone()
+                    if not candidate:
+                        continue
+                    latest_candidate = con.execute(
+                        """SELECT rowid, created FROM observations WHERE task_id=? AND kind=? AND rowid >= ?
+                           AND json_extract("values", '$.node_id')=? ORDER BY rowid DESC LIMIT 1""",
+                        (task_id, candidate[1], candidate[0], node_id),
+                    ).fetchone()
+                    progress.append((latest_candidate[1], 'Candidate recorded'))
+                    scope = (node_id, selector)
+                    if (not running or result.get('operator_paused') or 'blocker' in result or node.get('hold')
+                            or scope in seen_blockers
+                            or node['state'] in {'done', 'failed', 'cancelled', 'superseded'}
+                            or values.get('graph_rev') != graph['rev'] or values.get('decision_rev') != decision_rev
+                            or checks.get(scope, 0) > order):
+                        continue
+                    seen_blockers.add(scope)
+                    # Diagnostic prose can contain endpoints or credentials. Publish recognized messages only.
+                    missing_model = 'FACTORY_REVIEW_OPENAI_BASE_URL needs FACTORY_REVIEW_MODEL'
+                    diagnostic = values.get('diagnostic')
+                    config_blocked = isinstance(diagnostic, str) and missing_model in diagnostic
+                    # The wave worker inherits its reviewer configuration once per attempt.
+                    if latest_candidate[0] > candidate[0] and not config_blocked:
+                        continue
+                    reason = missing_model if config_blocked else 'Node check could not start'
+                    result['blocker'] = {'kind': 'node_check_blocker', 'node_id': node_id,
+                                         'observed_at': at, 'reason': reason}
+                if progress:
+                    at, label = max(progress, key=lambda milestone: milestone[0])
+                    result['last_progress'] = {'at': at, 'label': label}
+                return result
+            finally:
+                con.close()
+        except (sqlite3.Error, ValueError, KeyError, TypeError):
+            return {}
+
     def _retained_campaigns(self) -> list[dict[str, Any]]:
         campaigns: dict[str, dict[str, Any]] = {}
         for root in self._extra_store_roots():
@@ -909,6 +1016,7 @@ class FactoryLoopAdapter:
                     phase = self._retained_campaign_phase(path.parent.parent, campaign) if active else None
                     campaigns[path.stem] = dict(campaign, phase=phase, observed=True,
                                                 iterations=engineering_report._records(campaign.get('iterations')))
+                    campaigns[path.stem].update(self._campaign_wave_progress(path.parent.parent, campaign))
         return sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)[:16]
 
     @staticmethod
@@ -3357,6 +3465,10 @@ class ContinuousRunController:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
             managed_ids = set(self._campaigns)
+        if self._factory is not None and self._wave_executor is not None:
+            for campaign in campaigns:
+                if campaign.get('execution_mode') == 'live':
+                    campaign.update(self._factory._campaign_wave_progress(self._wave_executor.root, campaign))
         retained = [row for row in retained if row['campaign_id'] not in managed_ids]
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained

@@ -413,6 +413,28 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         expect(page.get_by_role("button", name="Q4_K_M", exact=True)).to_have_count(0)
 
         page.get_by_role("button", name="All Strata", exact=True).click()
+        active.update(
+            blocker={"kind": "node_check_blocker", "node_id": "inspect", "reason": "Review model is required",
+                     "observed_at": 11},
+            last_progress={"label": "Candidate recorded", "at": 10},
+        )
+        page.reload()
+        expect(page.get_by_role("button", name="Blocked iter 3/5", exact=True)).to_have_count(2)
+        page.get_by_role("button", name="Overview", exact=True).click()
+        expect(tile).to_contain_text("Blocked")
+        tile.click()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_have_text("Iteration 3 / 5 · Blocked")
+        expect(page.get_by_test_id("factory-runs-campaign-blocker")).to_contain_text("Review model is required")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress")).to_contain_text("Candidate recorded")
+        expect(page.get_by_test_id("factory-runs-campaign-last-progress").locator("time")).to_have_attribute(
+            "datetime", "1970-01-01T00:00:10.000Z"
+        )
+        del active["blocker"]
+        active["operator_paused"] = True
+        page.reload()
+        expect(page.get_by_test_id("factory-runs-campaign-status")).to_contain_text("Paused by operator")
+        expect(page.get_by_test_id("factory-runs-campaign-blocker")).to_have_count(0)
+        page.get_by_role("button", name=re.compile(r"^Live Benchmarking")).click()
         candidate["vram_peak_mib"] = 16377
         upstream["continuous_runs"]["active_campaign_id"] = None
         page.reload()
