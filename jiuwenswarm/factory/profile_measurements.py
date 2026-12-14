@@ -121,6 +121,10 @@ def _legacy_projection(profile):
     window = provenance.get('decode_window_us')
     if window is not None and (type(window) not in (int, float) or not 0 < window < math.inf):
         raise ValueError('Invalid measured decode window')
+    if 'capture_decode_tokens' in provenance:
+        tokens = provenance['capture_decode_tokens']
+        if type(tokens) is not int or not 1 <= tokens <= kp.MAX_DECODE_STEPS:
+            raise ValueError('Invalid measured decode token count')
     previous, seen = math.inf, set()
     for row in rows:
         if (not isinstance(row, dict)
@@ -179,6 +183,10 @@ def profile_artifact(store, task_id, artifact_id, *, target=None, native=None):
             if 'context' in doc:
                 return None
             profile = load_profile(doc)
+            # Ranking can use older profiles without capture metadata. Lab measurement custody cannot.
+            if not profile or not all(profile['provenance'].get(key) for key in (
+                    'capture_decode_tokens', 'decode_window_us')):
+                return None
         if profile and (target is None or profile['provenance'].get('target_profile') == target):
             return dict(profile=profile, artifact_id=artifact_id, sha256=entry['sha256'])
     except (FactoryError, OSError, ValueError, KeyError, TypeError, RecursionError):

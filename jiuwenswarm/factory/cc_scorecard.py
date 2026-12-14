@@ -123,14 +123,15 @@ def _score(cc, release, rows, min_trials, repair_failures):
                 last_win_wave=last, state=state), nomination
 
 
-def compute_scorecard(receipts, *, releases, target_profile, min_trials=6, repair_failures=3):
+def compute_scorecard(receipts, *, releases=None, target_profile, min_trials=6, repair_failures=3):
     """Project comparable receipts onto the release pins available for future selection."""
     if (not isinstance(target_profile, str) or not target_profile
             or type(min_trials) is not int or min_trials < 1
             or type(repair_failures) is not int or repair_failures < 2):
         raise ValueError('Invalid CC lifecycle policy')
-    if (any(not ID.fullmatch(cc) or not SHA256.fullmatch(release) for cc, release in releases.items())
-            or len(set(releases.values())) != len(releases)):
+    if releases is not None and (any(not ID.fullmatch(cc) or not SHA256.fullmatch(release)
+                                    for cc, release in releases.items())
+                                 or len(set(releases.values())) != len(releases)):
         raise ValueError('Invalid CC release inventory')
     dispatches = {}
     wave_ids = {}
@@ -148,7 +149,10 @@ def compute_scorecard(receipts, *, releases, target_profile, min_trials=6, repai
     for row in sorted(dispatches.values(), key=lambda value: (value['wave_number'], value['wave_id'], value['dispatch_id'])):
         grouped[row['cc_id'], row['release']].append(row)
     capsules, nominations = {}, []
-    for cc, release in sorted(releases.items()):
+    exact_pins = grouped if releases is None else releases.items()
+    for cc, release in sorted(exact_pins):
+        if release in capsules:
+            raise ValueError('CC lifecycle release has conflicting capsule identities')
         capsules[release], nomination = _score(cc, release, grouped[cc, release], min_trials, repair_failures)
         if nomination:
             nominations.append(nomination)
@@ -189,21 +193,30 @@ def record_wave_receipts(store, task_id, receipts):
                     raise ValueError('Conflicting CC wave dispatch receipts')
 
 
-def registered_coverage(store, target_profile, *, profile):
+def registered_coverage(store, target_profile, *, profile, task_id=None):
     """Only active scorecard winners with a verified sealed declaration cover a gap."""
     from .profile_bindings import matching_share, operator_shares
+    from .final_binding import release_digest
+    from .node_check import capsule_folder
+    from .profile_gaps import task_releases
+    from .scheduler import capsule_roots
 
     rows = certified_receipts(store, target_profile)
     if not rows:
         return []
-    ordered = sorted(rows, key=lambda row: (row['wave_number'], row['wave_id'], row['dispatch_id']))
-    releases = {row['cc_id']: row['release'] for row in ordered}
-    report = compute_scorecard(rows, releases=releases, target_profile=target_profile)
+    report = compute_scorecard(rows, target_profile=target_profile)
     host = Host(store.home / 'ccstore')
     coverage = []
     shares = operator_shares(profile)
-    for release, score in sorted(report['capsules'].items()):
-        if score['state'] != 'promote':
+    active = task_releases(store, task_id) if task_id else {}
+    roots = capsule_roots({})
+    promoted = {score['cc_id'] for score in report['capsules'].values() if score['state'] == 'promote'}
+    for cc in sorted(promoted):
+        try:
+            release = active[cc]['release'] if cc in active else release_digest(capsule_folder(cc, roots))
+        except ValueError:
+            continue
+        if report['capsules'].get(release, {}).get('state') != 'promote':
             continue
         declaration, _ = host.release(release)
         binding = declaration.get('profile_bindings')

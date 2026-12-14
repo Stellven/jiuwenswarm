@@ -3273,8 +3273,6 @@ class ContinuousRunController:
                 parent_token = camp['initial_parent_winner'] if idx == 1 else ('latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 resolved_parent = camp['initial_parent_winner'] if idx == 1 else (latest_winner or 'latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 it['status'] = 'running'
-                it.pop('lifecycle_blockers', None)
-                it.pop('plan_id', None)
                 it['parent_winner'] = parent_token
                 it['resolved_parent_winner'] = resolved_parent
                 it['started_at'] = time.time()
@@ -3330,6 +3328,8 @@ class ContinuousRunController:
                     camp['updated_at'] = time.time()
                     camp['updated_at_iso'] = iso_utc(camp['updated_at'])
                     return
+                it.pop('lifecycle_blockers', None)
+                it.pop('plan_id', None)
                 it['intent_id'] = outcome.get('intent_id') or it['intent_id']
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):

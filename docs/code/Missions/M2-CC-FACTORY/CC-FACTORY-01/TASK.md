@@ -3,9 +3,9 @@
 | Field | Value |
 | --- | --- |
 | Task register and executor | [TASKS](../TASKS.md), Codex |
-| Candidate | `integration/cc-factory-288-289-290-m2-20261214` from M2 `36b18906529a9f6ab53b70c79c5140044010060f` |
+| Candidate | Private remediation branch `fix/cc-factory-288-289-290-reviewed-20261214` from M2 `3f4c70d38748e468ed0edfd356a4acf59c4f8593` with reviewed transplant `1b336d2cd45bb2ecf688bd7ec4b17a97c6ffe910` |
 | Transplant sources | Reviewed implementation `e441ff5d90a1be091af29cab89681cc4ed2ba419` and remediation `a828e71795e2729886ad98f06d8129494145b204` |
-| Scope | CCv2 discovery, Tier-3 profile gaps, Factory qualification and future experimental lanes, including the adversarial follow-up on next-wave custody, lifecycle exhaustion and RSI repair routing |
+| Scope | CCv2 discovery, Tier 3 profile gaps, Factory qualification, experimental lanes and enrolled RSI repair. Integrated remediation preserves the accepted TaskInput and intent across Scheduler revisions, resolves supplemental capsules through Scheduler inventory and reservations, and repairs release-scoped telemetry and same-campaign resume. |
 | Dependencies | Frozen CCv2 releases and the existing #109, #176 and #181 request, qualification and repair contracts, M2 Tier 3 diagnostics (#268), and the Cockpit catalog and intake (#291/#292) |
 | Native records | [Acceptance](spec.md), [Plan](plan.md), [Work and evidence](tasks.md) |
 
@@ -13,4 +13,4 @@
 
 **CC-FACTORY-01-IF-002@r2** attaches a measured gap and intake pins to an existing Scheduler capsule request. The Factory result and registration remain the qualification authority. A campaign can offer a scoped qualified release for selection in a later task.
 
-**CC-FACTORY-01-IF-003@r2** projects host wave receipts into `factory.cc-scorecard/1` for future Planner and Scheduler selection. RSI nominations carry the parent release and the trusted finding for the existing proposal intake through an explicitly enrolled active repair node. Campaign commits bind the reusable dispatch ledger, and pool exhaustion parks the Planner.
+**CC-FACTORY-01-IF-003@r2** projects reconciled campaign commits and exact sealed release pins into `factory.cc-scorecard/1` for future Planner and Scheduler selection. RSI nominations carry the parent release and the trusted finding through an explicitly enrolled active repair node. Pool exhaustion parks the current Planner run. The campaign retries its retained TaskInput with refreshed eligibility from the host ledger and installed inventory.

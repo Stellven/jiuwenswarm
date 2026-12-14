@@ -23,6 +23,7 @@ EXTENSION = 'factory.kernel-profile'
 FILE = 'kernel-profile.json'
 MAX_BYTES = 512 * 1024
 MAX_TRACE = 1024 ** 3
+MAX_DECODE_STEPS = 256
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 HEX = re.compile('[a-f0-9]{64}')
 
@@ -98,7 +99,8 @@ def validate(doc, expected=None):
     if a['status'] == 'completed':
         steps = a.get('decode_steps')
         if (a.get('source') != 'nsys' or a.get('granularity') != 'kernel' or not rows
-                or type(steps) is not int or not 1 <= steps <= 256 or not _positive(a.get('decode_wall_ms_per_tok'))):
+                or type(steps) is not int or not 1 <= steps <= MAX_DECODE_STEPS
+                or not _positive(a.get('decode_wall_ms_per_tok'))):
             raise ValueError('incomplete kernel timing')
         graph = a.get('cuda_graph')
         if (not isinstance(graph, dict) or any(graph.get(k) not in ('observed', 'unknown')
@@ -128,7 +130,7 @@ def validate(doc, expected=None):
     elif a['status'] == 'partial':
         if (a.get('granularity') != 'operator' or a.get('source') != 'cuda_op_timer'
                 or not isinstance(a.get('top_ops'), list) or not 1 <= len(a['top_ops']) <= 15
-                or type(a.get('decode_steps')) is not int or not 0 < a['decode_steps'] <= 256):
+                or type(a.get('decode_steps')) is not int or not 1 <= a['decode_steps'] <= MAX_DECODE_STEPS):
             raise ValueError('invalid operator evidence')
     elif a.get('decode_steps') is not None:
         raise ValueError('unobserved steps')

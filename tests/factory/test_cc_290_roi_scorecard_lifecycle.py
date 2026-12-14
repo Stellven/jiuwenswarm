@@ -140,7 +140,7 @@ def test_managed_wave_projects_real_receipt_shape_and_persists_exact_pin(tmp_pat
     board = [good('stock', 20, 'baseline'), good('candidate', 25)]
     handoff = dict(gpu_ids=['left', 'right'], vram_limit_mib=20,
                    deliveries=[dict(combo_id='candidate', executable_sha256='a' * 64)])
-    score = gui_wave_executor._update_cc_scorecard(wave, spec, [delivery], board, [],
+    score = gui_wave_executor._update_cc_scorecard(wave, spec, [delivery], board,
                                                    certified=True, handoff=handoff, board={'results': board})
     assert score['capsules'][release]['median_tok_s_delta'] == 5
     assert score['capsules'][release]['gpu_minutes_spent'] == 5
@@ -169,10 +169,10 @@ def test_managed_wave_projects_real_receipt_shape_and_persists_exact_pin(tmp_pat
             with monkeypatch.context() as patch:
                 patch.setattr(cc_scorecard, 'publish_repair_nomination', interrupt)
                 with pytest.raises(RuntimeError, match='interrupted'):
-                    gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed], history,
+                    gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed],
                                                            diagnostic=True, board={'results': [failed]})
             assert gui_wave_executor._wave_receipt_history(failed_wave, wave_spec | {'iteration': 5}) == history
-        score = gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed], history,
+        score = gui_wave_executor._update_cc_scorecard(failed_wave, wave_spec, [lane], [failed],
                                                        diagnostic=True, board={'results': [failed]})
     assert score['capsules'][release]['state'] == 'rsi_repair'
     with Store(home) as store:

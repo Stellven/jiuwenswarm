@@ -1479,7 +1479,10 @@ def run_replans(store, task_id):
                 if advice:
                     result['capsule_advice'] = advice
                     request = dict(request, capsule_advice=advice)
-                answer = planner(task, contract, nodes, request)
+                from .ai_planner import replan_for_scheduler
+
+                kwargs = {'store': host} if planner is replan_for_scheduler else {}
+                answer = planner(task, contract, nodes, request, **kwargs)
                 revision = answer.get('contract_revision') if isinstance(answer, dict) else None
                 if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
                     result.update(outcome='surfaced', target='replanner')

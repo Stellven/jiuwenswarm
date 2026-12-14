@@ -842,6 +842,7 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
     from .cc_roles import release_kit
     from .node_check import _require_active_release
     from .scheduler_actions import require_running
+    from .scheduler_brief import ccs_root
     from .taskgraph import dispatch_precondition
 
     if not isinstance(extra_cc_ids, (list, tuple)) or not extra_cc_ids or not all(
@@ -872,18 +873,22 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
         if not additions:
             return {}
 
-        from .profile_gaps import task_releases
-
-        offered = task_releases(host, task_id)
-        installed = plan_catalog.reload()['capsules']
+        reserved = selected_catalog(host, task_id, node_id)
+        installed = catalog(include_nested=True)
+        builtin = plan_catalog.load()['capsules']
         capsules = Host(host.home / 'ccstore')
         allowed = set(task.get('allowed_effects', []))
         admitted = {}
         for cc in additions:
-            pin = offered.get(cc)
-            if not pin and cc not in installed:
+            pin = reserved.get(cc)
+            if pin:
+                release = pin['release']
+            elif cc in installed:
+                release = capsules.prepare(ccs_root() / installed[cc]['folder'])
+            elif cc in builtin:
+                release = capsules.prepare(builtin[cc]['path'])
+            else:
                 raise ValueError(f'Unknown installed capsule {cc!r}')
-            release = pin['release'] if pin else capsules.prepare(installed[cc]['path'])
             declaration, bundle = capsules.release(release)
             if declaration['id'] != cc:
                 raise ValueError(f'Installed release {release} does not belong to {cc}')

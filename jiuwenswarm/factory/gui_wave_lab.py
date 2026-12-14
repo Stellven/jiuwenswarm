@@ -333,9 +333,6 @@ if __name__ == '__main__':
     elif action == 'measure':
         binary, model, cuda, gpu, tier = args
         result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2', int(tier))
-    elif action == 'profile':
-        binary, model, cuda, gpu, workload, samples = args
-        result = _profile(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, workload, json.loads(samples))
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

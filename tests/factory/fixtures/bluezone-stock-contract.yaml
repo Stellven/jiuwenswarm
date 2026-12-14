@@ -1,0 +1,205 @@
+schema: intent.contract/2
+contract: {id: gui-wave-crun-0123456789ab-iter1-batch1, version: 1, state: accepted, disposition: resolved}
+basis:
+  request: {sha256: e91878f0b31dd74ba5304ddcac622569d37fd37ae23f69a998151ccdaa44ff12, origin: 'normalized from intent.task-input/1 (task_id: gui-wave-crun-0123456789ab-iter1-batch1)'}
+  target: {spec: bluezone-sm89, sha256: cefa8e5d811a6342e290f1073baa363c132dd36cf9925cec6b4df09bf8a1ffa2, checked: 'cannot be finalised (blocking 1, non-blocking 0)'}
+  node_types: {draft: '0.9', sha256: be54ff90e0d49d0ee2c5583459374a1af8e69c70a5d3e830e2d2cd2e4c65ce82}
+  written_by: {agent: intent-compiler skill agent, assembler: intent_compile.py (v5.2), instructions: SKILL.md, review: none run}
+objective:
+  kind: improve
+  request: 'Speed up text generation on Bluezone from the current champion without changing its answers.
+
+
+    Optimize Granite 4.0 H Tiny on bluezone-sm89. Keep Q2_K and f16 KV. Produce distinct, guarded llama.cpp source changes with exact greedy parity. Start from the pinned stock engine. This wave has no certified parent winner. Use stock for candidate lineage and as the greedy-token parity reference. Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. Inspect CUDA timings per token: [{"op":"MUL_MAT","shape":[1536,1,1,1],"gpu_us_per_token":12.0}]. Use these installed methodology capsules as relevant: profiler.cuda_op_timer, compute.kernel_variant_evolver, compute.mamba_moe_fusion_methods, runtime.speculative_decode_suite, compute.moe_router_fusion_methods, compute.rmsnorm_epilogue_fusion_methods. Requested C/D/R dimensions: {''C'': 1, ''D'': 1, ''R'': 1}. Candidate batch 1/1.'
+  in_target_terms:
+    aims_at: Increase steady-state decode throughput.
+    observed_by: Repeated measurements on the representative workloads.
+    relation: above_ref
+    requirements: [c-decode]
+subject:
+  engine: {name: llama.cpp.git, repository: 'https://github.com/ggml-org/llama.cpp.git', revision: '1111111111111111111111111111111111111111', description_status: no stored engine description}
+  model:
+    name: IBM Granite 4.0 H Tiny Q2_K
+    description: model/granite-4.0-h-tiny-q2-k
+    checkpoint: {value: model/granite-4.0-h-tiny-q2-k, resolution: required}
+  machine:
+    name: Bluezone with two RTX 4080 SUPER GPUs
+    hardware: hw/bluezone-sm89
+    environment: env/bluezone-sm89-cuda132
+    platform:
+      arch: x86_64
+      allocatable_pools:
+      - {pool: gpu_vram, kind: device_ram, value: 16376, unit: MiB, status: measured}
+      - {pool: gpu1_vram, kind: device_ram, value: 16376, unit: MiB, status: measured}
+  target_boundary:
+    form: {value: service, status: measured}
+    packaging: {value: native_binary, resolution: required}
+    interface:
+      input: text
+      output: text
+      streaming: {value: true, status: proposed}
+workspace_resources:
+  documents:
+  - {id: cuda-op-profile, role: benchmark_spec, format: md, sha256: c4c36e39585403f7f548486cde1f990f111ad8b19a10ad1130e5303f7407dee2, size_bytes: 187, char_count: 187}
+scope:
+  means: open
+  parts: []
+  changed_parts: open
+  means_bounded_by: U-allowed
+obligations:
+- deliverable: {kind: description}
+  form: provide
+  from: {because: The stored inventory does not match the pinned revision., origin: agent}
+  id: O1
+  judged_by: inspection
+  statement: Reconstruct the engine inventory at the pinned revision.
+  verdict: {instrument: Ontology description validator., rule: The inventory identifies the pinned revision and maps the decode stages to engine parts.}
+- deliverable: {kind: description}
+  depends_on: [O1, N-desc]
+  form: provide
+  from: {item: DECLARE, origin: kind}
+  id: O2
+  judged_by: inspection
+  statement: Declare the changed engine parts and their guards.
+  verdict: {instrument: Pinned engine inventory and source inspection., rule: Identify the changed node types and the configurations that activate their changed behavior.}
+- arms: [candidate]
+  deliverable: {kind: source_change}
+  depends_on: [O2]
+  form: provide
+  from: {item: IMPLEMENT, origin: kind}
+  id: O3
+  judged_by: inspection
+  statement: Supply a guarded source change.
+  verdict: {instrument: Source revision graph and patch application., rule: The patch applies to the pinned engine revision and documents its fallback.}
+- arms: [stock, candidate]
+  deliverable:
+    kind: evidence
+    verifies: [c-decode, c-quality, c-mem, c-quant-lock, c-ttft]
+  depends_on: [O3]
+  form: provide
+  from: {item: EVIDENCE, origin: kind}
+  id: O4
+  judged_by: inspection
+  statement: Supply comparable stock and candidate measurements on both GPUs.
+  verdict: {instrument: Benchmark ledger and evidence validator., rule: 'Every measurement records the source identity, GPU, workload, repeat and resolved settings.'}
+- arms: [stock, candidate]
+  bound: {against: stock, basis: relative_to_ref, quantity: decode_rate, relation: above_ref}
+  depends_on: [O4, N-baseline]
+  form: bound
+  from: {as: aim, origin: target_requirement, requirement: c-decode}
+  id: O5
+  judged_by: measurement
+  observe: Decode tokens per second after the first token on each GPU.
+  statement: Improve decode throughput over the reference.
+  verdict: {instrument: Monotonic token timestamps and output token counts., rule: Candidate throughput exceeds the upper end of stock repeatability spread.}
+- arms: [stock, candidate]
+  bound: {against: '1.0', basis: absolute, quantity: quality_score, relation: at_least}
+  depends_on: [O4, N-baseline]
+  form: bound
+  from: {as: guard, origin: target_requirement, requirement: c-quality}
+  id: O6
+  judged_by: comparison
+  observe: Complete generated token sequences and termination positions.
+  statement: Preserve exact greedy token parity with stock.
+  verdict: {instrument: Exact token comparison on matched GPU runs., rule: All candidate workloads match the stock token IDs and termination positions.}
+- arms: [stock, candidate]
+  bound: {against: 16376 MiB per GPU, basis: absolute, quantity: memory_budget, relation: at_most}
+  depends_on: [O4]
+  form: bound
+  from: {as: guard, origin: target_requirement, requirement: c-mem}
+  id: O7
+  judged_by: measurement
+  observe: Per-device peak memory from load to workload completion.
+  statement: Stay inside the device memory limit on each GPU.
+  verdict: {instrument: CUDA allocator and device memory telemetry., rule: The per-device high-water mark is at most 16376 MiB.}
+- arms: [stock, candidate]
+  bound: {basis: absolute, relation: holds}
+  depends_on: [O4]
+  form: bound
+  from: {as: guard, origin: target_requirement, requirement: c-quant-lock}
+  id: O8
+  judged_by: inspection
+  observe: Checkpoint quantization and resolved precision of key and value storage.
+  statement: Preserve Q2_K weights and f16 keys and values.
+  verdict: {instrument: Checkpoint metadata and runtime cache records., rule: Each arm retains Q2_K model weights and f16 keys and values.}
+- arms: [stock, candidate]
+  depends_on: [O4, N-baseline]
+  form: invariant
+  from: {origin: output_level}
+  id: O9
+  judged_by: comparison
+  level: bit_exact
+  observe: Exact token sequences and completion boundaries.
+  statement: Record exact output equivalence pending approval of transformations.
+  verdict: {instrument: Matched token traces., rule_once_decided: Apply the approved output equivalence level to the recorded sequences., until_then: report, withheld: U-allowed}
+  levels: {status: open until change description names touched node types}
+- arms: [stock, candidate]
+  depends_on: [O4]
+  form: report
+  from: {as: report, origin: target_requirement, requirement: c-ttft}
+  id: O10
+  judged_by: measurement
+  observe: Time from request admission to first output token.
+  statement: Report time to first token on both GPUs.
+  verdict: {none: The target specifies reporting without a threshold., who_could: Target owner}
+- id: O11
+  form: report
+  statement: Every `must` rule of every node type named by the change description holds in the changed engine.
+  from: {origin: node_type_rule, item: MUST-DECLARED}
+  observe: code review of the implemented change against the `must` rules of every node type named in the change description
+  judged_by: review
+  verdict: {opinion: Recorded as a reviewed opinion once the implementation and change description exist; not an automated pass/fail verdict., reviewer: engine code reviewer, who_could_automate: adding automated tests per declared invariant}
+  depends_on: [O3]
+measurement:
+  workload: {from: bluezone-sm89#contract.workload, status: measured, definition: 'Representative 4-workload suite on 2x RTX 4080 SUPER (sm_89), temperature 0 greedy parity.'}
+  arms:
+  - {id: stock, is: Unmodified engine for stock comparisons., settings: 'Use Granite Q2_K weights, f16 keys and values, greedy sampling, and seed 42.', role: stock}
+  - {id: candidate, is: candidate arm (candidate), settings: Enable the guarded optimization for matching workloads., role: candidate, from: stock}
+  held_equal: [Model and cache precision, workload token IDs, sampling, GPU and CUDA environment.]
+  recorded_settings: [Source revisions, device identity and activation of the optimization.]
+  observed:
+    c-mem:
+      quantity: memory_budget
+      kind: pass_fail
+      polarity: lower_is_better
+      definition: {pool: gpu_vram, unit: MiB, unit_basis: binary, accounting_boundary: 'Discrete GPU VRAM per RTX 4080 SUPER card (<= 16,376 MiB).'}
+      state: {value: 16376, unit: MiB}
+    c-quant-lock: {quantity: behavior, kind: behavior, polarity: none, status: measured}
+    c-quality:
+      quantity: quality_score
+      kind: pass_fail
+      polarity: higher_is_better
+      status: measured
+      definition: {baseline: 'stock llama-server on model/granite-4.0-h-tiny-q2-k, temperature 0 (greedy), seed 42.', taskset: Bluezone Tier-2 representative workloads, comparison: Bit-exact greedy token parity across all representative workloads.}
+    c-decode:
+      quantity: decode_rate
+      kind: report
+      polarity: higher_is_better
+      status: measured
+      definition: {includes_first_token: false, workload: 'Representative 4-workload suite (code_gen 192t, reasoning_long 256t, long_ctx_rag ~1.5k->192t, structured_json 192t).'}
+    c-ttft:
+      quantity: ttft
+      kind: report
+      polarity: lower_is_better
+      status: measured
+      definition: {timing_start: Engine admits request., timing_end: First output token produced., workload: Bluezone Tier-2 representative workloads}
+  reference_evidence: none comparable (0 stored runs on this engine and machine)
+execution_constraints:
+  dimension_shape: {C: 1, D: 1, R: 1}
+delivery: {min_deliveries: 1, max_deliveries: 1, distinct: true, mode: source_only}
+open:
+  undecided:
+  - id: U-allowed
+    in: the target
+    about: [contract.allowed_transformations]
+    says: [not given]
+    owner: the project
+  needs:
+  - id: N-baseline
+    need: evidence
+    says: Comparable baseline evidence for reference arm on model/granite-4.0-h-tiny-q2-k at 11111111 with matching settings (including two-run repeatability spread).
+    met: false
+    comparable_evidence_for: [c-quality, c-decode, c-ttft]
+    screened_summary: 0 stored runs on this engine and machine
+    settled_by: a characterize contract on this subject with matching reference settings
+  - {id: N-desc, need: description, says: Engine parts description at pinned revision 11111111 (stored inventory is at none)., met: false, settled_by: an inspect/description obligation or characterize task on the pinned revision}

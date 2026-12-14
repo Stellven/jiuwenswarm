@@ -96,8 +96,8 @@ def request_packet(cc, evidence_id, op):
                 evidence_ids=[evidence_id], why=f'Measured {op} decode time has no active high-ROI binding')
 
 
-def nominations(store, task_id, config, evidence_id):
-    """Derive nominations from a collected report whose artifact still verifies."""
+def _measurements(store, task_id, evidence_id, source_digest, target):
+    """Open only intact, in-scope profiles linked by the host collection receipt."""
     from .store import NotFound
 
     try:
@@ -107,36 +107,54 @@ def nominations(store, task_id, config, evidence_id):
             source_task = receipt['values']['source_task']
             receipt = store.read(source_task, receipt['values']['report_id'])
     except NotFound:
-        return []
+        return
     if not _collected_report(receipt):
-        return []
-    measurements = receipt['values'].get('profile_measurements') or {}
-    matches = [evidence for artifact, measure in measurements.items()
-               if measure.get('source_sha256') == config['parent_source_digest']
-               and (evidence := profile_artifact(store, source_task, artifact, target=config['target_profile'],
-                                                 native=measure if receipt['kind'] == MANAGED_KIND else None))]
-    return [gap for evidence in matches for gap in _measurement_gaps(
-        store, config, evidence_id, evidence, measurements[evidence['artifact_id']])]
+        return
+    for artifact, measured in (receipt['values'].get('profile_measurements') or {}).items():
+        if measured.get('source_sha256') != source_digest:
+            continue
+        evidence = profile_artifact(store, source_task, artifact, target=target,
+                                    native=measured if receipt['kind'] == MANAGED_KIND else None)
+        if evidence:
+            yield evidence, measured
 
 
-def _measurement_gaps(store, config, evidence_id, evidence, measured):
-    profile = evidence['profile']
+def _measurement_digest(profile, measured, target, *, canonical=True):
     provenance = profile['provenance']
     if (any(measured.get(key) != provenance.get(key) for key in ('arm', 'quant', 'workload_request_id'))
             or not provenance.get('decode_window_us') or not provenance.get('capture_decode_tokens')):
-        return []
+        return None
+
+    def number(value):
+        # JSON distinguishes 100000 from 100000.0. Preserve exact large integers and nonintegral timings.
+        return int(value) if canonical and isinstance(value, float) and value.is_integer() else value
+
     identity = dict(source=measured['source_sha256'], tree=measured.get('source_tree'), quant=measured['quant'],
-                    target=config['target_profile'], window=provenance['decode_window_us'],
+                    target=target, window=number(provenance['decode_window_us']),
                     tokens=provenance['capture_decode_tokens'],
-                    timing=sorted((row['op_type'], row['name'], row['calls_per_tok'], row['total_us'])
+                    timing=sorted((row['op_type'], row['name'], number(row['calls_per_tok']), number(row['total_us']))
                                   for row in profile['top_kernels']))
-    measurement_sha256 = hashlib.sha256(encoded(identity).encode()).hexdigest()
+    return hashlib.sha256(encoded(identity).encode()).hexdigest()
+
+
+def nominations(store, task_id, config, evidence_id):
+    """Derive nominations from a collected report whose artifact still verifies."""
+    return [gap for evidence, measured in _measurements(
+        store, task_id, evidence_id, config['parent_source_digest'], config['target_profile'])
+        for gap in _measurement_gaps(store, task_id, config, evidence_id, evidence, measured)]
+
+
+def _measurement_gaps(store, task_id, config, evidence_id, evidence, measured):
+    profile = evidence['profile']
+    measurement_sha256 = _measurement_digest(profile, measured, config['target_profile'])
+    if measurement_sha256 is None:
+        return []
     quant = quantization(profile)
     if quant is None and config.get('quant_scope') != 'any':
         return []
     from .cc_scorecard import registered_coverage
 
-    coverage = registered_coverage(store, config['target_profile'], profile=profile)
+    coverage = registered_coverage(store, config['target_profile'], profile=profile, task_id=task_id)
     out = []
     for gap in _detect_gaps(profile, coverage, threshold=config.get('threshold_pct', 10), groups=config['targets']):
         op = gap['op_type']
@@ -162,6 +180,23 @@ def prior_attempts(store, gap):
     return [(task_id, json.loads(values)) for task_id, values in rows]
 
 
+def _same_measurement(store, task_id, old, gap):
+    previous = old.get('measurement_sha256', old.get('profile_sha256'))
+    if previous == gap.get('measurement_sha256', gap['profile_sha256']):
+        return True
+    if old.get('measurement_identity_version') == 2:
+        return False
+    # Reconcile attempts written before numeric canonicalization using the original sealed artifact.
+    target = gap['target_profile']
+    for evidence, measured in _measurements(store, task_id, old['evidence_id'], old['parent_source_digest'], target):
+        if (evidence['sha256'] == old['profile_sha256']
+                and (previous == evidence['sha256'] or previous == _measurement_digest(
+                    evidence['profile'], measured, target, canonical=False))
+                and _measurement_digest(evidence['profile'], measured, target) == gap['measurement_sha256']):
+            return True
+    return False
+
+
 def lock_attempt(store, task_id, node_id, config, gap):
     """Check the cross-task lineage budget inside the Scheduler write transaction."""
     from . import cc_factory
@@ -171,8 +206,7 @@ def lock_attempt(store, task_id, node_id, config, gap):
         prior_task, last = previous[-1]
         for old_task, old in previous:
             if (old_task == task_id and old['evidence_id'] == gap['evidence_id']
-                    or old.get('measurement_sha256', old.get('profile_sha256')) ==
-                    gap.get('measurement_sha256', gap['profile_sha256'])):
+                    or _same_measurement(store, old_task, old, gap)):
                 if (old_task != task_id or old['node_id'] != node_id or old['op_type'] != gap['op_type']
                         or cc_factory._request(store, old_task, old['request_id'])['target'] != gap['request']['target']):
                     return dict(admitted=False, problems=['Profile measurement was already used by another request'])
@@ -204,6 +238,7 @@ def lock_attempt(store, task_id, node_id, config, gap):
         raise ValueError('Profile gap intake must pin the source, one mapped target and mutants for every operation')
     source = cc_factory._source_receipt(spec['source'])
     gap.update(intake_sha256=cc_factory._digest(spec), admitted_at=clock(), attempt=len(previous) + 1,
+               measurement_identity_version=2,
                source_anchors=dict(file=source['file'], revision=source['revision'], symbol=target['symbol']))
     return None
 
