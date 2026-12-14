@@ -42,11 +42,15 @@ def source_checkout(tmp_path):
 
 
 @pytest.mark.parametrize('folder,cc_id,region,gate,marker,hook', BUILDERS)
-def test_bigjump_sealed_builder_and_tools(tmp_path, source_checkout, folder, cc_id, region, gate, marker, hook):
+def test_bigjump_sealed_builder_and_tools(
+    tmp_path, monkeypatch, source_checkout, folder, cc_id, region, gate, marker, hook,
+):
     root = plan_catalog.CCS / folder
     declaration = load(root / 'cc.yaml')
     assert (declaration['id'], declaration['version']) == (cc_id, '1.0.0')
 
+    # Native calls run from their attempt directory and import the shared Factory tools.
+    monkeypatch.setenv('PYTHONPATH', str(plan_catalog.CCS.parents[2]))
     host = Host(tmp_path / 'ccstore', session_grants=GRANTS)
     release = host.seal(root)
     pin = CapsuleCatalog().release_pins()[f'{folder}/cc.yaml']['new_release']
@@ -74,6 +78,7 @@ def test_bigjump_sealed_builder_and_tools(tmp_path, source_checkout, folder, cc_
     source.write_text(f'int {hook} = 0;\n', encoding='utf-8')
     checkout = str(source.parent)
     located = host.call(release, 'locate_hooks', {'checkout': checkout})
+    assert located['completeness'] == 'complete', (located['reason'], located['diagnostics'])
     assert any(match['file'] == source.name and match['symbol'] == hook
                for match in located['outputs']['matches'])
     inputs = {'checkout': checkout, 'base_commit': base_commit}
