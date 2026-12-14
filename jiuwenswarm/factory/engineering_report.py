@@ -169,6 +169,16 @@ def _stream_sample_mean(row, *parents):
     }
 
 
+def _raw_supports_client_timing(raw):
+    records = [raw, *_object(raw.get("workloads")).values(), *sample_records(raw.get("samples"))]
+    for record in map(_object, records):
+        evidence = _object(record.get("ttft_provenance"))
+        if (not client_stream(record, evidence)
+                or evidence.get("kind", "historical_measured") not in ("historical_measured", "live_measured")):
+            return False
+    return True
+
+
 def _fmt(value, digits=2):
     return "—" if value is None else f"{value:,.{digits}f}"
 
@@ -265,8 +275,12 @@ class Candidate:
         return (self.ttft_observation or {}).get("value")
 
     @property
+    def allows_client_timing(self):
+        return self.evaluated and not self.data.get("_raw_client_timing_conflict") and client_stream(self.data)
+
+    @property
     def ttft_observation(self):
-        if not self.evaluated or not client_stream(self.data):
+        if not self.allows_client_timing:
             return None
         if timing := self.ttft_evidence or _client_ttft(self.data):
             return timing
@@ -579,6 +593,28 @@ def _legacy_receipt_key(arm, runtime, gpu):
     return None
 
 
+def _known_gpu_id(value):
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, str) and value.strip().casefold() not in {
+        "", "-1", "-", "—", "none", "null", "n/a", "unknown", "unavailable", "unreported",
+    }
+
+
+def _same_request_scope(board, candidate, stock, candidate_raw, stock_raw):
+    # Paired rows inherit the board's request when their receipts omit the field.
+    # Tier-specific timing rollups can cover a different workload list within that request.
+    def claims(row, raw, field):
+        receipts = (row, raw, _object(row.get("benchmark_provenance")), _object(raw.get("benchmark_provenance")))
+        return [receipt[field] for receipt in receipts if receipt.get(field) is not None] or [board.get(field)]
+
+    for field in ("request_id", "lab_request_id", "request", "workload", "benchmark_workload", "workload_sha256"):
+        values = claims(candidate, candidate_raw, field) + claims(stock, stock_raw, field)
+        if any(value != values[0] for value in values[1:]):
+            return False
+    return True
+
+
 def _valid_decode(*rows):
     return all(
         observed(row, *sample_records(row.get("samples")))
@@ -645,6 +681,7 @@ def _supplement_result_boards(directory, boards):
     observations = {}
     for filename, board in boards.items():
         rows = _records(board.get("results"))
+        acquisitions = {}
         for row in rows:
             gpu = row.get("gpu", row.get("gpu_id"))
             key = _legacy_receipt_key(_object(row.get("choices")).get("C_compute"), row.get("runtime"), gpu)
@@ -667,14 +704,20 @@ def _supplement_result_boards(directory, boards):
                               "speedup_vs_same_gpu_stock", "speedup_vs_q4_stock"):
                     row.pop(field, None)
             if matching:
+                acquisitions[id(row)] = raw
                 row["_observed_target"] = receipt_target(raw) or receipt_target(legacy)
                 row["_observed_model"] = receipt_model(raw) or _command_model(raw) or receipt_model(legacy)
             if (observed(board, row, legacy, *sample_records(raw.get("samples")))
                     and (peak := peak_vram_mib(raw)) is not None
                     and peak_vram_mib(row) is None and legacy.get("memory_unit") in (None, "MiB", "mib")):
                 row["vram_peak_mib"] = peak
-            timing = (_stream_sample_mean(raw, board, row, legacy)
-                      if raw and not _client_ttft(row, board) else None)
+            timing = None
+            if matching:
+                if not (_raw_supports_client_timing(legacy)
+                        and all(_raw_supports_client_timing(receipt) for receipt, _ in matching)):
+                    row["_raw_client_timing_conflict"] = True
+                elif not _client_ttft(row, board):
+                    timing = _stream_sample_mean(raw, board, row, legacy)
             if timing:
                 timing["recorded_at"] = legacy.get("completed_at")
                 timing["report_pointer"] = pointer
@@ -686,8 +729,10 @@ def _supplement_result_boards(directory, boards):
             rate = _number(row.get("fresh_decode_mean"), row.get("decode_tok_s"), row.get("decode_tokens_per_second"))
             if not identity or not _valid_decode(board, row) or not rate or rate <= 0:
                 continue
-            gpu = row.get("gpu", row.get("gpu_id"))
-            quant = row.get("quant")
+            gpu = identity[1]
+            quant = _text(row.get("quant"))
+            if not _known_gpu_id(gpu) or quant.casefold() in ("", "unknown", "unavailable", "unreported"):
+                continue
             # A same-precision comparison uses the stock row in the same receipt.
             matches = []
             for stock_index, stock in enumerate(board.get("results") or []):
@@ -697,11 +742,11 @@ def _supplement_result_boards(directory, boards):
                 if not stock_id or not (_is_control(stock_id[0], stock, {})
                                         or _object(stock.get("choices")).get("C_compute") == "stock"):
                     continue
-                stock_quant = stock.get("quant")
-                is_q4 = stock_quant == "Q4_K_M" and _number(row.get("speedup_fresh_vs_q4")) is not None
                 if (stock_id[1] != gpu or stock.get("runtime") != row.get("runtime")
-                        or (stock_quant != quant and not is_q4)
+                        or stock.get("quant") != quant
                         or row.get("kv_type") != stock.get("kv_type")
+                        or _object(row.get("choices")).get("D_data") != _object(stock.get("choices")).get("D_data")
+                        or not _same_request_scope(board, row, stock, acquisitions.get(id(row), {}), acquisitions.get(id(stock), {}))
                         or any(len({value.casefold() for value in claims if value}) > 1 for claims in (
                             (receipt_target(board), receipt_target(row), receipt_target(stock),
                              row.get("_observed_target"), stock.get("_observed_target")),
@@ -713,10 +758,8 @@ def _supplement_result_boards(directory, boards):
                 stock_rate = _number(stock.get("fresh_decode_mean"), stock.get("decode_tok_s"), stock.get("decode_tokens_per_second"))
                 if not stock_rate or stock_rate <= 0:
                     continue
-                if is_q4 and not math.isclose(rate / stock_rate, row["speedup_fresh_vs_q4"], abs_tol=0.0005):
-                    continue
                 matches.append({"candidate_id": stock_id[0], "gpu": gpu, "decode_tok_s": stock_rate,
-                                "row": stock_index, "quant": stock_quant})
+                                "row": stock_index, "quant": quant})
             if len(matches) == 1:
                 timing, _ = observations.get((filename, identity), (None, None))
                 observations[(filename, identity)] = timing, matches[0]

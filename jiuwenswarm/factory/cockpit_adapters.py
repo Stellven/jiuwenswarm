@@ -1142,10 +1142,11 @@ class FactoryLoopAdapter:
                 except (ValueError, AttributeError, OSError, KeyError, TypeError):
                     pass
             cand_rows: list[dict[str, Any]] = []
+            scoped_rows = {(c.source, c.source_row) for c in wave.candidates if in_wave_scope(c)}
             for cand in wave.candidates:
                 dec = cand.decode
                 timing = cand.ttft_observation
-                if timing is None and certified_id and dec is not None and client_stream(cand.data) and cand.source == f'{folder.name}-leaderboard.json':
+                if timing is None and certified_id and dec is not None and cand.allows_client_timing and cand.source == f'{folder.name}-leaderboard.json':
                     # The GUI Lab producer certifies this board and uses a streamed,
                     # per-card p95. Require an observation on every pinned card.
                     paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
@@ -1172,9 +1173,10 @@ class FactoryLoopAdapter:
                     {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
                 )
                 stock = cand.baseline if in_wave_scope(cand) and dec is not None and 'unknown' not in (target_profile, model_name) else None
+                if stock is not None and (cand.source, stock['row']) not in scoped_rows:
+                    stock = None
                 ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
-                comp_base = ('same-GPU stock' if stock['quant'] == cand.quant
-                             else 'Q4_K_M stock') if stock else None
+                comp_base = 'same-GPU stock' if stock else None
                 ci95 = None
                 for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
                     reported = engineering_report._number(cand.data.get(ratio_key))

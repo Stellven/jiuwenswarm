@@ -436,7 +436,7 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
 
 
 def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
-    """Issue #250: read-only scan of C x D x R wave artifacts exposes target_profile, model, X speedup, CI95, Pareto, and pruned ledger."""
+    """Scan the legacy wave and keep observations when stock GPU identity is missing."""
     runs_root = tmp_path / 'studio-runs'
     wave_dir = runs_root / 'run5-intent-bigjump-64'
     wave_dir.mkdir(parents=True)
@@ -519,12 +519,14 @@ def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_p
     assert wave['model'] == 'Granite-4.0-H-Tiny'
     assert wave['best_candidate_id'] == 'bigjump_q2k_winner'
     assert wave['best_decode_tok_s'] == 492.8
-    assert wave['best_speedup_x'] == 1.6504
+    assert wave['best_speedup_x'] is None
     assert wave['best_vram_mib'] == 6120.0
     assert wave['pruned_count'] >= 1
-    assert any(c['id'] == 'bigjump_q2k_winner' and c['is_pareto'] for c in wave['candidates'])
+    winner = next(c for c in wave['candidates'] if c['id'] == 'bigjump_q2k_winner')
+    assert winner['is_pareto']
+    assert winner['stock_comparison'] is winner['ci95'] is None
     assert len(cdr['carryover_progression']) == 1
-    assert cdr['carryover_progression'][0]['best_speedup_x'] == 1.6504
+    assert cdr['carryover_progression'][0]['best_speedup_x'] is None
 
 
 def test_continuous_run_controller_sequential_carryover_and_graceful_stop_after_current():

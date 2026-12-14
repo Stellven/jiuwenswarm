@@ -512,9 +512,9 @@ export interface KernelProfile {
   bottleneck_class: string;
   top_kernels: { name: string; op_type: string; pct_of_decode: number }[];
   recommended_cc_targets: { cc_id: string; slot: string }[];
-  provenance?: { target_profile?: string; dram_source?: string };
-  source?: string;
-  recorded_at?: string;
+  provenance?: { target_profile?: string | null; dram_source?: string };
+  source?: string | null;
+  recorded_at?: string | null;
 }
 
 export interface CockpitSnapshot {
@@ -625,6 +625,8 @@ function recordList(value: unknown): value is Array<Record<string, unknown>> {
 }
 
 type Check = (value: unknown) => boolean;
+// Optional properties of these payloads still need a check before they can reach JSX.
+type FieldChecks<T> = Record<keyof T, Check>;
 
 const string: Check = (value) => typeof value === 'string';
 const number: Check = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -638,6 +640,8 @@ const optional = (check: Check): Check => (value) => value === undefined || chec
 const list = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
 const fields = (checks: Record<string, Check>): Check => (value) =>
   isRecord(value) && Object.entries(checks).every(([key, check]) => check(value[key]));
+const optionalText = optional(nullable(string));
+const dateText: Check = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
 
 const provenance = fields({
   kind: (value) => ['live_measured', 'historical_measured', 'modeled', 'unavailable'].some((kind) => kind === value),
@@ -662,22 +666,29 @@ const dimension = fields({
   measured: boolean, raw_display: string, raw_value: nullable(scalar),
   pct: nullable(number), delta: nullable(string), guard_failed: boolean,
   provenance: optional(provenance),
-});
+} satisfies FieldChecks<BenchmarkDimensionScore>);
 const dimensions = fields({ decode: dimension, ttft: dimension, mem: dimension, quality: dimension, p99: dimension });
+const kernelTiming = {
+  name: string,
+  pct_of_decode: number,
+} satisfies FieldChecks<KernelProfileSummary['top_kernels'][number]>;
 const kernelSummary = fields({
-  counters: string,
+  status: string, counters: string,
   context: fields({ candidate_id: string, target_profile: string, gpu_uuid: string, parent_sha256: string }),
   measured_ai_ratio: nullable(number), achieved_bw_gb_s: nullable(number), launches_per_tok: nullable(number),
-  top_kernels: list(fields({ name: string, pct_of_decode: number })),
-});
+  top_kernels: list(fields(kernelTiming)),
+} satisfies FieldChecks<KernelProfileSummary>);
 const benchmarkPoint = fields({
   cycle: positive, dimensions, generation_label: string, tag: string, status: string, measured: boolean,
+  delivery_id: optionalText, task_id: optionalText, run_id: optionalText, plan_id: optionalText,
+  intent_run_id: optionalText, release_digest: optionalText, lab_request_id: optionalText, report_sha256: optionalText,
   composite_pct: nullable(number), headroom_pct: nullable(number), delta_pct: nullable(number),
-  target_profile: optional(nullable(string)), model: optional(nullable(string)), target_id: optional(nullable(string)), lab_state: optional(nullable(string)),
+  target_profile: optionalText, model: optionalText, target_id: optionalText, lab_state: optionalText,
+  timestamp: optional(nullable(number)), direction: optional(string), guard_passed: optional(boolean),
   timestamp_iso: nullable(string), driver: fields({ loop: string, label: string }),
   rsi_driver: nullable(fields({ diagnosis_key: string, summary: string })),
   kernel_profile: optional(kernelSummary),
-});
+} satisfies FieldChecks<LiveBenchmarkPoint>);
 const stockComparison = fields({ row: rowIndex, candidate_id: string, gpu: nullable(gpu), decode_tok_s: positive, quant: optional(string) });
 const candidate = fields({
   id: string, quant: string, source: string, gpu: optional(nullable(gpu)),
@@ -686,12 +697,15 @@ const candidate = fields({
   decode_tok_s: nullable(number), ttft_ms: nullable(number), vram_peak_mib: nullable(number), speedup_x: nullable(number),
   ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
   comparison_baseline: nullable(string), comparison_text: string,
+  control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),
+  eligible: boolean, is_pareto: boolean,
   benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
   stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),
-});
+} satisfies FieldChecks<CdrWaveCandidate>);
 const artifact = fields({ name: string, kind: string, label: string, scope: optional(string) });
 const waveDisplay = {
   wave_id: string, label: string, dimension_shape: string, target_profile: string, model: string,
+  campaign_group: optionalText,
   parent_winner: nullable(string), best_candidate_id: nullable(string), best_quant: nullable(string),
   best_decode_tok_s: nullable(number), best_speedup_x: nullable(number), best_vram_mib: nullable(number),
   stock_baseline_decode: nullable(number), stock_baseline_vram_mib: optional(nullable(number)),
@@ -728,10 +742,17 @@ const continuousRuns = fields({
 });
 const kernelProfile = fields({
   achieved_gbps: nullable(number), bottleneck_class: string, profiler_tier: string,
-  top_kernels: list(fields({ name: string, op_type: string, pct_of_decode: number })),
-  recommended_cc_targets: list(fields({ cc_id: string, slot: string })),
-  provenance: optional(fields({ target_profile: optional(string), dram_source: optional(string) })),
-});
+  source: optionalText, recorded_at: optional(nullable(dateText)),
+  top_kernels: list(fields({
+    ...kernelTiming, op_type: string,
+  } satisfies FieldChecks<KernelProfile['top_kernels'][number]>)),
+  recommended_cc_targets: list(fields({
+    cc_id: string, slot: string,
+  } satisfies FieldChecks<KernelProfile['recommended_cc_targets'][number]>)),
+  provenance: optional(fields({
+    target_profile: optionalText, dram_source: optional(string),
+  } satisfies FieldChecks<NonNullable<KernelProfile['provenance']>>)),
+} satisfies FieldChecks<KernelProfile>);
 
 function validateSnapshot(value: unknown): CockpitSnapshot {
   if (!isRecord(value) || value.schema !== 'factory.cockpit-snapshot/1'
