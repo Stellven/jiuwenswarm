@@ -162,13 +162,11 @@ def create_cockpit_app(
                 )
             return await call_next(request)
 
-    else:
+    elif expected_auth is not None:
         @app.middleware('http')
         async def _authenticate_operator(request: Request, call_next: Any) -> Response:
             if request.url.path == '/healthz':
                 return await call_next(request)
-            if expected_auth is None:
-                return JSONResponse(status_code=503, content={'detail': 'Writable Cockpit requires COCKPIT_OPERATOR_TOKEN.'})
             scheme, _, credential = request.headers.get('authorization', '').partition(' ')
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
