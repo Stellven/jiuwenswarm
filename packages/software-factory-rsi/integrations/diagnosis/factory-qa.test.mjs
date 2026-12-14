@@ -29,3 +29,23 @@ test('delegated QA restricts selectors and accepts only inventory it read',async
   assert.match(bad.text,/no finding supported/);
   assert.equal(bad.providerCalls.length,1);
 });
+
+test('prefetched Factory QA cites the verified page and requests details only for a partial page',async()=>{
+  const row={cc:'engine.test',release:'1',evidence_id:'abc'};
+  const inventory={inventory_sha256:'c'.repeat(64),run_id:'r',task_id:'t',node_id:'n',total:1,truncated:false,candidates:[row]};
+  for (const partial of [false,true]) {
+    const queries=[];
+    const result=await runFactoryQA({question:'Which capsule?',caseId:'lab',prefetch:true,readInventory:async query=>{
+      queries.push(query);
+      return {...inventory,truncated:partial};
+    }},async(grant,read,options)=>{
+      assert.equal(options.tools,partial);
+      assert.equal(options.prefetchedInventory,true);
+      const page=JSON.parse(grant.input).inventory;
+      assert.equal(page.candidates[0].cc,row.cc);
+      return {text:JSON.stringify({finding:'Found engine.test.',inventory_sha256:[page.inventory_sha256]})};
+    });
+    assert.deepEqual(queries,[{}]);
+    assert.equal(result.status,'answered');
+  }
+});

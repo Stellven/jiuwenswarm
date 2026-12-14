@@ -104,7 +104,7 @@ export async function main(args=process.argv.slice(2),{write=value=>process.stdo
   try {
     let config=store.events().filter(e=>e.type==='workspace_config').at(-1)?.payload;
     if(command==='init'&&!config) {
-      config={factoryId:'factory/'+createHash('sha256').update(factoryPath).digest('hex'),factoryPath,profile:loadProfile(options.profile),skillRelease:'3'};
+      config={factoryId:'factory/'+createHash('sha256').update(factoryPath).digest('hex'),factoryPath,profile:loadProfile(options.profile),skillRelease:'4'};
       store.appendEvent('workspace_config',config);
     }
     if(!config)throw new Error('Workspace is not initialized; run init --factory <path> --workspace <dir>');

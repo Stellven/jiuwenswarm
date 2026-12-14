@@ -15,13 +15,15 @@ export function checkDeepAgent() {
     err=>err?reject(Error('DeepAgent needs its Python SDK and configured Factory model endpoint.')):resolve()));
 }
 
-export function diagnosisReader({tools,webSearch,factoryQA,active,role='diagnosis'},read) {
+export function diagnosisReader({tools,webSearch,factoryQA,reportQA,active,role='diagnosis'},read) {
   const limits=new Map();
   if (role==='factory_qa' && tools) {
     limits.set('read_factory_inventory',512);
   } else if (role==='diagnosis' && tools) {
     for(const name of ['search_corpus','search_rsi_memory','read_case_evidence']) limits.set(name,512);
     if (webSearch) limits.set('search_web',512);
+    limits.set('ask_orchestrator',1024);
+    if (reportQA) limits.set('request_lab_qa',2400);
     if (factoryQA) limits.set('ask_factory_qa',8192);
   }
   let reads=0;
@@ -47,16 +49,17 @@ export function diagnosisReader({tools,webSearch,factoryQA,active,role='diagnosi
 
 // The host serves only case-scoped read operations. SDK diagnostics go to stderr;
 // stdout is reserved for one request/response stream owned by the worker.
-export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(),factoryQA=Boolean(action.factoryQA),role='diagnosis'}={}) {
-  if (!['diagnosis','factory_qa'].includes(role)) throw Error('Unknown RSI agent role');
+export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(),factoryQA=Boolean(action.factoryQA),prefetchedInventory=false,role='diagnosis'}={}) {
+  if (!['diagnosis','factory_qa','report_qa'].includes(role)) throw Error('Unknown RSI agent role');
   const useWeb=role==='diagnosis' && tools && webSearch;
-  const rounds=useWeb?Math.max(5,Math.ceil(action.tokenEstimate/2048)):5;
+  // A verified Factory page allows one focused lookup followed by a receipt-writing turn.
+  const rounds=role==='factory_qa' && prefetchedInventory ? (tools?2:1) : useWeb?Math.max(5,Math.ceil(action.tokenEstimate/2048)):5;
   return new Promise((resolve,reject)=>{
     const child=spawn(python(),[worker],{stdio:['pipe','pipe','ignore'],windowsHide:true});
     const lines=createInterface({input:child.stdout});
     let result,error,bytes=0,chain=Promise.resolve(),closed=false;
     const partial=[];
-    const dispatch=diagnosisReader({role,tools,webSearch:useWeb,factoryQA,active:action.active},read);
+    const dispatch=diagnosisReader({role,tools,webSearch:useWeb,factoryQA,reportQA:action.reportQA,active:action.active},read);
     function fail(message,cause) {
       error??=new Error(message,{cause});
       child.kill('SIGKILL');
@@ -100,7 +103,7 @@ export function runDeepAgent(action,read,{tools=true,webSearch=webSearchEnabled(
       }
       resolve({text:result.text,usage,providerCalls:result.calls,...(action.captureFinalAnswer && {finalAnswer:result.final_answer})});
     });
-    send({role,input:action.input,case_id:action.caseId,signal_diagnosis:role==='diagnosis' && action.signalDiagnosis===true,
+    send({role,report_qa:role==='diagnosis' && Boolean(action.reportQA),input:action.input,case_id:action.caseId,signal_diagnosis:role==='diagnosis' && action.signalDiagnosis===true,
       capture_final:action.captureFinalAnswer===true,tools,web_search:useWeb,public_search_terms:useWeb?publicSearchTerms:[],factory_qa:tools && factoryQA,rounds,token_limit:action.tokenEstimate,context_limit:action.maxContext,
       timeout_ms:action.timeout,output_limit:action.maxBuffer,model:action.modelId});
   });

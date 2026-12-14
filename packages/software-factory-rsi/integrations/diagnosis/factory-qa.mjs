@@ -15,7 +15,7 @@ function inventorySelector(argument) {
   return typeof value==='string' && /^[a-z][a-z0-9._-]{0,159}$/.test(value) ? query : null;
 }
 
-export async function runFactoryQA({question,caseId,readInventory,...grant},run=runDeepAgent) {
+export async function runFactoryQA({question,caseId,readInventory,prefetch=false,...grant},run=runDeepAgent) {
   const evidence=new Map();
   const read=async (name,argument)=>{
     if (name!=='read_factory_inventory') throw Error('Unexpected Factory QA tool');
@@ -36,8 +36,12 @@ export async function runFactoryQA({question,caseId,readInventory,...grant},run=
     evidence.set(inventory_sha256,page);
     return page;
   };
-  const receipt=await run({...grant,caseId:caseId+'/qa',input:JSON.stringify({question})},read,
-    {role:'factory_qa',webSearch:false,factoryQA:false});
+  const task={question};
+  if (prefetch) task.inventory=await read('read_factory_inventory','{}');
+  const page=task.inventory;
+  const complete=page && !page.truncated && page.candidates.length===page.total && page.candidates.every(row=>!row.details_truncated);
+  const receipt=await run({...grant,caseId:caseId+'/qa',input:JSON.stringify(task)},read,
+    {role:'factory_qa',tools:!complete,prefetchedInventory:prefetch,webSearch:false,factoryQA:false});
   let answer;
   try {
     answer=JSON.parse(receipt.text);

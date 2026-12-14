@@ -69,9 +69,12 @@ export function resolveActiveSkills(store, {baseline, activeRefs = {}, factoryId
 }
 
 export async function loadSkills({ version = '1' } = {}) {
-  ensure(['1', '2', '3'].includes(version), 'INVALID_SKILL_VERSION', 'Choose an available human-authored RSI skill release');
+  ensure(['1', '2', '3', '4'].includes(version), 'INVALID_SKILL_VERSION', 'Choose an available human-authored RSI skill release');
   const skills = await Promise.all(SKILLS.map(async name => {
-    const revision = version === '3' && name !== 'observe' ? '2' : version;
+    let revision = version;
+    if (version === '3' || version === '4') {
+      revision = name === 'observe' || (version === '4' && name === 'diagnose') ? '3' : '2';
+    }
     const bytes = await readFile(new URL(`./${name}.v${revision}.md`, import.meta.url));
     return validateSkillVersion({name, version: revision, sha256:skillHash(bytes), text:bytes.toString('utf8')}, name);
   }));

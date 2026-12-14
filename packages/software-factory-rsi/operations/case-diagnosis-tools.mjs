@@ -1,7 +1,8 @@
-import {createRecord} from '../rsi/records/index.js';
+import {createRecord,digest} from '../rsi/records/index.js';
 import {lookupSymptom} from '../integrations/diagnosis/index.js';
 import {searchWeb,webSearchEnabled} from '../integrations/diagnosis/web-search.mjs';
 import {scopedInventory} from './cc-lookup-qa.mjs';
+import {clarifyCase} from './case-evidence-brief.mjs';
 import {repairHistory} from './repair-cases.mjs';
 
 // Prefer recent entries when two records match the same number of query terms.
@@ -23,7 +24,7 @@ export function targetMemory(c,target,query) {
 
 export async function runCaseDiagnosis(c,request,action,{model,qa,lookup,route,toolRefs,log}) {
   const allowedQA=Boolean(route);
-  const qaBudget=allowedQA?Math.floor(action.tokenEstimate/3):0;
+  const qaBudget=allowedQA && !action.deferFactoryQA?Math.floor(action.tokenEstimate/3):0;
   const deadline=Date.now()+action.timeout;
   const qaUsage=[];
   const qaAnswers=new Map();
@@ -50,10 +51,22 @@ export async function runCaseDiagnosis(c,request,action,{model,qa,lookup,route,t
     qaAnswers.set(question,answer);
     return answer;
   }
-  const allowedRefs=new Map(action.contextRefs.map(ref=>[ref.sha256,ref]));
+  const allowedRefs=new Map([...action.contextRefs,...(action.briefRefs??[])].map(ref=>[ref.sha256,ref]));
   const read=async(name,query)=>{
     let data,refs=[request.source_ref];
     if (!action.active()) throw Error('Diagnosis grant expired.');
+    if (name==='ask_factory_qa' && allowedQA && action.deferFactoryQA) {
+      if (!action.qaQuestion) {
+        action.qaQuestion=query;
+        action.factoryRoutePin=digest(route);
+      }
+      return {status:'qa_handoff',question:action.qaQuestion};
+    }
+    if (name==='request_lab_qa' && action.reportQA) {
+      if (action.qaQuestion && action.qaQuestion!==query) return {status:'already_requested',question:action.qaQuestion};
+      action.qaQuestion=query;
+      return {status:'qa_handoff',question:query};
+    }
     if (name==='ask_factory_qa' && allowedQA) {
       data=await askFactory(query);
     } else if (name==='search_web' && webSearchEnabled()) {
@@ -67,6 +80,10 @@ export async function runCaseDiagnosis(c,request,action,{model,qa,lookup,route,t
         {target:null,status:'target_unknown',reason:'No target is enrolled or identified for this signal. Prior repairs could not be searched.'};
       for (const entry of history) refs.push(...[entry.proposal_ref,entry.evidence_ref].filter(Boolean));
       for (const entry of memory) for (const a of entry.attempts) for (const o of a.outcomes) refs.push(...(o.refs??[]));
+    } else if (name==='ask_orchestrator') {
+      const reply=clarifyCase(c,action.caseId,query,request);
+      data=reply.data;
+      refs.push(...reply.refs);
     } else if (name==='read_case_evidence') {
       const ref=allowedRefs.get(query);
       data=ref?c.buildContext('orchestrator',[ref])[0]:{status:'not_in_case'};

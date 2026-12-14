@@ -325,13 +325,13 @@ test('CLI retains the workspace skill baseline across process restarts', async t
   const root = await fixture(t);
   const source = path.join(root, 'factory');
   await mkdir(source);
-  for (const release of ['1', '2', '3']) {
+  for (const release of ['1', '2', '3', '4']) {
     const workspace = path.join(root, 'workspace-' + release);
-    if (release !== '3') {
+    if (release !== '4') {
       const store = new Store(workspace);
       try {
         store.appendEvent('workspace_config', {factoryId: 'old-workspace', factoryPath: source, profile,
-          ...(release === '2' ? {skillRelease: '2'} : {})});
+          ...(release === '1' ? {} : {skillRelease: release})});
       } finally {
         store.close();
       }
