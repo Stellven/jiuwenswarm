@@ -16,9 +16,10 @@ import yaml
 from jiuwenswarm.ccv2.ccv2 import contained
 from jiuwenswarm.ccv2.roles import read_audience_roles
 
+from . import capsules as inventory
+from .capsules import CCS, canonical_path, declarations, remember_source
+from .cc_declaration import parse_declaration
 from .cc_roles import release_kit
-
-CCS = Path(__file__).with_name('ccs')
 
 
 def _first_paragraph(path):
@@ -91,16 +92,16 @@ def _component(folder):
 @lru_cache(maxsize=8)
 def _load(roots: tuple[str, ...]):
     atlas = _atlas_kinds(roots)
-    capsules, digest = {}, hashlib.sha256()
+    capsules, seen, digest = {}, {}, hashlib.sha256()
     for root_str in roots:
         root = Path(root_str)
         if not root.is_dir():
             continue
-        for manifest in sorted(root.glob('*/cc.yaml')):
+        for manifest in declarations(root, allow_overlay_aliases=root != inventory.CCS.resolve()):
             raw = manifest.read_bytes()
             digest.update(manifest.parent.name.encode() + b'\0' + raw)
-            declaration = yaml.safe_load(raw) or {}
-            if not declaration.get('id'):
+            declaration = parse_declaration(raw) or {}
+            if not declaration.get('id') or not remember_source(seen, declaration['id'], manifest.parent):
                 continue
             capabilities = {name: dict(does=(spec or {}).get('does', ''), changes=sorted((spec or {}).get('changes') or []))
                             for name, spec in (declaration.get('capabilities') or {}).items()}
@@ -135,12 +136,13 @@ def _load(roots: tuple[str, ...]):
                 summary=_first_paragraph(manifest.parent / 'GUIDE.md') or next(
                     (c['does'] for c in capabilities.values() if c['does']), ''),
                 capabilities=capabilities, verifiers=verifiers, slices=_ontology_slices(manifest.parent),
-                component=component, builder=builder, realizable=realizable, checker=checker)
+                component=component, builder=builder, realizable=realizable, checker=checker,
+                **({'profile_bindings': declaration['profile_bindings']} if 'profile_bindings' in declaration else {}))
     return dict(capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
 
 
 def _normalize_roots(root=None, *, include_builtin: bool = True) -> tuple[str, ...]:
-    builtin = str(CCS.resolve())
+    builtin = str(canonical_path(CCS))
     if root is None:
         return (builtin,)
     items = list(root) if isinstance(root, (list, tuple)) else [root]
@@ -148,21 +150,38 @@ def _normalize_roots(root=None, *, include_builtin: bool = True) -> tuple[str, .
     for item in items:
         if item is None:
             continue
-        cand = str(Path(item).resolve())
+        cand = str(canonical_path(item))
         if cand not in resolved:
             resolved.append(cand)
     return tuple(resolved or (builtin,))
 
 
-def load(root=None, *, include_builtin: bool = True):
+def load(root=None, *, include_builtin: bool = True, qualified=None):
     """{'capsules': {id: {...}}, 'sha256': digest of every declaration read}."""
-    return _load(_normalize_roots(root, include_builtin=include_builtin))
+    roots = _normalize_roots(root, include_builtin=include_builtin)
+    if not qualified:
+        return _load(roots)
+    entries = sorted(qualified.items())
+    folders = tuple(pin['folder'] for _, pin in entries)
+    catalog = _load(roots + folders)
+    capsules = dict(catalog['capsules'])
+    for cc, pin in entries:
+        from jiuwenswarm.ccv2.ccv2 import Host
+
+        bundle = Path(pin['folder'])
+        declaration, verified = Host.verified_release(bundle.parents[2], pin['release'])
+        if declaration['id'] != cc or verified != bundle or capsules[cc]['path'] != str(bundle):
+            raise ValueError('Qualified catalogue entry differs from its sealed release')
+        capsules[cc] = dict(capsules[cc], release=pin['release'], checker=None, verifiers=[],
+                            capabilities={key: capsules[cc]['capabilities'][key] for key in pin['capabilities']})
+    digest = hashlib.sha256((catalog['sha256'] + ''.join(pin['release'] for _, pin in entries)).encode())
+    return dict(catalog, capsules=capsules, sha256=digest.hexdigest(), roots=list(roots))
 
 
-def reload(root=None, *, include_builtin: bool = True):
+def reload(root=None, *, include_builtin: bool = True, qualified=None):
     """Clear cache and reload fresh CC declarations and ontologies from disk."""
     _load.cache_clear()
-    return load(root, include_builtin=include_builtin)
+    return load(root, include_builtin=include_builtin, qualified=qualified)
 
 
 def capability(catalog, name):
@@ -200,3 +219,32 @@ def prompt_view(catalog):
                 entry['slices'] = capsule['slices']
             others.append(entry)
     return json.dumps(dict(builder_capsules=builders, other_capsules=others), ensure_ascii=False, indent=1)
+
+
+def bound_active_lanes(releases, scorecard, *, cap):
+    """Bound future experimental lanes while reserving one slot for an undersampled release."""
+    from .cc_scorecard import FORMAT, MAX_ACTIVE_LANES
+
+    if type(cap) is not int or not 1 <= cap <= MAX_ACTIVE_LANES:
+        raise ValueError(f'Active lane cap must be between 1 and {MAX_ACTIVE_LANES}')
+    if scorecard.get('schema') != FORMAT or not isinstance(scorecard.get('capsules'), dict):
+        raise ValueError('Expected a CC lifecycle scorecard')
+    scores = scorecard['capsules']
+    promoted, experimental = [], []
+    offered = scorecard.get('lane_offers', {})
+    for lane, release in sorted(releases.items()):
+        cc = lane[0] if isinstance(lane, tuple) else lane
+        row = scores.get(release) if release is not None else None
+        if row is not None and (row['cc_id'] != cc or row['release'] != release):
+            raise ValueError('CC lifecycle scorecard release identity differs')
+        if row is None or row['state'] == 'experimental':
+            experimental.append((offered.get(release, 0), row['dispatches'] if row else 0, lane))
+        elif row['state'] == 'promote':
+            promoted.append((-row['median_tok_s_delta'], lane))
+        elif row['state'] not in ('archive', 'rsi_repair'):
+            raise ValueError('Unknown CC lifecycle state')
+    winners = [cc for _, cc in sorted(promoted)]
+    exploration = [cc for _, _, cc in sorted(experimental)]
+    if exploration and len(winners) >= cap:
+        return tuple(winners[:cap - 1] + exploration[:1])
+    return tuple((winners + exploration)[:cap])

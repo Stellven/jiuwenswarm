@@ -324,7 +324,8 @@ def _package(bundle, candidate, source, spec, actor, checker):
     json_file('cc.yaml', dict(cc='2', id=candidate['cc'], version=spec['version'],
         materials={name: {'path': path} for name, path in files.items()}, provenance='REFERENCES.json',
         bindings={'default': {'kind': 'native', 'command': ['{python}', '{bundle}/fixture_program.py']}},
-        capabilities=capabilities))
+        capabilities=capabilities,
+        **({'profile_bindings': spec['profile_bindings']} if 'profile_bindings' in spec else {})))
     audience = {'skill': 'actor', 'references': 'actor', 'tools': 'actor', 'checker': 'checker',
                 'faults': 'checker', 'fixtures': 'checker', 'roles': 'both'}
     json_file('roles.json', dict(format='factory-roles/2',
@@ -688,6 +689,9 @@ def _request_target(request, spec):
     if request['kind'] not in ('new', 'fix', 'revise'):
         raise ValueError('Unknown Factory request trigger')
     if request['kind'] == 'new':
+        if gap := request.get('profile_gap'):
+            if _digest(spec) != gap['intake_sha256'] or spec['source']['sha256'] != gap['parent_source_digest']:
+                raise ValueError('Profile gap requires the exact enrolled source and qualification intake')
         return None
     if not request.get('target_release') or not spec['targets'][0].get('defect_case'):
         raise ValueError('Repair requires the previous release and a held-out defect fixture')
@@ -736,6 +740,8 @@ def run(store: Store, task_id, spec, request_id=None, *, runner=_jiuwen_turn):
     def build(job, candidates):
         verified_source, source_text = _source(spec['source'], job['deadline'])
         for target in spec['targets']:
+            if request and (gap := request.get('profile_gap')):
+                target = dict(target, profile_bindings=gap['profile_bindings'])
             candidates.append(_build_candidate(store, task_id, job, target, verified_source, source_text, runner))
 
     return _run_enrolled(store, task_id, request_id, request, seconds, enrollment, POLICY, build)
@@ -883,6 +889,11 @@ def verify_selection(store, task_id, request_id, refs, *, policy_id=POLICY):
             raise ValueError('Factory repair lacks mechanical defect evidence')
     host = _fixture_host(store, task_id)
     declaration, bundle = host.release(proof['release'])
+    if gap := request.get('profile_gap'):
+        if (declaration.get('profile_bindings') != gap['profile_bindings']
+                or job['intake_sha256'] != gap['intake_sha256']
+                or job['source']['sha256'] != gap['parent_source_digest']):
+            raise ValueError('Factory qualification no longer matches the profile gap enrollment')
     if (declaration['id'] != proof['cc'] or
             (bundle / 'fixture_program.py').read_bytes() != RUNTIME.read_bytes()):
         raise ValueError('Factory qualification runtime or release identity differs')

@@ -237,8 +237,16 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
-        pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit)
-                   for gpu, device in gpus.items()]
+        elapsed = {}
+
+        def measure(gpu, device):
+            start = time.monotonic()
+            try:
+                return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit)
+            finally:
+                elapsed[gpu] = time.monotonic() - start
+
+        pending = [pool.submit(measure, gpu, device) for gpu, device in gpus.items()]
         rows, samples = [], {}
         for gpu, future in zip(gpus, pending, strict=True):
             try:
@@ -250,6 +258,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
                              'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
+            rows[-1]['gpu_seconds'] = elapsed[gpu]
         write_json(evidence / f"{candidate['id']}-tier{tier}.json", {'results': rows, 'samples': samples})
         return rows, samples
 
@@ -265,8 +274,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
             passed = all(row['parity'] for row in rows)
             results.append({'id': candidate['id'], 'quant': 'Q2_K', 'stage1_ok': passed,
                             'parity': False, 'gpu_results': {'tier1': rows}})
-        finalists = sorted((row for row in results if row['stage1_ok']),
-                           key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))[:4]
+        finalists = rank_finalists(results, stock1)
         if finalists:
             stock2, reference2 = measure_pair(pool, stock, 2)
             if not all(row['parity'] for row in stock2):
@@ -286,6 +294,18 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
                             'stage1_ok': True, 'decode_tok_s': stock_rate,
                             'gpu_results': {'tier1': stock1, 'tier2': stock2}})
     return results
+
+
+def rank_finalists(rows, stock):
+    from .cc_scorecard import device_pairs, paired_effect
+
+    ranked = []
+    for row in rows:
+        if row['stage1_ok']:
+            delta = paired_effect(device_pairs(stock, row['gpu_results']['tier1']))
+            if delta is not None:
+                ranked.append((-delta, row['id'], row))
+    return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:4]]
 
 
 def _build(bundle, cache, cuda):
@@ -313,6 +333,9 @@ if __name__ == '__main__':
     elif action == 'measure':
         binary, model, cuda, gpu, tier = args
         result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2', int(tier))
+    elif action == 'profile':
+        binary, model, cuda, gpu, workload, samples = args
+        result = _profile(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, workload, json.loads(samples))
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

@@ -81,7 +81,8 @@ def _evidence_how(record_id):
 # -- capsules ------------------------------------------------------------------------------------------------
 
 def ccs_root():
-    return Path(__file__).with_name('ccs')
+    from .capsules import CCS
+    return CCS
 
 
 def _read_text(path):
@@ -231,7 +232,7 @@ def capsule_view(cc_id, entry, file_chars=FILE_CHARS, *, node=None, summary=Fals
         runner = (entry.get('qualification_scope') or {}).get('native_runner')
         if runner:
             audience_roles = {name: role for name, role in audience_roles.items() if name == runner['operation']}
-        if node is not None:
+        if node is not None and not entry.get('origin_task'):
             try:
                 release_kit(declaration, folder, 'checker')
             except ValueError as exc:
@@ -717,7 +718,8 @@ def _decision_history(host, task_id, graph):
 def _registration_scope(host, task_id, pin):
     from jiuwenswarm.ccv2.ccv2 import Host
     from .cc_selection import KIND, PROVENANCE
-    record = host.read(task_id, pin['registration'])
+    qualification_task = pin.get('origin_task', task_id)
+    record = host.read(qualification_task, pin['registration'])
     values = record['values']
     if (record.get('kind') != KIND or record.get('host_run') != PROVENANCE
             or any(values.get(k) != pin.get(k) for k in ('cc', 'version', 'release', 'capabilities'))):
@@ -733,7 +735,7 @@ def _registration_scope(host, task_id, pin):
     if proof.get('policy_id') in (LEGACY_POLICY, POLICY) and len(proof.get('verification_ids', [])) == 1:
         try:
             scope['actor_kit_transfer'] = actor_kit_transfer_evidence(
-                host, task_id, proof['verification_ids'][0], pin['release'])
+                host, qualification_task, proof['verification_ids'][0], pin['release'])
         except (ValueError, OSError, KeyError, NotFound):
             scope['actor_kit_transfer_unavailable'] = True
     return scope
@@ -744,7 +746,7 @@ def _roster_known(known, eligible, used, planner_advice):
     if not planner_advice:
         return known
     from . import cc_roster
-    keep = set(eligible or ()) | set(used or ())
+    keep = set(eligible or ()) | set(used or ()) | {cc for cc, entry in known.items() if entry.get('origin_task')}
     filtered = cc_roster.filter_catalog(known, profile='mimo_spark')
     for cc_id in keep:
         if cc_id in known and cc_id not in filtered:
@@ -888,7 +890,9 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
                  for cc, entry in known.items()}
     from .scheduler import planner_binding_advice, selected_catalog
     for cc, pin in selected_catalog(host, task_id, node_id).items():
-        known[cc] = dict(pin, purpose='Request-qualified actor operations for this node',
+        purpose = ('Fixture-qualified actor operations offered for this task' if pin.get('origin_task')
+                   else 'Request-qualified actor operations for this node')
+        known[cc] = dict(pin, purpose=purpose,
                          capability_roles={name: 'actor' for name in pin['capabilities']},
                          qualification_scope=_registration_scope(host, task_id, pin))
     planner_advice = planner_binding_advice(host, task, prelim)
@@ -918,6 +922,12 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
             fixed['latest_operator_note'] = current_note
     if performance:
         fixed['performance_context'] = performance
+    from itertools import islice
+    from .profile_gaps import available_nominations, controls
+    if gap_controls := controls(task):
+        gaps = list(islice(available_nominations(host, task_id, gap_controls), 4))
+        if gaps:
+            fixed['profile_gap_requests'] = [row['request'] for row in gaps]
     from .rsi_cc_requests import pending
     proposals = pending(host, task_id, node_id)
     if proposals:

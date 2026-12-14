@@ -5,10 +5,15 @@ import pickle
 
 import yaml
 
+from jiuwenswarm.ccv2.ccv2 import UniqueLoader, validate_profile_bindings
+
 
 @lru_cache(maxsize=256)
 def _parsed(content):
-    return pickle.dumps(yaml.safe_load(content), protocol=pickle.HIGHEST_PROTOCOL)
+    declaration = yaml.load(content, Loader=UniqueLoader)
+    if isinstance(declaration, dict) and 'profile_bindings' in declaration:
+        validate_profile_bindings(declaration['profile_bindings'])
+    return pickle.dumps(declaration, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def parse_declaration(content):

@@ -86,7 +86,7 @@ def _identity(directory, candidate, gpu):
                    launch_sha256=kp.digest(command), workload_sha256=kp.workload_digest(payload),
                    parent_sha256=kp.digest([handoff, board, pins, samples]))
     kp.validate_context(context)
-    return dict(context=context, tokens=tokens, winner=ranked[0]['id'] == candidate,
+    return dict(context=context, tokens=tokens, quant=delivery.get('quant'), winner=ranked[0]['id'] == candidate,
                 tier=options['profile_tier'] if ranked[0]['id'] == candidate else 'tier3a')
 
 
@@ -160,17 +160,24 @@ def finalists(directory, inputs, gpus, contenders, ranked, options):
     return refs
 
 
-def evidence(directory, name, ref):
-    """Only consume pinned evidence. A missing or stale profile never changes the score."""
+def verified_evidence(directory, name, ref):
+    """Reopen the exact Tier-3 bytes against the certified finalist's identity."""
     if not isinstance(ref, dict) or name != ref.get('candidate_id') or not ref.get('sha256'):
         return None
     try:
         job = _identity(directory, name, ref['gpu_uuid'])
         data = _read(directory, 'lab', name, kp.FILE, limit=kp.MAX_BYTES)
         if hashlib.sha256(data).hexdigest() == ref['sha256']:
-            return kp.summary(_verify(data, job))
+            return data, _verify(data, job), job
     except (KeyError, TypeError, ValueError, IndexError, OSError, AttributeError, RecursionError):
         return None
+
+
+def evidence(directory, name, ref):
+    """A missing or stale profile never changes the score."""
+    if verified := verified_evidence(directory, name, ref):
+        return kp.summary(verified[1])
+    return None
 
 
 def feedback(directory, parent):

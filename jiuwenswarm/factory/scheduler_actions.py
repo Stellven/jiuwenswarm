@@ -889,10 +889,20 @@ def _repair_target(host, task, graph, node, contracts, cc_id, known, selected):
     return entry.get('version'), release_digest(ccs_root() / entry['folder'])
 
 
+def request_profile_gap(store, task_id, node_id, evidence_id, op_type, *, turn=None):
+    """Submit an enrolled measured gap through ordinary capsule-request admission."""
+    from . import profile_gaps
+    config = profile_gaps.controls(store.get_task(task_id))
+    if config is None or op_type not in config['targets']:
+        return dict(admitted=False, problems=['Profile gap target is not enrolled'])
+    request = profile_gaps.request_packet(config['targets'][op_type], evidence_id, op_type)
+    return request_cc(store, task_id, node_id, request, turn=turn)
+
+
 def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=None):
     """Record a capsule fix/revise/new request, hold the node awaiting it and hand it to the CC factory seam."""
     from jiuwenswarm.ccv2.ccv2 import ID
-    from . import cc_factory, cc_proposal_intake, rsi_cc_requests
+    from . import cc_factory, cc_proposal_intake, profile_gaps, rsi_cc_requests
     from .scheduler import _authenticated_turn, _refuse, catalog
     from .taskgraph import _apply_patch
     if hasattr(store, '_check'):
@@ -941,6 +951,22 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
                     found.append('RSI proposal replay conflicts with the admitted request')
             if node.get('hold'):
                 found.append('The node already has an active hold')
+        gap = None
+        config = profile_gaps.controls(task) if kind == 'new' and not found and not proposal else None
+        if config and cc in config['targets'].values():
+            evidence = request['evidence_ids']
+            if len(evidence) == 1:
+                gap = next((row for row in profile_gaps.nominations(host, task_id, config, evidence[0])
+                            if row['request'] == request), None)
+            if gap is None:
+                return dict(admitted=False, problems=['Request does not match an enrolled measured profile gap'])
+            issued = _authenticated_turn(host, task_id, turn) if turn is not None else None
+            if turn is not None and (not issued or issued[0]['node_id'] != node_id):
+                return dict(admitted=False, problems=['Profile gap requires an authenticated Scheduler turn'])
+            if decision := profile_gaps.lock_attempt(host, task_id, node_id, config, gap):
+                return decision
+            if node.get('hold'):
+                found.append('The node already has an active hold')
         known = catalog()
         selected = selected_capsules(host, task_id, node_id)
         available = known.keys() | selected.keys()
@@ -955,14 +981,17 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
         version, release = None, None
         if not owner and not stale and not found and kind in ('fix', 'revise'):
             version, release = _repair_target(host, task, graph, node, contracts, cc, known, selected)
-            if not release and proposal and proposal['mode'] == 'direct':
+            roi = proposal and proposal['mode'] == 'direct' and (
+                host.read(task_id, proposal['finding_id'])['kind'] == rsi_cc_requests.ROI_ROUTE)
+            if proposal and proposal['mode'] == 'direct' and (not release or roi):
                 from jiuwenswarm.ccv2.ccv2 import Host
                 from . import cc_exact_patch
                 try:
                     cc_exact_patch.profile_for(host, task_id, proposal)
                     parent, _ = Host(host.home / 'ccstore').release(proposal['parent_release'])
-                    if parent['id'] != cc:
-                        raise ValueError('Enrolled parent belongs to a different capsule')
+                    if parent['id'] != cc or (release and node.get('final_contract') and
+                            release != proposal['parent_release']):
+                        raise ValueError('Enrolled parent differs from the current repair binding')
                     version, release = parent['version'], proposal['parent_release']
                 except (ValueError, OSError) as exc:
                     found.append(f'Cannot resolve the enrolled direct parent: {exc}')
@@ -982,11 +1011,23 @@ def request_cc(store, task_id, node_id, request, by='scheduler-agent', *, turn=N
             evidence_ids=request['evidence_ids'], why=request['why'], by=by, at=now,
             target_version=version, target_release=release, deadline=now + CC_REQUEST_DEADLINE_S,
             **({'rsi_proposal_id': proposal['proposal_id']} if proposal else {}),
+            **({'profile_gap': {key: gap[key] for key in (
+                'profile_bindings', 'intake_sha256', 'parent_source_digest', 'profile_sha256')}} if gap else {}),
             turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
             limitations='A request for a capsule fix, revision or new capsule; the node waits for it.')
         if not node.get('hold'):
             _apply_patch(host, task_id, {'hold': [dict(node_id=node_id, reason=AWAITING_CC + row['obs_id'])]},
                          graph['rev'], 0, operator=True)
+        if gap:
+            gap.pop('request')
+            host_record(host, task_id, profile_gaps.KIND, dict(gap, request_id=row['obs_id'], node_id=node_id),
+                        by='scheduler', module=MODULE, limitations='Measured profile gap linked to the existing capsule request.')
+            sent = dict(to='cc_factory', target='cc_factory', request_id=row['obs_id'], node_id=node_id,
+                        capsule=cc, queued=True, deadline=min(row['deadline'],
+                                                             now + cc_factory.launch_budget(host, task_id)))
+            host_record(host, task_id, 'cc_request_dispatch', sent, by='controller', module=MODULE,
+                        limitations='The profile gap awaits the existing Factory qualification worker.')
+            return dict(admitted=True, outcome='cc_requested', node_id=node_id, request_id=row['obs_id'], sent=sent)
         if proposal:
             # Commit the queue item together with the hold, including provider/operator deliveries.
             direct = proposal['mode'] == 'direct'
@@ -1091,8 +1132,8 @@ def pending_cc_wait(store, task_id):
     return None
 
 
-def cancel_cc_request(host, task_id, request_id, reason):
-    """Operator action. Release only this request's hold, preserving the final and its checks."""
+def cancel_cc_request(host, task_id, request_id, reason, *, by='operator'):
+    """Release only this request's hold, preserving the final and its checks."""
     from .scheduler import _graph
     from .taskgraph import _apply_patch
     if not _text(reason):
@@ -1100,6 +1141,8 @@ def cancel_cc_request(host, task_id, request_id, reason):
     with host._transaction():
         request = next((r for r in open_cc_requests(host, task_id) if r['obs_id'] == request_id), None)
         if request is None:
+            if by == 'controller':
+                return None
             raise ValueError(f'No open capsule request {request_id} in task {task_id}')
         graph = _graph(host, task_id)
         node = next(n for n in graph['nodes'] if n['node_id'] == request['node_id'])
@@ -1107,8 +1150,8 @@ def cancel_cc_request(host, task_id, request_id, reason):
             _apply_patch(host, task_id, {'release': [dict(node_id=node['node_id'], reason=reason)]},
                          graph['rev'], 0, operator=True)
         return host_record(host, task_id, CC_RESOLVED_KIND, dict(request_id=request_id, node_id=node['node_id'],
-                           how='cancelled', reason=reason, by='operator', at=time.time()), by='operator', module=MODULE,
-                           limitations='The operator cancelled this capsule request.')
+                           how='cancelled', reason=reason, by=by, at=time.time()), by=by, module=MODULE,
+                           limitations='The capsule request closed without selection.')
 
 
 def _pause_request(host, task_id, reason):
@@ -1149,6 +1192,12 @@ def poll_cc_requests(store, task_id):
             continue
         how = f'qualified release of {cc} ({selected["version"]})' if selected else None
         expired = snapshot['at'] >= deadline if registered_at is None else registered_at > deadline
+        if request.get('profile_gap') and not selected and (expired or snapshot['terminal']):
+            terminal = snapshot['terminal']
+            reason = 'Profile gap qualification ' + (terminal['outcome'] if terminal else 'expired')
+            if closed := cancel_cc_request(host, task_id, request_id, reason, by='controller'):
+                done.append(closed)
+            continue
         if expired:
             reason = f'Capsule request {request_id} for {cc} reached its deadline'
             already_expired = any(v['request_id'] == request_id for _, v, _ in _records(host, task_id, 'cc_request_expired'))
@@ -1184,6 +1233,10 @@ def poll_cc_requests(store, task_id):
                         cc_factory.launch_proposal_request(host, task_id, request_id)
                 except (ValueError, TypeError, OSError) as exc:
                     reason = f'CC Factory intake error for request {request_id}: {exc}'
+                    if request.get('profile_gap'):
+                        if closed := cancel_cc_request(host, task_id, request_id, reason, by='controller'):
+                            done.append(closed)
+                        continue
                     host_record(host, task_id, 'cc_request_dispatch', dict(dispatch, queued=False,
                                 stop_reason=reason), by='controller', module=MODULE,
                                 limitations='Built-in CC Factory launch failed before qualification.')
@@ -1398,7 +1451,10 @@ def run_replans(store, task_id):
                 continue
             planner = _replanner()
             if planner is None and os.environ.get('FACTORY_REPLANNER', '').strip().lower() not in {'none', 'off', '0', 'false'}:
-                if getattr(host, 'home', None) and (Path(host.home) / 'planner_handoff' / 'metadata.json').is_file():
+                if getattr(host, 'home', None) and any(
+                        folder.joinpath('metadata.json').is_file()
+                        for folder in (Path(host.home) / 'planner_handoff',
+                                       Path(host.home) / 'planner_handoff' / task_id)):
                     from .ai_planner import replan_for_scheduler
                     planner = replan_for_scheduler
             if planner is None:

@@ -670,7 +670,12 @@ class ScopedStore:
     def append_observation(self, task_id, record):
         self._agent_id(record.get('obs_id'))
         if 'host_run' in record or record.get('kind') in {'build_result', 'lab_result', 'evaluation', 'admission', 'operator_intervention', 'taskgraph_patch', 'branch_workbench_operation', 'lab_request', 'lab_report', 'lab_answer', 'node_check',
-                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'actor_turn_unavailable', 'operator_contract_revision', 'reuse_decision'}:
+                                                                            'node_contract_final', 'node_contract_refusal', 'prior_artifact', 'host_reading', 'capped_run', 'operator_halt', 'operator_input', 'attempt_excused', 'operator_pause', 'actor_turn_unavailable', 'operator_contract_revision', 'reuse_decision',
+                                                                            'cc_gap_request', 'cc_wave_dispatch', 'cc_wave_finding', 'cc_roi_repair_nomination',
+                                                                            'cc_roi_repair_route', 'cc_profile_evidence_route',
+                                                                            'cc_profile_release_offer', 'cc_managed_decode_profile',
+                                                                            'cc_campaign_wave_commit', 'cc_lane_offer',
+                                                                            'cc_profile_gap_enrollment'}:
             raise ScopeDenied('Observation fields are reserved for the host')
         self._check(task_id, write=True)
         return self._store.append_observation(task_id, record)

@@ -166,7 +166,7 @@ def precision_patch(bundle):
     return ''.join(patch).encode()
 
 
-@pytest.mark.parametrize('scenario', ['new', 'indirect', 'direct',
+@pytest.mark.parametrize('scenario', ['new', 'indirect', 'direct', 'roi',
     pytest.param('native', marks=pytest.mark.skipif(not os.environ.get('FACTORY_CC_PATCH_TEST_IMAGE'),
         reason='Set FACTORY_CC_PATCH_TEST_IMAGE to a local digest-pinned Python image'))])
 def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
@@ -175,7 +175,7 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
     monkeypatch.delenv('FACTORY_CC_FACTORY', raising=False)
     workspace, home = tmp_path / 'controller', tmp_path / 'factory'
     native = scenario == 'native'
-    mode = 'direct' if native else scenario
+    mode = 'direct' if native or scenario == 'roi' else scenario
     why = 'Measure the full error for mixed integer and floating-point tensors' if native else 'Handle negative token reservations'
     finding = rsi_finding(workspace, why)
     spec = copy.deepcopy(intake)
@@ -218,8 +218,36 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
             entry = tmp_path / 'intake.json'
             entry.write_bytes(json.dumps(spec).encode())
             options['request_intakes'] = {cc: dict(path=str(entry), sha256=hashlib.sha256(entry.read_bytes()).hexdigest())}
+        fixture_contract = contract_file(tmp_path, why)
+        repair_controls = {}
+        if scenario == 'roi':
+            from jiuwenswarm.factory import cc_scorecard, taskgraph
+
+            store.create_task(dict(task_id='wave-one', objective='Historical dispatch', contract_id=str(fixture_contract)))
+            seed_plan(store, store.get_task('wave-one'))
+            receipts = []
+            for wave in range(1, 4):
+                observed = store.append_observation('wave-one', dict(
+                    kind='cc_wave_finding', host_run=cc_scorecard.PROVENANCE,
+                    values=dict(node_id='inspect', cc_id=cc, release=parent, build_passed=False, parity_passed=None)))
+                receipts.append(dict(dispatch_id=f'dispatch-{wave}', wave_id=f'wave-{wave}', wave_number=wave,
+                    target_profile='bluezone-sm89', cc_id=cc, release=parent, finding_id=observed['obs_id'],
+                    build_passed=False, parity_passed=None, control_tok_s=None, candidate_tok_s=None, gpu_minutes=0))
+            cc_scorecard.record_wave_receipts(store, 'wave-one', receipts)
+            graph = plan_get(store, 'wave-one')
+            store.append_observation('wave-one', dict(kind=taskgraph.KIND, values=dict(
+                task_id='wave-one', rev=graph['rev'] + 1, parent_rev=graph['rev'], decision_rev=1,
+                origin='decision', patch={'update': [dict(node_id='inspect', state='done',
+                    evidence_ids=[observed['obs_id']], reason='Completed original consumer')]})))
+            report = cc_scorecard.compute_scorecard(receipts, releases={cc: parent}, target_profile='bluezone-sm89')
+            proposed, = report['rsi_nominations']
+            nomination = cc_scorecard.publish_repair_nomination(store, 'wave-one', proposed)
+            assert plan_get(store, 'wave-one')['nodes'][0]['state'] == 'done'
+            repair_controls = {'cc_roi_repair': dict(source_task='wave-one', nomination_id=nomination['obs_id'],
+                                                    node_id='inspect', check_profile=operation)}
         store.create_task(dict(task_id='task', objective='Verify an RSI capsule change',
-            contract_id=str(contract_file(tmp_path, why)), constraints={'cc_factory': options}, allowed_effects=['process.exec']))
+            contract_id=str(fixture_contract), constraints={'cc_factory': options, **repair_controls},
+            allowed_effects=['process.exec']))
         seed_plan(store, store.get_task('task'))
         if mode == 'indirect':
             original = cc_factory.run(store, 'task', intake, request(store), runner=role_runner(reserve=ARGUMENT))
@@ -229,9 +257,17 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
             catalog = scheduler.catalog()
             catalog[cc] = dict(version='1.0.0', folder=str(bundle))
             monkeypatch.setattr(scheduler, 'catalog', lambda: catalog)
-        evidence = store.append_observation('task', dict(kind='operation_example',
-            values=profile['regression'] if native else {'tokens': -1}))
-        proposal = dict(mode=mode, cc=cc, finding_ref=finding, finding_id=evidence['obs_id'],
+        if scenario == 'roi':
+            routed = rsi_cc_requests.route_nomination(store, 'wave-one', nomination['obs_id'], 'task', 'inspect')
+            evidence_id = routed['finding_id']
+            enrollment = store.read('task', evidence_id)['values']
+            assert enrollment['source_finding_id'] == observed['obs_id']
+            assert routed['direct']['parent_release'] == parent
+        else:
+            evidence = store.append_observation('task', dict(kind='operation_example',
+                values=profile['regression'] if native else {'tokens': -1}))
+            evidence_id = evidence['obs_id']
+        proposal = dict(mode=mode, cc=cc, finding_ref=finding, finding_id=evidence_id,
                         why=why, capability=operation)
         if mode == 'direct':
             proposal['parent_release'] = parent
@@ -240,8 +276,47 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
         path.write_text(json.dumps(proposal))
         args = ['rsi/cli/index.js', 'cc-request', '--workspace', workspace, '--factory-checkout', ROOT, '--home', home,
                 '--task', 'task', '--node', 'inspect', '--proposal', path, '--python', sys.executable, *extra]
-        submission = json.loads(node(*args))
-        assert json.loads(node(*args))['proposal_id'] == submission['proposal_id']
+        if scenario == 'roi':
+            from test_rsi_repair_case import invoke_node
+
+            routes = tmp_path / 'routes.json'
+            route = dict(routed, run_id=TRACE['factory_run_id'](str(home), 'task'), home=str(home),
+                factoryPath=str(ROOT), python=sys.executable,
+                success=dict(kind='node', operation=operation,
+                             inputs_sha256=TRACE['document_digest'](actor_inputs),
+                             output_path=['result'], expected=0))
+            routes.write_text(json.dumps({'routes': [route]}))
+            env = dict(os.environ, RSI_OPERATIONS_DIR=str(tmp_path), RSI_CC_ROUTES=str(routes))
+
+            def rsi(*args):
+                return json.loads(subprocess.check_output(['node', *map(str, args)], cwd=PACKAGE, env=env, text=True))
+
+            submission = rsi('--input-type=module', '-e', """
+                import {readFileSync} from 'node:fs';
+                import {openWorkspace} from './operations/workspace.mjs';
+                import {createRecord,digest} from './rsi/records/index.js';
+                import {acceptPacket,routesFromFile,sendDiagnosisProposal} from './operations/cc-handoff.mjs';
+                import {openRepair} from './operations/repair-cases.mjs';
+                const {controller:c}=openWorkspace(process.env.RSI_OPERATIONS_DIR);
+                const [route]=routesFromFile(process.env.RSI_CC_ROUTES);
+                const [source,why,patch]=process.argv.slice(1);
+                const action={mode:'direct',cc:route.direct.cc,why,patch:readFileSync(patch,'utf8'),route_pin:digest(route)};
+                const ref=c.store.put(createRecord({factory_id:c.factoryId,kind:'artifact',refs:[JSON.parse(source)],
+                  producer:{role:'orchestrator',skills:[],models:[]},payload:{artifact_type:'rsi_diagnosis_advisory',
+                  content:{summary:why,cc_request:action}}}));
+                c.store.transaction(()=>{
+                  openRepair(c,route,ref);
+                  c.store.appendEvent('rsi_cc_diagnosis_ready',{factory_id:c.factoryId,run_id:route.run_id,ref});
+                });
+                const sent=await sendDiagnosisProposal(c,[route],
+                  (run_id,proposal,route_pin)=>acceptPacket([route],{run_id,proposal,route_pin}));
+                console.log(JSON.stringify({...sent,finding:ref}));
+                c.store.close();
+            """, json.dumps(finding), why, patch)
+            finding = submission['finding']
+        else:
+            submission = json.loads(node(*args))
+            assert json.loads(node(*args))['proposal_id'] == submission['proposal_id']
         hint, = rsi_cc_requests.pending(store, 'task', 'inspect')
         assert hint['request']['evidence_ids'] == [submission['proposal_id']]
         turn = scheduler.issue_turn(store, 'task', 'inspect', 1, deadline_s=120)
@@ -287,7 +362,36 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
         dispatch = scheduler.bind_dispatch(store, 'task', current)
         assert dispatch['releases'][cc]['release'] == child['release']
         actor = actor_catalog([SOURCE.parent], home / 'ccstore', ['process.exec'], tmp_path, home, 'task', 'inspect')
-        actual = actor.host.call(actor.release_for(cc), operation, actor_inputs, grants=['process.exec'])
+        if scenario == 'roi':
+            def poll():
+                return rsi('--input-type=module', '-e', """
+                    import {openWorkspace} from './operations/workspace.mjs';
+                    import {acceptPacket,routesFromFile} from './operations/cc-handoff.mjs';
+                    import {pollRepair,recoverRepairs,repairCases} from './operations/repair-cases.mjs';
+                    import {digest} from './rsi/records/index.js';
+                    const {controller:c}=openWorkspace(process.env.RSI_OPERATIONS_DIR);
+                    const routes=routesFromFile(process.env.RSI_CC_ROUTES);
+                    recoverRepairs(c,routes);
+                    for (const state of repairCases(c)) {
+                      const route=routes.find(r=>r.run_id===state.run_id);
+                      await pollRepair(c,state,route,(enrolled,repair_proposal)=>acceptPacket(routes,
+                        {run_id:enrolled.run_id,route_pin:digest(enrolled),repair_proposal}));
+                    }
+                    console.log(JSON.stringify(repairCases(c)));
+                    c.store.close();
+                """)
+
+            waiting, = poll()
+            assert waiting['next'] == 'node' and waiting['release'] == child['release']
+            key = 'roi-repair-consumer'
+            import asyncio
+
+            asyncio.run(invoke_node(home, tmp_path, actor_inputs, key, cc=cc, operation=operation))
+            actual = host.status(key)
+            closed, = poll()
+            assert closed['case_id'] == waiting['case_id'] and closed['next'] == 'closed'
+        else:
+            actual = actor.host.call(actor.release_for(cc), operation, actor_inputs, grants=['process.exec'])
         assert actual['state'] == 'succeeded' and actual['outputs'] == expected, actual
         trace = TRACE['trace_run'](home, TRACE['factory_run_id'](str(home), 'task'), str(home), True)
         chosen = next(row for row in trace['cc_requests'] if row['request_id'] == sent['request_id'])

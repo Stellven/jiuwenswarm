@@ -103,6 +103,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
     from .cc_roles import release_kit
     from .cc_selection import require_selected_runner
     from .final_binding import frozen_binding, require_binding_current
+    from .profile_gaps import task_releases
     from .scheduler import extra_capsules
     from .scheduler_actions import require_running, selected_capsules
     from .store import Store
@@ -123,6 +124,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
         for pin in selected.values():
             registration = store.read(task_id, pin['registration'])['values']
             require_selected_runner(store.home / 'ccstore', pin, registration)
+        selected = task_releases(store, task_id) | selected
         extras = extra_capsules(store, pins) if pins and not scheduler else {}
         bound.update({cc: pin['release'] for cc, pin in extras.items()})
         if node_id:

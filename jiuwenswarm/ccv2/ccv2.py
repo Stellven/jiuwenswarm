@@ -148,11 +148,21 @@ def callable_entries(declaration):
     return {name: cap for name, cap in declaration.get('capabilities', {}).items() if 'serves' not in cap}
 
 
+def validate_profile_bindings(value):
+    try:
+        validate_schema('cc.schema.json', value, 'profileBindings')
+    except ValidationError as error:
+        path = '/profile_bindings' + ''.join(f'/{part}' for part in error.absolute_path)
+        raise CCError('INVALID_DECLARATION', f'{path}: {error.message}', path) from error
+
+
 def normalize(raw, *, legacy=False):
-    fields(raw, {'cc', 'id', 'version', 'bindings', 'capabilities', 'materials', 'defs', 'provenance'}, {'cc', 'id', 'version'})
+    fields(raw, {'cc', 'id', 'version', 'bindings', 'capabilities', 'materials', 'defs', 'provenance', 'profile_bindings'}, {'cc', 'id', 'version'})
     require(raw['cc'] == '2', 'UNSUPPORTED_VERSION', 'Expected protocol version 2')
     require(isinstance(raw['id'], str) and ID.fullmatch(raw['id']), 'INVALID_ID', 'Invalid capsule ID')
     require(isinstance(raw['version'], str) and re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', raw['version']), 'INVALID_VERSION', 'Use major.minor.patch')
+    if 'profile_bindings' in raw:
+        validate_profile_bindings(raw['profile_bindings'])
     result = deepcopy(raw)
     result.setdefault('defs', {})
     result.setdefault('capabilities', {})

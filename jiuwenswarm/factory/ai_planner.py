@@ -368,7 +368,9 @@ async def _handle_capability_gaps(
         )
         return catalog, selection, True
 
-    new_selection = plan_select.context(task_input, new_catalog)
+    if record.get('qualified_capsules'):
+        new_catalog = plan_catalog.load(new_catalog.get('roots'), qualified=record['qualified_capsules'])
+    new_selection = plan_select.context(task_input, new_catalog, cc_lifecycle=record.get('cc_lifecycle'))
     _write(run.directory / 'selection.json', new_selection)
     _write(run.directory / 'cc_resolution.json', new_selection['cc_resolution'])
     builtin_root = str(plan_catalog.CCS.resolve())
@@ -976,6 +978,8 @@ async def synthesize(
     compiler_version: str | None = None,
     expected_contract_digest: str | None = None,
     raw_contract_yaml: str | bytes | None = None,
+    cc_lifecycle: dict | None = None,
+    qualified_capsules: dict | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
     invoke = invoke or default_model_invoke()
@@ -1075,8 +1079,9 @@ async def synthesize(
         return run.status
 
     cc_root_str = str(Path(cc_root).resolve()) if cc_root else None
-    catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
-    selection = plan_select.context(task_input, catalog)
+    catalog = plan_catalog.load(cc_root, qualified=qualified_capsules) if qualified_capsules else (
+        plan_catalog.reload(cc_root) if cc_root else plan_catalog.load())
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=cc_lifecycle)
     selection['contract_digest'] = admission['contract_digest']
     selection['canonical_digest'] = admission['canonical_digest']
     _write(run.directory / 'selection.json', selection)
@@ -1155,6 +1160,8 @@ async def synthesize(
         selection_sha256=sel_sha,
         **({'cc_root': cc_root_str} if cc_root_str else {}),
         **({'capsule_advice': capsule_advice} if capsule_advice else {}),
+        **({'cc_lifecycle': cc_lifecycle} if cc_lifecycle is not None else {}),
+        **({'qualified_capsules': qualified_capsules} if qualified_capsules else {}),
         tla=tla_meta,
         rounds=[],
     )
@@ -1166,6 +1173,11 @@ async def synthesize(
         **({'cc_root': cc_root_str} if cc_root_str else {}),
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
     )
+
+    if selection.get('lifecycle_blockers'):
+        _write(run.directory / 'plan-record.json', record)
+        run.update(state='awaiting_lifecycle', phase=None, lifecycle_blockers=selection['lifecycle_blockers'])
+        return run.status
 
     if selection.get('missing_capabilities'):
         catalog, selection, parked = await _handle_capability_gaps(
@@ -1215,8 +1227,8 @@ async def synthesize(
     )
 
 
-async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS):
-    """Resume an ``awaiting_cc`` planning run after the CC Library builds the missing CC."""
+async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS, cc_lifecycle=None):
+    """Resume after capability synthesis or with a refreshed lifecycle policy for a parked plan."""
     invoke = invoke or default_model_invoke()
     run = PlanningRun.load(directory)
     if run.status.get('state') in {'succeeded', 'rejected'}:
@@ -1257,7 +1269,17 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='awaiting_cc', phase=None, error='CC validation problems: ' + '; '.join(val_problems))
         return run.status
 
-    selection = plan_select.context(task_input, catalog)
+    if cc_lifecycle is not None:
+        if run.status.get('state') != 'awaiting_lifecycle':
+            raise ValueError('Lifecycle policy can only be refreshed for a parked plan')
+        record['cc_lifecycle'] = cc_lifecycle
+    if record.get('qualified_capsules'):
+        catalog = plan_catalog.load(effective_cc_root, qualified=record['qualified_capsules'])
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+    if selection.get('lifecycle_blockers'):
+        _write(run.directory / 'plan-record.json', record)
+        run.update(state='awaiting_lifecycle', phase=None, lifecycle_blockers=selection['lifecycle_blockers'])
+        return run.status
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
 
@@ -1383,7 +1405,8 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     _write(run.directory / 'plan-record.json', record)
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)
-    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[], rounds=end_round)
+    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[],
+               lifecycle_blockers=[], rounds=end_round)
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
         invoke=invoke, request_cc=request_cc, cc_root=effective_cc_root, rounds=end_round, start_round=start_round,
@@ -1744,8 +1767,8 @@ def replay(directory):
     record_path = directory / 'plan-record.json'
     record = json.loads(record_path.read_text(encoding='utf-8')) if record_path.is_file() else {}
     cc_root = record.get('cc_root')
-    catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
-    selection = plan_select.context(task_input, catalog)
+    catalog = plan_catalog.reload(cc_root, qualified=record.get('qualified_capsules'))
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
     verdicts = []
     rounds_root = directory / 'rounds'
     round_dirs = (
