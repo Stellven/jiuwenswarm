@@ -11,7 +11,7 @@ import {
   buildContinuousRunSchedule,
   type HardwareProfileId,
 } from './cockpitModel';
-import { getApiBase } from '../../../utils/env';
+import { getApiBase, isTailnetCockpit } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
   cdrWaves?: CdrWavesPayload | null;
@@ -183,6 +183,14 @@ export function CdrWaveIntakeCard({
   };
 
   const handleSubmitSingleWave = async () => {
+    if (isTailnetCockpit()) {
+      if (!shapeSummary || shapeSummary.total > 256) {
+        setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 256 deliveries.' });
+        return;
+      }
+      await startCockpitRun(1, shapeSummary.total, false);
+      return;
+    }
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
@@ -225,28 +233,24 @@ export function CdrWaveIntakeCard({
     }
   };
 
-  const handleStartContinuousRun = async () => {
+  const startCockpitRun = async (iterations: number, deliveries: number, carryOver: boolean) => {
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
     }
-    const clampedK = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
-    const clampedN = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
-    setIterationsK(clampedK);
-    setDeliveriesPerRun(clampedN);
     setSubmitState({
       tone: 'info',
-      message: `Launching Continuous Run (${clampedK} iterations × ${clampedN} deliveries, carry_over_best=${carryOverBest ? 'latest' : 'off'})...`,
+      message: `Submitting ${iterations} × ${deliveries} deliveries to Cockpit...`,
     });
     try {
       const res = await cockpitApi.startContinuousRun({
         prompt: prompt.trim(),
         target_profile: targetProfile,
-        iterations_k: clampedK,
-        deliveries_per_run: clampedN,
+        iterations_k: iterations,
+        deliveries_per_run: deliveries,
         ...profiling,
         dimension_shape: intentPayload.dimension_shape,
-        carry_over_best: carryOverBest,
+        carry_over_best: carryOver,
         initial_parent_winner: parentWinner || null,
       });
       if (res.ok && res.campaign) {
@@ -261,7 +265,7 @@ export function CdrWaveIntakeCard({
         setSubmitState({
           tone: 'info',
           message:
-            'This :19210 preview port runs in read-only mode (HTTP 403). Use "Copy JSON" or launch on writable Studio to run all K iterations.',
+            'This Cockpit runs in read-only mode (HTTP 403). Use "Copy JSON" to export the run request.',
         });
         return;
       }
@@ -272,6 +276,14 @@ export function CdrWaveIntakeCard({
         message: `Continuous Run request failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
+  };
+
+  const handleStartContinuousRun = async () => {
+    const iterations = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
+    const deliveries = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
+    setIterationsK(iterations);
+    setDeliveriesPerRun(deliveries);
+    await startCockpitRun(iterations, deliveries, carryOverBest);
   };
 
   const handleStopAfterCurrent = async () => {
@@ -716,8 +728,9 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
+                disabled={isTailnetCockpit() && isRunningCampaign}
                 onClick={() => void handleSubmitSingleWave()}
-                data-testid="wave-intake-submit"
+                data-testid="factory-runs-wave-intake-submit"
               >
                 <Play size={11} aria-hidden />
                 <span>Launch C×D×R Wave</span>

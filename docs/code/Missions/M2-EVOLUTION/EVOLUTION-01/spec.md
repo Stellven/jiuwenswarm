@@ -26,3 +26,9 @@ built-in worker fails if its model endpoint, namespace isolation or GPU leases
 are unavailable. Candidate compilation and serving run in isolated processes.
 Certification identifies both leased GPUs and retains sampled VRAM and client
 latency evidence alongside parity and throughput.
+
+For GitHub #276, AC-005 covers opening the Tailnet root directly on Cockpit
+with the wave feed and Roofline accessible and no gateway connection attempt.
+The writable Cockpit accepts both a single-wave prompt and a continuous run.
+Managed Studio exposes Planner admission and reports legacy template launches
+disabled.

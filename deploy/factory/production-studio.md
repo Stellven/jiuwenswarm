@@ -33,7 +33,17 @@ model bridge configuration and `PYTHONPATH`. Protect the environment file with
 mode 0600. Run `systemctl --user daemon-reload` and
 `systemctl --user enable --now factory-production-studio.service`.
 
-Submit a campaign from the Factory Python environment:
+`GET /api/factory/runs` reports legacy template availability in
+`launch_enabled`. Managed Studio returns `false` and an empty
+`launch_templates` list because its Scheduler requires a Planner handoff.
+`FACTORY_LAUNCH_ENABLED` has no effect on either route. The legacy template
+roots, `FACTORY_LAUNCH_ROOT` and `FACTORY_LAUNCH_HOME_ROOT`, apply to
+unmanaged installations. For Studio's native run catalog, set
+`FACTORY_RUN_ROOTS` to the absolute directories containing Factory run
+homes. Use colon separators for multiple roots. Live demos have separate
+read-only registrations in `FACTORY_LIVE_DEMOS`.
+
+Submit a managed campaign from the Factory Python environment:
 
 ```sh
 python deploy/factory/submit_campaign.py --task-input campaign.yaml
