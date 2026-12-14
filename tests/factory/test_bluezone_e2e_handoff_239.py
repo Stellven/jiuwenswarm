@@ -23,7 +23,11 @@ def sha(data):
     ("bit_exact", [1, 3], "failed"),
     ("quality_non_inferiority", [1, 3], "completed"),
 ])
-def test_compiled_bluezone_launches_distinct_arms(policy, candidate_tokens, outcome, tmp_path, monkeypatch):
+@pytest.mark.parametrize("named_worker", [False, True])
+def test_compiled_bluezone_launches_distinct_arms(policy, candidate_tokens, outcome, tmp_path, monkeypatch,
+                                                 named_worker):
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
     stock, candidate = (tmp_path / name for name in ("stock-server", "llama-server"))
     for binary in (stock, candidate):
         binary.write_bytes(binary.name.encode())
@@ -34,8 +38,21 @@ def test_compiled_bluezone_launches_distinct_arms(policy, candidate_tokens, outc
     monkeypatch.setattr(adapter, "BLUEZONE_CUDA_LIB", lib)
     monkeypatch.setenv("FACTORY_LAB_NATIVE_BINARY", str(candidate))
     monkeypatch.setenv("FACTORY_LAB_STOCK_BINARY", str(stock))
+    first_gpu = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    second_gpu = "GPU-8541770f-4028-4dfb-ae75-2bfa84526470"
+    for gpu in (first_gpu, second_gpu):
+        (tmp_path / f"{gpu}.lock").touch()
+    monkeypatch.setenv("FACTORY_GPU_LOCK_DIR", str(tmp_path))
+    monkeypatch.delenv("FACTORY_LAB_NATIVE_GPU_DEVICE", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/inherited")
+    if named_worker:
+        monkeypatch.setenv("FACTORY_LAB_NATIVE_GPU_DEVICE", first_gpu)
+        monkeypatch.setattr(adapter, "_native_bluezone_gpu",
+                            lambda: {"device_uuid": first_gpu, "library_dir": str(lib)})
+    else:
+        monkeypatch.setattr(adapter.subprocess, "check_output", lambda *_a, **_kw:
+                            f"{first_gpu}, 00000000:10:00.0, 8.9\n{second_gpu}, 00000000:20:00.0, 8.9\n")
     monkeypatch.delenv("FACTORY_LAB_PROFILE", raising=False)
     monkeypatch.delenv("FACTORY_LAB_ADMISSION", raising=False)
 
@@ -91,18 +108,23 @@ def test_compiled_bluezone_launches_distinct_arms(policy, candidate_tokens, outc
     monkeypatch.setattr(sys, "argv", [adapter.__file__, str(package_path), str(output)])
     monkeypatch.setattr(adapter, "gpu_telemetry", lambda: {})
     monkeypatch.setattr(adapter, "_wait_for_server", lambda *_: None)
+    monkeypatch.setattr(adapter, "await_server", lambda *_: None)
 
     calls = []
     payloads = []
 
     def run_process(argv, port, log, env, benchmark, *, cuda):
-        assert cuda and env["CUDA_VISIBLE_DEVICES"] == "1"
-        assert env["LD_LIBRARY_PATH"].split(":") == [str(tmp_path), str(lib), "/inherited"]
+        selected = first_gpu if named_worker else second_gpu
+        assert cuda and env["CUDA_VISIBLE_DEVICES"] == selected
+        with pytest.raises(RuntimeError, match="already reserved"), gpu_locks([selected]):
+            pytest.fail("The paired evaluation lost its GPU lease")
+        expected_libraries = [str(lib), str(tmp_path)] if named_worker else [str(tmp_path), str(lib), "/inherited"]
+        assert env["LD_LIBRARY_PATH"].split(":") == expected_libraries
         assert argv.count("-ngl") == 1 and argv[argv.index("-ngl") + 1] == "99"
         assert not any(arg.startswith("-ngl=") for arg in argv)
         assert argv[argv.index("-m") + 1] == str(pack_dir / "granite.gguf")
         calls.append((argv, env, log))
-        return benchmark(port, lambda: None, None, None), 23, 7 * 2**20
+        return benchmark(port, lambda: None, lambda: ("offloaded 18/23 layers to GPU",), None), 23, 7 * 2**20
 
     def complete(_port, payload):
         payloads.append(dict(payload))

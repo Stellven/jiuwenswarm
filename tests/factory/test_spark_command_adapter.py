@@ -171,7 +171,7 @@ def test_preflight_leaves_other_routes_alone(source_package, monkeypatch, capsys
     ("native_x86_64", None, "CUDA library is missing"),
 ])
 def test_bluezone_stage1_preflight_checks_worker_without_preparing_payloads(
-    source_package, monkeypatch, capsys, mode, observed, expected,
+    source_package, tmp_path, monkeypatch, capsys, mode, observed, expected,
 ):
     package, path = source_package
     package["contract"]["document"]["extensions"] = {adapter.PAIRED_VERIFICATION_EXTENSION: {}}
@@ -182,10 +182,15 @@ def test_bluezone_stage1_preflight_checks_worker_without_preparing_payloads(
         monkeypatch.setenv("FACTORY_LAB_EXECUTION_MODE", mode)
     else:
         monkeypatch.delenv("FACTORY_LAB_EXECUTION_MODE", raising=False)
-    probe = Mock(return_value={"cuda_series": observed})
+    device = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    monkeypatch.setenv("FACTORY_GPU_LOCK_DIR", str(tmp_path))
+    (tmp_path / f"{device}.lock").touch()
+    probe = Mock(return_value={"cuda_series": observed, "device_uuid": device})
     if observed is None:
         probe.side_effect = FileNotFoundError("CUDA library is missing")
     monkeypatch.setattr(adapter, "_native_bluezone_gpu", probe)
+    initialize = Mock()
+    monkeypatch.setattr(adapter, "_check_cuda_initialization", initialize)
     prepare = Mock()
     monkeypatch.setattr(adapter, "_native_candidate", prepare)
 
@@ -197,6 +202,7 @@ def test_bluezone_stage1_preflight_checks_worker_without_preparing_payloads(
     else:
         assert output == ""
     assert probe.call_count == int(mode is not None)
+    assert initialize.call_count == int(not expected)
     prepare.assert_not_called()
 
 
@@ -605,7 +611,7 @@ def test_bluezone_candidate_only_preparation_checks_the_sealed_binary(
     monkeypatch.setattr(adapter, "_native_bluezone_gpu", lambda: gpu)
 
     launch = adapter.prepare_native_pair(document, directory=tmp_path, native_gpu=True)
-    assert launch.keywords == {"binaries": {None: (binary, digest)}, "gpu": gpu}
+    assert launch.keywords == {"binaries": {None: (binary, digest)}, "gpu": gpu, "sealed_gpu_launch": True}
     with pytest.raises(ValueError, match="FACTORY_LAB_STOCK_BINARY"):
         adapter.prepare_native_pair(document, "sha256:" + "a" * 64, directory=tmp_path, native_gpu=True)
     with pytest.raises(ValueError, match="requires a CPU engine"):
@@ -694,7 +700,7 @@ def test_bluezone_native_gpu_launch_requires_real_offload(
 
     monkeypatch.setattr(adapter, "_run_llama_process", run_process)
     args = (document, "test-request", tmp_path / "model.gguf", [], 0, 0, tmp_path / "server.log")
-    options = dict(binaries={None: (binary, digest)}, gpu=gpu, benchmark=measure)
+    options = dict(binaries={None: (binary, digest)}, gpu=gpu, benchmark=measure, sealed_gpu_launch=True)
     if not layers:
         with pytest.raises(ValueError, match="did not confirm positive CUDA layer offload"):
             adapter.run_native_x86_engine(*args, **options)
@@ -706,3 +712,150 @@ def test_bluezone_native_gpu_launch_requires_real_offload(
     assert launch["native_gpu"]["device_uuid"] == device
     assert launch["executable_sha256"] == digest
     assert launch["peak_memory_boundary"] == "nvidia_smi_sampled_process_vram"
+
+
+
+@pytest.mark.parametrize("stage1", [False, True])
+def test_bluezone_command_holds_one_physical_lease_for_the_complete_run(
+    tmp_path, monkeypatch, stage1,
+):
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    device = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    other = "GPU-8541770f-4028-4dfb-ae75-2bfa84526470"
+    for uuid in (device, other):
+        (tmp_path / f"{uuid}.lock").touch()
+    monkeypatch.setenv("FACTORY_GPU_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("FACTORY_LAB_PROFILE", "bluezone-sm89")
+    monkeypatch.setenv("FACTORY_LAB_NATIVE_GPU_DEVICE", device)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    gpu = {"device_uuid": device}
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", lambda: gpu)
+    package = tmp_path / "package.json"
+    extensions = ({adapter.PAIRED_VERIFICATION_EXTENSION: {}} if stage1 else {})
+    package.write_text(json.dumps({"contract": {"document": {"extensions": extensions}}}))
+    monkeypatch.setattr(sys, "argv", [str(adapter.__file__), str(package), str(tmp_path / "output")])
+
+    def run_package(*args, gpu):
+        assert gpu["device_uuid"] == device
+        with pytest.raises(RuntimeError, match="already reserved"), gpu_locks([device]):
+            pytest.fail("The worker lost its lease")
+        with gpu_locks([other]):
+            return 0
+
+    monkeypatch.setattr(adapter, "_run_package", run_package)
+    assert adapter.main() == 0
+    with gpu_locks([device]):
+        pass
+
+
+def test_bluezone_preflight_does_not_initialize_a_busy_gpu(tmp_path, monkeypatch, capsys):
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    device = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    (tmp_path / f"{device}.lock").touch()
+    monkeypatch.setenv("FACTORY_GPU_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("FACTORY_LAB_PROFILE", "bluezone-sm89")
+    monkeypatch.setenv("FACTORY_LAB_NATIVE_GPU_DEVICE", device)
+    monkeypatch.setattr(adapter, "_native_bluezone_gpu", lambda: {"device_uuid": device})
+    initialize = Mock()
+    monkeypatch.setattr(adapter, "_check_cuda_initialization", initialize)
+    package = tmp_path / "package.json"
+    package.write_text(json.dumps({"contract": {"document": {}}, "lab_task": {}}))
+
+    with gpu_locks([device]):
+        assert adapter.preflight(package) == 3
+    assert "native_gpu_not_ready:" in capsys.readouterr().out
+    initialize.assert_not_called()
+
+
+def test_bluezone_compiled_preflight_initializes_each_selected_legacy_gpu(tmp_path, monkeypatch, capsys):
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    first = "GPU-8541770f-4028-4dfb-ae75-2bfa8452646f"
+    second = "GPU-8541770f-4028-4dfb-ae75-2bfa84526470"
+    for uuid in (first, second):
+        (tmp_path / f"{uuid}.lock").touch()
+    monkeypatch.setenv("FACTORY_GPU_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("FACTORY_LAB_PROFILE", "bluezone-sm89")
+    monkeypatch.delenv("FACTORY_LAB_NATIVE_GPU_DEVICE", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    monkeypatch.setenv("LD_PRELOAD", "/unexpected/library.so")
+    monkeypatch.setattr(adapter.subprocess, "check_output", lambda *_a, **_kw:
+                        f"{second}, 00000000:20:00.0, 8.9\n{first}, 00000000:10:00.0, 8.9\n")
+    package = tmp_path / "package.json"
+    package.write_text(json.dumps({
+        "contract": {"document": {}},
+        "lab_task": {"extensions": {"factory.lab-package-v2": {}}},
+    }))
+
+    def run(argv, *, env, capture_output, text, timeout):
+        assert argv[-1] == "2"
+        assert env["CUDA_VISIBLE_DEVICES"] == f"{second},{first}"
+        assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+        assert "LD_PRELOAD" not in env
+        for gpu in (first, second):
+            with pytest.raises(RuntimeError, match="already reserved"), gpu_locks([gpu]):
+                pytest.fail("Preflight initialized a GPU without a lease")
+        return adapter.subprocess.CompletedProcess(argv, 1, stderr="CUDA context initialization failed (46)")
+
+    monkeypatch.setattr(adapter.subprocess, "run", run)
+    assert adapter.preflight(package) == 3
+    assert "native_gpu_not_ready: CUDA initialization failed" in capsys.readouterr().out
+    with gpu_locks([first, second]):
+        pass
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_cuda_runtime_probe_initializes_the_selected_devices(monkeypatch, fail):
+    import ctypes
+
+    runtime = Mock()
+
+    def count(pointer):
+        pointer._obj.value = 2
+        return 0
+
+    runtime.cudaGetDeviceCount.side_effect = count
+    runtime.cudaSetDevice.return_value = 0
+    runtime.cudaFree.side_effect = [0, 46 if fail else 0]
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: runtime)
+    monkeypatch.setattr(sys, "argv", ["-c", "libcudart.so", "2"])
+    if fail:
+        with pytest.raises(SystemExit, match="CUDA context initialization on device 1 returned 46"):
+            exec(adapter._CUDA_INITIALIZATION_PROBE, {})
+    else:
+        exec(adapter._CUDA_INITIALIZATION_PROBE, {})
+    assert [call.args for call in runtime.cudaSetDevice.call_args_list] == [(0,), (1,)]
+    assert runtime.cudaFree.call_count == 2
+
+
+
+@pytest.mark.parametrize(("extensions", "problem"), [
+    ({"factory.ifbench": {"config": "sealed.toml"}}, "Live IFBench config"),
+    ({"factory.ifbench": {"bundle": "/bundle"}, "factory.sol-execbench": {}}, "Live SOL-ExecBench"),
+    ({"factory.ifbench": {"bundle": "/bundle"}}, None),
+])
+def test_bluezone_only_accepts_ifbench_evidence_import_without_gpu_pins(
+    tmp_path, monkeypatch, capsys, extensions, problem,
+):
+    package = tmp_path / "package.json"
+    package.write_text(json.dumps({"contract": {"document": {"extensions": extensions}}}))
+    monkeypatch.setenv("FACTORY_LAB_PROFILE", "bluezone-sm89")
+    monkeypatch.setattr(sys, "argv", [str(adapter.__file__), str(package), str(tmp_path / "out")])
+    lease = Mock()
+    monkeypatch.setattr(adapter, "_bluezone_execution", lease)
+    run_package = Mock(return_value=0)
+    monkeypatch.setattr(adapter, "_run_package", run_package)
+
+    if problem:
+        assert adapter.preflight(package) == 3
+        assert problem in capsys.readouterr().out
+        with pytest.raises(ValueError, match=problem):
+            adapter.main()
+        run_package.assert_not_called()
+    else:
+        assert adapter.preflight(package) == 0
+        assert adapter.main() == 0
+        run_package.assert_called_once()
+    lease.assert_not_called()

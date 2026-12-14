@@ -17,6 +17,7 @@ Supports:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 import hashlib
@@ -1722,7 +1723,8 @@ def run_docker_oci_engine(
 
 def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id: str, model_path: Path,
                              ngl: int, files_dir: Path, min_decode_tps, *,
-                             native_x86: bool = False, cuda: bool = False) -> tuple[dict, dict, list[str], dict]:
+                             native_x86: bool = False, cuda: bool = False,
+                             gpu: dict | None = None) -> tuple[dict, dict, list[str], dict]:
     """Resolve and execute each admitted v2 test independently, with no v1 smoke fallback."""
     from jiuwenswarm.factory.lab_packaging import WAVE_COMPARISON_EXTENSION
 
@@ -1809,7 +1811,7 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                             binary = _native_candidate(release_doc, Path(directory), cuda=cuda)
                         live, execution = run_native_x86_engine(
                             release_doc, request_id, model_path, [], 0, 99 if cuda else 0, log_path,
-                            binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda,
+                            binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda, gpu=gpu,
                         )
                 else:
                     launch = {"arm_name": arm} if launch_arms else {}
@@ -2022,8 +2024,10 @@ def _native_bluezone_gpu():
     """Verify the worker's selected physical GPU and locally available CUDA runtime."""
     import ctypes
 
+    from jiuwenswarm.factory.gui_wave_isolation import GPU_UUID
+
     device = os.environ.get("FACTORY_LAB_NATIVE_GPU_DEVICE", "")
-    if not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", device):
+    if not GPU_UUID.fullmatch(device):
         raise ValueError("FACTORY_LAB_NATIVE_GPU_DEVICE must pin a single physical NVIDIA GPU UUID")
     library_path = os.environ.get("FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH")
     if not library_path or not Path(library_path).is_absolute():
@@ -2035,7 +2039,7 @@ def _native_bluezone_gpu():
     observed = subprocess.check_output([
         "nvidia-smi", "--id", device, "--query-gpu=uuid,compute_cap,driver_version",
         "--format=csv,noheader,nounits",
-    ], text=True, timeout=10)
+    ], text=True, timeout=3)
     fields = [field.strip() for field in observed.strip().split(",")]
     if len(fields) != 3 or fields[0] != device or fields[1] != "8.9" or not re.fullmatch(r"\d+(?:\.\d+)+", fields[2]):
         raise ValueError("The configured native Bluezone GPU did not report its pinned UUID, SM89 and driver")
@@ -2063,9 +2067,107 @@ def _prepare_native_gpu(expected_series, *, native_gpu):
     return gpu
 
 
-def prepare_native_pair(document, baseline_image=None, *, directory, native_gpu=False):
+def _legacy_bluezone_gpus():
+    """Resolve the operator's PCI-ordered CUDA device selection into physical UUIDs."""
+    from jiuwenswarm.factory.gui_wave_isolation import GPU_UUID
+
+    observed = subprocess.check_output([
+        "nvidia-smi", "--query-gpu=uuid,pci.bus_id,compute_cap", "--format=csv,noheader,nounits",
+    ], text=True, timeout=3)
+    inventory = [tuple(field.strip() for field in row.split(",")) for row in observed.splitlines()]
+    if not inventory or any(
+        len(row) != 3 or not GPU_UUID.fullmatch(row[0])
+        or not re.fullmatch(r"[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", row[1])
+        for row in inventory
+    ):
+        raise ValueError("Could not enumerate physical Bluezone GPUs by PCI address")
+    inventory.sort(key=lambda row: int(re.sub(r"[:.]", "", row[1]), 16))
+    available = {device: capability for device, _, capability in inventory}
+    selection = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if selection is None:
+        selection = ",".join(device for device, _, _ in inventory[:2])
+    devices = []
+    for entry in selection.split(","):
+        if re.fullmatch(r"0|[1-9][0-9]*", entry) and len(entry) < 10 and int(entry) < len(inventory):
+            entry = inventory[int(entry)][0]
+        if entry in devices or available.get(entry) != "8.9":
+            raise ValueError("CUDA_VISIBLE_DEVICES must select distinct physical Bluezone SM89 GPUs")
+        devices.append(entry)
+    return {"device_uuids": devices}
+
+
+def _bluezone_devices(gpu):
+    return [gpu["device_uuid"]] if "device_uuid" in gpu else gpu["device_uuids"]
+
+
+def _bluezone_cuda_environment(env, gpu):
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(_bluezone_devices(gpu))
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    for key in ("LD_PRELOAD", "LD_AUDIT", "NVIDIA_VISIBLE_DEVICES"):
+        env.pop(key, None)
+
+
+# A subprocess keeps CUDA in a fresh process with only the leased GPUs visible.
+# cudaFree(NULL) initializes a primary context on the selected runtime device.
+_CUDA_INITIALIZATION_PROBE = """
+import ctypes
+import sys
+
+runtime = ctypes.CDLL(sys.argv[1])
+count = ctypes.c_int()
+status = runtime.cudaGetDeviceCount(ctypes.byref(count))
+if status != 0 or count.value != int(sys.argv[2]):
+    sys.exit(f"cudaGetDeviceCount returned {status} with {count.value} visible devices")
+for device in range(count.value):
+    status = runtime.cudaSetDevice(device)
+    if status != 0:
+        sys.exit(f"cudaSetDevice({device}) returned {status}")
+    status = runtime.cudaFree(ctypes.c_void_p())
+    if status != 0:
+        sys.exit(f"CUDA context initialization on device {device} returned {status}")
+"""
+
+
+def _check_cuda_initialization(gpu):
+    env = dict(os.environ)
+    _bluezone_cuda_environment(env, gpu)
+    if "device_uuid" in gpu:
+        library_dir = Path(gpu["library_dir"])
+        library = str(library_dir / gpu["runtime_library"])
+        env["LD_LIBRARY_PATH"] = str(library_dir)
+    else:
+        library = "libcudart.so"
+        paths = [str(BLUEZONE_CUDA_LIB)] if BLUEZONE_CUDA_LIB.is_dir() else []
+        if inherited := os.environ.get("LD_LIBRARY_PATH"):
+            paths.append(inherited)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(paths)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _CUDA_INITIALIZATION_PROBE, library, str(len(_bluezone_devices(gpu)))],
+        env=env, capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()
+        raise ValueError(f"CUDA initialization failed: {detail[-1] if detail else result.returncode}")
+
+
+@contextmanager
+def _bluezone_execution(expected_series, *, stage1, preflight=False):
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    if stage1 or expected_series is not None or "FACTORY_LAB_NATIVE_GPU_DEVICE" in os.environ:
+        gpu = _prepare_native_gpu(expected_series, native_gpu=True)
+    else:
+        gpu = _legacy_bluezone_gpus()
+    with gpu_locks(_bluezone_devices(gpu)):
+        if preflight:
+            _check_cuda_initialization(gpu)
+        yield gpu
+
+
+def prepare_native_pair(document, baseline_image=None, *, directory, native_gpu=False, gpu=None):
     expected_series = ((document.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
-    gpu = _prepare_native_gpu(expected_series, native_gpu=native_gpu)
+    if gpu is None:
+        gpu = _prepare_native_gpu(expected_series, native_gpu=native_gpu)
     binaries = {}
     if baseline_image is not None:
         stock = os.environ.get("FACTORY_LAB_STOCK_BINARY")
@@ -2076,14 +2178,18 @@ def prepare_native_pair(document, baseline_image=None, *, directory, native_gpu=
     if baseline_image is not None and binaries[baseline_image][1] == candidate[1]:
         raise ValueError("Stock and candidate must identify distinct native executables")
     binaries[None] = candidate
-    return partial(run_native_x86_engine, binaries=binaries, gpu=gpu)
+    return partial(run_native_x86_engine, binaries=binaries, gpu=gpu, sealed_gpu_launch=native_gpu)
 
 
 def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, ngl, log_path, *,
                           binaries, arm_name=None, env_override=None, pinned_image=None, benchmark=None,
                           warmed_context=None, pinned_requests=None, stream=False,
-                          diagnostic_tests=None, context=2048, request_plans=None, cuda=False, gpu=None):
+                          diagnostic_tests=None, context=2048, request_plans=None, cuda=False, gpu=None,
+                          sealed_gpu_launch=False):
     cuda = cuda or gpu is not None
+    if cuda and gpu is None:
+        raise ValueError("Native Bluezone CUDA execution requires a physical GPU selection")
+    pinned_gpu = gpu is not None and "device_uuid" in gpu
     port = free_port()
     arms = (document.get("launch") or {}).get("arms") or {}
     arm_name = arm_name or ("candidate" if "candidate" in arms else next(iter(arms), None))
@@ -2091,38 +2197,32 @@ def run_native_x86_engine(document, request_id, model_path, prompts, n_predict, 
         raise ValueError("Native x86-64 launch does not support container resource limits")
     _, env_flags, args, meta = _resolve_launch_spec(
         document, model_path, ngl, port, arm_name=arm_name, env_override=env_override,
-        warmed_context=warmed_context, native=True, native_cuda=cuda, pinned_gpu=gpu is not None)
+        warmed_context=warmed_context, native=True, native_cuda=cuda, pinned_gpu=sealed_gpu_launch)
     binary, sha = _checked_binary(*binaries.get(pinned_image, binaries[None]))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("LLAMA_ARG_") and key != "FACTORY_LAB_STOCK_WARMED_CACHE"}
     env.update(flag.split("=", 1) for flag in env_flags[1::2])
     env["LD_LIBRARY_PATH"] = str(binary.parent)
     gpu_evidence = {}
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = gpu["device_uuid"]
+    if pinned_gpu:
         library_paths = [gpu["library_dir"], str(binary.parent)]
         if (binary.parent / "lib").is_dir():
             library_paths.append(str(binary.parent / "lib"))
         env["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
-        for key in ("LD_PRELOAD", "LD_AUDIT", "NVIDIA_VISIBLE_DEVICES"):
-            env.pop(key, None)
         gpu_evidence = dict(gpu)
     elif cuda:
-        env["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", env.get("CUDA_VISIBLE_DEVICES", "0,1"))
-        if not env["CUDA_VISIBLE_DEVICES"]:
-            raise ValueError("Bluezone worker has no visible CUDA devices")
         lib_paths = [binary.parent, binary.parent / "lib", BLUEZONE_CUDA_LIB]
         env["LD_LIBRARY_PATH"] = os.pathsep.join([str(path) for path in lib_paths if path.is_dir()] +
                                                  ([inherited] if (inherited := os.environ.get("LD_LIBRARY_PATH")) else []))
     if cuda:
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        _bluezone_cuda_environment(env, gpu)
         for key in ("LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_HOST", "LLAMA_ARG_PORT", *NATIVE_MODEL_ENV_OVERRIDES):
             env.pop(key, None)
         meta["cuda_visible_devices"] = env["CUDA_VISIBLE_DEVICES"]
     launched = time.monotonic()
 
     def measure(port, alive, logs, snapshot):
-        if gpu is not None:
+        if pinned_gpu:
             await_server(port, alive)
             loaded = re.search(r"\boffloaded\s+(\d+)/(\d+)\s+layers to GPU\b", "\n".join(logs()))
             if loaded is None or not 0 < int(loaded[1]) <= int(loaded[2]):
@@ -2191,6 +2291,28 @@ def _compiled_metric_samples(metric: str, data: dict) -> list:
     return data.get(alias) or []
 
 
+def _is_compiled_delivery(package):
+    return bool((package.get("origin") or {}).get("v2_request_id")
+                or "factory.lab-package-v2" in ((package.get("lab_task") or {}).get("extensions") or {}))
+
+
+def _is_bluezone_ifbench_import(package, extensions):
+    if PAIRED_VERIFICATION_EXTENSION in extensions:
+        return False
+    if extensions.get("factory.sol-execbench") is not None:
+        raise ValueError("Live SOL-ExecBench does not use the Bluezone GPU lease")
+    if _is_compiled_delivery(package):
+        return False
+    ifbench = extensions.get("factory.ifbench")
+    if not isinstance(ifbench, dict):
+        return False
+    if ifbench.get("bundle"):
+        return True
+    if ifbench.get("config"):
+        raise ValueError("Live IFBench config does not use the Bluezone GPU lease")
+    return False
+
+
 def preflight(package_path: Path) -> int:
     from jiuwenswarm.factory.lab_agent import lab_profile
     from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject, resolve_source_model
@@ -2200,17 +2322,26 @@ def preflight(package_path: Path) -> int:
     except (OSError, ValueError):
         print("Could not read the Lab package for preflight", file=sys.stderr)
         return 2
-    if PAIRED_VERIFICATION_EXTENSION in (package["contract"]["document"].get("extensions") or {}):
-        target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package)
-        release_doc = (package.get("release") or {}).get("document") or {}
-        expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+    extensions = package["contract"]["document"].get("extensions") or {}
+    stage1 = PAIRED_VERIFICATION_EXTENSION in extensions
+    target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package)
+    release_doc = (package.get("release") or {}).get("document") or {}
+    expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+    if target_profile == "bluezone-sm89" or stage1:
         try:
-            # Probe local prerequisites before claiming. The full run still verifies admitted payloads.
-            _prepare_native_gpu(expected_series, native_gpu=target_profile == "bluezone-sm89")
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if target_profile == "bluezone-sm89":
+                if _is_bluezone_ifbench_import(package, extensions):
+                    return 0
+                # Check the same physical devices and lease set as the runtime command.
+                with _bluezone_execution(expected_series, stage1=stage1, preflight=True):
+                    pass
+            else:
+                _prepare_native_gpu(expected_series, native_gpu=False)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"native_gpu_not_ready: {exc}")
             return 3
-        return 0
+        if stage1:
+            return 0
     try:
         subject = native_source_subject(package)
         if subject is not None:
@@ -2251,18 +2382,29 @@ def main() -> int:
     pkg_path = Path(sys.argv[1])
     out_dir = Path(sys.argv[2])
     payloads_path = Path(sys.argv[3]) if len(sys.argv) > 3 else None
-    files_dir = out_dir / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
-
     from jiuwenswarm.factory.lab_agent import lab_profile
-    from jiuwenswarm.factory.targets import uses_native_x86
 
     package = json.loads(pkg_path.read_text(encoding="utf-8"))
+    target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package) or "spark-gb10"
+    extensions = package["contract"]["document"].get("extensions") or {}
+    if target_profile == "bluezone-sm89" and not _is_bluezone_ifbench_import(package, extensions):
+        release_doc = (package.get("release") or {}).get("document") or {}
+        expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
+        stage1 = PAIRED_VERIFICATION_EXTENSION in extensions
+        with _bluezone_execution(expected_series, stage1=stage1) as gpu:
+            return _run_package(package, pkg_path, out_dir, payloads_path, target_profile, gpu=gpu)
+    return _run_package(package, pkg_path, out_dir, payloads_path, target_profile)
+
+
+def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, gpu=None):
+    from jiuwenswarm.factory.targets import uses_native_x86
+
+    files_dir = out_dir / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
     contract_doc = package["contract"]["document"]
     lab_task = package["lab_task"]
     extensions = contract_doc.get("extensions") or {}
     engine = ((package.get("release") or {}).get("document") or {}).get("engine")
-    target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package) or "spark-gb10"
     native_x86 = uses_native_x86(target_profile, engine)
     bluezone = target_profile == "bluezone-sm89"
     native_cuda_required = ((engine or {}).get("requires") or {}).get("native_cuda_series") is not None
@@ -2272,15 +2414,14 @@ def main() -> int:
 
         with TemporaryDirectory(prefix="lab-runtime-", dir=out_dir) as directory:
             prepare = partial(
-                prepare_native_pair, directory=Path(directory), native_gpu=bluezone,
+                prepare_native_pair, directory=Path(directory), native_gpu=bluezone, gpu=gpu,
             ) if native_x86 or native_cuda_required else None
             run(package, pkg_path.parent.name, out_dir, await_server, run_docker_oci_engine, ensure_oci_image_loaded,
                 prepare_native=prepare)
         return 0
     if native_cuda_required:
         raise ValueError("The sealed Bluezone CUDA runtime requires a Stage 1 contract")
-    compiled_delivery = bool((package.get("origin") or {}).get("v2_request_id")
-                             or "factory.lab-package-v2" in (lab_task.get("extensions") or {}))
+    compiled_delivery = _is_compiled_delivery(package)
 
     ifb_ext = extensions.get("factory.ifbench")
     if not compiled_delivery and isinstance(ifb_ext, dict) and (ifb_ext.get("bundle") or ifb_ext.get("config")):
@@ -2355,7 +2496,7 @@ def main() -> int:
     if compiled_delivery:
         compiled_runs, compiled_skips, failure_reasons, exec_meta = _evaluate_compiled_tests(
             package, release_doc, request_id, model_path, ngl, files_dir, min_decode_tps,
-            native_x86=native_x86, cuda=bluezone,
+            native_x86=native_x86, cuda=bluezone, gpu=gpu,
         )
         exec_meta["release_digest"] = (release_wrapper or {}).get("digest")
         model_name = exec_meta.get("pack_dir_mounted")
@@ -2404,6 +2545,8 @@ def main() -> int:
                 library_paths.append(inherited)
             env = {key: value for key, value in os.environ.items() if key not in NATIVE_MODEL_ENV_OVERRIDES}
             env["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
+            if gpu is not None:
+                _bluezone_cuda_environment(env, gpu)
             active_llama_bin = app / "llama-server"
             active_model_path = model.path
             active_extra = model.launch_args
@@ -2450,7 +2593,7 @@ def main() -> int:
                     binary = _native_candidate(document, Path(directory), fallback, cuda=bluezone)
                     live_data, exec_meta = run_native_x86_engine(
                         document, request_id, model_path, prompts, n_predict, 99 if bluezone else 0, server_log,
-                        binaries={None: binary}, cuda=bluezone,
+                        binaries={None: binary}, cuda=bluezone, gpu=gpu,
                         stream=stream, diagnostic_tests=server_diagnostics, context=context,
                         request_plans=request_plans)
                     if release_wrapper:
