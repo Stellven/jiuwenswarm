@@ -824,6 +824,8 @@ def _failure_view(host, task_id, node, contracts):
         issues=(failed or {}).get('issues', []),
         capsule_findings=(failed or {}).get('repair', {}).get('findings', (failed or {}).get('findings', [])),
         reason=(failed or {}).get('reason'),
+        **({'evidence_alignment': failed['evidence_alignment']}
+           if failed and 'evidence_alignment' in failed else {}),
         decision=_bounded((failed or {}).get('agent_reply'), RECORD_CHARS, _evidence_how((failed or {}).get('obs_id', ''))),
         check=_record(host, task_id, failed['obs_id'], RECORD_CHARS) if failed else None,
         evidence=[_record(host, task_id, aid, RECORD_CHARS) for aid in (failed or {}).get('source_artifacts', [])[:12]],

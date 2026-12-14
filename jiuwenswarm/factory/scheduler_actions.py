@@ -188,6 +188,26 @@ def latest_failure(host, task_id, node):
             return dict(result, output='compile', generation=generation,
                         reason=reason + (f' {error[:440]}' if error else ' See retained compiler diagnostics.'))
     repair = fix_progress(host, task_id, node, final)
+    from .evidence_alignment import repair_progress
+    from .final_binding import frozen_binding, require_binding_current
+    spec = node.get('check') or {}
+    if 'ccs' in spec and any(output['kind'] == 'evidence' for output in spec['outputs']):
+        binding = frozen_binding(host, task_id, node['node_id'])
+        limit = max(2, repair['limit'])
+        for output, progress in repair_progress(host, task_id, node, spec, binding).items():
+            if progress['used'] < limit or all(
+                    (part := parts.get(cc['cc'])) and part['passed'] and part['binding'] == binding['digest']
+                    for cc in spec['ccs'] if output in cc['outputs']):
+                continue
+            try:
+                require_binding_current(host, task_id, node['node_id'], binding)
+            except ValueError:
+                break  # A stale dispatch is handled by the normal final/binding gates.
+            return dict(obs_id=progress['result_id'], output=output, generation=generation,
+                        kind='evidence_alignment',
+                        reason=f'Evidence alignment exhausted ({progress["used"]}/{limit}) for {output}. '
+                               'Repeated candidate changes split the required CC sign-offs without new coverage.',
+                        evidence_alignment=dict(progress, limit=limit))
     if repair['findings'] and repair['used'] >= repair['limit']:
         # A pending new sign-off must be allowed to report before the budget decides.
         from .node_check import NodeChecks
@@ -215,7 +235,7 @@ def pending_decisions(host, task_id, busy=()):
             records = requests_for(host, task_id, node, label)
             if (records and records[-1]['generation'] == generation
                     and decisive(host, task_id, node, label)[0] is None
-                    and not node_request_superseded(host, task_id, node, records[-1])):
+                    and not node_request_superseded(host, task_id, node, records[-1], require_active=True)):
                 pending.add(key)
                 break
     return pending
@@ -402,7 +422,7 @@ def _lost_review(host, task_id, request, previous):
             if (not history or history[-1]['obs_id'] != request['obs_id']
                     or request['generation'] != attempt_generation(host, task_id, node, graph)
                     or node['state'] in {'done', 'cancelled', 'superseded'} or node.get('hold')
-                    or node_request_superseded(host, task_id, node, request)):
+                    or node_request_superseded(host, task_id, node, request, require_active=True)):
                 return None
             finished, _ = decisive(host, task_id, node, request['output'])
             if finished:
@@ -468,7 +488,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             continue
         latest = requests[-1]
         result = finished.get(latest['seq'])
-        if (result and result.get('outcome') == 'superseded') or node_request_superseded(host, task_id, node, latest):
+        if ((result and result.get('outcome') == 'superseded')
+                or node_request_superseded(host, task_id, node, latest, require_active=True)):
             continue
         prior_errors = []
         for req in reversed(requests[:-1]):
@@ -540,7 +561,7 @@ def _pause_check_error(host, task_id, node_id, request, result):
         return (history and history[-1]['obs_id'] == request['obs_id']
                 and finished and finished['obs_id'] == result['obs_id']
                 and not _active(host, task_id, node_id)
-                and not node_request_superseded(host, task_id, node, request))
+                and not node_request_superseded(host, task_id, node, request, require_active=True))
 
     reason = ('could not recover' if result.get('retry_packet_missing') else f'still errored after {ERROR_RETRIES} retries')
     return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason}: ' + result['reason'],
@@ -585,7 +606,8 @@ def failures(store, task_id, *, include_running=False):
         if failed is None or _active(host, task_id, node['node_id']):
             continue
         out.append(dict(node_id=node['node_id'], check_id=failed['obs_id'], output=failed.get('output', 'change'),
-                        attempts=attempts_used(host, task_id, node['node_id']), max_attempts=max_attempts(task)))
+                        attempts=attempts_used(host, task_id, node['node_id']), max_attempts=max_attempts(task),
+                        **({'kind': failed['kind']} if failed.get('kind') == 'evidence_alignment' else {})))
     return out
 
 

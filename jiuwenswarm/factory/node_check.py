@@ -1485,6 +1485,32 @@ def _has_agent_judgment(row):
     return bool(row.get('reviewer') and row.get('session_id') and row.get('agent_reply'))
 
 
+def decision_reservations(host, task_id, node, generation):
+    """Host-authored decision reservations in the order in which they acquired custody."""
+    rows = host._db.execute(
+        'SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? AND host_run != ? '
+        'AND json_extract("values", \'$.node_id\')=? ORDER BY rowid',
+        (task_id, REQUEST_KIND, '{}', node['node_id']))
+    for obs_id, row in rows:
+        req = json.loads(row)
+        if req.get('generation') == generation and 'candidates' in req:
+            yield dict(req, obs_id=obs_id)
+
+
+def _active_candidate_digests(host, task_id, node, request):
+    active = {}
+    for reserved in decision_reservations(host, task_id, node, request['generation']):
+        if reserved['binding'] == request['binding']:
+            active.update(reserved['candidates'])
+    return active
+
+
+def _require_snapshot(host, task_id, node, request, snapshot):
+    if (snapshot != dict(binding=request['binding'], candidates=request['candidates'])
+            or request['candidates'].items() - _active_candidate_digests(host, task_id, node, request).items()):
+        raise CheckError('The retained snapshot changed. Read status before reusing candidate refs.')
+
+
 def _decision_state(host, task_id, node):
     """Resolve reservations in host order. Completion order cannot revive an older candidate."""
     context, _ = _context(host, host.get_task(task_id), node, strict=node['state'] != 'done')
@@ -1492,14 +1518,11 @@ def _decision_state(host, task_id, node):
         return {}, None, {}
     generation = generation_of(node, context)
     latest, digests = {}, {}
-    rows = host._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? AND host_run != ? '
-                            'ORDER BY rowid', (task_id, REQUEST_KIND, '{}'))
-    for row, in rows:
-        req = json.loads(row)
-        if req['node_id'] == node['node_id'] and req.get('generation') == generation and 'candidates' in req:
-            digests.update(req['candidates'])
-            latest[req['output']] = req
-    results, running = {}, {label: req['seq'] for label, req in latest.items()}
+    for req in decision_reservations(host, task_id, node, generation):
+        digests.update(req['candidates'])
+        latest[req['output']] = req
+    results = {}
+    running = {label: req['seq'] for label, req in latest.items() if req['candidates'].items() <= digests.items()}
     for check in current_checks(host, task_id, node, None):
         req = latest.get(check['output'])
         if (req and req['seq'] == check.get('request_seq') and req['key'] == check['key']
@@ -1537,11 +1560,15 @@ def _matching_signoffs(request, parts):
             and request['signoffs'] == {cc: row['obs_id'] for cc, row in parts.items()})
 
 
-def node_request_superseded(host, task_id, node, request, *, parts=None):
+def node_request_superseded(host, task_id, node, request, *, parts=None, require_active=False):
     """Compare a review reservation with its candidate and any required sign-offs."""
     output = request['output']
     if 'candidates' not in request or (output != 'node' and not output.startswith('cc:')):
         return False
+    if require_active:
+        active = _active_candidate_digests(host, task_id, node, request)
+        if any(name in active and active[name] != digest for name, digest in request['candidates'].items()):
+            return True
     if 'subjects' not in request or (output == 'node' and 'signoffs' not in request):
         # Older reservations keep subject details in the result or prepared packet.
         packet = next((row for row in reversed(current_checks(host, task_id, node, output))
@@ -2044,14 +2071,14 @@ class NodeChecks:
         return entries[output]
 
     def start(self, task_id, node_id, output=None, checkout=None, diff_path=None, verifier_inputs=None, refs=None,
-              background=True, candidates=None, step_claim=None):
+              background=True, candidates=None, step_claim=None, expected_snapshot=None):
         """Start a CC sign-off or node verdict under the current dispatch binding."""
         with dispatched_catalog(self.store, task_id, self.ccs_roots):
             return self._start(task_id, node_id, output, checkout, diff_path, verifier_inputs, refs,
-                               background, candidates, step_claim)
+                               background, candidates, step_claim, expected_snapshot)
 
     def _start(self, task_id, node_id, output, checkout, diff_path, verifier_inputs, refs, background,
-               candidates, step_claim):
+               candidates, step_claim, expected_snapshot):
         from .final_binding import require_for_node
         task = self.store.get_task(task_id)
         node = self._node(task_id, node_id)
@@ -2068,7 +2095,10 @@ class NodeChecks:
                 raise CheckError('A CC sign-off requires a node contract with its objective and output criteria')
             if any(value is not None for value in (checkout, diff_path, verifier_inputs, refs)):
                 raise CheckError('Submit the candidate inputs keyed by output name in candidates')
-            return self._start_decision(task, node, context, output, candidates, step_claim, background)
+            return self._start_decision(task, node, context, output, candidates, step_claim, background,
+                                        expected_snapshot=expected_snapshot)
+        if expected_snapshot is not None:
+            raise CheckError('expected_snapshot applies to a bound CC sign-off or node verdict')
         entry = self._entry(task, node, output, context)
         return self._measure(task, node, context, entry, checkout, diff_path, verifier_inputs, refs, background)
 
@@ -2160,7 +2190,7 @@ class NodeChecks:
             raise CheckError(f'Output {entry["name"]} is a diff: pass the checkout')
         return self._start_diff(task, node, entry, checkout, diff_path, verifier_inputs, request_context)
 
-    def _start_decision(self, task, node, context, selector, candidates, claim, background):
+    def _start_decision(self, task, node, context, selector, candidates, claim, background, *, expected_snapshot=None):
         from .final_binding import freeze_binding
         spec = context['check']
         deterministic_only = _is_deterministic_only(spec)
@@ -2264,6 +2294,8 @@ class NodeChecks:
         self._root().mkdir(parents=True, exist_ok=True)
         with (self._root() / (_sha([task_id, node_id]) + '.lock')).open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if expected_snapshot is not None:
+                _require_snapshot(self.store, task_id, node, req, expected_snapshot)
             last = requests_for(self.store, task_id, node, selector)
             if last and last[-1]['generation'] == req['generation']:
                 current, _ = decisive(self.store, task_id, node, selector)
@@ -2284,7 +2316,8 @@ class NodeChecks:
                 if selector == 'node' and not stale and current and _has_agent_judgment(current) and current['outcome'] != 'error':
                     raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
             req['request_seq'] = self._request(task_id, node_id, selector, req,
-                                               expected_seq=last[-1]['seq'] if last else 0)
+                                               expected_seq=last[-1]['seq'] if last else 0,
+                                               expected_snapshot=expected_snapshot)
         if not background:
             return self._decide(req)
         work = self._root() / f'{req["key"]}-{req["request_seq"]}'
@@ -3118,7 +3151,7 @@ class NodeChecks:
             request['runtime_check_revision'] = provenance
         return self._launch(request, subject, context['background'])
 
-    def _request(self, task_id, node_id, output, request, *, expected_seq=None):
+    def _request(self, task_id, node_id, output, request, *, expected_seq=None, expected_snapshot=None):
         """Number a new check request of one output, atomically; only the latest request decides closure."""
         host = getattr(self.store, '_store', self.store)
         retry = 'request_seq' in request
@@ -3150,7 +3183,9 @@ class NodeChecks:
                     history = requests_for(host, task_id, current, output)
                     if expected_seq != (history[-1]['seq'] if history else 0):
                         raise CheckError(f'{output}: another request was reserved; check status before submitting again')
-                if node_request_superseded(host, task_id, current, request):
+                if expected_snapshot is not None:
+                    _require_snapshot(host, task_id, current, request, expected_snapshot)
+                if node_request_superseded(host, task_id, current, request, require_active=retry):
                     if retry:
                         return None
                     raise CheckError('The candidate or its required sign-offs changed before reservation; submit a fresh check')
@@ -4002,15 +4037,19 @@ class NodeChecks:
         spec = effective_spec(task, node)
         if spec and 'ccs' in spec:
             decision = parts, verdict, running = _decision_state(self.store, task_id, node)
-            progress = None
-            if parts and node['state'] in {'proposed', 'ready', 'running'} and not node.get('hold'):
+            progress = alignment = None
+            if ((parts or node.get('final_contract')) and node['state'] in {'proposed', 'ready', 'running'}
+                    and not node.get('hold')):
+                from .evidence_alignment import feedback
                 from .final_binding import frozen_binding
                 binding = frozen_binding(self.store, task_id, node_id)
                 progress = node_verification_progress(node, spec, binding, decision)
+                alignment = feedback(self.store, task_id, node, spec, binding, decision)
             return dict(node_id=node_id, state=node['state'], running=running,
                         signoffs={cc: _actor_result(row) for cc, row in parts.items()},
                         node_verdict=_actor_result(verdict) if verdict else None,
                         done_blocked_by=pending(self.store, task, node),
+                        **({'evidence_alignment': alignment} if alignment else {}),
                         **({'node_verification': progress} if progress else {}))
         context, _ = _context(self.store, task, node, strict=node['state'] != 'done')
         generation = generation_of(node, context)
@@ -4079,7 +4118,8 @@ def dispatch(store, task_id, operation, inputs):
         host = store._store
     checks = NodeChecks(host)
     if operation == 'start':
-        fields(inputs, {'node_id', 'output', 'checkout', 'diff_path', 'verifier_inputs', 'refs', 'candidates', 'step_claim'}, {'node_id'})
+        fields(inputs, {'node_id', 'output', 'checkout', 'diff_path', 'verifier_inputs', 'refs', 'candidates',
+                        'step_claim', 'expected_snapshot'}, {'node_id'})
         from .taskgraph import dispatch_precondition
         dispatch_precondition(host, task_id, inputs['node_id'])
         if host is not store:  # an agent: what it asks to check must be in its workspace

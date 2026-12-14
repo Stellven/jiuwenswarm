@@ -591,6 +591,7 @@ def bind_dispatch(host, task_id, graph_node):
 
 def next_work(host, task_id):
     """The nodes that can run now and why the others cannot. Pure read."""
+    from .evidence_alignment import feedback
     from .node_check import _decision_state, effective_spec, node_verification_progress, outputs_of, pending
     from .scheduler_actions import fix_progress, latest_failure, run_end
     task = host.get_task(task_id)
@@ -611,7 +612,7 @@ def next_work(host, task_id):
     from .extensions import task_hooks
     guards = task_hooks('node_guard', task)
     finalize_ahead = constraints.get('finalize_ahead_of_dependencies')
-    runnable, waiting, done, to_finalize = [], {}, [], []
+    runnable, waiting, done, to_finalize, blockers = [], {}, [], [], {}
     for node in graph['nodes']:  # planner order
         key = node['node_id']
         if node['state'] == 'done':
@@ -689,9 +690,16 @@ def next_work(host, task_id):
             if finalized:
                 if failure := latest_failure(host, task_id, node):
                     waiting[key] = 'awaiting scheduler repair: ' + failure['reason']
+                    if failure.get('kind') == 'evidence_alignment':
+                        blockers[key] = dict(failure['evidence_alignment'], kind=failure['kind'],
+                                             output=failure['output'])
                     continue
-                progress = (node_verification_progress(node, spec, frozen, _decision_state(host, task_id, node))
-                            if frozen and spec and 'ccs' in spec else None)
+                progress = None
+                if frozen and spec and 'ccs' in spec:
+                    decision = _decision_state(host, task_id, node)
+                    progress = node_verification_progress(node, spec, frozen, decision)
+                    if alignment := feedback(host, task_id, node, spec, frozen, decision):
+                        item['evidence_alignment'] = alignment
                 if progress:
                     item['node_verification'] = progress
                 else:
@@ -720,6 +728,7 @@ def next_work(host, task_id):
                 runnable=runnable, waiting=waiting, done=done, delivered=delivered and not pending_deliveries,
                 delivered_nodes=delivered_nodes, pending_deliveries=pending_deliveries,
                 to_finalize=to_finalize,
+                **({'blockers': blockers} if blockers else {}),
                 held=[n['node_id'] for n in graph['nodes'] if n.get('hold')])
 
 
@@ -729,10 +738,12 @@ def brief(work):
                 delivered=bool(work.get('delivered')),
                 delivered_nodes=list(work.get('delivered_nodes', ())),
                 pending_deliveries=list(work.get('pending_deliveries', ())),
+                **({'blockers': work['blockers']} if work.get('blockers') else {}),
                 runnable=[{k: item[k] for k in ('node_id', 'kind', 'objective', 'outputs', 'done_blocked_by', 'bound_ccs',
                                                  'helpful_ccs', 'inputs', 'limits_left', 'hands_to', 'briefing',
                                                  'worker_brief', 'final_contract', 'capsule_checks', 'verifier',
-                                                 'capsule_repairs', 'node_verification', 'actor_kits') if k in item}
+                                                 'capsule_repairs', 'node_verification', 'evidence_alignment',
+                                                 'actor_kits') if k in item}
                           for item in work['runnable']],
                 **({'to_finalize': [i['node_id'] for i in work['to_finalize']]} if work.get('to_finalize') else {}))
 

@@ -23,6 +23,7 @@ capabilities:
       node_id: text
       output: {kind: text, optional: true}
       candidates: {kind: json, optional: true}
+      expected_snapshot: {kind: json, optional: true}
       checkout: {kind: text, optional: true}
       diff_path: {kind: text, optional: true}
       verifier_inputs: {kind: json, optional: true}

@@ -159,6 +159,12 @@ def node_message(c, task, state, item, checkout, first, notes=()):
                         'to check its status.'),
             'passed': 'Cite the passing verdict and sign-off IDs from node.node_verification in the done patch.',
         }[review['state']]
+    elif any(cc.get('call') for cc in item.get('evidence_alignment', {}).get('ccs', {}).values()):
+        message['closure'] = (
+            'Use the missing or superseded CC’s call in node.evidence_alignment.ccs to review the exact retained '
+            'snapshot. Keep its refs and expected_snapshot intact. Supply verifier_inputs for that CC’s own tools. '
+            'Submit a new candidate if you have evidence that changes coverage, then obtain fresh sign-offs.'
+        )
     unmerged = Path(str(checkout) + '.unmerged') if checkout else None
     if unmerged is not None and unmerged.is_dir():
         message['unmerged_diffs'] = sorted(str(p) for p in unmerged.iterdir())
