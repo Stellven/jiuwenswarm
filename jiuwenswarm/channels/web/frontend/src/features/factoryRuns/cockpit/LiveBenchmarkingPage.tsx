@@ -379,39 +379,38 @@ export function LiveBenchmarkingPage({
       <div className="ck-kpi-grid-3" data-testid="benchmark-scorecards">
         {/* 1. Primary Objective: Useful Decode Throughput */}
         <div
-          role="button"
-          tabIndex={0}
-          className="ck-kpi-card is-clickable"
+          className="ck-kpi-card"
           style={{
             borderTop: '3px solid #b91c1c',
             ...(focusDim === 'decode' ? { boxShadow: '0 0 0 2px #b91c1c35', background: '#fef2f2' } : {}),
           }}
-          onClick={() => onChangeFocusDim(focusDim === 'decode' ? 'all' : 'decode')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onChangeFocusDim(focusDim === 'decode' ? 'all' : 'decode');
-            }
-          }}
           data-testid="scorecard-decode"
         >
-          <div className="ck-kpi-top">
-            <span>1. PRIMARY OBJECTIVE · USEFUL DECODE</span>
-            <span className="ck-mono" style={{ color: '#b91c1c', fontWeight: 750 }}>
-              {primaryDecodeRatioText}
+          <button
+            type="button"
+            className="ck-scorecard-focus"
+            aria-pressed={focusDim === 'decode'}
+            onClick={() => onChangeFocusDim(focusDim === 'decode' ? 'all' : 'decode')}
+            data-testid="factory-runs-scorecard-focus-decode"
+          >
+            <div className="ck-kpi-top">
+              <span>1. PRIMARY OBJECTIVE · USEFUL DECODE</span>
+              <span className="ck-mono" style={{ color: '#b91c1c', fontWeight: 750 }}>
+                {primaryDecodeRatioText}
+              </span>
+            </div>
+            <div className="ck-kpi-val" style={{ fontSize: 21, color: '#991b1b' }}>
+              {primaryDecodeDisplay}{' '}
+              <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
+                {useWavePlot && bestWavePoint?.candidate.speedup_x
+                  ? `(${bestWavePoint.candidate.speedup_x.toFixed(3)}× vs stock)`
+                  : '(R ≤ min(P_ref/C, B_ref·J))'}
+              </span>
+            </div>
+            <span className="ck-bar-track-full">
+              <span className="ck-bar-fill" style={{ width: `${primaryDecodeBarPct}%`, background: '#b91c1c' }} />
             </span>
-          </div>
-          <div className="ck-kpi-val" style={{ fontSize: 21, color: '#991b1b' }}>
-            {primaryDecodeDisplay}{' '}
-            <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
-              {useWavePlot && bestWavePoint?.candidate.speedup_x
-                ? `(${bestWavePoint.candidate.speedup_x.toFixed(3)}× vs stock)`
-                : '(R ≤ min(P_ref/C, B_ref·J))'}
-            </span>
-          </div>
-          <span className="ck-bar-track-full">
-            <span className="ck-bar-fill" style={{ width: `${primaryDecodeBarPct}%`, background: '#b91c1c' }} />
-          </span>
+          </button>
           <div className="ck-roof-foot">
             <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
               {isBluezoneSm89
@@ -434,37 +433,36 @@ export function LiveBenchmarkingPage({
 
         {/* 2. Latency Lower Bound: Client TTFT */}
         <div
-          role="button"
-          tabIndex={0}
-          className="ck-kpi-card is-clickable"
+          className="ck-kpi-card"
           style={{
             borderTop: '3px solid #1d4ed8',
             ...(focusDim === 'ttft' ? { boxShadow: '0 0 0 2px #1d4ed835', background: '#eff6ff' } : {}),
           }}
-          onClick={() => onChangeFocusDim(focusDim === 'ttft' ? 'all' : 'ttft')}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onChangeFocusDim(focusDim === 'ttft' ? 'all' : 'ttft');
-            }
-          }}
           data-testid="scorecard-ttft"
         >
-          <div className="ck-kpi-top">
-            <span>2. LATENCY LOWER BOUND · CLIENT TTFT</span>
-            <span className="ck-mono" style={{ color: '#1d4ed8', fontWeight: 750 }}>
-              {primaryTtftFloorRatioText}
+          <button
+            type="button"
+            className="ck-scorecard-focus"
+            aria-pressed={focusDim === 'ttft'}
+            onClick={() => onChangeFocusDim(focusDim === 'ttft' ? 'all' : 'ttft')}
+            data-testid="factory-runs-scorecard-focus-ttft"
+          >
+            <div className="ck-kpi-top">
+              <span>2. LATENCY LOWER BOUND · CLIENT TTFT</span>
+              <span className="ck-mono" style={{ color: '#1d4ed8', fontWeight: 750 }}>
+                {primaryTtftFloorRatioText}
+              </span>
+            </div>
+            <div className="ck-kpi-val" style={{ fontSize: 21, color: '#1e40af' }}>
+              {primaryTtftDisplay}{' '}
+              <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
+                (lower is better · floor {activeProfile.ttftFloorMs} ms)
+              </span>
+            </div>
+            <span className="ck-bar-track-full">
+              <span className="ck-bar-fill" style={{ width: `${primaryTtftBarPct}%`, background: '#1d4ed8' }} />
             </span>
-          </div>
-          <div className="ck-kpi-val" style={{ fontSize: 21, color: '#1e40af' }}>
-            {primaryTtftDisplay}{' '}
-            <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
-              (lower is better · floor {activeProfile.ttftFloorMs} ms)
-            </span>
-          </div>
-          <span className="ck-bar-track-full">
-            <span className="ck-bar-fill" style={{ width: `${primaryTtftBarPct}%`, background: '#1d4ed8' }} />
-          </span>
+          </button>
           <div className="ck-roof-foot">
             <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
               Right Log-Log Plot · T_TTFT ≥ max(F/P_ref, D/B_ref) · Feasible above blue
@@ -490,49 +488,48 @@ export function LiveBenchmarkingPage({
           const col = REPO_FACTORY_ROOFLINE_SPEC.color;
           return (
             <div
-              role="button"
-              tabIndex={0}
-              className="ck-kpi-card is-clickable"
+              className="ck-kpi-card"
               style={{
                 borderTop: `3px solid ${col}`,
                 ...(isRepoFocus ? { boxShadow: `0 0 0 2px ${col}40`, background: '#f0fdfa' } : {}),
               }}
-              onClick={() => onChangeFocusDim(isRepoFocus ? 'all' : 'repo_factory')}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onChangeFocusDim(isRepoFocus ? 'all' : 'repo_factory');
-                }
-              }}
               data-testid="scorecard-repo_factory"
             >
-              <div className="ck-kpi-top">
-                <span>3. TRACK B · REPO FACTORY (x86_64)</span>
-                <span className="ck-mono" style={{ color: !rf ? '#d97706' : '#0f766e', fontWeight: 750 }}>
-                  {repoBench.activeRunning
-                    ? '● running'
-                    : rf
-                      ? `${(rf.decodeTokS / REPO_FACTORY_ROOFLINE_TOK_S).toFixed(2)}× DDR5`
-                      : trackBOnline
-                        ? 'no runs'
-                        : ':18400 offline'}
+              <button
+                type="button"
+                className="ck-scorecard-focus"
+                aria-pressed={isRepoFocus}
+                onClick={() => onChangeFocusDim(isRepoFocus ? 'all' : 'repo_factory')}
+                data-testid="factory-runs-scorecard-focus-repo-factory"
+              >
+                <div className="ck-kpi-top">
+                  <span>3. TRACK B · REPO FACTORY (x86_64)</span>
+                  <span className="ck-mono" style={{ color: !rf ? '#d97706' : '#0f766e', fontWeight: 750 }}>
+                    {repoBench.activeRunning
+                      ? '● running'
+                      : rf
+                        ? `${(rf.decodeTokS / REPO_FACTORY_ROOFLINE_TOK_S).toFixed(2)}× DDR5`
+                        : trackBOnline
+                          ? 'no runs'
+                          : ':18400 offline'}
+                  </span>
+                </div>
+                <div className="ck-kpi-val" style={{ fontSize: 21, color: col }}>
+                  {rf ? `${rf.decodeTokS.toFixed(1)} tok/s` : '—'}{' '}
+                  <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
+                    ({rf?.ttftMs !== null && rf?.ttftMs !== undefined ? `${rf.ttftMs.toFixed(0)} ms TTFT` : 'Awaiting Track B'})
+                  </span>
+                </div>
+                <span className="ck-bar-track-full">
+                  <span
+                    className="ck-bar-fill"
+                    style={{
+                      width: `${rf ? rf.pct : 0}%`,
+                      background: rf && !rf.guardPassed ? '#dc2626' : col,
+                    }}
+                  />
                 </span>
-              </div>
-              <div className="ck-kpi-val" style={{ fontSize: 21, color: col }}>
-                {rf ? `${rf.decodeTokS.toFixed(1)} tok/s` : '—'}{' '}
-                <span style={{ fontSize: 11.5, fontWeight: 650, color: '#64748b' }}>
-                  ({rf?.ttftMs !== null && rf?.ttftMs !== undefined ? `${rf.ttftMs.toFixed(0)} ms TTFT` : 'Awaiting Track B'})
-                </span>
-              </div>
-              <span className="ck-bar-track-full">
-                <span
-                  className="ck-bar-fill"
-                  style={{
-                    width: `${rf ? rf.pct : 0}%`,
-                    background: rf && !rf.guardPassed ? '#dc2626' : col,
-                  }}
-                />
-              </span>
+              </button>
               <div className="ck-roof-foot">
                 <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
                   Separate x86 CPU DDR5 ceiling ({REPO_FACTORY_ROOFLINE_TOK_S.toFixed(1)} tok/s · never GPU fallback)

@@ -397,13 +397,14 @@ export function CockpitShell({
             <input
               type="search"
               className="ck-trace-input"
+              aria-label="Search by trace ID or SHA-256"
               placeholder="Trace ID / SHA-256"
               value={traceQuery}
               onChange={(e) => setTraceQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleTraceSubmit();
               }}
-              data-testid="cockpit-trace-search"
+              data-testid="factory-runs-cockpit-trace-search"
             />
           </div>
 
@@ -520,17 +521,27 @@ export function CockpitShell({
                 })
               )}
             </div>
-            <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
-              {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
-                ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
-                : '● '}
-              {activeStepObj.title}
-              {activeStep === 5 &&
-              selectedLineage?.rsi_handoffs?.[0] &&
-              typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
-                ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
-                : ''}
-            </span>
+            <div className="ck-overview-actions">
+              <span className="ck-sub-meta ck-mono" style={{ color: stepLoopColor }}>
+                {(snapshot?.kpi.factory.active_schedulers ?? 0) > 0
+                  ? `● ${snapshot?.kpi.factory.active_schedulers} Live Factory Runs · `
+                  : '● '}
+                {activeStepObj.title}
+                {activeStep === 5 &&
+                selectedLineage?.rsi_handoffs?.[0] &&
+                typeof (selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state === 'string'
+                  ? ` · ${String((selectedLineage.rsi_handoffs[0] as Record<string, unknown>).state)}`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                onClick={() => navigate('factory', 'intent')}
+                data-testid="factory-runs-open-run-launcher"
+              >
+                Start a run
+              </button>
+            </div>
           </>
         )}
 

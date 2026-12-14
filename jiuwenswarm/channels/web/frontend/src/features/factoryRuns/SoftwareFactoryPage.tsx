@@ -147,6 +147,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   const autoChainRef = useRef(false);
   const [capsulesCount, setCapsulesCount] = useState<number | null>(null);
   const catalogLabel = capsulesCount ? `${capsulesCount}-CC` : 'CC';
+  const showsStudioNavigation = entry?.view !== 'cockpit';
 
   const updateAutoChain = useCallback((next: boolean) => {
     autoChainRef.current = next;
@@ -172,6 +173,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
   const [schedulerHandoffNotice, setSchedulerHandoffNotice] = useState<string>('');
 
   useEffect(() => {
+    if (!showsStudioNavigation) return;
     const controller = new AbortController();
     void capsuleApi
       .catalog(controller.signal, false)
@@ -180,7 +182,7 @@ export function SoftwareFactoryPage({ entry }: { entry?: FactoryEntry }) {
       })
       .catch(() => {});
     return () => controller.abort();
-  }, []);
+  }, [showsStudioNavigation]);
 
   useEffect(() => {
     if (entry?.view === 'softwareFactory') {
