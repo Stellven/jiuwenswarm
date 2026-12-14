@@ -1,0 +1,43 @@
+kind: hardware
+id: hw/bluezone-sm89
+title: Bluezone with two RTX 4080 SUPER GPUs
+compute_units:
+  - {id: gpu0, kind: gpu}
+  - {id: gpu1, kind: gpu}
+memory_pools:
+  - id: gpu_vram
+    kind: device_ram
+    capacity_nominal: {value: 16, unit: GiB, status: vendor_stated}
+  - id: gpu1_vram
+    kind: device_ram
+    capacity_nominal: {value: 16, unit: GiB, status: vendor_stated}
+access_paths:
+  - {id: gpu0-vram, kind: direct, unit: gpu0, pool: gpu_vram}
+  - {id: gpu1-vram, kind: direct, unit: gpu1, pool: gpu1_vram}
+---
+kind: environment
+id: env/bluezone-sm89-cuda132
+hardware: hw/bluezone-sm89
+software:
+  machine: {value: x86_64, status: measured}
+  cuda_version: {value: '13.2', status: measured}
+allocatable:
+  - {pool: gpu_vram, value: 16376, unit: MiB, status: measured, source: Bluezone lab}
+  - {pool: gpu1_vram, value: 16376, unit: MiB, status: measured, source: Bluezone lab}
+---
+kind: model
+id: model/granite-4.0-h-tiny-q2-k
+title: IBM Granite 4.0 H Tiny Q2_K
+default_status: reported
+operations:
+  - id: expert_router
+    kind: selection
+    selects: {operation: expert_ffn, out_of: 64, pick: 6, per: token per layer}
+  - id: expert_ffn
+    kind: compute
+    reads: [expert_weights]
+  - id: output_projection
+    kind: compute
+    serves_modality: [text]
+data:
+  - {id: expert_weights, kind: weight, partitioned_by: [layer, expert]}

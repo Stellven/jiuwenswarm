@@ -1,0 +1,72 @@
+cc: '2'
+id: scheduler.select_cdr_wave
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+    media_type: application/json
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  select_wave:
+    does: Run Step A (prune) -> Step B' (bounded Cartesian) -> Step C' (joint RSI/roofline
+      prediction) and return selected C x D x R deliveries with funnel telemetry.
+    takes:
+      slots:
+        kind: json
+      target_profile:
+        kind: text
+      max_combos:
+        kind: json
+      parent_winner:
+        kind: json
+        optional: true
+      tactics_rules:
+        kind: json
+        optional: true
+      ranking_mode:
+        kind: text
+        optional: true
+    gives:
+      selected:
+        kind: json
+      telemetry:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+  verify:
+    does: 'Verify wave selection invariants: budget compliance, anchor presence, and
+      zero blocked combos.'
+    takes:
+      selected:
+        kind: json
+      max_combos:
+        kind: json
+      expected_anchor:
+        kind: json
+        optional: true
+    gives:
+      done:
+        kind: json
+        schema:
+          type: boolean
+      checks:
+        kind: json
+        schema:
+          type: array
+    needs:
+    - python
+    changes:
+    - process.exec

@@ -47,3 +47,61 @@ def admission_image_matches(admission, row):
         return True
     except ValueError:
         return False
+
+
+HARDWARE_SPECS = {
+    'x86-64-cpu': {
+        'peak_bw_gbs': 75.0,
+        'usable_vram_gib': 64.0,
+        'gpu_count': 0,
+        'kv_reserve_gib': 4.0,
+        'unified_memory': True,
+        'prefill_tok_s': 45.0,
+        'cpu_moe_bw_gbs': 38.0,
+        'gpu_bw_efficiency': 0.50,
+        'launch_overhead_ms': 3.5,
+        'cuda_graph_launch_ms': 3.5,
+    },
+    'bluezone-sm89': {
+        'peak_bw_gbs': 736.0,
+        'usable_vram_gib': 16.0,
+        'gpu_count': 2,
+        'kv_reserve_gib': 1.5,
+        'unified_memory': False,
+        'prefill_tok_s': 1800.0,
+        'cpu_moe_bw_gbs': 45.0,
+        'gpu_bw_efficiency': 0.62,
+        'launch_overhead_ms': 1.6,
+        'cuda_graph_launch_ms': 0.22,
+    },
+    'jetson-orin': {
+        'peak_bw_gbs': 204.8,
+        'usable_vram_gib': 56.0,
+        'gpu_count': 1,
+        'kv_reserve_gib': 6.0,
+        'unified_memory': True,
+        'prefill_tok_s': 320.0,
+        'cpu_moe_bw_gbs': 32.0,
+        'gpu_bw_efficiency': 0.58,
+        'launch_overhead_ms': 2.8,
+        'cuda_graph_launch_ms': 0.45,
+    },
+    'spark-gb10': {
+        'peak_bw_gbs': 273.0,
+        'usable_vram_gib': 121.69,
+        'gpu_count': 1,
+        'kv_reserve_gib': 10.0,
+        'unified_memory': True,
+        'prefill_tok_s': 650.0,
+        'cpu_moe_bw_gbs': 38.0,
+        'gpu_bw_efficiency': 0.62,
+        'launch_overhead_ms': 2.4,
+        'cuda_graph_launch_ms': 0.35,
+    },
+}
+
+
+def hardware_spec(target) -> dict:
+    """Return declarative roofline & memory specs for a registered target profile."""
+    name = profile(target)
+    return dict(HARDWARE_SPECS[name])

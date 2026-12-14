@@ -1,0 +1,9 @@
+id: compute.rmsnorm_epilogue_fusion_methods
+version: 1.0.0
+description: Audit and verify CUDA norm and projection fusions
+declaration: cc.yaml
+entrypoint: run.py
+capabilities:
+- audit_unfused_norms
+- locate_fusion_hooks
+- verify_op_delta

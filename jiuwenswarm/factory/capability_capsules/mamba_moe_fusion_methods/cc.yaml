@@ -1,0 +1,61 @@
+cc: '2'
+id: compute.mamba_moe_fusion_methods
+version: 1.0.0
+materials:
+  skill:
+    path: SKILL.md
+  method:
+    path: METHOD.md
+  checker:
+    path: CHECKER.md
+  roles:
+    path: roles.json
+  manifest:
+    path: manifest.yaml
+bindings:
+  default:
+    kind: native
+    command:
+    - '{python}'
+    - '{bundle}/run.py'
+capabilities:
+  locate_hooks:
+    does: Find current Granite fusion hooks and source digests.
+    takes:
+      repository:
+        kind: handle
+      anchors:
+        kind: json
+        optional: true
+    gives:
+      hooks:
+        kind: json
+    needs:
+    - python
+    - workspace
+    changes:
+    - process.exec
+    - workspace.read
+  verify_op_delta:
+    does: Compare target and unrelated GPU time per token across comparable CUDA captures.
+    takes:
+      before:
+        kind: json
+      after:
+        kind: json
+      targets:
+        kind: json
+      replacements:
+        kind: json
+        optional: true
+      regression_pct:
+        kind: json
+        optional: true
+    gives:
+      verification:
+        kind: json
+    needs:
+    - python
+    changes:
+    - process.exec
+    - workspace.read

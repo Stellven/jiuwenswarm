@@ -76,27 +76,60 @@ def matrix_wave_options(constraints):
 
 def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None,
                       max_combos=None, tactics_store=None, measured_main_effects=None,
-                      phase='auto', predictor=None):
+                      phase='auto', predictor=None, rsi_predictor=None,
+                      ranking_mode='per_dimension', include_stock_control=None,
+                      target_profile=None, telemetry_out=None, ir_recorder=None):
     """Plan the sealed options for a Factory task or compiled intent contract."""
-    from . import tactics_ledger, variant_matrix
+    from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
     task = task or {}
-    wave = matrix_wave_options(task.get('execution_constraints', task.get('constraints', task)))
+    constraints = task.get('execution_constraints', task.get('constraints', task))
+    wave = matrix_wave_options(constraints)
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
-    if parent_winner is not None:
+    resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
+    if parent_winner in ('latest', 'previous_best', 'auto'):
+        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
+        if resolved:
+            wave['parent_winner'] = resolved
+    elif parent_winner is not None:
         wave['parent_winner'] = parent_winner
-    if wave:
-        if predictor is None and measured_main_effects:
+
+    if wave or rsi_predictor is not None or ranking_mode == 'post_cartesian':
+        if predictor is None and rsi_predictor is not None:
+            prof = resolved_target or 'bluezone-sm89'
+            history = tactics_ledger.list_tactics(tactics_store) if tactics_store is not None else ()
+            predictor = lambda combo: rsi_predictor.score(combo, target_profile=prof, history=history).predicted_tok_s
+        elif predictor is None and measured_main_effects:
             def measured_rank(combo):
                 return sum(variant_matrix._score(measured_main_effects.get(choice, {}))
                            for choice in combo.choices.items())
 
             predictor = measured_rank
-        return variant_matrix.plan_dimensional_wave(
+        # Default carryover policy (Run 5.2+): when parent_winner is set, spend 100% of N on new candidates + anchor.
+        inc_stock = (wave.get('parent_winner') is None) if include_stock_control is None else bool(include_stock_control)
+        telem = telemetry_out if telemetry_out is not None else {}
+        selected = variant_matrix.plan_dimensional_wave(
             slots, **wave, max_combos=max_combos, predictor=predictor,
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
+            ranking_mode=ranking_mode, include_stock_control=inc_stock,
+            telemetry_out=telem,
         )
+        if ir_recorder is not None:
+            ir_recorder.record_step(
+                "C x D x R Dimensional Slot Mixing & Pruning",
+                summary=f"Selected {len(selected)} deliveries via {ranking_mode} ({telem.get('pruned_count', 0)} pruned).",
+                slot_mixing={
+                    "compute_pool": [o.name for s in slots if (s.dimension or '').upper() == 'C' for o in s.options],
+                    "data_pool": [o.name for s in slots if (s.dimension or '').upper() == 'D' for o in s.options],
+                    "runtime_pool": [o.name for s in slots if (s.dimension or '').upper() == 'R' for o in s.options],
+                    "raw_cartesian_count": telem.get("raw_cartesian_count", len(selected)),
+                    "pruned_count": telem.get("pruned_count", 0),
+                    "surviving_count": len(selected),
+                },
+                ir_excerpt=telem,
+            )
+        return selected
 
     return variant_matrix.plan_exploration_batch(
         slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,

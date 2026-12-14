@@ -911,6 +911,83 @@ def _slot_mixing_svg(mixing, uid):
     return _svg(f"slot-mixing-{uid}", "C x D x R Dimensional Slot Mixing and Pruning Funnel", "".join(items), 762, 180)
 
 
+
+
+def _hill_climb_svg(waves):
+    """Cross-run hill-climb trajectory across sequential waves (Run 5.1 -> 5.8+)."""
+    points = []
+    for wave in waves:
+        elig = _gate_eligible(wave.candidates)
+        if elig:
+            best = max(elig, key=lambda r: r.decode)
+            points.append((wave.label, best.decode, best.id))
+    if len(points) < 2:
+        return ""
+    ymin = min(p[1] for p in points) * 0.90
+    ymax = max(p[1] for p in points) * 1.06
+    if ymin == ymax:
+        ymax = ymin + 1.0
+    w, h = 680, 220
+
+    def pos(idx, val):
+        x = 76 + (idx / max(1, len(points) - 1)) * 560
+        y = 176 - (val - ymin) / (ymax - ymin) * 138
+        return x, y
+
+    items = [
+        '<path d="M 66 24 V 182 H 650" class="edge"/>',
+        _svg_text(358, 210, "Sequential Optimization Waves (Run 5.1 → 5.N) →", "middle"),
+        _svg_text(66, 16, "Best Certified Decode (tok/s) ↑"),
+    ]
+    poly = " ".join(f"{pos(i, v)[0]:.1f},{pos(i, v)[1]:.1f}" for i, (_, v, _) in enumerate(points))
+    items.append(f'<polyline class="frontier" points="{poly}"/>')
+    for idx, (label, val, best_id) in enumerate(points):
+        x, y = pos(idx, val)
+        short = label if len(label) <= 14 else label[:12] + ".."
+        items.append(f'<circle class="pareto-point" cx="{x:.1f}" cy="{y:.1f}" r="5"><title>{_h(f"{label}: {val:.1f} tok/s ({best_id})")}</title></circle>')
+        items.append(_svg_text(round(x, 1), round(max(34, y - 9), 1), f"{val:.1f}", "middle"))
+        items.append(_svg_text(round(x, 1), 196, short, "middle"))
+    return _svg("hill-climb-trajectory", "Cross-Run Hill-Climb Trajectory", "".join(items), w, h)
+
+
+
+def _html_code_diffs(diffs):
+    """Render substantial agent-authored code diffs with +/- highlighting (Demo Camera spotlight)."""
+    if not diffs:
+        return ""
+    # Sort by total changed lines descending so the most substantial, impressive diffs lead.
+    ordered = sorted(
+        diffs,
+        key=lambda d: int(d.get("loc_added") or 0) + int(d.get("loc_removed") or 0),
+        reverse=True,
+    )
+    cards = ['<h4>Agent-Authored Engine Code Diffs (Substantial Changes Spotlight)</h4>']
+    for d in ordered:
+        cid = _text(d.get("candidate_id"), "candidate")
+        cc = _text(d.get("bound_cc"), "—")
+        files = _text(d.get("file_summary"), "—")
+        add = int(d.get("loc_added") or 0)
+        rem = int(d.get("loc_removed") or 0)
+        raw = str(d.get("diff_excerpt") or "")
+        lines_html = []
+        for ln in raw.splitlines()[:60]:
+            if ln.startswith("+") and not ln.startswith("+++"):
+                lines_html.append(f'<span class="diff-add">{_h(ln)}</span>')
+            elif ln.startswith("-") and not ln.startswith("---"):
+                lines_html.append(f'<span class="diff-del">{_h(ln)}</span>')
+            elif ln.startswith("@@"):
+                lines_html.append(f'<span class="diff-hunk">{_h(ln)}</span>')
+            else:
+                lines_html.append(_h(ln))
+        cards.append(
+            f'<details open class="diff-card"><summary>'
+            f'<strong>{_h(cid)}</strong> · <code>{_h(cc)}</code> · {_h(files)} '
+            f'<span class="diff-stat-add">+{add}</span> <span class="diff-stat-del">-{rem}</span>'
+            f'</summary><pre class="diff-code">' + "\n".join(lines_html) + '</pre></details>'
+        )
+    return "".join(cards)
+
+
 def _html_ir_snapshots_panel(waves):
     """Interactive step-by-step IR progression scrubber (TaskGraph, Actor->Checker->Verifier, Slot Mixing)."""
     blocks = []
@@ -954,6 +1031,8 @@ def _html_ir_snapshots_panel(waves):
                         _text(t.get("status"), "signed"),
                     ) for t in triads],
                 ))
+            if diffs := _records(snap.get("code_diffs")):
+                body.append(_html_code_diffs(diffs))
             if excerpt := snap.get("ir_excerpt"):
                 pretty = json.dumps(excerpt, indent=2) if isinstance(excerpt, (dict, list)) else str(excerpt)
                 body.append(f'<details><summary>Inspect IR JSON Snapshot</summary><pre class="ir-json">{_h(pretty)}</pre></details>')
@@ -1146,6 +1225,12 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
         any(w.node_contracts or w.build_signoffs or w.rsi_rationale for w in waves)
         or any(r.speedup_ci[0] is not None for r in rows)
     )
+    hill_svg = _hill_climb_svg(waves) if len(waves) >= 2 else ""
+    hill_section = (
+        '<section class="panel"><h2>Cross-Run Hill-Climb Trajectory</h2>'
+        f'<div class="diagram scroll">{hill_svg}</div>'
+        '<p>Monotonic best certified decode throughput across sequential repeated-prompt runs.</p></section>'
+    ) if hill_svg else ""
     demo_charts = (
         '<section class="charts">'
         f'<article><h2>Memory-Constraint Pareto Frontier (Baseline vs Optimized)</h2>{_memory_constraint_pareto_svg(plotted)}'
@@ -1165,7 +1250,7 @@ def _render_html(title, waves, rows, kpis, plotted, frontier, bandwidth):
 </head>
 <body><main>
 <header><h1>{_h(title)}</h1><div class="kpis" aria-label="Executive KPIs">{cards}</div></header>
-{demo_charts}<section class="charts">
+{hill_section}{demo_charts}<section class="charts">
 <article><h2>Pareto frontier (Peak VRAM MiB)</h2>{_pareto_svg(plotted, frontier)}
 <p>{PARETO_METHOD} <span class="key">●</span> Frontier · <span class="failed-key">●</span> Gate failure</p></article>
 <article><h2>Roofline bandwidth</h2>{_roofline_svg(bandwidth)}<p>{ROOFLINE_METHOD}</p>{roofline_rows}</article>
@@ -1248,6 +1333,13 @@ svg text { font: 12px system-ui, sans-serif; fill: var(--text); }
 .ir-tab { padding: 6px 12px; border: 1px solid var(--line); background: var(--page); color: var(--text); border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
 .ir-tab.active { border-color: var(--accent); background: var(--node); color: var(--accent); }
 .ir-json { background: var(--page); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; overflow: auto; max-height: 260px; }
+.diff-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; background: var(--page); }
+.diff-code { margin: 8px 0 0; padding: 10px; border-radius: 6px; background: #0d1520; color: #e2e8f0; font: 12px/1.4 Consolas, monospace; overflow: auto; max-height: 340px; }
+.diff-add { display: block; background: rgba(16, 185, 129, 0.18); color: #86efac; }
+.diff-del { display: block; background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+.diff-hunk { display: block; color: #93c5fd; font-weight: 600; }
+.diff-stat-add { color: var(--accent); font-weight: 700; }
+.diff-stat-del { color: var(--negative); font-weight: 700; }
 .track { fill: var(--line); }
 .bandwidth-fill { fill: none; stroke: var(--accent); stroke-width: 8; }
 .bandwidth-low { fill: none; stroke: var(--text); stroke-width: 2; }

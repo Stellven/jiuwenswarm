@@ -6,11 +6,15 @@ import {
   readFactoryEntry,
 } from '../node_modules/.cache/cockpit-trackb/softwareFactoryNav.mjs';
 import {
+  TRACK_B_DEMO_STAGE_MS,
   buildExecutiveSummary,
+  buildInstantTrackBArtifact,
+  buildInstantTrackBDemoRun,
   buildTrackBArtifactPayload,
   computeCartridgeBarPcts,
   formatTrackBNavBadge,
   isTrackBRunActive,
+  projectTrackBDemoProgress,
   resolveDefaultTrackBApiBase,
 } from '../node_modules/.cache/cockpit-trackb/cockpit/trackB/trackBApi.mjs';
 
@@ -126,4 +130,51 @@ test('Track B nav badge and artifact payload mapping work cleanly offline and on
   assert.ok(exec.decodeJitterPct >= 0 && exec.decodeJitterPct < 5);
   assert.equal(exec.decodeMaxTps, 38.0);
   assert.equal(exec.currentWinsCount, 4);
+});
+
+test('buildInstantTrackBDemoRun immediately produces all 5 completed stages and benchmarking results without waiting', () => {
+  const { run, events } = buildInstantTrackBDemoRun({
+    repoUrl: 'https://github.com/Eriskii/erisinky',
+    synthesisMode: 'guided_x86',
+    modelFilename: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf',
+    useCachedRepo: true,
+    templateRun: null,
+  });
+
+  assert.equal(run.status, 'completed');
+  assert.equal(run.outcome, 'completed');
+  assert.equal(run.current_stage, 's5_remote_ssh');
+  assert.equal(run.stages.length, 5);
+  assert.deepEqual(
+    run.stages.map((s) => s.stage_id),
+    ['s1_ingest', 's2_blueprint', 's3_synthesize', 's4_seal', 's5_remote_ssh'],
+  );
+  assert.ok(run.stages.every((s) => s.status === 'completed'));
+  assert.ok(run.report && run.report.metrics.decode_tokens_per_second > 30);
+  assert.ok(run.report.cartridge_benchmark.speedup_e2e_incl_restore > 40);
+  assert.equal(run.report.guards.deterministic_parity, 'PASS');
+  assert.equal(events.length, 5);
+
+  const md = buildInstantTrackBArtifact(run, 'report.md');
+  assert.equal(md.filename, 'report.md');
+  assert.match(md.content, /Decode Throughput/);
+
+  // Uniform-pace progression across all 5 stages -> zero pending report at completion
+  const midStage3 = projectTrackBDemoProgress(run, events, TRACK_B_DEMO_STAGE_MS * 2.5, TRACK_B_DEMO_STAGE_MS);
+  assert.equal(midStage3.finished, false);
+  assert.equal(midStage3.run.status, 'running');
+  assert.equal(midStage3.run.current_stage, 's3_synthesize');
+  assert.equal(midStage3.run.stages[0].status, 'completed');
+  assert.equal(midStage3.run.stages[1].status, 'completed');
+  assert.equal(midStage3.run.stages[2].status, 'running');
+  assert.equal(midStage3.run.stages[2].progress_pct, 50);
+  assert.equal(midStage3.run.stages[3].status, 'pending');
+  assert.ok(midStage3.run.gap_matrix !== null);
+  assert.equal(midStage3.run.report, null);
+
+  const done = projectTrackBDemoProgress(run, events, TRACK_B_DEMO_STAGE_MS * 5, TRACK_B_DEMO_STAGE_MS);
+  assert.equal(done.finished, true);
+  assert.equal(done.run.status, 'completed');
+  assert.ok(done.run.stages.every((s) => s.status === 'completed' && s.progress_pct === 100));
+  assert.ok(done.run.report && done.run.report.metrics.decode_tokens_per_second > 30);
 });

@@ -390,7 +390,7 @@ def _receipt_reader_tool(receipt_dir, events, agent_id, *, extra_secrets=()):
 
 async def _invoke_agent(settings, role, instructions, iterations, client, definitions, query, session_id, events, timeout,
                         authorize=None, *, receipt_dir=None):
-    from .deep_agent_runtime import build_factory_deep_agent, compact_text_payload
+    from .deep_agent_runtime import invoke_factory_deep_agent
 
     api_key, base_url, model = settings
     extra_secrets = (api_key,) if api_key != 'not-required' else ()
@@ -405,19 +405,19 @@ async def _invoke_agent(settings, role, instructions, iterations, client, defini
              if authorize is None or definition.name != 'cc_read_receipt']
     if receipt_dir and authorize is None and all(tool.card.name != 'cc_read_receipt' for tool in tools):
         tools.append(_receipt_reader_tool(receipt_dir, events, agent_id, extra_secrets=extra_secrets))
-    agent, _rails = build_factory_deep_agent(
+    return await invoke_factory_deep_agent(
         role=role,
         api_key=api_key,
         base_url=base_url,
         model_name=model,
         system_prompt=instructions,
+        query=query,
+        session_id=session_id,
         tools=tools,
         max_iterations=iterations,
         agent_id=agent_id,
         retry_transport=True,
     )
-    bounded_query = compact_text_payload(query, max_bytes=16384) if role == 'scheduler' else query
-    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
 
 
 HANDOFF_INSTRUCTIONS = (

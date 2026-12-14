@@ -9,6 +9,7 @@ import {
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
+  DUAL_ROOFLINE_BOUNDS,
   HARDWARE_MODEL_PROFILES,
   ROOFLINE_DERIVATIONS,
   buildCockpitArtifact,
@@ -18,6 +19,9 @@ import {
   computeNormalizedRooflineGeometry,
   computeWaveDualLogLogRoofline,
   describeStepDetail,
+  dualLogX,
+  dualLogYTtft,
+  dualLogYThroughput,
   extractArmComparisonRows,
   formatRooflineSubstitution,
   isLabRequestBlocked,
@@ -244,6 +248,23 @@ test('computeDualLogLogRoofline satisfies Figure 1 invariants (Throughput below 
   // Gen #30 dominates Gen #25 and Gen #28 (faster decode AND lower peak memory) -> Pareto frontier
   assert.equal(dual.points[2].isPareto, true);
   assert.equal(dual.points[0].isPareto, false);
+
+  // NVIDIA Nsight Compute log10 decade scale invariants:
+  // X in [0.01 .. 10] (Ridge = 1), Throughput Y in [1% (0.01) .. 100% (1)], TTFT Y in [1x .. 100x]
+  assert.equal(dualLogX(0.01), DUAL_ROOFLINE_BOUNDS.plotLeft);
+  assert.equal(dualLogX(10), DUAL_ROOFLINE_BOUNDS.plotRight);
+  assert.equal(dualLogYThroughput(0.01), DUAL_ROOFLINE_BOUNDS.plotBottom);
+  assert.equal(dualLogYThroughput(1), DUAL_ROOFLINE_BOUNDS.plotTop);
+  assert.equal(dualLogYTtft(100), DUAL_ROOFLINE_BOUNDS.plotTop);
+  assert.equal(dualLogYTtft(1), DUAL_ROOFLINE_BOUNDS.plotBottom);
+  // 10% (0.1) sits at exact vertical midpoint of [1%, 100%] log10 decade axis
+  assert.ok(
+    Math.abs(dualLogYThroughput(0.1) - (DUAL_ROOFLINE_BOUNDS.plotTop + DUAL_ROOFLINE_BOUNDS.plotBottom) / 2) < 0.01,
+  );
+  // Red slope starts at exact bottom-left corner (0.01, 1%) -> Ridge (1, 100%)
+  assert.ok(dual.thrRoofPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotBottom}`));
+  // Blue slope starts at exact top-left corner (0.01, 100x) -> Ridge (1, 1x)
+  assert.ok(dual.ttftFloorPath.startsWith(`M ${DUAL_ROOFLINE_BOUNDS.plotLeft} ${DUAL_ROOFLINE_BOUNDS.plotTop}`));
 });
 
 test('resolveActiveHardwareProfile detects bluezone-sm89 + Granite vs spark-gb10 + MiMo with zero x86 CPU fallback', () => {

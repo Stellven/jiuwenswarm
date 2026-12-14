@@ -320,6 +320,7 @@ async def invoke_factory_deep_agent(
     timeout: float | None = None,
     max_retries: int | None = None,
     use_shared_http_client: bool = True,
+    retry_transport: bool = False,
     max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
@@ -337,6 +338,7 @@ async def invoke_factory_deep_agent(
         timeout=timeout,
         max_retries=max_retries,
         use_shared_http_client=use_shared_http_client,
+        retry_transport=retry_transport,
         max_tool_output_bytes=max_tool_output_bytes,
         agent_id=agent_id,
     )

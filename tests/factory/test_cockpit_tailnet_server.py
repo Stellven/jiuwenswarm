@@ -472,7 +472,7 @@ def test_continuous_run_controller_sequential_carryover_and_graceful_stop_after_
     assert all(it['status'] == 'skipped' for it in halted['iterations'][2:])
 
 
-def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
+def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path, monkeypatch):
     """Issue #258: extracts create/upgrade/replace CC actions + serves wave IR and campaign HTML report safely."""
     runs_root = tmp_path / 'studio-runs'
     camp_dir = runs_root / 'run5-hillclimb'
@@ -495,6 +495,7 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
     dist.mkdir()
     (dist / 'index.html').write_text('<html><body>spa</body></html>', encoding='utf-8')
 
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
     app = create_cockpit_app(
         dist_dir=dist,
         studio_socket=None,
@@ -505,6 +506,8 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
         read_only=False,
     )
     client = TestClient(app)
+    assert client.get('/api/factory/cockpit/snapshot').status_code == 401
+    client.auth = ('operator', 'fixture-token')
     snap = client.get('/api/factory/cockpit/snapshot').json()
     waves = {w['wave_id']: w for w in snap['cdr_waves']['waves']}
     assert waves['run5-1-baseline-climb']['cc_actions'][0]['action'] == 'create'
@@ -520,6 +523,9 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
     rep_resp = client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/Run_5_1_to_5_4_Engineering_Report.html')
     assert rep_resp.status_code == 200
     assert '<html>' in rep_resp.text
+    assert rep_resp.headers['content-security-policy'].startswith('sandbox')
+    (w2 / 'linked.json').symlink_to(w2 / 'scheduler_dag_ir.json')
+    assert client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/linked.json').status_code == 404
 
     # Path traversal must be rejected
     bad_resp = client.get('/api/factory/cockpit/waves/run5-2-bigjump-blocks/artifact/..%2Fsecret.json')
@@ -527,3 +533,126 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path):
 
 
 
+
+
+def test_writable_cockpit_dispatches_worker_and_indexes_certified_wave(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    wave_root = tmp_path / 'waves'
+    script = tmp_path / 'fixture_executor.py'
+    script.write_text("""
+import json
+import sys
+from pathlib import Path
+
+request, output = map(Path, sys.argv[1:])
+spec = json.loads(request.read_text())
+wave = spec['wave_id']
+candidate = wave + '-test-candidate'
+pair = [{'gpu': gpu, 'parity': True, 'decode_tok_s': 300} for gpu in ('fixture-0', 'fixture-1')]
+row = {'id': candidate, 'decode_tok_s': 300, 'parity': True, 'stage1_ok': True,
+       'gpu_results': {'tier1': pair, 'tier2': pair}}
+(output.parent / f'{wave}-leaderboard.json').write_text(json.dumps({'campaign_id': wave, 'results': [row]}))
+(output.parent / 'wave-handoff.json').write_text(json.dumps({
+    'schema': 'factory.wave-handoff/1', 'campaign_id': wave, 'target_profile': spec['target_profile'],
+    'deliveries': [{'combo_id': candidate}]}))
+output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id': 'intent-fixture',
+                              'winner': {'id': candidate, 'decode_tok_s': 300}}))
+""", encoding='utf-8')
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', f'{sys.executable} {script}')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    prefix = '/api/factory/cockpit'
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+        assert client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite'}).status_code == 401
+        client.auth = ('operator', 'fixture-token')
+        response = client.post(f'{prefix}/continuous-runs', json={'prompt': 'Optimize Granite', 'iterations_k': 2})
+        assert response.status_code == 200, response.text
+        assert response.json()['execution_mode'] == 'live'
+        campaign_id = response.json()['campaign_id']
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            campaigns = client.get(f'{prefix}/continuous-runs').json()['campaigns']
+            campaign = next(row for row in campaigns if row['campaign_id'] == campaign_id)
+            if campaign['status'] != 'running':
+                break
+            time.sleep(0.02)
+
+        assert campaign['status'] == 'completed', campaign
+        assert campaign['current_iteration'] == 2
+        assert campaign['best_tok_s'] == 300
+        assert campaign['error'] is None
+        wave = campaign['wave_id']
+        envelope = json.loads((wave_root / wave / 'wave-request.json').read_text())
+        assert envelope['parent']['id'] == campaign['iterations'][0]['best_candidate_id']
+        assert client.get(f'{prefix}/waves/{wave}/artifact/{wave}-leaderboard.json').status_code == 200
+        snapshot = client.get(f'{prefix}/snapshot').json()
+        assert wave in json.dumps(snapshot['continuous_runs'])
+        assert any(row['wave_id'] == wave for row in snapshot['cdr_waves']['waves'])
+
+
+def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, resolve_target_spec
+    from jiuwenswarm.factory.intent_compiler import compiler_cli, ontology_root
+
+    monkeypatch.delenv('FACTORY_TARGET_SPEC_ROOT', raising=False)
+    ontology = ontology_root()
+    default = resolve_target_spec(BLUEZONE, ontology)
+    override = tmp_path / default.name
+    shutil.copyfile(default, override)
+    monkeypatch.setenv('FACTORY_TARGET_SPEC_ROOT', str(tmp_path))
+    assert resolve_target_spec(BLUEZONE, ontology) == override
+    proc = subprocess.run(
+        [sys.executable, '-B', str(compiler_cli(ontology)), 'ground', '--ontology', str(ontology),
+         '--target', BLUEZONE, '--text', 'Improve Granite greedy decode throughput on Bluezone.',
+         '--out-dir', str(tmp_path / 'ground')],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / 'ground/ground.yaml').is_file()
+
+
+def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch):
+    import pytest
+
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
+
+    monkeypatch.delenv('FACTORY_AGENT_OPENAI_BASE_URL', raising=False)
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
+    executor = WaveExecutor(tmp_path)
+    command = executor.command_for(BLUEZONE)
+    with pytest.raises(RuntimeError, match='FACTORY_AGENT_OPENAI_BASE_URL'):
+        executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'target_profile': BLUEZONE}, command)
+
+
+def test_gpu_locks_fail_closed_and_release_the_pair(tmp_path, monkeypatch):
+    import pytest
+
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    first = 'GPU-00000000-0000-0000-0000-000000000001'
+    second = 'GPU-00000000-0000-0000-0000-000000000002'
+    monkeypatch.delenv('FACTORY_GPU_LOCK_DIR', raising=False)
+    with pytest.raises(RuntimeError, match='FACTORY_GPU_LOCK_DIR'), gpu_locks([first, second]):
+        pytest.fail('Missing lock directory granted a GPU lease')
+
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    (tmp_path / f'{first}.lock').touch()
+    with pytest.raises(RuntimeError, match='provisioned lock'), gpu_locks([first, second]):
+        pytest.fail('Missing lock file granted a GPU lease')
+
+    (tmp_path / f'{second}.lock').touch()
+    with gpu_locks([second]):
+        with pytest.raises(RuntimeError, match='already reserved'), gpu_locks([first, second]):
+            pytest.fail('Busy GPU granted a second lease')
+        with gpu_locks([first]):
+            pass
+    with gpu_locks([first, second]):
+        pass

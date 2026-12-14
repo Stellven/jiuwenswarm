@@ -1,0 +1,9 @@
+id: compute.moe_router_fusion_methods
+version: 1.0.0
+description: Profile and verify warp-cooperative Granite expert routing
+declaration: cc.yaml
+entrypoint: run.py
+capabilities:
+- locate_router_hooks
+- verify_router_equivalence
+- verify_op_delta
