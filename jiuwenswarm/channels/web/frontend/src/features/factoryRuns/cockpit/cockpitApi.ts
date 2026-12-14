@@ -30,7 +30,6 @@ export interface BenchmarkDimensionScore {
 }
 
 export interface LiveBenchmarkPoint {
-  kernel_profile?: KernelProfileSummary;
   cycle: number;
   generation_label: string;
   tag: string;
@@ -298,18 +297,7 @@ export interface CockpitLineage {
   anchors: string[];
 }
 
-export interface KernelProfileSummary {
-  status: string;
-  counters: string;
-  context: { candidate_id: string; target_profile: string; gpu_uuid: string; parent_sha256: string };
-  measured_ai_ratio: number | null;
-  achieved_bw_gb_s: number | null;
-  launches_per_tok: number | null;
-  top_kernels: Array<{ name: string; pct_of_decode: number }>;
-}
-
 export interface CdrWaveCandidate {
-  kernel_profile?: KernelProfileSummary;
   id: string;
   quant: string;
   control: boolean;
@@ -661,8 +649,6 @@ export const cockpitApi = {
     dimension_shape: string | { C: number; D: number; R: number };
     carry_over_best: boolean;
     initial_parent_winner?: string | null;
-    profile_tier?: 'auto' | 'tier3a' | 'tier3b';
-    finalists?: 1 | 3;
   }): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
     const resp = await fetch(apiUrl('/api/factory/cockpit/continuous-runs'), {
       method: 'POST',

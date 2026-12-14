@@ -1738,22 +1738,3 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
             gw_srv.server_close()
         target_srv.shutdown()
         target_srv.server_close()
-
-
-def test_profile_route_is_factory_only_and_rejects_packet_overrides(tmp_path):
-    target, target_url, _ = _start_target_mailbox(tmp_path, "profile-lab")
-    _, gateway, url, _ = _start_gateway(tmp_path, [
-        dict(target_id="profile-lab", team_id="team-a", profile="bluezone-sm89",
-             enabled=True, mailbox_url=target_url)])
-    try:
-        route = url + "/v1/kernel-profiles"
-        assert _http_json("POST", route, {})[0] == 401
-        assert _http_json("POST", route, {}, token=RSI_TOKEN)[0] == 403
-        assert _http_json("POST", route, {"rank": ["a"]}, token=FACTORY_TOKEN)[0] == 400
-        pkg = {"lab_task": {"extensions": {"factory.kernel-profile": {}}}}
-        rid = "labreq-" + "0" * 24
-        assert _http_json("PUT", f"{url}/v1/requests/{rid}/package", pkg, token=FACTORY_TOKEN)[0] == 400
-    finally:
-        for server in (gateway, target):
-            server.shutdown()
-            server.server_close()

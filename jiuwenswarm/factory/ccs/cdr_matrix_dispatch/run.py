@@ -54,8 +54,6 @@ def prepare_dispatch(payload: dict) -> dict:
         parent_winner=payload.get("parent_winner"),
         combos=combos,
         model_packs=payload.get("model_packs") or {},
-        compiled_receipts=payload.get("compiled_receipts"),
-        profiling={k: payload[k] for k in ("kernel_profile", "profile_tier", "finalists", "strict") if k in payload},
     )
     return {
         "bundle_dir": str(out_dir),
@@ -89,11 +87,6 @@ def verify(payload: dict) -> dict:
         try:
             cp_data = json.loads(cp.read_text(encoding="utf-8"))
             valid_cp = isinstance(cp_data, dict) and bool(cp_data.get("arms") or cp_data.get("comparisons") or cp_data.get("format"))
-            if "profiling" in cp_data or "profiling" in ((wh_data or {}).get("comparison_plan") or {}):
-                from jiuwenswarm.factory.kernel_delivery import verify_wave
-                import hashlib
-                verify_wave(wh_data)
-                valid_cp = valid_cp and hashlib.sha256(cp.read_bytes()).hexdigest() == wh_data["comparison_plan_sha256"]
             checks.append({
                 "name": "comparison_plan_valid",
                 "status": "pass" if valid_cp else "fail",

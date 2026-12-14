@@ -429,21 +429,6 @@ test('computeWaveDualLogLogRoofline projects bluezone-sm89 Q4_K_M & Q2_K waves u
   const q2Pt = geom.points.find((p) => p.candidate.id === 'q2k_winner');
   assert.equal(q4Pt.ceilingTokS, 1056.0);
   assert.equal(q2Pt.ceilingTokS, 1738.0);
-  const profile = {
-    counters: 'completed',
-    measured_ai_ratio: 0.07123,
-    context: { candidate_id: 'q2k_winner', target_profile: 'bluezone-sm89' },
-  };
-  q2Pt.candidate.kernel_profile = profile;
-  q4Pt.candidate.kernel_profile = profile;
-  const calibrated = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  const measured = calibrated.points.filter((p) => p.decodeIntensitySource === 'measured');
-  assert.equal(measured.length, 1);
-  assert.equal(measured[0].decodeNormI, 0.07123);
-  assert.equal(measured[0].ttftNormI, q2Pt.ttftNormI);
-  profile.counters = 'partial';
-  const partial = computeWaveDualLogLogRoofline(waves, HARDWARE_MODEL_PROFILES['bluezone-sm89']);
-  assert.ok(partial.points.every((p) => p.decodeIntensitySource === 'modeled'));
   // Matched arrow exists within Q4_K_M (stock_q4km -> q4km_opt)
   assert.ok(geom.matchedArrows.some((a) => a.from.candidate.id === 'stock_q4km' && a.to.candidate.id === 'q4km_opt'));
 });

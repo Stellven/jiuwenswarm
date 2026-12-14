@@ -66,11 +66,6 @@ export function CdrWaveIntakeCard({
   const [iterationsK, setIterationsK] = useState<number>(8);
   const [deliveriesPerRun, setDeliveriesPerRun] = useState<number>(32);
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
-  const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
-  const [finalists, setFinalists] = useState<1 | 3>(1);
-  const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
-    ? { profile_tier: profileTier, finalists }
-    : undefined;
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
   const [stopping, setStopping] = useState<boolean>(false);
 
@@ -160,13 +155,12 @@ export function CdrWaveIntakeCard({
         iterations_k: iterationsK,
         deliveries_per_run: deliveriesPerRun,
         total_deliveries_budget: iterationsK * deliveriesPerRun,
-        ...profiling,
         carry_over_best: carryOverBest,
         iteration_1_parent_winner: parentWinner || null,
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, parentWinner, profiling, prompt, shapeSummary, targetProfile]);
+  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, parentWinner, prompt, shapeSummary, targetProfile]);
 
   const handleCopyJson = async () => {
     try {
@@ -244,7 +238,6 @@ export function CdrWaveIntakeCard({
         target_profile: targetProfile,
         iterations_k: clampedK,
         deliveries_per_run: clampedN,
-        ...profiling,
         dimension_shape: intentPayload.dimension_shape,
         carry_over_best: carryOverBest,
         initial_parent_winner: parentWinner || null,
@@ -641,37 +634,6 @@ export function CdrWaveIntakeCard({
                   Carry over previous run&apos;s best (<code>parent_winner = latest</code> on iterations 2..{iterationsK}; Iter 1 anchored to start)
                 </span>
               </label>
-            </div>
-          )}
-
-          {continuousMode && targetProfile === 'bluezone-sm89' && (
-            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <label>
-                GPU diagnostics after scoring{' '}
-                <select
-                  data-testid="factory-runs-kernel-profile-tier"
-                  value={profileTier}
-                  onChange={(e) => setProfileTier(e.target.value as typeof profileTier)}
-                >
-                  <option value="off">Off</option>
-                  <option value="tier3a">Kernel timings · nsys</option>
-                  <option value="auto">Auto · counters when available</option>
-                  <option value="tier3b">Timings + winner counters · ncu</option>
-                </select>
-              </label>
-              {profiling && (
-                <label>
-                  Profile{' '}
-                  <select
-                    data-testid="factory-runs-kernel-profile-finalists"
-                    value={finalists}
-                    onChange={(e) => setFinalists(e.target.value === '3' ? 3 : 1)}
-                  >
-                    <option value={1}>Winner only</option>
-                    <option value={3}>Top 3</option>
-                  </select>
-                </label>
-              )}
             </div>
           )}
 

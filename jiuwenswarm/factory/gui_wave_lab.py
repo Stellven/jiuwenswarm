@@ -111,16 +111,12 @@ def _client_timings(endpoint, payload, expected):
             'client_decode_tok_s': (len(arrivals) - 1) / (arrivals[-1] - arrivals[0])}
 
 
-def _payload(workload, warmup=False):
-    return {
+def _completion(endpoint, workload, *, warmup=False):
+    name = workload['id']
+    payload = {
         'prompt': workload['prompt'], 'n_predict': 16 if warmup else workload['n_predict'], 'temperature': 0, 'seed': 42,
         'cache_prompt': False, 'return_tokens': True, 'stream': False,
     }
-
-
-def _completion(endpoint, workload, *, warmup=False):
-    name = workload['id']
-    payload = _payload(workload, warmup)
     report = _fetch(endpoint + '/completion', payload, timeout=110)
     ids = report.get('tokens')
     speed = (report.get('timings') or {}).get('predicted_per_second')
@@ -135,16 +131,11 @@ def _completion(endpoint, workload, *, warmup=False):
             'decode_tok_s': timings.get('client_decode_tok_s', speed), 'server_decode_tok_s': speed, **timings}
 
 
-def _server(binary, inputs, gpu, host):
+def _measure(binary, inputs, gpu, host, tier):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
                '-ctk', 'f16', '-ctv', 'f16', '--host', host, '--port', str(PORT)]
-    return command, env
-
-
-def _measure(binary, inputs, gpu, host, tier):
-    command, env = _server(binary, inputs, gpu, host)
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, PORT))
@@ -307,9 +298,6 @@ if __name__ == '__main__':
     action, *args = sys.argv[1:]
     if action == 'build':
         result = _build(*map(Path, args))
-    elif action == 'profile':
-        from .gui_kernel_profile import isolated
-        result = isolated(*args)
     elif action == 'measure':
         binary, model, cuda, gpu, tier = args
         result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2', int(tier))

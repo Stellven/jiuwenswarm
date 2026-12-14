@@ -1,6 +1,6 @@
 cc: '2'
 id: scheduler.dispatch_cdr_matrix
-version: 1.1.0
+version: 1.0.0
 materials:
   skill:
     path: SKILL.md
@@ -28,21 +28,6 @@ capabilities:
         kind: text
       target_profile:
         kind: text
-      kernel_profile:
-        kind: json
-        optional: true
-      profile_tier:
-        kind: json
-        optional: true
-      finalists:
-        kind: json
-        optional: true
-      strict:
-        kind: json
-        optional: true
-      compiled_receipts:
-        kind: json
-        optional: true
       slots:
         kind: json
       selected_choices:

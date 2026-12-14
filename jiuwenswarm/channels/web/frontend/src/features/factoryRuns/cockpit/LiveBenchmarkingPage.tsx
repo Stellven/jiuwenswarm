@@ -831,9 +831,7 @@ export function LiveBenchmarkingPage({
               Roofline Coordinates — {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]} (Log-Log Axes)
             </span>
             <span className="ck-pill ck-pill-amber ck-mono" style={{ fontSize: 9.5 }}>
-              {(useWavePlot ? waveGeom.points : dualGeom.points).some((point) => point.decodeIntensitySource === 'measured')
-                ? 'Decode I / I* · measured where marked · TTFT modeled'
-                : 'I / I* · modeled estimate'}
+              I / I* = Modeled Estimate (Hardware Counters Pending Calibration)
             </span>
             <span className="ck-pill ck-pill-l2" style={{ fontSize: 9.5 }}>
               {useWavePlot
@@ -937,22 +935,6 @@ export function LiveBenchmarkingPage({
                       <span className="ck-mono" style={{ color: '#34d399', fontWeight: 700 }}>
                         {hovered.node.candidate.speedup_x ? `${hovered.node.candidate.speedup_x.toFixed(3)}×` : '—'}
                       </span>
-                      <span>Decode I / I* ({hovered.node.decodeIntensitySource})</span>
-                      <span className="ck-mono">{hovered.node.decodeNormI.toPrecision(3)}</span>
-                      {hovered.node.candidate.kernel_profile && (
-                        <>
-                          <span>Kernel evidence</span>
-                          <span className="ck-mono">{hovered.node.candidate.kernel_profile.status}</span>
-                          <span>Hardware counters</span>
-                          <span className="ck-mono">{hovered.node.candidate.kernel_profile.counters}</span>
-                          {hovered.node.candidate.kernel_profile.achieved_bw_gb_s != null && (
-                            <>
-                              <span>Measured DRAM BW</span>
-                              <span className="ck-mono">{hovered.node.candidate.kernel_profile.achieved_bw_gb_s?.toFixed(1)} GB/s</span>
-                            </>
-                          )}
-                        </>
-                      )}
                       <span>Implied BW (est.):</span>
                       <span className="ck-mono" style={{ color: '#fcd34d' }}>
                         {hovered.node.impliedBandwidthGBs} / {activeProfile.peakBandwidthGBs} GB/s
@@ -978,8 +960,8 @@ export function LiveBenchmarkingPage({
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '2px 10px', fontSize: 10.5, color: '#cbd5e1' }}>
                       <span>Norm. Throughput:</span>
                       <span className="ck-mono">{hovered.node.decodeNormThr.toFixed(3)}× ceiling</span>
-                      <span>Decode I / I* ({hovered.node.decodeIntensitySource})</span>
-                      <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.decodeNormI.toPrecision(3)}</span>
+                      <span>Modeled I / I* (est.):</span>
+                      <span className="ck-mono" style={{ color: '#fcd34d' }}>{hovered.node.decodeNormI.toFixed(2)}</span>
                       <span>Peak Mem (cgroup):</span>
                       <span className="ck-mono">
                         {hovered.node.peakMemGib !== null ? `${hovered.node.peakMemGib.toFixed(1)} GiB` : 'N/A'}
@@ -1060,7 +1042,7 @@ export function LiveBenchmarkingPage({
               })}
 
               <text x={(plotLeft + plotRight) / 2} y={plotBottom + 38} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750">
-                Normalized arithmetic intensity, I / I* (log₁₀)
+                Normalized arithmetic intensity, I / I* (log₁₀, modeled est.)
               </text>
               <text x="16" y={(plotTop + plotBottom) / 2} textAnchor="middle" fill="#0f172a" fontSize="10.8" fontWeight="750" transform={`rotate(-90 16 ${(plotTop + plotBottom) / 2})`}>
                 Normalized throughput (log₁₀ · % ceiling)
@@ -1453,7 +1435,7 @@ export function LiveBenchmarkingPage({
             T_floor = {activeProfile.ttftFloorMs} ms · Gold ring = ★ Pareto frontier
           </span>
           <span className="ck-mono" style={{ color: '#92400e' }}>
-            Hover for decode I/I* source · TTFT modeled · Y = Measured Lab Reports
+            Traffic I/I* = Modeled Estimate (uncalibrated counters) · Y = Measured Lab Reports
           </span>
         </div>
       </div>
@@ -1492,7 +1474,7 @@ export function LiveBenchmarkingPage({
                   <th>Stratum (Precision)</th>
                   <th>Useful Decode (tok/s · Norm R)</th>
                   <th>Client TTFT (ms · ×Floor)</th>
-                  <th>Normalized I / I*</th>
+                  <th>Modeled I / I* (est.)</th>
                   <th>Peak Mem (cgroup)</th>
                   <th>4-Gate Verdict</th>
                   <th>Lab Report</th>
@@ -1546,7 +1528,7 @@ export function LiveBenchmarkingPage({
                         {dp ? `${dp.ttftRawDisplay} (${dp.ttftNormLatency.toFixed(1)}×)` : 'In Flight'}
                       </td>
                       <td className="ck-mono" style={{ color: '#64748b', fontSize: 10.8 }}>
-                        {dp ? `D ${dp.decodeNormI.toPrecision(3)} (${dp.decodeIntensitySource}) · T ${dp.ttftNormI.toFixed(2)} (est.)` : '—'}
+                        {dp ? `D:${dp.decodeNormI.toFixed(2)} · T:${dp.ttftNormI.toFixed(2)} (est.)` : '—'}
                       </td>
                       <td
                         className="ck-mono"
