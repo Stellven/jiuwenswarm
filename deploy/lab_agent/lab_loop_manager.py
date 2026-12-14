@@ -6,6 +6,7 @@ Provides BOTH:
    Scheduler / Studio / RSI reproduce / RSI iterate / PR #72 RSI diagnosis inbox) routed
    transparently across N DGX Sparks defined in sparks.json:
      GET  /v1/health
+     GET  /v1/version
      GET  /v1/requests
      GET  /v1/queue
      GET/PUT  /v1/requests/<id>/package
@@ -37,6 +38,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -3115,7 +3117,9 @@ class NSparkLabManager:
 LabLoopManager = NSparkLabManager
 
 
-def make_handler(manager: NSparkLabManager):
+def make_handler(manager: NSparkLabManager, *, release_commit: str | None = None):
+    runtime_version = {"release_commit": release_commit, "pid": os.getpid()}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = HTTP_TIMEOUT
@@ -3291,6 +3295,10 @@ def make_handler(manager: NSparkLabManager):
             path = parsed.path
             path_and_query = path + (("?" + parsed.query) if parsed.query else "")
             try:
+                if path == "/v1/version" and method in ("GET", "HEAD"):
+                    self._send_json(200, runtime_version)
+                    return
+
                 if path == "/v1/health" and method in ("GET", "HEAD"):
                     role = manager.auth_role(self.headers.get("Authorization", ""))
                     readiness_map, all_ready = manager.targets_readiness_summary()
@@ -3503,20 +3511,71 @@ def make_handler(manager: NSparkLabManager):
     return Handler
 
 
+def _verify_release(expected: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", expected):
+        raise ValueError("Expected a full Git commit ID for --release-commit")
+
+    script_path = Path(__file__).resolve()
+    root = script_path.parent.parent.parent
+    manager_source = "deploy/lab_agent/lab_loop_manager.py"
+    factory_source = "jiuwenswarm/factory/release.py"
+    if script_path != root / manager_source or Path(release_mod.__file__).resolve() != root / factory_source:
+        raise ValueError("Run the Manager and its Factory imports from the same release checkout")
+
+    # Use the checkout being executed, regardless of the caller's current directory
+    # or Git environment. No fetch or checkout is performed by the service.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        try:
+            return subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+                env=env, capture_output=True, text=True, check=True, timeout=15,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("Could not verify the Git release checkout") from None
+
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != root:
+        raise ValueError("Expected the Manager at the root of a Git release checkout")
+    observed = git("rev-parse", "HEAD")
+    if observed != expected:
+        raise ValueError(f"Manager release mismatch: expected {expected}, found {observed}")
+    git("cat-file", "-e", f"HEAD:{manager_source}")
+    git("cat-file", "-e", f"HEAD:{factory_source}")
+    if git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise ValueError("Manager release checkout has uncommitted changes")
+    return observed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="N-Spark Lab Manager & M2 Mailbox Gateway")
     parser.add_argument("--config", type=Path, default=Path("~/.config/lab-loop/sparks.json").expanduser())
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=19220)
+    parser.add_argument("--release-commit", help="Require the Manager to start from this exact clean Git checkout")
+    parser.add_argument("--check-release", action="store_true", help="Verify the release and exit before opening state")
     args = parser.parse_args()
 
+    if args.check_release and not args.release_commit:
+        parser.error("--check-release requires --release-commit")
+    release_commit = None
+    if args.release_commit is not None:
+        try:
+            release_commit = _verify_release(args.release_commit)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.check_release:
+        print(json.dumps({"release_commit": release_commit}), flush=True)
+        return 0
+
     mgr = NSparkLabManager(args.config)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(mgr))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(mgr, release_commit=release_commit))
     print(json.dumps({
         "url": f"http://{args.host}:{args.port}",
         "factory_home": str(mgr.factory_home),
         "targets": list(mgr.targets_cfg.keys()),
         "m2_mailbox_gateway": True,
+        "release_commit": release_commit,
     }), flush=True)
     mgr.start()
     try:

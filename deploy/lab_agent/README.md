@@ -267,6 +267,52 @@ standard error while keeping the pending list on standard output.
 The gateway routes Factory packages only to targets that support the sealed
 Lab profile.
 
+#### Roll out a Lab Manager release
+
+Pin the Manager entrypoint and its Factory imports to the same release. Stage
+the chosen M2 commit in a separate, clean Git worktree. Keep the current unit
+settings and previous release available for rollback.
+
+Before changing the service, use its current Python interpreter to check
+the staged release. The check resolves the Manager's Factory imports and exits
+before opening the Manager configuration or state.
+
+```bash
+git -C "$repo" worktree add --detach "$release_dir" "$release_commit"
+(
+  cd "$release_dir" || exit
+  PYTHONPATH="$release_dir" "$manager_python" -m deploy.lab_agent.lab_loop_manager \
+    --release-commit "$release_commit" --check-release
+)
+```
+
+During a quiet intake window, check the authenticated Manager queue and active
+experiments. A stale or unavailable queue cannot establish that a target is idle.
+For `lab-loop-manager.service`, set `WorkingDirectory` and `PYTHONPATH` to the
+absolute release directory and use the same module invocation and full
+`--release-commit` in `ExecStart`. Keep the service's existing configuration
+path, bind address, port, interpreter and credential environment. Leave
+`--check-release` out of `ExecStart`. Never update a worktree in use by the
+Manager. Reload systemd's user units and restart only the Manager during its
+maintenance window.
+
+After restart, compare the startup-verified commit and PID to the intended
+release and the systemd service. This check can also detect a missed rollout
+after a merge. Use the actual Manager bind address and port if they differ.
+
+```bash
+manager_pid=$(systemctl --user show --property=MainPID --value lab-loop-manager.service)
+curl --fail --silent --show-error --max-time 5 http://127.0.0.1:19220/v1/version |
+  jq --exit-status --arg commit "$release_commit" --argjson pid "$manager_pid" \
+    '$pid > 0 and .pid == $pid and .release_commit == $commit'
+```
+
+Check `/v1/health` separately for expected target readiness and Discord
+configuration. A matching release does not establish a GPU result or a sent
+notification. If the release or health check fails, investigate and restore
+the previous unit settings and release as needed. Keep the existing
+`sparks.json`, Factory store and Manager state on their current paths.
+
 The command worker resumes polling after a transient mailbox outage. It can
 publish already completed output after reconnecting or restarting without
 running the command again.
