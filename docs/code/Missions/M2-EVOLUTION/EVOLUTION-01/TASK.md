@@ -34,6 +34,11 @@ only publishes a winner after both GPUs pass both tiers.
 GitHub #276 covers the standalone Tailnet landing and prompt intake for this
 Cockpit, plus the deployment configuration for the managed Studio run catalog.
 
+Issue #275 covers Intent Compiler admission for plain-English Bluezone requests.
+The stock wave uses the pinned stock source, and follow-up waves bind the
+certified winner's commit and tree. Both produce a verified contract with a
+logical model checkpoint.
+
 The standalone writable daemon authenticates the operator. Filesystem access and
 GPU admission stay with the host. Agent-facing profile tools consume captured
 JSON or a host-bound checkout. The operator CLI captures live CUDA profiles.
