@@ -1,0 +1,8 @@
+# Stage the driver and its matching llama.cpp runtime in a clean build context.
+# The Spark base must already provide Python 3, CUDA, and Factory target labels.
+ARG BASE=scratch
+FROM ${BASE}
+ARG DRIVER_SHA256
+COPY . /opt/resident/
+RUN echo "${DRIVER_SHA256}  /opt/resident/resident-llama" | sha256sum -c -
+LABEL factory.resident-comparison="llama-flash-v1" factory.resident-driver-sha256="${DRIVER_SHA256}"

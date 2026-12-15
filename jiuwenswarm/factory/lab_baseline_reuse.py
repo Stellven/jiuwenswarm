@@ -124,6 +124,10 @@ def comparison_kind_for(reference_role: str) -> str:
     return "same_pack_stock_parity"
 
 
+def _resident_screen(receipt: dict) -> bool:
+    return receipt.get("schema") == "factory.resident-receipt/1" or "resident_comparison" in receipt
+
+
 def evaluate_baseline_compatibility(
     expected_spec: dict,
     candidate_receipt: dict,
@@ -151,6 +155,10 @@ def evaluate_baseline_compatibility(
             "actual": act,
             "reason": reason,
         })
+
+    if _resident_screen(candidate_receipt):
+        add_mismatch("purpose", "screening_only", "independent baseline", "fast_screening",
+                     "Resident screening requires an independent baseline")
 
     if not candidate_receipt.get("report_valid", True) or candidate_receipt.get("outcome") != "completed":
         add_mismatch(
@@ -387,6 +395,8 @@ class BaselineReuseRegistry:
 
     def register_receipt(self, receipt: dict) -> dict:
         """Store a verified baseline receipt and satisfy any pending shared request for its key."""
+        if _resident_screen(receipt):
+            raise ValueError("Resident screening cannot register an independent baseline")
         report_sha = str(receipt.get("report_sha256") or "").strip()
         if not report_sha:
             raise ValueError("Baseline receipt requires report_sha256")

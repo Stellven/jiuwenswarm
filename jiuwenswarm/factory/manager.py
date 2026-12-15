@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-from . import contract as contracts
+from . import contract as contracts, resident_ab
 from .jobs import Jobs
 from .lab_runner import collect, inspect_image
 from .store import ArtifactConflict, FactoryError, NotFound, Store, encoded
@@ -29,11 +29,11 @@ class UploadConflict(FactoryError):
 
 
 class Manager:
-    def __init__(self, store, spool_root):
+    def __init__(self, store, spool_root, *, jobs=None):
         self.store = store
         self.spool_root = Path(spool_root).resolve()
         self.spool_root.mkdir(parents=True, exist_ok=True)
-        self.jobs = Jobs(store)
+        self.jobs = jobs if jobs is not None else Jobs(store)
 
     def admit(self, task_id, image_ref, build_attempt_id):
         task = self.store.get_task(task_id)
@@ -84,6 +84,7 @@ class Manager:
             raise ValueError('run_config.profile must be nsys or strata-native when given')
         admission = self._admission(task_id, admission_id)
         contract = contracts.load_for_task(self.store.get_task(task_id), contract_id)
+        resident_ab.require_ordinary_contract(contract)
         if contract.get('schema') == 'factory.contract/2':
             raise ValueError('Format-2 contracts run through factory.lab_manager, not the factory lab queue')
         if contract.get('external_execution_only'):
@@ -137,10 +138,10 @@ class Manager:
         return self.jobs.submit(task_id, 'lab', config, idem_key, 'gpu', argv, LAB_TIMEOUT, env_extra)
 
     def ab_submit(self, task_id, base_image, candidate_image, base_env, candidate_env,
-                  rounds, idem_key, component, contract_id=None, node_id=None):
+                  rounds, idem_key, component, contract_id=None, node_id=None, resident_comparison=None):
         from .ab import submit
         return submit(self, task_id, base_image, candidate_image, base_env, candidate_env,
-                      rounds, idem_key, component, contract_id, node_id=node_id)
+                      rounds, idem_key, component, contract_id, node_id=node_id, resident_comparison=resident_comparison)
 
     def ab_status(self, attempt_id):
         return self.status(attempt_id)
@@ -148,7 +149,7 @@ class Manager:
     def ab_result(self, attempt_id):
         attempt = self.jobs._get(attempt_id)
         root = self.spool_root / attempt_id
-        if (root / 'manifest.json').is_file():
+        if not attempt['request'].get('resident') and (root / 'manifest.json').is_file():
             self.ingest_upload(attempt['task_id'], attempt_id, root)
         result = self.result(attempt_id)
         try:
@@ -161,6 +162,22 @@ class Manager:
         result = self.jobs.status(attempt_id)
         attempt = self.jobs._get(attempt_id)
         root = self.spool_root / attempt_id
+        if attempt['request'].get('resident') and result['state'] in {'succeeded', 'failed', 'cancelled'}:
+            # The spool may be retired after durable ingestion. Never manufacture a
+            # second manifest for an observation already committed to the Store.
+            if not root.exists() and attempt_id + ':observation' in attempt['result_refs']:
+                return attempt
+            from .resident_worker import needs_recovery, recover
+            if needs_recovery(root, attempt):
+                if os.environ.get('FACTORY_BRIDGE_DIR'):
+                    from .bridge import call
+                    call('recover_lab', attempt_id=attempt_id).check_returncode()
+                else:
+                    with self.jobs.locked():
+                        recover(root, attempt)
+            if (root / 'manifest.json').is_file():
+                self.ingest_upload(attempt['task_id'], attempt_id, root)
+                result = self.jobs._get(attempt_id)
         if (attempt['request'].get('adapter') in {'strata-v1','llama-server-v1'} and result['state'] in {'succeeded','failed','cancelled'}
                 and not (root/'manifest.json').exists()):
             if os.environ.get('FACTORY_BRIDGE_DIR'):
@@ -175,7 +192,7 @@ class Manager:
 
     def cancel(self, attempt_id):
         attempt = self.jobs.cancel(attempt_id)
-        if attempt['request'].get('adapter') in {'strata-v1','llama-server-v1'}:
+        if attempt['request'].get('resident') or attempt['request'].get('adapter') in {'strata-v1','llama-server-v1'}:
             self.status(attempt_id)
             return self.jobs._get(attempt_id)
         root = self.spool_root / attempt_id
@@ -342,6 +359,7 @@ def import_baseline_build(manager, task_id, source_task='operator-bare-build', s
 
 def freeze_reference(manager, contract_id, image):
     contract = contracts.load(contract_id)
+    resident_ab.require_ordinary_contract(contract)
     reference = contracts.reference_info(contract)
     if reference.get('stdout_sha256') is not None:
         raise contracts.ContractFrozen('Contract is frozen; create a version+1 contract file')

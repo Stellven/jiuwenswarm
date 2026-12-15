@@ -1,0 +1,252 @@
+{
+  "target": "spark-gb10",
+  "engine": "llama.cpp ba3c05f CUDA",
+  "driver_source_sha256": "591671e37dd98b77cc61b2d023d327ca85a406944a565f1bddace5dc1d16065e",
+  "image_id": "sha256:a14b9740c3cd04916e6f518fab26a53fa662b190655fb0ed46b4e09999972fdf",
+  "driver_sha256": "4a8e6427f656fdf9febdf48d1c22993d9a990a0e6de5080ad7e873206f2cd5e1",
+  "model_sha256": "d7efb072e7724d25048a4fda0a3e10b04bdef5d06b1403a1c93bd9f1240a63c8",
+  "model_id": "qwen2.5-1.5b-instruct-q8_0.gguf",
+  "max_variation": 0.25,
+  "rounds": 1,
+  "control": {
+    "build_attempt_id": "f2e998b6b7fc4fc5af20bf09eb89a110",
+    "contexts": [
+      {
+        "id": "short",
+        "n_ctx": 512,
+        "n_predict": 32,
+        "prompt": "The capital of France is"
+      },
+      {
+        "id": "long",
+        "n_ctx": 1024,
+        "n_predict": 32,
+        "prompt": "Complete the sequence of integers: 1, 2, 3, 4, 5,"
+      }
+    ],
+    "identical_tokens_across_modes": true,
+    "resident": {
+      "attempt_id": "8a34f26e8400412da3456b8aa31b042e",
+      "state": "succeeded",
+      "gate": "screening_pass",
+      "manifest_sha256": "17f0f7a38b128a56e82f563e2651fcbcd7a1308ccfae80459a49e217781af078",
+      "load_ms": 365.046,
+      "warmup_ms": 1468.962,
+      "total_ms": 4823.475,
+      "elapsed_ms": 6404.38,
+      "model_loads": 1,
+      "contexts": {
+        "short": {
+          "prompt_tokens": 5,
+          "standard": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 7.97471,
+            "variation": 0.008512
+          },
+          "flash": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 7.658248,
+            "variation": 0.00046
+          },
+          "tokens_sha256": "4e15c8ed726b70b5a3c8f9f2f065268b669593446c764ee33c3289dfb9d6ff93",
+          "speedup": 1.041323
+        },
+        "long": {
+          "prompt_tokens": 21,
+          "standard": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 8.034185,
+            "variation": 0.017667
+          },
+          "flash": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 7.74043,
+            "variation": 0.003841
+          },
+          "tokens_sha256": "f9b9e1117e0f3fb992f044e18c2cf419b2ee7547594491913ff9b3c2c45cde83",
+          "speedup": 1.037951
+        }
+      }
+    },
+    "isolated": {
+      "attempt_id": "cc7da0a4294644dda478f66b991dd6f3",
+      "state": "succeeded",
+      "gate": "screening_pass",
+      "manifest_sha256": "637646c378b4864d2f07427bc8a8a695abb4ad4e903e424c08b9148da576d212",
+      "load_ms": 3048.298,
+      "warmup_ms": 8946.57,
+      "total_ms": 16863.808,
+      "elapsed_ms": 22557.292,
+      "model_loads": 8,
+      "contexts": {
+        "short": {
+          "prompt_tokens": 5,
+          "standard": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 8.04251,
+            "variation": 0.008373
+          },
+          "flash": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 7.755011,
+            "variation": 0.003779
+          },
+          "tokens_sha256": "4e15c8ed726b70b5a3c8f9f2f065268b669593446c764ee33c3289dfb9d6ff93",
+          "speedup": 1.037073
+        },
+        "long": {
+          "prompt_tokens": 21,
+          "standard": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 8.031544,
+            "variation": 0.004647
+          },
+          "flash": {
+            "visits": 2,
+            "samples": 62,
+            "mean_ms_per_token": 7.762264,
+            "variation": 0.014622
+          },
+          "tokens_sha256": "f9b9e1117e0f3fb992f044e18c2cf419b2ee7547594491913ff9b3c2c45cde83",
+          "speedup": 1.034691
+        }
+      }
+    }
+  },
+  "negative": {
+    "build_attempt_id": "f154aa8d52de48529cf16ed82b83c871",
+    "contexts": [
+      {
+        "id": "short",
+        "n_ctx": 512,
+        "n_predict": 32,
+        "prompt": "The capital of France is"
+      },
+      {
+        "id": "long",
+        "n_ctx": 1024,
+        "n_predict": 32,
+        "prompt": "Calculate 2 + 2. Give a short answer."
+      }
+    ],
+    "identical_tokens_across_modes": true,
+    "resident": {
+      "attempt_id": "939c6f56d4934111b6d1fbaeba07171d",
+      "state": "succeeded",
+      "gate": "inconclusive",
+      "manifest_sha256": "d94ffce853b2853a2387448b4c87bda457924e17bfd54fcf236727453024e7e8",
+      "load_ms": 354.705,
+      "warmup_ms": 1470.177,
+      "total_ms": 4791.426,
+      "elapsed_ms": 6388.258,
+      "model_loads": 1,
+      "rejections": {
+        "long": [
+          "flash_output_mismatch"
+        ]
+      }
+    },
+    "isolated": {
+      "attempt_id": "5adb1f7290204b8ca39d6e271fc23a1d",
+      "state": "succeeded",
+      "gate": "inconclusive",
+      "manifest_sha256": "699ce3bfd272906374e18c6924e18c09220fa8560fad872612c856acb4ca11b1",
+      "load_ms": 3026.613,
+      "warmup_ms": 8984.002,
+      "total_ms": 16881.521,
+      "elapsed_ms": 23092.629,
+      "model_loads": 8,
+      "rejections": {
+        "long": [
+          "flash_output_mismatch"
+        ]
+      }
+    }
+  },
+  "lifecycle": {
+    "cancelled_queued": {
+      "attempt_id": "7d98328838a3484786a737d7ff6af3d1",
+      "state": "cancelled",
+      "gate": "inconclusive",
+      "manifest_sha256": "9a8d10fb3f87bcb9d54c661c1f35b3461df6620255094c5e63777ec09dbfc935"
+    },
+    "cancelled_running": {
+      "attempt_id": "c2afcc5b245a4971a8cf73ba20ba6d1e",
+      "state": "cancelled",
+      "gate": "inconclusive",
+      "manifest_sha256": "f8dc8b9f78c38c7c8918945497a687d407304ff1f1a051e1f6d92731d9580cc8"
+    },
+    "retry": {
+      "attempt_id": "172ef2dd2be8454bbe5b7f495fda0675",
+      "state": "succeeded",
+      "gate": "screening_pass",
+      "manifest_sha256": "d0a165668105e91988eb5d8ba7bc2b06f6f954ce56ab71a2cc2eb52cf0720155"
+    },
+    "timeout_3s": {
+      "attempt_id": "4e48f9fdf2ae40cc937e0f94e57e0327",
+      "state": "failed",
+      "gate": "inconclusive",
+      "manifest_sha256": "4605b9a2dffaf4bd90b0a7e9698e7762b1d97651df56bd56784e51170239f95b"
+    },
+    "context_overflow": {
+      "attempt_id": "26582eead02c439abea8df1fd46fe2b5",
+      "state": "failed",
+      "gate": "inconclusive",
+      "manifest_sha256": "ac22502ffdc647593060e461513aeeb5c6164b99c7281ba4ce8cbec9079ba177"
+    }
+  },
+  "retry_fix_verification": {
+    "build_attempt_id": "78004971123e41f0a6193f00cdfe1a64",
+    "resident": {
+      "attempt_id": "77addb6237eb48f9a8eaf92ef5dc080b",
+      "state": "succeeded",
+      "gate": "screening_pass",
+      "manifest_sha256": "6fa7718194c5f7fb65c87d313b09a730ac2d811f9cb2d29d6f10b42f97c0c320",
+      "load_ms": 361.554,
+      "warmup_ms": 1472.559,
+      "total_ms": 4813.932,
+      "elapsed_ms": 6372.987,
+      "model_loads": 1,
+      "tokens_match_control": true
+    },
+    "isolated": {
+      "attempt_id": "a8c9be3751934fd7a9e2f8d9ce477801",
+      "state": "succeeded",
+      "gate": "screening_pass",
+      "manifest_sha256": "81dd3f2752f772bc244168af54de3828eca28f657399a3505a1a5435865dcc57",
+      "load_ms": 3174.796,
+      "warmup_ms": 9000.757,
+      "total_ms": 17108.064,
+      "elapsed_ms": 23412.173,
+      "model_loads": 8,
+      "tokens_match_control": true
+    },
+    "lifecycle": {
+      "cancelled_queued": {
+        "attempt_id": "31b3d637b2f3424db99c241f2c9148e5",
+        "state": "cancelled",
+        "gate": "inconclusive",
+        "manifest_sha256": "39f1f573cfad64da79ebe5ce45caf1525f8654bcd6c3f7f353304a37ad3d0223"
+      },
+      "cancelled_running": {
+        "attempt_id": "3316984afb3f40ff98dbb710d393540b",
+        "state": "cancelled",
+        "gate": "inconclusive",
+        "manifest_sha256": "ef1f4c490f20b9100769e126bbfda110006c89a2b9b29bab1240b54e206fedde"
+      },
+      "retry": {
+        "attempt_id": "b163652777f0458080ed61ca0cc7ec5e",
+        "state": "succeeded",
+        "gate": "screening_pass",
+        "manifest_sha256": "76daaa9baa3932e0fa2bb6c6b769e2bebb0811405331875e96568133be96c3ac"
+      }
+    }
+  }
+}

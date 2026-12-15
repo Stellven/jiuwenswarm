@@ -160,7 +160,10 @@ def recover_run(output, reason='recorder_lost', *, seal=True):
         record = dict(reason=reason, container_missing=info is None, removed=False,
                       recovered_at=time.time(), owner=intent['owner'])
         if info:
-            atomic_json(output/'inspect-final.json', info)
+            # Cleanup can be retried after the recorder sealed a partial report.
+            # Always use fresh ownership data but preserve the original inspection.
+            if not (output/'inspect-final.json').exists():
+                atomic_json(output/'inspect-final.json', info)
             record.update(container_id=info['Id'], was_running=info['State']['Running'],
                           container_exit_code=info['State']['ExitCode'], container_oom_killed=info['State']['OOMKilled'])
             docker('rm', '-f', info['Id'])

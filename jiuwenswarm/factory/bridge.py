@@ -149,10 +149,17 @@ def handle(packet, workspace, queue, jobq):
             if row is None:
                 raise ValueError('Unknown attempt')
             attempt = store._decode('attempts', row)
-            if attempt['kind'] != 'lab' or attempt['state'] not in {'succeeded','failed','cancelled'} or attempt['request'].get('adapter') not in {'strata-v1','llama-server-v1'}:
-                raise ValueError('Only terminal owned Strata attempts may be recovered')
+            if attempt['kind'] != 'lab' or attempt['state'] not in {'succeeded','failed','cancelled'}:
+                raise ValueError('Only terminal owned Lab attempts may be recovered')
             manager = Manager(store, store.home/'lab-spool')
-            recover_upload(manager, attempt['task_id'], attempt_id, manager.spool_root/attempt_id)
+            if attempt['request'].get('mode') == 'ab' and attempt['request'].get('resident') is True:
+                from .resident_worker import recover
+                with manager.jobs.locked():
+                    recover(manager.spool_root / attempt_id, attempt)
+            elif attempt['request'].get('adapter') in {'strata-v1','llama-server-v1'}:
+                recover_upload(manager, attempt['task_id'], attempt_id, manager.spool_root/attempt_id)
+            else:
+                raise ValueError('Unsupported Lab recovery adapter')
         return dict(args=['recover_lab',attempt_id],returncode=0,stdout='recovered',stderr='')
     if operation == 'cleanup':
         jid = packet['job_id']

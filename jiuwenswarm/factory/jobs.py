@@ -106,7 +106,7 @@ class Jobs:
         return attempt
 
     def submit(self, task_id, kind, request: dict, idem_key: str, job_class, argv,
-               timeout_s, env_extra):
+               timeout_s, env_extra, *, retry_of=None):
         if not isinstance(idem_key, str) or not idem_key.strip():
             raise ValueError('idem_key must be nonempty')
         if job_class not in {'build', 'gpu', 'cpu'} or not argv:
@@ -122,6 +122,8 @@ class Jobs:
                 attempt = self.store._decode('attempts', row)
                 if attempt['fingerprint'] != fp:
                     raise KeyConflict('Idempotency key names different inputs')
+                if retry_of is not None and not any(h.get('retry_of') == retry_of for h in attempt['history']):
+                    raise KeyConflict('Idempotency key belongs to a different attempt')
                 return self._recover(attempt)
             task = self.store.get_task(task_id)
             constraints = task.get('constraints', {})
@@ -171,6 +173,11 @@ class Jobs:
                 def launches(req):
                     contract = req.get('contract', {})
                     count = contract['runtime_bounds']['phase_containers'] if req.get('adapter') == 'strata-construction-v1' else 1
+                    if req.get('resident'):
+                        from .resident_ab import get_plan
+                        plan = get_plan(req)
+                        if plan['mode'] == 'isolated':
+                            count = 4 * plan['rounds'] * len(plan['contexts'])
                     if type(count) is not int or count <= 0:
                         raise ValueError('Positive integer phase container reservation required')
                     return count
@@ -180,9 +187,13 @@ class Jobs:
                 requested = launches(request) if allowance=='max_gpu_launches' else 1
                 if type(limit) is not int or limit < 0 or count + requested > limit:
                     raise ValueError('Shared campaign allowance exhausted: ' + allowance)
-            attempt = self.store.create_attempt(task_id, dict(kind=kind, request=request,
-                idem_key=idem_key, fingerprint=fp, resources=dict(argv=argv,
-                job_class=job_class, timeout_s=timeout_s, jobq_dir=str(self.jobq_dir))))
+            record = dict(kind=kind, request=request, idem_key=idem_key, fingerprint=fp,
+                          resources=dict(argv=argv, job_class=job_class, timeout_s=timeout_s,
+                                         jobq_dir=str(self.jobq_dir)))
+            if retry_of is not None:
+                # Persist the parent before launch, including when the queue loses the acknowledgement.
+                record['history'] = [dict(state='queued', created=time.time(), retry_of=retry_of)]
+            attempt = self.store.create_attempt(task_id, record)
             actual = [arg.replace('{attempt_id}', attempt['attempt_id']) for arg in argv]
             try:
                 jid = self._call('submit', '--class', job_class, '--name',
@@ -230,6 +241,8 @@ class Jobs:
                 changes['owner'] = {key: job.get(key) for key in ('pid', 'pgid', 'wrapper_pgid', 'runner_pid')}
                 changes['resources'] = dict(attempt['resources'], jobq_state=detail, rc=job.get('rc'),
                                             error=job.get('error'))
+                if attempt['request'].get('resident'):
+                    changes['resources']['concurrent_jobs'] = job.get('concurrent_jobs')
                 if state in TERMINAL:
                     if os.environ.get('FACTORY_BRIDGE_DIR'):
                         from .bridge import call
@@ -286,20 +299,20 @@ class Jobs:
             raise ValueError('Retry requires an observed terminal attempt')
         if new_idem_key == attempt['idem_key']:
             raise KeyConflict('Retry requires a new idempotency key')
+        if attempt['kind'] == 'lab' and attempt['request'].get('resident'):
+            from .ab import retry_resident
+            return retry_resident(self, attempt, new_idem_key)
         r = attempt['resources']
         env = {}
-        job_path = self._qdir(attempt) / (attempt['jobq_id'] + '.json')
-        if job_path.exists():
+        job_id = attempt['jobq_id']
+        if job_id and (job_path := self._qdir(attempt) / (job_id + '.json')).exists():
             job = json.loads(job_path.read_text())
             if job.get('env_file'):
                 env = json.loads(Path(job['env_file']).read_text())
         if attempt['kind'] == 'build':
             env.update(attempt['request'].get('env', {}), FACTORY_HOME=str(self.store.home))
-        result = self.submit(attempt['task_id'], attempt['kind'], attempt['request'], new_idem_key,
-                             r['job_class'], r['argv'], r['timeout_s'], env)
-        if not any(h.get('retry_of') == attempt_id for h in result['history']):
-            result = metadata(self.store, result, history_entry={'retry_of': attempt_id})
-        return result
+        return self.submit(attempt['task_id'], attempt['kind'], attempt['request'], new_idem_key,
+                           r['job_class'], r['argv'], r['timeout_s'], env, retry_of=attempt_id)
 
     def result(self, attempt_id):
         attempt = self.status(attempt_id)

@@ -18,8 +18,11 @@ from .lab_runner import inspect_image, docker, upload
 
 def run(task, run_id, config_path, spool):
     root = Path(spool).resolve() / run_id
-    root.mkdir(parents=True, exist_ok=True)
     config = json.loads(Path(config_path).read_text())
+    if config.get('resident'):
+        from . import resident_worker
+        return resident_worker.run(root, task, run_id, config)
+    root.mkdir(parents=True, exist_ok=True)
     atomic_json(root / 'config.json', dict(config, lab_run_id=run_id))
     spec = dict(config['spec'], outdir_base=str(root))
     atomic_json(root / 'spec.json', spec)
