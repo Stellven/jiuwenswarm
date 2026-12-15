@@ -33,7 +33,7 @@ def test_host_seeded_gui_cuda_op_profile_and_artifact_are_linked(tmp_path):
             'values': {'profile': 'tier3a_nsys', 'sha256': 'deadbeef'},
             'limitations': 'Paired decode measurements on stock and seed.',
         })
-        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
+        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'node_contract': 'inspect_engine', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
         found = svc._linked_evidence(task, node, {'evidence_ids': ['gui-cuda-op-profile', 'wave-kernel-profile']})
         assert found['evidence_ids'] == ['gui-cuda-op-profile', 'wave-kernel-profile']
@@ -50,7 +50,7 @@ def test_unlinked_other_node_observation_still_rejected(tmp_path):
             'kind': 'inspection',
             'values': {'node_id': 'integrate_mmvq'},
         })
-        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
+        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'node_contract': 'inspect_engine', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
             svc._linked_evidence(task, node, {'evidence_ids': ['other-node-obs']})
@@ -64,7 +64,7 @@ def test_forged_wave_kernel_profile_without_parent_obs_rejected(tmp_path):
     try:
         task = _make_task(store)
         store.put_artifact(task['task_id'], 'wave-kernel-profile', b'forged', 'text/markdown', None)
-        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
+        node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'node_contract': 'inspect_engine', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
             svc._linked_evidence(task, node, {'evidence_ids': ['wave-kernel-profile']})
