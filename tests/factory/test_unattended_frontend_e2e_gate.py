@@ -23,8 +23,17 @@ def _read(path):
 
 def _terminal(context, campaign_id, timeout):
     deadline = monotonic() + timeout
+    transient_errors = 0
     while monotonic() < deadline:
-        response = context.request.get(ORIGIN + RUNS, timeout=30_000)
+        try:
+            response = context.request.get(ORIGIN + RUNS, timeout=30_000)
+            transient_errors = 0
+        except Exception as exc:
+            transient_errors += 1
+            if transient_errors >= 5:
+                raise
+            sleep(5)
+            continue
         assert response.ok, f'Cockpit campaign readback returned HTTP {response.status}'
         row = next((c for c in response.json()['campaigns'] if c['campaign_id'] == campaign_id), None)
         if row and row['status'] not in {'running', 'stopping_after_current'}:

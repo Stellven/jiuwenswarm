@@ -24,8 +24,8 @@ from .agent_runtime import MAX_TOOL_OUTPUT_BYTES as DEFAULT_MAX_TOOL_OUTPUT_BYTE
 from .transport import retry_model_call
 SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
-ACTOR_SOFT_BUDGET = 40
-ACTOR_HARD_BUDGET = 48
+ACTOR_SOFT_BUDGET = 54
+ACTOR_HARD_BUDGET = 64
 
 
 def _json(value: Any) -> str:
@@ -170,6 +170,7 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
         self.soft_budget = max(int(soft_budget), 2)
         self.model_calls = 0
         self.wrap_up_injected = False
+        self.final_nudge_injected = False
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         self.model_calls += 1
@@ -177,8 +178,18 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
         if remaining <= 2 and not self.wrap_up_injected:
             self.wrap_up_injected = True
             nudge = (
-                f'[FactoryDecisionWrapUpRail] You have {max(remaining, 1)} step(s) left in this {self.role} turn. '
-                'Stop reading additional receipts and immediately commit your structured decision or final verdict now.'
+                f'[FactoryDecisionWrapUpRail] You have {max(remaining, 1)} soft-budget step(s) left in this {self.role} turn. '
+                'Stop exploratory searches, publish your gathered evidence, submit required node_check calls, and commit your final response now.'
+            )
+            inputs = getattr(ctx, 'inputs', None)
+            msgs = getattr(inputs, 'messages', None) if inputs is not None else None
+            if isinstance(msgs, list):
+                msgs.append({'role': 'system', 'content': nudge})
+        elif remaining <= -2 and not self.final_nudge_injected:
+            self.final_nudge_injected = True
+            nudge = (
+                f'[FactoryDecisionWrapUpRail] CRITICAL: This {self.role} turn is about to hit its hard iteration limit. '
+                'Do NOT call any more search/read tools. Immediately emit your final structured decision now.'
             )
             inputs = getattr(ctx, 'inputs', None)
             msgs = getattr(inputs, 'messages', None) if inputs is not None else None
@@ -275,6 +286,8 @@ def build_factory_deep_agent(
             soft_budget = SCHEDULER_SOFT_BUDGET
         else:
             soft_budget = max(max_iterations - 1, 2)
+    if int(max_iterations) >= 8:
+        soft_budget = min(int(soft_budget), max(int(max_iterations) - 6, 2))
 
     compaction_rail = FactoryReceiptCompactionRail(max_output_bytes=max_tool_output_bytes)
     wrap_up_rail = FactoryDecisionWrapUpRail(role=role, soft_budget=soft_budget)
