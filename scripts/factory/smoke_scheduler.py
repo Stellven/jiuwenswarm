@@ -25,6 +25,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -280,7 +281,7 @@ def make_ccs(root):
                       'validation': {'kind': 'reference', 'for': 'checker'},
                       'roles': {'kind': 'reference', 'for': 'checker'}}}))
     deployed = REPO / 'jiuwenswarm/factory/ccs/evidence'
-    (folder.parent / deployed.name).symlink_to(deployed, target_is_directory=True)
+    shutil.copytree(deployed, folder.parent / deployed.name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     return root / 'ccs'
 
 

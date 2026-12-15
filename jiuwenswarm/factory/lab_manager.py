@@ -1602,10 +1602,22 @@ class LabManager:
         if valid:
             values.update(outcome=body['outcome'], lab=body['lab'], summary=body['summary'], setup=body.get('setup', {}),
                           results=body['results'], checks=body['checks'], not_run=body['not_run'], files=files)
+            from .profile_gaps import collect_measurements
+
+            try:
+                old = self.store._get('observations', task_id, f'{request_id}:report')
+            except NotFound:
+                measurements = collect_measurements(self.store, task_id, package, body,
+                                                    [item['artifact_id'] for item in files])
+            else:
+                measurements = old['values'].get('profile_measurements')
+            if measurements:
+                values['profile_measurements'] = measurements
         limits = '; '.join(body.get('limits', [])) if valid else 'Report rejected by the lab manager: ' + '; '.join(found[:10])
         obs_id = f'{request_id}:report'
         observation_data = dict(kind='lab_report', values=values,
                                 source_artifacts=[record, *(f['artifact_id'] for f in files)],
+                                host_run={'by': 'lab_manager', 'module': __name__},
                                 limitations=limits or 'none stated')
         try:
             observation = self._observation(task_id, obs_id, observation_data)
@@ -1615,7 +1627,9 @@ class LabManager:
                 observation = self.store._get('observations', task_id, obs_id)
             except NotFound:
                 raise exc
-        if observation['values'] != values or observation['source_artifacts'] != observation_data['source_artifacts']:
+        if ({key: value for key, value in observation['values'].items() if key != 'profile_measurements'}
+                != {key: value for key, value in values.items() if key != 'profile_measurements'}
+                or observation['source_artifacts'] != observation_data['source_artifacts']):
             reason = '; '.join((found or observation['values'].get('problems') or [])[:10])
             raise MailboxError('Stored Manager observation differs from the current report; reconcile its history. ' + reason)
         return dict(request_id=request_id, state='reported', published=True, valid=valid, problems=found,

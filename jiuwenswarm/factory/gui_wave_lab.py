@@ -339,8 +339,16 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             args = (runtime, libraries)
         else:
             args = ()
-        pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit, *args)
-                   for gpu, device in gpus.items()]
+        elapsed = {}
+
+        def measure(gpu, device):
+            start = time.monotonic()
+            try:
+                return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, *args)
+            finally:
+                elapsed[gpu] = time.monotonic() - start
+
+        pending = [pool.submit(measure, gpu, device) for gpu, device in gpus.items()]
         rows, samples, loaded = [], {}, {}
         for gpu, future in zip(gpus, pending, strict=True):
             try:
@@ -354,6 +362,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 samples[gpu] = sample
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
+            if not (release or fresh):
+                rows[-1]['gpu_seconds'] = elapsed[gpu]
         measured = {'results': rows, 'samples': samples}
         if release:
             measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
@@ -393,10 +403,13 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 results[-1]['cell'] = candidate.get('cell')
             if checkpoint:
                 checkpoint([*results, preliminary_stock])
-        finalists = sorted((row for row in results if row['stage1_ok']),
-                           key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))
-        if not fresh:
-            finalists = finalists[:4]
+        if release or fresh:
+            finalists = sorted((row for row in results if row['stage1_ok']),
+                               key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))
+            if release:
+                finalists = finalists[:4]
+        else:
+            finalists = rank_finalists(results, stock1)
         if finalists or release or fresh:
             stock2, reference2 = measure_pair(pool, stock, 2)
             if not all(row['parity'] for row in stock2):
@@ -423,6 +436,18 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     if fresh and cuda_library_manifest(inputs['cuda']) != cuda_libraries:
         raise ValueError('Bluezone CUDA runtime libraries changed during measurement')
     return results
+
+
+def rank_finalists(rows, stock):
+    from .cc_scorecard import device_pairs, paired_effect
+
+    ranked = []
+    for row in rows:
+        if row['stage1_ok']:
+            delta = paired_effect(device_pairs(stock, row['gpu_results']['tier1']))
+            if delta is not None:
+                ranked.append((-delta, row['id'], row))
+    return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:4]]
 
 
 def _build(bundle, cache, cuda, mode=None):

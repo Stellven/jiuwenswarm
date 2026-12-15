@@ -93,6 +93,10 @@ def _write(path, value):
     temporary.replace(path)
 
 
+_SELECTION_HEADING = '## Options the host offers (selection)\n'
+_CATALOG_HEADING = '## Full CC Library (Capability Capsules)\n'
+
+
 def build_prompt(task_input, selection, feedback=None, *, catalog=None, capsule_advice=None):
     factory_defaults = {
         k: v for k, v in plan_compile.DEFAULT_LIMITS.items()
@@ -115,8 +119,8 @@ def build_prompt(task_input, selection, feedback=None, *, catalog=None, capsule_
     parts = [RULES,
              '## Plan IR format\n' + ir_doc,
              '## TaskInput (intent.contract/2 YAML)\n```yaml\n' + req.dump_yaml(task_input).strip() + '\n```',
-             '## Options the host offers (selection)\n' + json.dumps(offered, indent=1, ensure_ascii=False),
-             '## Full CC Library (Capability Capsules)\n' + cc_view]
+             _SELECTION_HEADING + json.dumps(offered, indent=1, ensure_ascii=False),
+             _CATALOG_HEADING + cc_view]
     if capsule_advice:
         parts.append(
             '## Request-scoped capsule evidence from the Factory scheduler\n'
@@ -149,6 +153,13 @@ def parse_reply(text):
     if not isinstance(value, dict) or value.get('format') != plan_ir.FORMAT:
         return None, f'the reply must be one object with "format": "{plan_ir.FORMAT}"'
     return value, None
+
+
+def _missing_capability_problems(ir, selection, catalog):
+    problems = plan_ir.problems(ir, selection, catalog=catalog)
+    if selection.get('lifecycle_offers') and not selection.get('missing_capabilities'):
+        problems.append('The lifecycle selection has eligible pinned candidates. Plan with those candidates.')
+    return problems
 
 
 def evaluate(ir, task_input, selection, catalog, tla_dir, *, compiler_source=None):
@@ -338,7 +349,7 @@ async def _handle_capability_gaps(
         return catalog, selection, True
 
     new_catalog, validated_ids, val_problems = cc_request.validate_and_reload(
-        resp, cc_root, previous_catalog=catalog,
+        resp, cc_root, previous_catalog=catalog, qualified_capsules=record.get('qualified_capsules'),
     )
     if val_problems:
         req_entry['validation_problems'] = val_problems
@@ -368,7 +379,7 @@ async def _handle_capability_gaps(
         )
         return catalog, selection, True
 
-    new_selection = plan_select.context(task_input, new_catalog)
+    new_selection = plan_select.context(task_input, new_catalog, cc_lifecycle=record.get('cc_lifecycle'))
     _write(run.directory / 'selection.json', new_selection)
     _write(run.directory / 'cc_resolution.json', new_selection['cc_resolution'])
     builtin_root = str(plan_catalog.CCS.resolve())
@@ -525,7 +536,7 @@ async def _run_synthesis_rounds(
         record.setdefault('model', reply.get('identity'))
         ir, problem = parse_reply(reply['text'])
         if not problem and isinstance(ir, dict) and 'missing_capabilities' in ir:
-            ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
+            ir_problems = _missing_capability_problems(ir, selection, catalog)
             if ir_problems:
                 layer, problems, warnings, verification, compiled = 'ir', ir_problems, [], None, None
             else:
@@ -976,9 +987,10 @@ async def synthesize(
     compiler_version: str | None = None,
     expected_contract_digest: str | None = None,
     raw_contract_yaml: str | bytes | None = None,
+    cc_lifecycle: dict | None = None,
+    qualified_capsules: dict | None = None,
 ):
     """Plan one self-contained ``intent.contract/2`` ``task_input`` into ``directory``. Returns the final status."""
-    invoke = invoke or default_model_invoke()
     if compiler_version is None:
         _, compiler_version = planner_versions.head(planner_versions.registry())
     run = PlanningRun(directory)
@@ -1075,8 +1087,9 @@ async def synthesize(
         return run.status
 
     cc_root_str = str(Path(cc_root).resolve()) if cc_root else None
-    catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
-    selection = plan_select.context(task_input, catalog)
+    catalog = plan_catalog.load(cc_root, qualified=qualified_capsules) if qualified_capsules else (
+        plan_catalog.reload(cc_root) if cc_root else plan_catalog.load())
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=cc_lifecycle)
     selection['contract_digest'] = admission['contract_digest']
     selection['canonical_digest'] = admission['canonical_digest']
     _write(run.directory / 'selection.json', selection)
@@ -1155,6 +1168,8 @@ async def synthesize(
         selection_sha256=sel_sha,
         **({'cc_root': cc_root_str} if cc_root_str else {}),
         **({'capsule_advice': capsule_advice} if capsule_advice else {}),
+        **({'cc_lifecycle': cc_lifecycle} if cc_lifecycle is not None else {}),
+        **({'qualified_capsules': qualified_capsules} if qualified_capsules else {}),
         tla=tla_meta,
         rounds=[],
     )
@@ -1166,6 +1181,11 @@ async def synthesize(
         **({'cc_root': cc_root_str} if cc_root_str else {}),
         **({'intent_run_id': intent_run_id} if intent_run_id else {}),
     )
+
+    if selection.get('lifecycle_blockers'):
+        _write(run.directory / 'plan-record.json', record)
+        run.update(state='awaiting_lifecycle', phase=None, lifecycle_blockers=selection['lifecycle_blockers'])
+        return run.status
 
     if selection.get('missing_capabilities'):
         catalog, selection, parked = await _handle_capability_gaps(
@@ -1210,14 +1230,15 @@ async def synthesize(
 
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
-        invoke=invoke, request_cc=request_cc, cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
+        invoke=invoke or default_model_invoke(), request_cc=request_cc,
+        cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
         initial_feedback=initial_feedback,
     )
 
 
-async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS):
-    """Resume an ``awaiting_cc`` planning run after the CC Library builds the missing CC."""
-    invoke = invoke or default_model_invoke()
+async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS,
+                 cc_lifecycle=None, qualified_capsules=None):
+    """Resume after capability synthesis or with a refreshed lifecycle policy for a parked plan."""
     run = PlanningRun.load(directory)
     if run.status.get('state') in {'succeeded', 'rejected'}:
         raise ValueError(f'Cannot resume planning run in terminal state {run.status.get("state")!r}')
@@ -1225,7 +1246,18 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     record = json.loads(record_path.read_text(encoding='utf-8')) if record_path.is_file() else dict(
         format='factory.plan-record/1', planner=PLANNER, rounds=[],
     )
-    task_input = req.load(run.directory / 'task_input.yaml')
+    input_path = run.directory / 'task_input.yaml'
+    raw_input = input_path.read_bytes()
+    task_input = req.parse_text(raw_input.decode('utf-8'))
+    parked_for_lifecycle = run.status.get('state') == 'awaiting_lifecycle'
+    if parked_for_lifecycle:
+        pinned = record['task_input']
+        digests = req.contract_digest(task_input, raw_yaml=raw_input)
+        if (pinned['canonical_sha256'] != digests['canonical_sha256']
+                or pinned['sha256'] not in (digests['canonical_sha256'], digests['raw_sha256'])):
+            raise ValueError('Parked Planner TaskInput differs from its admitted contract')
+    elif cc_lifecycle is not None or qualified_capsules is not None:
+        raise ValueError('Lifecycle eligibility can only be refreshed for a parked plan')
     effective_cc_root = cc_root or run.status.get('cc_root') or record.get('cc_root')
     if effective_cc_root:
         effective_root_str = str(Path(effective_cc_root).resolve())
@@ -1238,11 +1270,17 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='failed', error=f'TLC unavailable: {exc}', finished=time.time())
         return run.status
 
-    catalog, validated_ids, val_problems = cc_request.validate_and_reload(None, effective_cc_root)
+    qualified = record.get('qualified_capsules') if qualified_capsules is None else qualified_capsules
+    catalog, validated_ids, val_problems = cc_request.validate_and_reload(
+        None, effective_cc_root, qualified_capsules=qualified,
+    )
     plan_id = run.directory.name
     intent_id = record.get('intent_run_id') or run.status.get('intent_run_id')
     tid = req.input_id(task_input)
     if val_problems:
+        if parked_for_lifecycle:
+            run.update(state='awaiting_lifecycle', phase=None, error='CC validation problems: ' + '; '.join(val_problems))
+            return run.status
         footage.append_event(
             run.directory,
             'planner',
@@ -1257,7 +1295,24 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
         run.update(state='awaiting_cc', phase=None, error='CC validation problems: ' + '; '.join(val_problems))
         return run.status
 
-    selection = plan_select.context(task_input, catalog)
+    if cc_lifecycle is not None:
+        record['cc_lifecycle'] = cc_lifecycle
+    if qualified_capsules is not None:
+        record['qualified_capsules'] = qualified_capsules
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+    blockers = selection.get('lifecycle_blockers')
+    if parked_for_lifecycle and (not selection.get('lifecycle_offers') or selection.get('missing_capabilities')):
+        blockers = blockers or run.status['lifecycle_blockers']
+    if blockers:
+        selection['lifecycle_blockers'] = blockers
+        _write(run.directory / 'selection.json', selection)
+        _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
+        _write(run.directory / 'plan-record.json', record)
+        run.update(state='awaiting_lifecycle', phase=None, error=None, lifecycle_blockers=blockers)
+        return run.status
+    if parked_for_lifecycle:
+        selection['contract_digest'] = record['task_input']['sha256']
+        selection['canonical_digest'] = record['task_input']['canonical_sha256']
     _write(run.directory / 'selection.json', selection)
     _write(run.directory / 'cc_resolution.json', selection['cc_resolution'])
 
@@ -1383,10 +1438,12 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     _write(run.directory / 'plan-record.json', record)
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)
-    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[], rounds=end_round)
+    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[],
+               lifecycle_blockers=[], rounds=end_round)
     return await _run_synthesis_rounds(
         run, task_input, selection, catalog, record,
-        invoke=invoke, request_cc=request_cc, cc_root=effective_cc_root, rounds=end_round, start_round=start_round,
+        invoke=invoke or default_model_invoke(), request_cc=request_cc, cc_root=effective_cc_root,
+        rounds=end_round, start_round=start_round,
     )
 
 
@@ -1653,6 +1710,8 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         'graph_sha256': outputs['graph.json'],
         'cc_bindings': cc_bindings,
         'delivery_routes': delivery_routes,
+        **({'lifecycle_offers': selection['lifecycle_offers']}
+           if selection and selection.get('lifecycle_offers') else {}),
     })
     aux_outputs = {
         name: _sha((run.directory / name).read_bytes())
@@ -1746,6 +1805,19 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
     return run.status
 
 
+def _round_selection(folder, round_record, fallback):
+    """Recover the exact offered pins before a later round or resume refreshed selection."""
+    prompt_path = folder / 'prompt.txt'
+    if not prompt_path.is_file():
+        return fallback
+    prompt = prompt_path.read_text(encoding='utf-8')
+    if round_record.get('prompt_sha256') not in (None, _sha(prompt)):
+        raise ValueError(f'Planner round {folder.name} prompt differs from the recorded digest')
+    _, _, offered = prompt.partition('\n\n' + _SELECTION_HEADING)
+    selection, end, _ = offered.partition('\n\n' + _CATALOG_HEADING)
+    return json.loads(selection) if end else fallback
+
+
 def replay(directory):
     """Re-check every recorded reply: same verdicts and, for accepted runs, identical verified outputs."""
     directory = Path(directory)
@@ -1753,8 +1825,9 @@ def replay(directory):
     record_path = directory / 'plan-record.json'
     record = json.loads(record_path.read_text(encoding='utf-8')) if record_path.is_file() else {}
     cc_root = record.get('cc_root')
-    catalog = plan_catalog.reload(cc_root) if cc_root else plan_catalog.load()
-    selection = plan_select.context(task_input, catalog)
+    catalog = plan_catalog.reload(cc_root, qualified=record.get('qualified_capsules'))
+    selection = plan_select.context(task_input, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+    recorded_rounds = {entry['round']: entry for entry in record.get('rounds', [])}
     verdicts = []
     rounds_root = directory / 'rounds'
     round_dirs = (
@@ -1770,8 +1843,8 @@ def replay(directory):
         if problem:
             problems = [problem]
         elif isinstance(ir, dict) and 'missing_capabilities' in ir:
-            ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
-            problems = ir_problems
+            offered = _round_selection(folder, recorded_rounds.get(int(folder.name), {}), selection)
+            problems = _missing_capability_problems(ir, offered, catalog)
         elif isinstance(ir, dict) and 'unrealizable' in ir:
             ir_problems = plan_ir.problems(ir, selection, catalog=catalog)
             problems = ir_problems or [ir['unrealizable']['why']]
@@ -1869,18 +1942,23 @@ async def _jiuwen_replan_invoke(prompt, system):
     return dict(text=sanitize(response.content, extra_secrets=secrets), identity=identity, usage=usage)
 
 
-def _resolve_task_home(task: dict, contract: dict | None) -> Path:
+def _resolve_task_handoff(task, contract, home=None):
+    from .contract import planner_handoff_directory
+
+    if home is not None:
+        home = Path(home).resolve()
+        return planner_handoff_directory(task, home) or home / 'planner_handoff'
     cpath = getattr(contract, 'path', None)
     if cpath is not None:
         cp = Path(cpath).resolve()
-        if cp.parent.name == 'planner_handoff':
-            return cp.parent.parent
-        if cp.parent.name == 'revisions' and cp.parent.parent.name == 'planner_handoff':
-            return cp.parent.parent.parent
-    for cand in (task.get('_base_dir'), os.environ.get('FACTORY_HOME')):
-        if cand:
-            return Path(cand).expanduser().resolve()
-    return Path.cwd().resolve()
+        folder = cp.parent.parent if cp.parent.name == 'revisions' else cp.parent
+        if folder.parent.name == 'planner_handoff' and folder.name == task.get('task_id'):
+            if planner_handoff_directory(task, folder.parent.parent) == folder:
+                return folder
+        if folder.name == 'planner_handoff':
+            return folder
+    base = Path(task.get('_base_dir') or os.environ.get('FACTORY_HOME') or Path.cwd()).expanduser().resolve()
+    return planner_handoff_directory(task, base) or base / 'planner_handoff'
 
 
 def _fallback_task_input_from_runtime(task: dict, contract: dict, node_contracts: dict | None) -> dict:
@@ -2048,33 +2126,63 @@ def _run_coro_sync(coro):
     return box.get('result')
 
 
-def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict, *, invoke=None) -> dict:
+def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict, *,
+                         invoke=None, store=None) -> dict:
     """Default in-process ``FACTORY_REPLANNER`` hook (`scheduler_actions.py` -> `ai_planner`).
 
     Re-synthesizes a TLC-verified Plan IR / node-contracts revision incorporating the scheduler's
     replan reason and evidence, writes a strictly incremented `factory.contract/2` revision under
-    `<home>/planner_handoff/revisions/`, registers it with `extensions.register_contract_dir`, and
-    returns `{'contract_revision': <rev_key>}` for `taskgraph.operator_revise`.
+    the admitted handoff's `revisions/` directory, and returns its key for `taskgraph.operator_revise`.
     """
     from . import extensions, scheduler_handoff
 
-    home = _resolve_task_home(task, contract)
-    handoff = home / 'planner_handoff'
-    meta_p = handoff / 'metadata.json'
-    meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.is_file() else {}
+    handoff = _resolve_task_handoff(task, contract, store.home if store is not None else None)
+    accepted = None
+    if store is not None:
+        from .run_record import planner_handoff_receipt
+
+        accepted = planner_handoff_receipt(store, task['task_id'])
+    labels = task.get('operator_labels') or {}
+    scoped = handoff.parent.name == 'planner_handoff'
+    if accepted:
+        graph_bytes = (handoff / 'graph.json').read_bytes()
+        if _sha(graph_bytes) != accepted['outputs']['graph.json']:
+            raise ValueError('Retained Planner graph differs from the admitted Scheduler handoff')
+        graph = json.loads(graph_bytes)
+        lineage = accepted
+        expected = graph.get('contract_digest')
+        compiler_version = graph.get('compiler_version', planner_versions.BUILTIN)
+    else:
+        meta_path = handoff / 'metadata.json'
+        lineage = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {}
+        expected = labels.get('source_contract_digest')
+        compiler_version = lineage.get('compiler_version', planner_versions.BUILTIN)
 
     task_input = None
-    for cand in (
-        handoff / 'task_input.yaml',
-        (default_root() / str(meta.get('source_plan_id')) / 'task_input.yaml') if meta.get('source_plan_id') else None,
-    ):
-        if cand is not None and cand.is_file():
-            try:
-                task_input = req.load(cand)
-                break
-            except ValueError:
-                continue
+    raw_yaml = None
+    original = handoff / 'task_input.yaml'
+    candidates = [original]
+    if not scoped and lineage.get('source_plan_id'):
+        candidates.append(default_root() / str(lineage['source_plan_id']) / original.name)
+    for path in candidates:
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        try:
+            task_input = req.parse_text(data.decode('utf-8'))
+        except ValueError:
+            if scoped or accepted:
+                raise
+            continue
+        digests = req.contract_digest(task_input, raw_yaml=data)
+        if expected and expected not in (digests['canonical_sha256'], digests['raw_sha256']):
+            raise ValueError('Retained TaskInput differs from the admitted Scheduler handoff')
+        if expected == digests['raw_sha256']:
+            raw_yaml = data
+        break
     if task_input is None:
+        if scoped or accepted:
+            raise ValueError('Accepted Scheduler handoff has no retained TaskInput')
         task_input = _fallback_task_input_from_runtime(task, contract, node_contracts)
 
     prev_reply = ''
@@ -2102,10 +2210,11 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
             task_input,
             replan_dir,
             invoke=chosen_invoke,
-            intent_run_id=meta.get('source_intent_id'),
+            intent_run_id=lineage.get('source_intent_id'),
+            raw_contract_yaml=raw_yaml,
             initial_feedback=initial_feedback,
             capsule_advice=request.get('capsule_advice'),
-            compiler_version=meta.get('compiler_version', planner_versions.BUILTIN),
+            compiler_version=compiler_version,
         )
     )
     if not isinstance(status, dict) or status.get('state') != 'succeeded':
@@ -2129,7 +2238,8 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
 
     revisions_dir = handoff / 'revisions'
     revisions_dir.mkdir(parents=True, exist_ok=True)
-    extensions.register_contract_dir(revisions_dir)
+    if not scoped:
+        extensions.register_contract_dir(revisions_dir)
 
     base_cid = scheduler_handoff.sanitize_task_id(str(contract['contract_id']), fallback='task')[:80]
     rev_key = f'{base_cid}-replan-v{next_ver}'

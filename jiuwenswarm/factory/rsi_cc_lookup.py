@@ -10,7 +10,7 @@ from pathlib import Path
 
 from jiuwenswarm.ccv2.ccv2 import ID, load
 
-from . import cc_selection, final_binding, scheduler, scheduler_actions, scheduler_brief
+from . import cc_selection, final_binding, rsi_cc_requests, scheduler, scheduler_actions, scheduler_brief
 from .store import Store, encoded
 
 PAGE_SIZE = 12
@@ -29,6 +29,9 @@ def _matches(cc, operation, names):
 
 def _selection(store, task_id, node_id, cc, pin):
     """The resolved row identifies a release; its immutable registration supplies the verified scope."""
+    if pin.get('origin_task'):
+        # Campaign offers were already re-verified through the exact originating registration.
+        return pin['capabilities']
     registration = pin['registration']
     ref = registration.removeprefix('cc-registration:')
     request = cc_selection._request(store, task_id, ref)
@@ -84,7 +87,7 @@ def lookup(store, task_id, node_id, finding_id, query):
     offset = query.get('offset', 0)
     if type(offset) is not int or not 0 <= offset <= 100000:
         raise ValueError('Invalid capsule lookup offset')
-    store.read(task_id, finding_id)
+    finding = store.read(task_id, finding_id)
     graph = scheduler._graph(store, task_id)
     node = next((item for item in graph['nodes'] if item['node_id'] == node_id), None)
     if node is None:
@@ -97,17 +100,36 @@ def lookup(store, task_id, node_id, finding_id, query):
     versions = final.get('values', {}).get('cc_versions', {})
     selected = scheduler.selected_catalog(store, task_id, node_id)
     bound = scheduler_actions.selected_capsules(store, task_id, node_id, bound_releases=pins) if pins else {}
-    catalog = scheduler.catalog()
+    catalog = scheduler.catalog(store=store, task_id=task_id)
+    route = None
+    if finding['kind'] == rsi_cc_requests.ROI_ROUTE:
+        route = finding['values']
+        if (finding['host_run'] != rsi_cc_requests.ORIGIN or route['node_id'] != node_id
+                or node['state'] in {'done', 'cancelled', 'superseded'}):
+            raise ValueError('Lookup must match the active ROI repair route')
+        parent = route['parent_release']
+        if pins.get(route['cc'], parent) != parent:
+            raise ValueError('The active repair binding differs from its enrolled parent')
+        from jiuwenswarm.ccv2.ccv2 import Host
+
+        declaration, _ = Host(store.home / 'ccstore').release(parent)
+        if declaration['id'] != route['cc']:
+            raise ValueError('The repair parent belongs to another capsule')
+        route = dict(route, version=declaration['version'], capabilities=declaration['capabilities'])
     operation = query.get('operation')
     candidates = []
     metadata = hashlib.sha256()
     # Keep node bindings first. A final's parent is the same one Scheduler will check on a repair.
-    for cc in sorted(catalog.keys() | selected.keys() | pins.keys(),
-                     key=lambda cc: (cc not in pins, cc not in selected, cc)):
+    known = [route['cc']] if route else sorted(catalog.keys() | selected.keys() | pins.keys(),
+                                               key=lambda cc: (cc not in pins, cc not in selected, cc))
+    for cc in known:
         if 'cc' in query and cc != query['cc']:
             continue
         entry, pin = catalog.get(cc), selected.get(cc)
-        if cc in pins:
+        if route:
+            source, evidence, release, version = 'node_selection', finding_id, route['parent_release'], route['version']
+            names = route['capabilities']
+        elif cc in pins:
             source, evidence, release, version = 'node_final', final['obs_id'], pins[cc], versions[cc]
             if cc in bound:
                 names = _selection(store, task_id, node_id, cc, bound[cc])

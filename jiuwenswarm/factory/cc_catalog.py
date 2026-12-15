@@ -1,7 +1,7 @@
 """Unified CC Factory Catalog, Per-CC ROI Scorecard, and External-Repo CCv2 Ingestion (#291).
 
-Read-only catalog discovery scans both ``jiuwenswarm/factory/ccs/`` and
-``jiuwenswarm/factory/capability_capsules/`` plus any sealed CCv2 releases and
+Read-only catalog discovery scans the canonical ``jiuwenswarm/factory/ccs/`` root,
+optional legacy catalog roots, and any sealed CCv2 releases and
 qualification receipts in the Cockpit store, computes deterministic per-CC ROI
 metrics across certified waves, and cross-links read-only RSI diagnosis/repair
 receipts without modifying ``packages/software-factory-rsi/``.
@@ -186,6 +186,8 @@ def _infer_profile_bindings(doc: dict[str, Any], dir_name: str, manifest: dict[s
                 if isinstance(target, str) and target.strip():
                     bindings.append(target.strip())
     elif isinstance(explicit, dict):
+        if 'hardware_targets' in explicit:
+            return _infer_profile_bindings({'profile_bindings': explicit['hardware_targets']}, dir_name, {})
         for k in explicit:
             if isinstance(k, str) and k.strip():
                 bindings.append(k.strip())

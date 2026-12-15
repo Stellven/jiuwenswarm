@@ -94,7 +94,15 @@ def builder_disk(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def wave_java(tmp_path, monkeypatch):
+def wave_reviewer(monkeypatch):
+    """Configure the offline managed-wave fixtures for reviewer admission."""
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
+    monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+
+
+@pytest.fixture
+def wave_java(tmp_path, monkeypatch, wave_reviewer):
     """An explicit worker toolchain fixture. No system Java, JAR or model endpoint needed."""
     java = tmp_path / 'java'
     jar = tmp_path / 'tla2tools.jar'
@@ -128,7 +136,5 @@ else:
     monkeypatch.setenv('FACTORY_JAVA', str(java))
     monkeypatch.setenv('FACTORY_TLA2TOOLS', str(jar))
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
-    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
-    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     return java

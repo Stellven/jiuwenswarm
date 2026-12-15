@@ -239,6 +239,7 @@ def prepare_owned_checkout(
     labels: dict[str, Any] | None = None,
     *,
     require: bool = False,
+    mirror_subpath: str | None = None,
 ) -> dict[str, Any]:
     """Prepare or validate ``<home>/agent-workspace/<subpath>`` pinned cleanly to ``pre_integration_commit``."""
     labels_map = labels or {}
@@ -282,7 +283,7 @@ def prepare_owned_checkout(
             f'(HEAD={head_proc.stdout.strip()!r}, dirty={bool(dirty_proc.stdout.strip())})'
         )
 
-    candidates = _mirror_candidates(subpath, labels_map)
+    candidates = _mirror_candidates(mirror_subpath or subpath, labels_map)
     errors: list[str] = []
     for origin_kind, src in candidates:
         if origin_kind != 'remote_clone':
@@ -475,8 +476,8 @@ def scheduler_environment(
 def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | Path, *, mode: str = 'rehearse',
                                task_id: str | None = None, source_plan_id: str | None = None,
                                source_intent_id: str | None = None,
-                               prepare_checkout: bool | None = None,
-                               prepare_login: bool = True) -> dict[str, Any]:
+                               prepare_checkout: bool | None = None, isolate_task: bool = False,
+                               profile_gap_enrollment: dict | None = None, prepare_login: bool = True) -> dict[str, Any]:
     """Check a planning run's deliverable (the directory of ``graph_json_path``) and initialize a factory task in
     ``factory_home``. ``mode`` is ``rehearse`` (finalize ahead of dependencies to preview the graph) or ``live``."""
     if mode not in {'rehearse', 'live'}:
@@ -539,6 +540,8 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
 
     home = Path(factory_home).expanduser().resolve()
     handoff = home / 'planner_handoff'
+    if isolate_task:
+        handoff /= clean_tid
     handoff.mkdir(parents=True, exist_ok=True)
     contract_file = handoff / 'contract.json'
     contract_bytes = (json.dumps(contract_doc, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
@@ -553,6 +556,15 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
     envelope = {k: copy.deepcopy(task_doc[k]) for k in TASK_KEYS if k in task_doc}
     envelope.update(task_id=clean_tid, contract_id=contract_file.relative_to(home).as_posix(), plan='plan.json')
     constraints = dict(envelope.get('constraints') or {}, contract_sha256=contract_sha256)
+    if profile_gap_enrollment is not None:
+        from .profile_gaps import controls
+
+        if set(profile_gap_enrollment) != {'cc_factory', 'profile_gaps'}:
+            raise ValueError('Expected host CC Factory and measured gap enrollments')
+        constraints.update(profile_gap_enrollment, target_profile=task_doc['target'])
+        controls({'constraints': constraints})
+    if isolate_task and source.get('subpath'):
+        envelope['source'] = dict(envelope['source'], subpath=f'{clean_tid}/{source["subpath"]}')
     if mode == 'rehearse':
         constraints['finalize_ahead_of_dependencies'] = True
     labels = dict(envelope.get('operator_labels') or {}, scheduler_mode=mode)
@@ -562,7 +574,8 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
 
     if mode == 'live':
         require_checkout = bool(prepare_checkout) or bool(constraints.get('local_commits'))
-        checkout_info = prepare_owned_checkout(home, envelope['source'], labels, require=require_checkout)
+        checkout_info = prepare_owned_checkout(home, envelope['source'], labels, require=require_checkout,
+                                               mirror_subpath=source['subpath'] if isolate_task else None)
         if checkout_info.get('prepared'):
             envelope['source'] = dict(envelope['source'], pre_integration_commit=checkout_info['commit'])
             constraints['local_commits'] = True

@@ -26,7 +26,7 @@ PROFILE = {"decode_steps": 9, "top_ops": [NORM, ROUTER]}
 @pytest.mark.parametrize("folder", CAPSULES)
 def test_registered_bundle(folder):
     package = (plan_catalog.CCS / folder).resolve()
-    assert package.parent.name == "capability_capsules"
+    assert package.parent == plan_catalog.CCS
     contract = load(package / "cc.yaml")
     manifest = yaml.safe_load((package / "manifest.yaml").read_text())
     assert manifest["id"] == contract["id"]
@@ -39,9 +39,9 @@ def test_registered_bundle(folder):
 
 
 def test_capsules_are_methodology_and_diagnostics():
-    root = (plan_catalog.CCS / CAPSULES[0]).resolve().parent
-    assert not [path for path in root.rglob("*") if path.suffix.lower() in {".patch", ".diff"}]
-    for path in root.rglob("*.py"):
+    paths = [path for folder in CAPSULES for path in (plan_catalog.CCS / folder).rglob("*")]
+    assert not [path for path in paths if path.suffix.lower() in {".patch", ".diff"}]
+    for path in (path for path in paths if path.suffix == ".py"):
         source = path.read_text()
         assert "_set_int" not in source
         assert "unified_diff" not in source
