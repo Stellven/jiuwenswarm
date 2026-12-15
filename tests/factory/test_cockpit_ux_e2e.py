@@ -511,6 +511,23 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
             }""")
             expect(chart.locator('[data-roofline-marker][opacity="0.35"]').first).to_be_visible()
 
+        # P2 #281: TTFT modeled floor label never collides with plotted markers
+        ttft_floor_label = page.get_by_test_id("ttft-roofline-pane").get_by_test_id("ttft-floor-label")
+        expect(ttft_floor_label).to_be_visible()
+        assert ttft_floor_label.evaluate("""label => {
+            const box = label.getBBox();
+            const plot = label.ownerSVGElement.querySelector('[data-roofline-plot]').getBBox();
+            const markers = label.ownerSVGElement.querySelectorAll('[data-roofline-marker]');
+            return box.x >= plot.x && box.y >= plot.y &&
+                box.x + box.width <= plot.x + plot.width &&
+                box.y + box.height <= plot.y + plot.height &&
+                [...markers].every(marker => {
+                    const dot = marker.getBBox();
+                    return box.x + box.width <= dot.x || dot.x + dot.width <= box.x ||
+                        box.y + box.height <= dot.y || dot.y + dot.height <= box.y;
+                });
+        }""")
+
         expect(page.get_by_test_id("hill-climb-runs-table").get_by_text("5,158 MiB", exact=True)).to_be_visible()
         expect(page.get_by_test_id("factory-runs-hillclimb-memory-envelope")).to_have_attribute("d", re.compile(r"M .+ L "))
         page.get_by_role("button", name="Q4_K_M", exact=True).click()
@@ -530,5 +547,47 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         candidate["vram_peak_mib"] = None
         page.reload()
         expect(gate).to_contain_text("UNMEASURED")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_281_p2_cc_factory_inputs_and_track_b_demo_toast(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(
+                status=response.status_code,
+                body=response.content,
+                content_type=response.headers.get("content-type"),
+            )
+
+    context.route("**/*", serve)
+    try:
+        # 1) CC Factory External-Repo Intake long inputs span full width without truncation at 1280px & 1440px
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=cc_factory&sub=ingest")
+        locator_input = page.get_by_test_id("cc-ingest-locator")
+        expect(locator_input).to_be_visible()
+        for tid in ("cc-ingest-locator", "cc-ingest-revision", "cc-ingest-local-path", "cc-ingest-file"):
+            box = page.get_by_test_id(tid).bounding_box()
+            assert box is not None and box["width"] >= 420, f"{tid} too narrow at {width}px: {box}"
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+
+        # 2) Track B Launch Demo toast clearly identifies simulated offline demo preview
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=track_b")
+        demo_btn = page.get_by_role("button", name=re.compile(r"Launch Demo", re.I)).first
+        expect(demo_btn).to_be_visible()
+        demo_btn.click()
+        toast = page.locator(".ck-toast")
+        expect(toast).to_contain_text("simulated Track B demo")
+        expect(toast).not_to_contain_text("Launched Track B run")
     finally:
         context.close()

@@ -490,7 +490,7 @@ export function CcFactoryPanel({
 
       {/* ==================== TAB 2: EXTERNAL-REPO CC INGESTION INTAKE ==================== */}
       {subTab === 'ingest' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 14 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))', gap: 14 }}>
           <section className="ck-card" data-testid="cc-factory-ingest-form">
             <div className="ck-card-title">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -515,83 +515,89 @@ export function CcFactoryPanel({
               ))}
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+              <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Repository Locator URL</span>
                 <input
                   type="text"
                   value={locator}
+                  title={locator}
                   onChange={(e) => setLocator(e.target.value)}
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-locator"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Pinned Commit SHA (40-hex)</span>
                 <input
                   type="text"
                   value={revision}
+                  title={revision}
                   onChange={(e) => setRevision(e.target.value)}
                   placeholder="40-character git commit SHA"
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-revision"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Local Checkout Path (pinned git repo)</span>
                 <input
                   type="text"
                   value={localPath}
+                  title={localPath}
                   onChange={(e) => setLocalPath(e.target.value)}
                   placeholder="/path/to/pinned/checkout"
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-local-path"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Source File (relative)</span>
                 <input
                   type="text"
                   value={relFile}
+                  title={relFile}
                   onChange={(e) => setRelFile(e.target.value)}
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-file"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Target CCv2 ID</span>
                 <input
                   type="text"
                   value={ccId}
+                  title={ccId}
                   onChange={(e) => setCcId(e.target.value)}
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-cc-id"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>Profile Bindings (comma-separated)</span>
                 <input
                   type="text"
                   value={profileBindingsText}
+                  title={profileBindingsText}
                   onChange={(e) => setProfileBindingsText(e.target.value)}
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                   data-testid="cc-ingest-profiles"
                 />
               </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155', minWidth: 0 }}>
                 <span>License</span>
                 <input
                   type="text"
                   value={licenseName}
                   onChange={(e) => setLicenseName(e.target.value)}
                   className="ck-mono"
-                  style={{ border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
+                  style={{ width: '100%', minWidth: 0, border: '1px solid #cbd5e1', borderRadius: 7, padding: '6px 9px', fontSize: 11.5 }}
                 />
               </label>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: '#334155' }}>

@@ -425,12 +425,17 @@
 
 .sf-meta-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
+}
+
+.sf-meta-grid > * {
+  min-width: 0;
 }
 
 .sf-meta-input {
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
   padding: 6px 8px;
   border-radius: 7px;
