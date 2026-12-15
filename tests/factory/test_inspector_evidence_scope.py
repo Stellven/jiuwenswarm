@@ -13,6 +13,7 @@ from jiuwenswarm.factory.taskgraph import seed_plan
 
 from test_capsules import CCS, setup
 from test_node_contracts import write_contract
+from test_node_kit_fixtures import RoleReviewer
 from test_scheduler_runtime_v2 import graph_node, proposal
 
 
@@ -89,7 +90,7 @@ def test_direct_citation_of_native_inspector_observation(setup, monkeypatch, tmp
         assert store.read(task_id, historical_ref) == historical
         unowned = store.put_artifact(task_id, None, b'unowned', 'text/plain', None)
         assert unowned['producer_attempt'] is None
-        checks = NodeChecks(store)
+        checks = NodeChecks(store, reviewer=RoleReviewer())
         node = nodes['inspect_engine']
         entry = inspect_nodes[0]['outputs'][0]
         own_ref = refs['inspect_engine']
@@ -98,6 +99,16 @@ def test_direct_citation_of_native_inspector_observation(setup, monkeypatch, tmp
             verdict = checks.host_check(task, node, entry, {'evidence_ids': [own_ref, foreign_ref]})
             assert not verdict['passed']
             assert f'evidence {foreign_ref} is not linked to node inspect_engine' in verdict['reason']
+
+        # The native inspector's call ID is not a Factory attempt. Find the parent even if it was omitted.
+        own_artifact, = store.read(task_id, own_ref)['source_artifacts']
+        other_artifact, = store.read(task_id, refs['inspect_peer'])['source_artifacts']
+        submitted = {entry['name']: dict(refs=dict(evidence_ids=[own_artifact, other_artifact]))}
+        result = checks.start(task_id, 'inspect_engine', 'cc:' + cc, candidates=submitted,
+                              step_claim='Inspect workspace', background=False)
+        assert not result['passed'] and not checks.reviewer.packets
+        assert result['evidence_rejection']['unlinked_ids'] == [own_artifact, other_artifact]
+        assert result['evidence_rejection']['parent_observations'] == {own_artifact: own_ref}
 
         # A different node's dispatch digest cannot be reused to claim ownership.
         monkeypatch.setenv('FACTORY_NODE_ID', 'inspect_engine')

@@ -101,6 +101,23 @@ class CheckError(ValueError):
     pass
 
 
+class EvidenceLinkError(CheckError):
+    """The evidence exists, but these records cannot stand as roots of this output."""
+
+    def __init__(self, node_id, unlinked, stale, parents):
+        self.details = dict(unlinked_ids=unlinked, stale_ids=stale, parent_observations=parents)
+        reasons = []
+        if unlinked:
+            reasons.append(f'evidence {", ".join(unlinked)} is not linked to node {node_id}')
+        if stale:
+            reasons.append(f'evidence {", ".join(stale)} is stale for the current dispatch of {node_id}')
+        if parents:
+            reasons.extend(f'For {aid}, cite parent observation {obs}' for aid, obs in parents.items())
+        else:
+            reasons.append('Cite the records this node produced in the current dispatch')
+        super().__init__('. '.join(reasons))
+
+
 class ClosureBlocked(CheckError):
     """The node cannot close with its current checks."""
 
@@ -2874,6 +2891,7 @@ class NodeChecks:
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
         from jiuwenswarm.ccv2.ccv2 import Host
         from .cc_roles import release_kit
+        from .extensions import task_hooks
         cc_id = req['output'].removeprefix('cc:')
         cc = next(c for c in context['check']['ccs'] if c['cc'] == cc_id)
         pin = binding['releases'][cc_id]['release']
@@ -2903,6 +2921,24 @@ class NodeChecks:
                 values['findings'].extend(dict(output=name, what='Submit the missing candidate record', evidence=ref)
                                           for ref in missing)
                 return None
+            # Extension-owned gates can require sealed results from this very checker.
+            if subject['kind'] == 'evidence' and not task_hooks('host_check', task):
+                try:
+                    self._linked_evidence(task, node, subject['refs'], binding=binding['digest'])
+                except (ValueError, NotFound) as exc:
+                    values.update(reason=str(exc), outcome='fail')
+                    if isinstance(exc, EvidenceLinkError):
+                        values['evidence_rejection'] = dict(output=name, **exc.details)
+                        for ref in exc.details['unlinked_ids']:
+                            finding = dict(output=name, what='Evidence is not linked to this node', evidence=ref)
+                            if parent := exc.details['parent_observations'].get(ref):
+                                finding['parent_observation'] = parent
+                            values['findings'].append(finding)
+                        values['findings'].extend(dict(output=name, what='Evidence is stale for this dispatch',
+                                                       evidence=ref) for ref in exc.details['stale_ids'])
+                    else:
+                        values['findings'].append(dict(output=name, what=str(exc), evidence=name))
+                    return None
             if subject['kind'] in ('image', 'lab_request'):
                 entry = next(out for out in context['check']['outputs'] if out['name'] == name)
                 measured = self._measure(task, node, context, entry, refs=subject['refs'])
@@ -4249,7 +4285,7 @@ class NodeChecks:
         self.store.validate_evidence(task['task_id'], ids)
         return dict(evidence_ids=ids)
 
-    def _linked_evidence(self, task, node, refs):
+    def _linked_evidence(self, task, node, refs, *, binding=None):
         """A host-judged evidence output: the records exist and, for a contracted node, each belongs to this node
         (an observation or attempt naming it, or an artifact one of its attempts produced). A record that merely
         exists in the task is not this node's output."""
@@ -4263,30 +4299,85 @@ class NodeChecks:
             records = [self.store.read(task_id, ref) for ref in found['evidence_ids']]
             require_measurement(host, task, node, records)
 
-        def attempt_of_node(attempt_id):
-            try:
-                return (host._get('attempts', task_id, attempt_id).get('request') or {}).get('node_id') == node_id
-            except NotFound:
-                return False
-        unlinked = []
+        later = _later(host, task_id, node)
+        previous = set(node.get('attempt_ids', [])[:node.get('retry_from', 0)])
+        generation = None
+
+        def attempt_scope(attempt_id, request=None):
+            """Return the owning node and whether this attempt is known to be obsolete."""
+            nonlocal generation
+            if not isinstance(attempt_id, str):
+                return None, False
+            if request is None:
+                try:
+                    request = host._get('attempts', task_id, attempt_id).get('request') or {}
+                except NotFound:
+                    return None, False
+            owner = request.get('node_id')
+            if owner == node_id and 'dispatch_generation' in request:
+                if generation is None:
+                    from .scheduler import attempt_generation
+                    from .store import encoded
+                    generation = _sha(encoded(attempt_generation(host, task_id, node)).encode())
+                if request['dispatch_generation'] != generation:
+                    return owner, True
+            return owner, attempt_id in previous
+
+        unlinked, stale, artifacts = [], [], set()
         for ref in found['evidence_ids']:
             record = self.store.read(task_id, ref)
             if 'obs_id' in record:
                 values = record.get('values') or {}
-                linked = values.get('node_id') == node_id or (isinstance(values.get('attempt_id'), str)
-                                                              and attempt_of_node(values['attempt_id']))
+                scope = record.get('host_run') or {}
+                producer, expired = attempt_scope(values.get('attempt_id'))
+                owner = values.get('node_id') or producer
+                linked = (owner == node_id and producer in (None, node_id)
+                          and scope.get('node_id', node_id) == node_id)
+                if linked and 'dispatch_digest' in scope and binding is None:
+                    from .final_binding import frozen_binding
+                    binding = (frozen_binding(host, task_id, node_id) or {}).get('digest')
+                expired = (expired or (later is not None and ref not in later) or
+                           ('dispatch_digest' in scope and (not binding or scope['dispatch_digest'] != binding)))
             elif 'attempt_id' in record:
-                linked = (record.get('request') or {}).get('node_id') == node_id
+                owner, expired = attempt_scope(record['attempt_id'], record.get('request'))
+                linked = owner == node_id
             elif 'artifact_id' in record:
-                linked = bool(record.get('producer_attempt')) and attempt_of_node(record['producer_attempt'])
+                owner, expired = attempt_scope(record.get('producer_attempt'))
+                linked = owner == node_id
+                if not linked:
+                    artifacts.add(ref)
             else:
                 linked = False
             if not linked:
                 unlinked.append(ref)
-        if unlinked:
-            raise CheckError(f'evidence {", ".join(unlinked)} is not linked to node {node_id} (no record names the node '
-                             'or one of its attempts); cite the records this node produced')
+            elif expired:
+                stale.append(ref)
+        if unlinked or stale:
+            parents = self._evidence_parents(host, task_id, node_id, binding, artifacts, later)
+            raise EvidenceLinkError(node_id, unlinked, stale, parents)
         return found
+
+    @staticmethod
+    def _evidence_parents(host, task_id, node_id, binding, artifacts, later):
+        """Suggest only a unique, host-attributed parent. Never change the signed candidate."""
+        if not artifacts or not binding:
+            return {}
+        rows = host._db.execute(
+            """SELECT obs_id, source_artifacts FROM observations
+               WHERE task_id=? AND source_artifacts!='[]' AND error='{}'
+               AND json_extract(host_run, '$.dispatch_digest')=?
+               AND json_extract(host_run, '$.node_id')=? AND json_extract("values", '$.node_id')=?""",
+            (task_id, binding, node_id, node_id))
+        parents = {}
+        for obs_id, source_artifacts in rows:
+            if later is not None and obs_id not in later:
+                continue
+            sources = json.loads(source_artifacts)
+            if isinstance(sources, list):
+                for aid in sources:
+                    if isinstance(aid, str) and aid in artifacts:
+                        parents.setdefault(aid, set()).add(obs_id)
+        return {aid: next(iter(ids)) for aid, ids in parents.items() if len(ids) == 1}
 
     def _runtime_measurement(self, task_id, node, refs):
         host = getattr(self.store, '_store', self.store)
