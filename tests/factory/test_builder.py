@@ -11,7 +11,7 @@ from jiuwenswarm.factory.api import dispatch
 from jiuwenswarm.factory.builder import Builder
 from jiuwenswarm.factory.build_job import PreparationError, prepare
 from jiuwenswarm.factory.jobs import KeyConflict
-from jiuwenswarm.factory.store import ScopeDenied
+from jiuwenswarm.factory.store import NotFound, ScopeDenied
 from conftest import until
 
 
@@ -219,6 +219,278 @@ def test_builder_api_dispatch(store, request_build):
     cancelled = dispatch(scoped, 't', 'builder.cancel', {'inputs': {'attempt_id': result['attempt_id']}})
     assert cancelled['state'] == 'cancelled'
     assert dispatch(scoped, 't', 'builder.result', {'inputs': {'attempt_id': result['attempt_id']}})['result_refs'] == []
+
+
+def _builder_call(store, task, operation, **inputs):
+    return dispatch(store.scoped(task), task, 'builder.' + operation, {'inputs': inputs})
+
+
+@pytest.fixture
+def spark_image_build(store, request_build, monkeypatch):
+    from jiuwenswarm.factory import build_job
+    from jiuwenswarm.factory.execution_binding import digest, inventory
+
+    revision = request_build['source']
+    request = dict(request_build, target='spark-gb10', build_target='llama-server',
+                   dependency=revision, verify_image=True)
+    submitted = _builder_call(store, 't', 'submit', request=request, idem_key='producer')
+    aid = submitted['attempt_id']
+    attempt = _builder_call(store, 't', 'status', attempt_id=aid)
+
+    def finish():
+        image_id = 'sha256:' + hashlib.sha256(b'fixture image').hexdigest()
+        executable = hashlib.sha256(b'fixture executable').hexdigest()
+        frozen = subprocess.check_output(['git', '-C', revision['path'], 'archive',
+                                          '--format=tar', revision['commit']])
+        frozen_digest = digest(inventory(Path(revision['path'])))
+
+        def engine(argv, **kwargs):
+            assert Path(argv[1]).name == 'spark_engine.py'
+            out = Path(argv[argv.index('--out') + 1])
+            out.mkdir()
+            proof = dict(status='passed', source_commit=revision['commit'],
+                         image_id=image_id, executable_sha256=executable)
+            record = dict(status='success', target=request['target'], build_target=request['build_target'],
+                          source=attempt['request']['source'], image={'Id': image_id},
+                          executable_sha256=executable, image_check=proof,
+                          **{'frozen-source_sha256': frozen_digest})
+            (out / 'build-record.json').write_text(json.dumps(record))
+            (out / 'frozen-source.tar').write_bytes(frozen)
+            for prefix in ('', 'dependency-'):
+                (out / f'{prefix}head.log').write_text(revision['commit'] + '\n')
+                (out / f'{prefix}clean.log').touch()
+            return subprocess.CompletedProcess(argv, 0)
+
+        store.transition_attempt('t', aid, 'running')
+        with monkeypatch.context() as patch:
+            patch.setattr(build_job.subprocess, 'run', engine)
+            assert build_job.run(store, 't', aid, attempt['request']) == 0
+        store.transition_attempt('t', aid, 'succeeded')
+
+    return request, attempt, finish
+
+
+@pytest.mark.parametrize('in_flight', [False, True])
+def test_shared_spark_image_hit_keeps_readable_provenance(store, spark_image_build, in_flight):
+    from jiuwenswarm.factory import scheduler, taskgraph
+    from jiuwenswarm.factory.node_finalize import draft_final
+
+    request, producer, finish = spark_image_build
+    if not in_flight:
+        finish()
+    store.create_task(dict(task_id='consumer', objective='reuse fixture image'))
+    store.advance_decision('consumer', 0, {'hypothesis': 'reuse the same pinned image'})
+    graph = taskgraph.plan_patch(store, 'consumer', {
+        'add': [dict(node_id='build', kind='build', title='Build image',
+                     capability='factory.builder.submit')],
+    }, 0, 1)
+    node = next(node for node in graph['nodes'] if node['node_id'] == 'build')
+    final = draft_final(scheduler.preliminary_for(store.get_task('consumer'), node, None))
+    final['ccs'] = [dict(cc='factory.builder', outputs=['result'], checker=dict(tools=[]))]
+    admitted_final = scheduler.finalize(store, 'consumer', 'build', final, 'Check the reused image provenance')
+    assert admitted_final['admitted'], admitted_final
+    hit = _builder_call(store, 'consumer', 'submit', request=dict(request, deadline_s=45),
+                        idem_key='consumer', node_id='build')
+    aid = hit['attempt_id']
+    assert aid != producer['attempt_id']
+    assert hit['jobq_id'] is None
+    assert hit['state'] == ('queued' if in_flight else 'succeeded')
+    if in_flight:
+        finish()
+
+    # Use a read grant to verify the handle is still unusable as a Builder handle.
+    scoped = store.scoped('consumer', {'t'})
+    for operation in ('status', 'result', 'cancel'):
+        with pytest.raises(ScopeDenied):
+            dispatch(scoped, 'consumer', 'builder.' + operation,
+                     {'inputs': {'attempt_id': producer['attempt_id']}})
+    result = _builder_call(store, 'consumer', 'result', attempt_id=aid)
+    assert result['state'] == 'succeeded'
+
+    def read(artifact_id):
+        artifact = dispatch(store.scoped('consumer'), 'consumer', 'evidence.read',
+                            {'inputs': {'id': artifact_id}})
+        assert artifact['producer_attempt'] == aid
+        return json.loads(artifact['text_preview'])
+
+    receipt = read(aid + ':receipt')
+    for field in ('request', 'build_record', 'image_check'):
+        assert receipt[field]['artifact_id'] in result['result_refs']
+    admitted = read(receipt['request']['artifact_id'])
+    record = read(receipt['build_record']['artifact_id'])
+    check = read(receipt['image_check']['artifact_id'])
+    assert receipt['request_fingerprint'] == admitted['fingerprint']
+    assert receipt['reused'] and receipt['source_request_fingerprint'] == producer['fingerprint']
+    manifest = read(next(ref for ref in result['result_refs'] if ':build-provenance:' in ref))
+    assert manifest['compilation']['source_request_fingerprint'] == producer['fingerprint']
+    assert manifest['compilation']['build_record'] == receipt['build_record']
+    assert manifest['compilation']['source_bundle']['artifact_id'] in result['result_refs']
+    assert manifest['compilation']['inputs']['source']['clean']
+    pins = admitted['request']
+    assert pins['node_id'] == 'build' and pins['deadline_s'] == 45
+    for key in ('engine_sha256', 'recipe_sha256'):
+        assert pins[key] == producer['request'][key]
+    assert pins['source'] == record['source'] == producer['request']['source']
+    assert receipt['image_id'] == record['image']['Id'] == check['image_id']
+    assert receipt['executable_sha256'] == record['executable_sha256'] == check['executable_sha256']
+    with pytest.raises(NotFound):
+        read(producer['attempt_id'] + ':request')
+
+
+@pytest.fixture
+def legacy_spark_alias(store, spark_image_build):
+    request, producer, finish = spark_image_build
+    finish()
+    store.create_task(dict(task_id='legacy', objective='read pre-fix reused build'))
+    producer_id = producer['attempt_id']
+    seal = store.artifact_bytes('t', producer_id + ':receipt')
+    alias = store.create_attempt('legacy', dict(
+        kind='build', idem_key='legacy', fingerprint='legacy-fingerprint',
+        request=dict(producer['request'], node_id='build'),
+        resources=dict(reused=True, shared_source_attempt_id=producer_id, shared_source_task_id='t'),
+    ))
+    aid = alias['attempt_id']
+    store.put_artifact('legacy', aid + ':receipt', seal, 'application/json', aid)
+    store.transition_attempt('legacy', aid, 'running')
+    store.transition_attempt('legacy', aid, 'succeeded', result_refs=[aid + ':receipt'])
+    return request, producer_id, aid, seal
+
+
+def test_legacy_spark_alias_is_bypassed_as_a_new_producer(store, legacy_spark_alias):
+    request, producer_id, aid, _ = legacy_spark_alias
+    store.create_task(dict(task_id='next', objective='reuse with local evidence'))
+    hit = _builder_call(store, 'next', 'submit', request=request, idem_key='next')
+    assert hit['state'] == 'succeeded' and hit['jobq_id'] is None
+    assert hit['attempt_id'] not in (producer_id, aid)
+    status = _builder_call(store, 'next', 'status', attempt_id=hit['attempt_id'])
+    assert status['resources']['shared_source_attempt_id'] == producer_id
+    receipt = json.loads(store.artifact_bytes('next', hit['attempt_id'] + ':receipt'))
+    assert receipt['build_record']['artifact_id'] in status['result_refs']
+
+
+def test_legacy_spark_alias_public_result_keeps_immutable_receipt(store, legacy_spark_alias):
+    from jiuwenswarm.factory.node_check import NodeChecks
+
+    _, _, aid, original = legacy_spark_alias
+    old_ref = aid + ':receipt'
+    old_attempt = _builder_call(store, 'legacy', 'status', attempt_id=aid)
+    assert old_attempt['state'] == 'succeeded' and old_attempt['result_refs'] == [old_ref]
+
+    result = _builder_call(store, 'legacy', 'result', attempt_id=aid)
+    assert result['attempt_id'] == aid and result['state'] == 'succeeded'
+    assert old_ref in result['result_refs']
+    assert _builder_call(store, 'legacy', 'result', attempt_id=aid) == result
+    assert _builder_call(store, 'legacy', 'status', attempt_id=aid) == old_attempt
+    assert store.artifact_bytes('legacy', old_ref) == original
+
+    def read(artifact_id):
+        assert artifact_id in result['result_refs']
+        record = dispatch(store.scoped('legacy'), 'legacy', 'evidence.read', {'inputs': {'id': artifact_id}})
+        assert record['producer_attempt'] == aid
+        return json.loads(record['text_preview'])
+
+    manifest = read(next(ref for ref in result['result_refs'] if ':build-provenance:' in ref))
+    compilation = manifest['compilation']
+    receipt_ref = compilation['receipt']['artifact_id']
+    assert receipt_ref != old_ref
+    receipt = read(receipt_ref)
+    record = read(receipt['build_record']['artifact_id'])
+    request = read(receipt['request']['artifact_id'])
+    check = read(receipt['image_check']['artifact_id'])
+    assert compilation['source_request_fingerprint'] == json.loads(original)['request_fingerprint']
+    assert receipt['request_fingerprint'] == request['fingerprint'] == old_attempt['fingerprint']
+    assert receipt['image_id'] == record['image']['Id'] == check['image_id']
+    assert receipt['executable_sha256'] == record['executable_sha256'] == check['executable_sha256']
+    assert compilation['source_bundle']['artifact_id'] in result['result_refs']
+    assert compilation['inputs']['source']['clean'] and compilation['inputs']['dependency']['clean']
+    checked = NodeChecks(store).host_check(
+        store.get_task('legacy'), dict(node_id='build'), dict(name='image', kind='image'),
+        dict(build_attempt_id=aid, image_id=receipt['image_id']),
+    )
+    assert checked['passed'], checked
+    assert receipt_ref in checked['found']['artifacts']
+
+
+def test_legacy_spark_alias_reports_unavailable_producer(store, legacy_spark_alias, monkeypatch):
+    from jiuwenswarm.factory.store import Store
+
+    _, producer_id, aid, original = legacy_spark_alias
+    read_artifact = Store.read_artifact
+
+    def missing(self, task_id, artifact_id):
+        if (task_id, artifact_id) == ('t', producer_id + ':build-record'):
+            raise NotFound('Producer build record is unavailable')
+        return read_artifact(self, task_id, artifact_id)
+
+    monkeypatch.setattr(Store, 'read_artifact', missing)
+    result = _builder_call(store, 'legacy', 'result', attempt_id=aid)
+    assert result['attempt_id'] == aid and result['state'] == 'succeeded'
+    assert store.artifact_bytes('legacy', aid + ':receipt') == original
+    status_id = next(ref for ref in result['result_refs'] if ':reuse-provenance-unavailable' in ref)
+    artifact = dispatch(store.scoped('legacy'), 'legacy', 'evidence.read', {'inputs': {'id': status_id}})
+    report = json.loads(artifact['text_preview'])
+    assert report['code'] == 'LEGACY_BUILD_PROVENANCE_UNAVAILABLE'
+    assert report['legacy_receipt']['artifact_id'] == aid + ':receipt'
+    assert report['legacy_receipt']['sha256'] == hashlib.sha256(original).hexdigest()
+
+
+def test_builder_secondary_cache_misses_same_tree_changed_revision(store, spark_image_build):
+    from jiuwenswarm.factory import build_cache
+    from jiuwenswarm.factory.builder import _build_cache_key
+
+    request, producer, finish = spark_image_build
+    finish()
+    key = _build_cache_key(producer['request'])
+    build_cache.record(store, key, {'attempt_id': producer['attempt_id']})
+    git = ['git', '-C', request['source']['path']]
+    subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '--allow-empty', '-qm', 'changed revision'], check=True)
+    commit = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+    assert subprocess.check_output([*git, 'rev-parse', 'HEAD^{tree}'], text=True).strip() == producer['request']['source']['tree']
+    store.create_task(dict(task_id='consumer', objective='build a new pinned revision'))
+    revision = dict(request['source'], commit=commit)
+    changed = dict(request, source=revision, dependency=revision)
+    hit = _builder_call(store, 'consumer', 'submit', request=changed, idem_key='changed')
+    assert hit['state'] == 'queued'
+    assert hit['jobq_id'] is not None
+
+
+def test_builder_secondary_cache_requires_a_spark_producer_receipt(store, spark_image_build):
+    from jiuwenswarm.factory import build_cache
+    from jiuwenswarm.factory.builder import _build_cache_key
+
+    request, producer, _ = spark_image_build
+    store.transition_attempt('t', producer['attempt_id'], 'cancelled')
+    build_cache.record(store, _build_cache_key(producer['request']), {'image_id': 'sha256:orphaned'})
+    store.create_task(dict(task_id='consumer', objective='build an image with traceable inputs'))
+    result = _builder_call(store, 'consumer', 'submit', request=request, idem_key='fresh')
+    assert result['state'] == 'queued'
+    assert result['jobq_id'] is not None
+
+
+def test_shared_builder_followers_observe_producer_cancellation(store, request_build, worker):
+    engine = Path(os.environ['FACTORY_BUILD_ENGINE'])
+    engine.write_text('import time\ntime.sleep(30)\n')
+    first = _builder_call(store, 't', 'submit', request=request_build, idem_key='producer')
+    aid = first['attempt_id']
+    worker()
+    until(Builder(store), aid, lambda attempt: attempt['state'] == 'running')
+    followers = {}
+    for task in ('second', 'third'):
+        store.create_task(dict(task_id=task, objective='share an in-flight build'))
+        linked = _builder_call(store, task, 'submit', request=request_build, idem_key='consumer')
+        assert linked['state'] == 'running' and linked['jobq_id'] is None
+        followers[task] = linked['attempt_id']
+
+    with pytest.raises(ScopeDenied, match='owning task'):
+        _builder_call(store, 'second', 'cancel', attempt_id=followers['second'])
+    assert _builder_call(store, 't', 'status', attempt_id=aid)['state'] == 'running'
+    assert _builder_call(store, 'third', 'status', attempt_id=followers['third'])['state'] == 'running'
+    assert _builder_call(store, 't', 'cancel', attempt_id=aid)['state'] == 'cancelled'
+    for task, follower in followers.items():
+        result = _builder_call(store, task, 'result', attempt_id=follower)
+        assert result['state'] == 'cancelled' and result['result_refs'] == []
+        assert _builder_call(store, task, 'status', attempt_id=follower)['state'] == 'cancelled'
 
 
 def test_reuse_key_is_durable(store, request_build, worker):
