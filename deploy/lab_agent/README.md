@@ -494,6 +494,19 @@ directory. Choose a mailbox address reachable from the Manager. Named workers
 use their own HTTP mailbox by default and can also use their own `mailbox/`
 state directory via `FACTORY_LAB_WORKER_MAILBOX`.
 
+For each verified staged pack, set `capabilities.models.<model-id>` on the
+target or advertise it in `/v1/health`. A live model inventory replaces the
+configured inventory. Include `ready`, `readable`, and `pack_manifest_sha256`
+using the lowercase SHA-256 of the exact manifest file. A shard checksum or
+the member-list hash from the verification receipt identifies different bytes.
+Keep the inventory in sync when replacing or removing local weights.
+
+The Manager checks the requested profile and team policy before preferring
+an available worker with that pack. For a staged source delivery, a missing
+or unreadable pack returns HTTP 412 with `model_not_staged` or `model_not_ready`.
+Compiled v2 deliveries can upload weights after selecting a worker. The Manager
+checks the release blobs and the original worker again before publication.
+
 Named workers under the same Linux account share that account's filesystem
 permissions. Use this setup for trusted engine deliveries. For workloads that
 require credential or state isolation, run workers under separate service

@@ -66,6 +66,32 @@ def test_verified_pack_resolves_explicit_pins_and_rejects_changed_files(tmp_path
         models.verify_model(config, 'muse-q2-k')
 
 
+@pytest.mark.parametrize('pin_field', ['pack_manifest_sha256', 'manifest_sha256'])
+def test_native_source_pins_raw_manifest_bytes(tmp_path, pin_field):
+    config, _ = _inventory(tmp_path, q2_pack(tmp_path))
+    env = {models.MANIFEST_ENV: str(config)}
+    receipt = models.verify_model(config, 'muse-q2-k')
+    manifest = tmp_path / 'pack.json'
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    model = {'name': 'pinned-muse', pin_field: f' SHA256:{digest.upper()} '}
+    package = _package('candidate-source', model=model)
+
+    selected = models.resolve_source_model(package, 'candidate-source', env)
+    assert selected.model_id == 'muse-q2-k'
+    assert selected.sha256 == receipt['pack_sha256']
+
+    model[pin_field] = receipt['pack_sha256']
+    with pytest.raises(models.SourceModelError) as mismatch:
+        models.resolve_source_model(package, 'candidate-source', env)
+    assert mismatch.value.reason == 'model_identity_mismatch'
+
+    model[pin_field] = digest
+    manifest.write_text(json.dumps(json.loads(manifest.read_bytes()), indent=2))
+    with pytest.raises(models.SourceModelError) as changed:
+        models.resolve_source_model(package, 'candidate-source', env)
+    assert changed.value.reason == 'model_identity_mismatch'
+
+
 def test_verification_requires_all_declared_shards_and_checks_truncation(tmp_path):
     shards = q2_pack(tmp_path)
     config, _ = _inventory(tmp_path, shards[:1])

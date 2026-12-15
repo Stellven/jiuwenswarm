@@ -969,10 +969,12 @@ def test_sibling_isolation_and_auto_prepare_model_pack_transfer(tmp_path):
 # ---------------------------------------------------------------------------
 # 6. Finalized factory.lab-package/2 + factory.compiled-engine/1 + assembly_recipe + factory.pack-manifest/1
 # ---------------------------------------------------------------------------
-def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_path, offline_oci_export):
+def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_path, offline_oci_export, monkeypatch):
     from jiuwenswarm.factory.lab_packaging import assembly_recipe_definition
 
     target_srv, target_url, target_mb = _start_target_mailbox(tmp_path, "spark-v2")
+    other_srv, other_url, other_mb = _start_target_mailbox(tmp_path, "spark-other-pack")
+    profile_srv, profile_url, profile_mb = _start_target_mailbox(tmp_path, "other-profile")
 
     # Use synthetic ELF headers for the offline archive fixture.
     bin_bytes = _fixture_arm64_elf(b"LLAMA-SERVER-BINARY" * 64)
@@ -1053,11 +1055,11 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         tmp_path,
         [
             {
-                "target_id": "spark-v2",
+                "target_id": target_id,
                 "team_id": "team-a",
-                "profile": "spark-gb10",
+                "profile": profile,
                 "enabled": True,
-                "mailbox_url": target_url,
+                "mailbox_url": mailbox_url,
                 "capabilities": {
                     "recipes": ["llama-spark-runtime", "llama-server-cuda-sm121"],
                     "build_cache_ready": True,
@@ -1066,22 +1068,41 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                         "mimo-iq2-xs": {
                             "ready": True,
                             "readable": True,
-                            "pack_manifest_sha256": staged_manifest_sha,
+                            "pack_manifest_sha256": manifest_sha,
                         }
                     },
                 },
             }
+            for target_id, profile, mailbox_url, manifest_sha in (
+                ("spark-other-pack", "spark-gb10", other_url, miss_manifest_sha),
+                ("other-profile", "rtx4090-x86", profile_url, staged_manifest_sha),
+                ("spark-v2", "spark-gb10", target_url, staged_manifest_sha),
+            )
         ],
     )
     try:
-        def make_v2_pkg(manifest_sha: str, manifest_size: int, *, include_role: bool = True, source_ref: str | None = None, recipe_sha: str | None = None):
+        def make_v2_pkg(
+            manifest_sha: str,
+            manifest_size: int,
+            *,
+            include_role: bool = True,
+            source_ref: str | None = None,
+            recipe_sha: str | None = None,
+            contract_profile: str = "spark-gb10",
+            contract_model: dict | None = None,
+        ):
             arm_obj = {"id": "cand-arm", "args": ["--ctx-size", "4096"], "env": {}}
             if include_role:
                 arm_obj["role"] = "candidate"
             model_obj = {"pack_manifest_sha256": manifest_sha, "pack_manifest_size": manifest_size}
             if source_ref:
                 model_obj["source_ref"] = source_ref
-            contract_doc = {"arms": [{"id": "cand-arm", "role": "candidate"}]}
+            contract_doc = {
+                "arms": [{"id": "cand-arm", "role": "candidate"}],
+                "subject": {"model": {"name": "mimo-iq2-xs"}},
+                "target": {"profile": contract_profile},
+                "extensions": {"factory.compiled-lab-task": {"model": contract_model or model_obj}},
+            }
             contract_sha = hashlib.sha256(canonical(contract_doc).encode("utf-8")).hexdigest()
             return seal_lab_package_v2({
                 "schema": "factory.lab-package/2",
@@ -1120,15 +1141,46 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
                 },
             })
 
+        intake_url = f"{gw_url}/v1/packages/v2"
+        for expected_code, contract_overrides in (
+            ("target_profile_mismatch", {"contract_profile": "rtx4090-x86"}),
+            ("model_pack_mismatch", {"contract_model": {
+                "pack_manifest_sha256": miss_manifest_sha,
+                "pack_manifest_size": len(staged_manifest_bytes),
+            }}),
+        ):
+            conflict = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), **contract_overrides)
+            status, body = _http_json("POST", intake_url, {"package": conflict}, token=FACTORY_TOKEN)
+            assert status == 412, body
+            assert body["code"] == expected_code
+            assert gw_mgr.deliveries.list_deliveries() == []
+            assert target_mb.requests() == other_mb.requests() == profile_mb.requests() == []
+
         # Case 1: Agent ALREADY holds staged_manifest_sha -> complete hit => ZERO weight bytes transferred!
         # Also test arm.role omitted -> falls back cleanly to contract.document.arms role="candidate".
         pkg_hit = make_v2_pkg(staged_manifest_sha, len(staged_manifest_bytes), include_role=False)
+        hit_submission = {"package": pkg_hit, "delivery_key": "v2-hit-key"}
+        status, initial = _http_json("POST", intake_url, hit_submission, token=FACTORY_TOKEN)
+        assert status == 200, initial
+        assert initial["target_id"] == "spark-v2"
+        request_id = initial["request_id"]
+        assert target_mb.package(request_id) == pkg_hit
+        assert other_mb.requests() == profile_mb.requests() == []
+
+        status, retry = _http_json(
+            "POST", intake_url, dict(hit_submission, target_id="spark-other-pack"), token=FACTORY_TOKEN,
+        )
+        assert status == 200, retry
+        assert retry["target_id"] == "spark-v2"
+        assert retry["request_id"] == request_id
+        assert retry["custody_receipt"] == initial["custody_receipt"]
+        assert other_mb.requests() == profile_mb.requests() == []
+
         st_hit, res_hit = _http_json(
             "POST",
-            f"{gw_url}/v1/packages/v2",
+            intake_url,
             {
-                "package": pkg_hit,
-                "delivery_key": "v2-hit-key",
+                **hit_submission,
                 "auto_prepare": True,
                 "archive_path": str(archive_path),
                 "builder_receipt_path": str(builder_receipt_path),
@@ -1150,6 +1202,19 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
         assert res_hit["model_readiness"]["mode"] == "staged"
         assert res_hit["model_readiness"]["transferred_bytes"] == 0
 
+        dispatch_url = f"{intake_url}/{request_id}/dispatch"
+        agent_request_id = res_hit["agent_request_id"]
+        with monkeypatch.context() as patch:
+            patch.setitem(gw_mgr.targets_cfg["spark-v2"], "profile", "rtx4090-x86")
+            blocked, failure = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
+        assert blocked == 412, failure
+        assert failure["code"] == "target_profile_mismatch"
+        assert target_mb.latest(agent_request_id, "request") is None
+        assert gw_mgr.deliveries.get(request_id)["stages"]["runtime_evaluation"]["status"] == "pending"
+        status, dispatched = _http_json("POST", dispatch_url, {}, token=FACTORY_TOKEN)
+        assert status == 200 and dispatched["published"], dispatched
+        assert target_mb.latest(agent_request_id, "request") is not None
+
         # Case 2: The Agent already holds the first shard. Transfer the second shard and tokenizer before publication.
         target_mb.blobs.put_file(miss_shard1, miss_s1_sha)
         pkg_miss = make_v2_pkg(
@@ -1163,6 +1228,7 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
             {
                 "package": pkg_miss,
                 "delivery_key": "v2-miss-key",
+                "target_id": "spark-v2",
                 "auto_prepare": True,
                 "publish": True,
                 "archive_path": str(archive_path),
@@ -1205,8 +1271,9 @@ def test_finalized_lab_package_v2_archive_assembly_and_pack_manifest_blobs(tmp_p
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()
-        target_srv.shutdown()
-        target_srv.server_close()
+        for server in (target_srv, other_srv, profile_srv):
+            server.shutdown()
+            server.server_close()
 
 
 # ---------------------------------------------------------------------------
