@@ -113,6 +113,7 @@ def resume(host, task_id, reason='', by='operator', *, retry_source_review=None)
         if retry_source_review is not None:
             if (by != 'operator' or not now or now.get('repairable_source_review') != retry_source_review):
                 raise ValueError('Retry authorization must name the repairable source review on the current pause')
+            from .final_binding import binding_record, require_binding_current
             from .node_check import decisive, node_request_superseded, source_reviewer_repairable
             from .scheduler import attempt_generation
             from .taskgraph import dispatch_precondition, plan_get
@@ -125,6 +126,8 @@ def resume(host, task_id, reason='', by='operator', *, retry_source_review=None)
                     or result['generation'] != attempt_generation(host, task_id, node)
                     or node_request_superseded(host, task_id, node, result)):
                 raise ValueError('The paused source review has been superseded')
+            binding = binding_record(host, task_id, node_id, result.get('binding'))
+            require_binding_current(host, task_id, node_id, binding)
             authorization['retry_source_review'] = retry_source_review
         if not now:
             return None

@@ -20,6 +20,7 @@ from contextvars import ContextVar
 import json
 from pathlib import Path
 from functools import lru_cache
+import sqlite3
 
 import yaml
 
@@ -244,8 +245,12 @@ def retained_checks(previous, proposed, node_id, *, planner_advice=False, revisi
 _catalog = ContextVar('node_contract_catalog', default=None)
 
 
+class CatalogArchiveError(sqlite3.DatabaseError):
+    """The capsule call archive could not be opened during catalog setup."""
+
+
 @contextmanager
-def dispatched_catalog(host, task_id, roots=None, *, candidate=None):
+def dispatched_catalog(host, task_id, roots=None, *, candidate=None, initialize_archive=True):
     """Resolve each dispatched node against its sealed releases during a host operation."""
     from .final_binding import BINDING_KIND
     from jiuwenswarm.ccv2.ccv2 import Host
@@ -274,7 +279,11 @@ def dispatched_catalog(host, task_id, roots=None, *, candidate=None):
     if candidate:
         name, replacements = candidate
         pins.setdefault(name, {}).update(replacements)
-    token = _catalog.set((host.home, task_id, Host(host.home / 'ccstore') if pins else None, pins, roots))
+    try:
+        capsules = Host(host.home / 'ccstore', initialize_archive=initialize_archive) if pins else None
+    except sqlite3.DatabaseError as exc:
+        raise CatalogArchiveError(str(exc)) from exc
+    token = _catalog.set((host.home, task_id, capsules, pins, roots))
     try:
         yield
     finally:

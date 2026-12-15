@@ -790,6 +790,56 @@ def _final_source_attempt(store):
     return next(node for node in taskgraph.plan_get(store, 'task')['nodes'] if node['node_id'] == 'sources')
 
 
+@pytest.mark.parametrize('when', ['before-resume', 'after-resume'])
+def test_source_repair_rejects_changed_capsule(native_source_review, store, monkeypatch, when):
+    import shutil
+    from pathlib import Path
+
+    from jiuwenswarm.factory import cli, final_binding, node_check, run_pause, scheduler_actions
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    node = _final_source_attempt(store)
+    selector = 'cc:' + evidence.CC
+    resolve = node_check.capsule_folder
+    capsule = store.home / 'fixture-catalog' / 'source_workbench'
+    shutil.copytree(resolve(evidence.CC), capsule)
+    monkeypatch.setattr(node_check, 'capsule_folder',
+                        lambda cc, roots=None: capsule if cc == evidence.CC else resolve(cc, roots))
+    reviewer.mode = 'malformed'
+    rejected = submit(candidate(*call('read', path=PATH, on_node='sources')))
+    assert rejected['reviewer_diagnostic'] == 'source_reviewer_schema'
+    assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+    resume = ['--home', str(store.home), 'resume', 'task', 'Reviewer repaired', '--no-run',
+              '--retry-source-review', rejected['obs_id']]
+    original = node_check.requests_for(store, 'task', node, selector)
+    binding = final_binding.binding_record(store, 'task', 'sources', original[0]['binding'])
+    assert Path(binding['releases'][evidence.CC]['folder']) == capsule
+    pause_path = store.home / run_pause.FILE
+    pause_file = pause_path.read_bytes()
+    reviewer.mode = 'valid'
+    if when == 'after-resume':
+        cli.main(resume)
+        assert run_pause.current(store, 'task') is None
+    records = run_pause.records(store, 'task')
+    method = capsule / 'METHOD.md'
+    method.write_bytes(method.read_bytes() + b'\nLocal catalog drift.\n')
+
+    if when == 'before-resume':
+        with pytest.raises(SystemExit) as denied:
+            cli.main(resume)
+        assert denied.value.code != 0
+        assert run_pause.current(store, 'task') == records[-1]
+        assert pause_path.read_bytes() == pause_file
+    else:
+        with pytest.raises(ValueError, match='dispatch binding is no longer current'):
+            scheduler_actions.retry_check_errors(store, 'task')
+    assert run_pause.records(store, 'task') == records
+    assert node_check.requests_for(store, 'task', node, selector) == original
+    assert node_check.decisive(store, 'task', node, selector)[0]['obs_id'] == rejected['obs_id']
+    assert reviewer.calls == 1
+    assert scheduler_actions.attempts_used(store, 'task', 'sources') == 3
+
+
 @pytest.mark.parametrize('route', ['scheduler', 'cli-resubmit', 'legacy', 'missing-receipt'])
 def test_source_reviewer_repair_replays_the_authorized_reservation(native_source_review, store, monkeypatch, route):
     from jiuwenswarm.ccv2.ccv2 import Host
@@ -958,3 +1008,110 @@ def test_source_archive_retry_requires_verified_pre_inference_failure(native_sou
         if actual:
             assert signoff['automatic_retries'] == actual
         assert reviewer.calls == (failure == 'after-invocation')
+
+
+@pytest.mark.parametrize('recover', [True, False], ids=['clears', 'persists'])
+def test_source_catalog_archive_lock_in_subprocess(native_source_review, store, monkeypatch, tmp_path, recover):
+    from contextlib import closing
+    import os
+    from pathlib import Path
+    import shlex
+    import sqlite3
+    import subprocess
+    import sys
+
+    from jiuwenswarm.factory import node_check, run_pause, scheduler_actions
+
+    call, candidate, _, _, _ = native_source_review
+    node = _final_source_attempt(store)
+    selector = 'cc:' + evidence.CC
+    args = candidate(*call('read', path=PATH, on_node='sources'))
+    archive = store.home / 'ccstore' / 'calls.sqlite'
+    # Use the production worker and isolated command reviewer. The child lowers only the
+    # fixture archive's busy timeout so SQLite returns its real error without a 30-second wait.
+    (tmp_path / 'sitecustomize.py').write_text(
+        'import sqlite3\n'
+        'connect = sqlite3.connect\n'
+        'def fixture_connect(db, *args, **kwargs):\n'
+        f'    if str(db) in ({str(archive)!r}, {archive.as_uri() + "?mode=ro"!r}):\n'
+        '        kwargs["timeout"] = 0\n'
+        '    return connect(db, *args, **kwargs)\n'
+        'sqlite3.connect = fixture_connect\n')
+    script = tmp_path / 'offline_reviewer.py'
+    script.write_text(
+        'import json, runpy, sys\n'
+        'packet = json.loads(sys.stdin.read().splitlines()[-1])\n'
+        'facts = runpy.run_path(sys.argv[1])["review_facts"](packet)\n'
+        'rules = []\n'
+        'for number, rows in packet["traces"]["rule_evidence"].items():\n'
+        '    citations = sorted({ref for row in rows.values() for ref in row["citations"]})\n'
+        '    rules.append(dict(rule=number, status="pass", evidence="Offline receipt fixture", citations=citations,\n'
+        '                      judgment=dict(scope={name: row["scope"] for name, row in rows.items()},\n'
+        '                                    facts={ref: facts[ref] for ref in citations})))\n'
+        'print(json.dumps(dict(verdict="pass", rules=rules, findings=[])))\n')
+    command = [sys.executable, str(script), evidence.__file__]
+    monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join(command))
+    workers = []
+
+    def queue(argv, **options):
+        workers.append((argv, options))
+
+    def finish_worker():
+        assert len(workers) == 1
+        argv, options = workers.pop()
+        assert argv[1:4] == ['-m', 'jiuwenswarm.factory.node_check', 'decision']
+        env = options['env']
+        env['PYTHONPATH'] = str(tmp_path) + os.pathsep + env['PYTHONPATH']
+        with (Path(argv[-1]) / 'worker.log').open('ab') as log:
+            finished = subprocess.run(argv, **dict(options, stdout=log, stderr=log), timeout=60)
+        assert finished.returncode == 0, (Path(argv[-1]) / 'worker.log').read_text()
+        row, _ = node_check.decisive(store, 'task', node, selector)
+        assert row is not None
+        return row
+
+    monkeypatch.setattr(node_check, '_spawn', queue)
+    checks = node_check.NodeChecks(store, reviewer=node_check.CommandReviewer(command))
+    started = checks.start('task', 'sources', selector, candidates=args, step_claim='Review archived read')
+    assert started['state'] == 'running'
+    lock = sqlite3.connect(archive, timeout=0)
+    try:
+        assert lock.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
+        lock.execute('BEGIN EXCLUSIVE')
+        with closing(sqlite3.connect(archive, timeout=0)) as competing, pytest.raises(sqlite3.OperationalError) as busy:
+            competing.execute('CREATE TABLE IF NOT EXISTS calls (key TEXT PRIMARY KEY)')
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+        rejected = finish_worker()
+        assert node_check.source_archive_retryable(rejected)
+        assert rejected['session_id'] is None and 'source_checker_reply' not in rejected
+        retries = 1 if recover else 2
+        for number in range(1, retries + 1):
+            assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+            if recover:
+                lock.rollback()
+            current = finish_worker()
+            assert current['automatic_retries'] == number
+            assert current['reviewer_invoked'] is recover
+            assert current['passed'] is recover, current['reason']
+            if not recover:
+                assert node_check.source_archive_retryable(current)
+                assert current['session_id'] is None and 'source_checker_reply' not in current
+
+        history = node_check.requests_for(store, 'task', node, selector)
+        assert len(history) == 1 + retries
+        assert len({row['packet_sha256'] for row in history}) == 1
+        assert {row['binding'] for row in history} == {rejected['binding']}
+        assert scheduler_actions.latest_failure(store, 'task', node) is None
+        assert scheduler_actions.attempts_used(store, 'task', 'sources') == 3
+        if recover:
+            assert current['source_checker_reply']['size'] > 0
+            assert scheduler_actions.retry_check_errors(store, 'task') == (set(), set())
+            assert run_pause.current(store, 'task') is None
+        else:
+            for _ in range(2):
+                assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+            assert run_pause.current(store, 'task')['automatic_retries'] == retries
+            assert node_check.requests_for(store, 'task', node, selector) == history
+            assert not workers
+    finally:
+        lock.close()

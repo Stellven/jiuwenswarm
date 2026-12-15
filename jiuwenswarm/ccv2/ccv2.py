@@ -331,18 +331,22 @@ class Host:
         """Return the environment admitted for a native invocation."""
         return os.environ.copy()
 
-    def __init__(self, store, resources=None, delegates=None, checkers=None, python=None, session_grants=None, legacy=False):
+    def __init__(self, store, resources=None, delegates=None, checkers=None, python=None, session_grants=None, legacy=False,
+                 *, initialize_archive=True):
+        """Open a capsule store. Release-only callers can skip initializing the call ledger."""
         self.legacy = legacy
         self.store = Path(store).resolve()
-        self.store.mkdir(parents=True, exist_ok=True)
+        if initialize_archive:
+            self.store.mkdir(parents=True, exist_ok=True)
         self.resources = resources or {}
         self.delegates = delegates or {}
         self.checkers = {'core.complete': complete_result, **(checkers or {})}
         self.python = os.fspath(python or os.environ.get('CCV2_PYTHON') or sys.executable)
         self.session_grants = None if session_grants is None else self.grant_list(session_grants)
-        with self.db() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS calls (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS leases (resource TEXT PRIMARY KEY, call_id TEXT NOT NULL)')
+        if initialize_archive:
+            with self.db() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS calls (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS leases (resource TEXT PRIMARY KEY, call_id TEXT NOT NULL)')
 
     @contextmanager
     def db(self):

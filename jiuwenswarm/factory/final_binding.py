@@ -218,7 +218,7 @@ def _capsules(final, check):
 def _releases(store, ccs, ccs_roots=None, pins=None):
     from jiuwenswarm.ccv2.ccv2 import Host
     from .node_check import capsule_folder
-    host = Host(store.home / 'ccstore')
+    host = Host(store.home / 'ccstore', initialize_archive=pins is None)
     out = {}
     for cc in ccs:
         pin = None
@@ -329,7 +329,7 @@ def _bind(store, task_id, node_id, *, ccs_roots=None, pins=None):
     releases = _releases(host, _capsules(found.get('final'), spec), ccs_roots, pins)
     entries = tool_entries(spec) if 'ccs' in spec else outputs_of(spec)
     tools = dict.fromkeys(entry['verifier'] for entry in entries if entry.get('verifier'))
-    capsules = Host(host.home / 'ccstore') if tools else None
+    capsules = Host(host.home / 'ccstore', initialize_archive=False) if tools else None
     for tool in tools:
         cc, _, capability = tool.rpartition('.')
         _require_active_release(releases[cc]['release'], capability)

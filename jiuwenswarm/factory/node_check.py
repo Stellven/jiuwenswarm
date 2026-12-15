@@ -33,7 +33,7 @@ import yaml
 
 from .cc_declaration import parse_declaration
 
-from .node_contract import (STAGES, checker_seal_port, checker_tools, dispatched_catalog,
+from .node_contract import (STAGES, CatalogArchiveError, checker_seal_port, checker_tools, dispatched_catalog,
                             duplicate_verifiers, verifier_stage_problem)
 from . import source_check_evidence
 from .store import NotFound
@@ -127,12 +127,18 @@ class TransientTransportError(ExecutionError):
     """A transient transport, timeout, or process-spawn error eligible for bounded retry."""
 
 
-class SourceArchiveBusy(TransientTransportError):
-    """Verified transient receipt-archive failure before a reviewer is called."""
-
-
 class SourceArchiveError(ExecutionError):
     """The host cannot read the receipt archive."""
+
+    def __init__(self, cause):
+        self.busy = _source_archive_busy(cause)
+        super().__init__('Source Workbench receipt archive is temporarily unavailable' if self.busy
+                         else 'Source Workbench receipt archive cannot be read')
+
+    def diagnostic(self):
+        return dict(error_kind='transient_transport' if self.busy else 'stable_defect',
+                    host_diagnostic='source_archive_busy' if self.busy else 'source_archive_unavailable',
+                    reason=str(self))
 
 
 class SourcePromptOverflow(ExecutionError):
@@ -450,7 +456,7 @@ def _context(host, task, node, strict=True):
     """(context, reason): the final or legacy marker a node is checked under, or why there is none."""
     from .final_binding import resolve
     try:
-        with dispatched_catalog(host, task['task_id']):
+        with dispatched_catalog(host, task['task_id'], initialize_archive=False):
             context, _ = resolve(host, task, node, current_preliminary=strict)
     except ValueError as exc:
         return None, str(exc)
@@ -2565,8 +2571,18 @@ class NodeChecks:
                     if row['passed'] and not _has_agent_judgment(row):
                         raise ExecutionError(f'{selector} passed without a recorded reviewer judgment; submit a new check')
                     return row
-            with dispatched_catalog(self.store, task_id, req['catalog_roots']):
-                return self._judge(req, task_id, node_id, selector, recovery=reserved['values'].get('recovery'))
+            recovery = reserved['values'].get('recovery')
+            with ExitStack() as catalog:
+                try:
+                    catalog.enter_context(dispatched_catalog(self.store, task_id, req['catalog_roots']))
+                except CatalogArchiveError as exc:
+                    if selector != f'cc:{source_check_evidence.CC}':
+                        raise
+                    values = self._finished_decision(req, recovery)
+                    values.update(SourceArchiveError(exc.__cause__).diagnostic(), reviewer_invoked=False,
+                                  decided_by='host')
+                    return self._record(task_id, node_id, values, [])
+                return self._judge(req, task_id, node_id, selector, recovery=recovery)
 
     def _deterministic_node_check(self, task, node, context, binding, req, values, subjects):
         """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
@@ -2626,12 +2642,21 @@ class NodeChecks:
                                      likely_cause='work', severity='blocker'))
         values.update(outcome=row['outcome'], reason=row['reason'], decided_by='host')
 
+    @staticmethod
+    def _finished_decision(req, recovery):
+        values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
+                      measurements=[], session_id=None, agent_reply=None)
+        if recovery:
+            values['recovery'] = recovery
+            if recovery['kind'] == 'archive_retry':
+                values['automatic_retries'] = recovery['number']
+        return values
+
     def _judge(self, req, task_id, node_id, selector, *, recovery=None):
         from .final_binding import binding_record, require_binding_current, require_final
         started_mono = time.monotonic()
         role = 'node_verifier' if selector == 'node' else 'checker'
-        values = dict(req, state='finished', passed=False, outcome='error', findings=[], issues=[],
-                      measurements=[], session_id=None, agent_reply=None)
+        values = self._finished_decision(req, recovery)
         artifacts = []
         invoked_reviewer = False
 
@@ -2640,10 +2665,6 @@ class NodeChecks:
             invoked_reviewer = True
 
         source_review = selector == f'cc:{source_check_evidence.CC}'
-        if recovery:
-            values['recovery'] = recovery
-            if recovery['kind'] == 'archive_retry':
-                values['automatic_retries'] = recovery['number']
         try:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
@@ -2778,10 +2799,8 @@ class NodeChecks:
                                            evidence=values['source_checker_audit']['artifact_id']))
         except SourcePromptOverflow as exc:
             values.update(error_kind='stable_defect', host_diagnostic='source_prompt_budget', reason=str(exc))
-        except SourceArchiveBusy as exc:
-            values.update(error_kind='transient_transport', host_diagnostic='source_archive_busy', reason=str(exc))
         except SourceArchiveError as exc:
-            values.update(error_kind='stable_defect', host_diagnostic='source_archive_unavailable', reason=str(exc))
+            values.update(exc.diagnostic())
         except source_check_evidence.CoverageError as exc:
             values.update(passed=False, outcome='error', error_kind='missing_input',
                           evidence_diagnostic=exc.code, reason=str(exc))
@@ -2857,9 +2876,7 @@ class NodeChecks:
                 with Host.archived_calls(ccstore) as read:
                     projection, problems = policy.project(packet, traces, read)
             except (OSError, sqlite3.DatabaseError) as exc:
-                if _source_archive_busy(exc):
-                    raise SourceArchiveBusy('Source Workbench receipt archive is temporarily unavailable') from exc
-                raise SourceArchiveError('Source Workbench receipt archive cannot be read') from exc
+                raise SourceArchiveError(exc) from exc
         else:
             def unavailable(call):
                 raise ValueError('Capsule call archive unavailable')
@@ -2908,7 +2925,7 @@ class NodeChecks:
         cc_id = req['output'].removeprefix('cc:')
         cc = next(c for c in context['check']['ccs'] if c['cc'] == cc_id)
         pin = binding['releases'][cc_id]['release']
-        declaration, folder = Host(self.store.home / 'ccstore').release(pin)
+        declaration, folder = Host.verified_release(self.store.home / 'ccstore', pin)
         kit = release_kit(declaration, folder, 'checker')
         from jiuwenswarm.ccv2.roles import read_audience_roles
         roles = read_audience_roles(declaration, folder)['capabilities']
@@ -3558,7 +3575,7 @@ class NodeChecks:
                 if latest.get('packet_sha256') != digest:
                     raise ExecutionError('Cannot retry a packet that differs from its host reservation')
             if 'candidates' in request:
-                from .final_binding import require_for_node
+                from .final_binding import binding_record, require_binding_current, require_for_node
                 current = self._node(task_id, node_id)
                 context = require_for_node(host, host.get_task(task_id), current, purpose='reserve check')
                 if generation_of(current, context) != request['generation']:
@@ -3588,6 +3605,8 @@ class NodeChecks:
                             return None
                     elif not (recovery['kind'] == 'archive_retry' and source_archive_retryable(result)):
                         return None
+                    binding = binding_record(host, task_id, node_id, request['binding'])
+                    require_binding_current(host, task_id, node_id, binding)
                 if retry or recovery:
                     from .taskgraph import dispatch_precondition
                     dispatch_precondition(host, task_id, node_id)
