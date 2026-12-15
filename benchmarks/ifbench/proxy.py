@@ -7,9 +7,15 @@ import json, threading, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def start(upstream, inject, port=0, capture_path=None):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def start(upstream, inject, port=0, capture_path=None, managed_server=None):
     """Start the proxy on 127.0.0.1:<port>. Returns (server, base_url). Stop with server.shutdown()."""
     upstream = upstream.rstrip("/")
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -33,11 +39,20 @@ def start(upstream, inject, port=0, capture_path=None):
             if capture_path and isinstance(obj, dict) and self.path.rstrip('/').endswith(('completions',)):
                 from .requests import Capture
                 capture = Capture(capture_path, self.path, obj)
+                capture.row.update(upstream=upstream, benchmark=self.server.benchmark)
+                if managed_server:
+                    from .quality_audit import listener
+                    try:
+                        if listener(managed_server['pid'], int(upstream.rsplit(':', 1)[1])) == managed_server['socket']:
+                            capture.row['managed_server'] = managed_server
+                    except (OSError, ValueError):
+                        pass
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
             req = urllib.request.Request(upstream + self.path, data=body, headers=headers, method=method)
             try:
-                resp = urllib.request.urlopen(req, timeout=3600)
+                open_request = direct.open if managed_server else urllib.request.urlopen
+                resp = open_request(req, timeout=3600)
             except urllib.error.HTTPError as e:
                 resp = e
             except Exception as e:
@@ -84,6 +99,7 @@ def start(upstream, inject, port=0, capture_path=None):
             self._forward("POST")
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.benchmark = None
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"

@@ -2296,6 +2296,7 @@ class NSparkLabManager:
 
     def close(self):
         self._stop.set()
+        self.screenings.close()
         self.discord_outbox.close()
 
     def inspect_request_custody(self, request_id: str) -> dict:

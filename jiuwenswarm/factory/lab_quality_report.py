@@ -8,9 +8,9 @@ from pathlib import Path
 from . import release
 from .contract import atomic_json
 from .lab_manager import PAIRED_VERIFICATION_EXTENSION, return_problems, verdict_of
-from .lab_quality import build_quality_receipt, normalize_quality_plan, verify_quality_receipt
+from .lab_quality import NATIVE_PROTOCOL, build_quality_receipt, normalize_quality_plan, requires_quality, verify_quality_receipt
 from .lab_packaging import WAVE_COMPARISON_EXTENSION
-from .lab_screening import gate_policy
+from .lab_screening import QUALITY, gate_policy
 from .store import FactoryError, Store
 
 
@@ -63,6 +63,10 @@ def retained_candidate(store, task_id, request_id):
     """Read the candidate's immutable identity and available traits from a Manager report."""
     package, body, _, observed, _ = _retained_report(store, task_id, request_id)
     _require_pass(body, observed, 'candidate')
+    return _candidate_metadata(package)
+
+
+def _candidate_metadata(package):
     contract = package['contract']['document']
     extensions = contract.get('extensions', {})
     fixture = extensions.get(PAIRED_VERIFICATION_EXTENSION) or {}
@@ -71,16 +75,43 @@ def retained_candidate(store, task_id, request_id):
     arm = next((row['id'] for row in contract.get('arms', []) if row['role'] == 'candidate'), None)
     candidate_id = package['origin'].get('candidate_id') or quality.get('candidate_id')
     choices = fixture.get('handoff_choices') or quality.get('choices') or {}
-    traits = set(quality.get('cdr_traits') or comparison.get('cdr_traits') or [])
+    traits = set(quality.get('cdr_traits') or []) | set(comparison.get('cdr_traits') or [])
     if manifest := fixture.get('handoff_manifest'):
         sealed = manifest.get('screening_plan') or {}
         for part in ('tier1_main_effects', 'tier2_combinations'):
             for row in sealed.get(part, []):
                 if row.get('choices') == choices:
                     traits.update(row.get('cdr_traits') or [])
-    policy = gate_policy(fixture) if fixture else comparison.get('gate_policy') or quality.get('gate_policy')
+    policies = [gate_policy(fixture) if fixture else None, comparison.get('gate_policy'), quality.get('gate_policy')]
+    policy = QUALITY if QUALITY in policies else next((value for value in policies if value), None)
     return dict(identity=_identity(package, arm, candidate_id), choices=choices,
                 cdr_traits=sorted(traits), gate_policy=policy)
+
+
+def retained_requirements(store):
+    """Read restrictive policies even when no tactic links back to the original Lab request."""
+    host = getattr(store, '_store', store)
+    if not hasattr(host, '_db'):
+        return
+    observations = host._db.execute('SELECT task_id, "values" FROM observations WHERE kind = ?', ('lab_report',))
+    for task_id, raw in observations:
+        try:
+            values = json.loads(raw)
+            package, _ = _artifact(host, task_id, 'lab-package:' + values['package_id'])
+            contract = package['contract']['document']
+            extensions = contract.get('extensions') or {}
+            config = extensions.get(EXTENSION) or {}
+            fixture = extensions.get(PAIRED_VERIFICATION_EXTENSION) or {}
+            choices = config.get('choices') or fixture.get('handoff_choices')
+            if not isinstance(choices, dict) or not choices:
+                continue
+            row = _candidate_metadata(package)
+            if requires_quality(row['cdr_traits'], row['gate_policy']):
+                yield (task_id, (contract.get('target') or {}).get('profile'),
+                       config.get('model_id') or (contract.get('subject') or {}).get('model_id'), choices)
+        except (FactoryError, KeyError, TypeError, ValueError, OSError):
+            # A broken referenced report is handled by the tactic-specific check.
+            continue
 
 
 def _require_pass(body, observed, role):
@@ -116,7 +147,9 @@ def _quality_arm(store, task_id, request_id, plan, role):
                   if row['arm'] == config['arm_id'] and row['metric'] == 'perplexity']
     if perplexity != [(evidence.get('perplexity') or {}).get('value')]:
         raise ValueError(f'{role}: the reported perplexity differs from the held-out evidence')
-    if config.get('native_protocol') == 'gsm8k-ppl/1':
+    if plan.get('protocol', {}).get('version') == NATIVE_PROTOCOL and config.get('native_protocol') != NATIVE_PROTOCOL:
+        raise ValueError(f'{role}: missing admitted native protocol')
+    if config.get('native_protocol') in ('gsm8k-ppl/1', NATIVE_PROTOCOL):
         files = evidence.get('files', {})
         if set(files) != {'samples.jsonl', 'perplexity.log', 'server.log'}:
             raise ValueError(f'{role}: native quality logs are incomplete')
@@ -167,6 +200,8 @@ def _evaluation(store, plan, reference, candidate):
 def evaluate_retained_quality(store, plan, *, reference, candidate):
     """Record sealed quality evidence under the candidate's Factory task."""
     plan = normalize_quality_plan(plan)
+    if 'protocol' not in plan:
+        raise ValueError('Legacy measurements are available for analysis only. Pin the scoring protocol first.')
     receipt, sources, choices = _evaluation(store, plan, reference, candidate)
     task_id, request_id = candidate
     receipt_sha = receipt['sha256']
@@ -206,7 +241,7 @@ def retained_quality_passes(store, task_id, evidence_id, *, candidate_id, choice
             return False
         receipt, _ = _artifact(store, task_id, values['artifact_id'])
         verified = verify_quality_receipt(receipt, candidate=values['candidate'])
-        if (verified['sha256'] != values['receipt_sha256'] or verified['result']['verdict'] != 'pass'
+        if ('protocol' not in verified['plan'] or verified['sha256'] != values['receipt_sha256'] or verified['result']['verdict'] != 'pass'
                 or release.digest_of(verified['plan']) != values['plan_sha256']):
             return False
         reference = values['sources']['reference']

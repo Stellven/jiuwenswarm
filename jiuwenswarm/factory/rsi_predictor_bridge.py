@@ -150,33 +150,80 @@ def choices_require_quality(slots, choices):
                for slot in slots for option in slot.options)
 
 
-def _quality_allows_carryover(store, tactic, choices, slots, expected_quality_identity):
-    required = (choices_require_quality(slots, choices)
-                or lab_quality.requires_quality(tactic.get('cdr_traits', ()), tactic.get('gate_policy')))
-    evidence_id = tactic.get('quality_evidence_id')
-    task_id = tactic.get('task_id')
-    request_id = tactic.get('candidate_request_id')
-    if not all(isinstance(value, str) and value for value in (task_id, request_id)):
-        return not (required or evidence_id)
+def _active(choices):
+    return tuple(sorted((key, value) for key, value in choices.items() if value != 'stock'))
 
+
+def _missing_data_option(slots, choices, target):
+    """A legacy data choice without any matching slot definition cannot classify itself."""
+    declared = {(slot.name, option.name) for slot in slots for option in slot.options}
+    return target == 'bluezone-sm89' and any(
+        (key == 'D' or key.startswith('D_')) and (key, value) not in declared
+        for key, value in _active(choices)
+    )
+
+
+def _quality_history(store, slots, target_profile, model_id):
+    """Establish policy for a choice before ranking any winners, including legacy rows."""
     from . import lab_quality_report
     from .store import FactoryError
 
-    try:
-        measured = lab_quality_report.retained_candidate(store, task_id, request_id)
-    except (FactoryError, KeyError, TypeError, ValueError, OSError):
-        # A tactic naming a measured request cannot fall back to an unverified legacy winner.
-        return False
-    required = required or lab_quality.requires_quality(measured['cdr_traits'], measured['gate_policy'])
-    if not required:
+    rows, required, task_models = [], set(), {}
+    for record in tactics_ledger.list_tactics(store, limit=None, include_defaults=False):
+        if not isinstance(record, Mapping):
+            continue
+        values = record.get('values') if isinstance(record.get('values'), Mapping) else record
+        target, model = values.get('target_profile'), values.get('model_id')
+        if model and values.get('task_id'):
+            task_models.setdefault(values['task_id'], set()).add(model)
+        if ((target_profile and target and target != target_profile)
+                or (model_id and model and model != model_id)):
+            continue
+        selected = values.get('matrix_options') or values.get('parent_winner') or values.get('choices')
+        if not isinstance(selected, Mapping) or not selected:
+            continue
+        key = _active(selected)
+        measured = None
+        task, request = values.get('task_id'), values.get('candidate_request_id')
+        try:
+            gated = (choices_require_quality(slots, selected) or bool(values.get('quality_evidence_id'))
+                     or lab_quality.requires_quality(values.get('cdr_traits'), values.get('gate_policy')))
+            if request:
+                measured = lab_quality_report.retained_candidate(store, task, request)
+                if measured['choices'] and _active(measured['choices']) != key:
+                    raise ValueError('Retained choices differ from the tactic')
+                gated |= lab_quality.requires_quality(measured['cdr_traits'], measured['gate_policy'])
+        except (FactoryError, KeyError, TypeError, ValueError, OSError):
+            # A broken report cannot authorize fallback to an untagged version of this same option.
+            required.add((target, model, key))
+            continue
+        if gated:
+            required.add((target, model, key))
+        if (str(values.get('outcome')).lower() == 'winner' and (not target_profile or target == target_profile)
+                and (not model_id or model == model_id)):
+            rows.append((values, selected, measured))
+    for task, target, model, choices in lab_quality_report.retained_requirements(store):
+        if not model and len(task_models.get(task, ())) == 1:
+            model, = task_models[task]
+        required.add((target, model, _active(choices)))
+    return rows, required
+
+
+def _required(required, target, model, choices):
+    key = _active(choices)
+    return any(candidate == key and (not target or not t or t == target) and (not model or not m or m == model)
+               for t, m, candidate in required)
+
+
+def parent_requires_quality(store, slots, choices, target_profile, model_id=None):
+    if choices_require_quality(slots, choices):
         return True
-    if (not isinstance(evidence_id, str) or not evidence_id or measured['choices'] != choices
-            or measured['identity'] != expected_quality_identity):
+    if _missing_data_option(slots, choices, target_profile):
+        return True
+    if store is None:
         return False
-    return lab_quality_report.retained_quality_passes(
-        store, task_id, evidence_id, candidate_id=measured['identity']['candidate_id'],
-        choices=choices, candidate_identity=measured['identity'],
-    )
+    _, required = _quality_history(store, slots, target_profile, model_id)
+    return _required(required, target_profile, model_id, choices)
 
 
 def resolve_previous_best(
@@ -198,33 +245,25 @@ def resolve_previous_best(
     if tactics_store is None:
         return None
     slots = tuple(slots) if slots is not None else ()
-    records = tactics_ledger.list_tactics(tactics_store)
+    from .lab_quality_report import retained_quality_passes
+
+    records, required = _quality_history(tactics_store, slots, target_profile, model_id)
     winners = []
-    for rec in records:
-        if not isinstance(rec, Mapping):
+    for vals, selected, measured in records:
+        if choices is not None and selected != choices:
             continue
-        vals = rec.get("values") if isinstance(rec.get("values"), Mapping) else rec
-        if str(vals.get("outcome") or "").lower() != "winner":
-            continue
-        if target_profile and vals.get("target_profile") != target_profile:
-            continue
-        if model_id and vals.get("model_id") != model_id:
-            continue
-        selected = vals.get("matrix_options") or vals.get("parent_winner") or vals.get("choices")
-        if isinstance(selected, Mapping) and selected and (choices is None or selected == choices):
-            try:
-                if not _quality_allows_carryover(tactics_store, vals, selected, slots, expected_quality_identity):
-                    continue
-            except ValueError:
+        if (_required(required, target_profile, model_id, selected)
+                or _missing_data_option(slots, selected, target_profile or vals.get('target_profile'))):
+            if (not measured or not vals.get('quality_evidence_id') or measured['choices'] != selected
+                    or measured['identity'] != expected_quality_identity
+                    or not retained_quality_passes(
+                        tactics_store, vals['task_id'], vals['quality_evidence_id'],
+                        candidate_id=measured['identity']['candidate_id'], choices=selected,
+                        candidate_identity=measured['identity'])):
                 continue
-            score = float(
-                vals.get("measured_decode_tok_s")
-                or vals.get("fresh_decode_mean")
-                or vals.get("decode_tok_s")
-                or vals.get("speedup_vs_stock")
-                or 0.0
-            )
-            winners.append((score, dict(selected), vals))
+        score = float(vals.get("measured_decode_tok_s") or vals.get("fresh_decode_mean")
+                      or vals.get("decode_tok_s") or vals.get("speedup_vs_stock") or 0.0)
+        winners.append((score, dict(selected), vals))
     if not winners:
         return None
     winners.sort(key=lambda item: item[0], reverse=True)

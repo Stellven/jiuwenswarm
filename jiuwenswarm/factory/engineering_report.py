@@ -273,6 +273,8 @@ class Candidate:
                 return "—", "—", "—"
         except ValueError:
             return "Invalid quality policy", "—", "—"
+        if self.data.get("quality_conflict"):
+            return "Invalid evidence", "—", "—"
         receipt = self.data.get("quality_receipt")
         if receipt is None:
             if self.data.get("quality_gate") == "inconclusive":
@@ -290,11 +292,13 @@ class Candidate:
         if identity["candidate_id"] != self.id or (inline is not None and inline != identity):
             return "Invalid evidence", "—", "—"
         result = verified["result"]
+        if self.data.get("quality_gate") not in (None, result["verdict"]):
+            return "Invalid evidence", "—", "—"
         loss = _number(_object(result.get("accuracy")).get("loss_pp"))
         delta = "—" if loss is None else f"{(-loss or 0.0):+.2f} pp"
         ratio = _number(_object(result.get("perplexity")).get("ratio"))
         verdict = result["verdict"].capitalize()
-        if self.quality_pin is None:
+        if self.quality_pin is None or "protocol" not in verified["plan"]:
             verdict = f"Unverified ({result['verdict']})"
         return verdict, delta, "—" if ratio is None else f"{ratio:.3f}×"
 
@@ -605,11 +609,20 @@ def _candidates(wave, bundle, comparison, boards, observations):
             unmatched.discard(candidate_id)
             delivery = deliveries.get(candidate_id, {})
             data = {**delivery, **result}
-            for field in ("gate_policy", "quality_gate", "quality_receipt_sha256"):
-                if field in delivery:
-                    data[field] = delivery[field]
-            if "cdr_traits" in delivery:
-                data["cdr_traits"] = sorted(set(_strings(delivery["cdr_traits"]) + _strings(result.get("cdr_traits"))))
+            from .lab_quality import requires_quality
+            from .lab_screening import QUALITY
+            policies = [source.get("gate_policy") for source in (delivery, result)]
+            try:
+                gated = [requires_quality(source.get("cdr_traits"), policy)
+                         for source, policy in zip((delivery, result), policies)]
+                if any(gated):
+                    data["gate_policy"] = QUALITY
+            except ValueError:
+                data["gate_policy"] = "invalid"
+            data["cdr_traits"] = sorted(set(_strings(delivery.get("cdr_traits")) + _strings(result.get("cdr_traits"))))
+            for field in ("quality_gate", "quality_receipt_sha256", "quality_identity"):
+                if field in delivery and field in result and delivery[field] != result[field]:
+                    data["quality_conflict"] = True
             # Measured scope comes from the result and its receipt.
             for field in ("target_profile", "target", "model", "model_name", "model_id"):
                 if field not in result:

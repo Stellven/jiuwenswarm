@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import shlex
 import subprocess
 
@@ -63,6 +64,19 @@ def acquired_arm(tmp_path):
             "prompt_hash": quality._sha_text(question), "target_hash": quality._sha_text(target),
             "metrics": ["exact_match"], "exact_match": int(answer == "18"),
         })
+    server = dict(run_id='held-out', upstream='http://127.0.0.1:8080', pid=22, socket='47',
+                  executable_sha256=engine_sha)
+    events = []
+    for row in rows:
+        text = '#### ' + row['filtered_resps'][0]
+        row['resps'] = [[text]]
+        events.append(dict(benchmark='gsm8k_sample', request_id=str(row['doc_id']), ok=True, http_status=200,
+                           endpoint='/v1/completions', managed_server=server, upstream=server['upstream'],
+                           request={'prompt': row['arguments']['gen_args_0']['arg_0']}, text=text))
+    audit = run / "requests.jsonl"
+    audit.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    report = json.loads((run / "report.json").read_bytes())
+    pins["report"] = _dump(run / "report.json", dict(report, managed_server=server, requests_sha256=digest(audit)))
     sample_path = bench / "samples_gsm8k_fixture.jsonl"
     sample_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     pins["samples"] = digest(sample_path)
@@ -81,6 +95,8 @@ def acquired_arm(tmp_path):
     })
     task, _ = quality.gsm8k_accuracy(run, "gsm8k_sample", pins)
     plan = {
+        "protocol": dict(version="ifbench-ppl/2", context=64, batch=64, chunks=2,
+                         candidate=dict(perplexity_sha256=digest(executable))),
         "candidate": {"candidate_id": "arm-fixture", "engine_sha256": engine_sha,
                       "model_sha256": digest(model), "launch_sha256": digest_of(launch["arms"]["engine"])},
         "dataset_sha256": task["dataset_sha256"], "scorer_sha256": task["scorer_sha256"],
@@ -118,7 +134,7 @@ def test_acquisition_verifies_retained_cases_and_actual_perplexity_output(acquir
     monkeypatch.setenv("GGML_CUDA_DISABLE_GRAPHS", "1")
 
     def execute(argv, *, env, stdout, stderr, timeout, check):
-        assert argv[-2:] == ["-ctk", "q8_0"]
+        assert argv[-4:] == ["--chunks", "2", "-ctk", "q8_0"]
         assert env["FACTORY_FIXTURE"] == "1" and stderr == subprocess.STDOUT and check
         assert "LLAMA_ARG_N_GPU_LAYERS" not in env and "GGML_CUDA_DISABLE_GRAPHS" not in env
         stdout.write("perplexity: calculating perplexity over 2 chunks, n_ctx=64, batch_size=64, n_seq=1\n")
@@ -192,3 +208,82 @@ benchmarks = []
     monkeypatch.setattr(bench.Server, "start", lambda *a: pytest.fail("must query budget before server start"))
     with pytest.raises(RuntimeError, match="reached the budget probe"):
         bench.run(str(cfg), "compact", str(tmp_path))
+
+
+@pytest.mark.parametrize("change", ["other_endpoint", "different_pid", "missing", "duplicate", "answer",
+                                     "tool", "context", "old_plan", "settings"])
+def test_archive_must_match_managed_server_and_approved_protocol(acquired_arm, change, monkeypatch):
+    plan, args, _ = acquired_arm
+    run = args['run']
+    audit = run / 'requests.jsonl'
+    events = [json.loads(line) for line in audit.read_bytes().splitlines()]
+    if change == 'other_endpoint':
+        events[0]['upstream'] = 'http://127.0.0.1:1234'
+    if change == 'different_pid':
+        events[0]['managed_server']['pid'] += 1
+    if change == 'missing':
+        events.pop()
+    if change == 'duplicate':
+        events.append(events[0])
+    if change == 'answer':
+        events[0]['text'] = '#### 12345'
+    if change == 'tool':
+        args['executable'].write_bytes(b'other')
+        args['executable_sha256'] = digest(args['executable'])
+    if change == 'context':
+        args['context'] = 4  # 62 chunks at context 4 could produce the same token count.
+    if change == 'old_plan':
+        del plan['protocol']
+    if change == 'settings':
+        plan['protocol']['batch'] = 32
+    audit.write_text(''.join(json.dumps(event) + '\n' for event in events))
+    report = json.loads((run / 'report.json').read_bytes())
+    args['pins']['report'] = _dump(run / 'report.json', dict(report, requests_sha256=digest(audit)))
+    monkeypatch.setattr(quality.subprocess, 'run', lambda *a, **kw: pytest.fail('unexpected scoring'))
+    with pytest.raises(ValueError):
+        quality.acquire_quality_evidence(plan, 'candidate', **args)
+
+
+def test_audit_records_the_actual_managed_listener_and_completion(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import os
+    import sys
+    import threading
+    from urllib.request import Request, urlopen
+
+    from benchmarks.ifbench import proxy, quality_audit
+
+    if sys.platform != 'linux':
+        pytest.skip('Native Bluezone listener check')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"text":"#### 18"}]}')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        port = server.server_port
+        upstream = f'http://127.0.0.1:{port}'
+        manifest = dict(run_id='real-listener', engine=dict(command=[sys.executable, '--port', str(port)]))
+        binding = quality_audit.managed_server(manifest, os.getpid(), upstream)
+        assert binding['executable_sha256'] == digest(Path(sys.executable))
+        assert quality_audit.managed_server(manifest, os.getpid(), upstream + '0') is None
+        assert quality_audit.managed_server(manifest, os.getppid(), upstream) is None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        path = tmp_path / 'requests.jsonl'
+        relay, url = proxy.start(upstream, {}, capture_path=path, managed_server=binding)
+        try:
+            relay.benchmark = 'gsm8k'
+            request = Request(url + '/v1/completions', data=b'{"prompt":"Question"}',
+                              headers={'Content-Type': 'application/json'})
+            with urlopen(request, timeout=5) as result:
+                assert json.loads(result.read())['choices'][0]['text'] == '#### 18'
+            row = json.loads(path.read_bytes())
+            assert row['managed_server'] == binding and row['upstream'] == upstream
+            assert row['text'] == '#### 18' and row['benchmark'] == 'gsm8k'
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            server.shutdown()

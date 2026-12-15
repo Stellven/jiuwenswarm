@@ -15,7 +15,7 @@ QUALITY_RECEIPT_SCHEMA = 'factory.lab-quality-receipt/1'
 IDENTITY_FIELDS = frozenset({'candidate_id', 'engine_sha256', 'model_sha256', 'launch_sha256'})
 _EVIDENCE_DIGESTS = ('dataset_sha256', 'scorer_sha256', 'corpus_sha256')
 _PLAN_REQUIRED = {'candidate', 'reference', 'case_ids', 'corpus_token_count', *_EVIDENCE_DIGESTS}
-_PLAN_OPTIONAL = {'accuracy_margin_pp', 'perplexity_max_ratio'}
+_PLAN_OPTIONAL = {'accuracy_margin_pp', 'perplexity_max_ratio', 'protocol'}
 _QUALITY_TRAIT = re.compile(r'(?:D:)?D(?:1|5|8)(?:[.:_-].*)?')
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _ACCURACY_CONFIDENCE = 0.95
@@ -56,6 +56,56 @@ def _identity(value):
             and all(_sha256(value[key]) for key in IDENTITY_FIELDS - {'candidate_id'}))
 
 
+NATIVE_PROTOCOL = 'gsm8k-ppl/2'
+ARCHIVE_PROTOCOL = 'ifbench-ppl/2'
+
+
+def _validate_protocol(protocol, tokens):
+    if not isinstance(protocol, dict) or protocol.get('version') not in (NATIVE_PROTOCOL, ARCHIVE_PROTOCOL):
+        raise ValueError('Unknown held-out scoring protocol')
+    context, chunks = protocol.get('context'), protocol.get('chunks')
+    if (type(context) is not int or context < 4 or context % 2 or type(chunks) is not int or chunks < 2
+            or protocol.get('batch') != context or tokens != chunks * (context // 2 - 1)):
+        raise ValueError('Invalid pinned perplexity context, batch, chunks or token count')
+    for role in ('candidate', 'reference'):
+        pin = protocol.get(role)
+        if not isinstance(pin, dict) or not _sha256(pin.get('perplexity_sha256')):
+            raise ValueError(f'{role}: missing pinned perplexity executable')
+        if protocol['version'] == NATIVE_PROTOCOL:
+            libs = pin.get('libraries')
+            if (not _text(protocol.get('gpu_uuid')) or not isinstance(libs, dict)
+                    or any(not _text(name) or name == '@executable' or not _sha256(sha)
+                           for name, sha in libs.items())):
+                raise ValueError(f'{role}: missing admitted native runtime')
+
+
+def verify_runtime(plan, role, evidence):
+    """Use the same checks when sealing, reporting and replaying retained evidence."""
+    from .bluezone_runtime import verify_trace
+
+    spec = plan['protocol']
+    if evidence.get('protocol_sha256') != digest_of(spec):
+        raise ValueError('Scoring protocol mismatch')
+    pin = spec[role]
+    if spec['version'] == ARCHIVE_PROTOCOL:
+        if not _sha256(evidence.get('requests_sha256')):
+            raise ValueError('Missing managed request audit')
+        return
+    if evidence.get('gpu_uuid') != spec['gpu_uuid']:
+        raise ValueError('Wrong quality GPU')
+    libs = pin['libraries']
+    for kind, sha in [('server', plan[role]['engine_sha256']), ('perplexity', pin['perplexity_sha256'])]:
+        trace = evidence.get('runtime', {}).get(kind)
+        verify_trace(trace, libs, sha)
+        # Shared builds must show their inference code in both processes. Ignore SONAME aliases.
+        app = {value for key, value in libs.items() if not key.startswith('cuda/')}
+        mapped = {value for key, value in trace.items() if key != '@executable' and not key.startswith('cuda/')}
+        required = {value for key, value in libs.items()
+                    if key.split('/')[-1].split('.so')[0] in ('libllama', 'libggml', 'libggml-cuda')}
+        if (app and not mapped) or not required <= mapped:
+            raise ValueError(f'{kind}: missing runtime mapping evidence')
+
+
 def normalize_quality_plan(plan):
     """Validate and copy the plan, explicitly pinning its default limits."""
     if not isinstance(plan, dict) or not _PLAN_REQUIRED <= set(plan) <= _PLAN_REQUIRED | _PLAN_OPTIONAL:
@@ -72,6 +122,8 @@ def normalize_quality_plan(plan):
     tokens = plan['corpus_token_count']
     if type(tokens) is not int or tokens <= 0:
         raise ValueError('Quality plan requires a positive corpus token count')
+    if 'protocol' in plan:
+        _validate_protocol(plan['protocol'], tokens)
     margin = plan.get('accuracy_margin_pp', 1.0)
     if not _finite(margin) or not 0 <= margin <= 1:
         raise ValueError('Accuracy margin must be between zero and one percentage point')
@@ -102,6 +154,11 @@ def _arm_findings(plan, evidence, arm):
     if evidence.get('scorer_sha256') != plan['scorer_sha256']:
         return None, None, [f'{arm}_scorer_mismatch']
 
+    if 'protocol' in plan:
+        try:
+            verify_runtime(plan, arm, evidence)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None, None, [f'{arm}_runtime_mismatch']
     cases = evidence.get('cases')
     pairs = None
     perplexity = None

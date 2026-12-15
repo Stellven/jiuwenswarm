@@ -1648,7 +1648,8 @@ def _resolve_launch_spec(
                 token.partition("=")[0] in ("-ngl", "--gpu-layers", "--n-gpu-layers") for token in cleaned_argv
             ):
                 cleaned_argv.extend(["-ngl", "all"])
-        cleaned_argv.extend(["-lv", "3"])
+        # Recent llama-server builds only emit the layer offload count at trace level.
+        cleaned_argv.extend(["-lv", "4" if screening_context is not None else "3"])
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
         "pack_dir_mounted": str(pack_dir) if pack_dir is not None else None,
@@ -1912,11 +1913,19 @@ def _evaluate_compiled_tests(package: dict, release_doc: dict | None, request_id
                         else:
                             binary = _native_candidate(release_doc, Path(directory), cuda=cuda,
                                                        pinned_gpu=screening_stage is not None)
+                        if screening_stage == "stage2b" and policy != "bit_exact":
+                            from jiuwenswarm.factory.bluezone_runtime import engine_libraries
+                            from jiuwenswarm.factory.release import digest_of as runtime_digest
+                            libraries_sha = runtime_digest(engine_libraries(binary[0]))
                         live, execution = run_native_x86_engine(
                             release_doc, request_id, model_path, [], 0, 99 if cuda else 0, log_path,
                             binaries={None: binary}, pinned_requests=prepared, arm_name=arm, cuda=cuda, gpu=gpu,
                             **screening,
                         )
+                        if screening_stage == "stage2b" and policy != "bit_exact":
+                            if libraries_sha != runtime_digest(engine_libraries(binary[0])):
+                                raise ValueError("Stage 2B runtime libraries changed during screening")
+                            execution["libraries_sha256"] = libraries_sha
                 else:
                     launch = {"arm_name": arm} if launch_arms else {}
                     live, execution = run_docker_oci_engine(

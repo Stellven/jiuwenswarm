@@ -10,7 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
-from threading import Lock
+from threading import Event, Lock
 
 from . import contract_v2
 from .contract import atomic_json
@@ -309,6 +309,7 @@ def _measure(stage, panel, evidence):
     rates = [list(median(row['decode_tokens_per_second'] for row in prompt) for prompt in series)
              for series in (stock, candidate)]
     return dict(paired_bootstrap_ci=paired_bootstrap_ci(*rates), useful_decode_tok_s=median(rates[1]),
+                libraries_sha256=contexts[arm_ids[1]].get('libraries_sha256'),
                 ttft_ms=median(row['client_ttft_ms'] for prompt in candidate for row in prompt),
                 peak_memory_bytes=observations[arm_ids[1]][1], gpu_uuid=next(iter(gpu_ids)))
 
@@ -380,9 +381,11 @@ def _publish_results(directory, state):
         cid = candidate['candidate_id']
         delivery = dict(combo_id=cid, choices=candidate['choices'], gate_policy=candidate['gate_policy'],
                         stage2b_report_sha256=stage['report_sha256'], compiled_receipt=dict(candidate['build']))
-        row = dict(id=cid, stage1_ok=True, decode_tok_s=stage['useful_decode_tok_s'],
+        row = dict(id=cid, decode_tok_s=stage['useful_decode_tok_s'],
                    vram_peak_mib=stage['peak_memory_bytes'] / 2**20, gpu=stage['gpu_uuid'],
                    target_profile='bluezone-sm89')
+        if 'stage1' in candidate['stages']:
+            row['stage1_ok'] = candidate['stages']['stage1']['status'] == 'passed'
         if candidate['gate_policy'] != BIT_EXACT:
             delivery['quality_gate'] = candidate['quality_gate']
             if 'quality_receipt' in candidate:
@@ -408,11 +411,19 @@ class LabScreenings:
         self._owners = {}
         self._quality_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lab-quality')
         self._quality_jobs = {}
+        self._stopping = Event()
+        self._dispatch_lock = Lock()
         for path in self.directory.glob('screening-*.json'):
             state = self.get(path.stem)
             for candidate in state['candidates'].values():
                 for stage in candidate['stages'].values():
                     self._owners[stage['request_id']] = state['screening_id']
+
+    def close(self):
+        """Stop dispatch and leave unfinished work in the persisted screening for recovery."""
+        with self._dispatch_lock:
+            self._stopping.set()
+        self._quality_workers.shutdown(wait=True, cancel_futures=True)
 
     def get(self, screening_id):
         if not SCREENING_ID.fullmatch(screening_id):
@@ -488,19 +499,24 @@ class LabScreenings:
             candidate.update(quality_gate='inconclusive', quality_reason='no_pinned_quality_profile')
             return False
         key = stage['request_id']
-        if key not in self._quality_jobs:
-            self._quality_jobs[key] = self._quality_workers.submit(
-                run_screening, self.manager, state['screening_id'], deepcopy(candidate))
-            candidate['quality_gate'] = 'running'
-            return True
+        with self._dispatch_lock:
+            if self._stopping.is_set():
+                return True
+            if key not in self._quality_jobs:
+                self._quality_jobs[key] = self._quality_workers.submit(
+                    run_screening, self.manager, state['screening_id'], deepcopy(candidate), stop=self._stopping)
+                candidate['quality_gate'] = 'running'
+                return True
         job = self._quality_jobs[key]
-        if not job.done():
+        if self._stopping.is_set() or not job.done():
             return True
         del self._quality_jobs[key]
         try:
             candidate.update(job.result())
             candidate.pop('quality_reason', None)
         except Exception as exc:
+            if self._stopping.is_set():
+                return True
             # Prevent a failed external scorer from stopping the Manager's other screenings.
             if isinstance(exc, RuntimeError) and 'Bluezone GPU is already reserved' in str(exc):
                 candidate.update(quality_gate='waiting', quality_reason='gpu_reserved')
@@ -538,24 +554,31 @@ class LabScreenings:
                                             and 0 <= seconds < 1800)
             self._save(state)
         if state['finalists'] is not None:
-            for key, candidate in candidates.items():
-                if key in state['finalists']:
-                    self._advance(state, candidate, 'stage2b')
-                else:
-                    candidate['stages']['stage2b']['status'] = 'skipped'
-            if all(row['stages']['stage2b']['status'] in TERMINAL for row in candidates.values()):
-                pending = [self._quality(state, row) for row in candidates.values()]
-                if not any(pending):
-                    failed = any(entry['status'] == 'failed' for row in candidates.values()
-                                 for entry in row['stages'].values())
-                    failed |= any(row.get('quality_reason') == 'quality_run_failed' for row in candidates.values())
-                    state['state'] = 'completed_with_errors' if failed else 'completed'
-                    if any(row['gate_policy'] != BIT_EXACT for row in candidates.values()):
-                        _publish_results(self.directory / state['screening_id'], state)
+            self._advance_finalists(state)
         self._save(state)
+
+    def _advance_finalists(self, state):
+        """Collect Stage 2B and start or recover the quality runs for eligible finalists."""
+        candidates = state['candidates']
+        for key, candidate in candidates.items():
+            if key in state['finalists']:
+                self._advance(state, candidate, 'stage2b')
+            else:
+                candidate['stages']['stage2b']['status'] = 'skipped'
+        if all(row['stages']['stage2b']['status'] in TERMINAL for row in candidates.values()):
+            pending = [self._quality(state, row) for row in candidates.values()]
+            if not any(pending):
+                failed = any(entry['status'] == 'failed' for row in candidates.values()
+                             for entry in row['stages'].values())
+                failed |= any(row.get('quality_reason') == 'quality_run_failed' for row in candidates.values())
+                state['state'] = 'completed_with_errors' if failed else 'completed'
+                if any(row['gate_policy'] != BIT_EXACT for row in candidates.values()):
+                    _publish_results(self.directory / state['screening_id'], state)
 
     def tick(self):
         for path in sorted(self.directory.glob('screening-*.json')):
+            if self._stopping.is_set():
+                return
             self._step(self.get(path.stem))
 
 

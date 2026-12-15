@@ -32,6 +32,8 @@ def quality_campaign():
                                launch_sha256=release.digest_of(launches['reference'])),
                 candidate=dict(candidate_id='granite-q2', engine_sha256='3' * 64, model_sha256='4' * 64,
                                launch_sha256=release.digest_of(launches['candidate'])))
+    plan['protocol'] = dict(version='ifbench-ppl/2', context=514, batch=514, chunks=4,
+                            reference=dict(perplexity_sha256='1' * 64), candidate=dict(perplexity_sha256='2' * 64))
     return normalize_quality_plan(plan), launches
 
 
@@ -86,7 +88,8 @@ def retained_arm(store, plan, launches, role, *, tamper=None, perplexity=None):
     assert contract_v2.schema_errors(package, 'lab-package-1.schema.json') == []
 
     ppl = perplexity if perplexity is not None else 10.2 if role == 'candidate' else 10.0
-    evidence = dict(identity=dict(identity), **{key: plan[key] for key in ('dataset_sha256', 'scorer_sha256', 'corpus_sha256')},
+    evidence = dict(protocol_sha256=release.digest_of(plan['protocol']), requests_sha256='c' * 64,
+                    identity=dict(identity), **{key: plan[key] for key in ('dataset_sha256', 'scorer_sha256', 'corpus_sha256')},
                     cases=[dict(id=case, correct=i % 2 == 0) for i, case in enumerate(plan['case_ids'])],
                     perplexity=dict(value=ppl, token_count=plan['corpus_token_count']))
     if tamper == 'raw_identity':
@@ -272,15 +275,98 @@ def test_direct_ccs_only_accept_a_host_verified_bound_parent(tmp_path, monkeypat
                 target_profile='bluezone-sm89', identity=plan['candidate'])
     pin.write_text(json.dumps(host))
     monkeypatch.setenv('FACTORY_QUALITY_PARENT', str(pin))
-    slots = [dict(name='D_pack', dimension='D', options=[dict(name='stock'), dict(name='q2', cdr_traits=['D1'])])]
+    slots = [dict(name='D_pack', dimension='D', options=[dict(name='stock'), dict(name='q2', cdr_traits=['D1'],
+                  env_flags=launches['candidate']['env'], launch_flags={'--ctx-size': '4096'})])]
     opts = dict(slots=slots, parent_winner=CHOICES, target_profile='bluezone-sm89', max_combos=2)
     selected = select_wave(opts)['selected']
     assert dict(choices=CHOICES) in selected
     dispatch = dict(opts, campaign_id='test', output_dir=str(tmp_path / 'wave'), selected_choices=selected)
+    with pytest.raises(ValueError, match='control execution evidence'):
+        prepare_dispatch(dispatch)
+    dispatch.update(model_packs={'stock': {'sha256': plan['candidate']['model_sha256']}},
+                    compiled_receipts={'stock': {'executable_sha256': plan['candidate']['engine_sha256']}})
+    from copy import deepcopy
+    for change in ('binary', 'model', 'context', 'env', 'mounts', 'missing', 'bytes', 'argv', 'alias'):
+        changed = deepcopy(dispatch)
+        opt = changed['slots'][0]['options'][1]
+        build = changed['compiled_receipts']['stock']
+        if change == 'binary':
+            build['executable_sha256'] = '9' * 64
+        elif change == 'bytes':
+            wrong = tmp_path / 'wrong-model.gguf'
+            wrong.write_bytes(b'not the pinned model')
+            changed['model_packs']['stock']['path'] = str(wrong)
+        elif change == 'argv':
+            build['launch'] = dict(launches['candidate'], argv=['--ctx-size', '4096', '--jinja'])
+        elif change == 'alias':
+            build['executable'] = dict(sha256='0' * 64)
+        elif change == 'model':
+            changed['model_packs']['stock']['sha256'] = '8' * 64
+        elif change == 'context':
+            opt['launch_flags']['--ctx-size'] = '8192'
+        elif change == 'env':
+            opt['env_flags'].clear()
+        elif change == 'mounts':
+            build['mounts'] = []
+        else:
+            del changed['model_packs']
+        with pytest.raises(ValueError):
+            prepare_dispatch(changed)
+        assert not (tmp_path / 'wave/wave-handoff.json').exists()
     prepare_dispatch(dispatch)
     assert (tmp_path / 'wave/wave-handoff.json').is_file()
+    slots[0]['options'][1].pop('cdr_traits')
+    assert select_wave(opts)['selected'] == selected
     host['identity']['launch_sha256'] = '0' * 64
     pin.write_text(json.dumps(host))
     for entry, args in [(select_wave, opts), (prepare_dispatch, dispatch)]:
         with pytest.raises(ValueError, match='passing retained'):
             entry(args)
+
+
+def test_missing_traits_cannot_hide_retained_requirement(tmp_path):
+    from jiuwenswarm.factory.variant_matrix import plan_dimensional_wave
+
+    plan, launches = quality_campaign()
+    slots = [SlotSpec('D_pack', (), (SlotOption('stock'), SlotOption('q2')))]
+    task, rid = ARMS['candidate']
+    with Store(tmp_path) as store:
+        retained_arm(store, plan, launches, 'candidate')
+        tactic = dict(outcome='winner', target_profile='bluezone-sm89', matrix_options=CHOICES,
+                      model_id='granite', measured_decode_tok_s=42)
+        record_tactic(store, task, dict(tactic, tactic_id='legacy'))
+        record_tactic(store, task, dict(tactic, tactic_id='measured', candidate_request_id=rid))
+        assert resolve_previous_best(store, slots=slots, target_profile='bluezone-sm89', model_id='granite') is None
+        with pytest.raises(ValueError, match='passing retained'):
+            plan_dimensional_wave(slots, parent_winner=CHOICES, target_profile='bluezone-sm89',
+                                  quality_authority=(store, plan['candidate']))
+
+
+
+def test_gate_is_scoped_and_cannot_be_dropped_by_an_unlinked_legacy_winner(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.variant_matrix import plan_dimensional_wave
+
+    plan, launches = quality_campaign()
+    slots = [SlotSpec('D_pack', (), (SlotOption('stock'), SlotOption('q2', cdr_traits=('D:D2.layout',))))]
+    target = 'bluezone-sm89'
+    task, _ = ARMS['candidate']
+    with Store(tmp_path) as store:
+        retained_arm(store, plan, launches, 'candidate')
+        legacy = dict(outcome='winner', matrix_options=CHOICES, target_profile=target, measured_decode_tok_s=80)
+        record_tactic(store, task, dict(legacy, tactic_id='old', model_id='granite'))
+        store.create_task(dict(task_id='other', objective='Different model'))
+        record_tactic(store, 'other', dict(legacy, tactic_id='other', model_id='other'))
+        assert resolve_previous_best(store, slots=slots, target_profile=target, model_id='granite') is None
+        assert resolve_previous_best(store, slots=slots, target_profile=target, model_id='other') == CHOICES
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path))
+    monkeypatch.delenv('FACTORY_QUALITY_PARENT', raising=False)
+    with pytest.raises(ValueError, match='passing retained'):
+        plan_dimensional_wave(slots, parent_winner=CHOICES, target_profile=target)
+
+
+def test_old_plans_remain_readable_without_issuing_a_new_certification(tmp_path):
+    plan, launches = quality_campaign()
+    plan.pop('protocol')
+    assert normalize_quality_plan(plan) == plan
+    with Store(tmp_path) as store, pytest.raises(ValueError, match='analysis only'):
+        evaluate_retained_quality(store, plan, **ARMS)

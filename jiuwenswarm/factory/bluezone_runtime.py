@@ -28,8 +28,20 @@ def library_manifest(binary):
     return manifest
 
 
-def verify_libraries(binary, expected):
-    if library_manifest(binary) != expected:
+def engine_libraries(binary):
+    """Native compiled deliveries can keep app libraries alongside the executable or in lib/."""
+    result = library_manifest(binary)
+    subdir = binary.parent / 'lib'
+    if subdir.is_dir():
+        if subdir.is_symlink():
+            raise ValueError('Native runtime library directory must belong to its build')
+        result.update({'lib/' + name: sha for name, sha in library_manifest(subdir / binary.name).items()})
+    return result
+
+
+def verify_libraries(binary, expected, *, include_lib=False):
+    observed = engine_libraries(binary) if include_lib else library_manifest(binary)
+    if observed != expected:
         raise ValueError('Bluezone runtime libraries differ from the admitted manifest')
 
 
@@ -103,6 +115,8 @@ def loaded_libraries(pid, binary, cuda, expected, *, digests=None):
             key = EXECUTABLE
         elif path.parent == app:
             key = path.name
+        elif path.parent == app / 'lib':
+            key = f'lib/{path.name}'
         elif path.is_relative_to(cuda) and ((cuda_search and path.is_relative_to(cuda_search))
                                            or f'cuda/{path.relative_to(cuda)}' in expected):
             key = f'cuda/{path.relative_to(cuda)}'

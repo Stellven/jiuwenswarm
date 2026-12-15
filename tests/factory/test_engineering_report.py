@@ -160,7 +160,12 @@ def test_quality_gated_pareto_requires_the_matching_sealed_receipt(tmp_path):
     digests = dict(dataset_sha256="e" * 64, scorer_sha256="f" * 64, corpus_sha256="1" * 64)
     plan = dict(candidate=candidate, reference=reference, case_ids=[row['id'] for row in cases],
                 corpus_token_count=100, perplexity_max_ratio=1.05, **digests)
-    arm = dict(cases=cases, perplexity=dict(value=4, token_count=100), **digests)
+    from jiuwenswarm.factory.release import digest_of
+
+    tool = dict(perplexity_sha256='4' * 64)
+    plan['protocol'] = dict(version='ifbench-ppl/2', reference=tool, candidate=tool, context=102, batch=102, chunks=2)
+    arm = dict(cases=cases, perplexity=dict(value=4, token_count=100), **digests,
+               protocol_sha256=digest_of(plan['protocol']), requests_sha256='8' * 64)
     receipt = build_quality_receipt(plan, reference=dict(arm, identity=reference), candidate=dict(arm, identity=candidate))
     quality = dict(cdr_traits=["D:D1.quant"], stage1_ok=True, vram_peak_mib=100)
     write_json(run, "wave-leaderboard.json", {"results": [
@@ -313,3 +318,17 @@ def test_standalone_plan_cannot_promote_a_gated_candidate_to_baseline(tmp_path):
     row = next(r for r in _read_wave(run, set()).candidates if r.id == "q2")
     assert row.quality[0] == "Pending" and not row.eligible
     assert "| q2 |" not in render(tmp_path, run)[1].split("## Pareto frontier", 1)[1]
+
+
+def test_measured_gate_survives_older_bit_exact_handoff(tmp_path):
+    from jiuwenswarm.factory.engineering_report import _read_wave
+
+    run = tmp_path / "strict"
+    shape = {"C": 1, "D": 2, "R": 1}
+    slots = (SlotSpec("D_pack", (), (SlotOption("stock"), SlotOption("q2"))),)
+    export_sealed_wave_bundle(run, campaign_id="quality", target_profile="bluezone-sm89", dimension_shape=shape,
+                              parent_winner=None, combos=plan_dimensional_wave(slots, dimension_shape=shape), model_packs={})
+    write_json(run, "test-leaderboard.json", {"results": [
+        dict(id="q2", stage1_ok=True, decode_tok_s=500, vram_peak_mib=100, gate_policy="quality_non_inferiority")]})
+    row = next(r for r in _read_wave(run, set()).candidates if r.id == "q2")
+    assert row.quality[0] == "Pending" and not row.eligible

@@ -19,7 +19,11 @@ python3 -m benchmarks.ifbench quality-pins \
   --run reference-run --benchmark gsm8k_sample --pins reference-files.json
 ```
 
-For each arm in `sources.json`, provide the managed run directory (`run`), benchmark name, the sealed release envelope (`release_path`), `arm_id`, model path (`model`), and the `executable` and SHA-256 of that build's `llama-perplexity`. Each arm's `pins` map names the SHA-256 of its `manifest`, `report`, `server_log`, `results`, `samples` and `release` files. Include the common held-out `corpus` path and `context` at the top level. The adapter reconciles case-level scores, matches the release and effective runtime settings, and retains both perplexity logs.
+For manual certification the approved plan includes a `protocol` object. Use version `ifbench-ppl/2` and pin `context`, `batch` (equal to context), `chunks` and each arm's `perplexity_sha256` under `reference` and `candidate`. For example, a context and batch of 512 with 16 chunks score 4,080 positions.
+
+The managed server must own its local IPv4 loopback listener. The report pins `requests.jsonl`. Each strict GSM8K sample must match one successful request to that server during the corresponding benchmark, including prompt, raw completion and extracted answer. Keep the manifest, report, server log, request log, results and samples together. Archives without that evidence remain available for analysis. Certification requires a new run.
+
+For each arm in `sources.json`, provide the managed run directory (`run`), benchmark name, the sealed release envelope (`release_path`), `arm_id`, model path (`model`), and the `executable` and SHA-256 of that build's `llama-perplexity`. Each arm's `pins` map names the SHA-256 of its `manifest`, `report`, `server_log`, `results`, `samples` and `release` files. If you supply a separate `requests` digest, it must match the report. Include the common held-out `corpus` path and `context` at the top level. The adapter reconciles case-level scores, matches the release and effective runtime settings, and retains both perplexity logs.
 
 ```sh
 python3 -m benchmarks.ifbench quality-evidence \
@@ -48,7 +52,7 @@ On a Bluezone Manager with a local native worker, set `held_out_quality` in its 
 {"held_out_quality": {"granite-kv8": "/srv/lab/profiles/granite-kv8.json"}}
 ```
 
-The Manager reads this file at registration. It verifies the sealed Stage 2B executable, model member, complete launch (including any logical pack mount) and option choices. The Factory host must provision the shared GPU lock directory in `FACTORY_GPU_LOCK_DIR` and make the same native runtime libraries available for both tools. A profile must use the GPU UUID of the performance measurement. Only deploy operator-reviewed binaries and runtime libraries. The HTTP screening request cannot supply executables or paths.
+The Manager reads this file at registration. It verifies the sealed Stage 2B executable, model member, complete launch (including any logical pack mount) and option choices. The Factory host must provision the shared GPU lock directory in `FACTORY_GPU_LOCK_DIR` and keep the server and perplexity executable for each arm together with that build's runtime libraries. A profile must use the GPU UUID of the performance measurement. Only deploy operator-reviewed binaries and runtime libraries. The HTTP screening request cannot supply executables or paths.
 
 Each profile is a JSON object with the following fields.
 
@@ -58,10 +62,16 @@ Each profile is a JSON object with the following fields.
 | `choices`, `gpu_uuid` | Exact screening option map and NVIDIA GPU UUID. |
 | `dataset`, `indices`, `max_tokens` | Canonical OpenAI GSM8K test JSONL file, ordered distinct zero-based indices and greedy answer length. The adapter checks the complete split SHA and uses the repository's exact-match scorer. |
 | `corpus`, `corpus_sha256`, `context`, `chunks` | Separate held-out text file, SHA-256, even context and fixed chunk count. Each chunk contributes half its context minus one scored position. Keep quality questions and corpus separate from all screening prompts. |
-| `perplexity`, `perplexity_sha256` | Absolute path and digest of the matching native `llama-perplexity` binary. Use one build family for both launches. |
+| `cuda_root` | Absolute path to the approved toolkit. Its `lib64` entries must resolve inside the toolkit. |
+| `candidate.perplexity`, `reference.perplexity` | Each arm needs its own absolute executable path, `perplexity_sha256` and `libraries`. A shared file is acceptable if its digest and actual mappings match both plans. |
+| `model_id` | Optional campaign model ID for scoped historical lookup. |
 | `accuracy_margin_pp`, `perplexity_max_ratio` | Maximum paired accuracy loss in percentage points (default and ceiling 1) and independently approved candidate/reference perplexity ratio. There is no default ratio. |
 
+For each arm, build the approved library map from its trusted release directory and toolkit. Use `bluezone_runtime.engine_libraries(Path(arm["server"])) | bluezone_runtime.cuda_library_manifest(Path(profile["cuda_root"]))`. Freeze this map as `arm["libraries"]` before registration. The `gsm8k-ppl/2` protocol binds these maps, the two tool digests, GPU, context, batch and chunk count. The candidate's application libraries must match the sealed Stage 2B runtime. Both native processes must provide verified executable and library mappings on the selected GPU.
+
 The performance campaign runs normally. After the Stage 2B result passes, a background worker obtains the shared GPU lease and issues distinct reference and candidate Lab requests. Other screenings continue. Stable request IDs permit recollection after restart. The worker checks GPU placement, retains raw completions and logs, and embeds the verdict and deltas in the candidate report's `sections.held_out_quality`. Both reports must pass their own required checks. The Manager recomputes the receipt and verifies its attachments.
+
+On shutdown the Manager stops quality dispatch and cancels waiting jobs. A running child retains the GPU lease through process exit. Interrupted attempts keep partial files under `quality-runs/<task>/failed-<request>/` in the private Store. A retry uses a new request ID for a failed arm and reuses any previously published arm. Keep the Store and mailbox together when restarting.
 
 A missing profile produces `inconclusive`. A changed plan, invalid evidence or worker error blocks promotion. Check `quality_reason` in the screening response. The Manager writes the engineering view under `<factory_home>/lab-screenings/<screening_id>/`. The leaderboard shows the measured performance even for excluded candidates. Only a verified quality pass is eligible for the frontier.
 
@@ -77,3 +87,5 @@ This command certifies quality only. It does not establish Stage 1, Stage 2 or w
 ## Carry a certified winner
 
 A performance winner's tactic must be recorded under its quality task with the matching candidate request, evidence ID and matrix choices. The Scheduler reads its Factory Store and revalidates the exact intended parent. For native selector and dispatch tools, the host can set `FACTORY_QUALITY_PARENT` to a read-only JSON file containing the Store path (`store`), `target_profile`, `task_id`, `evidence_id` and `identity`. Use the operator's intended executable, model, launch and candidate ID for the identity. The tools open that Store read-only and recheck both reports before allowing carryover. No inline leaderboard claim or tool input grants approval. The standalone Cockpit source-wave runner does not promote tagged sources from performance data alone.
+
+Direct dispatch checks the assembled control before writing a bundle. Supply the executable digest as `compiled_receipts.stock.executable_sha256`, the GGUF digest in the selected model pack and all effective launch flags and environment variables in the selected options. Include the ordered `launch` object from the release when argument order matters or the launch has mounts. Native controls also need the Stage 2B `libraries_sha256`. Any supplied local files must match their digests. A restrictive slot or retained measurement also applies to older records with the same model, target and active choices.

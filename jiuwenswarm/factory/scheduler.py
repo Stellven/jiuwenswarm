@@ -116,7 +116,9 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         bindings = catalog_bindings(ccs_root())
     if screening_context is not None and resolved_target is not None:
         screening_context = {**screening_context, 'target_profile': resolved_target}
-    quality_lookup = dict(target_profile=resolved_target, slots=slots, expected_quality_identity=quality_parent_identity)
+    model_id = constraints.get('model_id') if isinstance(constraints, Mapping) else None
+    quality_lookup = dict(target_profile=resolved_target, model_id=model_id, slots=slots,
+                          expected_quality_identity=quality_parent_identity)
     resolved = None
     if parent_winner in ('latest', 'previous_best', 'auto'):
         resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, **quality_lookup)
@@ -196,7 +198,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             telemetry_out=telem, kernel_profile=kernel_profile, profile_bindings=bindings, release_store=tactics_store,
             model_fully_resident=model_fully_resident, screened_out=screened_out,
             screening_context=screening_context, target_profile=resolved_target,
-            quality_authority=(tactics_store, quality_parent_identity),
+            quality_authority=(tactics_store, quality_parent_identity, model_id),
         )
         if ir_recorder is not None:
             ir_recorder.record_step(

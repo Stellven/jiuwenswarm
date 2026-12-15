@@ -80,7 +80,7 @@ def _normalize_answer(answer):
     return answer.lower()
 
 
-def gsm8k_accuracy(run_directory, benchmark, pins):
+def gsm8k_accuracy(run_directory, benchmark, pins, *, certify=False):
     """Verify retained lm-eval rows and reconstruct the exact ordered case and scorer identity."""
     run = Path(run_directory).resolve(strict=True)
     if not isinstance(benchmark, str) or not _BENCHMARK.fullmatch(benchmark):
@@ -98,6 +98,7 @@ def gsm8k_accuracy(run_directory, benchmark, pins):
     sample_data = _hashed_bytes(_unique_file(directory, "samples_gsm8k_*.jsonl"), pins["samples"])
     scorer = _scorer_metadata(result)
     cases, dataset, task_hashes, seen = [], [], [], set()
+    strict_rows = []
     for raw in sample_data.splitlines():
         row = json.loads(raw)
         parts = _scored_row(row)
@@ -111,6 +112,7 @@ def gsm8k_accuracy(run_directory, benchmark, pins):
         if (case_id in seen or "exact_match" not in row["metrics"]
                 or type(score) not in (int, float) or score != int(correct)):
             raise ValueError(f"Ambiguous or inconsistent strict-match score for {case_id}")
+        strict_rows.append(row)
         seen.add(case_id)
         dataset.append({"id": case_id, "doc_sha256": parts[0], "prompt_sha256": parts[1], "target_sha256": parts[2]})
         cases.append({"id": case_id, "correct": correct})
@@ -122,7 +124,17 @@ def gsm8k_accuracy(run_directory, benchmark, pins):
             or not math.isclose(headline, sum(row["correct"] for row in cases) / count, abs_tol=1e-10)
             or (observed[0].get("scores") or {}).get("gsm8k exact_match,strict-match") != round(headline, 4)):
         raise ValueError("GSM8K retained samples do not reconcile with the successful tool report")
-    return {"dataset_sha256": _canonical_sha(dataset), "scorer_sha256": _canonical_sha(scorer), "cases": cases}, manifest
+    evidence = {"dataset_sha256": _canonical_sha(dataset), "scorer_sha256": _canonical_sha(scorer), "cases": cases}
+    if certify:
+        from .quality_audit import verify_requests
+        audit = report.get('requests_sha256')
+        if not audit or pins.get('requests', audit) != audit:
+            raise ValueError('Missing or inconsistent request audit pin')
+        verify_requests(_hashed_bytes(run / 'requests.jsonl', audit), manifest, report.get('managed_server'),
+                        benchmark, strict_rows, next(item['filter'] for item in scorer['task']['filter_list']
+                                                     if item['name'] == _STRICT))
+        evidence['requests_sha256'] = audit
+    return evidence, manifest
 
 
 def _managed_launch(manifest, run, expected_release, expected_server_log):
@@ -200,7 +212,7 @@ def acquire_quality_evidence(plan, arm, run, benchmark, pins, release_path, arm_
 
     if arm not in ("reference", "candidate") or type(context) is not int or context < 4 or context % 2:
         raise ValueError("Specify the planned arm and a positive even context for llama-perplexity")
-    task, manifest = gsm8k_accuracy(run, benchmark, pins)
+    task, manifest = gsm8k_accuracy(run, benchmark, pins, certify=True)
     envelope = json.loads(_hashed_bytes(Path(release_path), pins["release"]))
     document = envelope["document"]
     release_digest = digest_of(document)
@@ -237,20 +249,29 @@ def acquire_quality_evidence(plan, arm, run, benchmark, pins, release_path, arm_
             or [row["id"] for row in task["cases"]] != plan["case_ids"]):
         raise ValueError("IFBench scored cases or scorer differ from the held-out plan")
 
+    from jiuwenswarm.factory.lab_quality import ARCHIVE_PROTOCOL
+    protocol = plan.get('protocol') or {}
+    chunks = protocol.get('chunks')
+    if (protocol.get('version') != ARCHIVE_PROTOCOL or protocol.get('context') != context
+            or protocol.get('batch') != context or type(chunks) is not int or chunks < 2
+            or protocol.get(arm, {}).get('perplexity_sha256') != executable_sha256):
+        raise ValueError("Perplexity tool or scoring settings differ from the approved plan")
     corpus = Path(corpus).resolve(strict=True)
     executable = Path(executable).resolve(strict=True)
     if digest(corpus) != plan["corpus_sha256"] or not _SHA.fullmatch(executable_sha256) or digest(executable) != executable_sha256:
         raise ValueError("Perplexity corpus or executable differs from its pin")
     env = {key: value for key, value in os.environ.items() if not key.startswith(LLAMACPP_RUNTIME_ENV_PREFIXES)}
     env.update(launch_env)
-    args = [str(executable), "-m", str(model), "-f", str(corpus), "-c", str(context), "-b", str(context), *runtime]
+    args = [str(executable), "-m", str(model), "-f", str(corpus), "-c", str(context), "-b", str(context),
+            "--chunks", str(chunks), *runtime]
     log = Path(perplexity_log)
     with log.open("x", encoding="utf-8") as stream:
         subprocess.run(args, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout, check=True)
     perplexity = _perplexity(log.read_text(encoding="utf-8"), context)
-    if perplexity["token_count"] != plan["corpus_token_count"]:
+    if perplexity["token_count"] != plan["corpus_token_count"] or perplexity["token_count"] != chunks * (context // 2 - 1):
         raise ValueError("Perplexity scored token count differs from the held-out plan")
-    return {"identity": expected, **task, "corpus_sha256": plan["corpus_sha256"], "perplexity": perplexity}
+    return {"identity": expected, "protocol_sha256": digest_of(protocol), **task,
+            "corpus_sha256": plan["corpus_sha256"], "perplexity": perplexity}
 
 
 def acquire_quality_pair(plan, sources, output):

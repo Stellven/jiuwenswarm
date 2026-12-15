@@ -385,8 +385,13 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
             report["status"] = "blocked: --no-server given but engine not healthy"
             return finish(run_dir, report, rec)
         from .proxy import start as start_proxy
+        from .quality_audit import managed_server
+        binding = None
+        if not no_server and not is_profile and release_path:
+            binding = managed_server(manifest, server.pid, cfg['server']['base_url'])
+            report['managed_server'] = binding
         audit_proxy, audit_url = start_proxy(cfg['server']['base_url'], {},
-                                           capture_path=os.path.join(run_dir, 'requests.jsonl'))
+                                           capture_path=os.path.join(run_dir, 'requests.jsonl'), managed_server=binding)
         cfg['server']['base_url'] = audit_url
         log_text = Path(server.log_path).read_text() if os.path.exists(server.log_path) else ""
         plan = startup_plan_from_log(log_text)
@@ -476,7 +481,11 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 summarize_window(rec, sampler, t0, time.time(), "benchmark token_probs", engine_rates=True)
                 continue
             spec = cfg["benchmarks"][name]
-            r = run_one(name, spec, cfg, os.path.join(run_dir, "bench"), lambda: healthy(cfg["server"]["base_url"]))
+            audit_proxy.benchmark = name
+            try:
+                r = run_one(name, spec, cfg, os.path.join(run_dir, "bench"), lambda: healthy(cfg["server"]["base_url"]))
+            finally:
+                audit_proxy.benchmark = None
             report["benchmarks"].append(r)
             if r.get("t_start"):
                 summarize_window(rec, sampler, r["t_start"], r["t_end"], f"benchmark {name}", engine_rates=True)
@@ -591,6 +600,9 @@ PROFILE_RUN_GAP = "measured by the timed runs (smoke / baseline); this run has a
 def finish(run_dir, report, rec):
     from .requests import summary
     report['request_summary'] = summary(os.path.join(run_dir, 'requests.jsonl'))
+    if report.get('managed_server') and Path(run_dir, 'requests.jsonl').is_file():
+        from .bundle import digest
+        report['requests_sha256'] = digest(Path(run_dir, 'requests.jsonl'))
     observed = report['request_summary']
     rec.add('L1.failed_requests', observed['failed'] if observed['requests'] else None,
             source='captured requests.jsonl',

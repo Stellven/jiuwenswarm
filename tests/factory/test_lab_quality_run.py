@@ -33,7 +33,7 @@ def _fixture(tmp_path, monkeypatch, trait='D:D5.kv', *, loss=False):
     binary.write_bytes(b'fixture binary')
     binary.chmod(0o700)
     digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    profile = dict(gpu_uuid=GPU, choices=selection['choices'], perplexity_max_ratio=1.05,
+    profile = dict(gpu_uuid=GPU, cuda_root=str(tmp_path), choices=selection['choices'], perplexity_max_ratio=1.05,
                    corpus=str(tmp_path / 'corpus.txt'))
     Path(profile['corpus']).write_text('Independent corpus')
     for role in ('candidate', 'reference'):
@@ -43,7 +43,8 @@ def _fixture(tmp_path, monkeypatch, trait='D:D5.kv', *, loss=False):
                       mounts=[dict(role='pack', target='/pack', readonly=True)])
         profile[role] = dict(candidate_id='choice0' if role == 'candidate' else 'stock-q8',
                              engine_sha256=digest(binary), server=str(binary), model=str(model),
-                             model_sha256=digest(model), launch=launch)
+                             model_sha256=digest(model), launch=launch, libraries={},
+                             perplexity=str(binary), perplexity_sha256=digest(binary))
     for stage, rid in selection['requests'].items():
         record = manager.deliveries[rid]
         record['assembly_receipt']['executable']['sha256'] = digest(binary)
@@ -63,6 +64,7 @@ def _fixture(tmp_path, monkeypatch, trait='D:D5.kv', *, loss=False):
         else:
             for arm in result['evidence']['execution']['compiled_tests'][stage]['arms'].values():
                 arm['native_gpu']['device_uuid'] = GPU
+                arm['libraries_sha256'] = release.digest_of({})
         manager.reports[rid] = result
     path = tmp_path / 'quality.json'
     path.write_text(json.dumps(profile))
@@ -71,7 +73,10 @@ def _fixture(tmp_path, monkeypatch, trait='D:D5.kv', *, loss=False):
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
     pins = dict(dataset_sha256='1' * 64, scorer_sha256='2' * 64, corpus_sha256='3' * 64)
     cases = [dict(id=f'case-{i}', correct=i % 2 == 0) for i in range(400)]
-    panel = dict(pins, case_ids=[row['id'] for row in cases], corpus_token_count=100)
+    tool = dict(libraries={}, perplexity_sha256=digest(binary))
+    protocol = dict(version='gsm8k-ppl/2', candidate=tool, reference=tool, context=102, chunks=2, batch=102,
+                    gpu_uuid=GPU)
+    panel = dict(pins, protocol=protocol, case_ids=[row['id'] for row in cases], corpus_token_count=100)
     monkeypatch.setattr(quality_native, 'panel', lambda cfg: (panel, []))
     calls = []
 
@@ -83,7 +88,9 @@ def _fixture(tmp_path, monkeypatch, trait='D:D5.kv', *, loss=False):
             (directory / name).write_text(name)
             files[name] = digest(directory / name)
         value = 6 if loss and arm == settings['candidate'] else 5
+        trace = {'@executable': digest(binary)}
         return dict(pins, cases=cases, identity=identity, files=files, gpu_uuid=GPU,
+                    protocol_sha256=release.digest_of(protocol), runtime=dict(server=trace, perplexity=trace),
                     perplexity=dict(value=value, token_count=100))
 
     monkeypatch.setattr(quality_native, 'measure', measure)
@@ -166,3 +173,170 @@ def test_no_promotion_on_missing_or_changed_operator_plan(tmp_path, monkeypatch,
     assert not calls
     row, = _read_wave(screenings.directory / sid, set()).candidates
     assert not row.eligible and row.quality[0] == 'Inconclusive'
+
+
+def test_scorer_timeout_is_a_failed_attempt_with_diagnostics(tmp_path, monkeypatch):
+    manager, plan, calls = _fixture(tmp_path, monkeypatch)
+    screenings, sid = _advance(tmp_path, manager, plan)
+    measure = quality_native.measure
+
+    def timeout(settings, arm, model, identity, directory, deadline):
+        if arm == settings['candidate']:
+            (directory / 'server.log').write_text('timed out')
+            (directory / 'samples.jsonl').write_text('partial')
+            raise TimeoutError()
+        return measure(settings, arm, model, identity, directory, deadline)
+
+    monkeypatch.setattr(quality_native, 'measure', timeout)
+    screenings.tick()
+    job, = screenings._quality_jobs.values()
+    with pytest.raises(TimeoutError):
+        job.result(timeout=20)
+    screenings.tick()
+    candidate, = screenings.get(sid)['candidates'].values()
+    assert candidate['quality_gate'] == 'inconclusive'
+    files = list(manager.factory_home.glob('quality-runs/*/failed-*/server.log'))
+    assert len(files) == 1 and files[0].read_text() == 'timed out'
+    assert files[0].with_name('samples.jsonl').read_text() == 'partial'
+    failed = files[0].parent.name.removeprefix('failed-')
+    mailbox = lab_quality_run.Mailbox(manager.factory_home / 'quality-mailbox')
+    assert mailbox.thread(failed)['state'] == 'failed'
+    monkeypatch.setattr(quality_native, 'measure', measure)
+    result = lab_quality_run.run_screening(manager, sid, candidate)
+    assert result['quality_gate'] == 'pass' and result['candidate_request_id'] != failed
+    assert calls == ['stock-q8', 'choice0']
+    assert lab_quality_run.run_screening(manager, sid, candidate) == result
+    assert calls == ['stock-q8', 'choice0']
+
+
+def test_shutdown_cancels_queued_quality_and_restarts(tmp_path, monkeypatch):
+    import threading
+    manager, plan, calls = _fixture(tmp_path, monkeypatch)
+    screenings, sid = _advance(tmp_path, manager, plan)
+    busy = threading.Event()
+    work = screenings._quality_workers.submit(busy.wait, 3)
+    try:
+        screenings.tick()
+        job, = screenings._quality_jobs.values()
+        screenings.close()
+        assert job.cancelled() and not calls
+    finally:
+        busy.set()
+        work.result()
+    resumed = LabScreenings(manager, screenings.directory)
+    resumed.tick()
+    job, = resumed._quality_jobs.values()
+    job.result(timeout=20)
+    resumed.tick()
+    resumed.close()
+    assert calls == ['stock-q8', 'choice0']
+
+
+@pytest.mark.parametrize('change', ['missing_stage_library', 'other_stage_library', 'missing_trace',
+                                    'wrong_tool', 'wrong_loaded_library'])
+def test_quality_rejects_another_runtime(tmp_path, monkeypatch, change):
+    manager, plan, calls = _fixture(tmp_path, monkeypatch)
+    if change.endswith('stage_library'):
+        rid = plan['deliveries'][0]['requests']['stage2b']
+        arms = manager.reports[rid]['evidence']['execution']['compiled_tests']['stage2b']['arms']
+        for arm in arms.values():
+            arm['libraries_sha256'] = None if change.startswith('missing') else '6' * 64
+    measure = quality_native.measure
+
+    def altered(settings, arm, model, identity, directory, deadline):
+        output = measure(settings, arm, model, identity, directory, deadline)
+        if change == 'missing_trace':
+            del output['runtime']['server']
+        elif change == 'wrong_loaded_library':
+            output['runtime']['server']['libllama.so'] = '9' * 64
+        elif change == 'wrong_tool':
+            output['runtime']['perplexity'] = {'@executable': 'a' * 64}
+        return output
+
+    monkeypatch.setattr(quality_native, 'measure', altered)
+    screenings, sid = _advance(tmp_path, manager, plan)
+    screenings.tick()
+    job, = screenings._quality_jobs.values()
+    with pytest.raises(ValueError):
+        job.result(timeout=20)
+    screenings.tick()
+    screenings.close()
+    row, = screenings.get(sid)['candidates'].values()
+    assert row['quality_gate'] == 'inconclusive' and 'quality_evidence_id' not in row
+    if change.endswith('stage_library'):
+        assert not calls
+
+
+def test_arm_isolated_from_reference_loader_paths(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.bluezone_runtime import library_manifest
+
+    app, cuda = tmp_path / 'candidate', tmp_path / 'cuda'
+    app.mkdir()
+    (cuda / 'lib64').mkdir(parents=True)
+    for name in ('llama-server', 'llama-perplexity', 'libllama.so'):
+        (app / name).write_bytes(name.encode())
+    arm = dict(server=str(app / 'llama-server'), perplexity=str(app / 'llama-perplexity'),
+               launch={'env': {}}, libraries=library_manifest(app / 'llama-server'))
+    settings = dict(gpu_uuid=GPU, cuda_root=str(cuda))
+    for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT'):
+        monkeypatch.setenv(key, '/reference')
+    env = quality_native._environment(settings, arm)
+    assert env['LD_LIBRARY_PATH'].split(':') == [str(cuda / 'lib64'), str(app)]
+    assert 'LD_PRELOAD' not in env and 'LD_AUDIT' not in env
+    (app / 'libllama.so').write_bytes(b'reference')
+    with pytest.raises(ValueError, match='manifest'):
+        quality_native._environment(settings, arm)
+
+
+def test_gpu_lease_survives_manager_death_until_native_exit(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    import time
+    from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+
+    if sys.platform != 'linux':
+        pytest.skip('Linux GPU lease')
+    (tmp_path / (GPU + '.lock')).touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    ready = tmp_path / 'ready'
+    done = tmp_path / 'done'
+    # Simulate a native child which remains alive even after losing its parent.
+    child = """import ctypes, pathlib, sys, time
+ctypes.CDLL(None).prctl(1, 0, 0, 0, 0)
+pathlib.Path(sys.argv[1]).touch()
+for _ in range(300):
+    if pathlib.Path(sys.argv[2]).exists():
+        break
+    time.sleep(.02)
+"""
+    manager = """import os, sys, time
+from benchmarks.ifbench.quality_native import _child
+from jiuwenswarm.factory.gui_wave_isolation import gpu_locks
+with gpu_locks([sys.argv[1]]) as fds, open(os.devnull, 'w') as log:
+    with _child([sys.executable, '-c', *sys.argv[2:]], dict(os.environ), log, dict(_leases=fds)):
+        time.sleep(30)
+"""
+    proc = subprocess.Popen([sys.executable, '-c', manager, GPU, child, str(ready), str(done)])
+    try:
+        for _ in range(300):
+            if ready.exists() or proc.poll() is not None:
+                break
+            time.sleep(.02)
+        assert ready.exists()
+        proc.kill()
+        proc.wait(timeout=5)
+        with pytest.raises(RuntimeError, match='already reserved'), gpu_locks([GPU]):
+            pytest.fail('GPU released before the orphaned native process stopped')
+    finally:
+        done.touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    for _ in range(100):
+        try:
+            with gpu_locks([GPU]):
+                return
+        except RuntimeError:
+            time.sleep(.02)
+    pytest.fail('GPU not released after native exit')
