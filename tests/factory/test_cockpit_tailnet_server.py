@@ -739,7 +739,81 @@ def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
     assert (tmp_path / 'ground/ground.yaml').is_file()
 
 
-def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize('case, code, setting', [
+    ('missing', 'planner_java_unavailable', 'FACTORY_JAVA'),
+    ('old', 'planner_java_unavailable', 'FACTORY_JAVA'),
+    ('no_jar', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('failed', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('silent', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('stall', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+])
+def test_builtin_launch_checks_planner_before_admission(tmp_path, monkeypatch, wave_java, case, code, setting):
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+
+    root = tmp_path / 'runs'
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(root))
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('TEST_JAVA_MODE', case)
+    if case == 'stall':
+        monkeypatch.setattr('jiuwenswarm.factory.tla_check._PROBE_TIMEOUT_S', 0.5)
+    elif case == 'missing':
+        wave_java.unlink()
+    elif case == 'no_jar':
+        monkeypatch.setenv('FACTORY_TLA2TOOLS', str(tmp_path / 'missing.jar'))
+    dispatched = []
+    monkeypatch.setattr(WaveExecutor, 'run', lambda *args: dispatched.append(True))
+
+    url = '/api/factory/cockpit/continuous-runs'
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+        client.auth = ('operator', 'fixture-token')
+        response = client.post(url, json={'prompt': 'Optimize Granite'})
+        assert response.status_code == 400, response.text
+        detail = response.json()['detail']
+        assert detail['code'] == code and setting in detail['message']
+        assert 'private JVM' not in response.text and str(tmp_path) not in response.text
+        assert not client.get(url).json()['campaigns']
+    assert not dispatched and not root.exists()
+
+
+def test_builtin_worker_rechecks_runtime_after_admission(tmp_path, monkeypatch, wave_java):
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
+
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
+    monkeypatch.delenv('FACTORY_JAVA')
+    monkeypatch.setenv('PATH', str(wave_java.parent))
+    executor = WaveExecutor(tmp_path)
+    command = executor.command_for(BLUEZONE)
+    monkeypatch.setenv('TEST_JAVA_MODE', 'failed')
+    with pytest.raises(RuntimeError, match='FACTORY_TLA2TOOLS'):
+        executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'target_profile': BLUEZONE}, command)
+    wave = tmp_path / 'gui-wave-crun-0123456789ab-iter1'
+    assert not list(wave.glob('intent-*')) and not list(wave.glob('plan-*'))
+    assert 'private JVM' not in (wave / 'wave-result.json').read_text()
+
+
+def test_planner_preflight_handles_unwritable_scratch(monkeypatch):
+    from jiuwenswarm.factory import tla_check
+
+    def unavailable(**kwargs):
+        raise PermissionError('/private/scratch')
+
+    monkeypatch.setattr(tla_check.tempfile, 'TemporaryDirectory', unavailable)
+    with pytest.raises(tla_check.PlannerRuntimeError) as caught:
+        tla_check.preflight({})
+    assert caught.value.code == 'planner_tlc_unavailable'
+    assert '/private/' not in str(caught.value)
+
+
+def test_mock_executor_does_not_require_planner_tools(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
+
+    monkeypatch.setenv('FACTORY_JAVA', str(tmp_path / 'no-java'))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1')
+    assert WaveExecutor(tmp_path).command_for(BLUEZONE) is None
+
+
+def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch, wave_java):
     import pytest
 
     from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor

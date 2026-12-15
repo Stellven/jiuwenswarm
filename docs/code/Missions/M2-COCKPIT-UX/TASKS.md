@@ -17,8 +17,8 @@
 | Task | Bounded outcome | Executor | Required | Dependencies | Native feature directory | Work and evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | [UX-281](UX-281/TASK.md) | Reusable offline and read-only live browser audit | Codex | Yes, Issue #281 | Cockpit SPA, mock API or live read surface, Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-281/` | [tasks.md](UX-281/tasks.md) |
-
 | [UX-286](UX-286/TASK.md) | Roofline readability, measured telemetry and active campaign status | Codex | Yes, Issue #286 | Cockpit snapshot, retained Bluezone receipts and Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-286/` | [tasks.md](UX-286/tasks.md) |
+| [UX-328](UX-328/TASK.md) | Check the Planner runtime before a managed wave starts | Codex | Yes, [#328](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/328) | Built-in worker, Java and TLC | `UX-328/` | [tasks.md](UX-328/tasks.md) |
 
 ## Source coverage allocation
 
@@ -34,7 +34,11 @@
 | 2 through 4 | Measured Bluezone receipts and profiler evidence | UX-286/AC-002 | Allocated |
 | 6 and 7 | Active campaign observation and RSI metric labels | UX-286/AC-003 | Allocated |
 
+Issue #328 assigns worker qualification to UX-328/AC-001, Cockpit remediation to AC-002 and execution isolation to AC-003.
+
 ## Interface index
+
+[UX-328-IF-001](UX-328/TASK.md#ux-328-if-001) defines launch rejections for unavailable proof tools.
 
 The audit and visual fixes use the existing Cockpit routes. UX-286 extends the Cockpit snapshot with optional telemetry from retained artifacts.
 
