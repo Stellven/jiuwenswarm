@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
@@ -736,21 +737,19 @@ def _check_quality_parent(slots, choices, target_profile, authority=None):
     if not choices:
         return
     from .rsi_predictor_bridge import parent_requires_quality, resolve_previous_best
+    from .store import Store
 
-    if authority is not None:
-        store, identity = authority[:2]
-        model_id = authority[2] if len(authority) > 2 else None
-        if not parent_requires_quality(store, slots, choices, target_profile, model_id):
-            return
-        if resolve_previous_best(store, choices=choices, slots=slots, target_profile=target_profile,
-                                 model_id=model_id, expected_quality_identity=identity) is not None:
-            return identity
-    elif pin := os.environ.get('FACTORY_QUALITY_PARENT'):
+    # A Scheduler call can carry the model and identity without an open Store.
+    # In that case consult the same host records as a direct selection.
+    model_id = authority[2] if authority and len(authority) > 2 else None
+    store, identity = authority[:2] if authority else (None, None)
+
+    if store is None and (pin := os.environ.get('FACTORY_QUALITY_PARENT')):
         from .lab_quality_report import retained_quality_passes
-        from .store import Store
         host = json.loads(Path(pin).read_bytes())
         expected = host['identity']
-        if target_profile and host['target_profile'] == target_profile:
+        if (target_profile and host['target_profile'] == target_profile
+                and (identity is None or identity == expected)):
             with Store.open_readonly(Path(host['store'])) as store:
                 if retained_quality_passes(store, host['task_id'], host['evidence_id'],
                                            candidate_id=expected['candidate_id'], choices=dict(choices),
@@ -759,14 +758,16 @@ def _check_quality_parent(slots, choices, target_profile, authority=None):
                     receipt = json.loads(store.artifact_bytes(host['task_id'], obs['artifact_id']))
                     return receipt['plan']
     else:
-        from .store import Store
-        home = Path(os.environ.get('FACTORY_HOME', '~/.jiuwenswarm-factory')).expanduser()
-        if (home / 'factory.sqlite').is_file():
-            with Store.open_readonly(home) as store:
-                if not parent_requires_quality(store, slots, choices, target_profile):
-                    return
-        elif not parent_requires_quality(None, slots, choices, target_profile):
-            return
+        with ExitStack() as stack:
+            if store is None:
+                home = Path(os.environ.get('FACTORY_HOME', '~/.jiuwenswarm-factory')).expanduser()
+                if (home / 'factory.sqlite').is_file():
+                    store = stack.enter_context(Store.open_readonly(home))
+            if not parent_requires_quality(store, slots, choices, target_profile, model_id):
+                return
+            if resolve_previous_best(store, choices=choices, slots=slots, target_profile=target_profile,
+                                     model_id=model_id, expected_quality_identity=identity) is not None:
+                return identity
     raise ValueError('The selected parent requires a passing retained Lab quality receipt for its exact identity')
 
 

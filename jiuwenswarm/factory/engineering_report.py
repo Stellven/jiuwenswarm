@@ -585,7 +585,11 @@ def _candidate_receipt_key(row):
 
 def _candidates(wave, bundle, comparison, boards, observations):
     roles = {arm["id"]: arm.get("role") for arm in _records(comparison.get("arms")) if _text(arm.get("id"))}
-    deliveries = {row["combo_id"]: row for row in _records(bundle.get("deliveries")) if _text(row.get("combo_id"))}
+    rows = _records(bundle.get("deliveries"))
+    deliveries = {row["combo_id"]: row for row in rows if _text(row.get("combo_id"))}
+    screening = bundle.get("schema") == "factory.screening-results/1"
+    if screening and len(deliveries) != len(rows):
+        raise ValueError("Missing or duplicate screening candidate ID in the handoff")
     quality_pins = _sealed_quality_pins(bundle, deliveries)
     verified_controls = _verified_controls(bundle, deliveries, comparison)
     sealed_ids = set(deliveries)
@@ -603,6 +607,8 @@ def _candidates(wave, bundle, comparison, boards, observations):
                 continue
             candidate_id = _text(result.get("id"), result.get("combo_id"), result.get("candidate_id"))
             identity = _candidate_receipt_key(result)
+            if screening and (identity is None or identity in seen or candidate_id not in sealed_ids):
+                raise ValueError("Ambiguous or unknown screening leaderboard entry")
             if identity is None or identity in seen:
                 continue
             seen.add(identity)

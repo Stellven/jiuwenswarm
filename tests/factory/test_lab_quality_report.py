@@ -178,6 +178,9 @@ def test_real_tactic_carryover_requires_the_bound_quality_observation(tmp_path):
         result = evaluate_retained_quality(store, plan, **ARMS)
         record_tactic(store, task_id, dict(tactic, tactic_id='certified', quality_evidence_id=result['evidence_id']))
         assert resolve_previous_best(store, target_profile='bluezone-sm89', slots=slots) is None
+        for i in range(25):
+            record_tactic(store, task_id, dict(tactic_id=f'unrelated-{i}', outcome='regressed',
+                                               matrix_options={'D_pack': f'other-{i}'}))
         assert resolve_previous_best(store, target_profile='bluezone-sm89', slots=slots,
                                      expected_quality_identity=plan['candidate']) == CHOICES
 
@@ -275,6 +278,12 @@ def test_direct_ccs_only_accept_a_host_verified_bound_parent(tmp_path, monkeypat
                 target_profile='bluezone-sm89', identity=plan['candidate'])
     pin.write_text(json.dumps(host))
     monkeypatch.setenv('FACTORY_QUALITY_PARENT', str(pin))
+    from jiuwenswarm.factory.scheduler import plan_matrix_batch
+    with pytest.raises(ValueError, match='passing retained'):
+        plan_matrix_batch(slots=[SlotSpec('D_pack', (), (SlotOption('stock'), SlotOption('q2')))],
+                          parent_winner=CHOICES, target_profile='bluezone-sm89',
+                          quality_parent_identity={**plan['candidate'], 'launch_sha256': '0' * 64},
+                          dimension_shape={'C': 1, 'D': 2, 'R': 1})
     slots = [dict(name='D_pack', dimension='D', options=[dict(name='stock'), dict(name='q2', cdr_traits=['D1'],
                   env_flags=launches['candidate']['env'], launch_flags={'--ctx-size': '4096'})])]
     opts = dict(slots=slots, parent_winner=CHOICES, target_profile='bluezone-sm89', max_combos=2)
@@ -341,6 +350,28 @@ def test_missing_traits_cannot_hide_retained_requirement(tmp_path):
             plan_dimensional_wave(slots, parent_winner=CHOICES, target_profile='bluezone-sm89',
                                   quality_authority=(store, plan['candidate']))
 
+
+
+def test_scheduler_checks_factory_home_even_without_an_explicit_store(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.scheduler import plan_matrix_batch
+
+    plan, launches = quality_campaign()
+    task, request = ARMS['candidate']
+    with Store(tmp_path) as store:
+        retained_arm(store, plan, launches, 'reference')
+        retained_arm(store, plan, launches, 'candidate', perplexity=11)
+        result = evaluate_retained_quality(store, plan, **ARMS)
+        assert result['values']['verdict'] == 'fail'
+        record_tactic(store, task, dict(tactic_id='fast', matrix_options=CHOICES, outcome='winner',
+                                       target_profile='bluezone-sm89', model_id='granite',
+                                       measured_decode_tok_s=310, candidate_request_id=request,
+                                       quality_evidence_id=result['evidence_id']))
+    monkeypatch.setenv('FACTORY_HOME', str(tmp_path))
+    monkeypatch.delenv('FACTORY_QUALITY_PARENT', raising=False)
+    slots = [SlotSpec('D_pack', (), (SlotOption('stock'), SlotOption('q2')))]
+    with pytest.raises(ValueError, match='passing retained'):
+        plan_matrix_batch(slots=slots, parent_winner=CHOICES, target_profile='bluezone-sm89',
+                          dimension_shape={'C': 1, 'D': 2, 'R': 1})
 
 
 def test_gate_is_scoped_and_cannot_be_dropped_by_an_unlinked_legacy_winner(tmp_path, monkeypatch):

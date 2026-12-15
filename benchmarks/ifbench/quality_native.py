@@ -1,6 +1,7 @@
 """Native, paired GSM8K and perplexity measurements for admitted Bluezone arms."""
 
 from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -41,17 +42,99 @@ def panel(settings):
     if digest(corpus) != settings['corpus_sha256']:
         raise ValueError('Wrong held-out corpus')
     protocol = dict(version=NATIVE_PROTOCOL, gpu_uuid=settings['gpu_uuid'], context=context,
-                    chunks=chunks, batch=context)
+                    chunks=chunks, batch=context, max_tokens=limit)
     for role in ('reference', 'candidate'):
         arm = settings[role]
         protocol[role] = dict(perplexity_sha256=arm['perplexity_sha256'], libraries=arm['libraries'])
-    scorer = dict(version=gsm8k.VERSION, source=digest(Path(gsm8k.__file__)), max_tokens=limit,
-                  adapter=digest(Path(__file__)),
-                  protocol=protocol)
+    scorer = _scorer(protocol, limit)
     pins = dict(protocol=protocol, case_ids=[f'gsm8k:{i}' for i in indices], dataset_sha256=digest_of(samples),
                 scorer_sha256=digest_of(scorer), corpus_sha256=settings['corpus_sha256'],
                 corpus_token_count=chunks * (context // 2 - 1))
     return pins, list(zip(samples, rows, strict=True))
+
+
+def _scorer(protocol, limit):
+    from jiuwenswarm.lab_agent import gsm8k
+
+    return dict(version=gsm8k.VERSION, source=digest(Path(gsm8k.__file__)), max_tokens=limit,
+                adapter=digest(Path(__file__)), protocol=protocol)
+
+
+def _launch_args(argv, first):
+    """Keep the sealed launch intact for hashing. The adapter supplies the admitted path once."""
+    flags, models, _ = _runtime_args(argv)
+    if any(arg.partition('=')[0] in ('--host', '--port') for arg in argv):
+        raise ValueError('The native adapter owns the loopback address')
+    model_flags = [i for i, arg in enumerate(argv) if arg.partition('=')[0] in ('-m', '--model')]
+    if model_flags:
+        index = model_flags[0]
+        if (len(model_flags) != 1 or models != ['{pack}/' + first]
+                or argv[index:index + 2] != ['-m', models[0]]):
+            raise ValueError('The native launch must pin only the admitted pack model')
+        argv = argv[:index] + argv[index + 2:]
+    return argv, flags
+
+
+def _perplexity_command(tool, model, corpus, protocol, flags):
+    context = str(protocol['context'])
+    return [str(tool), '-m', str(model), '-f', str(corpus), '-c', context, '-b', context,
+            '--chunks', str(protocol['chunks']), *flags]
+
+
+def _server_command(binary, model, argv, port):
+    return [str(binary), '-m', str(model), *argv, '--host', '127.0.0.1', '--port', str(port), '--no-webui']
+
+
+def _verify_samples(data, plan, cases):
+    from jiuwenswarm.factory.release import digest_of
+    from jiuwenswarm.lab_agent import gsm8k
+
+    protocol = plan['protocol']
+    limit = protocol.get('max_tokens')
+    if (type(limit) is not int or not 1 <= limit <= 2048
+            or digest_of(_scorer(protocol, limit)) != plan['scorer_sha256']):
+        raise ValueError('Unverified native GSM8K scoring configuration')
+    samples = []
+    for line, case_id, case in zip(BytesIO(data), plan['case_ids'], cases, strict=True):
+        row = json.loads(line)
+        sample = dict(index=row['index'], row_sha256=gsm8k.row_identity(row['reference']))
+        score = gsm8k.evaluate(row, sample, protocol)
+        if (case_id != f"gsm8k:{sample['index']}" or row['score'] != score
+                or case != dict(id=case_id, correct=score['correct'])):
+            raise ValueError('Native GSM8K case or score differs from the raw response')
+        samples.append(sample)
+    if digest_of(samples) != plan['dataset_sha256']:
+        raise ValueError('Native GSM8K references differ from the pinned panel')
+
+
+def _log_command(data):
+    line, _, body = data.partition(b'\n')
+    cmd = json.loads(line)
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(arg, str) and arg for arg in cmd):
+        raise ValueError('Expected a native command in the measurement log')
+    return cmd, body.decode('utf-8')
+
+
+def verify_logs(plan, evidence, launch, first, logs):
+    """Replay scoring from the collected bytes without reading any worker paths."""
+    protocol = plan['protocol']
+    argv, flags = _launch_args(launch['argv'], first)
+    server, output = _log_command(logs['server.log'])
+    tool, results = _log_command(logs['perplexity.log'])
+    if len(server) < 8 or len(tool) < 5 or not server[-2].isdigit() or not 0 < int(server[-2]) <= 65535:
+        raise ValueError('Incomplete native command log')
+    model = server[2]
+    if (Path(model).name != first or server != _server_command(server[0], model, argv, server[-2])
+            or tool != _perplexity_command(tool[0], model, tool[4], protocol, flags)):
+        raise ValueError('Native measurement commands differ from the admitted launch')
+    devices = [json.loads(line) for line in output.splitlines() if line.startswith('{"pid":')]
+    if (len(devices) != 1 or devices[0].get('gpu_uuid') != protocol['gpu_uuid']
+            or type(devices[0].get('pid')) is not int or devices[0]['pid'] <= 0):
+        raise ValueError('Missing native server GPU observation')
+    measured = _perplexity(results, protocol['context'])
+    if measured != evidence['perplexity'] or measured['token_count'] != plan['corpus_token_count']:
+        raise ValueError('Native perplexity differs from the raw measurement')
+    _verify_samples(logs['samples.jsonl'], plan, evidence['cases'])
 
 
 def _bounded(deadline, seconds):
@@ -142,7 +225,7 @@ def _server(binary, model, argv, env, log, deadline, settings, observe):
         port = sock.getsockname()[1]
     url = f'http://127.0.0.1:{port}'
     opener = build_opener(ProxyHandler({}))
-    command = [str(binary), '-m', str(model), *argv, '--host', '127.0.0.1', '--port', str(port), '--no-webui']
+    command = _server_command(binary, model, argv, port)
     with log.open('x', encoding='utf-8') as stream:
         stream.write(json.dumps(command) + '\n')
         stream.flush()
@@ -201,10 +284,7 @@ def measure(settings, arm, model, identity, directory, deadline):
     if (set(launch) - {'argv', 'env', 'mounts'} or len(mounts) > 1
             or any(mount.get('role') != 'pack' or mount.get('readonly') is not True for mount in mounts)):
         raise ValueError('Native quality supports only the admitted read-only model pack')
-    argv = launch['argv']
-    flags, models, _ = _runtime_args(argv)
-    if models or any(a.split('=')[0] in ('--host', '--port') for a in argv):
-        raise ValueError('The native adapter owns the admitted model and loopback address')
+    argv, flags = _launch_args(launch['argv'], model.name)
     env = _environment(settings, arm)
     traces, digests = {}, {}
 
@@ -226,8 +306,7 @@ def measure(settings, arm, model, identity, directory, deadline):
                 samples.write(json.dumps(dict(record, score=score), ensure_ascii=False) + '\n')
                 samples.flush()
     context = settings['context']
-    cmd = [str(tool), '-m', str(model), '-f', settings['corpus'], '-c', str(context), '-b', str(context),
-           '--chunks', str(settings['chunks']), *flags]
+    cmd = _perplexity_command(tool, model, settings['corpus'], pins['protocol'], flags)
     log = directory / 'perplexity.log'
     with log.open('x', encoding='utf8') as stream:
         print(json.dumps(cmd), file=stream, flush=True)

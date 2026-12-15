@@ -174,6 +174,13 @@ def _stage1(manifest, row, record):
     return policy, settings['env_gate'], settings.get('baseline_image_id'), requests
 
 
+def _reserve_candidate_id(seen, candidate_id):
+    # The operator profile and published deliveries both use this as a join key.
+    if not isinstance(candidate_id, str) or not candidate_id.strip() or candidate_id in seen:
+        raise ValueError('Screening candidate IDs must be non-empty and unique within a campaign')
+    seen.add(candidate_id)
+
+
 def _admit(manager, plan):
     manifest, deliveries = plan['handoff_manifest'], plan['deliveries']
     if (manifest.get('target_profile', 'bluezone-sm89') != 'bluezone-sm89'
@@ -186,6 +193,7 @@ def _admit(manager, plan):
         raise ValueError('Provide exactly one screening delivery per single-slot handoff choice')
     screen_prompts, held_prompts = set(), set()
     candidates, request_ids, panels, stock_pins = {}, set(), {}, set()
+    candidate_ids = set()
     option_pins = {}
     for slot in manifest['slots']:
         for option in slot['options']:
@@ -214,6 +222,7 @@ def _admit(manager, plan):
                 raise ValueError(f'{request_id} has already been dispatched')
             records[stage] = record
         initial = records['stage1']
+        _reserve_candidate_id(candidate_ids, initial['candidate_id'])
         policy, env_gate, stage1_stock, probes = _stage1(manifest, choices[key], initial)
         screen_prompts.update(row['params']['prompt'].strip() for row in probes)
         initial_launch = _candidate_launch(initial)
@@ -374,7 +383,9 @@ def _publish_results(directory, state):
     """Keep a separate engineering view of Stage 2B, including unsuccessful quality verdicts."""
     directory.mkdir(parents=True, exist_ok=True)
     results, deliveries = [], []
+    candidate_ids = set()
     for candidate in state['candidates'].values():
+        _reserve_candidate_id(candidate_ids, candidate['candidate_id'])
         stage = candidate['stages']['stage2b']
         if stage['status'] != 'passed':
             continue

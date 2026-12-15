@@ -1649,7 +1649,7 @@ def _resolve_launch_spec(
             ):
                 cleaned_argv.extend(["-ngl", "all"])
         # Recent llama-server builds only emit the layer offload count at trace level.
-        cleaned_argv.extend(["-lv", "4" if screening_context is not None else "3"])
+        cleaned_argv.extend(["-lv", "4" if pinned_gpu or screening_context is not None else "3"])
     cleaned_argv.extend(["--host", "127.0.0.1", "--port", str(port)])
     meta = {
         "pack_dir_mounted": str(pack_dir) if pack_dir is not None else None,

@@ -792,6 +792,8 @@ def test_bluezone_native_gpu_launch_requires_real_offload(
     def run_process(argv, port, log_path, env, run, *, cuda):
         assert cuda
         assert argv[argv.index("-ngl") + 1] == "18"
+        # Stage 1 also needs the trace-level layer count before serving the first request.
+        assert argv[argv.index("-lv") + 1] == "4"
         assert env["CUDA_VISIBLE_DEVICES"] == device
         assert env["LD_LIBRARY_PATH"] == f"{libraries}:{binary.parent}"
         assert "LD_PRELOAD" not in env

@@ -150,18 +150,28 @@ def _quality_arm(store, task_id, request_id, plan, role):
     if plan.get('protocol', {}).get('version') == NATIVE_PROTOCOL and config.get('native_protocol') != NATIVE_PROTOCOL:
         raise ValueError(f'{role}: missing admitted native protocol')
     if config.get('native_protocol') in ('gsm8k-ppl/1', NATIVE_PROTOCOL):
+        from benchmarks.ifbench.quality_native import verify_logs
+
+        logs = {}
         files = evidence.get('files', {})
         if set(files) != {'samples.jsonl', 'perplexity.log', 'server.log'}:
             raise ValueError(f'{role}: native quality logs are incomplete')
         for name, sha in files.items():
-            matching = [item for item in attachments if item['name'] == name and item['sha256'] == sha]
+            matching = [item for item in attachments if item['name'] == name]
             blob_id = f'{request_id}:file:{sha[:16]}:{name}'
-            if len(matching) != 1 or blob_id not in observed['source_artifacts']:
+            if len(matching) != 1 or matching[0]['sha256'] != sha or blob_id not in observed['source_artifacts']:
                 raise ValueError(f'{role}: missing retained native quality file {name}')
             # Verify the entire blob, even for diagnostic logs larger than the Store preview.
             meta = store.read_artifact(task_id, blob_id)
             if meta['sha256'] != sha or meta['size'] != matching[0]['size']:
                 raise ValueError(f'{role}: inconsistent native quality file {name}')
+            logs[name] = store.artifact_bytes(task_id, blob_id)
+        document = package['release']['document']
+        launch = document['launch']['arms'][config['arm_id']]
+        try:
+            verify_logs(plan, evidence, launch, document['pack']['first'], logs)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f'{role}: invalid raw native quality evidence: {exc}') from exc
         accuracy = [row['value'] for row in body['results']
                     if row['arm'] == config['arm_id'] and row['metric'] == 'accuracy']
         cases = evidence['cases']
