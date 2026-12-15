@@ -35,7 +35,7 @@ def test_host_seeded_gui_cuda_op_profile_and_artifact_are_linked(tmp_path):
         })
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
-        found = svc._linked_evidence(task, node, ['gui-cuda-op-profile', 'wave-kernel-profile'])
+        found = svc._linked_evidence(task, node, {'evidence_ids': ['gui-cuda-op-profile', 'wave-kernel-profile']})
         assert found['evidence_ids'] == ['gui-cuda-op-profile', 'wave-kernel-profile']
     finally:
         store.close()
@@ -53,7 +53,7 @@ def test_unlinked_other_node_observation_still_rejected(tmp_path):
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
-            svc._linked_evidence(task, node, ['other-node-obs'])
+            svc._linked_evidence(task, node, {'evidence_ids': ['other-node-obs']})
         assert 'other-node-obs' in exc_info.value.details['unlinked_ids']
     finally:
         store.close()
@@ -67,7 +67,7 @@ def test_forged_wave_kernel_profile_without_parent_obs_rejected(tmp_path):
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
         svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
-            svc._linked_evidence(task, node, ['wave-kernel-profile'])
+            svc._linked_evidence(task, node, {'evidence_ids': ['wave-kernel-profile']})
         assert 'wave-kernel-profile' in exc_info.value.details['unlinked_ids']
     finally:
         store.close()
@@ -152,7 +152,7 @@ def test_source_check_evidence_accepts_gui_cuda_op_profile():
             }
         },
     }
-    locked = {'id': 'cuda-op-profile', 'sha256': digest, 'size': size}
-    claims, problems = _claims(packet, linked_workbench=False, locked=locked)
-    assert problems == {'engine_map': []}
+    packet['locked_source_profile'] = {'id': 'cuda-op-profile', 'sha256': digest, 'size': size}
+    claims, problems = _claims(packet, linked_workbench=False)
+    assert dict(problems) == {}
     assert {'output': 'engine_map', 'artifact': 'wave-kernel-profile'} in claims

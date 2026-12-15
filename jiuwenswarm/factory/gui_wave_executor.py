@@ -1083,7 +1083,9 @@ async def execute_wave(spec, directory):
     if measured:
         objective += (
             ' Bind backend.build_cuda_decode_optimizer to each CUDA integration diff, '
-            'with its native verify check and the independent whole-node verdict.'
+            'with its native verify check and the independent whole-node verdict. '
+            'Paired stock and seed qualification is already recorded in gui-cuda-op-profile '
+            '(and full paired Lab repeatability runs after delivery); do not replan inspect_engine for an upstream baseline step.'
         )
     if feedback:
         objective += (' Use gui-kernel-profile to target the previous winner’s five most expensive GPU kernels. '
