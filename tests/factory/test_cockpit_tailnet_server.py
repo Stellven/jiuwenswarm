@@ -120,16 +120,24 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
         assert single.value.request.post_data_json['carry_over_best'] is False
         assert single.value.request.post_data_json['prompt'] == prompt
 
-        completed_campaign = single.value.json()['campaign_id']
+        campaign_id = single.value.json()['campaign_id']
         page.wait_for_function(
             """async id => {
                 const response = await fetch('/api/factory/cockpit/continuous-runs');
                 return (await response.json()).campaigns.some(
-                    campaign => campaign.campaign_id === id && campaign.status === 'completed'
+                    campaign => campaign.campaign_id === id && campaign.status === 'dispatched_declarative'
+                        && campaign.completed_iterations === 0 && campaign.iterations[0].status === 'dispatched_declarative'
                 );
             }""",
-            arg=completed_campaign,
+            arg=campaign_id,
         )
+        progress = page.get_by_test_id('continuous-run-progress-banner')
+        expect(progress).to_contain_text('Handoff recorded')
+        page.reload()
+        page.get_by_test_id('cockpit-nav-factory').click()
+        page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
+        expect(page.get_by_test_id('continuous-run-progress-banner')).to_contain_text('Handoff recorded')
+        page.get_by_test_id('factory-runs-wave-intake-prompt').fill(prompt)
         page.get_by_test_id('intake-mode-continuous').click()
         with page.expect_response(lambda response: response.request.method == 'POST') as submitted:
             page.get_by_test_id('factory-runs-continuous-run-submit').click()

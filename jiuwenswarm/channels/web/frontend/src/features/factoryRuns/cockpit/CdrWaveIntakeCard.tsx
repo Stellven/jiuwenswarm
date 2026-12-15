@@ -49,6 +49,12 @@ const PROMPT_PRESETS: Array<{
   },
 ];
 
+const handoffStatusLabels: Record<string, string> = {
+  dispatched: 'Submitted to Intent',
+  dispatched_declarative: 'Handoff recorded',
+  completion_unverified: 'Completion unverified',
+};
+
 export function CdrWaveIntakeCard({
   cdrWaves,
   continuousRuns,
@@ -418,7 +424,7 @@ export function CdrWaveIntakeCard({
                       ? 'Stopped gracefully'
                       : activeCampaign.status === 'completed'
                         ? 'Completed'
-                        : activeCampaign.status}
+                        : handoffStatusLabels[activeCampaign.status] ?? activeCampaign.status}
               </span>
               <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
                 {activeCampaign.campaign_id} · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
@@ -473,7 +479,7 @@ export function CdrWaveIntakeCard({
               return (
                 <span
                   key={it.iteration}
-                  title={`Iter ${it.iteration}: ${it.status} · parent_winner=${it.parent_winner ?? 'baseline'}${it.note ? ` · ${it.note}` : ''}`}
+                  title={`Iter ${it.iteration}: ${handoffStatusLabels[it.status] ?? it.status} · parent_winner=${it.parent_winner ?? 'baseline'}${it.note ? ` · ${it.note}` : ''}`}
                   className="ck-mono"
                   style={{
                     padding: '2px 7px',
