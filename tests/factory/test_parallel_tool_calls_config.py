@@ -1,6 +1,10 @@
 """Tests for DeepAgent parallel_tool_calls and timeout defaults."""
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip('openjiuwen')
+
 from jiuwenswarm.factory import deep_agent_runtime as dar
 
 
