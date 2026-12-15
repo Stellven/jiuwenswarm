@@ -46,6 +46,7 @@ import uuid
 from .transport import (
     INVALID_MODEL_REPLY, INVALID_MODEL_REQUEST, MODEL_CAPACITY_UNAVAILABLE, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT,
 )
+from .scheduler_progress import TurnProgress, active as scheduler_progress, replay_risk
 
 ROOT = Path(__file__).resolve().parents[2]
 TURN_TIMEOUT_S = 900
@@ -283,13 +284,19 @@ def main(argv=None):
         return UNAVAILABLE
 
     async def bounded():
-        return await asyncio.wait_for(turn(args.home, args.task, args.node, args.attempt, model=args.model,
-                                           mode=args.mode, check_id=args.check),
-                                      min(TURN_TIMEOUT_S, max(1.0, args.timeout)))
-    try:
-        outcome = asyncio.run(bounded())
-    except asyncio.TimeoutError:
-        outcome = 'timeout'
+        progress = TurnProgress(args.home, args.task, args.node, args.attempt, args.mode, args.check,
+                                os.environ.get('FACTORY_SCHEDULER_TURN'))
+        binding = scheduler_progress.set(progress)
+        try:
+            return await asyncio.wait_for(turn(args.home, args.task, args.node, args.attempt, model=args.model,
+                                               mode=args.mode, check_id=args.check),
+                                          min(TURN_TIMEOUT_S, max(1.0, args.timeout)))
+        except asyncio.TimeoutError:
+            return MODEL_DELIVERY_UNKNOWN if replay_risk(progress.records, interrupted=True) else 'timeout'
+        finally:
+            scheduler_progress.reset(binding)
+
+    outcome = asyncio.run(bounded())
     print(json.dumps({'node_id': args.node, 'outcome': outcome}))
     return {'ok': 0, 'timeout': 124, **MODEL_STOP_EXIT_CODES}.get(outcome, 1)
 

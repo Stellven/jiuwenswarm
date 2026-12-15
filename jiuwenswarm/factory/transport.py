@@ -5,9 +5,12 @@ import asyncio
 import math
 import os
 import re
+import uuid
 
 import httpx
 import openai
+
+from .scheduler_progress import CLIENT_REQUEST_HEADER, active as scheduler_progress
 
 TRANSIENT_TRANSPORT = 'transient_transport'
 MODEL_DELIVERY_UNKNOWN = 'model_delivery_unknown'
@@ -106,11 +109,20 @@ async def retry_model_call(call, *, allow_unverified_status_retries=False):
     except ValueError:
         delay = 1.0
 
+    progress = scheduler_progress.get()
     for attempt in range(retries + 1):
+        if progress is not None:
+            call_id = uuid.uuid4().hex
+            progress.record('model_started', call_id)
         try:
-            return await call()
+            reply = await (call({CLIENT_REQUEST_HEADER: call_id}) if progress is not None else call())
         except Exception as exc:
             outcome = _transport_outcome(exc, allow_unverified_status_retries=allow_unverified_status_retries)
+            if progress is not None and (
+                _transport_outcome(exc, allow_unverified_status_retries=False) == TRANSIENT_TRANSPORT
+                or model_request_invalid(exc)
+            ):
+                progress.record('model_not_submitted', call_id)
             if isinstance(outcome, _BridgeCompletionError):
                 raise outcome from None
             if outcome == MODEL_DELIVERY_UNKNOWN:
@@ -122,3 +134,7 @@ async def retry_model_call(call, *, allow_unverified_status_retries=False):
                     f'Model bridge unavailable after {attempt + 1} call(s): {exc}') from exc
             await asyncio.sleep(delay)
             delay *= 2
+        else:
+            if progress is not None and (reply.content or reply.tool_calls or reply.finish_reason == 'content_filter'):
+                progress.record('model_replied', call_id)
+            return reply

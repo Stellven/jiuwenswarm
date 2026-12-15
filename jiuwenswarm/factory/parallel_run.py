@@ -457,6 +457,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             remaining = c._remaining(task, state)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
+                sched.reconcile_turns(host, task_id)
                 return finish('paused' if c._paused(task_id, state) else 'partial')
             c._reconcile(task_id)
             if c._paused(task_id, state):

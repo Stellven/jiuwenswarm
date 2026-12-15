@@ -208,6 +208,7 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
     from openjiuwen.core.foundation.tool import LocalFunction, ToolCard
 
     from .deep_agent_runtime import DEFAULT_MAX_TOOL_OUTPUT_BYTES, compact_text_payload, tool_payload_text
+    from .scheduler_progress import active as scheduler_progress
 
     name = definition.name
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name):
@@ -217,12 +218,15 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
         call_id = uuid.uuid4().hex
         events.put_nowait(dict(event_type='chat.tool_call', tool_call=dict(
             name=f'cc.{name}', tool_call_id=call_id, arguments=arguments)))
+        progress = scheduler_progress.get()
         try:
             if authorize is not None and not authorize(arguments):
                 payload = {'error': 'The handoff permits only checks of the retained candidate for this node.'}
                 events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                        tool_name=f'cc.{name}', result=payload))
                 return payload
+            if progress is not None:
+                progress.record('tool_dispatched', call_id)
             result = await asyncio.wait_for(client.call_tool(name, arguments), timeout)
             content = [item.model_dump(mode='json') for item in result.content]
             if result.isError:
@@ -237,6 +241,9 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
         except (OSError, TimeoutError) as exc:
             payload = {'error': f'{type(exc).__name__}: {exc}'}
             receipt = payload
+        else:
+            if progress is not None:
+                progress.record('tool_returned', call_id)
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
         if (name == 'cc_call' and arguments.get('cc') == 'factory.scheduler'

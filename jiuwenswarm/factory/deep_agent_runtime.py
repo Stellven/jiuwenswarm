@@ -219,8 +219,15 @@ class _TransportRetryModel(Model):
 
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
+
+        def call(headers=None):
+            if headers is None:
+                return invoke(*args, **kwargs)
+            custom_headers = {**(kwargs.get('custom_headers') or {}), **headers}
+            return invoke(*args, **dict(kwargs, custom_headers=custom_headers))
+
         reply = await retry_model_call(
-            lambda: invoke(*args, **kwargs),
+            call,
             allow_unverified_status_retries=self._allow_unverified_status_retries,
         )
         if reply.finish_reason == 'content_filter':

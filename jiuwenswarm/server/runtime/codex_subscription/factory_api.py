@@ -23,6 +23,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from jiuwenswarm.factory.review_instructions import NATIVE_REVIEW_INSTRUCTIONS
+from jiuwenswarm.factory.scheduler_progress import CLIENT_REQUEST_HEADER
 
 from .service import SubscriptionService
 from .transport import MAX_USER_INPUT_TEXT_CHARS, CodexError, agent_mode_enabled
@@ -479,6 +480,9 @@ def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=
             'native_input_chars': characters, 'request_bytes': len(raw),
             'native_instruction_chars': len(prepared.instructions),
         }
+        client_request_id = request.headers.get(CLIENT_REQUEST_HEADER, '')
+        if re.fullmatch(r'[a-f0-9]{32}', client_request_id):
+            common['client_request_id'] = client_request_id
         last_receipt = {}
         audited_response = None
         account_pin = None

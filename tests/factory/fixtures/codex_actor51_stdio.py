@@ -35,17 +35,21 @@ def append(path, **fields):
 
 
 def mcp_server(calls):
+    import asyncio
+
     from mcp.server.fastmcp import FastMCP
     from pydantic import StrictInt
 
     server = FastMCP('actor51-fixture')
 
     @server.tool()
-    def lookup_fixture(count: StrictInt, label: str) -> dict:
+    async def lookup_fixture(count: StrictInt, label: str) -> dict:
         """Look up a local fixture receipt."""
         if count != 2 or label != ARG_MARKER:
             raise ValueError('Unexpected fixture tool arguments')
         append(calls, effect='fixture_lookup')
+        if os.environ.get('FIXTURE_HOLD_TOOL') == '1':
+            await asyncio.Event().wait()
         return {'summary': RECEIPT_MARKER * 800, 'status': 'ok'}
 
     server.run(transport='stdio')

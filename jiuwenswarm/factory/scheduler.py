@@ -43,6 +43,7 @@ FINAL_KIND, REFUSAL_KIND = 'node_contract_final', 'node_contract_refusal'
 EXTRA_CAPSULES_KIND = 'scheduler_extra_capsules'
 # Host records of the scheduler (written with host_run; an agent cannot write host_run, so readers require it):
 TURN_KIND, TURN_END_KIND = 'scheduler_turn', 'scheduler_turn_outcome'
+TURN_PROGRESS_KIND = 'scheduler_turn_progress'
 MISSING_FINAL_REASON = 'scheduler finished successfully without recording a final'
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
@@ -1135,6 +1136,20 @@ def _authenticated_turn(host, task_id, token):
     return None
 
 
+def record_turn_progress(host, task_id, token, scope, values):
+    """Bind dispatch evidence to a host-issued turn before it can be closed."""
+    with host._transaction():
+        entry = _authenticated_turn(host, task_id, token)
+        if entry is None:
+            raise ValueError('Scheduler progress requires a valid turn token')
+        issued, _, ended = entry
+        expected = (issued['node_id'], issued['attempt'], issued.get('mode', 'finalize'), issued.get('check_id'))
+        if scope != expected or ended is not None:
+            raise ValueError('Scheduler progress requires the matching open turn')
+        host_record(host, task_id, TURN_PROGRESS_KIND, dict(values, turn_id=issued['turn_id']),
+                    by='scheduler', module=__name__, limitations='Local dispatch progress and receipt correlation IDs.')
+
+
 def turn_problems(host, task_id, token, node, prelim_digest, graph):
     """Why a proposal's turn token does not admit it now; empty when the turn is open and current. ``graph`` is the
     current plan view; a bare revision number is still accepted and compared as before."""
@@ -1180,6 +1195,7 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
     from .scheduler_agent import MODEL_STOP_EXIT_CODES
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
+    from .scheduler_progress import replay_risk
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
     rows = host._db.execute('SELECT kind, "values" FROM observations WHERE task_id=? AND rowid>? AND kind IN '
@@ -1211,6 +1227,13 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
+    progress = [v for _, v, _ in _host_records(host, task_id, TURN_PROGRESS_KIND) if v['turn_id'] == issued['turn_id']]
+    risk = replay_risk(progress, interrupted=returncode != 0)
+    # Preserve an explicit model stop. A transient model failure after a tool dispatch
+    # cannot release the whole logical turn for replay.
+    if risk and (transport_failure in (None, MODEL_DELIVERY_UNKNOWN)
+                 or (transport_failure == TRANSIENT_TRANSPORT and risk['tool_call_ids'])):
+        return MODEL_DELIVERY_UNKNOWN, dict(detail, failure_classification=MODEL_DELIVERY_UNKNOWN, **risk)
     if transport_failure:
         return transport_failure, detail
     if refusals:
@@ -1232,35 +1255,41 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
 def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None, error=None):
     """Host: record the one bounded outcome of a scheduler turn. Idempotent: a closed turn returns its record."""
     host = getattr(store, '_store', store)
-    entry = _turns(host, task_id).get(turn_id)
-    if entry is None:
-        raise ValueError(f'No scheduler turn {turn_id} in task {task_id}')
-    issued, rowid, ended = entry
-    if ended is not None:
-        return ended
-    found, detail = _turn_outcome(host, task_id, issued, rowid, returncode)
-    if error is not None:
-        detail['error'] = error
-        if found == 'no_proposal':
-            found = 'transport_error'
-    if outcome is not None and found == 'no_proposal':
-        found = outcome
-    row = host.append_observation(task_id, dict(
-        kind=TURN_END_KIND, values=dict(turn_id=turn_id, node_id=issued['node_id'], attempt=issued['attempt'],
-                                        outcome=found, returncode=returncode, at=time.time(), **detail),
-        host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler'),
-        limitations='The outcome of one scheduler turn; the proposal records hold the detail.'))
-    reason = _turn_pause_reason(row['values'])
-    if reason:
+    with host._transaction():
+        entry = _turns(host, task_id).get(turn_id)
+        if entry is None:
+            raise ValueError(f'No scheduler turn {turn_id} in task {task_id}')
+        issued, rowid, ended = entry
+        if ended is not None:
+            return ended
+        found, detail = _turn_outcome(host, task_id, issued, rowid, returncode)
+        if error is not None:
+            detail['error'] = error
+            if found == 'no_proposal':
+                found = 'transport_error'
+        if outcome is not None and found == 'no_proposal':
+            found = outcome
+        ended = host_record(host, task_id, TURN_END_KIND, dict(
+            turn_id=turn_id, node_id=issued['node_id'], attempt=issued['attempt'], outcome=found,
+            returncode=returncode, at=time.time(), **detail), by='controller', module=__name__,
+            limitations='The outcome of one scheduler turn; the proposal records hold the detail.')
+    reason = _turn_pause_reason(ended)
+    if ended.get('client_request_ids') or ended.get('tool_call_ids'):
+        from .scheduler_actions import _pause_request
+        _pause_request(host, task_id, reason)
+    elif reason:
         from .run_pause import pause
         pause(host, task_id, reason, by='scheduler')
-    return dict(row['values'], obs_id=row['obs_id'])
+    return ended
 
 
 def _turn_pause_reason(turn):
     node = turn['node_id']
     if turn['outcome'] == 'host_error':
         return f'Host validation failed for node {node}: ' + ', '.join(turn['problems'])
+    if turn.get('client_request_ids') or turn.get('tool_call_ids'):
+        return (f'Scheduler model delivery uncertain on node {node}, turn {turn["turn_id"]}. '
+                f'Reconcile before resuming. Outcome receipt {turn["obs_id"]}.')
     return {
         TRANSIENT_TRANSPORT: f'Scheduler model bridge retries exhausted on node {node}',
         MODEL_CAPACITY_UNAVAILABLE: f'Scheduler model capacity unavailable on node {node}',
@@ -1296,12 +1325,12 @@ def reconcile_turns(store, task_id, running=()):
     # A controller may have stopped after committing the outcome but before recording its pause.
     # A subsequent operator resume acknowledges that pause; replay must never undo it.
     pauses = _host_records(host, task_id, run_pause.KIND)
-    for _, values, rowid in _host_records(host, task_id, TURN_END_KIND):
-        reason = _turn_pause_reason(values)
+    for obs_id, values, rowid in _host_records(host, task_id, TURN_END_KIND):
+        reason = _turn_pause_reason(dict(values, obs_id=obs_id))
         if not reason:
             continue
         prior = next((p for _, p, seq in reversed(pauses) if seq < rowid), None)
-        if prior and prior['action'] == 'pause':
+        if prior and prior['action'] == 'pause' and not (values.get('client_request_ids') or values.get('tool_call_ids')):
             continue
         if not any(seq > rowid and p['action'] == 'pause' and reason in p['reason'] for _, p, seq in pauses):
             from .scheduler_actions import _pause_request
