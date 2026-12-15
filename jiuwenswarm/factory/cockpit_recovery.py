@@ -147,17 +147,19 @@ class CampaignRecovery:
         return {key: receipt[key] for key in PUBLIC_RECEIPT_FIELDS if key in receipt}
 
     def _receipt_view(self, receipt):
-        if receipt['status'] != 'accepted':
-            return self._public(receipt)
-        view = cockpit_recovery_receipt.accepted_status(
-            self._path, receipt, self.scope.root, wave.wave_id(self.scope.campaign_id, self.scope.iteration))
-        latest = self._receipt()
-        if latest and latest.get('receipt_id') == receipt.get('receipt_id') and latest['status'] != 'accepted':
-            return self._public(latest)
-        public = self._public(receipt)
-        for field in ('release_id', 'released_at', 'finished_at', 'continuation', 'code'):
-            public.pop(field, None)
-        return dict(public, **view)
+        while receipt['status'] in cockpit_recovery_receipt.PENDING_STATUSES:
+            view = cockpit_recovery_receipt.pending_status(
+                self._path, receipt, self.scope.root, wave.wave_id(self.scope.campaign_id, self.scope.iteration))
+            latest = self._receipt()
+            if latest and latest.get('receipt_id') == receipt.get('receipt_id') and latest != receipt:
+                receipt = latest
+                continue
+            public = self._public(receipt)
+            if receipt['status'] == 'accepted':
+                for field in ('release_id', 'released_at', 'finished_at', 'continuation', 'code'):
+                    public.pop(field, None)
+            return dict(public, **view)
+        return self._public(receipt)
 
     def status(self):
         receipt = self._receipt()
@@ -298,18 +300,18 @@ class CampaignRecovery:
             candidate = dict(self.identity, schema='factory.cockpit-recovery/1', status='accepted',
                              receipt_id=receipt_id, checkpoint=checkpoint, wave_id=stage.directory.name,
                              pause_id=stage.batches[-1].pause['obs_id'], confirmation_sha256=confirmation_sha,
-                             accepted_at=time.time())
+                             accepted_at=time.time(), incumbent_locks=cockpit_recovery_receipt.incumbent_pins(
+                                 self.scope.root, stage.batches[-1].home))
             if self.scope.repair is not None:
                 candidate.update(previous_recovery_receipt=self.scope.repair.prior_receipt_id,
                                  repair_check_id=self.scope.repair.exhausted_check_id)
-            cockpit_recovery_receipt.publish_accepted(
-                self._path, candidate, receipt_locks, self.scope.root, stage.batches[-1].home)
+            cockpit_recovery_receipt.publish_pending(self._path, candidate, receipt_locks)
             receipt = candidate
             return receipt_id
 
         def released(release_id):
             receipt.update(status='pause_released', release_id=release_id, released_at=time.time())
-            atomic_json(self._path, receipt)
+            cockpit_recovery_receipt.publish_pending(self._path, receipt, receipt_locks)
             response['receipt'] = self._public(receipt)
             ready.set()
 

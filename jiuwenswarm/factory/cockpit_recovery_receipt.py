@@ -1,4 +1,4 @@
-"""Read-only projection of an accepted Cockpit receipt and its native pause history."""
+"""Lease and read-only projection of pending Cockpit recovery receipts."""
 
 from contextlib import ExitStack, closing
 import fcntl
@@ -14,6 +14,9 @@ from .gui_wave_isolation import file_lease
 from .gui_wave_recovery import object_file, require, retained_path
 
 
+PENDING_STATUSES = frozenset({'accepted', 'pause_released'})
+
+
 def _incumbent_paths(root, home):
     return root / '.gui-wave.lock', home / 'controller.lock'
 
@@ -22,10 +25,12 @@ def _inode(stat):
     return [stat.st_dev, stat.st_ino]
 
 
-def publish_accepted(path, receipt, locks, root, home):
-    """Publish the claim with an exclusive lease already held on its inode."""
-    receipt['incumbent_locks'] = [_inode(retained_path(lock).stat())
-                                  for lock in _incumbent_paths(root, home)]
+def incumbent_pins(root, home):
+    return [_inode(retained_path(lock).stat()) for lock in _incumbent_paths(root, home)]
+
+
+def publish_pending(path, receipt, locks):
+    """Publish a pending receipt with an exclusive lease already held on its inode."""
     atomic_json(path, receipt, before_publish=lambda pending: locks.enter_context(
         file_lease(pending, 'Another owner holds the pending recovery receipt')))
 
@@ -98,6 +103,7 @@ def _native_event(row, action):
 
 def _reconcile_native(receipt, rows):
     pause_id = receipt['pause_id']
+    published_release = receipt['status'] == 'pause_released'
     reason = f"Cockpit recovery {receipt['receipt_id']}"  # Native run_pause.resume reason.
     releases = [row for row in rows if row[1].get('reason') == reason]
     for index, pause in enumerate(rows):
@@ -105,7 +111,7 @@ def _reconcile_native(receipt, rows):
             continue
         require(_native_event(pause, 'pause') and pause[1]['at'] <= receipt['accepted_at'],
                 'Receipt does not match its native pause')
-        if index == len(rows) - 1 and not releases:
+        if not published_release and index == len(rows) - 1 and not releases:
             return dict(status='reconciliation_required', code='interrupted_before_release',
                         detail='The recovery owner exited with the exact Factory pause still in force. '
                                'Operator reconciliation is required.')
@@ -113,15 +119,19 @@ def _reconcile_native(receipt, rows):
             release = rows[index + 1]
             if (releases == [release] and _native_event(release, 'resume') and release[1]['by'] == 'operator'
                     and release[1].get('pause') == pause_id and receipt['accepted_at'] <= release[1]['at']):
-                return dict(status='reconciliation_required', code='interrupted_after_release',
-                            release_id=release[0], released_at=release[1]['at'],
+                view = dict(status='reconciliation_required', code='interrupted_after_release',
                             detail='Factory committed the exact pause release. Operator reconciliation is required.')
+                if published_release:
+                    require(release[0] == receipt['release_id'], 'Published release differs from native evidence')
+                else:
+                    view.update(release_id=release[0], released_at=release[1]['at'])
+                return view
         break
     raise ValueError('No exact native pause or release evidence')
 
 
-def accepted_status(path, receipt, root, wave_id):
-    """Inspect a claim without writing state, executing recovery or issuing authorization."""
+def pending_status(path, receipt, root, wave_id):
+    """Inspect a pending receipt and its exact owner without changing retained state."""
     try:
         checkpoint = receipt['checkpoint']
         task_id = receipt['task_id']
@@ -130,12 +140,16 @@ def accepted_status(path, receipt, root, wave_id):
                 and receipt['receipt_id'] == 'recovery-' + checkpoint
                 and re.fullmatch(r'[a-f0-9]{32}', receipt['pause_id'])
                 and type(receipt['accepted_at']) in (int, float) and math.isfinite(receipt['accepted_at']),
-                'Malformed accepted recovery receipt')
+                'Malformed pending recovery receipt')
+        if receipt['status'] == 'pause_released':
+            require(re.fullmatch(r'[a-f0-9]{32}', receipt['release_id'])
+                    and type(receipt['released_at']) in (int, float) and math.isfinite(receipt['released_at']),
+                    'Malformed published release')
         home = retained_path(root / wave_id / f'factory-{batch[1]}', directory=True)
         with ExitStack() as stack:
             claim = _open_retained(path, stack)
             with os.fdopen(os.dup(claim)) as stream:
-                require(json.load(stream) == receipt, 'Accepted receipt changed')
+                require(json.load(stream) == receipt, 'Pending receipt changed')
             incumbents = _incumbent_paths(root, home)
             leases = [_open_retained(lock, stack) for lock in incumbents]
             pins = receipt.get('incumbent_locks')
@@ -144,7 +158,7 @@ def accepted_status(path, receipt, root, wave_id):
             try:
                 fcntl.flock(claim, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                # Only the publisher locks this exact accepted inode exclusively.
+                # Only the publisher locks this exact receipt inode exclusively.
                 require(pins is not None, 'Receipt has no exact owner proof')
                 return {}
             # A different owner already using either incumbent lock is ambiguous.

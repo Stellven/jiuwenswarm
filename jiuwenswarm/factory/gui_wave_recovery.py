@@ -549,11 +549,21 @@ def consume_completion(root, campaign_id, iteration, result):
     return campaign['status']
 
 
-def resume_admitted_batch(batch):
+def resume_admitted_batch(batch, *, dispatch_check=None):
     # The caller holds this store's existing Controller flock.
     controller = Controller(batch.home, grants=batch.grants)
+
+    @contextmanager
+    def checked_entry():
+        # Native graph edits use the same SQLite writer lock. Serialize the
+        # admission check at _run entry, then allow ordinary in-run mutations.
+        with controller.store._transaction(inject=False):
+            dispatch_check()
+        yield
+
     try:
-        return asyncio.run(controller._run(batch.task_id, nullcontext()))
+        entry = checked_entry() if dispatch_check is not None else nullcontext()
+        return asyncio.run(controller._run(batch.task_id, entry))
     finally:
         controller.store.close()
 

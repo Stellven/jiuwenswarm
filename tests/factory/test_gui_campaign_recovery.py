@@ -775,6 +775,78 @@ def test_operator_recovery_replays_receipt_after_expiry_and_mutation(operator_re
         assert observer.post(f.route, json=apply).status_code == 403
 
 
+@pytest.mark.parametrize('drift', ['native-hold', 'same-id-release-payload'])
+def test_operator_recovery_checks_exact_dispatch_after_controller_construction(operator_recovery, monkeypatch, drift):
+    from contextlib import closing
+    import hashlib
+    import sqlite3
+    from threading import Event
+
+    from jiuwenswarm.factory.cockpit_recovery import CampaignRecovery, RecoveryScope, RecoveryTarget
+
+    f = operator_recovery
+    f.app()
+
+    async def no_wave(*args, **kwargs):
+        pytest.fail('a changed checkpoint must not launch a wave')
+
+    owner = CampaignRecovery(RecoveryScope(f.root, CAMPAIGN, 1, f.task_id, f.origin, 'fixture-q4-target',
+                                           RecoveryTarget(f.inspect_target, no_wave), dry_run=False), f.auth[1])
+    confirmation = owner.preview()['confirmation']
+    expires, checkpoint, _ = confirmation.split(':')
+    session, campaign, request = (path.read_bytes() for path in (f.state_path, f.ledger, f.request_path))
+    constructed, entered, release_reads = [], [], []
+    original_checkpoint = recovery._factory_pause_checkpoint
+
+    def load_checkpoint(store, task_id, state):
+        paused, release = original_checkpoint(store, task_id, state)
+        if constructed and drift == 'same-id-release-payload':
+            assert task_id == f.task_id and release is not None
+            # The final comparison excludes native graph writers until admission.
+            with closing(sqlite3.connect(f.home / 'factory.sqlite', timeout=0)) as writer:
+                with pytest.raises(sqlite3.OperationalError, match='locked'):
+                    writer.execute('BEGIN IMMEDIATE')
+            release_reads.append(release['obs_id'])
+            release = dict(release, reason='changed read of the same immutable release')
+        return paused, release
+
+    def construct(home, *, grants):
+        assert home == f.home
+        if drift == 'native-hold':
+            with Store(home) as editor:
+                Controller(store=editor).operator(f.task_id, 'hold', 'deliver', 'Native hold during construction')
+        constructed.append(home)
+        return Controller(home, grants=grants)
+
+    def scheduler_entry(self, task_id, state):
+        entered.append(task_id)
+        return {'outcome': 'waiting'}
+
+    monkeypatch.setattr(recovery, 'Controller', construct)
+    monkeypatch.setattr(recovery, '_factory_pause_checkpoint', load_checkpoint)
+    monkeypatch.setattr(Controller, '_run', f.native_run)
+    monkeypatch.setattr(Controller, '_scheduler_end', scheduler_entry)
+    owner._restore(expires, checkpoint, hashlib.sha256(confirmation.encode()).hexdigest(), {}, Event())
+
+    result = owner.status()
+    assert (result['status'], result['continuation']) == ('continuation_blocked', 'native_recovery_checkpoint_changed')
+    assert constructed == [f.home] and not entered
+    with Store(f.home) as store:
+        pause, release = run_pause.records(store, f.task_id)
+        assert pause['obs_id'] == f.pause_id and release['pause'] == f.pause_id
+        assert result['release_id'] == release['obs_id']
+        assert release['reason'] == f"Cockpit recovery {result['receipt_id']}"
+        if drift == 'native-hold':
+            node, = taskgraph.plan_get(store, f.task_id)['nodes']
+            assert node['hold'] == 'Native hold during construction'
+        else:
+            assert release_reads == [release['obs_id']]
+    assert (session, campaign, request) == tuple(path.read_bytes() for path in (f.state_path, f.ledger, f.request_path))
+    before = snapshot(f.root)
+    assert owner.apply(confirmation) == result
+    assert snapshot(f.root) == before
+
+
 def test_operator_recovery_hands_retained_source_to_the_pinned_runtime(operator_recovery, monkeypatch):
     import time
 
@@ -789,6 +861,7 @@ def test_operator_recovery_hands_retained_source_to_the_pinned_runtime(operator_
         assert home == f.home and grants == ['workspace.read']
 
         async def actor(_query):
+            assert not ctrl.store._db.in_transaction
             assert run_pause.current(ctrl.store, f.task_id) is None
             manager = LabManager(ctrl.store, route='mailbox')
             manager.send(f.task_id, f.package, 'candidate', actor_node='deliver')

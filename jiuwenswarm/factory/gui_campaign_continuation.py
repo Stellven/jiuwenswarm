@@ -3,6 +3,7 @@ import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+import sqlite3
 import time
 
 from . import gui_wave_executor as wave
@@ -10,7 +11,7 @@ from . import gui_wave_recovery as recovery, run_pause
 from .contract import atomic_json
 from .gui_wave_isolation import file_lease, gpu_locks
 from .scheduler_actions import authorize_transport_repair
-from .store import Store, encoded
+from .store import FactoryError, Store, encoded
 
 
 @dataclass
@@ -23,6 +24,10 @@ class Stage:
     batches: list = field(default_factory=list)
     completion: dict | None = None
     native_pins: dict | None = None
+
+
+class _DispatchCheckpointChanged(recovery.RecoveryError):
+    pass
 
 
 def _stage_checkpoint(stage, *, release=None):
@@ -206,7 +211,7 @@ def _lock_stores(locks, stage, owned):
 
 
 def _continue_locked(root, campaign_id, anchor, stage, locks, *, runtime=None, gpus=None,
-                     lease=None, owned=None, validate_runtime=None):
+                     lease=None, owned=None, validate_runtime=None, dispatch_check=None):
     runnable = {'resume_batch', 'continue_wave', 'start_next_iteration'}
     execute = runtime.execute_wave if runtime else wave.execute_wave
     while True:
@@ -229,7 +234,8 @@ def _continue_locked(root, campaign_id, anchor, stage, locks, *, runtime=None, g
                 validate_runtime(stage)
                 pinned, _ = recovery._gpu_pin(stage.directory)
                 recovery.require(not pinned or set(gpus) == pinned, 'Physical GPUs differ from retained Lab pins')
-            refreshed = _stage(root, campaign_id, anchor, q4=runtime is not None)
+            refreshed = (dispatch_check() if dispatch_check is not None
+                         else _stage(root, campaign_id, anchor, q4=runtime is not None))
             recovery.require(refreshed.report == stage.report, 'Wave state changed while acquiring ownership')
             stage = refreshed
             idx = stage.report['iteration']
@@ -239,7 +245,8 @@ def _continue_locked(root, campaign_id, anchor, stage, locks, *, runtime=None, g
                 _begin_iteration(stage)
             elif action == 'resume_batch':
                 batch = stage.batches[-1]
-                status = recovery.resume_admitted_batch(batch)
+                status = recovery.resume_admitted_batch(batch, dispatch_check=dispatch_check)
+                dispatch_check = None
                 if status.get('outcome') != 'delivered':
                     return dict(stage.report, action='factory_batch_unsettled')
             else:
@@ -291,11 +298,20 @@ def resume_paused_campaign(root, campaign_id, anchor, task_id, *, runtime, autho
                                        expected=batch.pause, verify=verify, repair=repair)
         released(release['obs_id'])
         expected = _stage_checkpoint(stage, release=release)
+
+        def checked_stage():
+            try:
+                current = _stage(root, campaign_id, anchor, q4=True)
+            except (ValueError, OSError, TypeError, KeyError, FactoryError, sqlite3.Error) as exc:
+                raise _DispatchCheckpointChanged('The released Factory checkpoint could not be verified') from exc
+            if current.report.get('checkpoint') != expected:
+                raise _DispatchCheckpointChanged('The released Factory checkpoint changed')
+            return current
+
         try:
-            resumed = _stage(root, campaign_id, anchor, q4=True)
-        except recovery.RecoveryError:
-            resumed = None
-        if resumed is None or resumed.report.get('checkpoint') != expected:
+            resumed = checked_stage()
+            return _continue_locked(root, campaign_id, anchor, resumed, locks, runtime=runtime, gpus=gpus,
+                                    lease=lease, owned=owned, validate_runtime=validate_runtime,
+                                    dispatch_check=checked_stage)
+        except _DispatchCheckpointChanged:
             return dict(stage.report, action='native_recovery_checkpoint_changed')
-        return _continue_locked(root, campaign_id, anchor, resumed, locks, runtime=runtime, gpus=gpus,
-                                lease=lease, owned=owned, validate_runtime=validate_runtime)
