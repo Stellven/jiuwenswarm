@@ -35,4 +35,5 @@ jobs:
             tests/factory/test_bigjump_ccs.py \
           tests/factory/test_cc_roster_bluezone.py \
           tests/factory/test_post_cartesian_predictor.py \
-          tests/factory/test_scheduler_ccs_and_ir_recorder.py
+          tests/factory/test_scheduler_ccs_and_ir_recorder.py \
+          tests/factory/test_gui_wave_frozen_input.py
