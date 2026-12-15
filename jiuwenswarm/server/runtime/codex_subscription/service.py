@@ -27,16 +27,10 @@ def governed_tool_config():
             'features.goals': False, 'tools.experimental_request_user_input.enabled': False}
 
 _TEXT_ONLY_ITEM_TYPES = frozenset({"userMessage", "agentMessage", "reasoning", "plan"})
-# Output notifications defined by the native app-server ServerNotification schema.
-_TURN_OUTPUT_NOTIFICATIONS = frozenset({
-    "item/agentMessage/delta",
-    "item/plan/delta",
-    "item/reasoning/summaryPartAdded",
-    "item/reasoning/summaryTextDelta",
-    "item/reasoning/textDelta",
-    "turn/diff/updated",
-    "turn/plan/updated",
-})
+_TURN_OUTPUT_NOTIFICATIONS = frozenset({"turn/diff/updated", "turn/plan/updated"})
+# An accepted event in an output family may report partial model output even
+# when its suffix is new to this bridge.
+_ITEM_OUTPUT_PREFIXES = ("item/agentMessage/", "item/reasoning/", "item/plan/")
 
 
 def _validate_text_only_event(method, params):
@@ -492,6 +486,7 @@ class SubscriptionService:
                         # never accept an unexpected server-side model change.
                         raise CodexError("MODEL_REROUTED")
                     if (method in _TURN_OUTPUT_NOTIFICATIONS
+                            or method.startswith(_ITEM_OUTPUT_PREFIXES)
                             or (method in {'item/started', 'item/completed'}
                                 and params['item']['type'] != 'userMessage')):
                         output_seen = True

@@ -251,13 +251,16 @@ async def test_audit_failure_vetoes_fallback_and_success(offline_bridge):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
-async def test_unknown_notification_does_not_veto_strict_capacity(offline_bridge):
+@pytest.mark.parametrize('family', ['agentMessage', 'reasoning', 'plan'])
+async def test_unknown_item_output_vetoes_capacity_fallback(offline_bridge, family):
     bridge = offline_bridge
     bridge.scenario([dict(OVERLOAD, before_terminal=[
-        ('item/agentMessage/futureStatus', {}),
+        (f'item/{family}/futureOutput', {'delta': 'Synthetic partial output'}),
     ]), FINAL])
-    assert (await actor_turn(bridge))[-1]['event_type'] == 'chat.final'
-    assert check_attempts(bridge, [MODEL, ALTERNATES[0]])[0]['fallback_eligibility'] == 'eligible'
+    events = await actor_turn(bridge)
+    assert events[-1]['code'] == 'model_capacity_unavailable'
+    assert check_attempts(bridge, [MODEL])[0]['fallback_eligibility'] == 'output_observed'
+    assert not bridge.effects()
 
 
 @pytest.mark.asyncio
