@@ -37,6 +37,17 @@ def _read(work, *args):
     return result.stdout
 
 
+def _digest(work, digest_path, quote):
+    digest_path.write_text(json.dumps({
+        'schema': 'intent.resource-digest/1', 'doc_id': DOC_ID, 'template': 'spec_constraints',
+        'chunks_covered': ['C1'], 'items': [{
+            'chunk_id': 'C1', 'locator': 'C1', 'category': 'method_claim',
+            'statement': 'Read the source description.', 'verbatim_quote': quote,
+        }],
+    }), encoding='utf-8')
+    return _cli('check-digest', '--work-dir', str(work), '--digest', str(digest_path))
+
+
 def _verify(work, *, admitted):
     result = _cli('verify', '--work-dir', str(work))
     output = result.stdout + result.stderr
@@ -167,9 +178,10 @@ def test_indistinguishable_legacy_receipt_needs_fresh_coverage(tmp_path):
     _planner_admit(work, source)
 
 
-def _pdf(text):
-    # One-page PDF with a WinAnsi font, generated locally from a text stream.
-    stream = b'BT /F1 12 Tf 36 700 Td (' + text.encode('cp1252') + b') Tj ET'
+def _pdf(text, rectangle_width=20):
+    # One-page PDF with a visible rectangle and a WinAnsi text stream.
+    stream = b'36 650 %d 20 re f\n' % rectangle_width
+    stream += b'BT /F1 12 Tf 36 700 Td (' + text.encode('cp1252') + b') Tj ET'
     objects = [
         b'<< /Type /Catalog /Pages 2 0 R >>',
         b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
@@ -187,6 +199,67 @@ def _pdf(text):
     pdf += b'xref\n0 6\n0000000000 65535 f \n'
     pdf += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
     return pdf + b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref
+
+
+@pytest.mark.parametrize('receipt_kind', ['read', 'receipt'], ids=['read-doc', 'check-digest'])
+def test_pdf_receipt_requires_current_source_pin_even_with_identical_extraction(tmp_path, receipt_kind):
+    pytest.importorskip('pypdf')
+    work = tmp_path / 'intent'
+    profile = tmp_path / 'profile.pdf'
+    quote = 'Observed CUDA profile'
+    body = quote + ' ' + 'a' * 3680
+    original = _pdf(body, rectangle_width=20)
+    changed = _pdf(body, rectangle_width=90)
+    old_sha = hashlib.sha256(original).hexdigest()
+    new_sha = hashlib.sha256(changed).hexdigest()
+    assert new_sha != old_sha and len(changed) == len(original)
+
+    def record_receipt():
+        if receipt_kind == 'read':
+            assert body in _read(work, '--chunk', 'C1')
+        else:
+            result = _digest(work, tmp_path / 'digest.json', quote)
+            assert result.returncode == 0 and 'DIGEST OK' in result.stdout, result.stdout + result.stderr
+
+    _ground(work, profile, original)
+    chunks_path = work / 'extracted_docs' / f'{DOC_ID}.chunks.json'
+    chunks = chunks_path.read_bytes()
+    receipt_path = chunks_path.with_name(f'{DOC_ID}.{receipt_kind}.json')
+    record_receipt()
+    old_receipt = receipt_path.read_bytes()
+
+    _ground(work, profile, original)
+    assert receipt_path.read_bytes() == old_receipt
+    _verify(work, admitted=True)
+    _planner_admit(work, original)
+    (work / 'contract.yaml').unlink()
+
+    _ground(work, profile, changed)
+    request = json.loads((work / 'request.json').read_bytes())
+    assert request['workspace_resources']['documents'][0]['sha256'] == new_sha
+    assert chunks_path.read_bytes() == chunks
+    assert receipt_path.read_bytes() == old_receipt
+    _verify(work, admitted=False)
+    assert json.loads(old_receipt)['source_sha256'] == old_sha
+
+    if receipt_kind == 'read':
+        _read(work, '--offset', '0', '--limit', '1')
+        partial = json.loads(receipt_path.read_bytes())
+        assert partial['read_byte_ranges'] == [[0, 1]]
+        assert partial['read_chunks'] == []
+        _verify(work, admitted=False)
+
+    record_receipt()
+    fresh = json.loads(receipt_path.read_bytes())
+    assert fresh['source_sha256'] == new_sha
+    assert fresh['chunks_sha256'] == hashlib.sha256(chunks).hexdigest()
+    _verify(work, admitted=True)
+    _planner_admit(work, changed)
+
+    (work / 'contract.yaml').unlink()
+    del fresh['source_sha256']
+    receipt_path.write_text(json.dumps(fresh), encoding='utf-8')
+    _verify(work, admitted=False)
 
 
 @pytest.mark.parametrize('ext', ['md', 'txt', 'pdf'])
@@ -212,15 +285,7 @@ def test_extraction_cannot_be_replaced_under_original_source_pin(tmp_path, ext):
     reread = _cli('read-doc', '--work-dir', str(work), DOC_ID, '--chunk', 'C1')
     assert reread.returncode == 1 and 'cafê' not in reread.stdout, reread.stdout[:300] + reread.stderr
     assert receipt_path.read_bytes() == original_receipt
-    digest_path = tmp_path / 'digest.json'
-    digest_path.write_text(json.dumps({
-        'schema': 'intent.resource-digest/1', 'doc_id': DOC_ID, 'template': 'spec_constraints',
-        'chunks_covered': ['C1'], 'items': [{
-            'chunk_id': 'C1', 'locator': 'C1', 'category': 'method_claim',
-            'statement': 'Read the source description.', 'verbatim_quote': 'original cafê',
-        }],
-    }), encoding='utf-8')
-    digest = _cli('check-digest', '--work-dir', str(work), '--digest', str(digest_path))
+    digest = _digest(work, tmp_path / 'digest.json', 'original cafê')
     assert digest.returncode == 1 and 'extraction differs from the grounded source' in digest.stdout
     assert not chunks_path.with_name(f'{DOC_ID}.receipt.json').exists()
     bypass = _cli('verify', '--work-dir', str(work), '--allow-undigested-docs')

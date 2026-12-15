@@ -565,10 +565,13 @@ def _load_state(chunk_file, kind):
     return state if isinstance(state, dict) else {}
 
 
-def _fresh_state(chunk_file, kind, chunks_sha):
-    """Return the receipt/read state stored for exactly this chunk-file snapshot, or {} when missing or stale."""
-    state = _load_state(chunk_file, kind)
-    return state if state.get('chunks_sha256') == chunks_sha else {}
+def _state_pin(doc):
+    return {key: doc[key] for key in ('doc_id', 'source_sha256', 'chunks_sha256')}
+
+
+def _fresh_state(state, doc):
+    """Accept a receipt only for the verified source pin and extraction."""
+    return state if all(state.get(key) == value for key, value in _state_pin(doc).items()) else {}
 
 
 def _write_state(chunk_file, kind, state):
@@ -596,10 +599,9 @@ def _is_str_list(value, allow_empty=False):
     return isinstance(value, list) and all(isinstance(x, str) for x in value) and (allow_empty or bool(value))
 
 
-def _valid_receipt(receipt, doc_id):
+def _valid_receipt(receipt):
     return (
-        receipt.get('doc_id') == doc_id
-        and type(receipt.get('verified_items')) is int
+        type(receipt.get('verified_items')) is int
         and receipt['verified_items'] >= 1
         and _is_str_list(receipt.get('covered_chunks'))
         and _is_str_list(receipt.get('digest_sha256s'))
@@ -639,9 +641,9 @@ def _covered_chunk_ids(chunks, ranges):
     return covered
 
 
-def _read_chunk_ids(chunk_file, chunks_sha, doc):
-    state = _fresh_state(chunk_file, 'read', chunks_sha)
-    if state.get('doc_id') != doc['doc_id']:
+def _read_chunk_ids(chunk_file, doc):
+    state = _fresh_state(_load_state(chunk_file, 'read'), doc)
+    if not state:
         return set()
     chunks = doc['chunks']
     total_bytes = sum(len(chunk['text'].encode('utf-8')) for chunk in chunks)
@@ -666,18 +668,16 @@ def _record_read(chunk_file, doc, size, spans):
     else:
         raise OSError('Could not lock the grounded document read receipt')
     try:
-        chunks_sha = doc['chunks_sha256']
-        if _chunks_sha256(chunk_file) != chunks_sha:
+        if _chunks_sha256(chunk_file) != doc['chunks_sha256']:
             raise OSError('Grounded document changed during read-doc; retry against the new snapshot')
         state = _load_state(chunk_file, 'read')
-        same_doc = state.get('doc_id') == doc['doc_id']
-        prior = _read_ranges(state, size) if same_doc and state.get('chunks_sha256') == chunks_sha else []
+        prior = _read_ranges(_fresh_state(state, doc), size)
         coverage = _merge_read_ranges(prior + spans)
         updated = {
-            'doc_id': doc['doc_id'], 'chunks_sha256': chunks_sha,
+            **_state_pin(doc),
             'read_chunks': _covered_chunk_ids(doc['chunks'], coverage), 'read_byte_ranges': coverage,
         }
-        if same_doc:
+        if state.get('doc_id') == doc['doc_id']:
             if 'legacy_read_observation' in state:
                 updated['legacy_read_observation'] = state['legacy_read_observation']
             elif 'read_byte_ranges' not in state and _is_str_list(state.get('read_chunks')):
@@ -704,7 +704,6 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
             doc = ground.load_doc(work, doc_id, documents)
             if doc['tier'] == 'inline':
                 continue
-            chunks_sha = doc['chunks_sha256']
             chunks = doc['chunks']
             hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
             chunk_ids = {c['chunk_id'] for c in chunks}
@@ -716,10 +715,10 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
             bypassed = True
             continue
         chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
-        receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
-        if not _valid_receipt(receipt, doc_id):
+        receipt = _fresh_state(_load_state(chunk_file, 'receipt'), doc)
+        if not _valid_receipt(receipt):
             receipt = {}
-        read = _read_chunk_ids(chunk_file, chunks_sha, doc)
+        read = _read_chunk_ids(chunk_file, doc)
         if not (receipt or chunk_ids <= read):
             print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
@@ -876,8 +875,7 @@ def cmd_check_digest(args):
             if doc['tier'] != 'chunked' or not covered:
                 continue
             _write_state(chunk_file, 'receipt', {
-                'doc_id': doc_id,
-                'chunks_sha256': doc['chunks_sha256'],
+                **_state_pin(doc),
                 'verified_items': sum(verified[(doc_id, cid)] for cid in covered),
                 'covered_chunks': covered,
                 'uncovered_hard_signal_chunks': uncovered_ids.get(doc_id, []),

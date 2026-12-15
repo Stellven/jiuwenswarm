@@ -509,6 +509,9 @@ def load_doc(work_dir, doc_id, documents=None):
         raise PreflightError(f'document "{doc_id}" is not declared in the current ground snapshot')
     doc, source = documents[doc_id]
     if doc.get('tier') == 'chunked':
+        source_sha = source.get('sha256')
+        if not isinstance(source_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', source_sha):
+            raise PreflightError(f'document "{doc_id}": grounded source SHA-256 is invalid; run ground')
         chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
         try:
             chunk_bytes = chunk_file.read_bytes()
@@ -525,7 +528,7 @@ def load_doc(work_dir, doc_id, documents=None):
         chunks = payload.get('chunks') if isinstance(payload, dict) else None
         if not isinstance(chunks, list) or not chunks or payload.get('doc_id') != doc_id:
             raise PreflightError(f'document "{doc_id}": grounded extraction is invalid')
-        return dict(payload, tier='chunked', chunks_sha256=chunks_sha)
+        return dict(payload, tier='chunked', source_sha256=source_sha, chunks_sha256=chunks_sha)
     if doc.get('tier') != 'inline' or not isinstance(doc.get('text'), str):
         raise PreflightError(f'document "{doc_id}": inline grounding is invalid')
     text = doc['text']
