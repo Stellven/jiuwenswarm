@@ -219,4 +219,5 @@ def test_same_evidence_retries_remain_bounded(store, tmp_path, monkeypatch, infr
     else:
         actions.retry_check_errors(store, TASK)
         assert len(reservations) == len(history(store)) == 2  # SC-04: missing reviewer is stable_defect, halts without extra retry
-        assert 'still errored after 2 retries' in run_pause.current(store, TASK)['reason']
+        pause = run_pause.current(store, TASK)
+        assert pause['automatic_retries'] == 1 and 'still errored after 1 retry' in pause['reason']

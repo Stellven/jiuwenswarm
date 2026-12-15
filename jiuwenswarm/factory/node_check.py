@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
+import errno
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -123,6 +125,32 @@ class ExecutionError(CheckError):
 
 class TransientTransportError(ExecutionError):
     """A transient transport, timeout, or process-spawn error eligible for bounded retry."""
+
+
+class SourceArchiveBusy(TransientTransportError):
+    """Verified transient receipt-archive failure before a reviewer is called."""
+
+
+class SourceArchiveError(ExecutionError):
+    """The host cannot read the receipt archive."""
+
+
+class SourcePromptOverflow(ExecutionError):
+    def __init__(self, size):
+        super().__init__(f'Complete Source Workbench prompt requires {size} bytes; '
+                         f'limit is {source_check_evidence.MAX_PROMPT_BYTES}')
+
+
+def _source_archive_busy(exc):
+    if isinstance(exc, sqlite3.OperationalError):
+        code = getattr(exc, 'sqlite_errorcode', None)
+        if code is not None:
+            return (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+        # Injected errors and SQLite bindings without result codes expose only the canonical message.
+        return str(exc) in {'database is locked', 'database is busy', 'database table is locked',
+                            'database schema is locked'}
+    return isinstance(exc, OSError) and exc.errno in {
+        errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ESTALE, errno.ETIMEDOUT}
 
 
 def _is_deterministic_only(spec):
@@ -1427,9 +1455,7 @@ def _role_prompt(role, packet):
                         'A historical error may have been resolved by later verified evidence. '
                         'For a pass, judge every numbered rule in the sealed Rules section exactly once. '
                         'Use the number alone as the rule ID. For each passing rule, use rule_evidence to identify '
-                        'its assigned citations and the scope for each output. Cite exactly the IDs assigned to '
-                        'that rule for this packet, even when an older receipt describes the same contents. '
-                        'In judgment, give those scopes and '
+                        'its assigned citations and the scope for each output. In judgment, give those scopes and '
                         'a fact keyed by each citation, using the exact inline checkout, commit, patch, artifact '
                         'or file identity. For files include the preimage for mutations, the lowest numbered '
                         'verified excerpt when supplied, the verified byte span with lowest start and then end '
@@ -1508,25 +1534,30 @@ def _checked_role_reply(raw, role, packet):
     return reply, True
 
 
-def _role_decision(reviewer, role, packet, workspace, *, retain_reply=None):
-    prompt = _role_prompt(role, packet)
+def _role_decision(reviewer, role, packet, workspace, *, retain_reply=None, prompt=None, on_invoke=None):
+    if prompt is None:
+        prompt = _role_prompt(role, packet)
     session_id = packet.get('session_id') or uuid.uuid4().hex
     correction = ''
     source_review = _review_schema(role, packet) is SOURCE_CHECKER_SCHEMA
     for attempt in range(2):
         request = correction + prompt
-        if source_review and len(request.encode()) > source_check_evidence.MAX_PROMPT_BYTES:
-            raise source_check_evidence.CoverageError('source_prompt_budget',
-                'Complete Source Workbench review exceeds the prompt budget. Narrow the submitted source scope.')
-        if len(request.encode()) > MAX_REVIEW_BYTES:
+        size = len(request.encode())
+        if source_review and size > source_check_evidence.MAX_PROMPT_BYTES:
+            raise SourcePromptOverflow(size)
+        if size > MAX_REVIEW_BYTES:
             raise ExecutionError(f'{role} review exceeds {MAX_REVIEW_BYTES} bytes with complete evidence')
         if isinstance(reviewer, JiuwenReviewer):
+            if on_invoke:
+                on_invoke()
             raw = reviewer(request, role=role, session_id=session_id)
         else:
             with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
                 work = Path(private) / 'work'
                 shutil.copytree(workspace, work, symlinks=True)
                 options = {'raw_reply': True} if source_review and isinstance(reviewer, CommandReviewer) else {}
+                if on_invoke:
+                    on_invoke()
                 raw = reviewer(request, role=role, workspace=work, **options)
         if retain_reply is not None:
             if isinstance(raw, str):
@@ -1561,9 +1592,26 @@ def source_reviewer_response_error(result):
         } or result.get('evidence_diagnostic') in {'source_verdict_unbound', 'source_verdict_invalid'})
 
 
+def source_reviewer_repairable(result):
+    return (result.get('output') == f'cc:{source_check_evidence.CC}' and result['outcome'] == 'error'
+            and (source_reviewer_response_error(result) or result.get('reviewer_diagnostic') in {
+                'source_reviewer_failed', 'source_reviewer_transport'}))
+
+
+def source_host_overflow(result):
+    return (result.get('output') == f'cc:{source_check_evidence.CC}' and result['outcome'] == 'error'
+            and (result.get('host_diagnostic') or result.get('evidence_diagnostic')) == 'source_prompt_budget')
+
+
+def source_archive_retryable(result):
+    return (result.get('output') == f'cc:{source_check_evidence.CC}' and result['outcome'] == 'error'
+            and result.get('error_kind') == 'transient_transport'
+            and result.get('host_diagnostic') == 'source_archive_busy' and result.get('reviewer_invoked') is False)
+
+
 def review_inconclusive(result):
     """Identify a review that needs different evidence before it can be decided."""
-    if (result['outcome'] != 'error' or source_reviewer_response_error(result)
+    if (result['outcome'] != 'error' or source_reviewer_response_error(result) or source_host_overflow(result)
             or result.get('error_kind') in {'stable_defect', 'transient_transport'}):
         return False
     if result.get('evidence_diagnostic'):
@@ -1656,6 +1704,10 @@ def node_request_superseded(host, task_id, node, request, *, parts=None):
                 return False
         request = packet
     try:
+        if output == f'cc:{source_check_evidence.CC}' and 'source_evidence_stamp' in request:
+            context, _ = _context(host, host.get_task(task_id), node, strict=node['state'] != 'done')
+            if context and request['source_evidence_stamp'] != _source_evidence_stamp(host, task_id, node, context):
+                return True
         if output == 'node':
             if parts is None:
                 parts = signoffs(host, task_id, node)
@@ -2433,6 +2485,7 @@ class NodeChecks:
                 req['source_evidence_stamp'] = _source_evidence_stamp(self.store, task_id, node, context)
             req['key'] = _sha(req)
             last = requests_for(self.store, task_id, node, selector)
+            recovery = None
             if last and last[-1]['generation'] == req['generation']:
                 current, _ = decisive(self.store, task_id, node, selector)
                 stale = selector == 'node' and (
@@ -2440,9 +2493,13 @@ class NodeChecks:
                     or node_request_superseded(self.store, task_id, node, last[-1]))
                 if current is None and not stale and (selector == 'node' or last[-1]['key'] == req['key']):
                     raise CheckError(f'{selector}: request {last[-1]["seq"]} is already in progress')
-                if current and current['key'] == req['key'] and (
-                        current['outcome'] != 'error' or current.get('evidence_diagnostic') or
-                        current.get('reviewer_diagnostic')):
+                if source_review and current and current['key'] == req['key'] and source_reviewer_repairable(current):
+                    from .run_pause import source_review_authorization
+                    recovery = source_review_authorization(self.store, task_id, current['obs_id'])
+                if (not recovery and current and current['key'] == req['key']
+                        and current.get('evidence_diagnostic') != 'source_prompt_budget'
+                        and (current['outcome'] != 'error' or current.get('evidence_diagnostic')
+                             or current.get('reviewer_diagnostic') or current.get('host_diagnostic'))):
                     active_parts, active_verdict, _ = _decision_state(self.store, task_id, node)
                     active = active_verdict if selector == 'node' else active_parts.get(parts[selector]['cc'])
                     if active and active['obs_id'] == current['obs_id'] and not any(
@@ -2454,10 +2511,12 @@ class NodeChecks:
                 if selector == 'node' and not stale and current and _has_agent_judgment(current) and current['outcome'] != 'error':
                     raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
             cached = None
-            if source_review:
+            if source_review and not recovery:
                 for row in reversed(current_checks(self.store, task_id, node, selector)):
                     if row['key'] != req['key'] or row['state'] != 'finished' or row['outcome'] == 'superseded':
                         continue
+                    if row.get('evidence_diagnostic') == 'source_prompt_budget':
+                        break  # Reevaluate overflow recorded with the former, larger prompt.
                     if row['outcome'] == 'error' and (row.get('error_kind') == 'transient_transport' or not (
                             row.get('evidence_diagnostic') or row.get('reviewer_diagnostic'))):
                         continue
@@ -2469,10 +2528,13 @@ class NodeChecks:
                     cached = row
                     break
             req['request_seq'] = self._request(task_id, node_id, selector, req,
-                                               expected_seq=last[-1]['seq'] if last else 0)
+                                               expected_seq=last[-1]['seq'] if last else 0, recovery=recovery)
+            if req['request_seq'] is None:
+                raise CheckError(f'{selector}: the authorized review is no longer current; check status')
             if cached:
                 # Reuse the evidence and judgment under a new reservation so this candidate decides status.
-                values = {k: v for k, v in cached.items() if k not in ('obs_id', 'source_artifacts')}
+                values = {k: v for k, v in cached.items()
+                          if k not in ('obs_id', 'source_artifacts', 'recovery', 'reviewer_invoked', 'automatic_retries')}
                 row = self._record(task_id, node_id, dict(values, request_seq=req['request_seq'],
                                    reused_from=cached['obs_id']), cached['source_artifacts'])
                 return dict(row, cached=True)
@@ -2504,7 +2566,7 @@ class NodeChecks:
                         raise ExecutionError(f'{selector} passed without a recorded reviewer judgment; submit a new check')
                     return row
             with dispatched_catalog(self.store, task_id, req['catalog_roots']):
-                return self._judge(req, task_id, node_id, selector)
+                return self._judge(req, task_id, node_id, selector, recovery=reserved['values'].get('recovery'))
 
     def _deterministic_node_check(self, task, node, context, binding, req, values, subjects):
         """CE-01 / CC-05: Verify native producer/receiver facts once without any semantic LLM turn."""
@@ -2564,7 +2626,7 @@ class NodeChecks:
                                      likely_cause='work', severity='blocker'))
         values.update(outcome=row['outcome'], reason=row['reason'], decided_by='host')
 
-    def _judge(self, req, task_id, node_id, selector):
+    def _judge(self, req, task_id, node_id, selector, *, recovery=None):
         from .final_binding import binding_record, require_binding_current, require_final
         started_mono = time.monotonic()
         role = 'node_verifier' if selector == 'node' else 'checker'
@@ -2572,7 +2634,16 @@ class NodeChecks:
                       measurements=[], session_id=None, agent_reply=None)
         artifacts = []
         invoked_reviewer = False
+
+        def mark_invoked():
+            nonlocal invoked_reviewer
+            invoked_reviewer = True
+
         source_review = selector == f'cc:{source_check_evidence.CC}'
+        if recovery:
+            values['recovery'] = recovery
+            if recovery['kind'] == 'archive_retry':
+                values['automatic_retries'] = recovery['number']
         try:
             node = self._node(task_id, node_id)
             if node_request_superseded(self.store, task_id, node, req):
@@ -2583,8 +2654,12 @@ class NodeChecks:
             if not deterministic_only:
                 reviewer = self.reviewer
                 if reviewer is None:
+                    if source_review:
+                        values['reviewer_diagnostic'] = 'source_reviewer_failed'
                     raise ExecutionError(f'No reviewer configured for {selector}')
                 if not req['reviewer'] or reviewer.identity != req['reviewer']:
+                    if source_review:
+                        values['reviewer_diagnostic'] = 'source_reviewer_failed'
                     raise ExecutionError('Configured reviewer differs from the reserved reviewer')
             binding = binding_record(self.store, task_id, node_id, req['binding'])
             require_binding_current(self.store, task_id, node_id, binding)
@@ -2613,6 +2688,7 @@ class NodeChecks:
                 artifacts.extend(dict.fromkeys(artifact for refs in values.get('build_evidence_artifacts', {}).values()
                                                for artifact in refs))
                 if packet is not None:
+                    prompt = None
                     packet['runtime_probes'] = runtime
                     values['session_id'] = uuid.uuid4().hex
                     packet['session_id'] = values['session_id']
@@ -2625,12 +2701,11 @@ class NodeChecks:
                         artifacts.append(aid)
                     elif packet['cc'] == source_check_evidence.CC:
                         packet = self._bound_source_checker(req, values, packet, packet.pop('traces'))
-                        prompt = _role_prompt(role, packet).encode()
-                        if len(prompt) > source_check_evidence.MAX_PROMPT_BYTES:
-                            raise source_check_evidence.CoverageError('source_prompt_budget',
-                                f'Complete Source Workbench prompt requires {len(prompt)} bytes; '
-                                f'limit is {source_check_evidence.MAX_PROMPT_BYTES}')
-                        values.update(packet_sha256=_sha(packet), source_checker_prompt=self._retain_source_review(prompt))
+                        prompt = _role_prompt(role, packet)
+                        data = prompt.encode()
+                        if len(data) > source_check_evidence.MAX_PROMPT_BYTES:
+                            raise SourcePromptOverflow(len(data))
+                        values.update(packet_sha256=_sha(packet), source_checker_prompt=self._retain_source_review(data))
                     else:
                         values['packet_sha256'] = _sha(packet)
                     inconclusive = None
@@ -2638,9 +2713,9 @@ class NodeChecks:
                         values['source_checker_reply'] = self._retain_source_review(data)
 
                     try:
-                        invoked_reviewer = True
                         reply, passed = _role_decision(reviewer, role, packet, workspace,
-                                                       retain_reply=retain_reply if source_review else None)
+                                                       retain_reply=retain_reply if source_review else None,
+                                                       prompt=prompt, on_invoke=mark_invoked)
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
                     if source_review:
@@ -2701,6 +2776,12 @@ class NodeChecks:
                           reviewer_diagnostic=exc.code, reason=str(exc))
             values['findings'].append(dict(severity='blocker', what=str(exc),
                                            evidence=values['source_checker_audit']['artifact_id']))
+        except SourcePromptOverflow as exc:
+            values.update(error_kind='stable_defect', host_diagnostic='source_prompt_budget', reason=str(exc))
+        except SourceArchiveBusy as exc:
+            values.update(error_kind='transient_transport', host_diagnostic='source_archive_busy', reason=str(exc))
+        except SourceArchiveError as exc:
+            values.update(error_kind='stable_defect', host_diagnostic='source_archive_unavailable', reason=str(exc))
         except source_check_evidence.CoverageError as exc:
             values.update(passed=False, outcome='error', error_kind='missing_input',
                           evidence_diagnostic=exc.code, reason=str(exc))
@@ -2714,11 +2795,17 @@ class NodeChecks:
                     error_kind = 'stable_defect'
                 detail = ('Source Workbench reviewer transport failed' if error_kind == 'transient_transport'
                           else 'Source Workbench reviewer did not return a usable decision')
-                if error_kind == 'stable_defect':
-                    values['reviewer_diagnostic'] = 'source_reviewer_failed'
+                values['reviewer_diagnostic'] = ('source_reviewer_transport' if error_kind == 'transient_transport'
+                                                 else 'source_reviewer_failed')
+            elif source_review:
+                error_kind = 'stable_defect'
+                detail = ('Source Workbench reviewer configuration differs from its reservation'
+                          if 'reviewer_diagnostic' in values else 'Source Workbench host preparation failed')
             else:
                 detail = f'{type(exc).__name__}: {exc}'
             values.update(passed=False, outcome='error', error_kind=error_kind, reason=detail, agent_reply=None)
+        if source_review:
+            values['reviewer_invoked'] = invoked_reviewer
         if invoked_reviewer:
             try:
                 from . import telemetry
@@ -2769,8 +2856,10 @@ class NodeChecks:
             try:
                 with Host.archived_calls(ccstore) as read:
                     projection, problems = policy.project(packet, traces, read)
-            except OSError as exc:
-                raise TransientTransportError('Source Workbench receipt archive could not be read') from exc
+            except (OSError, sqlite3.DatabaseError) as exc:
+                if _source_archive_busy(exc):
+                    raise SourceArchiveBusy('Source Workbench receipt archive is temporarily unavailable') from exc
+                raise SourceArchiveError('Source Workbench receipt archive cannot be read') from exc
         else:
             def unavailable(call):
                 raise ValueError('Capsule call archive unavailable')
@@ -3448,7 +3537,7 @@ class NodeChecks:
             request['runtime_check_revision'] = provenance
         return self._launch(request, subject, context['background'])
 
-    def _request(self, task_id, node_id, output, request, *, expected_seq=None):
+    def _request(self, task_id, node_id, output, request, *, expected_seq=None, recovery=None):
         """Number a new check request of one output, atomically; only the latest request decides closure."""
         host = getattr(self.store, '_store', self.store)
         retry = 'request_seq' in request
@@ -3484,7 +3573,22 @@ class NodeChecks:
                     if retry:
                         return None
                     raise CheckError('The candidate or its required sign-offs changed before reservation; submit a fresh check')
-                if retry:
+                if recovery:
+                    if output != f'cc:{source_check_evidence.CC}':
+                        raise ExecutionError('Source review recovery requires a Source Workbench reservation')
+                    history = requests_for(host, task_id, current, output)
+                    result, _ = decisive(host, task_id, current, output)
+                    if (not history or not result or result['obs_id'] != recovery['check_id']
+                            or history[-1]['packet_sha256'] != digest):
+                        return None
+                    if recovery['kind'] == 'reviewer_repair':
+                        from .run_pause import source_review_authorization
+                        if (not source_reviewer_repairable(result) or
+                                recovery != source_review_authorization(host, task_id, result['obs_id'])):
+                            return None
+                    elif not (recovery['kind'] == 'archive_retry' and source_archive_retryable(result)):
+                        return None
+                if retry or recovery:
                     from .taskgraph import dispatch_precondition
                     dispatch_precondition(host, task_id, node_id)
             host._insert('observations', dict(
@@ -3492,6 +3596,7 @@ class NodeChecks:
                 kind=REQUEST_KIND, values=dict(node_id=node_id, output=output, seq=seq, entry_verifier=verifier, key=request.get('key'),
                                                generation=request.get('generation'), binding=request.get('binding'),
                                                packet_sha256=digest,
+                                               **({'recovery': recovery} if recovery else {}),
                                                **({'candidates': request['candidates']} if 'candidates' in request else {}),
                                                **({'subjects': request['subjects']} if 'subjects' in request else {}),
                                                **({'signoffs': request['signoffs']} if 'signoffs' in request else {})),
@@ -4397,7 +4502,7 @@ def _actor_result(row):
     """Share decisions and repair findings without disclosing checker rules or private packets."""
     keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
             'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts',
-            'evidence_diagnostic', 'reviewer_diagnostic', 'error_kind')
+            'evidence_diagnostic', 'reviewer_diagnostic', 'host_diagnostic', 'error_kind')
     return {key: row[key] for key in keys if key in row}
 
 

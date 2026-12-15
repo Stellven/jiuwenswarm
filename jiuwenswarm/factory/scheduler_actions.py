@@ -49,6 +49,8 @@ import shlex
 import subprocess
 import time
 
+from . import source_check_evidence
+
 MODULE = 'jiuwenswarm.factory.scheduler_actions'
 REVISION_KIND = 'node_final_revision'
 CC_REQUEST_KIND, CC_RESOLVED_KIND = 'cc_request', 'cc_request_resolved'
@@ -353,7 +355,7 @@ def _decision_retry_packet(check):
     return packet
 
 
-def _retry_decision(host, task_id, node, check):
+def _retry_decision(host, task_id, node, check, *, recovery=None):
     """Retry the same capsule sign-off or node-verdict packet under its host reservation."""
     from .node_check import NodeChecks, _spawn
     import sys
@@ -362,7 +364,7 @@ def _retry_decision(host, task_id, node, check):
     if not re.fullmatch(r'[0-9a-f]{64}', check['key']):
         raise ValueError(f'Invalid decision key in {check["obs_id"]}')
     request = _decision_retry_packet(check)
-    seq = checks._request(task_id, node['node_id'], output, request)
+    seq = checks._request(task_id, node['node_id'], output, request, recovery=recovery)
     if seq is None:
         return False
     work = checks._root() / f'{request["key"]}-{seq}'
@@ -420,8 +422,9 @@ def _lost_review(host, task_id, request, previous):
                               key=request['key'], generation=request['generation'], binding=request['binding'],
                               subjects=request.get('subjects', {}), candidates=request['candidates'],
                               signoffs=request.get('signoffs', {}))
+            source_review = request['output'] == f'cc:{source_check_evidence.CC}'
             details = ({'retry_packet_missing': True, 'error_kind': 'stable_defect'} if not recoverable
-                   else {'error_kind': 'transient_transport'})
+                   else {'error_kind': 'stable_defect' if source_review else 'transient_transport'})
             return checks._record(task_id, node['node_id'], dict(packet, request_seq=request['seq'],
                                   state='finished', outcome='error', passed=False, issues=[], findings=[],
                                   measurements=[], **details,
@@ -468,19 +471,20 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             continue
         latest = requests[-1]
         result = finished.get(latest['seq'])
-        if (result and result.get('outcome') == 'superseded') or node_request_superseded(host, task_id, node, latest):
+        if (result and result.get('outcome') == 'superseded') or node_request_superseded(
+                host, task_id, node, result or latest):
             continue
         prior_errors = []
         for req in reversed(requests[:-1]):
             previous = finished.get(req['seq'])
             if req['key'] != latest['key'] or not previous or previous.get('outcome') != 'error':
                 break
-            prior_errors.append(previous)
+            prior_errors.append((req, previous))
         if recover and not result:
-            result = _lost_review(host, task_id, latest, prior_errors[0] if prior_errors else None)
+            result = _lost_review(host, task_id, latest, prior_errors[0][1] if prior_errors else None)
         if (prior_errors or (result and result.get('outcome') == 'error')) and not (
                 result and (result['passed'] or result.get('outcome') == 'superseded')):
-            yield latest, result, len(prior_errors)
+            yield latest, result, prior_errors
 
 
 def retry_check_errors(host, task_id, busy=()):
@@ -489,7 +493,9 @@ def retry_check_errors(host, task_id, busy=()):
     Request numbers, the original key and the final generation keep retries bounded across restarts.
     A late result for a superseded request cannot start another retry or exhaust the current check.
     """
-    from .node_check import review_inconclusive, source_reviewer_response_error
+    from .node_check import (review_inconclusive, source_archive_retryable, source_host_overflow,
+                             source_reviewer_repairable, source_reviewer_response_error)
+    from .run_pause import source_review_authorization
     from .scheduler import _graph
     waiting, failed = set(), set()
     graph = _graph(host, task_id)
@@ -504,28 +510,40 @@ def retry_check_errors(host, task_id, busy=()):
             if not result or key in busy or _active(host, task_id, key):
                 waiting.add(key)
                 continue
-            kind = 'stable_defect' if source_reviewer_response_error(result) else result.get('error_kind')
+            kind = ('stable_defect' if source_reviewer_response_error(result) or source_host_overflow(result)
+                    else result.get('error_kind'))
             if review_inconclusive(result) or kind == 'missing_input':
                 failed.add(result['obs_id'])  # a stable verdict: revise at once, zero retries
                 continue
-            if result.get('retry_packet_missing') or kind == 'stable_defect':
-                if _pause_check_error(host, task_id, key, request, result):
-                    return waiting | {key}, failed
-                continue
-            if prior_errors >= ERROR_RETRIES:  # transient transport errors stay bounded
-                if _pause_check_error(host, task_id, key, request, result):
+            recovery = None
+            reserved_retries = completed_retries = len(prior_errors)
+            retryable = not result.get('retry_packet_missing') and kind != 'stable_defect'
+            if request['output'] == f'cc:{source_check_evidence.CC}':
+                retries = [row for req, row in [(request, result), *prior_errors]
+                           if req.get('recovery', {}).get('kind') == 'archive_retry']
+                reserved_retries = len(retries)
+                completed_retries = sum('reviewer_invoked' in row for row in retries)
+                if source_archive_retryable(result):
+                    recovery = dict(kind='archive_retry', check_id=result['obs_id'], number=reserved_retries + 1)
+                elif source_reviewer_repairable(result):
+                    recovery = source_review_authorization(host, task_id, result['obs_id'])
+                retryable = recovery is not None
+            if not retryable or (reserved_retries >= ERROR_RETRIES
+                                 and (not recovery or recovery['kind'] != 'reviewer_repair')):
+                if _pause_check_error(host, task_id, key, request, result, completed_retries):
                     return waiting | {key}, failed
                 continue
             if result['key'] != request['key']:
                 raise ValueError(f'Check {result["obs_id"]} does not match request {request["seq"]}')
-            if _retry_decision(host, task_id, node, result):
+            if _retry_decision(host, task_id, node, result, recovery=recovery):
                 waiting.add(key)
     return waiting, failed
 
 
-def _pause_check_error(host, task_id, node_id, request, result):
-    from .node_check import decisive, node_request_superseded, requests_for, source_reviewer_response_error
-    from .run_pause import pause
+def _pause_check_error(host, task_id, node_id, request, result, retries):
+    from .node_check import (decisive, node_request_superseded, requests_for, source_reviewer_repairable,
+                             source_reviewer_response_error)
+    from .run_pause import pause, source_review_authorization
     from .scheduler import _graph, attempt_generation
 
     def still_current():
@@ -540,15 +558,23 @@ def _pause_check_error(host, task_id, node_id, request, result):
         return (history and history[-1]['obs_id'] == request['obs_id']
                 and finished and finished['obs_id'] == result['obs_id']
                 and not _active(host, task_id, node_id)
-                and not node_request_superseded(host, task_id, node, request))
+                and not (source_reviewer_repairable(result)
+                         and source_review_authorization(host, task_id, result['obs_id']))
+                and not node_request_superseded(host, task_id, node, result))
 
     if source_reviewer_response_error(result):
         reason = 'reviewer response was rejected'
+    elif result.get('retry_packet_missing'):
+        reason = 'could not recover'
     else:
-        reason = ('could not recover' if result.get('retry_packet_missing')
-                  else f'still errored after {ERROR_RETRIES} retries')
-    return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason}: ' + result['reason'],
-                 by='scheduler', condition=still_current)
+        reason = 'still errored'
+    count = f'{retries} ' + ('retry' if retries == 1 else 'retries')
+    recovery = dict(automatic_retries=retries)
+    if source_reviewer_repairable(result):
+        recovery.update(repairable_source_review=result['obs_id'], review_node_id=node_id,
+                        review_output=request['output'])
+    return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason} after {count}: ' + result['reason'],
+                 by='scheduler', condition=still_current, check_recovery=recovery)
 
 
 def _active(host, task_id, node_id):

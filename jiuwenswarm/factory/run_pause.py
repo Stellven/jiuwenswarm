@@ -12,7 +12,6 @@ revise, note, hold, release, reopen, excuse, retire.
 """
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 
@@ -22,9 +21,8 @@ FILE = 'PAUSE.md'
 
 
 def records(host, task_id):
-    rows = host._db.execute('SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=? ORDER BY created, rowid',
-                            (task_id, KIND))
-    return [dict(json.loads(values), obs_id=obs_id) for obs_id, values in rows]
+    from .scheduler import _host_records
+    return [dict(values, obs_id=obs_id) for obs_id, values, _ in _host_records(host, task_id, KIND)]
 
 
 def current(host, task_id):
@@ -55,6 +53,9 @@ def _write(host, task_id, record):
              f'    jiuwenswarm-factory note|hold|release|reopen|retire|excuse {task_id} ...',
              '', 'Then resume (lifts the pause and runs the controller again):',
              f'    jiuwenswarm-factory resume {task_id} "<reason>"', '']
+    if check_id := record.get('repairable_source_review'):
+        lines.extend(['After repairing the reviewer, authorize one fresh review of the paused reservation:',
+                      f'    jiuwenswarm-factory resume {task_id} "<reason>" --retry-source-review "{check_id}"', ''])
     Path(host.home, FILE).write_text('\n'.join(lines), encoding='utf-8')
 
 
@@ -62,7 +63,7 @@ def _record(host, task_id, values):
     from .scheduler import host_record
     host.get_task(task_id)
     return host_record(host, task_id, KIND, values, by=values['by'], module=__name__,
-                       limitations='Operator record: pauses or resumes the controller of this task; it changes no evidence.')
+                       limitations='Pauses or resumes the task controller and records any scoped review authorization.')
 
 
 def unworked_turns(host, task_id, node_id=None):
@@ -72,7 +73,8 @@ def unworked_turns(host, task_id, node_id=None):
             if node_id is None or v.get('node_id') == node_id}
 
 
-def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=None, unworked=None):
+def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=None, unworked=None,
+          check_recovery=None):
     """Record a pause (once: pausing a paused run returns the pause in force)."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError('Say why the run is paused')
@@ -87,18 +89,47 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
         if now:
             return dict(now, already=True)
         record = _record(host, task_id, dict(action='pause', reason=reason.strip(), by=by, at=time.time(),
-                                             cancel_jobs=bool(cancel_jobs)))
+                                             cancel_jobs=bool(cancel_jobs), **(check_recovery or {})))
     _write(host, task_id, record)
     return record
 
 
-def resume(host, task_id, reason='', by='operator'):
+def source_review_authorization(store, task_id, check_id):
+    """The exact review authorized by the latest host operator resume."""
+    host = getattr(store, '_store', store)
+    history = records(host, task_id)
+    if history:
+        latest = history[-1]
+        if (latest['action'] == 'resume' and latest['by'] == 'operator'
+                and latest.get('retry_source_review') == check_id):
+            return dict(kind='reviewer_repair', check_id=check_id, authorization=latest['obs_id'])
+
+
+def resume(host, task_id, reason='', by='operator', *, retry_source_review=None):
     """Record the end of the pause in force; None when the run is not paused."""
-    now = current(host, task_id)
-    if not now:
-        return None
-    record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator', by=by,
-                                         at=time.time(), pause=now['obs_id']))
+    with host._transaction():
+        now = current(host, task_id)
+        authorization = {}
+        if retry_source_review is not None:
+            if (by != 'operator' or not now or now.get('repairable_source_review') != retry_source_review):
+                raise ValueError('Retry authorization must name the repairable source review on the current pause')
+            from .node_check import decisive, node_request_superseded, source_reviewer_repairable
+            from .scheduler import attempt_generation
+            from .taskgraph import dispatch_precondition, plan_get
+
+            node_id = now['review_node_id']
+            dispatch_precondition(host, task_id, node_id)
+            node = next(n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == node_id)
+            result, _ = decisive(host, task_id, node, now['review_output'])
+            if (not result or result['obs_id'] != retry_source_review or not source_reviewer_repairable(result)
+                    or result['generation'] != attempt_generation(host, task_id, node)
+                    or node_request_superseded(host, task_id, node, result)):
+                raise ValueError('The paused source review has been superseded')
+            authorization['retry_source_review'] = retry_source_review
+        if not now:
+            return None
+        record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator',
+                                            by=by, at=time.time(), pause=now['obs_id'], **authorization))
     path = Path(host.home, FILE)
     if path.exists() and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
         path.unlink()

@@ -606,7 +606,7 @@ def test_registered_source_checker_requires_recorded_profile_only_for_bound_node
     ('valid', 'pass', None, 1),
     ('counts', 'error', 'stable_defect', 1), ('duplicate', 'error', 'stable_defect', 1),
     ('malformed', 'error', 'stable_defect', 1), ('wrong-scope', 'error', 'stable_defect', 1),
-    ('inconclusive', 'error', 'missing_input', 1), ('transport', 'error', 'transient_transport', 2),
+    ('inconclusive', 'error', 'missing_input', 1), ('transport', 'error', 'transient_transport', 1),
 ])
 def test_registered_source_reviewer_retry_contract(native_source_review, store, mode, outcome, error_kind, calls):
     from jiuwenswarm.factory.api import dispatch
@@ -618,7 +618,7 @@ def test_registered_source_reviewer_retry_contract(native_source_review, store, 
     result = submit(args)
     assert (result['outcome'], result.get('error_kind'), reviewer.calls) == (outcome, error_kind, 1)
     again = submit(args)
-    assert again.get('cached', False) == (mode != 'transport')
+    assert again['cached']
     assert reviewer.calls == calls
     first_record = store.read('task', result['obs_id'])
     if mode == 'transport':
@@ -657,8 +657,10 @@ def test_source_review_at_final_contract_limit(native_source_review, store, monk
     ref, read = call('read', path=PATH)
     reviewer.mode = 'stale-citation' if mode == 'legacy' else mode
     if mode == 'archive-io':
+        import errno
+
         def unreadable_archive(*args, **kwargs):
-            raise OSError('fixture archive I/O error')
+            raise OSError(errno.EAGAIN, 'fixture temporary archive I/O error')
 
         monkeypatch.setattr(Host, '_archived_call', unreadable_archive)
     if mode == 'legacy':
@@ -699,38 +701,6 @@ def test_source_review_at_final_contract_limit(native_source_review, store, monk
             assert 'reviewer response was rejected' in reason
         assert 'private reviewer setup failure' not in reason
         assert submit(args)['cached'] and reviewer.calls == 1
-
-
-@pytest.mark.parametrize('recovers', [True, False])
-def test_scheduler_retries_source_review_with_exact_reservation(native_source_review, store, recovers):
-    from jiuwenswarm.factory import node_check, run_pause, scheduler_actions
-    from jiuwenswarm.factory.taskgraph import plan_get
-
-    call, candidate, submit, reviewer, _ = native_source_review
-    reviewer.mode = 'transport'
-    result = submit(candidate(*call('read', path=PATH)))
-    original = store.read('task', result['obs_id'])['values']
-    assert original['error_kind'] == 'transient_transport' and reviewer.calls == 1
-    if recovers:
-        reviewer.mode = 'valid'
-    for _ in range(1 if recovers else scheduler_actions.ERROR_RETRIES):
-        assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
-    node = next(node for node in plan_get(store, 'task')['nodes'] if node['node_id'] == 'sources')
-    reservations = node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)
-    assert len(reservations) == reviewer.calls == (2 if recovers else 1 + scheduler_actions.ERROR_RETRIES)
-    assert {request['packet_sha256'] for request in reservations} == {reservations[0]['packet_sha256']}
-    signoff = node_check.signoffs(store, 'task', node)[evidence.CC]
-    assert signoff['passed'] == recovers
-    assert signoff['source_evidence_stamp'] == original['source_evidence_stamp']
-    assert signoff['source_evidence_policy'] == original['source_evidence_policy']
-    assert scheduler_actions.latest_failure(store, 'task', node) is None
-    if recovers:
-        assert scheduler_actions.retry_check_errors(store, 'task') == (set(), set())
-        assert run_pause.current(store, 'task') is None
-    else:
-        assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
-        assert 'after 2 retries' in run_pause.current(store, 'task')['reason']
-        assert len(node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)) == reviewer.calls == 3
 
 
 @pytest.mark.parametrize(('mode', 'diagnostic'), [
@@ -804,3 +774,187 @@ def test_registered_source_checker_checks_exact_bytes_at_utf8_boundary(native_so
     complete = candidate(*call('read', path=PATH, limit=2), extent=dict(offset=0, end_offset=2))
     assert submit(complete)['passed']
     assert reviewer.calls == 1
+
+
+def _final_source_attempt(store):
+    from jiuwenswarm.factory import scheduler, scheduler_actions, taskgraph
+
+    for index in (2, 3):
+        taskgraph.operator_patch(store, 'task', 'reopen', 'sources', f'Prior attempt {index - 1}')
+        final = next(row['final'] for row in reversed(scheduler.recorded_finals(store, 'task'))
+                     if row['node_id'] == 'sources')
+        final['outputs'][0]['criteria'].append(f'Preserve scoped evidence in attempt {index}')
+        assert scheduler.finalize(store, 'task', 'sources', final, 'Rebind fixture')['admitted']
+    assert scheduler_actions.attempts_used(store, 'task', 'sources') == scheduler_actions.max_attempts(
+        store.get_task('task')) == 3
+    return next(node for node in taskgraph.plan_get(store, 'task')['nodes'] if node['node_id'] == 'sources')
+
+
+@pytest.mark.parametrize('route', ['scheduler', 'cli-resubmit', 'legacy', 'missing-receipt'])
+def test_source_reviewer_repair_replays_the_authorized_reservation(native_source_review, store, monkeypatch, route):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import halt_policy, node_check, run_pause, scheduler_actions
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    node = _final_source_attempt(store)
+    reviewer.stale_inspection, first = call('inspect', key='prior', on_node='sources')
+    _, current = call('inspect', key='current', on_node='sources')
+    assert all(current[field] == first[field] for field in ('root', 'head', 'tree'))
+    ref, read = call('read', path=PATH, on_node='sources')
+    args = candidate(ref, read, checkout=current['root'], head=current['head'], tree=current['tree'])
+    reviewer.mode = 'stale-citation'
+    with monkeypatch.context() as patch:
+        if route == 'legacy':
+            record = node_check.NodeChecks._record
+
+            def record_legacy(self, task_id, node_id, values, artifacts):
+                assert values.pop('reviewer_diagnostic') == 'source_verdict_unbound'
+                values.update(error_kind='missing_input', evidence_diagnostic='source_verdict_unbound')
+                return record(self, task_id, node_id, values, artifacts)
+
+            patch.setattr(node_check.NodeChecks, '_record', record_legacy)
+        denied = submit(args)
+    assert node_check.source_reviewer_response_error(denied)
+    assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+    paused = run_pause.current(store, 'task')
+    reviewer.mode = 'valid'
+
+    with pytest.raises(ValueError):
+        run_pause.resume(store, 'task', 'Wrong check', retry_source_review='unrelated-check')
+    assert run_pause.current(store, 'task')['obs_id'] == paused['obs_id']
+    run_pause.resume(store, 'task', 'Ordinary resume')
+    assert submit(args)['obs_id'] == denied['obs_id'] and reviewer.calls == 1
+    assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+    if route == 'cli-resubmit':
+        from jiuwenswarm.factory import cli
+
+        cli.main(['--home', str(store.home), 'resume', 'task', 'Reviewer repaired',
+                  '--no-run', '--retry-source-review', denied['obs_id']])
+        approval = run_pause.records(store, 'task')[-1]
+        assert approval['retry_source_review'] == denied['obs_id']
+    else:
+        approval = run_pause.resume(store, 'task', 'Reviewer repaired', retry_source_review=denied['obs_id'])
+    if route == 'missing-receipt':
+        archived_call = Host._archived_call
+
+        def missing_read(home, db, declarations, call_id):
+            if call_id == ref:
+                raise FileNotFoundError('fixture receipt missing')
+            return archived_call(home, db, declarations, call_id)
+
+        monkeypatch.setattr(Host, '_archived_call', missing_read)
+    if route != 'cli-resubmit':
+        scheduler_actions.retry_check_errors(store, 'task')
+    recovered = submit(args)
+    missing = route == 'missing-receipt'
+    assert recovered['passed'] == (not missing) and reviewer.calls == (1 if missing else 2)
+    if missing:
+        assert recovered['evidence_diagnostic'] == 'source_evidence_unresolved'
+    assert recovered['request_seq'] == denied['request_seq'] + 1
+    original = store.read('task', denied['obs_id'])['values']
+    fresh = store.read('task', recovered['obs_id'])['values']
+    assert fresh['session_id'] != original['session_id'] and fresh['reviewer_invoked'] == (not missing)
+    assert fresh['recovery'] == dict(kind='reviewer_repair', check_id=denied['obs_id'],
+                                     authorization=approval['obs_id'])
+    reserved = node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)
+    assert len(reserved) == 2 and reserved[0]['packet_sha256'] == reserved[1]['packet_sha256']
+    assert submit(args)['cached'] and reviewer.calls == (1 if missing else 2)
+    assert paused['automatic_retries'] == 0
+    assert scheduler_actions.attempts_used(store, 'task', 'sources') == 3
+    halts = halt_policy.find(store, 'task', [node], store.get_task('task'))
+    assert [halt['evidence'] for halt in halts] == ([[recovered['obs_id']]] if missing else [])
+
+
+def test_source_prompt_limit_preserves_boundary_and_classifies_host_overflow(native_source_review, store, monkeypatch):
+    from jiuwenswarm.factory import halt_policy, node_check, run_pause, scheduler_actions
+
+    call, _, submit, reviewer, _ = native_source_review
+    node = _final_source_attempt(store)
+    call('inspect', key='prior', on_node='sources')
+    call('inspect', key='current', on_node='sources')
+    ref, read = call('read', path=PATH, on_node='sources')
+
+    def candidate(size):
+        artifact = store.put_artifact('task', f'local-source-report-{size}', b'x' * size, 'text/plain', None)
+        row = store.append_observation('task', dict(kind='source_map', source_artifacts=[artifact['artifact_id']],
+            values=dict(node_id='sources', source_files=[dict(path=PATH, sha256=read['sha256'],
+                        receipt_id=ref, start_line=2)])))
+        return dict(map=dict(refs=dict(evidence_ids=[row['obs_id']])))
+
+    sizes = []
+    prompt = node_check._role_prompt
+
+    def measure(role, packet):
+        wire = prompt(role, packet)
+        sizes.append(len(wire.encode()))
+        return wire
+
+    monkeypatch.setattr(node_check, '_role_prompt', measure)
+    assert submit(candidate(100_000), 'Initial sizing')['passed']
+    # Size against the parent wire format. The rejected patch adds 116 instruction bytes.
+    extra = 116 if 'Cite exactly the IDs assigned to that rule for this packet' in (
+        prompt('checker', {'traces': {'format': evidence.FORMAT}})) else 0
+    args = candidate(100_000 + evidence.MAX_PROMPT_BYTES - (sizes[-1] - extra) - 30)
+    passed = submit(args, 'Threshold case!')
+    assert passed['passed'] and sizes[-1] == evidence.MAX_PROMPT_BYTES - 29
+
+    monkeypatch.setattr(evidence, 'MAX_PROMPT_BYTES', sizes[-1] - 1)
+    denied = submit(args, 'Threshold case?')
+    assert denied['error_kind'] == 'stable_defect' and denied['host_diagnostic'] == 'source_prompt_budget'
+    assert '196579 bytes' in denied['reason'] and reviewer.calls == 2
+    assert scheduler_actions.latest_failure(store, 'task', node) is None
+    assert halt_policy.find(store, 'task', [node], store.get_task('task')) == []
+    assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+    assert run_pause.current(store, 'task')['automatic_retries'] == 0
+
+
+@pytest.mark.parametrize('failure', ['recovers', 'locked', 'permanent', 'after-invocation'])
+def test_source_archive_retry_requires_verified_pre_inference_failure(native_source_review, store, monkeypatch, failure):
+    import sqlite3
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import node_check, run_pause, scheduler_actions
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    node = _final_source_attempt(store)
+    args = candidate(*call('read', path=PATH, on_node='sources'))
+    archive = Host._archived_call
+    failures = 0
+
+    def read_archive(*args):
+        nonlocal failures
+        if failure == 'recovers' and failures:
+            return archive(*args)
+        failures += 1
+        raise sqlite3.OperationalError('no such table: calls' if failure == 'permanent' else 'database is locked')
+
+    if failure == 'after-invocation':
+        reviewer.mode = 'transport'
+    else:
+        monkeypatch.setattr(Host, '_archived_call', read_archive)
+    denied = submit(args)
+    transient = failure in {'recovers', 'locked'}
+    assert denied['error_kind'] == ('transient_transport' if transient or failure == 'after-invocation'
+                                    else 'stable_defect')
+    assert reviewer.calls == (failure == 'after-invocation')
+    for _ in range(scheduler_actions.ERROR_RETRIES + 1):
+        scheduler_actions.retry_check_errors(store, 'task')
+    reserved = node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)
+    assert len({req['packet_sha256'] for req in reserved}) == 1
+    signoff = node_check.signoffs(store, 'task', node)[evidence.CC]
+    original = store.read('task', denied['obs_id'])['values']
+    assert signoff['source_evidence_stamp'] == original['source_evidence_stamp']
+    assert signoff['source_evidence_policy'] == original['source_evidence_policy']
+    assert scheduler_actions.latest_failure(store, 'task', node) is None
+    if failure == 'recovers':
+        assert len(reserved) == 2 and failures == reviewer.calls == 1
+        assert signoff['passed'] and signoff['automatic_retries'] == 1
+        assert run_pause.current(store, 'task') is None
+    else:
+        actual = scheduler_actions.ERROR_RETRIES if failure == 'locked' else 0
+        pause = run_pause.current(store, 'task')
+        assert pause['automatic_retries'] == actual and f'after {actual} ' in pause['reason']
+        assert len(reserved) == 1 + actual
+        assert failures == (3 if failure == 'locked' else failure == 'permanent')
+        if actual:
+            assert signoff['automatic_retries'] == actual
+        assert reviewer.calls == (failure == 'after-invocation')

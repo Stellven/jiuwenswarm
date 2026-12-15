@@ -292,6 +292,8 @@ def main(argv=None):
         if name == 'resume':
             command.add_argument('reason', nargs='?', default='', help='why the run resumes (lifts an operator pause)')
             command.add_argument('--no-run', action='store_true', help='lift the pause only; do not run the controller')
+            command.add_argument('--retry-source-review', metavar='CHECK_ID',
+                                 help='authorize one fresh attempt of the paused Source Workbench review after repair')
     pause = sub.add_parser('pause', help='operator: pause the run; a running controller stops at its next check, jobs finish')
     pause.add_argument('task_id')
     pause.add_argument('reason')
@@ -552,11 +554,11 @@ def main(argv=None):
         elif args.command == 'pause':
             print(json.dumps(scrub(controller.pause(args.task_id, args.reason, cancel_jobs=args.cancel_jobs)), indent=2))
         elif args.command == 'resume' and args.no_run:
-            lifted = controller.lift_pause(args.task_id, args.reason)
+            lifted = controller.lift_pause(args.task_id, args.reason, retry_source_review=args.retry_source_review)
             print(json.dumps(scrub(lifted), indent=2) if lifted else f'{args.task_id} is not paused')
         elif args.command in {'run', 'resume'}:
             if args.command == 'resume':
-                controller.lift_pause(args.task_id, args.reason)
+                controller.lift_pause(args.task_id, args.reason, retry_source_review=args.retry_source_review)
             result = asyncio.run(getattr(controller, args.command)(args.task_id))
             print(format_status(scrub(result), args.plain, controller._snapshot(args.task_id)))
         elif args.command == 'note':

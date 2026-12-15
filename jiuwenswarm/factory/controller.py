@@ -1222,10 +1222,10 @@ class Controller:
             record['cancelled'] = self.cancel(task_id)
         return record
 
-    def lift_pause(self, task_id, reason=''):
+    def lift_pause(self, task_id, reason='', *, retry_source_review=None):
         """Operator: end the pause in force (None when the run is not paused); resume() then runs the controller."""
         from .run_pause import resume
-        record = resume(self.store, task_id, reason)
+        record = resume(self.store, task_id, reason, retry_source_review=retry_source_review)
         if record:
             from .operator_notes import publish
             publish(self.home, task_id, f'The operator paused this run and resumed it: {record["reason"]}. The graph '
