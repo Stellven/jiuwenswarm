@@ -34,7 +34,7 @@ from .cc_declaration import parse_declaration
 from .node_contract import (STAGES, checker_seal_port, checker_tools, dispatched_catalog,
                             duplicate_verifiers, verifier_stage_problem)
 from . import source_check_evidence
-from .store import FactoryError, NotFound
+from .store import NotFound
 
 KIND = 'node_check'
 FORMAT = 'factory.node-check/5'
@@ -1427,7 +1427,9 @@ def _role_prompt(role, packet):
                         'A historical error may have been resolved by later verified evidence. '
                         'For a pass, judge every numbered rule in the sealed Rules section exactly once. '
                         'Use the number alone as the rule ID. For each passing rule, use rule_evidence to identify '
-                        'its assigned citations and the scope for each output. In judgment, give those scopes and '
+                        'its assigned citations and the scope for each output. Cite exactly the IDs assigned to '
+                        'that rule for this packet, even when an older receipt describes the same contents. '
+                        'In judgment, give those scopes and '
                         'a fact keyed by each citation, using the exact inline checkout, commit, patch, artifact '
                         'or file identity. For files include the preimage for mutations, the lowest numbered '
                         'verified excerpt when supplied, the verified byte span with lowest start and then end '
@@ -1551,14 +1553,24 @@ def _role_decision(reviewer, role, packet, workspace, *, retain_reply=None):
         raise InconclusiveDecision(role, reply, repeated=False)
 
 
+def source_reviewer_response_error(result):
+    """Identify rejected replies, including older records that used an evidence diagnostic."""
+    return result.get('outcome') == 'error' and (
+        result.get('reviewer_diagnostic') in {
+            'source_verdict_unbound', 'source_rule_coverage', 'source_rule_judgment', 'source_reviewer_schema',
+        } or result.get('evidence_diagnostic') in {'source_verdict_unbound', 'source_verdict_invalid'})
+
+
 def review_inconclusive(result):
     """Identify a review that needs different evidence before it can be decided."""
-    if result['outcome'] == 'error' and result.get('evidence_diagnostic'):
+    if (result['outcome'] != 'error' or source_reviewer_response_error(result)
+            or result.get('error_kind') in {'stable_defect', 'transient_transport'}):
+        return False
+    if result.get('evidence_diagnostic'):
         return True
     reply = result.get('agent_reply')
-    return bool(result['outcome'] == 'error' and reply and (
-        reply['verdict'] == 'cant_tell' or any(row['status'] == 'cant_tell'
-                                             for row in reply.get('outputs', reply.get('rules', [])))))
+    return bool(reply and (reply['verdict'] == 'cant_tell' or any(
+        row['status'] == 'cant_tell' for row in reply.get('outputs', reply.get('rules', [])))))
 
 
 def _has_agent_judgment(row):
@@ -2698,6 +2710,8 @@ class NodeChecks:
         except Exception as exc:  # Classify error_kind so Scheduler only retries transient transport failures.
             error_kind = _classify_error_kind(exc)
             if source_review and invoked_reviewer:
+                if error_kind == 'missing_input':
+                    error_kind = 'stable_defect'
                 detail = ('Source Workbench reviewer transport failed' if error_kind == 'transient_transport'
                           else 'Source Workbench reviewer did not return a usable decision')
                 if error_kind == 'stable_defect':
@@ -2752,8 +2766,11 @@ class NodeChecks:
         policy = source_check_evidence
         ccstore = self.store.home / 'ccstore'
         if (ccstore / 'calls.sqlite').is_file():
-            with Host.archived_calls(ccstore) as read:
-                projection, problems = policy.project(packet, traces, read)
+            try:
+                with Host.archived_calls(ccstore) as read:
+                    projection, problems = policy.project(packet, traces, read)
+            except OSError as exc:
+                raise TransientTransportError('Source Workbench receipt archive could not be read') from exc
         else:
             def unavailable(call):
                 raise ValueError('Capsule call archive unavailable')
@@ -2887,7 +2904,7 @@ class NodeChecks:
         source_audit = cc_id == source_check_evidence.CC
         try:
             artifact_sources = self._review_subject_artifacts(task['task_id'], outputs)
-        except (FactoryError, OSError, ValueError) as exc:
+        except (NotFound, ValueError) as exc:
             if source_audit:
                 raise source_check_evidence.CoverageError('source_artifact_unavailable',
                     'A cited artifact failed its inline size, integrity or format check. Resubmit valid task evidence.') from exc
@@ -2896,10 +2913,9 @@ class NodeChecks:
             traces = _attempt_traces(self.store, task['task_id'], node, _review_since(self.store, task['task_id'], node, context),
                                      {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()),
                                      source_audit=source_audit)
-        except (KeyError, OSError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             if source_audit:
-                raise source_check_evidence.CoverageError('source_trace_unavailable',
-                    'The host could not decode the scoped Source Workbench trace. Resubmit the affected source evidence.') from exc
+                raise ExecutionError('The host could not decode the scoped Source Workbench trace') from exc
             raise
         if source_audit and req.get('source_evidence_stamp') != _sha(traces):
             raise SupersededDecision('Source evidence changed before review; submit a new check.')

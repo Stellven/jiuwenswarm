@@ -66,6 +66,7 @@ TEXT_MAX = 4000
 BRIEF_FIELDS = {'what_failed', 'what_to_change', 'evidence_ids', 'cc_sections'}
 DECISION_PACKET_FIELDS = ('format', 'task_id', 'node_id', 'output', 'subjects', 'candidates', 'generation',
                           'binding', 'reviewer', 'step_claim', 'signoffs', 'catalog_roots', 'key', 'request_seq')
+OPTIONAL_DECISION_PACKET_FIELDS = ('runtime_probe_ids', 'source_evidence_policy', 'source_evidence_stamp')
 
 
 def _host(store):
@@ -348,8 +349,7 @@ def end_run(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent',
 def _decision_retry_packet(check):
     """Retain the originally reserved evidence selection across retries."""
     packet = {field: check[field] for field in DECISION_PACKET_FIELDS}
-    if 'runtime_probe_ids' in check:
-        packet['runtime_probe_ids'] = check['runtime_probe_ids']
+    packet.update((field, check[field]) for field in OPTIONAL_DECISION_PACKET_FIELDS if field in check)
     return packet
 
 
@@ -489,7 +489,7 @@ def retry_check_errors(host, task_id, busy=()):
     Request numbers, the original key and the final generation keep retries bounded across restarts.
     A late result for a superseded request cannot start another retry or exhaust the current check.
     """
-    from .node_check import review_inconclusive
+    from .node_check import review_inconclusive, source_reviewer_response_error
     from .scheduler import _graph
     waiting, failed = set(), set()
     graph = _graph(host, task_id)
@@ -504,7 +504,7 @@ def retry_check_errors(host, task_id, busy=()):
             if not result or key in busy or _active(host, task_id, key):
                 waiting.add(key)
                 continue
-            kind = result.get('error_kind')
+            kind = 'stable_defect' if source_reviewer_response_error(result) else result.get('error_kind')
             if review_inconclusive(result) or kind == 'missing_input':
                 failed.add(result['obs_id'])  # a stable verdict: revise at once, zero retries
                 continue
@@ -524,7 +524,7 @@ def retry_check_errors(host, task_id, busy=()):
 
 
 def _pause_check_error(host, task_id, node_id, request, result):
-    from .node_check import decisive, node_request_superseded, requests_for
+    from .node_check import decisive, node_request_superseded, requests_for, source_reviewer_response_error
     from .run_pause import pause
     from .scheduler import _graph, attempt_generation
 
@@ -542,7 +542,11 @@ def _pause_check_error(host, task_id, node_id, request, result):
                 and not _active(host, task_id, node_id)
                 and not node_request_superseded(host, task_id, node, request))
 
-    reason = ('could not recover' if result.get('retry_packet_missing') else f'still errored after {ERROR_RETRIES} retries')
+    if source_reviewer_response_error(result):
+        reason = 'reviewer response was rejected'
+    else:
+        reason = ('could not recover' if result.get('retry_packet_missing')
+                  else f'still errored after {ERROR_RETRIES} retries')
     return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason}: ' + result['reason'],
                  by='scheduler', condition=still_current)
 

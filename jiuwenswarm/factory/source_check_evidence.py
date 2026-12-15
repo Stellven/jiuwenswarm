@@ -4,7 +4,6 @@ import hashlib
 import json
 import math
 import re
-import sqlite3
 
 CC = 'factory.source_workbench'
 FORMAT = 'factory.source-check-evidence/1'
@@ -462,7 +461,7 @@ def project(packet, traces, archived_call):
                             offset = page['offset']
                             if len(data) > len(pages.get(offset, b'')):
                                 pages[offset] = data
-        except (KeyError, OSError, sqlite3.DatabaseError, TypeError, ValueError):
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
             incidents.append(dict(_incident(row), reason='the scoped source receipt could not be authenticated'))
             problems.append('a relevant source receipt could not be authenticated')
             continue
@@ -702,9 +701,11 @@ def check_pass_rules(rows, packet):
     for row in rows:
         scopes = packet['traces']['rule_evidence'][row['rule']]
         citations = {ref for scope in scopes.values() for ref in scope['citations']}
-        if not citations or set(row['citations']) != citations:
+        submitted = set(row['citations'])
+        if not citations or submitted != citations:
             raise ReviewerContractError('source_verdict_unbound',
-                f'Rule {row["rule"]} must cite the authenticated IDs assigned to that rule.')
+                f'Rule {row["rule"]} must cite the authenticated IDs assigned to that rule '
+                f'({len(citations - submitted)} missing, {len(submitted - citations)} unexpected).')
         judgment = dict(scope={name: scope['scope'] for name, scope in scopes.items()},
                         facts={ref: facts[ref] for ref in citations})
         if row.get('judgment') != judgment:

@@ -441,12 +441,15 @@ def native_source_review(store, monkeypatch, request):
         identity = 'fixture:source-contract'
         mode = 'valid'
         calls = 0
+        stale_inspection = None
         raw_reply = None
 
         def __call__(self, prompt, *, role, workspace):
             self.calls += 1
             if self.mode == 'transport':
                 raise node_check.TransientTransportError('fixture disconnect')
+            if self.mode == 'unavailable':
+                raise node_check.CheckError('private reviewer setup failure')
             if self.mode == 'malformed':
                 self.raw_reply = '  private raw reply é\r\n'
                 return self.raw_reply
@@ -462,6 +465,12 @@ def native_source_review(store, monkeypatch, request):
                 rows[0]['status'] = 'cant_tell'
             elif self.mode == 'wrong-scope':
                 rows[1]['judgment']['scope']['map'] = 'verified_change'
+            elif self.mode == 'stale-citation':
+                current = packet['traces']['inspections'][0]['latest']['call']
+                assert current != self.stale_inspection
+                assert current in rows[0]['citations']
+                rows[0]['citations'] = [self.stale_inspection if ref == current else ref
+                                       for ref in rows[0]['citations']]
             self.raw_reply = json.dumps(dict(verdict='pass', rules=rows, findings=[]), indent=2) + '\n'
             return self.raw_reply
 
@@ -633,6 +642,95 @@ def test_registered_source_reviewer_retry_contract(native_source_review, store, 
         assert back_record['source_artifacts'] == first_record['source_artifacts']
     status = dispatch(store.scoped('task'), 'task', 'node_check.status', {'inputs': {'node_id': 'sources'}})
     assert status['signoffs'][evidence.CC]['obs_id'] == back['obs_id']
+
+
+@pytest.mark.parametrize('mode', ['stale-citation', 'legacy', 'omitted', 'unavailable', 'archive-io'])
+def test_source_review_at_final_contract_limit(native_source_review, store, monkeypatch, mode):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import halt_policy, node_check, run_pause, scheduler_actions
+    from jiuwenswarm.factory.taskgraph import plan_get
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    reviewer.stale_inspection, first = call('inspect', key='first')
+    _, current = call('inspect', key='current')
+    assert all(current[field] == first[field] for field in ('root', 'head', 'tree'))
+    ref, read = call('read', path=PATH)
+    reviewer.mode = 'stale-citation' if mode == 'legacy' else mode
+    if mode == 'archive-io':
+        def unreadable_archive(*args, **kwargs):
+            raise OSError('fixture archive I/O error')
+
+        monkeypatch.setattr(Host, '_archived_call', unreadable_archive)
+    if mode == 'legacy':
+        record = node_check.NodeChecks._record
+
+        def record_legacy(checks, task_id, node_id, values, artifacts):
+            assert values.pop('reviewer_diagnostic') == 'source_verdict_unbound'
+            values.update(error_kind='missing_input', evidence_diagnostic='source_verdict_unbound')
+            return record(checks, task_id, node_id, values, artifacts)
+
+        monkeypatch.setattr(node_check.NodeChecks, '_record', record_legacy)
+    args = candidate('missing' if mode == 'omitted' else ref, read,
+                     checkout=current['root'], head=current['head'], tree=current['tree'])
+    result = submit(args)
+    assert result['outcome'] == 'error' and not result['passed']
+    monkeypatch.setattr(scheduler_actions, 'max_attempts', lambda _: 1)
+    task = store.get_task('task')
+    graph = plan_get(store, 'task')['nodes']
+    node = next(node for node in graph if node['node_id'] == 'sources')
+    assert scheduler_actions.attempts_used(store, 'task', 'sources') == 1
+    latest = scheduler_actions.latest_failure(store, 'task', node)
+    halts = halt_policy.find(store, 'task', graph, task)
+    if mode == 'omitted':
+        assert result['error_kind'] == 'missing_input'
+        assert latest['obs_id'] == result['obs_id']
+        assert [halt['evidence'] for halt in halts] == [[result['obs_id']]]
+        assert scheduler_actions.retry_check_errors(store, 'task') == (set(), {result['obs_id']})
+        assert run_pause.current(store, 'task') is None
+        assert reviewer.calls == 0
+    elif mode == 'archive-io':
+        assert result['error_kind'] == 'transient_transport'
+        assert latest is None and halts == [] and reviewer.calls == 0
+    else:
+        assert latest is None and halts == []
+        assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+        reason = run_pause.current(store, 'task')['reason']
+        if mode != 'unavailable':
+            assert 'reviewer response was rejected' in reason
+        assert 'private reviewer setup failure' not in reason
+        assert submit(args)['cached'] and reviewer.calls == 1
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_scheduler_retries_source_review_with_exact_reservation(native_source_review, store, recovers):
+    from jiuwenswarm.factory import node_check, run_pause, scheduler_actions
+    from jiuwenswarm.factory.taskgraph import plan_get
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    reviewer.mode = 'transport'
+    result = submit(candidate(*call('read', path=PATH)))
+    original = store.read('task', result['obs_id'])['values']
+    assert original['error_kind'] == 'transient_transport' and reviewer.calls == 1
+    if recovers:
+        reviewer.mode = 'valid'
+    for _ in range(1 if recovers else scheduler_actions.ERROR_RETRIES):
+        assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+    node = next(node for node in plan_get(store, 'task')['nodes'] if node['node_id'] == 'sources')
+    reservations = node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)
+    assert len(reservations) == reviewer.calls == (2 if recovers else 1 + scheduler_actions.ERROR_RETRIES)
+    assert {request['packet_sha256'] for request in reservations} == {reservations[0]['packet_sha256']}
+    signoff = node_check.signoffs(store, 'task', node)[evidence.CC]
+    assert signoff['passed'] == recovers
+    assert signoff['source_evidence_stamp'] == original['source_evidence_stamp']
+    assert signoff['source_evidence_policy'] == original['source_evidence_policy']
+    assert scheduler_actions.latest_failure(store, 'task', node) is None
+    if recovers:
+        assert scheduler_actions.retry_check_errors(store, 'task') == (set(), set())
+        assert run_pause.current(store, 'task') is None
+    else:
+        assert scheduler_actions.retry_check_errors(store, 'task') == ({'sources'}, set())
+        assert 'after 2 retries' in run_pause.current(store, 'task')['reason']
+        assert len(node_check.requests_for(store, 'task', node, 'cc:' + evidence.CC)) == reviewer.calls == 3
 
 
 @pytest.mark.parametrize(('mode', 'diagnostic'), [
