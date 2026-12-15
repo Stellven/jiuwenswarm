@@ -573,7 +573,7 @@ def test_managed_batch_recovery(managed_batch_wave, count, outcomes, sizes, surv
         assert not receipts.exists()
 
 
-def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, monkeypatch):
+def test_managed_release_wave_retains_distinct_deliveries_when_admission_is_incomplete(managed_batch_wave, monkeypatch):
     from jiuwenswarm.factory.release_gate import contract as release_contract, deployment
     from jiuwenswarm.factory.release_gate.evidence import release_receipt, wave_evidence
 
@@ -613,9 +613,12 @@ def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, m
         assert batch["contract_sha256"] == lab_build.sha256_file(wave / batch["intent_id"] / "contract.yaml")
         assert batch["graph_sha256"] == lab_build.sha256_file(wave / batch["plan_id"] / "graph.json")
     receipt = release_receipt(wave_evidence(wave, release, "crun-0123456789ab"), sha)
-    assert receipt["state"] == "passed"
+    assert receipt["state"] == "failed"
+    assert receipt["reason"] == "candidate_admission_incomplete"
+    assert receipt["counts"] == handoff["counts"]
     assert receipt["coverage"]["planned"] == list(range(1, 9))
     assert len(receipt["coverage"]["paired"]) == 4
+    assert receipt["paired_evidence"]["candidate"]["delivery"]["id"] == receipt["candidate_id"]
 
 
 @pytest.mark.parametrize(("outcome", "error", "match"), [
