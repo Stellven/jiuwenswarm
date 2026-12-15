@@ -61,7 +61,8 @@ def _identity(package, arm_id, candidate_id, *, single_arm=False):
 
 def retained_candidate(store, task_id, request_id):
     """Read the candidate's immutable identity and available traits from a Manager report."""
-    package, _, _, _, _ = _retained_report(store, task_id, request_id)
+    package, body, _, observed, _ = _retained_report(store, task_id, request_id)
+    _require_pass(body, observed, 'candidate')
     contract = package['contract']['document']
     extensions = contract.get('extensions', {})
     fixture = extensions.get(PAIRED_VERIFICATION_EXTENSION) or {}
@@ -82,13 +83,17 @@ def retained_candidate(store, task_id, request_id):
                 cdr_traits=sorted(traits), gate_policy=policy)
 
 
-def _quality_arm(store, task_id, request_id, plan, role):
-    package, body, attachments, observed, report_sha = _retained_report(store, task_id, request_id)
+def _require_pass(body, observed, role):
     if body.get('outcome') != 'completed':
         raise ValueError(f'{role}: a completed Lab report is required')
-    if (verdict_of(body) != 'pass' or observed['values'].get('verdict', 'pass') != 'pass'
-            or observed['values'].get('outcome', 'completed') != 'completed'):
+    if (verdict_of(body) != 'pass' or observed['values'].get('verdict') != 'pass'
+            or observed['values'].get('outcome') != 'completed'):
         raise ValueError(f'{role}: required Lab checks must pass before quality certification')
+
+
+def _quality_arm(store, task_id, request_id, plan, role):
+    package, body, attachments, observed, report_sha = _retained_report(store, task_id, request_id)
+    _require_pass(body, observed, role)
     contract = package['contract']['document']
     config = (contract.get('extensions') or {}).get(EXTENSION) or {}
     if config.get('plan_sha256') != release.digest_of(plan) or config.get('role') != role:
@@ -120,7 +125,7 @@ def _quality_arm(store, task_id, request_id, plan, role):
             blob_id = f'{request_id}:file:{sha[:16]}:{name}'
             if len(matching) != 1 or blob_id not in observed['source_artifacts']:
                 raise ValueError(f'{role}: missing retained native quality file {name}')
-            # read_artifact verifies the entire blob, including the bytes after the preview.
+            # Verify the entire blob, even for diagnostic logs larger than the Store preview.
             meta = store.read_artifact(task_id, blob_id)
             if meta['sha256'] != sha or meta['size'] != matching[0]['size']:
                 raise ValueError(f'{role}: inconsistent native quality file {name}')
@@ -145,9 +150,8 @@ def _evaluation(store, plan, reference, candidate):
     reference_doc, reference_source, _ = _quality_arm(store, *reference, plan, 'reference')
     candidate_doc, candidate_source, choices = _quality_arm(store, *candidate, plan, 'candidate')
     receipt = build_quality_receipt(plan, reference=reference_doc, candidate=candidate_doc)
-    if 'gpu_uuid' in candidate_doc or 'gpu_uuid' in reference_doc:
-        if candidate_doc.get('gpu_uuid') != reference_doc.get('gpu_uuid'):
-            raise ValueError('The paired quality runs used different GPUs')
+    if candidate_doc.get('gpu_uuid') != reference_doc.get('gpu_uuid'):
+        raise ValueError('The paired quality runs used different GPUs')
     if 'files' in candidate_doc and 'gpu_uuid' in candidate_doc:
         _, body, attachments, observed, _ = _retained_report(store, *candidate)
         refs = [item for item in attachments if item['name'] == 'quality-receipt.json']

@@ -165,7 +165,8 @@ def _quality_allows_carryover(store, tactic, choices, slots, expected_quality_id
     try:
         measured = lab_quality_report.retained_candidate(store, task_id, request_id)
     except (FactoryError, KeyError, TypeError, ValueError, OSError):
-        return not (required or evidence_id)
+        # A tactic naming a measured request cannot fall back to an unverified legacy winner.
+        return False
     required = required or lab_quality.requires_quality(measured['cdr_traits'], measured['gate_policy'])
     if not required:
         return True

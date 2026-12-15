@@ -40,4 +40,40 @@ The command produces a Manager-retained quality observation and exports a supple
 
 The engineering report treats an offline leaderboard receipt as unverified unless its identity matches `compiled_receipt.quality_identity` in the separately sealed wave handoff. The qualified Pareto frontier includes quality-gated candidates only after that check and a passing verdict.
 
-The automatic handoff from a compiled Stage 2B finalist to the two quality runs remains an integration step. The current Cockpit wave runner keeps quality-required candidates pending until it can consume the Manager receipt. Live Granite certification requires the selected reference, pinned corpus and a Bluezone worker that can run both admitted arms.
+## Run automatically after Stage 2B
+
+On a Bluezone Manager with a local native worker, set `held_out_quality` in its operator configuration to a map from the exact compiled candidate ID to an absolute profile file. For example, a Manager configuration fragment might contain the following entry.
+
+```json
+{"held_out_quality": {"granite-kv8": "/srv/lab/profiles/granite-kv8.json"}}
+```
+
+The Manager reads this file at registration. It verifies the sealed Stage 2B executable, model member, complete launch (including any logical pack mount) and option choices. The Factory host must provision the shared GPU lock directory in `FACTORY_GPU_LOCK_DIR` and make the same native runtime libraries available for both tools. A profile must use the GPU UUID of the performance measurement. Only deploy operator-reviewed binaries and runtime libraries. The HTTP screening request cannot supply executables or paths.
+
+Each profile is a JSON object with the following fields.
+
+| Field | Value |
+| --- | --- |
+| `candidate`, `reference` | Each has `candidate_id`, `server`, `engine_sha256`, `model`, `model_sha256` and `launch`. Use absolute file paths for the server and single GGUF. Copy the candidate launch verbatim from its sealed release. Supply `argv` and `env` for the higher-precision reference. The adapter owns model selection, host and port. |
+| `choices`, `gpu_uuid` | Exact screening option map and NVIDIA GPU UUID. |
+| `dataset`, `indices`, `max_tokens` | Canonical OpenAI GSM8K test JSONL file, ordered distinct zero-based indices and greedy answer length. The adapter checks the complete split SHA and uses the repository's exact-match scorer. |
+| `corpus`, `corpus_sha256`, `context`, `chunks` | Separate held-out text file, SHA-256, even context and fixed chunk count. Each chunk contributes half its context minus one scored position. Keep quality questions and corpus separate from all screening prompts. |
+| `perplexity`, `perplexity_sha256` | Absolute path and digest of the matching native `llama-perplexity` binary. Use one build family for both launches. |
+| `accuracy_margin_pp`, `perplexity_max_ratio` | Maximum paired accuracy loss in percentage points (default and ceiling 1) and independently approved candidate/reference perplexity ratio. There is no default ratio. |
+
+The performance campaign runs normally. After the Stage 2B result passes, a background worker obtains the shared GPU lease and issues distinct reference and candidate Lab requests. Other screenings continue. Stable request IDs permit recollection after restart. The worker checks GPU placement, retains raw completions and logs, and embeds the verdict and deltas in the candidate report's `sections.held_out_quality`. Both reports must pass their own required checks. The Manager recomputes the receipt and verifies its attachments.
+
+A missing profile produces `inconclusive`. A changed plan, invalid evidence or worker error blocks promotion. Check `quality_reason` in the screening response. The Manager writes the engineering view under `<factory_home>/lab-screenings/<screening_id>/`. The leaderboard shows the measured performance even for excluded candidates. Only a verified quality pass is eligible for the frontier.
+
+To verify an operator profile independently of the performance stages, run the same paired worker against a separate Store.
+
+```sh
+python -m jiuwenswarm.factory.lab_quality_run /srv/lab/profiles/granite-kv8.json \
+  --store /srv/lab/validation-store --out /srv/lab/validation-result.json
+```
+
+This command certifies quality only. It does not establish Stage 1, Stage 2 or winner status. The reference request and candidate request in `values.sources` can be replayed with the retained-report command above.
+
+## Carry a certified winner
+
+A performance winner's tactic must be recorded under its quality task with the matching candidate request, evidence ID and matrix choices. The Scheduler reads its Factory Store and revalidates the exact intended parent. For native selector and dispatch tools, the host can set `FACTORY_QUALITY_PARENT` to a read-only JSON file containing the Store path (`store`), `target_profile`, `task_id`, `evidence_id` and `identity`. Use the operator's intended executable, model, launch and candidate ID for the identity. The tools open that Store read-only and recheck both reports before allowing carryover. No inline leaderboard claim or tool input grants approval. The standalone Cockpit source-wave runner does not promote tagged sources from performance data alone.

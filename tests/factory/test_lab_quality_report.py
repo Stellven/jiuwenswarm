@@ -250,6 +250,11 @@ def test_failed_required_check_never_certifies_completed_measurements(tmp_path, 
         task, request = ARMS[role]
         assert store.read(task, request + ':report')['values']['verdict'] == 'fail'
         assert store.read_artifact(task, request + ':report.json')['size'] > 0
+        with pytest.raises(ValueError, match='required Lab checks'):
+            retained_candidate(store, task, request)
+        record_tactic(store, task, dict(outcome='winner', tactic_id='invalid-report', matrix_options=CHOICES,
+                                        candidate_request_id=request, measured_decode_tok_s=500))
+        assert resolve_previous_best(store) is None
 
 
 def test_direct_ccs_only_accept_a_host_verified_bound_parent(tmp_path, monkeypatch):
