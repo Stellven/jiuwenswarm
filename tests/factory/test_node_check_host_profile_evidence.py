@@ -13,7 +13,7 @@ from jiuwenswarm.factory.store import Store
 def _make_task(store: Store, task_id: str = 't-profile'):
     store.create_task({
         'task_id': task_id,
-        'goal': 'Optimize Granite decode',
+        'objective': 'Optimize Granite decode',
         'allowed_effects': [],
         'source': {'pre_integration_commit': '4767f8f5a26a7daca2f2c35b3574a7e35b755c4b'},
     })
@@ -119,3 +119,40 @@ def test_preflight_repair_allows_finished_sibling_fail_but_blocks_running(monkey
     )
     with pytest.raises(ValueError, match='separate review is pending'):
         _require_unreviewed_preflight(None, 't-1', node, source)
+
+
+def test_source_check_evidence_accepts_gui_cuda_op_profile():
+    import hashlib
+    from jiuwenswarm.factory.source_check_evidence import _claims
+
+    profile_text = '# Verified Tier-3a Nsight Systems Kernel Profile\n'
+    digest = hashlib.sha256(profile_text.encode('utf-8')).hexdigest()
+    size = len(profile_text.encode('utf-8'))
+    packet = {
+        'outputs': {
+            'engine_map': {
+                'kind': 'evidence',
+                'refs': {'artifact_ids': ['wave-kernel-profile'], 'evidence_ids': ['gui-cuda-op-profile']},
+                'records': [
+                    {
+                        'obs_id': 'gui-cuda-op-profile',
+                        'kind': 'cuda_op_profile',
+                        'source_artifacts': ['wave-kernel-profile'],
+                        'values': {'profile': profile_text, 'sha256': digest},
+                    }
+                ],
+            }
+        },
+        'artifact_sources': {
+            'wave-kernel-profile': {
+                'artifact_id': 'wave-kernel-profile',
+                'sha256': digest,
+                'size': size,
+                'content': profile_text,
+            }
+        },
+    }
+    locked = {'id': 'cuda-op-profile', 'sha256': digest, 'size': size}
+    claims, problems = _claims(packet, linked_workbench=False, locked=locked)
+    assert problems == {'engine_map': []}
+    assert {'output': 'engine_map', 'artifact': 'wave-kernel-profile'} in claims
