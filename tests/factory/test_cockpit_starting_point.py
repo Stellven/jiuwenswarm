@@ -58,30 +58,22 @@ def test_measured_history_stays_visible_without_parent_authority(tmp_path):
 @pytest.fixture
 def joined_parent(tmp_path, monkeypatch):
     directory = tmp_path / WAVE
-    spec = dict(prompt=PROMPT, campaign_id=CAMPAIGN, wave_id=WAVE, iteration=1, target_profile=waves.BLUEZONE)
+    spec = dict(prompt=PROMPT, campaign_id=CAMPAIGN, wave_id=WAVE, iteration=1,
+                target_profile=waves.BLUEZONE, deliveries_per_run=1)
     _write(directory / 'wave-request.json', spec)
     _write_joined_wave(directory, spec, monkeypatch)
     return directory
 
 
 def test_dropdown_and_legacy_candidate_use_join_and_owning_iteration(joined_parent, monkeypatch):
-    # The mirror check is exercised with an actual Git repository in the next test.
-    from jiuwenswarm.factory import lab_build
-
-    git = lab_build._git
-    monkeypatch.setattr(lab_build, '_git', lambda mirror, *args, **kwargs: (
-        f"{mirror}\n{'c' * 40}\n{'b' * 40}\n{'a' * 40}" if mirror.name == 'winner-source'
-        else git(mirror, *args, **kwargs)
-    ))
-    mirror = joined_parent / 'winner-source'
-    (mirror / '.git').mkdir(parents=True)
+    commit = waves.read_object(joined_parent / 'wave-result.json')['winner']['commit']
     executor = waves.WaveExecutor(joined_parent.parent)
     service = FactoryCockpitService(wave_executor=executor)
     external = {'campaign_id': 'crun-abcdef123456', 'iterations': []}
     own = {'campaign_id': CAMPAIGN, 'iterations': [{'wave_id': WAVE, 'best_candidate_id': CANDIDATE}]}
     explicit = dict(iteration=1, target_profile=waves.BLUEZONE, resolved_parent_winner=CHOICE)
     inherited = dict(explicit, iteration=2, parent_winner='latest', resolved_parent_winner=CANDIDATE)
-    assert executor._parent(external, explicit)['commit'] == 'c' * 40
+    assert executor._parent(external, explicit)['commit'] == commit
     assert executor._parent(external, dict(explicit, resolved_parent_winner=CANDIDATE))['wave_id'] == WAVE
     assert executor._parent(own, inherited)['id'] == CANDIDATE
     point, = service.factory_adapter._scan_cdr_waves()['starting_points']
@@ -99,7 +91,7 @@ def test_dropdown_and_legacy_candidate_use_join_and_owning_iteration(joined_pare
         request = waves.read_object(Path(argv[-2]))
         assert request['resolved_parent_winner'] == CHOICE
         assert request['parent']['id'] == CANDIDATE
-        assert request['parent']['commit'] == 'c' * 40
+        assert request['parent']['commit'] == commit
         raise ValueError('CPU fixture stopped at dispatch')
 
     with monkeypatch.context() as cpu:
