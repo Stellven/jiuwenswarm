@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import inspect
 import json
 import os
 from pathlib import Path
@@ -177,11 +178,14 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
             'tool_choice': selected or ('required' if required else 'auto' if schemas else 'none'),
             'parallel_tool_calls': allow_parallel,
         }, ensure_ascii=False)
+        invoke_kwargs = {'model': model, 'system': system, 'timeout_s': 240}
+        if 'deny_native_tools' in inspect.signature(invoke).parameters:
+            invoke_kwargs['deny_native_tools'] = True
         try:
             async with asyncio.timeout(300):
                 async with slot:
                     started = time.monotonic()
-                    reply = await invoke(prompt, model=model, system=system, timeout_s=240, deny_native_tools=True)
+                    reply = await invoke(prompt, **invoke_kwargs)
             if reply.get('identity', {}).get('effective') != model:
                 raise ValueError('Model identity mismatch')
             text = reply.get('text')

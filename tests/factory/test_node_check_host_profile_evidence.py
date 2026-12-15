@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 
-from jiuwenswarm.factory.node_check import EvidenceLinkError, NodeCheckService
+from jiuwenswarm.factory.node_check import EvidenceLinkError, NodeChecks
 from jiuwenswarm.factory.scheduler_actions import _require_unreviewed_preflight
 from jiuwenswarm.factory.store import Store
 
@@ -34,7 +34,7 @@ def test_host_seeded_gui_cuda_op_profile_and_artifact_are_linked(tmp_path):
             'limitations': 'Paired decode measurements on stock and seed.',
         })
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
-        svc = NodeCheckService(store)
+        svc = NodeChecks(store)
         found = svc._linked_evidence(task, node, ['gui-cuda-op-profile', 'wave-kernel-profile'])
         assert found['evidence_ids'] == ['gui-cuda-op-profile', 'wave-kernel-profile']
     finally:
@@ -51,7 +51,7 @@ def test_unlinked_other_node_observation_still_rejected(tmp_path):
             'values': {'node_id': 'integrate_mmvq'},
         })
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
-        svc = NodeCheckService(store)
+        svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
             svc._linked_evidence(task, node, ['other-node-obs'])
         assert 'other-node-obs' in exc_info.value.details['unlinked_ids']
@@ -65,7 +65,7 @@ def test_forged_wave_kernel_profile_without_parent_obs_rejected(tmp_path):
         task = _make_task(store)
         store.put_artifact(task['task_id'], 'wave-kernel-profile', b'forged', 'text/markdown', None)
         node = {'node_id': 'inspect_engine', 'kind': 'inspect', 'attempt_ids': [], 'retry_from': 0}
-        svc = NodeCheckService(store)
+        svc = NodeChecks(store)
         with pytest.raises(EvidenceLinkError) as exc_info:
             svc._linked_evidence(task, node, ['wave-kernel-profile'])
         assert 'wave-kernel-profile' in exc_info.value.details['unlinked_ids']
