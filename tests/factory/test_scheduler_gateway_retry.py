@@ -8,12 +8,12 @@ import httpx
 import pytest
 
 from fixtures.codex_actor51_stdio import FINAL, MODEL, PROPOSAL
-from jiuwenswarm.factory import run_pause, scheduler
+from jiuwenswarm.factory import run_pause, scheduler, scheduler_agent
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.scheduler_progress import CLIENT_REQUEST_HEADER
 from jiuwenswarm.factory.store import Store
 from jiuwenswarm.factory.taskgraph import operator_patch
-from test_actor51_codex_reply import check_link, offline_bridge  # noqa: F401 - fixture
+from test_actor51_codex_reply import TOKEN, check_link, offline_bridge  # noqa: F401 - fixture
 from test_codex_capacity_fallback import ALTERNATES, CHAIN, OVERLOAD
 from test_scheduler_deadline_replay import NODE, TASK, drive
 
@@ -109,6 +109,45 @@ async def test_gateway_rewrite_of_committed_model_reply(offline_bridge, tmp_path
         assert scheduler.turn_outcomes(store, TASK) == [ended]
     assert bridge.attempts() == attempts
     assert {p.stem: p.read_bytes() for p in (bridge.root / 'receipts').rglob('*.json')} == tool_receipts
+
+
+@pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
+async def test_scheduler_process_logs_hide_gateway_payloads(offline_bridge, tmp_path, monkeypatch, capfd):
+    bridge = offline_bridge
+    bridge.scenario([PROPOSAL, FINAL])
+    home = tmp_path / 'factory'
+    query_marker = 'fixture-private-scheduler-query'
+    gateway_marker = 'fixture-private-gateway-response'
+    query = scheduler_agent.query
+
+    def fixture_query(*args):
+        return json.dumps(dict(json.loads(query(*args)), fixture_message=query_marker))
+
+    monkeypatch.setattr(scheduler_agent, 'query', fixture_query)
+
+    async def rewrite(request, transport, ordinal):
+        response = await transport.handle_async_request(request)
+        if ordinal == 2:
+            assert response.status_code == 200
+            return httpx.Response(502, json={'error': {'message': f'{gateway_marker} {TOKEN}'}})
+        return response
+
+    sent = intercept_sdk(monkeypatch, rewrite)
+    [(attempt, code, _)] = await drive(home, bridge, monkeypatch)
+    assert (attempt, code) == (1, 76)
+    assert len(sent) == len(bridge.native('turn/start')) == 2
+    assert all(query_marker.encode() in body for body, _ in sent)
+    assert bridge.effects() == [{'effect': 'fixture_lookup'}]
+    [receipt] = (bridge.root / 'receipts').rglob('*.json')
+    with Store(home) as store:
+        [ended] = scheduler.turn_outcomes(store, TASK)
+        assert ended['tool_call_ids'] == [receipt.stem] == [check_link(bridge)['_receipt_ref']['tool_call_id']]
+        assert ended['client_request_ids'] == [sent[-1][1]]
+
+    captured = capfd.readouterr()
+    process_logs = captured.out + captured.err
+    markers = {'query': query_marker, 'gateway response': gateway_marker, 'echoed token': TOKEN}
+    assert not [label for label, marker in markers.items() if marker in process_logs]
 
 
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)

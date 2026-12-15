@@ -378,7 +378,7 @@ async def invoke_factory_deep_agent(
     agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Build, invoke, and cleanly dispose a `DeepAgent` for a single Factory turn."""
-    with _protect_payload_logs(role in {'actor', 'checker', 'node_verifier'}):
+    with _protect_payload_logs(role in {'actor', 'checker', 'node_verifier', 'scheduler'}):
         agent, _rails = build_factory_deep_agent(
             role=role,
             api_key=api_key,
