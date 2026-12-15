@@ -464,11 +464,12 @@ def load_doc(work_dir, doc_id):
     ground_file = work / 'ground.yaml'
     try:
         if chunk_file.is_file():
-            payload = json.loads(chunk_file.read_text(encoding='utf-8'))
+            chunk_bytes = chunk_file.read_bytes()
+            payload = json.loads(chunk_bytes.decode('utf-8'))
             chunks = payload.get('chunks') if isinstance(payload, dict) else None
             if not isinstance(chunks, list) or not chunks:
                 raise PreflightError(f'document "{doc_id}": chunk file has no chunks')
-            return dict(payload, tier='chunked')
+            return dict(payload, tier='chunked', chunks_sha256=hashlib.sha256(chunk_bytes).hexdigest())
         packet = yaml.safe_load(ground_file.read_text(encoding='utf-8')) if ground_file.is_file() else {}
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
         raise PreflightError(f'document "{doc_id}": grounded files are unreadable ({exc})') from exc

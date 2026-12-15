@@ -602,14 +602,55 @@ def _valid_receipt(receipt, doc_id):
     )
 
 
-def _read_chunk_ids(chunk_file, chunks_sha):
-    read_chunks = _fresh_state(chunk_file, 'read', chunks_sha).get('read_chunks')
-    return set(read_chunks) if _is_str_list(read_chunks) else set()
+def _read_ranges(state, size):
+    """Load half-open offsets into the UTF-8 encoding of the extracted text."""
+    ranges = state.get('read_byte_ranges')
+    if isinstance(ranges, list) and all(
+        isinstance(span, list) and len(span) == 2 and all(type(pos) is int for pos in span)
+        and 0 <= span[0] < span[1] <= size for span in ranges
+    ):
+        return ranges
+    return []
 
 
-def _record_read(chunk_file, doc_id, chunk_ids):
+def _merge_read_ranges(ranges):
+    merged = []
+    for start, stop in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(stop, merged[-1][1])
+        else:
+            merged.append([start, stop])
+    return merged
+
+
+def _covered_chunk_ids(chunks, ranges):
+    offset = 0
+    covered = []
+    for chunk in chunks:
+        stop = offset + len(chunk['text'].encode('utf-8'))
+        if any(start <= offset < stop <= end for start, end in ranges):
+            covered.append(chunk['chunk_id'])
+        offset = stop
+    return covered
+
+
+def _read_chunk_ids(chunk_file, chunks_sha, doc):
+    state = _fresh_state(chunk_file, 'read', chunks_sha)
+    if state.get('doc_id') != doc['doc_id']:
+        return set()
+    chunks = doc['chunks']
+    total_bytes = sum(len(chunk['text'].encode('utf-8')) for chunk in chunks)
+    total_bytes += len(doc.get('skipped_tail_text', '').encode('utf-8'))
+    if 'read_byte_ranges' in state:
+        return set(_covered_chunk_ids(chunks, _merge_read_ranges(_read_ranges(state, total_bytes))))
+    # Historic single-call receipts have no offsets. Keep compatibility within
+    # the original page budget and require explicit ranges for larger inputs.
+    read_chunks = state.get('read_chunks')
+    return set(read_chunks) if total_bytes <= READ_DOC_MAX_LIMIT and _is_str_list(read_chunks) else set()
+
+
+def _record_read(chunk_file, doc, size, spans):
     lock = _state_path(chunk_file, 'read').with_suffix('.lock')
-    fd = None
     for _ in range(300):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -622,19 +663,27 @@ def _record_read(chunk_file, doc_id, chunk_ids):
             except OSError:
                 pass
             time.sleep(0.01)
+    else:
+        raise OSError('Could not lock the grounded document read receipt')
     try:
-        chunks_sha = _chunks_sha256(chunk_file)
-        seen = _read_chunk_ids(chunk_file, chunks_sha) | set(chunk_ids)
+        chunks_sha = doc['chunks_sha256']
+        if _chunks_sha256(chunk_file) != chunks_sha:
+            raise OSError('Grounded document changed during read-doc; retry against the new snapshot')
+        state = _fresh_state(chunk_file, 'read', chunks_sha)
+        prior = _read_ranges(state, size) if state.get('doc_id') == doc['doc_id'] else []
+        coverage = _merge_read_ranges(prior + spans)
         _write_state(chunk_file, 'read', {
-            'doc_id': doc_id, 'chunks_sha256': chunks_sha, 'read_chunks': sorted(seen, key=lambda c: (len(c), c)),
+            'doc_id': doc['doc_id'], 'chunks_sha256': chunks_sha,
+            'read_chunks': _covered_chunk_ids(doc['chunks'], coverage), 'read_byte_ranges': coverage,
         })
     finally:
-        if fd is not None:
-            os.close(fd)
-            os.unlink(lock)
+        os.close(fd)
+        lock.unlink(missing_ok=True)
 
 
 def _ingestion_guard(work, strict_docs, allow_undigested):
+    import ground_core as ground
+
     chunk_files = sorted((work / 'extracted_docs').glob('*.chunks.json'))
     if not chunk_files:
         return 0
@@ -644,17 +693,20 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
     blocked = False
     for chunk_file in chunk_files:
         doc_id = chunk_file.name.removesuffix('.chunks.json')
-        chunks_sha = _chunks_sha256(chunk_file)
         try:
-            chunks = json.loads(chunk_file.read_text(encoding='utf-8'))['chunks']
+            doc = ground.load_doc(work, doc_id)
+            chunks_sha = doc['chunks_sha256']
+            chunks = doc['chunks']
             hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
             chunk_ids = {c['chunk_id'] for c in chunks}
-        except (ValueError, KeyError, TypeError):
-            chunk_ids = set()
-        receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
-        if not _valid_receipt(receipt, doc_id):
-            receipt = {}
-        read = _read_chunk_ids(chunk_file, chunks_sha)
+            if doc['doc_id'] != doc_id:
+                raise ValueError('Document ID differs from its chunk filename')
+            receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
+            if not _valid_receipt(receipt, doc_id):
+                receipt = {}
+            read = _read_chunk_ids(chunk_file, chunks_sha, doc)
+        except (ground.PreflightError, OSError, ValueError, KeyError, TypeError):
+            chunk_ids, receipt, read = set(), {}, set()
         if not chunk_ids or not (receipt or chunk_ids <= read):
             print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
@@ -672,7 +724,7 @@ def cmd_read_doc(args):
     chunk_file = work / 'extracted_docs' / f'{args.doc_id}.chunks.json'
     try:
         doc = ground.load_doc(work, args.doc_id)
-        read_ids = []
+        spans = []
         chunks = doc['chunks']
         full = ''.join(c['text'] for c in chunks) + doc.get('skipped_tail_text', '')
         sliced = args.offset is not None or args.limit is not None
@@ -689,15 +741,19 @@ def cmd_read_doc(args):
             for cid in wanted:
                 c = by_id[cid]
                 print(f'=== {args.doc_id} {cid} | {c["locator"]} | chars {c["char_range"][0]}-{c["char_range"][1]} ===\n{c["text"]}')
-            read_ids = wanted
+                start = len(full[:c['char_range'][0]].encode('utf-8'))
+                spans.append([start, start + len(c['text'].encode('utf-8'))])
         elif sliced:
             offset = args.offset or 0
             limit = min(READ_DOC_DEFAULT_LIMIT if args.limit is None else args.limit, READ_DOC_MAX_LIMIT)
             if offset < 0 or limit <= 0:
                 raise ground.PreflightError('--offset must be >= 0 and --limit must be >= 1')
             start, stop = min(offset, len(full)), min(min(offset, len(full)) + limit, len(full))
-            print(f'=== {args.doc_id} | chars {start}-{stop} of {len(full)} ===\n{full[start:stop]}')
-            read_ids = [c['chunk_id'] for c in chunks if c['char_range'][0] < stop and c['char_range'][1] > start]
+            body = full[start:stop]
+            print(f'=== {args.doc_id} | chars {start}-{stop} of {len(full)} ===\n{body}')
+            if body:
+                byte_start = len(full[:start].encode('utf-8'))
+                spans.append([byte_start, byte_start + len(body.encode('utf-8'))])
         elif doc['tier'] == 'inline':
             print(f'=== {args.doc_id} | inline full text | chars 0-{len(full)} ===\n{full}')
         else:
@@ -707,9 +763,10 @@ def cmd_read_doc(args):
                 print(f'{c["chunk_id"]} | {c["locator"]} | {c["char_count"]} chars{sig}')
             if (tail := doc.get('skipped_tail')):
                 print(f'skipped tail: {tail["title"]} | {tail.get("locator", "to end of document")} | chars {tail["char_range"][0]}-{tail["char_range"][1]} ({tail["note"]})')
-        if read_ids and doc['tier'] == 'chunked':
-            _record_read(chunk_file, args.doc_id, read_ids)
-    except ground.PreflightError as exc:
+        if spans and doc['tier'] == 'chunked':
+            sys.stdout.flush()
+            _record_read(chunk_file, doc, len(full.encode('utf-8')), spans)
+    except (ground.PreflightError, OSError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 1
     return 0
