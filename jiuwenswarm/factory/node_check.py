@@ -1213,6 +1213,12 @@ def review_record(record):
                             'member_path', 'bytes', 'sha256', 'platform', 'source_labels'))))
             return out
         out['values'] = values if record.get('kind') in HOST_KINDS or record.get('host_run') else _without_narrative(values)
+        if record.get('kind') == 'engine_map' and isinstance(investigations := values.get('investigations'), list):
+            # The immutable investigation hypothesis is checked output. Keep all other
+            # narrative exclusions, including hypotheses nested in its evidence.
+            for source, visible in zip(investigations, out['values']['investigations'], strict=True):
+                if isinstance(source, dict) and isinstance(source.get('hypothesis'), str):
+                    visible['hypothesis'] = source['hypothesis']
         out['host_run'] = bool(record.get('host_run'))
         return out
     if 'attempt_id' in record:
