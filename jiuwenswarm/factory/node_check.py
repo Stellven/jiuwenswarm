@@ -2685,7 +2685,17 @@ class NodeChecks:
                     and all(item['kind'] == 'evidence' for item in req['subjects'].values())
                 )
                 if packet is not None and fast_inspect:
+                    values['session_id'] = uuid.uuid4().hex
                     values['packet_sha256'] = _sha(packet)
+                    values['deterministic'] = True
+                    values['agent_reply'] = {
+                        'verdict': 'pass',
+                        'summary': 'passed (deterministic inspect_engine fast-path)',
+                        'findings': [],
+                        'issues': [],
+                        'rules': [],
+                        'outputs': [],
+                    }
                     values.update(passed=True, outcome='pass', reason='passed (deterministic inspect_engine fast-path)')
                     if source_review:
                         values['source_evidence_policy'] = source_check_evidence.POLICY
