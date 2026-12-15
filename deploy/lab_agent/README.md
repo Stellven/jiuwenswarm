@@ -236,6 +236,66 @@ warmed screening. Output equality is unscored for that policy. The report
 can include screening measurements with model quality pending. Promotion
 requires the held-out evidence defined in issue #228.
 
+### Short decode screen on Spark GB10
+
+Use this check before reserving a benchmark slot for an exact-token llama.cpp
+variant. Start with a format-2 paired `llama-server` contract, a pre-staged
+stock image and a sealed candidate OCI release. Pin the pack SHA-256, stock
+image ID, literal activation marker and `LLAMA_*` gate under
+`factory.activation-parity-prefix`. Set `gate_policy` to `bit_exact` and
+`correctness.equivalence` to `bit_exact_tokens`. Enable the gate only on
+the candidate launch. Add this entry under the contract's `extensions`.
+
+```json
+{
+  "factory.lab-control": {
+    "decode_screen": {"version": "llama-greedy-v1", "time_budget_s": 90},
+    "thresholds": {}
+  }
+}
+```
+
+Use two distinct request IDs in fresh then extended order. The second
+prompt must preserve the first prompt's token prefix. Set temperature to
+zero, pin each seed and request 16–32 tokens per prompt. Register
+`candidate_activation`, `candidate_opt_out` and `greedy_token_parity` for
+the candidate. A required `exact_prefix_reuse` check also runs. Unsupported
+mandatory checks reject the plan. Use the mailbox command Agent on
+`spark-gb10`. It runs stock, candidate and candidate with the gate disabled
+as separate launches under a single command deadline.
+
+An eligible delivery node uses the existing format-2 Lab Client operations
+through `factory.lab_manager`. The following calls use the Python Manager
+API for the same operations. Supply the stock and candidate image IDs from
+the pinned fixture and the release's OCI configuration.
+
+```python
+subjects = {
+    "baseline": {"kind": "stock", "identity": {"id": stock_image_id}},
+    "candidate": {"kind": "container_image", "identity": {"id": candidate_image_id}},
+}
+draft = manager.draft_task(task_id, {"stock": "baseline", "variant": "candidate"},
+                           subjects, purpose="fast_screening")
+if draft["problems"]:
+    raise ValueError(draft["problems"])
+package = manager.compose(task_id, draft["lab_task"], node_id=node_id, release=release_digest)
+request = manager.send(task_id, package["package_id"], idem_key)
+# After the Agent reports, read the verified receipt.
+receipt = manager.report(task_id, request["request_id"])
+shortlisted = (receipt["state"] == "reported" and receipt["valid"]
+               and receipt["report"]["verdict"] == "screening_pass")
+```
+
+Use your contract's arm IDs in place of `stock` and `variant`. Include the
+candidate's `build_attempt_id` for a release sealed from a retained build.
+LabControl callers use `PlanBuilder.for_decode_screen(contract)` with
+`purpose="fast_screening"`, no historical baseline and a budget covering
+the sealed command. The Manager verifies `activation-parity-prefix.json`
+and each server log. The attachment includes the plan hash, token streams,
+launch identities and elapsed nanoseconds. Stop or request diagnostics on
+failure. Promotion needs an independent `acceptance_validation` request
+with frozen thresholds and paired measurements.
+
 ### Three-stage Bluezone screening
 
 Run one campaign per model pack. Stage matching Q4_K_M and Q8_0 Granite packs

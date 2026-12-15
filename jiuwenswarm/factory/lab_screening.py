@@ -10,6 +10,11 @@ POLICIES = frozenset({BIT_EXACT, QUALITY})
 HANDOFF_FIELDS = frozenset({'handoff_manifest', 'handoff_choices'})
 
 
+def decode_screen_enabled(contract):
+    policy = (contract.get('extensions') or {}).get('factory.lab-control')
+    return isinstance(policy, dict) and 'decode_screen' in policy
+
+
 def gate_policy(settings, *, launch=None):
     """Read a specific delivery by exact choices, or honor the direct contract setting."""
     if not isinstance(settings, dict):

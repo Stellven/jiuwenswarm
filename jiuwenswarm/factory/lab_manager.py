@@ -53,6 +53,7 @@ from . import lab_compiled_delivery
 from .lab_mailbox import (MailboxError, QueueClaimError, TERMINAL, canonical, check_report_destination, diagnosis_report,
                           fold, legacy_request_id_for, manager_url, open_mailbox, request_id_for, request_published, sha256_file)
 from .pack_parts import Slice, _SliceReader
+from .lab_screening import decode_screen_enabled
 from .store import ArtifactConflict, NotFound, ScopeDenied
 
 PACKAGE = 'factory.lab-package/1'
@@ -148,6 +149,12 @@ def task_problems(lab_task, contract, contract_sha256):
     found = schema_errors(lab_task, 'lab-task-1.schema.json')
     if found:
         return found
+    if decode_screen_enabled(contract):
+        from .lab_control import decode_screen
+        try:
+            decode_screen.validate_task(lab_task, contract, contract_sha256)
+        except ValueError as exc:
+            found.append(str(exc))
     extension = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
     if extension is not None:
         from .lab_screening import gate_policy
@@ -372,12 +379,14 @@ def read_report_file(path, reference, limit):
     return data
 
 
-def verdict_of(report):
-    """One word for a valid report: fail (a check failed), pass (completed, every check passed), or incomplete."""
+def verdict_of(report, package=None):
+    """Classify a valid report, reserving a distinct result for shortlist-only screens."""
     verdicts = [row['verdict'] for row in report.get('checks', [])]
     if 'fail' in verdicts or report.get('outcome') == 'failed':
         return 'fail'
     if report.get('outcome') == 'completed' and all(v == 'pass' for v in verdicts):
+        if package and decode_screen_enabled(package.get('contract', {}).get('document', {})):
+            return 'screening_pass'
         return 'pass'
     return 'incomplete'
 
@@ -737,6 +746,9 @@ class LabManager:
                        if isinstance(contract, dict) else None)
         if isinstance(pinned_base, dict) and pinned_base.get('reuse_if_recorded', True):
             draft.setdefault('constraints', {})['pinned_baseline'] = dict(pinned_base)
+        if decode_screen_enabled(contract):
+            from .lab_control import decode_screen
+            decode_screen.bind_task(draft, contract, digest)
         return dict(lab_task=draft, problems=task_problems(draft, contract, digest))
 
     # ---- releases ---------------------------------------------------------------------
@@ -1031,6 +1043,9 @@ class LabManager:
         subjects = {name: dict(subject, verification=self._verify_subject(task_id, name, subject))
                     for name, subject in lab_task['subjects'].items()}
         document = self._release(task_id, release) if release else None
+        if decode_screen_enabled(contract):
+            from .lab_control import decode_screen
+            decode_screen.validate_release(lab_task, contract, document)
         if document:
             pinned = (document.get('contract') or {}).get('sha256')
             if pinned and pinned != digest:
@@ -1600,7 +1615,7 @@ class LabManager:
                       admitted_pack_sha256=((admission or {}).get('pack') or {}).get('sha256'),
                       admitted_pack_manifest_sha256=((admission or {}).get('pack') or {}).get('manifest_sha256'),
                       admitted_launch_digest=(admission or {}).get('launch_digest'),
-                      verdict=verdict_of(body) if valid else 'invalid')
+                      verdict=verdict_of(body, package) if valid else 'invalid')
         if valid:
             values.update(outcome=body['outcome'], lab=body['lab'], summary=body['summary'], setup=body.get('setup', {}),
                           results=body['results'], checks=body['checks'], not_run=body['not_run'], files=files)

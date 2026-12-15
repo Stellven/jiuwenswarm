@@ -34,6 +34,14 @@ class PlanBuilder:
         self.telemetry_catalog = deepcopy({} if telemetry_catalog is None else telemetry_catalog)
         self._validate_config()
 
+    @staticmethod
+    def for_decode_screen(contract):
+        """Register the prebuilt three-arm gate for the pinned llama.cpp contract."""
+        from .decode_screen import DecodeScreenPlan
+        return DecodeScreenPlan(contract)
+
+    _prebuilt_screen = False
+
     def _validate_config(self):
         if not isinstance(self.catalog, dict) or not self.catalog:
             _reject('INVALID_CATALOG', 'A nonempty registered test catalog is required')
@@ -53,6 +61,7 @@ class PlanBuilder:
             profiled = row.get('profiled', row['phase'] == 'profile')
             if type(profiled) is not bool or profiled != (row['phase'] == 'profile'):
                 _reject('PROFILE_CONTAMINATION', f'{key}: profiled tests must have their own profile pass')
+
         required = {'plan_version', 'required_tests', 'smoke_tests', 'thresholds', 'phase_caps'}
         plan = self.agreed_plan
         if not isinstance(plan, dict) or set(plan) != required:
@@ -71,7 +80,8 @@ class PlanBuilder:
         caps = plan['phase_caps']
         if not isinstance(caps, dict) or set(caps) != set(PHASE_KEYS):
             _reject('INVALID_BUDGET', 'All four phase caps are required')
-        if any(type(value) is not int or value < 0 for value in caps.values()) or not caps['admit_build_s'] or not caps['smoke_s']:
+        if (any(type(value) is not int or value < 0 for value in caps.values())
+                or (not self._prebuilt_screen and not caps['admit_build_s']) or not caps['smoke_s']):
             _reject('INVALID_BUDGET', 'Nonnegative phase caps and positive admission/smoke caps required')
         thresholds = plan['thresholds']
         if not isinstance(thresholds, dict):
@@ -167,6 +177,16 @@ class PlanBuilder:
         if draft['problems']:
             _reject('INVALID_LAB_TASK', '; '.join(draft['problems']))
         lab_task = deepcopy(draft['lab_task'])
+        if self._prebuilt_screen or 'decode_screen' in policy:
+            # draft_task already sealed this catalog against the task's immutable contract.
+            sealed = lab_task.get('extensions', {}).get(EXTENSION, {})
+            if (not self._prebuilt_screen or 'decode_screen' not in sealed or request.baseline_ref is not None or expected
+                    or lab_task['tests'] != [self.catalog[key]['test'] for key in sorted(selected)]
+                    or plan['phase_caps'] != sealed['phase_caps'] or plan['plan_version'] != sealed['plan_version']):
+                _reject('INVALID_PLAN', 'Expected the registered decode screen and its pinned stock arm')
+            if lab_task['constraints']['wall_clock_s'] > request.time_budget_s:
+                _reject('TIME_BUDGET_EXCEEDED', 'Decode screen exceeds the request budget')
+            return lab_task
         lab_task['tests'] = []
         passes = []
         for phase, pass_id in (('smoke', 'smoke'), ('benchmark', 'scored'), ('profile', 'profile')):

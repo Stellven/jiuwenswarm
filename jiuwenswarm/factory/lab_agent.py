@@ -806,6 +806,7 @@ class CommandAdapter:
     def step(self, agent, request_id, package, thread):
         from .blobstore import _fsync_dir
         from .contract_v2 import _atomic_write
+        from .lab_screening import decode_screen_enabled
         from .lab_http import RemoteError
 
         status = thread['state']
@@ -906,6 +907,14 @@ class CommandAdapter:
                 .replace('{admission}', str(admission_path)).replace('{pack}', str(pack_dir))
                 for part in shlex.split(self.command)]
         limit = self.timeout_s or package['lab_task'].get('constraints', {}).get('wall_clock_s') or 6 * 3600
+        contract = package.get('contract', {}).get('document', {})
+        if decode_screen_enabled(contract):
+            from .lab_control import decode_screen
+            try:
+                plan = decode_screen.validate_task(package['lab_task'], contract, package['contract']['sha256'])
+            except ValueError as exc:
+                return self._fail_command(agent, request_id, package, work, f'Invalid decode screen: {exc}')
+            limit = min(limit, plan['decode_screen']['time_budget_s'])
         if 'lab command started' not in progress:
             agent.progress(request_id, 'lab command started',
                            dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
