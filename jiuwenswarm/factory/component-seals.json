@@ -1,0 +1,332 @@
+{
+  "schema": "factory.component-seals/1",
+  "updated_at": "2026-12-15T17:24:42+00:00",
+  "components": {
+    "browser_intake": {
+      "stage_order": 1,
+      "description": "Cockpit SPA intake, Tailnet server routing, and authenticated launch API",
+      "min_passes": 3,
+      "files": [
+        "deploy/factory/cockpit_tailnet_server.py",
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/TailnetCockpit.tsx",
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/CdrWaveIntakeCard.tsx"
+      ],
+      "status": "sealed",
+      "sealed_digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "deploy/factory/cockpit_tailnet_server.py": "c0cf7c2bd4bc43fe172214b64e2886a68d94a98e1a3416a9d544b504f42f617a",
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/TailnetCockpit.tsx": "8afd0b379d5705f626f9c7c03ef6470b61eb0982ef08d99ff703f0171635e479",
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/CdrWaveIntakeCard.tsx": "c8054c614f6f76d7bdd11b87e86b0c63f505fcc3ac4dcbeffbaad4b460569dc8"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "crun-d010ed02d399-browser-submit",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
+          "evidence": "Real Playwright submit on :19210",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-1ba6d4cd57f3-browser-submit",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
+          "evidence": "Real Playwright submit on :19210 (1x2)",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31-browser-submit",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
+          "evidence": "Real Playwright submit on :19210 (1x2)",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "reviewer_preflight": {
+      "stage_order": 2,
+      "description": "Fail-closed reviewer/actor/planner model, Java/TLC, and CUDA toolkit preflight",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/reviewer_preflight.py",
+        "jiuwenswarm/factory/fresh_bluezone.py"
+      ],
+      "status": "sealed",
+      "sealed_digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "jiuwenswarm/factory/fresh_bluezone.py": "f3a0424d0fb19e23c91a162f9d36156dd4f5fc5dc6c32e2aca26a5941b5bf02f",
+        "jiuwenswarm/factory/reviewer_preflight.py": "bb3b6b731e5984c64e188cabd8412dcd97c6f8d663cee4f5d37b17841e1f563f"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "pr378-ci-preflight-verify",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
+          "evidence": "Fail-closed reviewer/actor/planner preflight unit & replay gate",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-1ba6d4cd57f3-preflight",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
+          "evidence": "Bluezone fail-closed preflight caught missing vars in 3s then passed",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31-preflight",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
+          "evidence": "Bluezone fail-closed preflight passed with gpt-6.2-sol + clean CUDA",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "intent_compiler": {
+      "stage_order": 3,
+      "description": "Plain-English Bluezone Granite intent compilation and 16-check contract freeze",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/intent_compiler.py",
+        "system-ontology/compiler/scripts/assemble_core.py",
+        "system-ontology/examples/specs/granite-4.0-h-tiny-on-bluezone-sm89.target.yaml"
+      ],
+      "status": "sealed",
+      "sealed_digest": "a5b1f4eed3171f53104a9aee9e342279fdfd4a8f829140aea60473e3a98f0e7d",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "jiuwenswarm/factory/intent_compiler.py": "594e7759d5e2b1e0cf50ac0e458d5b4efc3e60529aa90c347a89068210afbe5a",
+        "system-ontology/compiler/scripts/assemble_core.py": "f77031b5db89e6435fd9d2c850acb8f6ffa64016b1b258e57141ae6b2776256c",
+        "system-ontology/examples/specs/granite-4.0-h-tiny-on-bluezone-sm89.target.yaml": "bd709500f43320ff4f6f9436c53fdcb03c7151072bfd9ff8f3a6f5f8ec4be876"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "pr375-granite-round1-58s",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "a5b1f4eed3171f53104a9aee9e342279fdfd4a8f829140aea60473e3a98f0e7d",
+          "evidence": "Live Codex Granite+Bluezone Round 1 pass in 58s, 0 findings",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "pr378-deterministic-replay-intent",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "a5b1f4eed3171f53104a9aee9e342279fdfd4a8f829140aea60473e3a98f0e7d",
+          "evidence": "Deterministic agent-replay CI intent stage pass",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31/intent-20261215T164930Z-11fe4c",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "a5b1f4eed3171f53104a9aee9e342279fdfd4a8f829140aea60473e3a98f0e7d",
+          "evidence": "Live 1x2 E2E Intent succeeded, 0 findings, planner_compatible=true",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "planner_tlc": {
+      "stage_order": 4,
+      "description": "Formal Planner IR synthesis, lane selection, and TLC safety verification",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/ai_planner.py",
+        "jiuwenswarm/factory/plan_select.py",
+        "jiuwenswarm/factory/tla_check.py"
+      ],
+      "status": "sealed",
+      "sealed_digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "jiuwenswarm/factory/ai_planner.py": "80a5344735b0cef7682f619e190dff6e22e2e43c45e53a49d62bdb4769a913e9",
+        "jiuwenswarm/factory/plan_select.py": "e0b57011509c8a5a017323adc0e77e77e103e759474fbfbb5e26b33ddbe99b93",
+        "jiuwenswarm/factory/tla_check.py": "d23eb74d35036cc11aa178c9e448186cf6e279f25e071e78f7983efc20d66b04"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "pr376-tlc-preflight",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
+          "evidence": "Java/TLC preflight + formal verification",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "pr378-deterministic-replay-planner",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
+          "evidence": "Deterministic agent-replay CI planner+TLC pass",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31/plan-20261215T165230Z-c1ed89",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
+          "evidence": "Live 1x2 E2E Planner+TLC handoff_state=ready (6 nodes)",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "inspect_engine": {
+      "stage_order": 5,
+      "description": "Engine Inspector + Source Workbench + whole-node review closure",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/node_check.py",
+        "jiuwenswarm/factory/source_claim.py",
+        "jiuwenswarm/factory/source_workbench.py"
+      ],
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 2,
+      "receipts": [
+        {
+          "receipt_id": "bluezone-20261215-live-inspect-pass",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "09edf6ff39c1eb9c6e4fb022c4d8615a704e6d4a94dc69159809ae53fcbf6c99",
+          "evidence": "Live Bluezone inspect_engine + source verification pass",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31/inspect_engine-admitted",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "09edf6ff39c1eb9c6e4fb022c4d8615a704e6d4a94dc69159809ae53fcbf6c99",
+          "evidence": "Live 1x2 E2E inspect_engine admitted in factory-1",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "scheduler_integration": {
+      "stage_order": 6,
+      "description": "Compact Scheduler brief, DeepAgent Granite Builder CC integration, and non-masking halts",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/scheduler.py",
+        "jiuwenswarm/factory/scheduler_brief.py",
+        "jiuwenswarm/factory/agent_runtime.py"
+      ],
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
+      "receipts": [
+        {
+          "receipt_id": "pr378-deterministic-agent-replay",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "1ce434462b515fd9694e88c3b0f83e9fc913b40180fdff49f37d2abf8ca29b7d",
+          "evidence": "Deterministic agent-replay CI Scheduler + compact brief pass",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "lab_execution": {
+      "stage_order": 7,
+      "description": "Dual-GPU Lab Manager, Lab Agent parity/screening, and Tier-3 kernel profiling",
+      "min_passes": 3,
+      "files": [
+        "deploy/lab_agent/lab_loop_manager.py",
+        "deploy/lab_agent/spark_command_adapter.py",
+        "jiuwenswarm/factory/gui_wave_lab.py",
+        "jiuwenswarm/factory/kernel_profile.py"
+      ],
+      "status": "sealed",
+      "sealed_digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "deploy/lab_agent/lab_loop_manager.py": "12b502f7640e327b727068d1cd704bb9912adea90450a81b5c31f5e73311d094",
+        "deploy/lab_agent/spark_command_adapter.py": "08d340f5a62165aed9b0da218657f11412987473d6292ac78789213ac6294c70",
+        "jiuwenswarm/factory/gui_wave_lab.py": "4cae01cd86590eeff0487ce6ceb7ee27994863e727e5a759f8c1c3fc6c72eceb",
+        "jiuwenswarm/factory/kernel_profile.py": "d7b5e7feeef0b322f79afe06e69d3b34d2a23da5c515a1c64ca0786347adeecb"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "run5-39-baseline-471toks",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
+          "evidence": "Verified dual-GPU Granite Q2_K baseline 471.24 tok/s 16/16 parity",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "fix278-dual-gpu-q2k-620toks",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
+          "evidence": "Verified dual-GPU paired 620.23 tok/s 192/192 bit-exact parity",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "fix278-dual-gpu-q4km-558toks",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
+          "evidence": "Verified dual-GPU lossless Q4_K_M+f16 KV 558.43 tok/s 100% parity",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    },
+    "cockpit_readback": {
+      "stage_order": 8,
+      "description": "Cockpit snapshot ingestion, Roofline provenance, and live campaign readback",
+      "min_passes": 3,
+      "files": [
+        "jiuwenswarm/factory/cockpit_adapters.py",
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/LiveBenchmarkingPage.tsx"
+      ],
+      "status": "sealed",
+      "sealed_digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
+      "sealed_at": "2026-12-15T17:24:42+00:00",
+      "sealed_file_digests": {
+        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/LiveBenchmarkingPage.tsx": "42b334157f0910745d2a80d37485851b22fde790031be50c221a93abb6ae931e",
+        "jiuwenswarm/factory/cockpit_adapters.py": "a4456567926467ffaf118db5d5592584b8e3092e842695c4f3e183da2c5825e4"
+      },
+      "consecutive_passes": 3,
+      "receipts": [
+        {
+          "receipt_id": "pr287-8of8-visual-audit",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
+          "evidence": "8/8 desktop & laptop Cockpit screenshots visually verified",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "pr310-provenance-roofline-ci",
+          "passed": true,
+          "run_kind": "ci",
+          "digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
+          "evidence": "Provenance labeling and readable Roofline markers merged",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "crun-56929fcdea31-live-cockpit-api",
+          "passed": true,
+          "run_kind": "live",
+          "digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
+          "evidence": "Live Cockpit API truthful status readback without masking",
+          "recorded_at": "2026-12-15T17:24:42+00:00"
+        }
+      ]
+    }
+  }
+}
