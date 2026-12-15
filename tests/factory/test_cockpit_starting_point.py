@@ -88,7 +88,11 @@ def test_dropdown_and_legacy_candidate_use_join_and_owning_iteration(joined_pare
     with pytest.raises(ValueError, match='earlier iteration'):
         executor._parent(own, explicit)
 
-    def inspect_worker(argv, **_kwargs):
+    original_popen = subprocess.Popen
+
+    def inspect_worker(argv, **kwargs):
+        if Path(argv[-2]).name != 'wave-request.json':
+            return original_popen(argv, **kwargs)
         request = waves.read_object(Path(argv[-2]))
         assert request['resolved_parent_winner'] == CHOICE
         assert request['parent']['id'] == CANDIDATE
