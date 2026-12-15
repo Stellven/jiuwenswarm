@@ -264,8 +264,12 @@ def _extract_document(doc_spec, base_dir):
     ext = p.suffix.lower()
     if ext not in DOC_EXTS:
         raise PreflightError(f'document "{doc_id}": unsupported extension "{ext}" (allowed: {sorted(DOC_EXTS)})')
-    size_bytes = p.stat().st_size
-    if size_bytes <= 0:
+    # Derive the source pin and extracted text from the same read.
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        raise PreflightError(f'document "{doc_id}": unable to read original source') from exc
+    if not raw:
         raise PreflightError(f'document "{doc_id}": file is empty')
 
     page_count = None
@@ -276,7 +280,7 @@ def _extract_document(doc_spec, base_dir):
         except ImportError as exc:
             raise PreflightError(f'document "{doc_id}": pypdf is required to read PDF documents') from exc
         try:
-            reader = pypdf.PdfReader(str(p))
+            reader = pypdf.PdfReader(io.BytesIO(raw))
             page_count = len(reader.pages)
             pages = [(pg.extract_text() or '') for pg in reader.pages]
         except Exception as exc:
@@ -291,22 +295,23 @@ def _extract_document(doc_spec, base_dir):
         text = '\n\n'.join(parts)
         if not text.strip():
             raise PreflightError(f'document "{doc_id}": PDF contains no extractable text')
-        digest = sha256_raw(p)
+        digest = hashlib.sha256(raw).hexdigest()
     else:
+        normalized = raw.replace(b'\r\n', b'\n')
         try:
-            text = p.read_text(encoding='utf-8').replace('\r\n', '\n')
-        except Exception as exc:
+            text = normalized.decode('utf-8').replace('\r', '\n')
+        except UnicodeDecodeError as exc:
             raise PreflightError(f'document "{doc_id}": failed to read UTF-8 text ({exc})') from exc
         if not text.strip():
             raise PreflightError(f'document "{doc_id}": document text is blank')
-        digest = sha256_norm(p)
+        digest = hashlib.sha256(normalized).hexdigest()
 
     logical = {
         'id': doc_id,
         'role': role,
         'format': ext.lstrip('.'),
         'sha256': digest,
-        'size_bytes': size_bytes,
+        'size_bytes': len(raw),
         'char_count': len(text),
     }
     if page_count is not None:
@@ -428,6 +433,7 @@ def _chunked_entry(logical, payload, text):
     entry.update(
         tier='chunked', truncated=True, needs_digest=True, digest_template=payload['digest_template'],
         chunk_file=f'extracted_docs/{logical["id"]}.chunks.json',
+        chunks_sha256=hashlib.sha256(_chunk_bytes(payload)).hexdigest(),
         chunks_index=[
             {k: c[k] for k in ('chunk_id', 'locator', 'char_count', 'hard_signal_count')} for c in payload['chunks']
         ],
@@ -436,6 +442,10 @@ def _chunked_entry(logical, payload, text):
         entry['skipped_tail'] = payload['skipped_tail']
     entry['preview'] = text[:PREVIEW_CHAR_LIMIT]
     return entry
+
+
+def _chunk_bytes(payload):
+    return (json.dumps(payload, indent=1, ensure_ascii=False) + '\n').encode('utf-8')
 
 
 def write_doc_chunks(work_dir, doc_chunks):
@@ -450,46 +460,84 @@ def write_doc_chunks(work_dir, doc_chunks):
     for doc_id, payload in doc_chunks.items():
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f'{doc_id}.chunks.json'
-        path.write_text(json.dumps(payload, indent=1, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+        path.write_bytes(_chunk_bytes(payload))
         written.append(path)
     return written
 
 
-def load_doc(work_dir, doc_id):
-    """Load one grounded document as {doc_id, role, tier, chunks} from its chunk file or inline ground.yaml text."""
+def grounded_documents(work):
+    """Match the document inventory in the grounded packet to the current request's source pins."""
+    request = json.loads((work / 'request.json').read_bytes())
+    sources = (request.get('workspace_resources') or {}).get('documents') or []
+    if not sources:
+        return {}
+    try:
+        packet = yaml.safe_load((work / 'ground.yaml').read_bytes())
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise PreflightError('Document grounding is missing or unreadable; run ground with the original sources') from exc
+    if not isinstance(packet, dict):
+        raise PreflightError('Document grounding is invalid; run ground with the original sources')
+    entries = {doc['id']: doc for doc in (packet.get('user_resources') or {}).get('documents') or []}
+    ground_sources = ((packet.get('request') or {}).get('workspace_resources') or {}).get('documents')
+    if ground_sources != sources or entries.keys() != {doc['id'] for doc in sources}:
+        raise PreflightError('Grounded documents do not match the request; run ground with the original sources')
+    return {source['id']: (entries[source['id']], source) for source in sources}
+
+
+def _legacy_chunks_sha256(work, source):
+    """Recover the expected extraction for a packet made before ground pinned the chunk file."""
+    doc_id = source['id']
+    try:
+        meta = json.loads((work / 'meta.json').read_bytes())
+        original = meta['resource_bindings'][doc_id]
+        logical, text, page_spans, _ = _extract_document(dict(source, path=original), work)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise PreflightError(f'document "{doc_id}": cannot restore the extraction pin; run ground with the original source') from exc
+    if logical != source:
+        raise PreflightError(f'document "{doc_id}": original source no longer matches its grounded pin; restore it and run ground')
+    return hashlib.sha256(_chunk_bytes(_chunk_payload(logical, text, page_spans))).hexdigest()
+
+
+def load_doc(work_dir, doc_id, documents=None):
+    """Load inline text or the exact extraction bound to the grounded source."""
     if not RES_ID_RE.match(str(doc_id)):
         raise PreflightError(f'invalid document id "{doc_id}" (must match ^[a-z0-9][a-z0-9-]*$)')
     work = pathlib.Path(work_dir)
-    chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
-    ground_file = work / 'ground.yaml'
-    try:
-        if chunk_file.is_file():
+    if documents is None:
+        documents = grounded_documents(work)
+    if doc_id not in documents:
+        raise PreflightError(f'document "{doc_id}" is not declared in the current ground snapshot')
+    doc, source = documents[doc_id]
+    if doc.get('tier') == 'chunked':
+        chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
+        try:
             chunk_bytes = chunk_file.read_bytes()
+        except OSError as exc:
+            raise PreflightError(f'document "{doc_id}": grounded extraction is unavailable; restore it or run ground') from exc
+        chunks_sha = hashlib.sha256(chunk_bytes).hexdigest()
+        expected_sha = doc['chunks_sha256'] if 'chunks_sha256' in doc else _legacy_chunks_sha256(work, source)
+        if chunks_sha != expected_sha:
+            raise PreflightError(f'document "{doc_id}": extraction differs from the grounded source; restore it or run ground')
+        try:
             payload = json.loads(chunk_bytes.decode('utf-8'))
-            chunks = payload.get('chunks') if isinstance(payload, dict) else None
-            if not isinstance(chunks, list) or not chunks:
-                raise PreflightError(f'document "{doc_id}": chunk file has no chunks')
-            return dict(payload, tier='chunked', chunks_sha256=hashlib.sha256(chunk_bytes).hexdigest())
-        packet = yaml.safe_load(ground_file.read_text(encoding='utf-8')) if ground_file.is_file() else {}
-    except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
-        raise PreflightError(f'document "{doc_id}": grounded files are unreadable ({exc})') from exc
-    if not isinstance(packet or {}, dict):
-        raise PreflightError(f'document "{doc_id}": ground.yaml is not a mapping')
-    for doc in ((packet or {}).get('user_resources') or {}).get('documents') or []:
-        if doc.get('id') == doc_id and isinstance(doc.get('text'), str):
-            text = doc['text']
-            count, samples = hard_signals(text)
-            chunk = {
-                'chunk_id': 'C1', 'locator': 'full text', 'char_range': [0, len(text)], 'char_count': len(text),
-                'hard_signal_count': count, 'hard_signals': samples, 'text': text,
-            }
-            return {
-                'doc_id': doc_id, 'role': doc.get('role'), 'tier': 'inline', 'char_count': len(text),
-                'digest_template': DIGEST_TEMPLATE_BY_ROLE.get(doc.get('role')), 'chunks': [chunk],
-            }
-    raise PreflightError(
-        f'document "{doc_id}" not found (no extracted_docs/{doc_id}.chunks.json and no inline text in ground.yaml)'
-    )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PreflightError(f'document "{doc_id}": grounded extraction is unreadable') from exc
+        chunks = payload.get('chunks') if isinstance(payload, dict) else None
+        if not isinstance(chunks, list) or not chunks or payload.get('doc_id') != doc_id:
+            raise PreflightError(f'document "{doc_id}": grounded extraction is invalid')
+        return dict(payload, tier='chunked', chunks_sha256=chunks_sha)
+    if doc.get('tier') != 'inline' or not isinstance(doc.get('text'), str):
+        raise PreflightError(f'document "{doc_id}": inline grounding is invalid')
+    text = doc['text']
+    count, samples = hard_signals(text)
+    chunk = {
+        'chunk_id': 'C1', 'locator': 'full text', 'char_range': [0, len(text)], 'char_count': len(text),
+        'hard_signal_count': count, 'hard_signals': samples, 'text': text,
+    }
+    return {
+        'doc_id': doc_id, 'role': doc.get('role'), 'tier': 'inline', 'char_count': len(text),
+        'digest_template': DIGEST_TEMPLATE_BY_ROLE.get(doc.get('role')), 'chunks': [chunk],
+    }
 
 
 def dataset_supply_status(dataset):

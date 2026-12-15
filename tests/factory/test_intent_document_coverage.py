@@ -7,6 +7,9 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+import yaml
+
 from jiuwenswarm.factory import ai_planner, requirements
 
 
@@ -41,6 +44,18 @@ def _verify(work, *, admitted):
         assert result.returncode == 0 and 'CONTRACT READY' in output, output
     else:
         assert result.returncode == 1 and '[INGESTION_GUARD]' in output, output
+        assert not (work / 'contract.yaml').exists()
+
+
+def _planner_admit(work, source_bytes):
+    contract_path = work / 'contract.yaml'
+    contract = requirements.load(contract_path)
+    pin, = contract['workspace_resources']['documents']
+    digest_bytes = source_bytes if pin['format'] == 'pdf' else source_bytes.replace(b'\r\n', b'\n')
+    assert (pin['id'], pin['size_bytes'], pin['sha256']) == (
+        DOC_ID, len(source_bytes), hashlib.sha256(digest_bytes).hexdigest(),
+    )
+    assert ai_planner.admit_contract(contract, raw_contract_yaml=contract_path.read_bytes())['admitted']
 
 
 def _profile_text(size):
@@ -78,12 +93,9 @@ def test_overlapping_page_requires_exact_full_coverage(tmp_path):
     full = json.loads(receipt.read_bytes())
     assert full['read_byte_ranges'] == [[0, len(data)]]
     assert full['read_chunks'] == ['C1', 'C2']
-    contract_path = work / 'contract.yaml'
-    contract = requirements.load(contract_path)
-    pin = contract['workspace_resources']['documents'][0]
-    assert (pin['id'], pin['size_bytes'], pin['sha256']) == (DOC_ID, len(data), hashlib.sha256(data).hexdigest())
-    assert ai_planner.admit_contract(contract, raw_contract_yaml=contract_path.read_bytes())['admitted']
+    _planner_admit(work, data)
 
+    (work / 'contract.yaml').unlink()
     del full['read_byte_ranges']
     receipt.write_text(json.dumps(full), encoding='utf-8')
     _verify(work, admitted=False)
@@ -112,17 +124,116 @@ def test_read_coverage_is_utf8_and_cannot_cross_snapshots(tmp_path):
     assert json.loads(receipt.read_bytes())['read_byte_ranges'] == [[0, len(changed.encode())]]
     _verify(work, admitted=True)
 
+    (work / 'contract.yaml').unlink()
     _ground(work, profile, original.encode('utf-8'))
     _verify(work, admitted=False)
 
 
-def test_historic_full_receipt_still_verifies(tmp_path):
+def test_indistinguishable_legacy_receipt_needs_fresh_coverage(tmp_path):
     work = tmp_path / 'intent'
-    _ground(work, tmp_path / 'profile.md', _profile_text(3719).encode('utf-8'))
-    _read(work, '--offset', '0', '--limit', '3719')
-    path = work / 'extracted_docs' / f'{DOC_ID}.read.json'
-    legacy = json.loads(path.read_bytes())
-    legacy.pop('read_byte_ranges', None)
-    path.write_text(json.dumps(legacy), encoding='utf-8')
+    profile = tmp_path / 'profile.md'
+    source = _profile_text(3719).encode('utf-8')
+    _ground(work, profile, source)
+    # Recreate the archived ground format and exact receipt schema. Before
+    # byte ranges, both a one-character read and a full read wrote this record.
+    ground_path = work / 'ground.yaml'
+    packet = yaml.safe_load(ground_path.read_bytes())
+    packet['user_resources']['documents'][0].pop('chunks_sha256', None)
+    ground_path.write_text(yaml.safe_dump(packet), encoding='utf-8')
+    chunks_path = work / 'extracted_docs' / f'{DOC_ID}.chunks.json'
+    path = chunks_path.with_name(f'{DOC_ID}.read.json')
+    legacy = {'doc_id': DOC_ID, 'chunks_sha256': hashlib.sha256(chunks_path.read_bytes()).hexdigest(),
+              'read_chunks': ['C1']}
+    historic_bytes = json.dumps(legacy).encode('utf-8')
+    path.write_bytes(historic_bytes)
+    _verify(work, admitted=False)
+    assert path.read_bytes() == historic_bytes
+
+    profile.write_bytes(source.replace(b'timing', b'result'))
+    read = _cli('read-doc', '--work-dir', str(work), DOC_ID, '--chunk', 'C1')
+    assert read.returncode == 1 and 'source no longer matches' in read.stderr
+    assert path.read_bytes() == historic_bytes
+    profile.write_bytes(source)
+
+    _read(work, '--offset', '0', '--limit', '1')
+    partial = json.loads(path.read_bytes())
+    assert partial['read_byte_ranges'] == [[0, 1]] and partial['read_chunks'] == []
+    assert partial['legacy_read_observation'] == legacy
+    _verify(work, admitted=False)
+
+    _read(work, '--offset', '1', '--limit', '3718')
     _verify(work, admitted=True)
-    assert json.loads(path.read_bytes()) == legacy
+    assert json.loads(path.read_bytes())['legacy_read_observation'] == legacy
+    _planner_admit(work, source)
+
+
+def _pdf(text):
+    # One-page PDF with a WinAnsi font, generated locally from a text stream.
+    stream = b'BT /F1 12 Tf 36 700 Td (' + text.encode('cp1252') + b') Tj ET'
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources '
+        b'<< /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+        b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream',
+    ]
+    pdf = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf += b'%d 0 obj\n' % i + obj + b'\nendobj\n'
+    xref = len(pdf)
+    pdf += b'xref\n0 6\n0000000000 65535 f \n'
+    pdf += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+    return pdf + b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref
+
+
+@pytest.mark.parametrize('ext', ['md', 'txt', 'pdf'])
+def test_extraction_cannot_be_replaced_under_original_source_pin(tmp_path, ext):
+    work = tmp_path / 'intent'
+    profile = tmp_path / f'profile.{ext}'
+    if ext == 'pdf':
+        pytest.importorskip('pypdf')
+        source = _pdf('original café ' + 'a' * 3680)
+    else:
+        source = _profile_text(3719).replace('CUDA profile\n', 'original café\r\n').encode('utf-8')
+    _ground(work, profile, source)
+    chunks_path = work / 'extracted_docs' / f'{DOC_ID}.chunks.json'
+    receipt_path = chunks_path.with_name(f'{DOC_ID}.read.json')
+    original = chunks_path.read_bytes()
+    assert b'original caf\xc3\xa9' in original
+    _read(work, '--chunk', 'C1')
+    original_receipt = receipt_path.read_bytes()
+
+    edited = original.replace('café'.encode(), 'cafê'.encode())
+    chunks_path.write_bytes(edited)
+    _verify(work, admitted=False)
+    reread = _cli('read-doc', '--work-dir', str(work), DOC_ID, '--chunk', 'C1')
+    assert reread.returncode == 1 and 'cafê' not in reread.stdout, reread.stdout[:300] + reread.stderr
+    assert receipt_path.read_bytes() == original_receipt
+    digest_path = tmp_path / 'digest.json'
+    digest_path.write_text(json.dumps({
+        'schema': 'intent.resource-digest/1', 'doc_id': DOC_ID, 'template': 'spec_constraints',
+        'chunks_covered': ['C1'], 'items': [{
+            'chunk_id': 'C1', 'locator': 'C1', 'category': 'method_claim',
+            'statement': 'Read the source description.', 'verbatim_quote': 'original cafê',
+        }],
+    }), encoding='utf-8')
+    digest = _cli('check-digest', '--work-dir', str(work), '--digest', str(digest_path))
+    assert digest.returncode == 1 and 'extraction differs from the grounded source' in digest.stdout
+    assert not chunks_path.with_name(f'{DOC_ID}.receipt.json').exists()
+    bypass = _cli('verify', '--work-dir', str(work), '--allow-undigested-docs')
+    assert bypass.returncode == 1 and '[INGESTION_GUARD]' in bypass.stdout
+
+    reread_receipt = dict(json.loads(original_receipt), chunks_sha256=hashlib.sha256(edited).hexdigest())
+    receipt_path.write_text(json.dumps(reread_receipt), encoding='utf-8')
+    _verify(work, admitted=False)
+
+    chunks_path.unlink()
+    _verify(work, admitted=False)
+    chunks_path.write_bytes(original)
+    receipt_path.write_bytes(original_receipt)
+    profile.unlink()
+    _verify(work, admitted=True)
+    _planner_admit(work, source)

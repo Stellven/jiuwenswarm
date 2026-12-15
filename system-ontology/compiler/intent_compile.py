@@ -557,13 +557,18 @@ def _state_path(chunk_file, kind):
     return chunk_file.with_name(chunk_file.name.removesuffix('.chunks.json') + f'.{kind}.json')
 
 
-def _fresh_state(chunk_file, kind, chunks_sha):
-    """Return the receipt/read state stored for exactly this chunk-file snapshot, or {} when missing or stale."""
+def _load_state(chunk_file, kind):
     try:
         state = json.loads(_state_path(chunk_file, kind).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
-    return state if isinstance(state, dict) and state.get('chunks_sha256') == chunks_sha else {}
+    return state if isinstance(state, dict) else {}
+
+
+def _fresh_state(chunk_file, kind, chunks_sha):
+    """Return the receipt/read state stored for exactly this chunk-file snapshot, or {} when missing or stale."""
+    state = _load_state(chunk_file, kind)
+    return state if state.get('chunks_sha256') == chunks_sha else {}
 
 
 def _write_state(chunk_file, kind, state):
@@ -641,12 +646,7 @@ def _read_chunk_ids(chunk_file, chunks_sha, doc):
     chunks = doc['chunks']
     total_bytes = sum(len(chunk['text'].encode('utf-8')) for chunk in chunks)
     total_bytes += len(doc.get('skipped_tail_text', '').encode('utf-8'))
-    if 'read_byte_ranges' in state:
-        return set(_covered_chunk_ids(chunks, _merge_read_ranges(_read_ranges(state, total_bytes))))
-    # Historic single-call receipts have no offsets. Keep compatibility within
-    # the original page budget and require explicit ranges for larger inputs.
-    read_chunks = state.get('read_chunks')
-    return set(read_chunks) if total_bytes <= READ_DOC_MAX_LIMIT and _is_str_list(read_chunks) else set()
+    return set(_covered_chunk_ids(chunks, _merge_read_ranges(_read_ranges(state, total_bytes))))
 
 
 def _record_read(chunk_file, doc, size, spans):
@@ -669,13 +669,21 @@ def _record_read(chunk_file, doc, size, spans):
         chunks_sha = doc['chunks_sha256']
         if _chunks_sha256(chunk_file) != chunks_sha:
             raise OSError('Grounded document changed during read-doc; retry against the new snapshot')
-        state = _fresh_state(chunk_file, 'read', chunks_sha)
-        prior = _read_ranges(state, size) if state.get('doc_id') == doc['doc_id'] else []
+        state = _load_state(chunk_file, 'read')
+        same_doc = state.get('doc_id') == doc['doc_id']
+        prior = _read_ranges(state, size) if same_doc and state.get('chunks_sha256') == chunks_sha else []
         coverage = _merge_read_ranges(prior + spans)
-        _write_state(chunk_file, 'read', {
+        updated = {
             'doc_id': doc['doc_id'], 'chunks_sha256': chunks_sha,
             'read_chunks': _covered_chunk_ids(doc['chunks'], coverage), 'read_byte_ranges': coverage,
-        })
+        }
+        if same_doc:
+            if 'legacy_read_observation' in state:
+                updated['legacy_read_observation'] = state['legacy_read_observation']
+            elif 'read_byte_ranges' not in state and _is_str_list(state.get('read_chunks')):
+                # Historic overlap observations cannot establish that any chunk was fully returned.
+                updated['legacy_read_observation'] = state
+        _write_state(chunk_file, 'read', updated)
     finally:
         os.close(fd)
         lock.unlink(missing_ok=True)
@@ -684,36 +692,43 @@ def _record_read(chunk_file, doc, size, spans):
 def _ingestion_guard(work, strict_docs, allow_undigested):
     import ground_core as ground
 
-    chunk_files = sorted((work / 'extracted_docs').glob('*.chunks.json'))
-    if not chunk_files:
-        return 0
-    if allow_undigested:
-        print('[WARN] [INGESTION_GUARD] bypassed via --allow-undigested-docs')
-        return 0
+    try:
+        documents = ground.grounded_documents(work)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f'[INGESTION_GUARD] {exc}')
+        return 1
     blocked = False
-    for chunk_file in chunk_files:
-        doc_id = chunk_file.name.removesuffix('.chunks.json')
+    bypassed = False
+    for doc_id in sorted(documents):
         try:
-            doc = ground.load_doc(work, doc_id)
+            doc = ground.load_doc(work, doc_id, documents)
+            if doc['tier'] == 'inline':
+                continue
             chunks_sha = doc['chunks_sha256']
             chunks = doc['chunks']
             hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
             chunk_ids = {c['chunk_id'] for c in chunks}
-            if doc['doc_id'] != doc_id:
-                raise ValueError('Document ID differs from its chunk filename')
-            receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
-            if not _valid_receipt(receipt, doc_id):
-                receipt = {}
-            read = _read_chunk_ids(chunk_file, chunks_sha, doc)
-        except (ground.PreflightError, OSError, ValueError, KeyError, TypeError):
-            chunk_ids, receipt, read = set(), {}, set()
-        if not chunk_ids or not (receipt or chunk_ids <= read):
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'[INGESTION_GUARD] {exc}')
+            blocked = True
+            continue
+        if allow_undigested:
+            bypassed = True
+            continue
+        chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
+        receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
+        if not _valid_receipt(receipt, doc_id):
+            receipt = {}
+        read = _read_chunk_ids(chunk_file, chunks_sha, doc)
+        if not (receipt or chunk_ids <= read):
             print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
             continue
         if (unread := [c for c in hard_signal_ids if c not in (read | set(receipt.get('covered_chunks') or []))]):
             print(f'[WARN] [INGESTION_GUARD] "{doc_id}" has unread hard-signal chunk(s): {", ".join(unread)} (inspect with read-doc or pass --strict-docs to gate)')
             blocked = blocked or strict_docs
+    if bypassed and not blocked:
+        print('[WARN] [INGESTION_GUARD] bypassed via --allow-undigested-docs')
     return 1 if blocked else 0
 
 
@@ -862,7 +877,7 @@ def cmd_check_digest(args):
                 continue
             _write_state(chunk_file, 'receipt', {
                 'doc_id': doc_id,
-                'chunks_sha256': _chunks_sha256(chunk_file),
+                'chunks_sha256': doc['chunks_sha256'],
                 'verified_items': sum(verified[(doc_id, cid)] for cid in covered),
                 'covered_chunks': covered,
                 'uncovered_hard_signal_chunks': uncovered_ids.get(doc_id, []),
@@ -878,13 +893,6 @@ def cmd_verify(args):
     import sheet_core as sheet
 
     work = pathlib.Path(args.work_dir).resolve()
-    if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs):
-        return 1
-    meta_p = work / 'meta.json'
-    meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
-    onto = pathlib.Path(args.ontology or meta.get('ontology') or find_default_ontology()).resolve()
-    target_id = args.target or meta.get('target') or DEFAULT_TARGET
-
     req_p = work / 'request.json'
     dec_p = work / 'decision.yaml'
     con_p = work / 'contract.yaml'
@@ -895,6 +903,12 @@ def cmd_verify(args):
         if not p.exists():
             print(f'[ERROR] missing {label} in {work}', file=sys.stderr)
             return 1
+    if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs):
+        return 1
+    meta_p = work / 'meta.json'
+    meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
+    onto = pathlib.Path(args.ontology or meta.get('ontology') or find_default_ontology()).resolve()
+    target_id = args.target or meta.get('target') or DEFAULT_TARGET
 
     # 1. Deterministic assembly
     ok, res = asm.assemble_contract(onto, target_id, req_p, dec_p, con_p)
@@ -1019,7 +1033,7 @@ def main():
     p_ver.add_argument('--ontology', default=None)
     p_ver.add_argument('--target', default=None)
     p_ver.add_argument('--strict-docs', action='store_true', help='Also fail when a digested chunked document still has unread hard-signal chunks')
-    p_ver.add_argument('--allow-undigested-docs', action='store_true', help='Debug escape hatch: skip the chunked-document ingestion guard')
+    p_ver.add_argument('--allow-undigested-docs', action='store_true', help='Debug escape hatch: waive read or digest evidence for intact chunked documents')
     p_ver.set_defaults(func=cmd_verify)
 
     p_rev = sub.add_parser('review-brief', help='Print an optional blind-review prompt for a strong reviewer model.')
