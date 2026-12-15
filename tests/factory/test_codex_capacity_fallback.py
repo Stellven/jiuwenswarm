@@ -259,7 +259,11 @@ async def test_unknown_item_output_vetoes_capacity_fallback(offline_bridge, fami
     ]), FINAL])
     events = await actor_turn(bridge)
     assert events[-1]['code'] == 'model_capacity_unavailable'
-    assert check_attempts(bridge, [MODEL])[0]['fallback_eligibility'] == 'output_observed'
+    receipt, = bridge.attempts()
+    assert receipt['fallback_eligibility'] == 'output_observed'
+    assert receipt['requested_model'] == receipt['selected_model'] == receipt['resolved_model'] == MODEL
+    assert [turn['model'] for turn in bridge.native('turn/start')] == [MODEL]
+    assert len(bridge.packets) == 1
     assert not bridge.effects()
 
 
