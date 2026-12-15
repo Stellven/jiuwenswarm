@@ -9,19 +9,27 @@ active = ContextVar('scheduler_progress', default=None)
 def replay_risk(records, *, interrupted):
     """Return the IDs that need reconciliation after a turn stops."""
     models, tools = {}, {}
+    last_reply = None
     for record in records:
         phase, call_id = record['phase'], record['call_id']
         if phase == 'model_started':
             models[call_id] = True
-        elif phase in ('model_replied', 'model_not_submitted'):
+        elif phase == 'model_replied':
+            models.pop(call_id, None)
+            last_reply = call_id
+        elif phase == 'model_not_submitted':
             models.pop(call_id, None)
         elif phase == 'tool_dispatched':
             tools[call_id] = True
         elif phase == 'tool_returned':
             tools[call_id] = False
     tool_ids = [call_id for call_id, pending in tools.items() if interrupted or pending]
-    if models or tool_ids:
-        return dict(client_request_ids=list(models), tool_call_ids=tool_ids)
+    request_ids = list(models)
+    if interrupted and not request_ids and not tool_ids and last_reply:
+        # The SDK received a completion but the turn did not record its normal end.
+        request_ids.append(last_reply)
+    if request_ids or tool_ids:
+        return dict(client_request_ids=request_ids, tool_call_ids=tool_ids)
 
 
 class TurnProgress:

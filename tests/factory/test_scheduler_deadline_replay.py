@@ -216,3 +216,22 @@ def test_controller_uses_only_current_turn_progress(tmp_path, returncode):
         assert ended['client_request_ids'] == [] and ended['tool_call_ids'] == ['current-effect']
         assert ended['obs_id'] in run_pause.current(store, TASK)['reason']
         assert scheduler.reconcile_turns(store, TASK) == []
+
+
+@pytest.mark.parametrize('returncode', [0, 124, None], ids=['success', 'watchdog', 'restart'])
+def test_interrupted_turn_reconciles_a_delivered_reply_before_retry(tmp_path, returncode):
+    with Store(tmp_path / 'factory') as store:
+        write_task(store, tmp_path, TASK, [NODE])
+        turn = scheduler.issue_turn(store, TASK, NODE, 1, deadline_s=60)
+        scope = (NODE, 1, 'finalize', None)
+        for phase in ('model_started', 'model_replied'):
+            scheduler.record_turn_progress(store, TASK, turn['token'], scope, dict(phase=phase, call_id='delivered'))
+        ended = scheduler.close_turn(store, TASK, turn['turn_id'], returncode)
+        if returncode == 0:
+            assert ended['outcome'] == 'missing_final'
+            assert run_pause.current(store, TASK) is None
+        else:
+            assert ended['outcome'] == MODEL_DELIVERY_UNKNOWN
+            assert ended['client_request_ids'] == ['delivered']
+            assert ended['tool_call_ids'] == []
+            assert ended['obs_id'] in run_pause.current(store, TASK)['reason']
