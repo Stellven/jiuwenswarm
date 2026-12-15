@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import hmac
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 import uuid
 
@@ -25,6 +27,7 @@ from .service import SubscriptionService
 from .transport import MAX_USER_INPUT_TEXT_CHARS, CodexError, agent_mode_enabled
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+CAPACITY_MODELS = ('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol')
 NAME = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 LOCAL_SCHEMAS = Registry()
 MESSAGE_ROLES = ('system', 'developer', 'user', 'assistant', 'tool')
@@ -314,6 +317,8 @@ def _reply_utf8(text):
 def _provider_error(exc):
     reason = str(exc)
     diagnostic = getattr(exc, 'diagnostic_class', '')
+    if reason == 'TURN_FAILED' and getattr(exc, 'native_error_subtype', None) == 'server_overloaded':
+        return 424, 'model_capacity_unavailable'
     if reason == 'CONTEXT_WINDOW_EXCEEDED' or diagnostic == 'input_too_large':
         return 413, 'model_input_too_large'
     if reason in {'SIGN_IN_REQUIRED', 'SUBSCRIPTION_REQUIRED', 'ACCOUNT_IDENTITY_UNAVAILABLE',
@@ -382,16 +387,54 @@ def _token_counts(reply):
             if type(usage.get(source)) is int and usage[source] >= 0}
 
 
-def create_app(invoke, *, model, token, observe=lambda _: None):
-    """Translate one completion into a tool-free Codex turn for Jiuwen."""
-    if not model or not token:
-        raise ValueError('A model and bridge token are required')
+def _model_chain(model, fallback_models):
+    if not isinstance(fallback_models, (tuple, list)):
+        raise ValueError('Expected an ordered sequence of fallback models')
+    models = (model, *fallback_models)
+    if any(not _safe_identifier(name) for name in models):
+        raise ValueError('Invalid bridge model identifier')
+    if len(set(models)) != len(models):
+        raise ValueError('Duplicate bridge model')
+    if fallback_models and models != CAPACITY_MODELS[:len(models)]:
+        raise ValueError('Fallback models must follow the qualified order: ' + ', '.join(CAPACITY_MODELS))
+    return models
+
+
+class AttemptLedger:
+    """Persist each ordered attempt in its own durable SQLite transaction."""
+
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS attempts (
+                    request_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    receipt TEXT NOT NULL,
+                    PRIMARY KEY (request_id, attempt)
+                )
+            """)
+
+    def __call__(self, receipt):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('PRAGMA synchronous=FULL')
+            db.execute('INSERT INTO attempts VALUES (?, ?, ?)',
+                       (receipt['request_id'], receipt['attempt'], _json(receipt)))
+
+
+def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=(), record_attempt=None):
+    """Translate a completion into governed Codex turns under one request identity."""
+    models = _model_chain(model, fallback_models)
+    if not token:
+        raise ValueError('A bridge token is required')
+    if fallback_models and not callable(record_attempt):
+        raise ValueError('An attempt ledger is required for capacity fallback')
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     slot = asyncio.Lock()
 
-    def error(status, code, *, request_id=None, **details):
+    def error(status, code, *, request_id=None, retry=True, **details):
         headers = {'x-request-id': request_id} if request_id else {}
-        if status != 503:
+        if status != 503 or not retry:
             headers['x-should-retry'] = 'false'
         body = {'error': {'message': code, 'code': code, **details}}
         return JSONResponse(status_code=status, content=body, headers=headers)
@@ -424,92 +467,151 @@ def create_app(invoke, *, model, token, observe=lambda _: None):
         request_id = f'chatcmpl-{uuid.uuid4().hex}'
         queued = time.monotonic()
         started = None
-        tokens = {}
-        provenance = _provenance({})
-        result = reply_bytes = reply_sha256 = rejection = None
-        outcome = 'model_delivery_unknown'
-        # Codex counts Unicode scalars across turn/start text items. Native
-        # developerInstructions are separate from this specific protocol cap.
+        result = None
+        outcome = 'queue_cancelled'
+        # The cap applies to turn/start text, independently of native developer instructions.
         characters = sum(map(len, prepared.texts))
+        common = {
+            'request_id': request_id, 'model': model, 'requested_model': model,
+            'input_sha256': hashlib.sha256(raw).hexdigest(),
+            'native_input_sha256': hashlib.sha256(native).hexdigest(),
+            'native_input_chars': characters, 'request_bytes': len(raw),
+            'native_instruction_chars': len(prepared.instructions),
+        }
+        last_receipt = {}
+        account_pin = None
+
+        def response_receipt(response):
+            return {
+                'response_id': request_id if response is not None else None,
+                'response_sha256': hashlib.sha256(response.body).hexdigest() if response is not None else None,
+            }
+
+        async def attempt(selected, ordinal):
+            nonlocal last_receipt, account_pin
+            attempt_start = time.monotonic()
+            provenance = _provenance({})
+            tokens = {}
+            response = reply_bytes = reply_sha256 = rejection = native_error_subtype = None
+            disposition = 'model_delivery_unknown'
+            eligibility = 'not_capacity'
+            try:
+                pin = {'expected_account_fingerprint': account_pin} if account_pin is not None else {}
+                reply = await invoke(prepared.texts, model=selected, system=prepared.instructions,
+                                     timeout_s=240, deny_native_tools=True, **pin)
+                provenance = _provenance(reply)
+                tokens = _token_counts(reply)
+                if (reply.get('identity') or {}).get('effective') != selected:
+                    raise CodexError('MODEL_IDENTITY_MISMATCH')
+                text = reply.get('text')
+                if not isinstance(text, str):
+                    raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
+                encoded = _reply_utf8(text)
+                reply_bytes = len(encoded)
+                reply_sha256 = hashlib.sha256(encoded).hexdigest()
+                message, disposition = _message(text, prepared.schemas, prepared.selected, prepared.required)
+                payload = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()),
+                           'model': selected,
+                           'choices': [{'index': 0, 'message': message, 'finish_reason': disposition}]}
+                if len(tokens) == 2:
+                    payload['usage'] = dict(tokens, total_tokens=sum(tokens.values()))
+                response = JSONResponse(content=payload, headers={'x-request-id': request_id})
+            except CodexError as exc:
+                observed = getattr(exc, 'observation', None)
+                trace = getattr(exc, 'native_trace_ref', None)
+                if observed or trace:
+                    provenance = _provenance(dict(observed or {}, native_trace_ref=trace))
+                    tokens = _token_counts(observed or {})
+                status, disposition = _provider_error(exc)
+                if getattr(exc, 'completed_blank_reply', False):
+                    rejection = BLANK_REPLY
+                    reply_bytes = 0
+                    reply_sha256 = hashlib.sha256(b'').hexdigest()
+                subtype = rejection
+                if disposition == 'model_capacity_unavailable':
+                    native_error_subtype = subtype = 'server_overloaded'
+                    owner = getattr(exc, 'capacity_account', None)
+                    output = getattr(exc, 'capacity_output_seen', None)
+                    if provenance['resolved_model'] != selected:
+                        status, disposition = 422, 'model_identity_rejected'
+                        eligibility = 'identity_rejected'
+                    elif output is True or tokens.get('completion_tokens', 0) > 0:
+                        eligibility = 'output_observed'
+                    elif (output is not False or not owner or not provenance['thread_id']
+                          or not provenance['turn_id'] or provenance['native_turn_status'] != 'failed'):
+                        eligibility = 'unverified'
+                    elif not fallback_models:
+                        eligibility = 'disabled'
+                    elif ordinal == len(models):
+                        eligibility = subtype = 'exhausted'
+                    else:
+                        eligibility = 'eligible'
+                        account_pin = owner
+                if eligibility != 'eligible':
+                    details = {'subtype': subtype} if subtype is not None else {}
+                    # After any earlier native attempt, even a verified pre-submission
+                    # failure must veto an SDK replay of the entire chain.
+                    response = error(status, disposition, request_id=request_id, retry=ordinal == 1, **details)
+            except ReplyRejected as exc:
+                disposition = 'invalid_model_reply'
+                rejection = str(exc)
+                response = error(422, disposition, request_id=request_id, subtype=rejection)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                disposition = 'model_delivery_unknown'
+                response = error(424, disposition, request_id=request_id)
+            finally:
+                last_receipt = {
+                    **common, **provenance, **response_receipt(response),
+                    'attempt': ordinal, 'selected_model': selected, 'fallback_eligibility': eligibility,
+                    'outcome': disposition, 'tokens': tokens,
+                    'reply_bytes': reply_bytes, 'reply_sha256': reply_sha256, 'reply_rejection': rejection,
+                    'native_error_subtype': native_error_subtype,
+                    'model_ms': round((time.monotonic() - attempt_start) * 1000),
+                }
+                if record_attempt is not None:
+                    try:
+                        record_attempt(last_receipt)
+                    except Exception:
+                        response = error(424, 'bridge_provenance_unavailable', request_id=request_id)
+                        last_receipt.update(response_receipt(response), outcome='bridge_provenance_unavailable',
+                                            fallback_eligibility='audit_failed')
+            return response
+
         try:
             if characters > MAX_USER_INPUT_TEXT_CHARS:
-                status, outcome = 413, 'model_input_too_large'
-                result = error(status, outcome, request_id=request_id,
+                outcome = 'model_input_too_large'
+                result = error(413, outcome, request_id=request_id,
                                actual_chars=characters, max_chars=MAX_USER_INPUT_TEXT_CHARS)
             else:
                 async with asyncio.timeout(300):
                     async with slot:
                         started = time.monotonic()
-                        reply = await invoke(prepared.texts, model=model, system=prepared.instructions,
-                                             timeout_s=240, deny_native_tools=True)
-                provenance = _provenance(reply)
-                tokens = _token_counts(reply)
-                if (reply.get('identity') or {}).get('effective') != model:
-                    raise CodexError('MODEL_IDENTITY_MISMATCH')
-                text = reply.get('text')
-                if isinstance(text, str):
-                    encoded = _reply_utf8(text)
-                    reply_bytes = len(encoded)
-                    reply_sha256 = hashlib.sha256(encoded).hexdigest()
-                if not isinstance(text, str):
-                    raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
-                message, outcome = _message(text, prepared.schemas, prepared.selected, prepared.required)
-                payload = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()), 'model': model,
-                           'choices': [{'index': 0, 'message': message, 'finish_reason': outcome}]}
-                if len(tokens) == 2:
-                    payload['usage'] = dict(tokens, total_tokens=sum(tokens.values()))
-                result = JSONResponse(content=payload, headers={'x-request-id': request_id})
+                        for ordinal, selected in enumerate(models, 1):
+                            result = await attempt(selected, ordinal)
+                            if result is not None:
+                                outcome = last_receipt['outcome']
+                                break
         except TimeoutError:
             status, outcome = (503, 'model_unavailable_before_submission') if started is None else (
                 424, 'model_delivery_unknown')
             result = error(status, outcome, request_id=request_id)
-        except CodexError as exc:
-            observed = getattr(exc, 'observation', None)
-            trace = getattr(exc, 'native_trace_ref', None)
-            if observed or trace:
-                provenance = _provenance(dict(observed or {}, native_trace_ref=trace))
-                tokens = _token_counts(observed or {})
-            status, outcome = _provider_error(exc)
-            if getattr(exc, 'completed_blank_reply', False):
-                rejection = BLANK_REPLY
-                reply_bytes = 0
-                reply_sha256 = hashlib.sha256(b'').hexdigest()
-            details = {'subtype': rejection} if rejection is not None else {}
-            result = error(status, outcome, request_id=request_id, **details)
-        except ReplyRejected as exc:
-            outcome = 'invalid_model_reply'
-            rejection = str(exc)
-            result = error(422, outcome, request_id=request_id, subtype=rejection)
         except asyncio.CancelledError:
-            # Preserve evidence of a disconnected HTTP caller even though it
-            # will not receive a response. Cancellation never authorizes replay.
-            outcome = 'model_delivery_unknown' if started is not None else 'queue_cancelled'
+            if started is not None:
+                outcome = 'model_delivery_unknown'
             raise
-        except Exception:
-            # An unexpected protocol/runtime exception still cannot establish
-            # that the submitted request had no effect.
-            outcome = 'model_delivery_unknown'
-            result = error(424, outcome, request_id=request_id)
         finally:
             ended = time.monotonic()
             try:
                 observe({
-                    'request_id': request_id,
-                    'response_id': request_id if result is not None else None,
-                    'response_sha256': hashlib.sha256(result.body).hexdigest() if result is not None else None,
-                    'input_sha256': hashlib.sha256(raw).hexdigest(),
-                    'native_input_sha256': hashlib.sha256(native).hexdigest(),
-                    'native_input_chars': characters, 'request_bytes': len(raw),
-                    'native_instruction_chars': len(prepared.instructions),
-                    'model': model, **provenance, 'outcome': outcome, 'tokens': tokens,
-                    'reply_bytes': reply_bytes, 'reply_sha256': reply_sha256, 'reply_rejection': rejection,
+                    **common, **_provenance({}), 'tokens': {}, 'reply_bytes': None, 'reply_sha256': None,
+                    'reply_rejection': None, 'native_error_subtype': None, 'model_ms': None,
+                    **last_receipt, **response_receipt(result), 'outcome': outcome,
                     'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
-                    'model_ms': round((ended - started) * 1000) if started is not None else None,
                     'elapsed_ms': round((ended - queued) * 1000),
                 })
-            except OSError:
-                # A timing write failure after dispatch is a terminal audit
-                # failure. Returning a 5xx would invite an unchanged replay.
+            except Exception:
                 result = error(424, 'bridge_provenance_unavailable', request_id=request_id)
         return result
 
@@ -525,17 +627,30 @@ def main():
     parser.add_argument('--model', required=True)
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--timings', type=Path, required=True)
+    parser.add_argument('--fallback-model', action='append', default=[], metavar='MODEL',
+                        help='Append a qualified capacity fallback in order; disabled by default')
+    parser.add_argument('--attempt-ledger', type=Path, help='SQLite attempt receipts; required for fallback')
     args = parser.parse_args()
+    try:
+        _model_chain(args.model, args.fallback_model)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.fallback_model and not args.attempt_ledger:
+        parser.error('--fallback-model requires --attempt-ledger')
+    if args.attempt_ledger and args.attempt_ledger.resolve() in {args.timings.resolve(), args.token_file.resolve()}:
+        parser.error('--attempt-ledger must have its own path')
     if agent_mode_enabled():
         parser.error('The model bridge requires Codex native agent mode to be disabled')
     token = args.token_file.read_text(encoding='utf-8').strip()
     service = SubscriptionService(args.profile)
+    ledger = AttemptLedger(args.attempt_ledger) if args.attempt_ledger else None
 
     def observe(row):
         with args.timings.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(row, separators=(',', ':')) + '\n')
 
-    app = create_app(service.invoke_governed, model=args.model, token=token, observe=observe)
+    app = create_app(service.invoke_governed, model=args.model, token=token, observe=observe,
+                     fallback_models=args.fallback_model, record_attempt=ledger)
     uvicorn.run(app, host='127.0.0.1', port=args.port, access_log=False)
 
 

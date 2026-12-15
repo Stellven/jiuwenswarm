@@ -21,7 +21,7 @@ import uuid
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
-from .transport import INVALID_MODEL_REPLY, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT
+from .transport import INVALID_MODEL_REPLY, MODEL_CAPACITY_UNAVAILABLE, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT
 
 # Controller-owned optional inputs use Store's existing additive schema boundary.
 TASK_INPUTS.update(resources="JSON NOT NULL DEFAULT '{}'", capability_cc="TEXT NOT NULL DEFAULT ''")
@@ -184,7 +184,7 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
 STALL_TURNS = 3
 # Agent turn errors after which the session cannot continue: the controller starts a new session at once.
 SESSION_ERRORS = {'NEW_SESSION_REQUIRED', 'RUNTIME_TIMEOUT', 'TURN_FAILED'}
-ACTOR_PAUSE_CODES = {TRANSIENT_TRANSPORT, MODEL_DELIVERY_UNKNOWN, INVALID_MODEL_REPLY}
+ACTOR_PAUSE_CODES = {TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE, MODEL_DELIVERY_UNKNOWN, INVALID_MODEL_REPLY}
 SCHEDULER_TRIES = 3  # scheduler agent proposals per node before the run pauses on it
 SCHEDULER_MIN_TURN_S = 60  # remaining wall-clock seconds below which no scheduler turn starts
 
@@ -632,7 +632,9 @@ class Controller:
                 reason = f'Actor model reply rejected on turn {turn}. Review retained evidence before resuming. {error_detail}'
                 pause(self.store, task_id, reason, by='controller')
                 return 'ACTOR_UNAVAILABLE'
-            if turn_error == MODEL_DELIVERY_UNKNOWN:
+            if turn_error == MODEL_CAPACITY_UNAVAILABLE:
+                reason = f'Actor model capacity unavailable on turn {turn}. {error_detail}'
+            elif turn_error == MODEL_DELIVERY_UNKNOWN:
                 reason = f'Actor model delivery uncertain on turn {turn}. Reconcile before resuming. {error_detail}'
             elif turn_error == TRANSIENT_TRANSPORT:
                 reason = f'Actor model bridge retries exhausted on turn {turn}: {error_detail}'
@@ -1002,6 +1004,9 @@ class Controller:
         from . import scheduler as sched
         from . import scheduler_actions as actions
         from .parallel import open_conflict
+        from .run_pause import current
+        if current(self.store, task_id):
+            return [], []
         replans = actions.run_replans(self.store, task_id)
         resolved = actions.poll_cc_requests(self.store, task_id)
         for record in resolved:
@@ -1098,13 +1103,14 @@ class Controller:
             turn = sched.issue_turn(self.store, task_id, key, attempt, deadline_s=turn_seconds(budget)[1], **args)
             yield turn['turn_id'], dict(turn=turn['token'], attempt=attempt, timeout=budget, **args)
             outcome = state['scheduler_outcomes'][key]
-            if outcome == TRANSIENT_TRANSPORT:
+            if outcome in (TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE):
                 if attempt == 1:
                     tries.pop(tag, None)
                 else:
                     tries[tag] = attempt - 1
                 self._save(task_id, state)
-                pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
+                if outcome == TRANSIENT_TRANSPORT:
+                    pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
                 return
             # Only a completed finalize on the still-current brief owes this exact final.
             if (not check and outcome in {'missing_final', 'admitted', 'revised'}

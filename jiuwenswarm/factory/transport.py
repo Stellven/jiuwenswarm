@@ -11,6 +11,7 @@ import openai
 
 TRANSIENT_TRANSPORT = 'transient_transport'
 MODEL_DELIVERY_UNKNOWN = 'model_delivery_unknown'
+MODEL_CAPACITY_UNAVAILABLE = 'model_capacity_unavailable'
 INVALID_MODEL_REPLY = 'invalid_model_reply'
 
 
@@ -22,13 +23,26 @@ class ModelDeliveryUnknown(RuntimeError):
     """A submitted completion may have run without returning a usable response."""
 
 
-class ModelReplyRejected(RuntimeError):
+class _BridgeCompletionError(RuntimeError):
+    def __init__(self, code, request_id):
+        self.code = code
+        self.request_id = request_id if request_id and re.fullmatch(r'chatcmpl-[a-f0-9]{32}', request_id) else None
+        detail = f' (bridge request {self.request_id})' if self.request_id else ''
+        super().__init__(code + detail)
+
+
+class ModelReplyRejected(_BridgeCompletionError):
     """The bridge permanently rejected the upstream reply."""
 
     def __init__(self, request_id):
-        self.request_id = request_id if request_id and re.fullmatch(r'chatcmpl-[a-f0-9]{32}', request_id) else None
-        detail = f' (bridge request {self.request_id})' if self.request_id else ''
-        super().__init__(INVALID_MODEL_REPLY + detail)
+        super().__init__(INVALID_MODEL_REPLY, request_id)
+
+
+class ModelCapacityUnavailable(_BridgeCompletionError):
+    """The submitted model turn ended with a capacity failure."""
+
+    def __init__(self, request_id):
+        super().__init__(MODEL_CAPACITY_UNAVAILABLE, request_id)
 
 
 class ModelRefusal(RuntimeError):
@@ -46,6 +60,8 @@ def _transport_outcome(exc, *, allow_unverified_status_retries):
             code = getattr(exc, 'code', None)
             if status == 422 and code == INVALID_MODEL_REPLY:
                 return ModelReplyRejected(exc.response.headers.get('x-request-id'))
+            if status == 424 and code == MODEL_CAPACITY_UNAVAILABLE:
+                return ModelCapacityUnavailable(exc.response.headers.get('x-request-id'))
             # The bridge can withhold a completed reply if its receipt write fails.
             if status == 424 and code in (MODEL_DELIVERY_UNKNOWN, 'bridge_provenance_unavailable'):
                 return MODEL_DELIVERY_UNKNOWN
@@ -85,7 +101,7 @@ async def retry_model_call(call, *, allow_unverified_status_retries=False):
             return await call()
         except Exception as exc:
             outcome = _transport_outcome(exc, allow_unverified_status_retries=allow_unverified_status_retries)
-            if isinstance(outcome, ModelReplyRejected):
+            if isinstance(outcome, _BridgeCompletionError):
                 raise outcome from None
             if outcome == MODEL_DELIVERY_UNKNOWN:
                 raise ModelDeliveryUnknown(str(exc)) from exc

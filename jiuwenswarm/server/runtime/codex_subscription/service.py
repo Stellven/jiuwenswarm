@@ -376,6 +376,8 @@ class SubscriptionService:
         effective_model = None
         runtime_version = None
         effective_effort = None
+        account_fingerprint = None
+        output_seen = False
         usage = {"input_tokens": None, "output_tokens": None,
                  "cost_amount": None, "currency": None, "unavailable_reasons": []}
         parts = {}
@@ -431,6 +433,7 @@ class SubscriptionService:
                         raise CodexError("ACCOUNT_IDENTITY_UNAVAILABLE")
                     if expected_account_fingerprint is not None and self.account_fingerprint != expected_account_fingerprint:
                         raise CodexError('ACCOUNT_IDENTITY_MISMATCH')
+                    account_fingerprint = self.account_fingerprint
                     self.active[key] = run
                     run["epoch"] = self.epoch
                     # Per-thread config prevents CLI network retries for governed
@@ -478,6 +481,10 @@ class SubscriptionService:
                         # Preserve the fact in the exception's stable reason;
                         # never accept an unexpected server-side model change.
                         raise CodexError("MODEL_REROUTED")
+                    if (method.startswith(('item/agentMessage/', 'item/reasoning/', 'item/plan/'))
+                            or (method in {'item/started', 'item/completed'}
+                                and params['item']['type'] != 'userMessage')):
+                        output_seen = True
                     if method == "item/agentMessage/delta":
                         delta = params.get("delta")
                         if not isinstance(delta, str):
@@ -485,7 +492,12 @@ class SubscriptionService:
                         ident = params.get("itemId", "message")
                         parts[ident] = parts.get(ident, "") + delta
                     elif method == "thread/tokenUsage/updated":
-                        last = (params.get("tokenUsage") or {}).get("last") or {}
+                        token_usage = params.get("tokenUsage") or {}
+                        last = token_usage.get("last") or {}
+                        total = token_usage.get("total") or {}
+                        if any(value is not None and (type(value) is not int or value != 0)
+                               for value in (last.get('outputTokens'), total.get('outputTokens'))):
+                            output_seen = True
                         for source, target in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens")):
                             value = last.get(source)
                             if type(value) is int and value >= 0:
@@ -507,7 +519,14 @@ class SubscriptionService:
                                 raise CodexError('USAGE_LIMIT_EXCEEDED')
                             if detail in ('cyberPolicy', 'bioPolicy', 'misalignmentPolicyViolation', 'tooManyDenials'):
                                 raise CodexError('MODEL_POLICY_REFUSAL')
-                            raise CodexError("TURN_FAILED")
+                            error = CodexError("TURN_FAILED")
+                            if (terminal_status == 'failed' and turn.get('id') == run['turn']
+                                    and detail == 'serverOverloaded'):
+                                error.native_error_subtype = 'server_overloaded'
+                                error.capacity_output_seen = output_seen or any(
+                                    item['type'] != 'userMessage' for item in turn.get('items', ()))
+                                error.capacity_account = account_fingerprint
+                            raise error
                         messages = [item["text"] for item in turn.get("items", [])
                                     if item.get("type") == "agentMessage" and isinstance(item.get("text"), str)]
                         text = "\n".join(messages) if messages else "".join(parts.values())

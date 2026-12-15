@@ -7,13 +7,14 @@ import io
 import json
 from pathlib import Path
 import shlex
+import sqlite3
 import sys
 
 import httpx
 import pytest
 import pytest_asyncio
 
-from jiuwenswarm.factory import agent_runtime, cli, run_pause, scheduler
+from jiuwenswarm.factory import agent_runtime, cli, operator_notes, run_pause, scheduler
 from jiuwenswarm.factory.controller import Controller
 from jiuwenswarm.factory.node_check import default_reviewer, NodeChecks, PermanentReviewError, _checked_role_reply
 from jiuwenswarm.factory.taskgraph import operator_patch
@@ -28,6 +29,15 @@ from test_scheduler_runtime_v2 import CC, decide, proposal, ScriptedReview, writ
 TOKEN = 'actor51-local-fixture-token'
 ENDPOINT = 'http://127.0.0.1:5175/v1'
 FIXTURE = Path(__file__).parent / 'fixtures/codex_actor51_stdio.py'
+ALTERNATES = ('gpt-6.2-astra', 'gpt-6.1-sol')
+PROVIDER_MARKER = 'PRIVATE_FIXTURE_PROVIDER_MESSAGE: serverOverloaded (synthetic capacity text)'
+
+
+def failed_native_turn(info, *, status='failed'):
+    # Synthetic terminal notifications follow the Codex 0.175.0 TurnError schema.
+    return {'status': status, 'error': {
+        'codexErrorInfo': info, 'message': PROVIDER_MARKER, 'additionalDetails': PROMPT_MARKER,
+    }}
 
 
 def rows(path):
@@ -40,9 +50,11 @@ class Bridge:
     mcp: Path
     packets: list
     timings: list
+    fallback_models: tuple
 
     def scenario(self, replies=(), **options):
-        (self.root / 'scenario.json').write_text(json.dumps(dict(replies=list(replies), **options)))
+        (self.root / 'scenario.json').write_text(json.dumps(
+            dict(replies=list(replies), models=[MODEL, *self.fallback_models], **options)))
 
     def native(self, name):
         return [row for row in rows(self.root / 'native.jsonl') if row['method'] == name]
@@ -50,9 +62,14 @@ class Bridge:
     def effects(self):
         return rows(self.root / 'effects.jsonl')
 
+    def attempts(self):
+        from contextlib import closing
+        with closing(sqlite3.connect(self.root / 'attempts.sqlite')) as db:
+            return [json.loads(receipt) for receipt, in db.execute('SELECT receipt FROM attempts ORDER BY rowid')]
+
 
 @pytest_asyncio.fixture
-async def offline_bridge(tmp_path, monkeypatch):
+async def offline_bridge(tmp_path, monkeypatch, request):
     root = tmp_path / 'profile'
     root.mkdir()
     native = tmp_path / 'fixture-codex'
@@ -65,7 +82,9 @@ async def offline_bridge(tmp_path, monkeypatch):
         + '\n[mcp_servers.cc.env]\nFACTORY_WORKSPACE = ' + json.dumps(str(tmp_path))
         + '\nFACTORY_RECEIPT_DIR = ' + json.dumps(str(root / 'receipts')) + '\n'
     )
-    bridge = Bridge(root, mcp, [], [])
+    config = getattr(request, 'param', {})
+    fallback_models = config.get('fallback_models', ())
+    bridge = Bridge(root, mcp, [], [], fallback_models)
     owner = SubscriptionService(root)
 
     def observe(row):
@@ -73,8 +92,19 @@ async def offline_bridge(tmp_path, monkeypatch):
             stream.write(json.dumps(row, separators=(',', ':')) + '\n')
         bridge.timings.append(row)
 
+    fallback = {}
+    if config:
+        from jiuwenswarm.server.runtime.codex_subscription.factory_api import AttemptLedger
+        ledger = AttemptLedger(root / 'attempts.sqlite')
+
+        def record_attempt(receipt):
+            if receipt['attempt'] == config.get('fail_attempt'):
+                raise sqlite3.OperationalError('Scripted receipt transaction failure')
+            ledger(receipt)
+
+        fallback = dict(fallback_models=fallback_models, record_attempt=record_attempt)
     asgi = httpx.ASGITransport(app=create_app(owner.invoke_governed, model=MODEL, token=TOKEN,
-                                            observe=observe))
+                                            observe=observe, **fallback))
 
     async def send(request):
         assert str(request.url) == ENDPOINT + '/chat/completions'
@@ -91,6 +121,8 @@ async def offline_bridge(tmp_path, monkeypatch):
     monkeypatch.delenv('AI4R_PILOT_BUDGET_DIRECTORY', raising=False)
     monkeypatch.setenv(agent_runtime.BASE_URL, ENDPOINT)
     monkeypatch.setenv('FACTORY_ACTOR_MODEL', MODEL)
+    monkeypatch.setenv('FACTORY_SCHEDULER_MODEL', MODEL)
+    monkeypatch.setenv('FACTORY_PLANNER_MODEL', MODEL)
     monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', ENDPOINT)
     monkeypatch.setenv('FACTORY_REVIEW_MODEL', MODEL)
     for role in ('AGENT', 'REVIEW'):
@@ -105,14 +137,14 @@ async def offline_bridge(tmp_path, monkeypatch):
         await owner.transport.close()
 
 
-async def actor_turn(bridge, turn=51):
+async def actor_turn(bridge, turn=51, *, role='actor'):
     from jiuwenswarm.common.schema.agent import AgentRequest
     from jiuwenswarm.common.schema.message import ReqMethod
 
     request = AgentRequest(request_id=f'fixture-{turn}', channel_id='web', session_id='original',
                            req_method=ReqMethod.CHAT_SEND,
                            params={'query': PROMPT_MARKER, 'mode': 'agent.work.normal', 'factory_turn': turn})
-    return [event async for event in agent_runtime.runtime_stream(request, bridge.mcp, role='actor')]
+    return [event async for event in agent_runtime.runtime_stream(request, bridge.mcp, role=role)]
 
 
 def check_link(bridge):
@@ -291,7 +323,7 @@ async def test_checker_route(offline_bridge, monkeypatch, case):
     options = {'native_auth': {'account': 'signed_out'}, 'model_mismatch': {'model_mismatch': True},
                'pre_submit': {'account': 'pre_disconnect'}}
     bridge.scenario([REPLIES['blank'] if case == 'blank' else json.dumps(VERDICT)],
-                    review=True, **options.get(case, {}))
+                    review='checker', **options.get(case, {}))
     reviewer = default_reviewer()
     if case == 'valid':
         reply = await reviewer._invoke(PROMPT_MARKER, 'checker', 'checker-fixture')
@@ -312,3 +344,131 @@ async def test_checker_route(offline_bridge, monkeypatch, case):
         assert bridge.packets[0][1].json()['error']['subtype'] == 'blank_reply'
     print(f'Checker {case}: HTTP {expected_status}, requests={len(bridge.packets)}, '
           f'native completions={len(bridge.native("turn/completed"))}')
+
+
+def assert_native_failure(bridge, code, *, status='failed', subtype=None):
+    [(body, response, request_hash)] = bridge.packets
+    [started] = bridge.native('turn/start')
+    [terminal] = bridge.native('turn/completed')
+    [receipt] = bridge.timings
+    error = {'message': code, 'code': code}
+    if subtype:
+        error['subtype'] = subtype
+    assert response.status_code == 424 and response.json() == {'error': error}
+    assert response.headers['x-should-retry'] == 'false'
+    assert body['model'] == receipt['model'] == receipt['resolved_model'] == MODEL
+    assert receipt['request_id'] == receipt['response_id'] == response.headers['x-request-id']
+    assert receipt['response_sha256'] == hashlib.sha256(response.content).hexdigest()
+    assert receipt['input_sha256'] == request_hash and receipt['native_input_sha256'] == started['native_sha256']
+    assert receipt['thread_id'] == started['thread'] == terminal['thread']
+    assert receipt['turn_id'] == started['turn'] == terminal['turn']
+    assert receipt['native_turn_status'] == terminal['status'] == status
+    assert receipt['runtime_version'] == '0.175.0'
+    assert receipt['outcome'] == code and receipt.get('native_error_subtype') == subtype
+    assert receipt['tokens'] == {}
+    assert all(receipt[key] is None for key in ('reply_bytes', 'reply_sha256', 'reply_rejection',
+                                                'provider_request_id'))
+    assert not bridge.effects()
+    assert 'PRIVATE_FIXTURE_' not in json.dumps([receipt, response.json()])
+    return receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('info', 'status'), [
+    (None, 'failed'), ('other', 'failed'), ('policyCapacityUnavailable', 'failed'),
+    ({'httpConnectionFailed': {'httpStatusCode': 503}}, 'failed'), ('serverOverloaded', 'interrupted'),
+])
+async def test_unrelated_native_failure_keeps_delivery_unknown(offline_bridge, info, status):
+    bridge = offline_bridge
+    bridge.scenario([failed_native_turn(info, status=status), FINAL],
+                    unrelated_capacity=failed_native_turn('serverOverloaded'))
+    events = await actor_turn(bridge)
+    assert [event['code'] for event in events] == ['model_delivery_unknown']
+    assert_native_failure(bridge, 'model_delivery_unknown', status=status)
+    assert 'PRIVATE_FIXTURE_' not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['checker', 'node_verifier'])
+async def test_reviewer_stops_after_one_native_capacity_failure(offline_bridge, role):
+    bridge = offline_bridge
+    bridge.scenario([failed_native_turn('serverOverloaded'), json.dumps(VERDICT)], review=role)
+    with pytest.raises(PermanentReviewError, match='model_capacity_unavailable') as caught:
+        await default_reviewer()._invoke(PROMPT_MARKER, role, 'capacity-review')
+    assert_native_failure(bridge, 'model_capacity_unavailable', subtype='server_overloaded')
+    assert 'PRIVATE_FIXTURE_' not in str(caught.value)
+    assert not bridge.packets[0][0].get('tools')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
+@pytest.mark.parametrize('offline_bridge', [{}, {'fallback_models': ALTERNATES}], ids=['disabled', 'exhausted'],
+                         indirect=True)
+async def test_capacity_pauses_actor_until_explicit_resume(offline_bridge, store, tmp_path, parallel):
+    bridge = offline_bridge
+    models = (MODEL, *bridge.fallback_models)
+    native_attempts = len(models)
+    bridge.scenario([failed_native_turn('serverOverloaded')] * native_attempts + [FINAL])
+    task, node = 'capacity', 'inspect'
+    write_task(store, tmp_path, task, [node], parallel=parallel)
+    store._db.execute('UPDATE tasks SET budget=? WHERE task_id=?',
+                      (json.dumps({'max_turns': 1, 'wall_clock_s': 60}), task))
+    assert scheduler.finalize(store, task, node, proposal(node, 'final'), 'Inspect')['admitted']
+    operator_patch(store, task, 'hold', 'deliver', 'Keep delivery outside this fixture')
+    evidence = store.append_observation(task, dict(values=dict(node_id=node, source=PROMPT_MARKER)))
+    reviews = ScriptedReview(fail_capsule=0)
+    checks = NodeChecks(store, reviewer=reviews)
+    signed = decide(checks, task, node, f'cc:{CC}', evidence['obs_id'])
+    assert signed['passed']
+    handoff = checks.status(task, node)['node_verification']
+    assert handoff['state'] == 'ready' and handoff['signoff_ids'] == {CC: signed['obs_id']}
+    assert handoff['call']['inputs']['candidates']['result']['refs']['evidence_ids'] == [evidence['obs_id']]
+    note = operator_notes.publish(store.home, task, 'Check the pending source evidence before node review.', node)
+    decision_rev = store.get_task(task)['current_decision_rev']
+
+    def controller():
+        return Controller(store=store, grants=['process.exec'],
+                          facade=lambda req: agent_runtime.runtime_stream(req, bridge.mcp, role='actor'))
+
+    ctrl = controller()
+    status = await ctrl.run(task)
+    if bridge.fallback_models:
+        [(body, response, _)] = bridge.packets
+        assert body['model'] == MODEL and response.headers['x-should-retry'] == 'false'
+        assert response.json()['error'] == {
+            'code': 'model_capacity_unavailable', 'message': 'model_capacity_unavailable', 'subtype': 'exhausted',
+        }
+        assert [r['selected_model'] for r in bridge.attempts()] == list(models)
+        assert [r['fallback_eligibility'] for r in bridge.attempts()] == ['eligible', 'eligible', 'exhausted']
+        assert [r['model'] for r in bridge.native('turn/start')] == list(models)
+        [receipt] = bridge.timings
+        assert receipt['request_id'] == response.headers['x-request-id']
+    else:
+        receipt = assert_native_failure(bridge, 'model_capacity_unavailable', subtype='server_overloaded')
+    assert status['outcome'] == 'paused' and status['budget_used']['turns'] == 0
+    pause = run_pause.current(store, task)
+    assert receipt['request_id'] in pause['reason']
+    [signal] = [o['values'] for o in store.dump(task)['observations'] if o['kind'] == run_pause.ACTOR_UNAVAILABLE]
+    assert signal['turn'] == 1 and signal['node_id'] == node and signal['code'] == 'model_capacity_unavailable'
+    assert checks.status(task, node)['node_verification'] == handoff
+    assert operator_notes.pending(store.home, task, ctrl._load(task)) == [note]
+
+    recovered = controller()
+    assert (await recovered.resume(task))['outcome'] == 'paused'
+    assert len(bridge.packets) == 1 and len(bridge.native('turn/start')) == native_attempts
+    with redirect_stdout(io.StringIO()):
+        cli.main(['--home', str(store.home), 'resume', task, 'Capacity restored in the isolated fixture', '--no-run'])
+    lift = run_pause.records(store, task)[-1]
+    assert lift['action'] == 'resume' and lift['by'] == 'operator' and lift['pause'] == pause['obs_id']
+    status = await recovered.resume(task)
+    assert status['budget_used']['turns'] == 1
+    assert [packet[1].status_code for packet in bridge.packets] == [424, 200]
+    assert all(packet[0]['model'] == MODEL for packet in bridge.packets)
+    starts = [row for row in rows(store.home / 'sessions' / f'{task}.jsonl') if row.get('event') == 'turn.start']
+    assert [row['turn'] for row in starts] == [1, 2] and starts[0]['session_id'] != starts[1]['session_id']
+    assert all(part in starts[1]['query'] for part in (signed['obs_id'], evidence['obs_id'], note['text']))
+    assert len(bridge.native('turn/start')) == len(bridge.native('turn/completed')) == native_attempts + 1
+    assert bridge.timings[1]['turn_id'] != receipt['turn_id']
+    assert checks.status(task, node)['node_verification'] == handoff
+    assert store.get_task(task)['current_decision_rev'] == decision_rev
+    assert [role for role, _ in reviews.calls] == ['checker'] and not bridge.effects()

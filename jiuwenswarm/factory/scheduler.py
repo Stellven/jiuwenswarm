@@ -25,7 +25,7 @@ import json
 import os
 import time
 
-from .transport import TRANSIENT_TRANSPORT
+from .transport import MODEL_CAPACITY_UNAVAILABLE, TRANSIENT_TRANSPORT
 from .variant_matrix import parse_dimension_shape
 
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
@@ -47,7 +47,7 @@ MISSING_FINAL_REASON = 'scheduler finished successfully without recording a fina
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT)
+                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE)
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -1177,7 +1177,7 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
-    from .scheduler_agent import TRANSPORT_EXHAUSTED
+    from .scheduler_agent import CAPACITY_UNAVAILABLE, TRANSPORT_EXHAUSTED
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
@@ -1186,8 +1186,10 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
     refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
     detail = dict(proposals=len(mine), refusals=len(refusals))
-    if returncode == TRANSPORT_EXHAUSTED:
-        detail['failure_classification'] = TRANSIENT_TRANSPORT
+    transport_failure = {TRANSPORT_EXHAUSTED: TRANSIENT_TRANSPORT,
+                         CAPACITY_UNAVAILABLE: MODEL_CAPACITY_UNAVAILABLE}.get(returncode)
+    if transport_failure:
+        detail['failure_classification'] = transport_failure
     for refusal in refusals:
         if refusal.get('outcome') == 'host_error' and refusal.get('turn_id') in (None, issued['turn_id']):
             return 'host_error', dict(detail, proposal_digest=refusal.get('proposal_digest'), problems=refusal['problems'])
@@ -1209,8 +1211,8 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
-    if returncode == TRANSPORT_EXHAUSTED:
-        return TRANSIENT_TRANSPORT, detail
+    if transport_failure:
+        return transport_failure, detail
     if refusals:
         last = refusals[-1]
         outcome = last.get('outcome') if last.get('outcome') in TURN_OUTCOMES else 'refused'
@@ -1251,6 +1253,9 @@ def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None, error=
     if found == 'host_error':
         from .run_pause import pause
         pause(host, task_id, _host_error_reason(row['values']), by='scheduler')
+    if detail.get('failure_classification') == MODEL_CAPACITY_UNAVAILABLE:
+        from .run_pause import pause
+        pause(host, task_id, f'Scheduler model capacity unavailable on node {issued["node_id"]}', by='scheduler')
     return dict(row['values'], obs_id=row['obs_id'])
 
 

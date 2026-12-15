@@ -1,4 +1,4 @@
-"""Scripted Codex JSON-RPC peer and one harmless MCP tool for the #324 test."""
+"""Scripted Codex JSON-RPC peer and one harmless MCP tool for the bridge tests."""
 
 import hashlib
 import json
@@ -72,15 +72,21 @@ def stdio_server(root):
         elif method == 'account/read':
             assert params == {'refreshToken': False}
             append(state, method=method)
-            if options.get('account') == 'pre_disconnect':
+            accounts = options.get('accounts', [])
+            index = sum(json.loads(row)['method'] == method for row in state.read_text().splitlines()) - 1
+            status = accounts[index] if index < len(accounts) else options.get('account')
+            if status == 'pre_disconnect':
                 return
             account = {'type': 'chatgpt', 'email': 'synthetic@example.invalid', 'planType': 'fixture'}
-            result(account=None if options.get('account') == 'signed_out' else account)
+            if status == 'other_owner':
+                account['email'] = 'other@example.invalid'
+            result(account=None if status == 'signed_out' else account)
         elif method == 'thread/start':
             thread = 'fixture-thread-' + uuid.uuid4().hex
             developer = params['developerInstructions']
             config = params['config']
-            assert params['model'] == MODEL and params['ephemeral'] is True
+            selected = params['model']
+            assert selected in options.get('models', [MODEL]) and params['ephemeral'] is True
             assert params['sandbox'] == 'read-only' and params['approvalPolicy'] == 'never'
             assert params['modelProvider'] == 'ai4r_governed'
             assert config['model_providers.ai4r_governed.request_max_retries'] == 0
@@ -89,37 +95,55 @@ def stdio_server(root):
                 'features.view_image', 'features.multi_agent', 'features.goals',
                 'tools.experimental_request_user_input.enabled',
             ))
-            append(state, method=method, thread=thread)
-            result(thread={'id': thread}, model='other-fixture' if options.get('model_mismatch') else MODEL)
+            append(state, method=method, thread=thread, model=selected)
+            if options.get('invalid_parameters'):
+                emit(id=msg['id'], error={'code': -32602, 'message': 'PRIVATE_FIXTURE_INVALID_PARAMS'})
+            else:
+                result(thread={'id': thread}, model='other-fixture' if options.get('model_mismatch') else selected)
         elif method == 'turn/start':
-            assert params['threadId'] == thread and params['model'] == MODEL
+            assert params['threadId'] == thread and params['model'] == selected
             assert params['approvalPolicy'] == 'never'
             assert all(item['type'] == 'text' for item in params['input'])
             items = [item['text'] for item in params['input']]
             assert PROMPT_MARKER not in developer
-            if options.get('review'):
-                assert 'Service review policy\nchecker\n' in developer
+            if role := options.get('review'):
+                assert f'Service review policy\n{role}\n' in developer
                 assert all('Service review policy' not in item for item in items)
             else:
                 assert 'Service review policy' not in developer
             turn = 'fixture-turn-' + uuid.uuid4().hex
             native = json.dumps([developer, items], ensure_ascii=False, separators=(',', ':')).encode()
-            append(state, method=method, thread=thread, turn=turn, native_sha256=hashlib.sha256(native).hexdigest())
+            append(state, method=method, thread=thread, turn=turn, model=selected,
+                   native_sha256=hashlib.sha256(native).hexdigest())
             result(turn={'id': turn})
+            if unrelated := options.get('unrelated_capacity'):
+                for other_thread, other_turn in ((thread, 'unrelated-turn'), ('unrelated-thread', turn)):
+                    emit(method='turn/completed', params={
+                        'threadId': other_thread, 'turn': {'id': other_turn, 'items': [], **unrelated},
+                    })
             index = sum(json.loads(row)['method'] == 'turn/start' for row in state.read_text().splitlines()) - 1
             replies = options['replies']
             reply = replies[index] if index < len(replies) else FINAL
-            emit(method='thread/tokenUsage/updated', params={
-                'threadId': thread, 'turnId': turn,
-                'tokenUsage': {'last': {'inputTokens': 87060, 'outputTokens': 199, 'other': ARG_MARKER}},
-            })
+            if isinstance(reply, dict):
+                terminal = dict(reply)
+                for method, payload in terminal.pop('before_terminal', []):
+                    emit(method=method, params={'threadId': thread, 'turnId': turn, **payload})
+                terminal.setdefault('items', [])
+            else:
+                terminal = {'status': 'completed', 'error': None, 'items': [
+                    {'type': 'agentMessage', 'id': 'fixture-message', 'text': reply},
+                ]}
+                emit(method='thread/tokenUsage/updated', params={
+                    'threadId': thread, 'turnId': turn,
+                    'tokenUsage': {'last': {'inputTokens': 87060, 'outputTokens': 199, 'other': ARG_MARKER}},
+                })
             emit(method='turn/completed', params={
                 'threadId': thread,
-                'turn': {'id': turn, 'status': 'completed', 'items': [
-                    {'type': 'agentMessage', 'id': 'fixture-message', 'text': reply},
-                ]},
+                'turn': {'id': turn, **terminal},
             })
-            append(state, method='turn/completed', thread=thread, turn=turn)
+            append(state, method='turn/completed', thread=thread, turn=turn, status=terminal['status'])
+        elif method == 'turn/interrupt':
+            result()
         else:
             raise ValueError('Unexpected fixture RPC method')
 
