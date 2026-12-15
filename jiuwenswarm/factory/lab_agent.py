@@ -55,6 +55,7 @@ import sys
 import tempfile
 import time
 
+from .lab_device import BLUEZONE_LOCK_BUSY, GPU_BUSY, GPU_PROFILES, command_lease, device_heartbeat, dispatch_problem
 from .lab_mailbox import MailboxError, TERMINAL, canonical, default_root, now, open_mailbox, request_published
 
 VERSION = '1'
@@ -672,6 +673,8 @@ class CommandAdapter:
             # Only the reserved configuration exit may publish an operator-safe reason.
             first_line = process.stdout[:350].partition('\n')[0]
             reason = ''.join(character if character.isprintable() else ' ' for character in first_line).strip()
+            if profile == 'bluezone-sm89' and BLUEZONE_LOCK_BUSY.fullmatch(reason):
+                return GPU_BUSY
             return reason or 'Lab preflight reports an unavailable prerequisite'
         return f'Lab preflight command failed with exit status {process.returncode}'
 
@@ -699,11 +702,15 @@ class CommandAdapter:
             subprocess.run(argv, check=True, timeout=60)
 
     @staticmethod
-    def _run(argv, limit, env):
+    def _run(argv, limit, env, *, bluezone_fd=None):
         if os.name == 'nt':
             return subprocess.run(argv, capture_output=True, text=True, timeout=limit, env=env)
+        pass_fds = ()
+        if bluezone_fd is not None:
+            env = dict(env, FACTORY_LAB_BLUEZONE_LEASE_FD=str(bluezone_fd))
+            pass_fds = (bluezone_fd,)
         with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                              start_new_session=True, env=env) as process:
+                              start_new_session=True, env=env, pass_fds=pass_fds) as process:
             try:
                 stdout, stderr = process.communicate(timeout=limit)
                 return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -813,7 +820,10 @@ class CommandAdapter:
         if not owned(agent, thread):
             return None
         if status == 'requested':
-            problem = self._preflight_problem(package, agent.profile)
+            problem = dispatch_problem(agent.profile, thread) or self._preflight_problem(package, agent.profile)
+            if problem is GPU_BUSY:
+                # A transient physical lease keeps its FIFO position for the next poll.
+                return None
             if problem is not None:
                 return self._hold_for_preflight(agent, request_id, problem)
             return agent.accept(request_id, 'lab command ' + shlex.split(self.command)[0])
@@ -902,6 +912,12 @@ class CommandAdapter:
             if 'release admitted' not in progress:
                 agent.progress(request_id, 'release admitted', dict(admission_id=receipt['admission_id'],
                                                                     transfer=receipt.get('transfer')))
+        # Admission can span a restart or a device reassignment.
+        problem = dispatch_problem(agent.profile, thread)
+        if problem:
+            if problem is GPU_BUSY:
+                return None
+            return agent.fail(request_id, problem)
         argv = [part.replace('{package}', str(package_path)).replace('{output}', str(output))
                 .replace('{payloads}', str(payloads_path)).replace('{release}', str(release_path))
                 .replace('{admission}', str(admission_path)).replace('{pack}', str(pack_dir))
@@ -915,26 +931,32 @@ class CommandAdapter:
             except ValueError as exc:
                 return self._fail_command(agent, request_id, package, work, f'Invalid decode screen: {exc}')
             limit = min(limit, plan['decode_screen']['time_budget_s'])
-        if 'lab command started' not in progress:
-            agent.progress(request_id, 'lab command started',
-                           dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
-        # A cancellation posted while staging or acknowledging progress can still
-        # stop the launch. Cancellations after this final read follow the running path.
-        latest = agent.mailbox.thread(request_id)
-        if not owned(agent, latest):
-            return None
-        if latest['state'] == 'cancel_requested':
-            return agent.cancelled(request_id)
-        if latest['state'] != 'running':
-            return None
-        self._checkpoint(work, package, 'executing')
-        if agent.profile:
-            extra_env['FACTORY_LAB_PROFILE'] = agent.profile
-        try:
-            process = self._run(argv, limit, dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path),
-                                FACTORY_LAB_OUTPUT=str(output), FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env))
-        except subprocess.TimeoutExpired:
-            return self._fail_command(agent, request_id, package, work, f'lab command exceeded {limit} s')
+        with command_lease(agent.profile, thread) as (problem, launch):
+            if problem is GPU_BUSY:
+                return None  # Remain prepared on this worker until the next poll.
+            if problem:
+                return agent.fail(request_id, problem)
+            if 'lab command started' not in progress:
+                agent.progress(request_id, 'lab command started',
+                               dict(payloads={k: v['sha256'] for k, v in payloads.items()}) if payloads else None)
+            # A cancellation posted while staging or acknowledging progress can still
+            # stop the launch. Cancellations after this final read follow the running path.
+            latest = agent.mailbox.thread(request_id)
+            if not owned(agent, latest):
+                return None
+            if latest['state'] == 'cancel_requested':
+                return agent.cancelled(request_id)
+            if latest['state'] != 'running':
+                return None
+            self._checkpoint(work, package, 'executing')
+            if agent.profile:
+                extra_env['FACTORY_LAB_PROFILE'] = agent.profile
+            env = dict(os.environ, FACTORY_LAB_PACKAGE=str(package_path), FACTORY_LAB_OUTPUT=str(output),
+                       FACTORY_LAB_PAYLOADS=str(payloads_path), **extra_env)
+            try:
+                process = self._run(argv, limit, env, **launch)
+            except subprocess.TimeoutExpired:
+                return self._fail_command(agent, request_id, package, work, f'lab command exceeded {limit} s')
         (work / 'stdout.txt').write_text(process.stdout)
         (work / 'stderr.txt').write_text(process.stderr)
         report_path = output / 'report.json'
@@ -952,7 +974,7 @@ class CommandAdapter:
         return self._return_report(agent, request_id, work, package)
 
 
-def _serve_once(agent, adapter, log):
+def _serve_once(agent, adapter, log, observe=None):
     mailbox = agent.mailbox
     command = isinstance(adapter, CommandAdapter)
     queue = getattr(mailbox, 'delivery_queue', None)
@@ -960,8 +982,17 @@ def _serve_once(agent, adapter, log):
         rows = queue() if queue else None
     except NotImplementedError:  # An older HTTP gateway only exposes /v1/requests.
         rows = None
+    publish_idle = False
     if rows is None:
+        if observe:
+            observe()
         rows = [dict(request_id=rid) for rid in mailbox.requests()]
+    elif observe:
+        owner = next((row['request_id'] for row in rows if row.get('state') in {'accepted', 'running'}), None)
+        if owner:
+            observe(owner)
+        else:
+            publish_idle = True
 
     candidates = []
     for row in rows:
@@ -996,28 +1027,50 @@ def _serve_once(agent, adapter, log):
 
     if candidates:
         _, _, request_id, package, thread = min(candidates, key=lambda row: row[:3])
+        if publish_idle:
+            # A simultaneous idle probe could mistake our own preflight lock for another user.
+            if thread['state'] in {'accepted', 'running'}:
+                observe(request_id)
+                publish_idle = False
+            else:
+                observe()
         try:
             message = adapter.step(agent, request_id, package, thread)
             if message:
+                if publish_idle and message['type'] == 'accepted':
+                    observe(request_id)
                 log(f'{now()} {request_id} {message["type"]}')
                 return True
         except Exception as exc:
             log(f'{now()} {request_id} error {type(exc).__name__}: {str(exc)[:300]}')
+    if publish_idle:
+        observe(None)
     return False
 
 
 def serve(agent, adapter, once=False, interval_s=10.0, log=print):
+    monitor = (not once and isinstance(adapter, CommandAdapter) and agent.kind == 'command'
+               and agent.profile in GPU_PROFILES and hasattr(agent.mailbox, 'publish_device'))
+    with device_heartbeat(agent) if monitor else nullcontext() as observe:
+        _poll(agent, adapter, once, interval_s, log, observe)
+
+
+def _poll(agent, adapter, once, interval_s, log, observe):
     from .lab_http import RemoteError
 
     while True:
         slot = adapter.target_slot(agent.name) if isinstance(adapter, CommandAdapter) else nullcontext(True)
         try:
             with slot as available:
-                progressed = available and _serve_once(agent, adapter, log)
+                if observe and not available:
+                    observe()
+                progressed = available and _serve_once(agent, adapter, log, observe)
         except RemoteError as exc:
             # A remote mailbox can restart while the worker is between jobs.
             if once or not exc.retryable:
                 raise
+            if observe:
+                observe()
             log(f'{now()} mailbox poll failed; retrying')
             progressed = False
         if once:

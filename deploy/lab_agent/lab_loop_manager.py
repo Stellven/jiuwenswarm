@@ -8,6 +8,7 @@ Provides BOTH:
      GET  /v1/health
      GET  /v1/requests
      GET  /v1/queue
+     GET  /v1/queue/<id> (Factory device queue admission)
      GET/PUT  /v1/requests/<id>/package
      GET/POST /v1/requests/<id>/messages
      HEAD/GET/PUT /v1/requests/<id>/files/<sha256>
@@ -25,11 +26,12 @@ Provides BOTH:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import inspect
 import json
 import math
@@ -45,6 +47,8 @@ import urllib.request
 import uuid
 from weakref import WeakValueDictionary
 
+from deploy.lab_agent.device_dispatch import DeviceDispatcher
+from deploy.lab_agent.device_queue import QueueFull
 from jiuwenswarm.factory import release as release_mod
 from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
@@ -55,6 +59,7 @@ from jiuwenswarm.factory.lab_control.targets import Target, TargetRegistry
 from jiuwenswarm.factory.lab_discord import DiscordReportNotifier, DiscordWebhookConfig
 from jiuwenswarm.factory.lab_discord_outbox import DiscordNotificationOutbox
 from jiuwenswarm.factory.lab_http import DELIVERY_RECEIPT_HEADER, RemoteError, RemoteMailbox, read_token
+from jiuwenswarm.factory.lab_http import _Handler as MailboxHandler
 from jiuwenswarm.factory.lab_mailbox import MailboxError, TERMINAL, canonical, request_id_for, request_published
 from jiuwenswarm.factory.lab_manager import (
     LabManager,
@@ -365,6 +370,19 @@ def _extract_package_requirements(package: dict) -> dict:
 
     release = package.get("release") if isinstance(package.get("release"), dict) else {}
     release_doc = release.get("document") if isinstance(release.get("document"), dict) else {}
+    engine = release_doc.get("engine") or {}
+    release_profile = (engine.get("requires") or {}).get("profile") if isinstance(engine, dict) else None
+    if release_profile and req_profile and release_profile != req_profile:
+        raise TargetConfigError("Release and task profiles conflict", code="target_profile_mismatch")
+    req_profile = req_profile or release_profile
+    eligible = ctrl_ext.get("eligible_profiles")
+    if eligible is not None and (not isinstance(eligible, list) or not eligible
+                                 or any(p not in ("bluezone-sm89", "spark-gb10") for p in eligible)
+                                 or (req_profile and req_profile not in eligible)):
+        raise TargetConfigError("Invalid or conflicting eligible profiles", code="target_profile_mismatch")
+    headroom = ctrl_ext.get("min_free_vram_bytes", 0)
+    if type(headroom) is not int or headroom < 0:
+        raise ValueError("min_free_vram_bytes must be a nonnegative integer")
     has_attached_pack = bool(release_doc.get("pack"))
 
     contract_subject = contract_doc.get("subject")
@@ -410,6 +428,8 @@ def _extract_package_requirements(package: dict) -> dict:
 
     return {
         "profile": req_profile,
+        "eligible_profiles": eligible,
+        "min_free_vram_bytes": headroom,
         "target_affinity": affinity,
         "team_id": team_id,
         "recipes": recipes,
@@ -1085,6 +1105,10 @@ class NSparkLabManager:
         self.baselines = BaselineReuseRegistry(self.factory_home.parent / "baseline-reuse.json")
         self.deliveries = SourceDeliveryPipeline(self.factory_home.parent / "source-deliveries.json")
         self.screenings = LabScreenings(self, self.factory_home / "lab-screenings")
+        dispatch = self.config.get("device_queue", {})
+        if not isinstance(dispatch, dict) or type(dispatch.get("enabled", False)) is not bool:
+            raise ValueError("device_queue.enabled must be a boolean")
+        self.dispatcher = DeviceDispatcher(self, dispatch) if dispatch.get("enabled") else None
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
 
@@ -1172,6 +1196,24 @@ class NSparkLabManager:
             self._save_state()
             return dict(entry)
 
+    def bind_dispatch(self, job, package):
+        """Project an acknowledged queue publication into the existing custody records."""
+        rid, tid, payload = job["request_id"], job["target_id"], job["payload"]
+        with self._lock:
+            prior = self.req_custody.get(rid)
+            if prior and prior["target_id"] != tid:
+                if (prior["target_id"] not in job["fenced_targets"]
+                        or prior["package_sha256"] != payload["package_sha256"]):
+                    raise DeliveryConflictError("Prior request custody has not been released")
+                prior["target_id"] = tid
+            self._bind_request_custody(rid, tid, package, published=True)
+            if payload["kind"] == "mailbox":
+                self.req_custody[rid]["_forwarded_notification_authorized"] = True
+                self._save_state()
+        if delivery_id := payload.get("delivery_id"):
+            self.deliveries.record_runtime_dispatch(delivery_id, target_id=tid, mailbox_request_id=rid,
+                                                    fenced_targets=job["fenced_targets"])
+
     def reconcile_gateway_state(self) -> dict:
         """Reconcile gateway target/custody mapping and local runs against remote targets after restart (#145)."""
         recovered_requests: list[str] = []
@@ -1179,10 +1221,16 @@ class NSparkLabManager:
         for tid in self.enabled_target_ids():
             try:
                 mb = self._mailbox(tid, "factory")
+                if self.dispatcher:
+                    mb.timeout_s, mb.retries = 3, 1
                 remote_ids = mb.requests()
             except Exception:
                 continue
             for rid in remote_ids:
+                # A preflight can leave a package on a worker that never received
+                # a request. Only the dispatch journal may pick its owner.
+                if self.dispatcher and self.dispatcher.metadata(rid):
+                    continue
                 try:
                     pkg = mb.package(rid)
                     thread = mb.thread(rid)
@@ -1507,61 +1555,83 @@ class NSparkLabManager:
             raise ValueError(f"Empty {role} token for target {target_id!r}")
         return tok
 
+    def _poll_targets(self, targets, fetch):
+        """Keep one slow worker from multiplying the gateway's response time."""
+        if not self.dispatcher or len(targets) < 2:
+            return {tid: fetch(tid) for tid in targets}
+        with ThreadPoolExecutor(max_workers=min(16, len(targets))) as pool:
+            return dict(zip(targets, pool.map(fetch, targets)))
+
+    def _request_index(self, tid, role, request_id=None):
+        if not self.targets_cfg[tid].get(f"{role}_token_file"):
+            return None
+        conn, base = self._upstream_connection(tid)
+        try:
+            if self.dispatcher:
+                conn.timeout = min(HTTP_TIMEOUT, 2)
+            path = f"{base}/v1/requests"
+            if request_id:
+                path += f"/{request_id}/{'diagnoses' if role == 'rsi' else 'package'}"
+            token = self._target_token(tid, role)
+            conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status == 200:
+                return True if request_id else json.loads(raw.decode("utf-8")).get("requests", [])
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+        return None
+
     def resolve_request_target(self, request_id: str, role: str) -> str | None:
+        if self.dispatcher and self.dispatcher.metadata(request_id):
+            job = self.dispatcher.queue.get(request_id)
+            if job and job["state"] in ("active", "completed", "failed", "cancelled"):
+                tid = job["target_id"]
+                if self.targets_cfg.get(tid, {}).get("enabled"):
+                    return tid
+            return None
         with self._lock:
             if request_id in self.req_to_target:
                 tid = self.req_to_target[request_id]
                 return tid if self.targets_cfg.get(tid, {}).get("enabled") else None
-        for tid in self.enabled_target_ids():
-            tok_path = self.targets_cfg[tid].get(f"{role}_token_file")
-            if not tok_path:
-                continue
-            conn, base = self._upstream_connection(tid)
-            try:
-                tok = self._target_token(tid, role)
-                probe_path = f"{base}/v1/requests/{request_id}/{'diagnoses' if role == 'rsi' else 'package'}"
-                conn.request("GET", probe_path, headers={"Authorization": f"Bearer {tok}"})
-                resp = conn.getresponse()
-                resp.read()
-                if resp.status == 200:
-                    with self._lock:
-                        self.req_to_target[request_id] = tid
-                        self._save_state()
-                    return tid
-            except Exception:
-                continue
-            finally:
-                conn.close()
+        targets = self.enabled_target_ids()
+
+        def lookup(tid):
+            return self._request_index(tid, role, request_id)
+
+        known = self._poll_targets(targets, lookup) if self.dispatcher else None
+        for tid in targets:
+            found = known[tid] if known is not None else lookup(tid)
+            if found:
+                with self._lock:
+                    self.req_to_target[request_id] = tid
+                    self._save_state()
+                return tid
         return None
 
     def list_all_requests(self, role: str) -> dict:
         merged = []
         seen = set()
-        for tid in self.enabled_target_ids():
-            if not self.targets_cfg[tid].get(f"{role}_token_file"):
-                continue
-            conn, base = self._upstream_connection(tid)
-            try:
-                tok = self._target_token(tid, role)
-                conn.request("GET", f"{base}/v1/requests", headers={"Authorization": f"Bearer {tok}"})
-                resp = conn.getresponse()
-                raw = resp.read()
-                if resp.status == 200:
-                    data = json.loads(raw.decode("utf-8"))
-                    for item in data.get("requests", []):
-                        rid = item["request_id"] if isinstance(item, dict) else item
-                        if rid not in seen:
-                            seen.add(rid)
-                            merged.append(item)
-                        with self._lock:
-                            if rid not in self.req_to_target:
-                                self.req_to_target[rid] = tid
-            except Exception:
-                continue
-            finally:
-                conn.close()
+        indexes = self._poll_targets(self.enabled_target_ids(), lambda tid: self._request_index(tid, role))
+        for tid, items in indexes.items():
+            for item in items or ():
+                rid = item.get("request_id") if isinstance(item, dict) else item
+                if not isinstance(rid, str) or not re.fullmatch(r"labreq-[a-f0-9]{16,64}", rid):
+                    continue
+                if self.dispatcher and self.dispatcher.metadata(rid):
+                    if self.resolve_request_target(rid, role) != tid:
+                        continue
+                if rid not in seen:
+                    seen.add(rid)
+                    merged.append(item)
+                with self._lock:
+                    self.req_to_target.setdefault(rid, tid)
         with self._lock:
             self._save_state()
+        if self.dispatcher and role == "factory":
+            merged.extend(rid for rid in self.dispatcher.inbox.requests() if rid not in seen)
         return {"requests": merged}
 
     def _remember_deliveries(self, target_id: str, rows: list[dict], through: int):
@@ -1605,8 +1675,7 @@ class NSparkLabManager:
             if target_id not in targets:
                 raise ValueError(f"Unknown or disabled target {target_id!r}")
             targets = [target_id]
-        deliveries, unavailable = [], []
-        for tid in targets:
+        def fetch(tid):
             with self._lock:
                 previous = self.delivery_views.get(tid)
             rows = None
@@ -1617,6 +1686,17 @@ class NSparkLabManager:
                     rows = mailbox.delivery_queue()
             except (OSError, ValueError, MailboxError, NotImplementedError):
                 pass
+            return previous, rows
+
+        # Run the health and receipt reads in parallel to fit the Cockpit deadline.
+        if self.dispatcher:
+            with ThreadPoolExecutor(max_workers=1) as background:
+                probes = background.submit(self.dispatcher.probes)
+                views = self._poll_targets(targets, fetch)
+        else:
+            views = self._poll_targets(targets, fetch)
+        deliveries, unavailable = [], []
+        for tid, (previous, rows) in views.items():
             if rows is None:
                 unavailable.append(tid)
                 with self._lock:
@@ -1629,7 +1709,8 @@ class NSparkLabManager:
                         through = max((row["receipt_sequence"] for row in rows), default=0)
                         self._remember_deliveries(tid, rows, through)
                 deliveries.extend(dict(row, target_id=tid) for row in rows)
-        return dict(deliveries=deliveries, unavailable_targets=unavailable)
+        result = dict(deliveries=deliveries, unavailable_targets=unavailable)
+        return self.dispatcher.snapshot(result, probes.result(), target_id) if self.dispatcher else result
 
     def probe_target(self, target_id: str) -> dict:
         cfg = self.targets_cfg[target_id]
@@ -1672,8 +1753,7 @@ class NSparkLabManager:
     def targets_readiness_summary(self) -> tuple[dict[str, dict], bool]:
         summary: dict[str, dict] = {}
         all_ready = True
-        for tid in self.enabled_target_ids():
-            probed = self.probe_target(tid)
+        for tid, probed in self._poll_targets(self.enabled_target_ids(), self.probe_target).items():
             rd = probed.get("readiness") or {"ready": False, "advertised": False, "issues": ["unknown"]}
             summary[tid] = {
                 "profile": probed.get("profile"),
@@ -1692,7 +1772,7 @@ class NSparkLabManager:
             "factory_home": str(self.factory_home),
             "measurement_index_db": str(self.index_db_path),
             "allow_spillover": self.registry.allow_spillover,
-            "targets": [self.probe_target(tid) for tid in self.targets_cfg],
+            "targets": list(self._poll_targets(self.targets_cfg, self.probe_target).values()),
         }
 
     def optional_diagnostics_catalog(self) -> dict[str, dict]:
@@ -1939,8 +2019,16 @@ class NSparkLabManager:
         }
         if payload.get("pack_files"):
             selection_pkg["release"] = {"document": {"pack": {"files": payload["pack_files"]}}}
-        # Probe target readiness outside the state lock so slow targets cannot stall concurrent API reads.
-        target_id = self._select_target_for_package(selection_pkg)
+        # An explicit supported profile can be sealed before a device is idle.
+        queued = (self.dispatcher and isinstance(payload.get("target_profile"), str)
+                  and self.dispatcher.supports({"profile": payload["target_profile"]}))
+        if queued:
+            doc_hint["extensions"]["factory.lab-control"]["min_free_vram_bytes"] = payload.get("min_free_vram_bytes", 0)
+            requirements = _extract_package_requirements(selection_pkg)
+            self.dispatcher.require_match(requirements)
+            target_id = None
+        else:
+            target_id = self._select_target_for_package(selection_pkg)
 
         with self._changed:
             record = self.runs.get(run_id)
@@ -1950,6 +2038,15 @@ class NSparkLabManager:
             else:
                 if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                     raise ValueError("The experiment task or contract id is already in use")
+                if queued:
+                    queue = self.dispatcher.queue
+                    # Include experiments accepted by this API but awaiting the asynchronous publisher.
+                    pending = {row["request_id"] for row in queue.pending()}
+                    awaiting = sum(1 for r in self.runs.values() if r.get("_device_requirements")
+                                   and r["state"] == "queued" and r["request_id"] not in pending
+                                   and (not r["request_id"] or queue.get(r["request_id"]) is None))
+                    if len(pending) + awaiting >= queue.capacity:
+                        raise QueueFull("Lab device queue is full")
                 self.runs[run_id] = dict(run_id=run_id, task_id=task_id, contract_id=contract_id,
                     factory_run_id=factory_run_id(str(self.factory_home), task_id),
                     target_id=target_id, team_id=team_id, purpose=purpose, idem_key=idem_key,
@@ -1960,6 +2057,8 @@ class NSparkLabManager:
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
                     _notification_authorized=True)
+                if queued:
+                    self.runs[run_id]["_device_requirements"] = requirements
                 self._save_state()
                 self._changed.notify_all()
             if wait:
@@ -2046,20 +2145,55 @@ class NSparkLabManager:
         pkg_run_id = composed.get("run_id") or package_run_id(composed_pkg)
 
         request_id = _derive_request_id(task_id, package_id, record["idem_key"], pkg_run_id)
-        self._bind_request_custody(request_id, target_id, composed_pkg, published=False)
+        if routing := record.get("_device_requirements"):
+            requirements = _extract_package_requirements(composed_pkg)
+            if requirements["profile"] != routing["profile"]:
+                raise ValueError("Experiment package differs from the selected profile")
+            for key in ("target_affinity", "team_id", "min_free_vram_bytes"):
+                requirements[key] = routing[key]
+            self.dispatcher.stage(request_id, composed_pkg, requirements, kind="experiment")
+        else:
+            self._bind_request_custody(request_id, target_id, composed_pkg, published=False)
         with self._changed:
-            self.req_to_target[request_id] = target_id
+            if not routing:
+                self.req_to_target[request_id] = target_id
             self._update_run(record["run_id"], package_id=package_id, release_digest=release_digest,
                              contract_sha256=contract_sha, request_id=request_id)
 
     def _publish_experiment(self, record):
         run_id, task_id, target_id = (record[k] for k in ("run_id", "task_id", "target_id"))
+        queued = bool(record.get("_device_requirements"))
+        if queued:
+            if not self.dispatcher:
+                raise OSError("Device queue is disabled for a staged experiment")
+            rid = record.get("request_id")
+            job = self.dispatcher.queue.get(rid) if rid else None
+            if job:
+                # Reconcile without republishing to a worker, including after a lost acknowledgement.
+                state = job["state"]
+                if state == "cancelled" and not job["target_id"]:
+                    self._update_run(run_id, state="cancelled", target_id=None, summary=job["reason"], error=None)
+                elif state in {"active", "completed", "failed", "cancelled"}:
+                    self._update_run(run_id, state="requested", target_id=job["target_id"], error=None)
+                else:
+                    error = job["reason"] if state == "blocked" else None
+                    if record.get("error") != error or record["state"] != "queued" or target_id is not None:
+                        self._update_run(run_id, state="queued", target_id=None, error=error)
+                return
+        mailbox = self.dispatcher.inbox if queued else self._mailbox(target_id, "factory")
         with Store(self.factory_home) as store:
-            mgr = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox")
+            mgr = LabManager(store, mailbox, route="mailbox")
             if not record.get("package_id"):
                 self._prepare(record, store, mgr)
                 record = self.run(run_id)
             sent = mgr.send(task_id, record["package_id"], record["idem_key"])
+            if queued:
+                rid = sent["request_id"]
+                if rid != record["request_id"]:
+                    raise MailboxError("Experiment receipt differs from its staged request")
+                message = mailbox.latest(rid, "request")
+                self.dispatcher.submit(rid, message["body"], message["files"])
+                return
             pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + record["package_id"]).decode("utf-8"))
         published_request_id = (sent or {}).get("request_id") or record.get("request_id")
         prior_req_id = record.get("request_id")
@@ -2086,6 +2220,26 @@ class NSparkLabManager:
     def _collect_experiment(self, record):
         run_id, task_id, target_id, request_id = (
             record[k] for k in ("run_id", "task_id", "target_id", "request_id"))
+        if record.get("_device_requirements"):
+            if not self.dispatcher:
+                raise OSError("Device queue is disabled for a staged experiment")
+            with self._lock:
+                current = self.runs[run_id]
+                if current["state"] in TERMINAL or current["target_id"] != target_id:
+                    return
+            job = self.dispatcher.queue.get(request_id)
+            if not job:
+                raise OSError("Assigned experiment has no device queue entry")
+            if (job["state"] not in {"active", "completed", "failed", "cancelled"}
+                    or not target_id or job["target_id"] != target_id):
+                self._publish_experiment(record)
+                return
+            # Before acceptance, a fence can cancel this copy and move the request.
+            # Never record that cancellation as the experiment's result.
+            if job["state"] == "active":
+                thread = self._mailbox(target_id, "factory").thread(request_id)
+                if not any(m["type"] == "accepted" for m in thread["messages"]):
+                    return
         discord_receipt = self._register_discord_experiment(record)
         with Store(self.factory_home) as store:
             mgr = LabManager(store, self._mailbox(target_id, "factory"), route="mailbox")
@@ -2144,7 +2298,7 @@ class NSparkLabManager:
                         self._publish_experiment(record)
                     else:
                         self._collect_experiment(record)
-                except (RemoteError, OSError, sqlite3.Error) as exc:
+                except (QueueFull, RemoteError, OSError, sqlite3.Error) as exc:
                     if record.get("error") != str(exc):
                         self._update_run(run_id, error=str(exc))
                 except (ValueError, FactoryError, MailboxError) as exc:
@@ -2164,6 +2318,12 @@ class NSparkLabManager:
         for row in records:
             rid, task_id, target_id = row["request_id"], row.get("task_id"), row["target_id"]
             try:
+                if self.dispatcher and self.dispatcher.metadata(rid):
+                    # Do not persist a notification destination until failover is impossible.
+                    job = self.dispatcher.queue.get(rid)
+                    if (job["target_id"] != target_id
+                            or job["state"] not in {"completed", "failed", "cancelled"}):
+                        continue
                 with Store(self.factory_home) as store:
                     store.get_task(task_id)
                     registration = self.discord_outbox.register(
@@ -2277,11 +2437,12 @@ class NSparkLabManager:
 
     def start(self):
         for record in list(self.runs.values()):
-            if record.get("request_id") and record.get("_notification_authorized"):
+            if (record.get("request_id") and record.get("_notification_authorized")
+                    and not record.get("_device_requirements")):
                 self._register_discord_experiment(record)
         for record in self.deliveries.list_deliveries():
             request_id = record.get("agent_request_id")
-            if request_id:
+            if request_id and not (self.dispatcher and self.dispatcher.metadata(request_id)):
                 self.discord_outbox.register(record["task_id"], request_id, authorized=True, target_id=record.get("target_id"),
                                              factory_run_id=record.get("run_id"), run_id=record["request_id"])
         self.discord_outbox.start()
@@ -2289,6 +2450,8 @@ class NSparkLabManager:
             self.reconcile_gateway_state()
         except Exception:
             pass
+        if self.dispatcher:
+            threading.Thread(target=self.dispatcher.run, name="lab-device-dispatch", daemon=True).start()
         for publish in (True, False):
             threading.Thread(target=self._work_experiments, args=(publish,), daemon=True).start()
         threading.Thread(target=self._work_forwarded_reports, daemon=True).start()
@@ -2329,7 +2492,11 @@ class NSparkLabManager:
             finally:
                 conn.close()
         delivery_rec = self.deliveries.get(request_id)
-        if tid is None and delivery_rec is None:
+        if not tid and self.dispatcher and self.dispatcher.metadata(request_id):
+            package = self.dispatcher.inbox.package(request_id)
+            thread = self.dispatcher.inbox.thread(request_id)
+            readiness = {"delivery": self.dispatcher.inbox.delivery_receipt(request_id)}
+        if tid is None and delivery_rec is None and package is None:
             raise ValueError(f"Unknown request_id {request_id!r}")
         report = inspect_custody_transition(
             request_id,
@@ -2347,13 +2514,13 @@ class NSparkLabManager:
 
     def transfer_model_pack_blobs(
         self,
-        target_id: str,
+        target_id: str | None,
         request_id: str,
         members: list[dict],
         local_paths: dict[str, str],
     ) -> dict:
-        """Upload only missing model pack shards to the target mailbox blob store."""
-        mb = self._mailbox(target_id, "factory")
+        """Upload only missing shards to the bound worker or the Manager's staging mailbox."""
+        mb = self._mailbox(target_id, "factory") if target_id is not None else self.dispatcher.inbox
         descriptors = [
             {"sha256": m["sha256"], "size": int(m["size"]), "name": m.get("name") or m["sha256"][:16]}
             for m in members if m.get("sha256")
@@ -2539,9 +2706,22 @@ class NSparkLabManager:
             "delivery": self.deliveries.get(request_id),
         }
 
+    def _v2_staging(self, request_id: str, payload: dict | None = None) -> dict | None:
+        """A staged delivery keeps its original intake mailbox even after dispatch."""
+        if getattr(self, "dispatcher", None) is None:
+            return None
+        metadata = self.dispatcher.metadata(request_id)
+        if metadata and metadata["kind"] != "v2":
+            raise DeliveryConflictError("This request ID already belongs to another delivery")
+        if metadata and payload:
+            for key in ("team_id", "target_id", "target_affinity"):
+                pin = "target_affinity" if key == "target_id" else key
+                if payload.get(key) and payload[key] != metadata["requirements"].get(pin):
+                    raise DeliveryConflictError(f"Cannot change {key} after staging a compiled delivery")
+        return metadata
+
     def submit_v2_package(self, payload: dict) -> dict:
-        """Accept a sealed factory.lab-package/2 package, immediately bind its target and
-        authorize declared blobs on the mailbox so Factory can upload via /blobs right away.
+        """Accept a sealed factory.lab-package/2 and authorize its declared blobs for upload.
 
         When auto_prepare=True is passed, also runs real OCI image assembly and model readiness.
         """
@@ -2554,19 +2734,43 @@ class NSparkLabManager:
         key = str(delivery_key or pkg_id)
         req_id = str(explicit_req_id or request_id_for(task_id, pkg_id, key))
 
-        # Select target before creating a new custody record so invalid profile/unready targets
-        # fail cleanly without leaving an orphan delivery ledger entry.
+        from jiuwenswarm.factory.lab_manager import PAIRED_VERIFICATION_EXTENSION
+
         existing_rec = self.deliveries.get(req_id)
+        extensions = parsed["contract"]["document"].get("extensions") or {}
+        if not isinstance(extensions, dict):
+            raise ValueError("Compiled delivery contract extensions must be an object")
+        control = extensions.get("factory.lab-control") or {}
+        paired = extensions.get(PAIRED_VERIFICATION_EXTENSION) or {}
+        comparison = parsed["extensions"].get(WAVE_COMPARISON_EXTENSION) or {}
+        if not all(isinstance(entry, dict) for entry in (control, paired, comparison)):
+            raise ValueError("Compiled delivery routing and screening extensions must be objects")
         reqs = _extract_package_requirements(package)
+        pins = (reqs["target_affinity"], control.get("target_affinity"),
+                payload.get("target_id"), payload.get("target_affinity"))
+        if any(pin and not isinstance(pin, str) for pin in pins) or len({pin for pin in pins if pin}) > 1:
+            raise TargetConfigError("Conflicting compiled delivery target pins", code="target_affinity_mismatch")
+        if payload.get("team_id") and reqs["team_id"] and payload["team_id"] != reqs["team_id"]:
+            raise TargetConfigError("Compiled delivery team differs from the package", code="target_team_mismatch")
         reqs["team_id"] = reqs["team_id"] or payload.get("team_id")
-        if existing_rec is not None and existing_rec.get("target_id"):
+        reqs["target_affinity"] = next((pin for pin in pins if pin), None)
+        # A screening campaign checks the same worker across all stages before
+        # dispatch. Its initial handoff has no wave-comparison extension yet.
+        campaign = "handoff_manifest" in paired or "screening_stage" in comparison
+        staged = self._v2_staging(req_id, payload)
+        if staged:
+            target_id = None
+        elif existing_rec is not None and existing_rec.get("target_id"):
             target_id = existing_rec["target_id"]
+        elif self.dispatcher is not None and not campaign and self.dispatcher.supports(reqs):
+            self.dispatcher.require_match(reqs)
+            target_id = None
         elif target_id := payload.get("target_id"):
             self._require_eligible_target(target_id, reqs)
         else:
             target_id = self._select_target(
                 profile=parsed["lab_profile"],
-                affinity=reqs["target_affinity"] or payload.get("target_affinity"),
+                affinity=reqs["target_affinity"],
                 team_id=reqs["team_id"],
                 reqs=reqs,
                 check_readiness=True,
@@ -2579,6 +2783,11 @@ class NSparkLabManager:
         )
         request_id = accepted["request_id"]
         bound_target = accepted["delivery"].get("target_id") or target_id
+        if not bound_target or staged:
+            self.dispatcher.stage(request_id, package, staged["requirements"] if staged else reqs, kind="v2")
+            if payload.get("auto_prepare"):
+                return self.assemble_v2_delivery(request_id, payload)
+            return {**accepted, "target_id": bound_target}
 
         # Open the v2 package on the bound target mailbox NOW so POST/PUT /v1/requests/<id>/blobs
         # resolves immediately (200) and authorizes archive, builder_receipt, pack_manifest, and shards.
@@ -2645,12 +2854,17 @@ class NSparkLabManager:
         rec = self.deliveries.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
-        target_id = rec.get("target_id") or payload.get("target_id") or self.resolve_request_target(request_id, "factory")
-        if not target_id:
-            raise ValueError(f"No bound target found for v2 delivery request {request_id!r}")
-
-        mb = self._mailbox(target_id, "factory")
-        mgr_blobs = BlobStore(self.factory_home / "lab-blobs")
+        staged = self._v2_staging(request_id, payload)
+        if staged:
+            target_id = None
+            mb = self.dispatcher.inbox
+            mgr_blobs = mb.blobs
+        else:
+            target_id = rec.get("target_id") or payload.get("target_id") or self.resolve_request_target(request_id, "factory")
+            if not target_id:
+                raise ValueError(f"No bound target found for v2 delivery request {request_id!r}")
+            mb = self._mailbox(target_id, "factory")
+            mgr_blobs = BlobStore(self.factory_home / "lab-blobs")
 
         ce = rec["compiled_engine"]
         archive_path = self._ensure_v2_blob_local(
@@ -2686,9 +2900,12 @@ class NSparkLabManager:
             oci_layout_dir: Path,
         ) -> dict:
             agent_req_id = request_id_for(request_id, release_digest, "agent-exec")
-            mb.open_request(agent_req_id, exec_package)
-            self._bind_request_custody(agent_req_id, target_id, exec_package, published=False)
-            self.deliveries.set_target_binding(request_id, target_id, agent_request_id=agent_req_id)
+            if staged:
+                self.dispatcher.stage(agent_req_id, exec_package, staged["requirements"], kind="execution")
+            else:
+                mb.open_request(agent_req_id, exec_package)
+                self._bind_request_custody(agent_req_id, target_id, exec_package, published=False)
+                self.deliveries.set_target_binding(request_id, target_id, agent_request_id=agent_req_id)
 
             # Upload ONLY missing OCI blobs (manifest, config, layers) to the target mailbox.
             all_rel_blobs = release_mod.blobs(release_doc)
@@ -2703,7 +2920,7 @@ class NSparkLabManager:
                         mb.blob_upload(agent_req_id, row, src)
 
             # Verify engine OCI image via M2 release.admit() (executable_in_layers + manifest/config/platform).
-            verify_store = BlobStore(self.factory_home / "lab-blobs")
+            verify_store = mgr_blobs
             for sha, src in oci_sources.items():
                 if not verify_store.has(sha):
                     verify_store.put_file(src, sha)
@@ -2768,7 +2985,7 @@ class NSparkLabManager:
             "request_id": request_id,
             "agent_request_id": agent_req_id,
             "engine_id": rec["engine_id"],
-            "target_id": target_id,
+            "target_id": rec_now.get("target_id"),
             "custody_receipt": rec["custody_receipt"],
             "assembly_receipt": assembled["assembly_receipt"],
             "release_digest": assembled["assembly_receipt"].get("release_digest"),
@@ -2809,7 +3026,12 @@ class NSparkLabManager:
             )
 
         paths = {**(model_pack.get("_local_paths") or {}), **(local_shard_paths or {}), manifest_sha: str(manifest_path)}
-        disk_free = (self.probe_target(target_id).get("capabilities") or {}).get("disk_free_bytes")
+        if target_id is None:
+            from shutil import disk_usage
+
+            disk_free = disk_usage(mb.root).free
+        else:
+            disk_free = (self.probe_target(target_id).get("capabilities") or {}).get("disk_free_bytes")
 
         def transfer_missing(_rid, members, local_paths):
             manifest = next(row for row in model_blobs if row["role"] == "pack-manifest")
@@ -2829,8 +3051,16 @@ class NSparkLabManager:
             transfer_fn=transfer_missing,
         )
 
+    @staticmethod
+    def _v2_dispatch_status(delivery: dict, job: dict) -> dict:
+        # A fenced attempt can leave a historical binding on the delivery.
+        # Only the current job identifies a confirmed publication.
+        target = job["target_id"] if job["state"] in {"active", "completed", "failed", "cancelled"} else None
+        return dict(request_id=delivery["request_id"], agent_request_id=job["request_id"], target_id=target,
+                    state=job["state"], published=target is not None, delivery=delivery)
+
     def dispatch_v2_delivery(self, request_id: str, *, screening_id: str | None = None) -> dict:
-        """Publish the assembled v2 execution package to the bound Lab Agent mailbox."""
+        """Queue the verified execution package, or publish directly for a fixed worker."""
         rec = self.deliveries.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
@@ -2841,15 +3071,17 @@ class NSparkLabManager:
         asm = rec.get("assembly_receipt")
         agent_req_id = rec.get("agent_request_id") or (asm or {}).get("agent_request_id")
         target_id = rec.get("target_id")
-        if not asm or not agent_req_id or not target_id:
+        staged = self._v2_staging(request_id)
+        if not asm or not agent_req_id or not (target_id or staged):
             raise StageError(
                 "runtime_evaluation",
                 "assembly_required_before_dispatch",
                 f"Request {request_id} must complete OCI assembly before dispatching to Lab Agent",
             )
-        mb = self._v2_delivery_mailbox(target_id)
-        thread = mb.thread(agent_req_id)
-        published = request_published(thread)
+        if staged and (job := self.dispatcher.queue.get(agent_req_id)):
+            return self._v2_dispatch_status(rec, job)
+        mb = self.dispatcher.inbox if staged else self._v2_delivery_mailbox(target_id)
+        published = not staged and request_published(mb.thread(agent_req_id))
         if not published:
             if rec["stages"]["image_assembly"]["status"] != "completed":
                 raise StageError("runtime_evaluation", "assembly_required_before_dispatch",
@@ -2865,14 +3097,6 @@ class NSparkLabManager:
             if missing := mb.blobs_missing(agent_req_id, release_blobs):
                 raise StageError("model_readiness", "target_release_blobs_missing", "Target is missing release blobs",
                                  details={"missing": missing})
-            # Enrolment or live readiness can change while the package is assembled.
-            # Recheck the original worker, preserving custody and published retries.
-            reqs = _extract_package_requirements({
-                "schema": rec["package_schema"], "contract": rec["contract"],
-                "lab_task": {"lab_profile": rec["target_profile"], "model": rec["model"],
-                             "extensions": rec["extensions"]},
-            })
-            self._require_eligible_target(target_id, reqs)
             message = {
                 "package_id": exec_pkg["package_id"],
                 "v2_request_id": request_id,
@@ -2881,6 +3105,17 @@ class NSparkLabManager:
                 "release_digest": asm["release_digest"],
                 "lab_profile": rec["target_profile"],
             }
+            if staged:
+                job = self.dispatcher.submit(agent_req_id, message, delivery_id=request_id)
+                return self._v2_dispatch_status(self.deliveries.get(request_id), job)
+            # Direct deliveries recheck the original worker. Queued ones are
+            # checked by the dispatcher against the immutable intake requirements.
+            reqs = _extract_package_requirements({
+                "schema": rec["package_schema"], "contract": rec["contract"],
+                "lab_task": {"lab_profile": rec["target_profile"], "model": rec["model"],
+                             "extensions": rec["extensions"]},
+            })
+            self._require_eligible_target(target_id, reqs)
             try:
                 mb.post(agent_req_id, "factory", "request", message)
             except MailboxError:
@@ -2946,6 +3181,13 @@ class NSparkLabManager:
         asm = rec.get("assembly_receipt") or {}
         agent_req_id = rec.get("agent_request_id") or asm.get("agent_request_id")
         target_id = rec.get("target_id")
+        if agent_req_id and self._v2_staging(request_id):
+            job = self.dispatcher.queue.get(agent_req_id)
+            if job:
+                status = self._v2_dispatch_status(rec, job)
+                if not status["published"]:
+                    return dict(status, reported=False)
+                target_id = status["target_id"]
         if not agent_req_id or not target_id:
             raise ValueError(f"Delivery {request_id!r} has not been assembled/dispatched to a Lab Agent")
 
@@ -3388,9 +3630,19 @@ LabLoopManager = NSparkLabManager
 
 
 def make_handler(manager: NSparkLabManager):
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(MailboxHandler):
         protocol_version = "HTTP/1.1"
         timeout = HTTP_TIMEOUT
+
+        @property
+        def mailbox_io(self):
+            return manager.dispatcher.io
+
+        def _role(self):
+            return manager.auth_role(self.headers.get("Authorization", ""))
+
+        def log_message(self, fmt, *args):
+            pass
 
         def _send_json(self, status: int, data: dict):
             raw = (json.dumps(data, indent=2) + "\n").encode("utf-8")
@@ -3411,6 +3663,9 @@ def make_handler(manager: NSparkLabManager):
                           preloaded_body: bytes | None = None, receipt_request_id: str | None = None):
             conn, base = manager._upstream_connection(target_id)
             try:
+                if (getattr(manager, "dispatcher", None) and method == "GET"
+                        and path_and_query.split("?", 1)[0].endswith(("/diagnoses", "/readiness"))):
+                    conn.timeout = min(HTTP_TIMEOUT, 2)
                 tok = manager._target_token(target_id, role)
                 fwd_headers = {"Authorization": f"Bearer {tok}"}
                 for h in ("Content-Type", "Range"):
@@ -3467,6 +3722,47 @@ def make_handler(manager: NSparkLabManager):
             finally:
                 conn.close()
 
+        def _staged_request(self, method, path, rid, what, meta):
+            dispatcher = manager.dispatcher
+            if method == "PUT" and what == "package":
+                package = self._json_body()
+                if dispatcher.inbox.package(rid) != package:
+                    raise MailboxError("Request already staged with a different package")
+                return self._send(200, dict(created=False))
+            tid = manager.resolve_request_target(rid, "factory")
+            if tid and method == "GET" and what == "messages":
+                # LabManager.send verifies the original sealed handoff on replay.
+                # The worker-only UUID is transport metadata, outside that handoff.
+                mailbox = manager._mailbox(tid, "factory")
+                mailbox.timeout_s, mailbox.retries = 2, 1
+                messages, invalid = mailbox.messages(rid)
+                if manager.resolve_request_target(rid, "factory") != tid:
+                    # Never return the internal failover cancellation as the job result.
+                    return self._handle(method)
+                for message in messages:
+                    if message["sender"] == "factory" and message["type"] == "request":
+                        message["body"].pop("dispatch_gpu_uuid", None)
+                        message["body"].pop("dispatch_min_free_vram_bytes", None)
+                return self._send(200, dict(messages=messages, invalid=invalid))
+            if method == "POST" and what == "messages":
+                payload = self._json_body()
+                if not isinstance(payload, dict) or payload.get("sender", "factory") != "factory":
+                    return self._error(403, "This token posts as factory")
+                kind = payload.get("type")
+                if kind == "request":
+                    if meta["kind"] != "mailbox":
+                        return self._error(409, "Use the delivery's original dispatch route")
+                    dispatcher.submit(rid, payload.get("body"), payload.get("files") or [])
+                    return self._send(201, dispatcher.inbox.latest(rid, "request"))
+                if not tid:
+                    if kind == "cancel" and not payload.get("files"):
+                        return self._send(201, dispatcher.cancel(rid, payload.get("body")))
+                    return self._error(409, "Wait for the worker to confirm publication")
+                return self._proxy_stream(tid, "factory", method, path, preloaded_body=canonical(payload).encode())
+            if not tid or what == "package" or (what == "blobs" and meta["kind"] == "v2"):
+                return self._handle(method)
+            return self._proxy_stream(tid, "factory", method, path)
+
         def _handle_m2_request(self, method: str, m: re.Match, path_and_query: str):
             role = manager.auth_role(self.headers.get("Authorization", ""))
             if not role:
@@ -3474,6 +3770,11 @@ def make_handler(manager: NSparkLabManager):
                 return
             request_id = m.group("id")
             what = m.group("what")
+            dispatcher = getattr(manager, "dispatcher", None)
+            if dispatcher and role == "factory" and (meta := dispatcher.metadata(request_id)):
+                if m.group("sha") and what not in ("files", "blobs"):
+                    return self._error(400, "Invalid request path")
+                return self._staged_request(method, path_and_query, request_id, what, meta)
             if role == "rsi":
                 if method == "POST" and what == "messages":
                     length = int(self.headers.get("Content-Length") or 0)
@@ -3543,6 +3844,11 @@ def make_handler(manager: NSparkLabManager):
                             )
                         tid = recovered_tid
                     else:
+                        if dispatcher:
+                            reqs = _extract_package_requirements(pkg)
+                            if dispatcher.supports(reqs):
+                                created = dispatcher.stage(request_id, pkg, reqs)
+                                return self._send(201 if created else 200, dict(created=created))
                         tid = manager._select_target_for_package(pkg, check_readiness=True)
                 manager._bind_request_custody(request_id, tid, pkg, published=False)
                 # The package PUT has passed Factory authentication. Persist authority
@@ -3598,6 +3904,26 @@ def make_handler(manager: NSparkLabManager):
                         return
                     self._send_json(200, manager.list_all_requests(role))
                     return
+
+                admission = re.fullmatch(r"/v1/queue/(labreq-[a-f0-9]{16,64})", path)
+                if admission and method == "GET" and manager.dispatcher:
+                    if self._role() != "factory":
+                        return self._error(403, "A Factory bearer token is required")
+                    # Read the committed row, never the staging directory or a worker's
+                    # view. A receipt still identifies the same job after reassignment.
+                    job = manager.dispatcher.queue.get(admission[1])
+                    if not job:
+                        return self._error(404, "No device queue admission")
+                    return self._send(200, dict(request_id=job["request_id"], sequence=job["sequence"],
+                                                package_sha256=job["payload"]["package_sha256"]))
+
+                resume = re.fullmatch(r"/v1/queue/(labreq-[a-f0-9]{16,64})/resume", path)
+                if resume and method == "POST" and manager.dispatcher:
+                    self._drain()
+                    if self._role() != "factory":
+                        return self._error(403, "A Factory bearer token is required")
+                    job = manager.dispatcher.queue.resume(resume[1])
+                    return self._send(200, dict(request_id=resume[1], state=job["state"]))
 
                 if path == "/v1/queue" and method == "GET":
                     role = manager.auth_role(self.headers.get("Authorization", ""))
@@ -3775,6 +4101,12 @@ def make_handler(manager: NSparkLabManager):
                 self._send_json(422, {"error": str(exc), "stage": exc.stage, "code": exc.code, "details": exc.details})
             except TargetConfigError as exc:
                 self._send_json(exc.http_status, exc.to_dict())
+            except QueueFull as exc:
+                self._send(429, {"error": str(exc), "code": "queue_full"}, {"Retry-After": "5"})
+            except RemoteError as exc:
+                self._send_json(exc.status or 503, {"error": str(exc)})
+            except MailboxError as exc:
+                self._send_json(409, {"error": str(exc)})
             except (ValueError, KeyError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:

@@ -4,8 +4,9 @@ Workers share a SQLite database and its adjacent lock directory on one host.
 Call dispatch_next repeatedly to submit work and collect remote receipts.
 """
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, share_gpu_locks
 from .lab_http import RemoteError, RemoteMailbox
-from .lab_mailbox import manager_url, now
+from .lab_mailbox import MailboxError, canonical, manager_url, now
 from .redact import sanitize
 from .telemetry import home_path
 
@@ -72,6 +73,7 @@ class LabResult:
     state: ResultState
     receipt: dict | None = None
     error: str | None = None
+    delegated: bool = False
 
 
 class LabBackend(Protocol):
@@ -144,6 +146,26 @@ class SparkRemoteLabBackend:
         with Store(self.factory_home) as store:
             yield LabManager(store, mailbox, route='mailbox')
 
+    @staticmethod
+    def _admission(mailbox, status, package_sha256):
+        """Transfer scheduling only after the Manager owns this exact package."""
+        probe = getattr(mailbox, 'device_queue_sequence', None)
+        if probe is None:
+            return LabResult('running', status)
+        receipt = dict(status)
+        try:
+            sequence = probe(receipt['request_id'], package_sha256)
+        except (ValueError, OSError):
+            # The send succeeded. Retry only the read, keeping the local slot
+            # reserved in case this is a direct mailbox.
+            receipt['pending_admission_sha256'] = package_sha256
+            return LabResult('running', receipt)
+        receipt.pop('pending_admission_sha256', None)
+        if sequence is None:
+            return LabResult('running', receipt)
+        receipt['manager_sequence'] = sequence
+        return LabResult('running', receipt, delegated=True)
+
     def submit(self, job: LabJob) -> LabResult:
         from .lab_manager import PACKAGE, contract_view
 
@@ -158,13 +180,15 @@ class SparkRemoteLabBackend:
                 raise ValueError('The sealed package profile differs from the queued target profile')
             try:
                 status = manager.send(task_id, package_id, job.job_id, actor_node=job.payload.get('actor_node'))
-            except RemoteError as exc:
-                if not exc.retryable:
+            except MailboxError as exc:
+                # Reconciliation wraps a failed read of an existing send receipt.
+                transport = exc if isinstance(exc, RemoteError) else exc.__cause__
+                if not isinstance(transport, RemoteError) or not transport.retryable:
                     raise
                 # Publication may already have committed. Keep the lease and replay the same send.
                 return LabResult('running', {'state': 'submission_unconfirmed'})
             receipt = sanitize(status, extra_secrets=(getattr(manager.mailbox, 'token', None),))
-        return LabResult('running', receipt)
+            return self._admission(manager.mailbox, receipt, hashlib.sha256(canonical(package).encode()).hexdigest())
 
     def poll(self, job: LabJob) -> LabResult | None:
         if job.receipt.get('state') == 'submission_unconfirmed':
@@ -172,6 +196,12 @@ class SparkRemoteLabBackend:
             return result if result.receipt != job.receipt else None
         request_id = job.receipt['request_id']
         with self._manager() as manager:
+            # The Manager can confirm admission even when the assigned
+            # worker is offline. A missing proof must not hide a final report.
+            if digest := job.receipt.get('pending_admission_sha256'):
+                admission = self._admission(manager.mailbox, job.receipt, digest)
+                if admission.receipt != job.receipt:
+                    return admission
             try:
                 report = manager.report(job.payload['task_id'], request_id)
             except RemoteError as exc:
@@ -342,8 +372,13 @@ class HeterogeneousLabDispatcher:
                 db.execute("""UPDATE jobs SET state=?, receipt=?, error=?, updated_at=?, finished_at=?
                               WHERE job_id=?""", (result.state, _json(result.receipt) if result.receipt is not None else None,
                                                   result.error, stamp, stamp if terminal else None, job.job_id))
-            if terminal:
+            if terminal or result.delegated:
                 db.execute('DELETE FROM gpu_leases WHERE job_id=?', (job.job_id,))
+            if not terminal and result.delegated:
+                # Commit the receipt and release the admission slot atomically.
+                # Keep the job running so restart recovery can still collect it.
+                db.execute("UPDATE jobs SET assigned_gpus='[]', leased_at=NULL WHERE job_id=?", (job.job_id,))
+            if terminal:
                 (self._locks / job.job_id).unlink(missing_ok=True)
             return self._get(db, job.job_id)
 
@@ -368,7 +403,7 @@ class HeterogeneousLabDispatcher:
                     or (result.receipt is not None and not isinstance(result.receipt, dict))
                     or (result.state == 'running' and result.receipt is None)):
                 raise ValueError('Backend returned an invalid dispatch result')
-            result = LabResult(result.state, result.receipt, sanitize(result.error, encoding_errors='replace'))
+            result = replace(result, error=sanitize(result.error, encoding_errors='replace'))
             _json(result.receipt)
         except _LocalContention as exc:
             busy, result = exc.gpu, None
@@ -407,7 +442,8 @@ class HeterogeneousLabDispatcher:
         """Collect active work and submit one eligible job in priority/FIFO order.
 
         Return the submitted job, or an active job update if no queued job can
-        run. Remote jobs keep their SQLite leases until a terminal outcome.
+        run. Direct Spark jobs hold the slot until completion. With a device
+        queue the Manager owns GPU scheduling after durable admission.
         """
         updated = self._refresh()
         unavailable = {}
@@ -427,6 +463,8 @@ class HeterogeneousLabDispatcher:
         with self._db() as db:
             db.execute('BEGIN')
             queued = dict(db.execute("SELECT target_profile, count(*) FROM jobs WHERE state='queued' GROUP BY target_profile"))
+            delegated = dict(db.execute("SELECT assigned_target, count(*) FROM jobs "
+                                        "WHERE state='running' AND assigned_gpus='[]' GROUP BY assigned_target"))
             active = {}
             for row in db.execute('SELECT target_id, gpu_id, job_id FROM gpu_leases ORDER BY target_id, gpu_id'):
                 active.setdefault(row['target_id'], {})[row['gpu_id']] = row['job_id']
@@ -435,6 +473,7 @@ class HeterogeneousLabDispatcher:
             total, used = len(target.gpu_ids), len(active.get(target_id, {}))
             targets[target_id] = dict(backend_kind=target.backend_kind, gpu_ids=list(target.gpu_ids),
                                       vram_mib_per_gpu=target.vram_mib_per_gpu, capabilities=sorted(target.capabilities),
+                                      manager_jobs=delegated.get(target_id, 0),
                                       queued_jobs=queued.get(target_id, 0), total_gpus=total,
                                       leased_gpus=used, unleased_gpus=total - used, utilization=used / total)
         return dict(queue_depth=sum(queued.values()), active_leases=active, targets=targets)

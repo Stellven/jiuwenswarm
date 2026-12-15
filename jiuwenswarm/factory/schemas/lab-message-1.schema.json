@@ -180,6 +180,16 @@
                 "null"
               ],
               "description": "Requested lab profile, or null when unspecified."
+            },
+            "dispatch_gpu_uuid": {
+              "type": "string",
+              "pattern": "^GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+              "description": "Physical GPU assigned by the Manager on the worker copy of this request."
+            },
+            "dispatch_min_free_vram_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Required free device memory to recheck on the assigned worker."
             }
           }
         }

@@ -11,6 +11,7 @@ Adapters strictly preserve process isolation and security boundaries:
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -1915,9 +1916,65 @@ class LabBridgeAdapter:
                 })
         return normalized
 
+    @staticmethod
+    def _device_queue(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+        """Project the Manager's scheduler view separately from per-mailbox receipt history."""
+        devices, pending = body.get('devices'), body.get('pending')
+        if not isinstance(devices, list) or not isinstance(pending, list):
+            return {}, {}  # Older Managers expose delivery receipts only.
+
+        rows = []
+        seen = set()
+        for device in devices:
+            if not isinstance(device, dict):
+                return {}, {}
+            target = device.get('target_id')
+            depth = device.get('queue_depth')
+            free = device.get('free_vram_bytes')
+            unified = device.get('available_unified_bytes')
+            state = device.get('state')
+            if (not isinstance(target, str) or not target or target in seen
+                    or state not in ('idle', 'busy', 'offline', 'stale', 'unavailable', 'disabled')
+                    or type(depth) is not int or depth < 0
+                    or any(n is not None and (type(n) is not int or n < 0) for n in (free, unified))):
+                return {}, {}
+            seen.add(target)
+            row = {key: device.get(key) for key in ('profile', 'gpu_uuid', 'lease_owner')}
+            if any(value is not None and not isinstance(value, str) for value in row.values()):
+                return {}, {}
+            rows.append(dict(row, target_id=target, state=state, queue_depth=depth, free_vram_bytes=free,
+                             available_unified_bytes=unified,
+                             observed_at=iso_utc(parse_timestamp(device.get('observed_at')))))
+
+        # Reserved, publishing and active jobs already belong to a worker. Never
+        # multiply an unassigned job by its number of eligible devices.
+        shared = set()
+        assignments = {}
+        for job in pending:
+            if not isinstance(job, dict) or not isinstance(job.get('request_id'), str):
+                return {}, {}
+            if (job.get('target_id') is None and job.get('state') in ('queued', 'blocked')
+                    and job.get('target_affinity') not in seen):
+                shared.add(job['request_id'])
+            elif job.get('state') == 'active' and job.get('target_id') in seen:
+                assignments[job['request_id']] = job['target_id']
+        return {'devices': rows, 'shared_pending': len(shared)}, assignments
+
     def _fetch_remote_requests(self, url: str) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
         headers = self._remote_headers()
-        h_status, health = _http_json(url, 'GET', '/v1/health', headers=headers, timeout=self.timeout)
+
+        def probe(path):
+            try:
+                return _http_json(url, 'GET', path, headers=headers, timeout=self.timeout)
+            except Exception:  # noqa: BLE001
+                return 502, {}
+
+        # Each index probes workers. Overlap the reads so an unreachable worker
+        # costs one timeout per refresh instead of one timeout per index.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            (h_status, health), (r_status, req_resp), (qs, qbody), (ts_code, tbody) = pool.map(
+                probe, ('/v1/health', '/v1/requests', '/v1/queue', '/v1/targets'),
+            )
         if h_status != 200:
             raise BridgeHttpError(h_status, f'Lab server health check failed ({h_status})')
 
@@ -1926,7 +1983,6 @@ class LabBridgeAdapter:
         requests_ok = False
         requests_err_status: int | None = None
         try:
-            r_status, req_resp = _http_json(url, 'GET', '/v1/requests', headers=headers, timeout=self.timeout)
             if r_status == 200 and isinstance(req_resp, dict):
                 requests_ok = True
                 for entry in req_resp.get('requests') or []:
@@ -1938,34 +1994,6 @@ class LabBridgeAdapter:
                 requests_err_status = r_status
         except Exception:  # noqa: BLE001
             requests_err_status = 502
-
-        items: list[dict[str, Any]] = []
-        for req_id in req_ids:
-            pkg = None
-            msgs: list[dict[str, Any]] = []
-            inv: list[Any] = []
-            diags: list[dict[str, Any]] = []
-            try:
-                ps, pbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/package', headers=headers, timeout=self.timeout)
-                if ps == 200 and isinstance(pbody, dict):
-                    pkg = pbody
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                ms, mbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/messages', headers=headers, timeout=self.timeout)
-                if ms == 200 and isinstance(mbody, dict):
-                    msgs = list(mbody.get('messages') or [])
-                    inv = list(mbody.get('invalid') or [])
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                ds, dbody = _http_json(url, 'GET', f'/v1/requests/{req_id}/diagnoses?after=0', headers=headers, timeout=self.timeout)
-                if ds == 200 and isinstance(dbody, dict):
-                    diags = list(dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses') or [])
-            except Exception:  # noqa: BLE001
-                pass
-            thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
-            items.append(self._summarize_thread(req_id, pkg, thread, diags, source='lab_http'))
 
         # Non-invasive optional probes for existing N-Spark Lab Loop Manager (:19220) endpoints
         health_dict = health if isinstance(health, dict) else {}
@@ -1983,8 +2011,8 @@ class LabBridgeAdapter:
         measured_rows: list[dict[str, Any]] = []
         runs_by_req: dict[str, dict[str, Any]] = {}
 
+        assignments = {}
         try:
-            qs, qbody = _http_json(url, 'GET', '/v1/queue', headers=headers, timeout=self.timeout)
             if qs == 200 and isinstance(qbody, dict):
                 gw_caps['queue'] = True
                 raw_q = qbody.get('deliveries') if isinstance(qbody.get('deliveries'), list) else qbody.get('queue')
@@ -1992,16 +2020,46 @@ class LabBridgeAdapter:
                     'deliveries': list(raw_q) if isinstance(raw_q, list) else [],
                     'unavailable_targets': list(qbody.get('unavailable_targets') or []),
                 }
+                device_queue, assignments = self._device_queue(qbody)
+                queue_info.update(device_queue)
         except Exception:  # noqa: BLE001
             pass
 
-        try:
-            ts_code, tbody = _http_json(url, 'GET', '/v1/targets', headers=headers, timeout=self.timeout)
-            if ts_code == 200 and isinstance(tbody, dict) and isinstance(tbody.get('targets'), list):
-                gw_caps['targets'] = True
-                targets_body = tbody
-        except Exception:  # noqa: BLE001
-            pass
+        if ts_code == 200 and isinstance(tbody, dict) and isinstance(tbody.get('targets'), list):
+            gw_caps['targets'] = True
+            targets_body = tbody
+
+        offline = {row['target_id'] for row in queue_info.get('devices', [])
+                   if row['state'] == 'offline' and row['target_id'] in queue_info['unavailable_targets']}
+        items: list[dict[str, Any]] = []
+        for req_id in req_ids:
+            pkg = None
+            msgs: list[dict[str, Any]] = []
+            inv: list[Any] = []
+            diags: list[dict[str, Any]] = []
+            root = f'/v1/requests/{req_id}'
+            ps, pbody = probe(root + '/package')
+            if ps == 200 and isinstance(pbody, dict):
+                pkg = pbody
+            # Staged packages remain on the Manager. Messages and diagnoses
+            # require the worker, which can be unreachable while retaining a lease.
+            assigned = assignments.get(req_id)
+            if assigned not in offline:
+                ms, mbody = probe(root + '/messages')
+                if ms == 200 and isinstance(mbody, dict):
+                    msgs = mbody.get('messages') if isinstance(mbody.get('messages'), list) else []
+                    inv = mbody.get('invalid') if isinstance(mbody.get('invalid'), list) else []
+                ds, dbody = probe(root + '/diagnoses?after=0')
+                if ds == 200 and isinstance(dbody, dict):
+                    values = dbody.get('requests') or dbody.get('messages') or dbody.get('diagnoses')
+                    diags = values if isinstance(values, list) else []
+            thread = _bound_mailbox_thread(req_id, pkg, msgs, inv)
+            item = self._summarize_thread(req_id, pkg, thread, diags, source='lab_http')
+            # Aliases of a GPU share its lease. Only the assignment identifies
+            # the receiving mailbox, and it does not imply acceptance.
+            if assigned and not item.get('target_id'):
+                item['target_id'] = assigned
+            items.append(item)
 
         try:
             ms_code, mbody = _http_json(
@@ -2036,7 +2094,9 @@ class LabBridgeAdapter:
             pass
 
         # If /v1/requests failed AND no Lab Loop Manager read endpoints succeeded, surface the error.
-        if not requests_ok and not (gw_caps['targets'] or gw_caps['measurements'] or gw_caps['runs']):
+        if not requests_ok and not (
+            'devices' in queue_info or gw_caps['targets'] or gw_caps['measurements'] or gw_caps['runs']
+        ):
             raise BridgeHttpError(
                 requests_err_status or 502,
                 f'Lab server /v1/requests failed ({requests_err_status or 502})',
@@ -2229,7 +2289,8 @@ class LabBridgeAdapter:
                 health, requests_list, gateway_meta = self._fetch_remote_requests(url)
                 status = CapabilityStatus.LIVE.value
                 source = 'lab_loop_gateway' if (
-                    gateway_meta['gateway_capabilities'].get('targets')
+                    'devices' in gateway_meta['queue']
+                    or gateway_meta['gateway_capabilities'].get('targets')
                     or gateway_meta['gateway_capabilities'].get('measurements')
                 ) else 'lab_http'
             except Exception as exc:  # noqa: BLE001
@@ -2307,6 +2368,14 @@ class LabBridgeAdapter:
             if targets_list
             else (1 if status == CapabilityStatus.LIVE.value else 0)
         )
+        queue = gateway_meta['queue']
+        if 'devices' in queue:
+            devices = queue['devices']
+            queue_depth = queue['shared_pending'] + sum(row['queue_depth'] for row in devices)
+            running_count = len({row['lease_owner'] for row in devices if row['lease_owner']})
+            online_devices = len({
+                row['gpu_uuid'] or row['target_id'] for row in devices if row['state'] in ('idle', 'busy')
+            })
 
         return {
             'status': status,
@@ -2315,7 +2384,7 @@ class LabBridgeAdapter:
             'health': health,
             'gateway_capabilities': gateway_meta['gateway_capabilities'],
             'targets': targets_list,
-            'queue': gateway_meta['queue'],
+            'queue': queue,
             'measurement_index': gateway_meta['measurement_index'],
             'summary': {
                 'total_requests': len(requests_list),

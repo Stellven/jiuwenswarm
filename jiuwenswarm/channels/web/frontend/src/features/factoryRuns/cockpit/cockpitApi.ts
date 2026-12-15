@@ -182,6 +182,18 @@ export interface LabTargetSummary {
   issues: string[];
 }
 
+export interface LabDevice {
+  target_id: string;
+  profile: string | null;
+  gpu_uuid: string | null;
+  observed_at: string | null;
+  free_vram_bytes: number | null;
+  available_unified_bytes?: number | null;
+  state: 'idle' | 'busy' | 'stale' | 'offline' | 'unavailable' | 'disabled';
+  lease_owner: string | null;
+  queue_depth: number;
+}
+
 export interface LabMeasurementIndexSummary {
   available: boolean;
   measured_row_count: number;
@@ -599,6 +611,8 @@ export interface CockpitSnapshot {
       queue?: {
         deliveries?: Array<Record<string, unknown>>;
         unavailable_targets?: string[];
+        devices?: LabDevice[];
+        shared_pending?: number;
       };
       measurement_index?: LabMeasurementIndexSummary;
       requests: LabRequestSummary[];
@@ -659,6 +673,18 @@ const fields = (checks: Record<string, Check>): Check => (value) =>
   isRecord(value) && Object.entries(checks).every(([key, check]) => check(value[key]));
 const optionalText = optional(nullable(string));
 const dateText: Check = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+
+const labDevice = fields({
+  target_id: string,
+  profile: nullable(string),
+  gpu_uuid: nullable(string),
+  observed_at: nullable(dateText),
+  free_vram_bytes: nullable(rowIndex),
+  available_unified_bytes: optional(nullable(rowIndex)),
+  state: (value) => ['idle', 'busy', 'stale', 'offline', 'unavailable', 'disabled'].some((state) => state === value),
+  lease_owner: nullable(string),
+  queue_depth: rowIndex,
+} satisfies FieldChecks<LabDevice>);
 
 const provenance = fields({
   kind: (value) => ['live_measured', 'historical_measured', 'modeled', 'unavailable'].some((kind) => kind === value),
@@ -783,7 +809,14 @@ function validateSnapshot(value: unknown): CockpitSnapshot {
     || !fields({
       requests: list(fields({ request_id: string, state: string })),
       targets: optional(list(fields({ target_id: string, profile: optional(nullable(string)), issues: list(string) }))),
-      queue: optional(fields({ deliveries: optional(recordList), unavailable_targets: optional(list(string)) })),
+      queue: optional(
+        fields({
+          deliveries: optional(recordList),
+          unavailable_targets: optional(list(string)),
+          devices: optional(list(labDevice)),
+          shared_pending: optional(rowIndex),
+        }),
+      ),
     })(value.loops.lab)
     || !fields({ intents: recordList, plans: recordList, scheduler_runs: recordList })(value.loops.factory)
     || !fields({ report_handoffs: recordList, diagnoses: recordList })(value.loops.rsi)

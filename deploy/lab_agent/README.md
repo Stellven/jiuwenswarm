@@ -402,8 +402,9 @@ using the Lab Agent CLI.
 
 ### Asynchronous M2 mailbox
 
-Run `lab_loop_manager.py --config <sparks.json>` on Bluezone with the existing
-gateway configuration and role-token files. The gateway publishes
+From the repository root on Bluezone, run
+`python -m deploy.lab_agent.lab_loop_manager --config <sparks.json>` with the
+existing gateway configuration and role-token files. The gateway publishes
 `POST /v1/experiments` submissions to the same Spark mailboxes as Factory.
 This endpoint requires a Factory bearer token (missing/invalid token: 401;
 RSI token: 403), matching v2 package admission.
@@ -415,8 +416,8 @@ mailbox. The gateway identifies unavailable targets and displays their last
 known pending deliveries with `stale: true`. A successful mailbox poll refreshes
 that view. The operator's `lab-agent queue` command signals partial results on
 standard error while keeping the pending list on standard output.
-The gateway routes Factory packages only to targets that support the sealed
-Lab profile.
+The gateway respects each sealed Lab profile. For automatic assignment across
+idle workers, see [Shared GPU dispatch](#shared-gpu-dispatch).
 
 The command worker resumes polling after a transient mailbox outage. It can
 publish already completed output after reconnecting or restarting without
@@ -491,6 +492,126 @@ in the task envelope. Point Scheduler at the gateway in mailbox mode. Run
 with the same mailbox endpoint and Factory role token, independently of Scheduler.
 For one run home, use `--home <run-home>`. The collector writes into the existing
 Factory store so RSI can observe results there.
+
+### Shared GPU dispatch
+
+To let one Manager schedule compatible native mailbox requests and compiled
+v2 deliveries, add this top-level field to its existing `sparks.json` file.
+Leaving it out keeps direct routing. Screening campaigns retain their fixed
+worker for same-device comparisons.
+
+```json
+{
+  "device_queue": {
+    "enabled": true,
+    "capacity": 128,
+    "max_attempts": 3
+  }
+}
+```
+
+**Prepare the workers first.** Register one target and mailbox per GPU using
+the [deployment instructions](#measurement-index-shared-vocabulary-and-n-spark-deployment).
+Upgrade each mailbox, its long-running command Agent and the Factory Python
+modules used by the native adapter together. Use
+`bluezone-sm89` for Bluezone and `spark-gb10` for Spark. On Bluezone set
+`FACTORY_LAB_NATIVE_GPU_DEVICE` to the full physical UUID from `nvidia-smi -L`
+and configure the shared `FACTORY_GPU_LOCK_DIR`. The Spark worker requires
+exactly one visible GPU. When a Spark has a provisioned lock directory it
+also holds its GPU lock throughout command execution. Keep worker clocks
+synchronized and make sure the service account can run `nvidia-smi`.
+
+Use the Factory bearer token to check each worker's `GET /v1/health` for
+a fresh `device` reading. Confirm the expected profile, UUID, UTC observation
+time, available memory, busy flag and lease owner. Readings older than 20 seconds cannot
+authorize assignment. The periodic command worker reports during execution
+and after successful polling. A one-shot worker does not send heartbeats.
+
+**Set eligibility when sealing the package.** A fixed Lab profile stays
+binding. For a portable native workload without a profile pin, the following
+`contract.document.extensions` fragment allows either class and requires
+8 GiB of reported available memory.
+
+```json
+{
+  "factory.lab-control": {
+    "eligible_profiles": ["bluezone-sm89", "spark-gb10"],
+    "min_free_vram_bytes": 8589934592
+  }
+}
+```
+
+If a profile is pinned, include it in any eligibility list. Adding another
+profile cannot make a compiled binary portable. The Manager still checks the
+team policy, target affinity, worker readiness and model requirements.
+
+The memory floor uses `free_vram_bytes` when reported. On a verified NVIDIA
+GB10 where the GPU tool returns N/A, the worker reports Linux
+`MemAvailable` as `available_unified_bytes`. Cockpit labels this separately
+as shared memory. This estimate can change with host load. The worker
+rechecks memory before claiming and again before launching. Unknown memory
+cannot satisfy a positive minimum.
+
+**Submitting via the Factory dispatcher.** Keep the Factory dispatcher database
+separate from the Manager's `dispatch-inbox/dispatch.sqlite`. Factory callers
+can continue using `default_dispatcher` and polling `dispatch_next()`. Factory
+chooses the highest-priority eligible job with FIFO ties. The Manager assigns
+devices in admission order, subject to eligibility.
+
+For a Spark job, the Factory backend checks the Factory-authenticated
+`GET /v1/queue/<request_id>` response against the request ID and sealed package
+digest. A verified sequence frees the local submission slot so later jobs can
+reach other workers before the first report arrives. Factory still polls for
+the report. Its `status()` lists the count under `manager_jobs` for the target.
+Use the Manager or Cockpit to view physical leases. A direct mailbox without
+admission receipts keeps the existing single-slot behavior. After an uncertain
+send, reopen the same Factory database and continue polling with the original
+Manager endpoint. Creating a new job would give it a new request identity.
+
+For Bluezone, the local Factory runner and queued workers must see the same
+provisioned UUID lock files. A queued worker waits if a local job owns the GPU
+at launch. It passes the held lock to the native child, which checks it against
+the provisioned file. Use the native command directly or a launcher that
+preserves inherited file descriptors.
+
+**Monitor dispatch.** On the Manager, use the Factory bearer token for
+`GET /v1/queue`. Inspect `pending` for request IDs, state, attempts and the
+reason for a wait. The Cockpit Lab panel separates shared pending work from
+per-device queue depth and displays the owning request even if a worker goes
+offline. The oldest eligible job gets the next compatible idle device. A
+busy device can leave a job waiting while other devices run compatible jobs.
+Queue capacity counts all nonterminal jobs, including blocked ones. On HTTP
+429 (`queue_full`), respect `Retry-After` and retry with the same request ID
+and unchanged payload once capacity frees up.
+
+For `POST /v1/experiments`, specify `target_profile` as `bluezone-sm89` or
+`spark-gb10` to use the queue. You can include `min_free_vram_bytes` in
+the submission. Keep the same `idem_key` when retrying. Poll the run ID
+until assignment. Experiments without a profile retain direct selection.
+
+Compiled v2 intake and assembly can return `target_id: null`. Dispatch queues
+the linked `agent_request_id` and can return `published: false` until the
+Manager transfers the verified release and publishes to the selected worker.
+Use that Agent ID in queue operations and the original delivery ID for v2
+collection.
+
+**Recover safely.** Waiting for an idle worker consumes no attempts. Each
+reservation and publication retry counts toward the configured budget.
+Reassignment retries wait one second, then double the delay up to 60 seconds.
+If the job becomes `blocked`, correct the cause and send `POST /v1/queue/<request_id>/resume` with the Factory
+token and an empty JSON object. This keeps the job's position and excludes
+receivers that have already closed it before acceptance. If a publication
+stays unconfirmed and reaches `publication_retry_exhausted`, the same
+endpoint authorizes another attempt on the original receiver while retaining
+its lease. Explicit operator holds wait for release on that receiver.
+
+A lost publication or closure response keeps both target and UUID reserved.
+Restore the original mailbox so the Manager can reconcile it. Only a receiver
+that atomically closed an unclaimed request can authorize reassignment after
+publication. Never clear leases or resubmit under a fresh ID to work around
+an outage. Preserve `factory_home/dispatch-inbox/`, including `dispatch.sqlite`,
+staged files and blobs, on local persistent storage. Allow disk space for
+staged releases. Drain the queue before disabling it or replacing a mailbox.
 
 ### Compiled-engine deliveries
 
@@ -681,10 +802,11 @@ the member-list hash from the verification receipt identifies different bytes.
 Keep the inventory in sync when replacing or removing local weights.
 
 The Manager checks the requested profile and team policy before preferring
-an available worker with that pack. For a staged source delivery, a missing
-or unreadable pack returns HTTP 412 with `model_not_staged` or `model_not_ready`.
-Compiled v2 deliveries can upload weights after selecting a worker. The Manager
-checks the release blobs and the original worker again before publication.
+an available worker with that pack. With direct routing, a missing
+or unreadable required pack returns HTTP 412 with `model_not_staged` or `model_not_ready`.
+Direct v2 deliveries can upload weights after selecting a worker. Shared GPU
+dispatch stages the weights on the Manager first. Both paths check the release
+blobs and the chosen worker again before publication.
 
 Named workers under the same Linux account share that account's filesystem
 permissions. Use this setup for trusted engine deliveries. For workloads that

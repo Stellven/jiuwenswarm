@@ -1354,6 +1354,20 @@
   overflow-x: auto;
 }
 
+.ck-device-queue {
+  max-height: 16rem;
+}
+
+.ck-device-queue th {
+  position: sticky;
+  top: 0;
+}
+
+.ck-device-queue td {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .ck-bar-track {
   width: 72px;
   height: 7px;

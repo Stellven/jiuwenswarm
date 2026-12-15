@@ -45,6 +45,17 @@ def gpu_locks(gpus, *, lock_dir=None):
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError('GPU lock must be a regular file')
+                # A queued Bluezone child inherits the worker's open file description.
+                # Check it against the provisioned UUID file and still require flock.
+                inherited = os.environ.pop('FACTORY_LAB_BLUEZONE_LEASE_FD', None)
+                if inherited is not None:
+                    candidate = int(inherited)
+                    if not (2 < candidate < 2**31 and os.get_inheritable(candidate)
+                            and os.path.sameopenfile(fd, candidate)):
+                        raise ValueError('Inherited GPU lease does not match the provisioned UUID lock')
+                    fd = candidate
+                    os.set_inheritable(fd, False)
+                    stack.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 leases.append(fd)
         except BlockingIOError as exc:
