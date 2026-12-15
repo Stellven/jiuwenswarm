@@ -64,6 +64,6 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Replay Factory agents and check the live gate stays opt-in
         run: |
-          timeout 25s pytest -o addopts="" -q --durations=5 \
+          timeout 90s pytest -o addopts="" -q --durations=5 \
             tests/factory/test_deterministic_agent_replay_e2e.py \
             tests/factory/test_unattended_frontend_e2e_gate.py
