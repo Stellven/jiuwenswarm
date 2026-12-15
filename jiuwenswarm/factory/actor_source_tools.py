@@ -1,10 +1,58 @@
 """Use a bound Source Workbench to find edit anchors and compute exact patch digests."""
 import hashlib
 import json
+import re
 from functools import lru_cache, partial
 
 from jiuwenswarm.ccv2.ccv2 import CCError
 from .source_workbench import MAX_FILE_BYTES, replacement_text
+
+
+def _native_result(host, release, capability, inputs):
+    call = host.call(release, capability, inputs)
+    if call['state'] != 'succeeded' or call['completeness'] != 'complete':
+        raise ValueError(f"Bound source {capability} failed: {call['reason']} {call.get('diagnostics', [])}")
+    return call['call'], call['outputs']['result']
+
+
+def _recheck_ranges(host, release, dispatch, expected_head, ranges):
+    if not isinstance(expected_head, str) or not re.fullmatch(r'[a-f0-9]{40}', expected_head):
+        raise ValueError('Use the full expected source commit')
+    if not isinstance(ranges, list) or not 1 <= len(ranges) <= 32:
+        raise ValueError('Supply one to 32 bounded source ranges')
+    requested = 0
+    for row in ranges:
+        if (not isinstance(row, dict) or set(row) != {'path', 'offset', 'end_offset', 'sha256'}
+                or not isinstance(row['path'], str) or not row['path']
+                or not isinstance(row['sha256'], str) or not re.fullmatch(r'[a-f0-9]{64}', row['sha256'])
+                or type(row['offset']) is not int or type(row['end_offset']) is not int
+                or not 0 <= row['offset'] < row['end_offset'] <= MAX_FILE_BYTES
+                or row['end_offset'] - row['offset'] > 8192):
+            raise ValueError('Each bounded range needs the file, its SHA256 and at most 8192 bytes')
+        requested += row['end_offset'] - row['offset']
+    if requested > 64 * 1024:
+        raise ValueError('Combined bounded source ranges exceed 64 KiB')
+
+    def checkout():
+        receipt, result = _native_result(host, release, 'inspect', {'limit': 1})
+        if result['head'] != expected_head or result['status']:
+            raise ValueError('The current binding does not identify the expected clean checkout')
+        return receipt, {key: result[key] for key in ('root', 'head', 'tree')}
+
+    prior, identity = checkout()
+    verified = []
+    for row in ranges:
+        limit = row['end_offset'] - row['offset']
+        receipt, result = _native_result(host, release, 'read',
+                                         dict(path=row['path'], offset=row['offset'], limit=limit))
+        if (result['path'] != row['path'] or result['sha256'] != row['sha256']
+                or result['bytes'] < row['end_offset'] or len(result['text'].encode('utf-8')) != limit):
+            raise ValueError(f"Bound source bytes differ for {row['path']}")
+        verified.append(dict(row, bounded_read_call_ids=[receipt]))
+    final, final_identity = checkout()
+    if final_identity != identity:
+        raise ValueError('The source checkout changed during bounded reads')
+    return dict(dispatch=dispatch, checkout=identity, inspection_call_ids=[prior, final], ranges=verified)
 
 
 def _page(host, release, path, offset, limit):
@@ -63,6 +111,13 @@ def register(server, catalog):
     if 'read' not in caps:
         return
     load = lru_cache(maxsize=4)(partial(_text, catalog.host, release))
+    if 'inspect' in caps:
+        @server.tool()
+        def cc_source_recheck_ranges(expected_head: str, ranges: list[dict]) -> dict:
+            """Register fresh native reads under this dispatch for exact already-identified file ranges.
+            Supply path, offset, end_offset and full-file sha256 for up to 32 ranges under a clean HEAD.
+            Returns native receipt IDs and byte boundaries without another copy of the source."""
+            return _recheck_ranges(catalog.host, release, catalog.dispatch_digest, expected_head, ranges)
 
     def current(path):
         # The bound reader hashes the whole file even for a one-byte read. Keep
