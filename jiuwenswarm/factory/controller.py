@@ -200,6 +200,28 @@ def _call_runner(runner, *args, **extra):
     return runner(*args, **extra)
 ENGINE_CONTRACTS = {'qwen36-bare-greedy-v1', 'qwen36-quick-v1'}
 
+
+def custody_complete(store, task):
+    """Evaluate native delivery-only closure from the current task graph and ledger."""
+    from .lab_manager import custody_receipt, requires_lab_report
+    from .loop import owned_attempts
+    from .scheduler import next_work
+    from .taskgraph import plan_get
+
+    task_id = task['task_id']
+    if not next_work(store, task_id)['delivered']:
+        return False
+    deliveries = [node for node in plan_get(store, task_id)['nodes']
+                  if node['kind'] == 'deliver' and node['state'] not in {'cancelled', 'superseded'}]
+    if not deliveries or any(node['state'] != 'done' for node in deliveries):
+        return False
+    is_custody_mode = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
+    if not is_custody_mode and any(requires_lab_report(node) for node in deliveries):
+        return False
+    return (all(custody_receipt(store, task, node, node['evidence_ids']) for node in deliveries)
+            and not any(a['state'] in ACTIVE | {'unknown'} for a in owned_attempts(store, task_id)))
+
+
 class Controller:
     def __init__(self, home=None, *, store=None, jobs=None, grants=(), facade=None,
                  sleep=asyncio.sleep, clock=time.time, scheduler=None, manager=None):
@@ -648,23 +670,7 @@ class Controller:
 
     def _custody_complete(self, task):
         """SC-01: Close delivery-only runs as 'delivered' (strictly distinct from performance 'accept')."""
-        from .lab_manager import custody_receipt, requires_lab_report
-        from .scheduler import next_work
-        from .taskgraph import plan_get
-
-        task_id = task['task_id']
-        if not next_work(self.store, task_id)['delivered']:
-            return False
-        graph = plan_get(self.store, task_id)
-        deliveries = [node for node in graph['nodes']
-                      if node['kind'] == 'deliver' and node['state'] not in {'cancelled', 'superseded'}]
-        if not deliveries or any(node['state'] != 'done' for node in deliveries):
-            return False
-        is_custody_mode = (task.get('constraints') or {}).get('lab_delivery') == 'custody'
-        if not is_custody_mode and any(requires_lab_report(node) for node in deliveries):
-            return False
-        return bool(all(custody_receipt(self.store, task, node, node['evidence_ids']) for node in deliveries)
-                    and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
+        return custody_complete(self.store, task)
 
     async def run(self, task_id):
         with self._lock():

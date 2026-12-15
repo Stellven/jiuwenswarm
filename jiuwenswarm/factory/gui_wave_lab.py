@@ -126,7 +126,8 @@ def _completion(endpoint, workload, *, warmup=False):
     speed = (report.get('timings') or {}).get('predicted_per_second')
     if (not isinstance(ids, list) or not 0 < len(ids) <= payload['n_predict']
             or any(type(token) is not int or token < 0 for token in ids)
-            or not isinstance(report.get('content'), str) or not isinstance(report.get('stop_type'), str)
+            or not isinstance(report.get('content'), str) or not report['content'].strip()
+            or not isinstance(report.get('stop_type'), str)
             or report.get('stop') is not True or report.get('truncated')
             or type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
         raise ValueError(f'{name} returned no valid token stream or decode timing')
@@ -187,6 +188,52 @@ def _rates(samples):
 def _parity(samples, control):
     return all(_signature(sample) == _signature(control[workload][0])
                for workload, repeats in samples.items() for sample in repeats)
+
+
+def verify_measurements(directory, handoff, board, winner, executable):
+    from .gui_wave_executor import _speed, _wave_file, read_object
+
+    gpus = handoff.get('gpu_ids') or []
+    inputs = read_object(_wave_file(directory, 'lab/inputs.json'))
+    pins = inputs['sha256']
+    if (len(gpus) != 2 or len(set(gpus)) != 2 or inputs.get('gpu_ids') != gpus
+            or pins.get('stock') == executable or any(
+                not isinstance(pins.get(key), str) or len(pins[key]) != 64
+                or any(char not in '0123456789abcdef' for char in pins[key]) for key in ('model', 'stock'))):
+        raise ValueError('Lab inputs do not identify an independent stock and model on the paired devices')
+
+    stock, = [row for row in board['results'] if row.get('id') == 'stock-q2-k' and row.get('role') == 'baseline']
+    for tier in (1, 2):
+        expected = {workload['id']: workload['n_predict'] for workload in WORKLOADS if workload['tier'] <= tier}
+        tier_key = f'tier{tier}'
+        reference = None
+        for row, digest in ((stock, pins['stock']), (winner, executable)):
+            receipt = read_object(_wave_file(directory, f"lab/{row['id']}-{tier_key}.json"))
+            rows = receipt['results']
+            samples = receipt['samples']
+            if (receipt.get('executable_sha256') != digest or receipt.get('model_sha256') != pins['model']
+                    or rows != row['gpu_results'][tier_key] or len(rows) != len(gpus)
+                    or {sample.get('gpu') for sample in rows} != set(gpus) or set(samples) != set(gpus)):
+                raise ValueError('Lab receipt differs from the linked executable, model or leaderboard')
+            for sample in rows:
+                gpu = sample['gpu']
+                workloads = samples[gpu]
+                if set(workloads) != set(expected) or any(len(repeats) != tier for repeats in workloads.values()):
+                    raise ValueError('Lab receipt is missing expected workloads or repeats')
+                for workload, repeats in workloads.items():
+                    for result in repeats:
+                        tokens, content, stop = _signature(result)
+                        if (not isinstance(tokens, list) or not 0 < len(tokens) <= expected[workload]
+                                or any(type(token) is not int or token < 0 for token in tokens)
+                                or not isinstance(content, str) or not content.strip()
+                                or not isinstance(stop, str) or not stop.strip()
+                                or any(not _speed(result.get(key)) for key in ('decode_tok_s', 'ttft_ms', 'itl_p95_ms'))):
+                            raise ValueError('Lab receipt contains an empty or invalid model completion')
+                if (sample.get('parity') is not True or not _parity(workloads, reference[gpu] if reference else workloads)
+                        or not _speed(sample.get('decode_tok_s'))
+                        or not math.isclose(sample['decode_tok_s'], _rates(workloads), rel_tol=1e-6)):
+                    raise ValueError('Lab samples do not establish exact parity and the reported decode rate')
+            reference = samples
 
 
 
@@ -250,10 +297,13 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
                              'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
-        write_json(evidence / f"{candidate['id']}-tier{tier}.json", {'results': rows, 'samples': samples})
+        write_json(evidence / f"{candidate['id']}-tier{tier}.json", {
+            'results': rows, 'samples': samples, 'model_sha256': pins['model'],
+            'executable_sha256': candidate['executable_sha256'],
+        })
         return rows, samples
 
-    stock = {'id': 'stock-q2-k', 'binary': inputs['stock']}
+    stock = {'id': 'stock-q2-k', 'binary': inputs['stock'], 'executable_sha256': pins['stock']}
     candidates = {row['id']: row for row in contenders}
     with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)

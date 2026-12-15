@@ -884,6 +884,52 @@ class FactoryLoopAdapter:
                 return f'{stage.title()} · {phase.replace("_", " ").title()}' if isinstance(phase, str) else stage.title()
         return None
 
+    @staticmethod
+    def _project_retained_completion(root: Path, campaign: dict[str, Any]) -> dict[str, Any]:
+        from .gui_wave_executor import verified_completion, wave_id
+
+        rows = [dict(row) for row in engineering_report._records(campaign.get('iterations'))]
+        rows.sort(key=lambda row: row['iteration'] if type(row.get('iteration')) is int else 0)
+        counts = Counter(row['iteration'] for row in rows if type(row.get('iteration')) is int)
+        status = campaign['status']
+        completed = 0
+        rates = []
+        for row in rows:
+            row.pop('completion', None)
+            if row.get('status') != 'completed':
+                continue
+            iteration = row.get('iteration')
+            try:
+                if (type(iteration) is not int or iteration != completed + 1 or iteration > campaign['iterations_k']
+                        or counts[iteration] != 1):
+                    raise ValueError('Earlier campaign iteration has no verified completion')
+                expected = wave_id(campaign['campaign_id'], iteration)
+                if row.get('wave_id') not in (None, expected):
+                    raise ValueError('Retained iteration refers to a different wave')
+                outcome = verified_completion(root / expected, campaign['campaign_id'], iteration,
+                                              campaign.get('target_profile'))
+            except (FactoryError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+                row.update(status='completion_unverified', reported_status='completed', completion={
+                    'state': 'unverified', 'reason': sanitize(str(exc))[:200], 'rsi': 'not_evaluated',
+                }, reported_best_decode_tok_s=row.get('best_decode_tok_s'), best_decode_tok_s=None,
+                           reported_best_candidate_id=row.get('best_candidate_id'), best_candidate_id=None)
+            else:
+                completed += 1
+                rates.append(outcome['best_decode_tok_s'])
+                row.update(wave_id=expected, completion=outcome['completion'],
+                           best_candidate_id=outcome['best_candidate_id'], best_decode_tok_s=outcome['best_decode_tok_s'])
+        projected = dict(campaign, iterations=rows, completed_iterations=completed, observed=True,
+                         best_tok_s=max(rates, default=None))
+        projected.pop('completion', None)
+        if status == 'completed' and completed != campaign['iterations_k']:
+            projected.update(status='completion_unverified', reported_status=status, completion={
+                'state': 'unverified', 'reason': 'Retained campaign has no complete sequence of joined receipts',
+                'rsi': 'not_evaluated',
+            })
+        elif status == 'completed':
+            projected['completion'] = {'state': 'verified', 'rsi': 'not_evaluated'}
+        return projected
+
     def _retained_campaigns(self) -> list[dict[str, Any]]:
         campaigns: dict[str, dict[str, Any]] = {}
         for root in self._extra_store_roots():
@@ -899,7 +945,8 @@ class FactoryLoopAdapter:
                     iteration, size = campaign.get('current_iteration'), campaign.get('iterations_k')
                     updated = engineering_report._number(campaign.get('updated_at'))
                     if (campaign.get('campaign_id') != path.stem or updated is None
-                            or type(iteration) is not int or type(size) is not int or not 0 <= iteration <= size
+                            or type(iteration) is not int or type(size) is not int or not 1 <= size <= 20
+                            or not 0 <= iteration <= size
                             or not isinstance(campaign.get('status'), str)):
                         continue
                     previous = campaigns.get(path.stem)
@@ -907,8 +954,8 @@ class FactoryLoopAdapter:
                         continue
                     active = campaign['status'] in {'running', 'stopping_after_current'}
                     phase = self._retained_campaign_phase(path.parent.parent, campaign) if active else None
-                    campaigns[path.stem] = dict(campaign, phase=phase, observed=True,
-                                                iterations=engineering_report._records(campaign.get('iterations')))
+                    projected = self._project_retained_completion(path.parent.parent.resolve(), campaign)
+                    campaigns[path.stem] = dict(projected, phase=phase)
         return sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)[:16]
 
     @staticmethod
@@ -3115,10 +3162,11 @@ class ContinuousRunController:
                     'note': f'Studio intent_service deferred ({type(exc).__name__}); declarative envelope recorded.',
                 }
         return {
-            'status': 'completed',
-            'intent_id': dispatched_intent_id or f"{campaign['campaign_id']}-iter-{iter_idx}",
+            'status': 'dispatched' if dispatched_intent_id else 'dispatched_declarative',
+            'intent_id': dispatched_intent_id,
             'note': (
-                f"Recorded declarative iteration {iter_idx}/{campaign['iterations_k']} "
+                f"Recorded {'Intent dispatch' if dispatched_intent_id else 'declarative handoff'} "
+                f"for iteration {iter_idx}/{campaign['iterations_k']} "
                 f"(parent_winner={spec['parent_winner'] or 'baseline'}, deliveries={spec['deliveries_per_run']})"
             ),
         }
@@ -3275,6 +3323,8 @@ class ContinuousRunController:
                            if command else runner(camp_copy, idx, spec)) or {}
                 if outcome.get('status') == 'failed':
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
+                if outcome.get('status') not in {'completed', 'dispatched', 'dispatched_declarative'}:
+                    raise ValueError('Iteration did not return a completion or handoff receipt')
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)
@@ -3294,8 +3344,17 @@ class ContinuousRunController:
                 if camp is None:
                     return
                 it = camp['iterations'][idx - 1]
-                it['status'] = str(outcome.get('status') or 'completed')
+                it['status'] = outcome['status']
                 it['intent_id'] = outcome.get('intent_id') or it['intent_id']
+                it['note'] = sanitize(str(outcome.get('note') or it['note']))[:240]
+                if it['status'] != 'completed':
+                    it['dispatched_at'] = camp['updated_at'] = time.time()
+                    camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                    camp['status'] = it['status']
+                    camp['completion'] = {'state': 'handoff', 'rsi': 'not_evaluated'}
+                    return
+                if 'completion' in outcome:
+                    it['completion'] = outcome['completion']
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):
                     camp['wave_id'] = it['wave_id'] = outcome['wave_id']
@@ -3303,7 +3362,6 @@ class ContinuousRunController:
                     speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
                     if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
                         camp['best_tok_s'] = speed
-                it['note'] = str(outcome.get('note') or it['note'])[:240]
                 it['finished_at'] = time.time()
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
@@ -3324,6 +3382,8 @@ class ContinuousRunController:
             camp = self._campaigns.get(campaign_id)
             if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
                 camp['status'] = 'completed'
+                if command:
+                    camp['completion'] = {'state': 'verified', 'rsi': 'not_evaluated'}
                 camp['updated_at'] = time.time()
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 

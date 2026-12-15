@@ -656,7 +656,7 @@ def test_wave_hillclimb_cc_actions_and_safe_artifact_serving(tmp_path: Path, mon
 
 
 
-def test_writable_cockpit_dispatches_worker_and_indexes_certified_wave(tmp_path, monkeypatch):
+def test_writable_cockpit_dispatches_worker_and_indexes_independent_measurement(tmp_path, monkeypatch):
     import sys
     import time
 
@@ -670,13 +670,15 @@ from pathlib import Path
 request, output = map(Path, sys.argv[1:])
 spec = json.loads(request.read_text())
 wave = spec['wave_id']
-candidate = wave + '-test-candidate'
+candidate = wave + '-1'
 pair = [{'gpu': gpu, 'parity': True, 'decode_tok_s': 300} for gpu in ('fixture-0', 'fixture-1')]
 row = {'id': candidate, 'decode_tok_s': 300, 'parity': True, 'stage1_ok': True,
        'gpu_results': {'tier1': pair, 'tier2': pair}}
-(output.parent / f'{wave}-leaderboard.json').write_text(json.dumps({'campaign_id': wave, 'results': [row]}))
+(output.parent / f'{wave}-leaderboard.json').write_text(json.dumps({
+    'campaign_id': wave, 'target': spec['target_profile'], 'results': [row]}))
 (output.parent / 'wave-handoff.json').write_text(json.dumps({
     'schema': 'factory.wave-handoff/1', 'campaign_id': wave, 'target_profile': spec['target_profile'],
+    'continuous_campaign_id': spec['campaign_id'],
     'deliveries': [{'combo_id': candidate}]}))
 output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id': 'intent-fixture',
                               'winner': {'id': candidate, 'decode_tok_s': 300}}))
@@ -701,17 +703,17 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
                 break
             time.sleep(0.02)
 
-        assert campaign['status'] == 'completed', campaign
-        assert campaign['current_iteration'] == 2
-        assert campaign['best_tok_s'] == 300
-        assert campaign['error'] is None
+        assert campaign['status'] == 'failed', campaign
+        assert campaign['current_iteration'] == 1
+        assert campaign['best_tok_s'] is None
+        assert campaign['completed_iterations'] == 0
+        assert 'native Factory batch' in campaign['error']
         wave = campaign['wave_id']
-        envelope = json.loads((wave_root / wave / 'wave-request.json').read_text())
-        assert envelope['parent']['id'] == campaign['iterations'][0]['best_candidate_id']
         assert client.get(f'{prefix}/waves/{wave}/artifact/{wave}-leaderboard.json').status_code == 200
         snapshot = client.get(f'{prefix}/snapshot').json()
         assert wave in json.dumps(snapshot['continuous_runs'])
-        assert any(row['wave_id'] == wave for row in snapshot['cdr_waves']['waves'])
+        measured = next(row for row in snapshot['cdr_waves']['waves'] if row['wave_id'] == wave)
+        assert measured['best_decode_tok_s'] == 300
 
 
 def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
