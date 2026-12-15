@@ -517,6 +517,18 @@ export interface KernelProfile {
   recorded_at?: string | null;
 }
 
+interface CockpitSchedulerRun extends Record<string, unknown> {
+  last_evidence_rejection?: {
+    observed_at: string;
+    node_id: string;
+    output: string;
+    unlinked_ids: string[];
+    stale_ids: string[];
+    parent_observations: Record<string, string>;
+    omitted_count: number;
+  };
+}
+
 export interface CockpitSnapshot {
   schema: string;
   generated_at: number;
@@ -569,7 +581,7 @@ export interface CockpitSnapshot {
       summary: Record<string, unknown>;
       intents: Record<string, unknown>[];
       plans: Record<string, unknown>[];
-      scheduler_runs: Record<string, unknown>[];
+      scheduler_runs: CockpitSchedulerRun[];
     };
     lab: {
       status: CapabilityStatus;

@@ -66,7 +66,7 @@ export function FactoryOverviewPanel({
   const fKpi = snapshot?.kpi.factory;
   const intents = (factoryLoop?.intents ?? []) as Array<Record<string, unknown>>;
   const plans = (factoryLoop?.plans ?? []) as Array<Record<string, unknown>>;
-  const schedRuns = (factoryLoop?.scheduler_runs ?? []) as Array<Record<string, unknown>>;
+  const schedRuns = factoryLoop?.scheduler_runs ?? [];
   const latestIntent = intents[0];
   const latestPlan = plans[0];
   const latestRun = schedRuns[0];
@@ -573,6 +573,7 @@ guards:
                       const tid = String(sr.task_id ?? rid);
                       const st = String(sr.state ?? 'recorded').toLowerCase();
                       const isLive = st === 'running';
+                      const rejection = sr.last_evidence_rejection;
                       return (
                         <tr key={rid} className={isLive ? 'winner-row' : ''}>
                           <td>
@@ -580,6 +581,38 @@ guards:
                             <div className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
                               {sr.evidence_cursor !== undefined ? `cursor ${String(sr.evidence_cursor)} · rev ${String(sr.revision ?? 0)}` : rid}
                             </div>
+                            {rejection && (
+                              <details
+                                data-testid="factory-runs-evidence-rejection"
+                                data-variant={rid}
+                                style={{ marginTop: 6, overflowWrap: 'anywhere' }}
+                              >
+                                <summary
+                                  data-testid="factory-runs-evidence-rejection-summary"
+                                  data-variant={rid}
+                                  style={{ cursor: 'pointer' }}
+                                >
+                                  Last evidence rejection · {rejection.node_id} / {rejection.output}
+                                </summary>
+                                <time dateTime={rejection.observed_at}>
+                                  {new Date(rejection.observed_at).toLocaleString()}
+                                </time>
+                                {rejection.unlinked_ids.length > 0 && (
+                                  <div>No link to this node or its attempts · {rejection.unlinked_ids.join(', ')}</div>
+                                )}
+                                {rejection.stale_ids.length > 0 && (
+                                  <div>Stale for that revision · {rejection.stale_ids.join(', ')}</div>
+                                )}
+                                {Object.entries(rejection.parent_observations).map(([id, parent]) => (
+                                  <div key={id} data-testid="factory-runs-evidence-parent" data-variant={id}>
+                                    For {id}, cite parent observation {parent}.
+                                  </div>
+                                ))}
+                                {rejection.omitted_count > 0 && (
+                                  <div>Additional IDs omitted · {rejection.omitted_count}</div>
+                                )}
+                              </details>
+                            )}
                           </td>
                           <td className="ck-mono" style={{ fontSize: 10.5, color: '#475569' }}>
                             {String(sr.store_name ?? 'studio')}

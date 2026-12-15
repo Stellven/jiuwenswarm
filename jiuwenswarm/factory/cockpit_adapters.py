@@ -354,6 +354,42 @@ class BridgeHttpError(RuntimeError):
 # Loop 1: Software Factory Adapter
 # ---------------------------------------------------------------------------
 
+def _last_evidence_rejection(store: Store, task_id: str) -> dict[str, Any] | None:
+    """Project a historical host check without exposing reviewer text or changing run state."""
+    row = store._db.execute(
+        """SELECT obs_id, created, "values" FROM observations
+           WHERE task_id=? AND kind='node_check' AND obs_id GLOB 'node-check:*'
+             AND json_valid("values") AND json_type("values", '$.evidence_rejection')='object'
+             AND json_extract("values", '$.state')='finished' AND json_extract("values", '$.outcome')='fail'
+             AND json_type("values", '$.passed')='false' AND json_extract("values", '$.decided_by')='host'
+           ORDER BY rowid DESC LIMIT 1""", (task_id,),
+    ).fetchone()
+    if not row:
+        return None
+    values = json.loads(row['values'])
+    rejection = values['evidence_rejection']
+    node, output = values.get('node_id'), rejection.get('output')
+    selector = values.get('output')
+    unlinked, stale = rejection.get('unlinked_ids'), rejection.get('stale_ids')
+    parents = rejection.get('parent_observations')
+    observed_at = iso_utc(row['created'])
+
+    def safe_id(value):
+        return isinstance(value, str) and SAFE_REF_ID.fullmatch(value) and sanitize(value) == value
+
+    if (not observed_at or not safe_id(node) or not safe_id(output) or not safe_id(selector)
+            or not selector.startswith('cc:') or not row['obs_id'].startswith(f'node-check:{node}:{selector}:')
+            or not isinstance(unlinked, list) or not isinstance(stale, list)
+            or not (unlinked or stale) or not isinstance(parents, dict)):
+        return None
+    # Keep exact identifiers, never a clipped prefix that could refer to a different record.
+    visible = [ref for ref in unlinked[:12] if safe_id(ref)]
+    expired = [ref for ref in stale[:12] if safe_id(ref)]
+    return dict(observed_at=observed_at, node_id=node, output=output, unlinked_ids=visible, stale_ids=expired,
+                parent_observations={ref: parents[ref] for ref in visible if safe_id(parents.get(ref))},
+                omitted_count=len(unlinked) + len(stale) - len(visible) - len(expired))
+
+
 class FactoryLoopAdapter:
     """Aggregates Stage 1 Intent, Stage 2 Planner, Stage 3 Scheduler, and Factory Store runs."""
 
@@ -468,7 +504,7 @@ class FactoryLoopAdapter:
                 'store_name': folder.name,
                 'source': 'external_factory_store',
             })
-            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {})
+            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {}, scheduler_run=runs[-1])
             deliveries.extend(run_dels)
             stored_lab.extend(run_lab)
         return runs, active_count, deliveries, stored_lab
@@ -487,6 +523,8 @@ class FactoryLoopAdapter:
         folder: Path,
         task_id: str,
         meta: dict[str, Any],
+        *,
+        scheduler_run: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Read deliveries and stored lab requests/reports directly from a run's SQLite store."""
         deliveries: list[dict[str, Any]] = []
@@ -496,6 +534,8 @@ class FactoryLoopAdapter:
 
         store = Store(folder)
         try:
+            if scheduler_run is not None and (rejection := _last_evidence_rejection(store, task_id)):
+                scheduler_run['last_evidence_rejection'] = rejection
             # 1. Read graph nodes via taskgraph.plan_get (supports single deliver and multi-delivery deliver_1..k)
             deliver_nodes: list[dict[str, Any]] = []
             try:
@@ -750,17 +790,20 @@ class FactoryLoopAdapter:
         if self.scheduler_service is not None:
             try:
                 res = self.scheduler_service.listing()
-                scheduler_runs = list(res.get('runs') or [])
+                scheduler_runs = [dict(run) for run in res.get('runs') or []]
                 active_schedulers = len(res.get('active_controllers') or [])
             except Exception:  # noqa: BLE001
                 scheduler_runs = []
 
+            by_run = {(run.get('run_id'), run.get('task_id')): run for run in scheduler_runs}
             for run_id, folder, task_id, meta in self._iter_scheduler_homes():
                 try:
                     seen_folders.add(folder.resolve())
                 except OSError:
                     pass
-                run_deliveries, run_lab = self._inspect_store_run(run_id, folder, task_id, meta)
+                run_deliveries, run_lab = self._inspect_store_run(
+                    run_id, folder, task_id, meta, scheduler_run=by_run.get((run_id, task_id)),
+                )
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
 
