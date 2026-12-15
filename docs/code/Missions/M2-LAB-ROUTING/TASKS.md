@@ -5,5 +5,6 @@
 | Task | Allocation | Dependency | Interface and verification |
 | --- | --- | --- | --- |
 | [LAB-304](LAB-304/TASK.md) | [#304](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/304) · worker compatibility and pack routing | Sealed Lab packages and enrolled targets | LAB-IF-304 r1 · [plan](LAB-304/plan.md) |
+| [LAB-379](LAB-379/TASK.md) | [#379](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/379) · shared Bluezone and Spark GPU queue | Bluezone GPU locks and sealed Spark Lab packages | LAB-IF-379 r1 · [plan](LAB-379/plan.md) |
 
 The model selector, campaign integration, shared learning and screenshots remain separate parts of #304.
