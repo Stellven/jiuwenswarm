@@ -1336,6 +1336,10 @@ ROLE_SCHEMAS = {
 
 SOURCE_FACTS = [
     dict(kind={'const': 'checkout'}, root=NONEMPTY, head=NONEMPTY, tree=NONEMPTY),
+    dict(kind={'const': 'source_claim'}, root=NONEMPTY, head=NONEMPTY, tree=NONEMPTY,
+         ranges={'type': 'array', 'minItems': 1, 'items': _object_schema(dict(
+             path=NONEMPTY, sha256=NONEMPTY, span_sha256=NONEMPTY,
+             offset={'type': 'integer'}, end_offset={'type': 'integer'}))}),
     dict(kind={'const': 'local_commit'}, commit=NONEMPTY, parent=NONEMPTY, tree=NONEMPTY,
          paths={'type': 'array', 'items': NONEMPTY}),
     dict(kind={'const': 'patch'}, output=NONEMPTY, head=NONEMPTY, sha256=NONEMPTY),
@@ -1432,6 +1436,8 @@ def _role_prompt(role, packet):
                         'or file identity. For files include the preimage for mutations, the lowest numbered '
                         'verified excerpt when supplied, the verified byte span with lowest start and then end '
                         'when supplied, or the page offsets when supplied. '
+                        'For a source_claim fact, give the exact root, head, tree and every range in listed order '
+                        'with its path, full-file sha256, offset, exclusive end_offset and span_sha256. '
                         'Explain the finding for each rule in evidence. A read_only scope judges a submission '
                         'without a proposed change; earlier changes in the trace can still inform source identity. '
                         'For a failing or inconclusive rule, use an empty array if no receipt applies.')
@@ -1602,6 +1608,9 @@ def _decision_state(host, task_id, node):
                    for name, item in row['subjects'].items()):
                 del results[label]
                 continue
+            if row['passed'] and not _source_claims_current(host, task_id, node['node_id'], row):
+                del results[label]
+                continue
             for measure in row.get('measurements', ()):
                 try:
                     _require_files(measure.get('file_digests', {}))
@@ -1749,7 +1758,23 @@ def _decision_pending(host, task, node, context, closing):
     return None
 
 
+def _source_claims_current(host, task_id, node_id, row):
+    if witnesses := row.get('source_claim_witnesses'):
+        from .source_claim import require_current
+
+        try:
+            require_current(host, task_id, node_id, witnesses)
+        except (FactoryError, OSError, ValueError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
 def _subject(host, task_id, kind, inputs):
+    if kind == 'evidence' and isinstance(inputs, dict):
+        refs = inputs.get('refs')
+        for container in (inputs, refs):
+            if isinstance(container, dict) and {'source_claims', 'workbench'} & container.keys():
+                raise CheckError(source_check_evidence.CLAIM_LOCATION)
     if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
         raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
     if kind == 'diff':
@@ -2484,6 +2509,8 @@ class NodeChecks:
                         continue
                     if row['passed'] and not _has_agent_judgment(row):
                         continue
+                    if row['passed'] and not _source_claims_current(self.store, task_id, node_id, row):
+                        break
                     if any(m.get('fresh_verdict') or _candidate_problem(self.store, task_id, node, m)
                            for m in row['measurements']):
                         break
@@ -2645,7 +2672,7 @@ class NodeChecks:
                         self.store.put_artifact(task_id, aid, data, 'application/json', None)
                         artifacts.append(aid)
                     elif packet['cc'] == source_check_evidence.CC:
-                        packet = self._bound_source_checker(req, values, packet, packet.pop('traces'))
+                        packet = self._bound_source_checker(req, values, packet, packet.pop('traces'), binding=binding)
                         prompt = _role_prompt(role, packet).encode()
                         if len(prompt) > source_check_evidence.MAX_PROMPT_BYTES:
                             raise source_check_evidence.CoverageError('source_prompt_budget',
@@ -2709,6 +2736,8 @@ class NodeChecks:
                         if source_review:
                             values['source_evidence_policy'] = source_check_evidence.POLICY
             require_binding_current(self.store, task_id, node_id, binding)
+            if values['passed'] and not _source_claims_current(self.store, task_id, node_id, values):
+                raise SupersededDecision('The authenticated Workbench source changed during review')
             if source_review and req.get('source_evidence_stamp') != _source_evidence_stamp(
                     self.store, task_id, node, context):
                 raise SupersededDecision('Source evidence changed during review; submit a new check.')
@@ -2779,18 +2808,25 @@ class NodeChecks:
         self.store._fsync_dir(root)
         return dict(sha256=digest, size=len(data), location=target.relative_to(self.store.home).as_posix())
 
-    def _bound_source_checker(self, req, values, packet, traces):
+    def _bound_source_checker(self, req, values, packet, traces, *, binding=None):
         from jiuwenswarm.ccv2.ccv2 import Host
+        from .source_claim import resolve
 
         policy = source_check_evidence
+
+        def project(read):
+            def resolve_claims(name, subject):
+                return resolve(self.store, req, binding, name, subject, read, traces['since'])
+            return policy.project(packet, traces, read, resolve_claims if binding is not None else None)
+
         ccstore = self.store.home / 'ccstore'
         if (ccstore / 'calls.sqlite').is_file():
-            with Host.archived_calls(ccstore) as read:
-                projection, problems = policy.project(packet, traces, read)
+            with Host.archived_calls(ccstore, include_resources=True) as read:
+                projection, problems = project(read)
         else:
             def unavailable(call):
                 raise ValueError('Capsule call archive unavailable')
-            projection, problems = policy.project(packet, traces, unavailable)
+            projection, problems = project(unavailable)
         # The public audit contains only actor-side trace and host evidence, with no reviewer inputs or replies.
         audit = dict(format=policy.FORMAT, reservation=_trace_fields(req, ('task_id', 'node_id', 'key', 'request_seq',
                          'binding', 'candidates')), reviewing_release=packet['reviewing_release'],
@@ -2811,6 +2847,10 @@ class NodeChecks:
         # results, including context beyond the claimed ranges, in the actor-readable audit.
         compact['source_finds'] = [{k: v for k, v in receipt.items() if k != 'evidence'}
                                    for receipt in projection['source_finds']]
+        if projection['source_claims']:
+            values['source_claim_witnesses'] = [proof['witness'] for proof in projection['source_claims']]
+            compact['source_claims'] = [{k: v for k, v in proof.items() if k != 'witness'}
+                                        for proof in projection['source_claims']]
         compact['audit'] = _trace_fields(values['source_checker_audit'], ('sha256', 'size'))
         size = len(policy.encode(compact))
         if size > policy.MAX_TRACE_BYTES:

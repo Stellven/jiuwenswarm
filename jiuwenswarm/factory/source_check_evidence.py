@@ -6,9 +6,14 @@ import math
 import re
 import sqlite3
 
+from jiuwenswarm.ccv2.ccv2 import CCError
+from .store import FactoryError
+
 CC = 'factory.source_workbench'
+CLAIM_LOCATION = ('Put the authenticated recheck reference in values.workbench of the linked observation. '
+                  'Submit its observation ID in candidates[output].refs.evidence_ids.')
 FORMAT = 'factory.source-check-evidence/1'
-POLICY = 5
+POLICY = 6
 MAX_TRACE_BYTES = 64 * 1024
 MAX_PROMPT_BYTES = 192 * 1024
 READS = {'read', 'inspect'}
@@ -98,7 +103,7 @@ def _ranges(row):
     return ranges
 
 
-def _claims(packet):
+def _claims(packet, *, linked_workbench=False):
     """Only structured claims in submitted records can require positive receipt coverage."""
     claims, problems = [], defaultdict(list)
     locked = packet.get('locked_source_profile')
@@ -129,6 +134,9 @@ def _claims(packet):
                 claims.append(dict(output=name, file=dict(path=path, sha256=digest), ranges=ranges, refs=refs))
 
         records = list(subject.get('records', []))
+        explicit_values = {id(values) for record in records if record.get('obs_id')
+                           and isinstance(values := record.get('values'), dict) and 'workbench' in values
+                           and linked_workbench and subject['kind'] == 'evidence'}
         sources = {row['artifact_id'] for row in records if 'artifact_id' in row}
         sources.update(subject.get('refs', {}).get('artifact_ids', []))
         sources.update(aid for row in records for aid in row.get('source_artifacts', []))
@@ -166,7 +174,7 @@ def _claims(packet):
                 claims.append(dict(output=name, artifact=aid))
                 recorded = True
         for row in _objects(records):
-            if isinstance(root := row.get('checkout') or row.get('root'), str):
+            if id(row) not in explicit_values and isinstance(root := row.get('checkout') or row.get('root'), str):
                 head, tree = row.get('head') or row.get('commit'), row.get('tree')
                 if isinstance(head, str) or isinstance(tree, str):
                     identity = {k: v for k, v in dict(root=root, head=head, tree=tree).items() if v is not None}
@@ -486,7 +494,7 @@ def inspector_receipts(claims, traces, archived_call, pin):
     return dict(calls=list(calls.values()), tool_results=list(tool_results.values()))
 
 
-def project(packet, traces, archived_call):
+def project(packet, traces, archived_call, resolve_claims=None):
     """Inspect every scoped row. Resolve positive evidence from retained, host-authenticated calls."""
     calls, results = traces['calls'], traces['tool_results']
     by_alias = {row['call_id']: row for row in calls if 'time' in row}
@@ -546,7 +554,7 @@ def project(packet, traces, archived_call):
             incidents.append(dict(_incident(row), reason='no source tool result recorded'))
             problems.append('a scoped source call has no recorded result')
 
-    claims, claim_problems = _claims(packet)
+    claims, claim_problems = _claims(packet, linked_workbench=resolve_claims is not None)
     relevant = {claim['file']['path'] for claim in claims if 'file' in claim}
     for subject in packet['outputs'].values():
         relevant.update(subject.get('file_versions', {}))
@@ -734,7 +742,20 @@ def project(packet, traces, archived_call):
                 claim_problems[output].append(f'{path}: cite a receipt that actually contains {unit} {start}–{end}.')
 
     rule_evidence = {'1': {}, '2': {}}
+    source_claims = []
     for name, subject in packet['outputs'].items():
+        claim_refs = set()
+        if resolve_claims is not None and subject['kind'] == 'evidence':
+            try:
+                proofs = resolve_claims(name, subject)
+            except (CCError, FactoryError, KeyError, OSError, sqlite3.DatabaseError, TypeError, ValueError) as exc:
+                claim_problems[name].append(f'The submitted Workbench source claim could not be authenticated: {exc}')
+            else:
+                source_claims.extend(proofs)
+                claim_refs.update(proof['ref'] for proof in proofs)
+                if claim_refs:
+                    required[name].update(claim_refs)
+                    source_outputs.add(name)
         verified = set()
         if subject['kind'] == 'diff':
             verified = {row['verified_diff']['observation'] for row in packet.get('tool_rows', ())
@@ -748,7 +769,7 @@ def project(packet, traces, archived_call):
             else:
                 claim_problems[name].append('Run verify_change against the exact reserved patch and base.')
         elif name not in source_outputs:
-            claim_problems[name].append('Submit an authenticated source or checkout claim for this output.')
+            claim_problems[name].append('Submit an authenticated source or checkout claim for this output. ' + CLAIM_LOCATION)
         # Match source identity to read/inspection evidence, and include authenticated
         # preimage and postimage facts for mutations of the submitted paths.
         paths = {claim['file']['path'] for claim in claims if claim['output'] == name and 'file' in claim}
@@ -766,7 +787,7 @@ def project(packet, traces, archived_call):
             # An unrelated tool call or profile alone cannot do so.
             candidates = [ref for ref in sorted(required[name])
                           if ref in cited_finds or authenticated.get(ref, {}).get('capability') in READS]
-            rule_evidence['2'][name] = dict(scope='read_only', citations=candidates[:1])
+            rule_evidence['2'][name] = dict(scope='read_only', citations=sorted(claim_refs) or candidates[:1])
 
     claim_problems = {name: list(dict.fromkeys(rows)) for name, rows in claim_problems.items() if rows}
     problems.extend(f'{name}: {row}' for name, rows in claim_problems.items() for row in rows)
@@ -783,7 +804,7 @@ def project(packet, traces, archived_call):
                           if call in selected and call in authenticated and call not in represented],
                 source_finds=list(cited_finds.values()), required_citations={name: sorted(ids) for name, ids in required.items()},
                 rule_evidence=rule_evidence,
-                claim_problems=claim_problems, claims=claims,
+                claim_problems=claim_problems, claims=claims, source_claims=source_claims,
                 local_patches=local_patches, incidents=incidents), list(dict.fromkeys(problems))
 
 
@@ -819,6 +840,9 @@ def review_facts(packet):
             elif page := receipt.get('page'):
                 fact.update(_fields(page, 'offset', 'end_offset'))
         facts[receipt['call']] = fact
+    for proof in trace.get('source_claims', ()):
+        facts[proof['ref']] = dict(kind='source_claim', **proof['checkout'], ranges=[
+            _fields(row, 'path', 'sha256', 'offset', 'end_offset', 'span_sha256') for row in proof['ranges']])
     for row in packet['tool_rows']:
         if (row.get('tool') == f'{CC}.verify_change' and row.get('status') == 'pass'
                 and (diff := row.get('verified_diff'))):

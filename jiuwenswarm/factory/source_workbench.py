@@ -47,7 +47,7 @@ def replacement_text(text, replacements):
 
 
 class Workbench:
-    def __init__(self, store, task_id, *, checkout=None):
+    def __init__(self, store, task_id, *, checkout=None, bound_node=None):
         if hasattr(store, '_check'):
             store._check(task_id, write=True)
         self.store = getattr(store, '_store', store)
@@ -64,8 +64,10 @@ class Workbench:
                 raise ScopeDenied('An isolated checkout without symlink directories is required')
         from .parallel import settings
         max_nodes, _, worktrees = settings(task)
-        node_id = os.environ.get('FACTORY_NODE_ID')
-        if node_id and max_nodes > 1 and worktrees:
+        node_id = bound_node or os.environ.get('FACTORY_NODE_ID')
+        if bound_node and max_nodes > 1 and worktrees:
+            self._bind_worktree(checkout, bound_node)
+        elif node_id and max_nodes > 1 and worktrees:
             self._bind_worktree(os.environ.get('FACTORY_WORKSPACE'), node_id)
         if checkout is not None and Path(checkout).absolute() != self.root:
             if node_id or max_nodes <= 1 or not worktrees:
@@ -156,17 +158,27 @@ class Workbench:
         finally:
             os.close(fd)
 
-    def bytes(self, path):
+    @contextmanager
+    def _regular_file(self, path):
         with self.parent(path) as (parent, name):
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, 'rb') as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_FILE_BYTES:
                     raise ScopeDenied('Source files must be regular, singly linked and at most 1 MiB')
-                data = stream.read(MAX_FILE_BYTES + 1)
-                if len(data) > MAX_FILE_BYTES:
-                    raise ValueError('Source file exceeds 1 MiB')
-                return data, info.st_mode
+                yield stream, info
+
+    def bytes(self, path):
+        with self._regular_file(path) as (stream, info):
+            data = stream.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES:
+                raise ValueError('Source file exceeds 1 MiB')
+            return data, info.st_mode
+
+    def source_stamp(self, path):
+        with self._regular_file(path) as (_, info):
+            return [info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns]
 
     def inspect(self, inputs):
         _fields(inputs, (), ('prefix', 'offset', 'limit'))
@@ -358,6 +370,14 @@ class Workbench:
         )
 
 
+def require_source_guard(workbench, operation, inputs):
+    from .extensions import task_hooks
+
+    task = workbench.store.get_task(workbench.task_id)
+    for hook, config in task_hooks('source_guard', task):
+        hook(workbench.store, task, config, operation, inputs)
+
+
 def dispatch(store, task_id, operation, inputs):
     if operation not in {'inspect', 'read', 'write', 'edit', 'localcommit', 'verify_change'}:
         raise ValueError('Unknown source workbench capability')
@@ -366,8 +386,5 @@ def dispatch(store, task_id, operation, inputs):
     locks.mkdir(exist_ok=True)
     with (locks / (hashlib.sha256(str(workbench.root).encode()).hexdigest() + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        from .extensions import task_hooks
-        task = workbench.store.get_task(task_id)
-        for hook, config in task_hooks('source_guard', task):
-            hook(workbench.store, task, config, operation, inputs)
+        require_source_guard(workbench, operation, inputs)
         return {'result': getattr(workbench, operation)(inputs)}

@@ -469,6 +469,12 @@ async def _run(request, mcp_path, role, events, settings):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
+            if role == 'actor' and any(tool.name == 'cc_source_recheck_ranges' for tool in page.tools):
+                instructions += (' For Workbench source evidence, call cc_source_recheck_ranges with the exact byte '
+                                 'ranges. Publish an observation through factory.evidence.publish with this node in '
+                                 'values.node_id and the returned workbench object verbatim in values.workbench. '
+                                 'Submit that observation ID in candidates[output].refs.evidence_ids for the '
+                                 'Source Workbench check.')
             if role == 'actor' and {'cc_source_find', 'cc_source_edit'} <= {tool.name for tool in page.tools}:
                 instructions += (' Use cc_source_find to locate call sites by literal and cc_source_edit to edit '
                                  'without guessing byte offsets or digests. Batch independent anchors for the '

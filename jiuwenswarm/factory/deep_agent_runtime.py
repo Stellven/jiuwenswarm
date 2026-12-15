@@ -42,7 +42,7 @@ def tool_payload_text(payload: Any) -> str:
 
 
 _PRIORITY_FIELDS = (
-    '_compacted', '_original_bytes', '_receipt_ref',
+    '_compacted', '_original_bytes', '_receipt_ref', 'workbench',
     'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
     'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
     'request_id', 'package_id', 'attempt_id', 'call', 'key', 'release', 'capability',

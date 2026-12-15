@@ -207,6 +207,10 @@ def test_native_workbench_uses_the_bound_parallel_worktree(owned, tmp_path, monk
             dispatch(store.scoped(task_id), task_id, 'source_workbench.inspect', {'inputs': {}})
     monkeypatch.delenv('FACTORY_NODE_ID')
     monkeypatch.delenv('FACTORY_WORKSPACE')
+    from jiuwenswarm.factory.source_workbench import Workbench
+    assert Workbench(store, task_id, checkout=str(left), bound_node='left').root == left
+    with pytest.raises(ScopeDenied, match='registered node worktree'):
+        Workbench(store, task_id, checkout=str(right), bound_node='left')
     retried = host.call(release, 'verify_change', {'checkout': str(left)})
     assert retried['outputs']['done'], retried
 
