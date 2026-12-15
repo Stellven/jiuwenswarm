@@ -42,7 +42,10 @@ class ObservationTests(unittest.TestCase):
         for output in (
             "",
             f"{SHA_A}\trefs/heads/m2\n",
-            f"{SHA_A}\trefs/pull/299/merge\n",
+            f"{SHA_A}\trefs/heads/feat/299-bluezone-m2-browser-gate\n",
+            f"{SHA_A}\trefs/pull/309/head\n",
+            f"{SHA_A}\trefs/pull/309/merge\n",
+            f"{SHA_A}\trefs/tags/M2\n",
             f"{SHA_A[:12]}\t{REF}\n",
             f"{SHA_A.upper()}\t{REF}\n",
             f"{'0' * 40}\t{REF}\n",

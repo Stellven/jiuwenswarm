@@ -1,13 +1,19 @@
 name: Factory CI
 
 on:
+  # GitHub matches PR branch filters against the base. Leave stacked parents eligible.
   pull_request:
-    branches: [M2]
   push:
     branches: [M2]
 
 permissions:
   contents: read
+
+env:
+  BLUEZONE_LIVE: '0'
+  CUDA_VISIBLE_DEVICES: ''
+  HF_HUB_OFFLINE: '1'
+  TRANSFORMERS_OFFLINE: '1'
 
 jobs:
   factory:
@@ -15,6 +21,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -33,11 +41,20 @@ jobs:
             tests/factory/test_spark_command_adapter.py \
             tests/factory/test_engineering_report.py \
             tests/factory/test_bigjump_ccs.py \
-          tests/factory/test_cc_roster_bluezone.py \
-          tests/factory/test_post_cartesian_predictor.py \
-          tests/factory/test_scheduler_ccs_and_ir_recorder.py
+            tests/factory/test_cc_roster_bluezone.py \
+            tests/factory/test_post_cartesian_predictor.py \
+            tests/factory/test_scheduler_ccs_and_ir_recorder.py \
+            tests/factory/test_factory_ci_workflow.py \
+            tests/factory/test_bluezone_user_case_e2e.py::test_uc3_wave_compiles_batches_within_planning_limits \
+            tests/factory/test_bluezone_user_case_e2e.py::test_managed_batch_recovery \
+            tests/factory/test_bluezone_user_case_e2e.py::test_managed_batch_recovery_fails_closed \
+            tests/factory/test_bluezone_user_case_e2e.py::test_managed_batch_recovery_isolates_invalid_build \
+            tests/factory/test_bluezone_user_case_e2e.py::test_managed_release_wave_recovers_distinct_deliveries
 
   bluezone-release-offline:
+    # Keep the SPA/Chromium fixture spend on the existing M2 lanes. The
+    # protected browser journey belongs to the outbound canonical M2 poller.
+    if: github.event_name == 'push' || github.base_ref == 'M2'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -57,12 +74,16 @@ jobs:
           npm run build
       - name: Install offline fixture dependencies
         run: |
-          python -m pip install -r deploy/factory/requirements.txt pytest pytest-asyncio ruamel.yaml loguru fastapi requests httpx aiohttp websockets openai playwright==1.65.3
+          # Match uv.lock's TestClient stack and the application's Starlette <1 constraint.
+          python -m pip install -r deploy/factory/requirements.txt \
+            pytest pytest-asyncio ruamel.yaml loguru requests aiohttp websockets openai playwright==1.65.3 \
+            fastapi==0.136.1 starlette==0.52.1 httpx==0.28.1
           python -m playwright install --with-deps chromium
       - name: Verify browser release paths with offline fixtures
         env:
           JIUWENSWARM_DATA_DIR: ${{ runner.temp }}/bluezone-release-offline
           RSI_TEST_NODE: node
+          PYTHONPATH: .
         run: |
           python -m pytest -o addopts="" -q \
             tests/factory/test_bluezone_release_gate.py \
