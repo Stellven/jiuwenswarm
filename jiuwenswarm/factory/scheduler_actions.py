@@ -1391,10 +1391,16 @@ def _check_replan_revision(host, task_id, request, task_revision):
         raise ValueError('The task or graph changed since the scheduler requested its replan')
 
 
+class ReplanGraphMismatch(ValueError):
+    code = 'replan_graph_mismatch'
+
+
 def _admit_planner_replan(host, task_id, request, task_revision, result, revision, verified):
     from hashlib import sha256
     from .contract import load
+    from .node_contract import from_contract
     from .redact import sanitize
+    from .scheduler_handoff import _read, replan_graph_problems
     from .taskgraph import _operator_revise
 
     if not re.fullmatch(r'[A-Za-z0-9_-]+', revision):
@@ -1415,6 +1421,15 @@ def _admit_planner_replan(host, task_id, request, task_revision, result, revisio
     digest = sha256(data).hexdigest()
     if verified is not None and digest != verified.contract_sha256:
         raise ValueError('The verified replan contract changed before admission')
+    proof_receipt = {}
+    if verified is not None:
+        try:
+            proven, graph_bytes = _read(verified.replan_dir / 'graph.json')
+        except ValueError as exc:
+            raise ReplanGraphMismatch(f'Cannot read the sealed Planner graph: {exc}') from exc
+        if sha256(graph_bytes).hexdigest() != verified.graph_sha256:
+            raise ReplanGraphMismatch('The sealed Planner graph changed before admission')
+        proof_receipt['verified_graph_sha256'] = verified.graph_sha256
     document = json.loads(data)
     if sanitize(document) != document:
         raise ValueError('Release contract contains credential material and cannot be retained')
@@ -1429,12 +1444,17 @@ def _admit_planner_replan(host, task_id, request, task_revision, result, revisio
             if (not admission['applied'] or (admission.get('contract_pin') or {}).get('contract_sha256') != digest
                     or (verified is not None and admission['contract_version'] != verified.contract_version)):
                 raise ValueError('The replan did not admit the new pinned contract')
+            if verified is not None:
+                problems = replan_graph_problems(host, host.get_task(task_id), admission['graph'], proven,
+                                                from_contract(document))
+                if problems:
+                    raise ReplanGraphMismatch('Align the plan and runtime graph before resuming. ' + '. '.join(problems))
             register()
             artifact = host.read_artifact(task_id, artifact_id)
             if not artifact['complete'] or artifact['sha256'] != digest:
                 raise ValueError('The admitted replan contract artifact is not pinned')
             revised = host_record(host, task_id, REPLAN_DONE_KIND,
-                                  dict(result, outcome='revised', graph_rev=admission['graph_rev'],
+                                  dict(result, **proof_receipt, outcome='revised', graph_rev=admission['graph_rev'],
                                        contract_revision=revision, contract_artifact=artifact_id),
                                   by='controller', module=MODULE, limitations='Admitted planner contract revision.')
             if verified is not None and request['by'] == 'scheduler-agent':
@@ -1450,7 +1470,8 @@ def _record_replan_response(host, task_id, request, result):
             return False
         if reason := result.get('stop_reason'):
             paused = run_pause.current(host, task_id)
-            if paused is None or _matching_replan_pause(paused, request, legacy=True):
+            preserve = result.get('error_code') == ReplanGraphMismatch.code
+            if paused is None or (not preserve and _matching_replan_pause(paused, request, legacy=True)):
                 details = dict(reason=reason, cancel_jobs=False)
                 if paused:
                     details.update(reason=paused['reason'] + '\n' + reason, supersedes=paused['obs_id'],
@@ -1556,6 +1577,8 @@ def run_replans(store, task_id):
                     if admitted := _admit_planner_replan(host, task_id, request, task_revision, result, revision, verified):
                         results.append(admitted)
                     continue
+        except ReplanGraphMismatch as exc:
+            result.update(outcome='error', error_code=exc.code, error=str(exc)[:500])
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])
         if result['outcome'] in ('no_plan', 'error'):

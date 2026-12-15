@@ -2047,6 +2047,7 @@ class VerifiedReplan:
     contract_version: int
     contract_sha256: str
     replan_dir: Path
+    graph_sha256: str
 
 
 def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict,
@@ -2122,7 +2123,8 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
             provenance = scheduler_handoff.validate_verified_graph(document)
         elif name == 'contract.json':
             synthesized_contract = document
-    scheduler_handoff._accepted_provenance(replan_dir, provenance, digests, replan_dir.name, meta.get('source_intent_id'))
+    accepted = scheduler_handoff._accepted_provenance(
+        replan_dir, provenance, digests, replan_dir.name, meta.get('source_intent_id'))
     new_nc = copy.deepcopy(node_contract.from_contract(synthesized_contract) or {})
     if isinstance(node_contracts, dict) and node_contracts.get('staged_release') and not new_nc.get('staged_release'):
         new_nc['staged_release'] = copy.deepcopy(node_contracts['staged_release'])
@@ -2155,7 +2157,7 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
 
     if include_proof:
         return VerifiedReplan(request.get('obs_id'), rev_key, next_ver,
-                              _sha(revision_text.encode('utf-8')), replan_dir)
+                              _sha(revision_text.encode('utf-8')), replan_dir, accepted['outputs']['graph.json'])
     return dict(contract_revision=rev_key, contract_version=next_ver, replan_dir=str(replan_dir))
 
 

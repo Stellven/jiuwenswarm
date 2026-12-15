@@ -154,6 +154,79 @@ def parallel_problems(task_doc: dict[str, Any], model: dict[str, Any]) -> list[s
     return found
 
 
+def replan_graph_problems(host, task, graph, proven, contracts):
+    """Compare the admitted graph with the sealed Planner work and the TLC execution model."""
+    from itertools import combinations
+
+    from . import parallel
+    from .taskgraph import TERMINAL
+
+    model = proven['execution_model']
+    expected = {n['node_id']: n for n in proven['nodes']}
+    # Retired nodes are replay history. An edge from live work to a retired node still counts.
+    actual = {n['node_id']: n for n in graph['nodes'] if n['state'] not in TERMINAL}
+    found = []
+    if extra := actual.keys() - expected.keys():
+        found.append(f'live nodes outside the proof: {", ".join(sorted(extra))}')
+    if missing := expected.keys() - actual.keys():
+        found.append(f'proven nodes missing from admission: {", ".join(sorted(missing))}')
+    preds, limits, exclusive = (model.get(key) for key in ('preds', 'limits', 'exclusive'))
+    if any(not isinstance(mapping, dict) or mapping.keys() != expected.keys()
+           for mapping in (preds, limits, exclusive)):
+        return found + ['the sealed Planner nodes differ from the TLC predecessor, limit or resource domains']
+    if {key for key, node in actual.items() if node['kind'] == 'deliver'} != set(model.get('delivers') or []):
+        found.append('delivery nodes differ from the TLC model')
+
+    by_contract = {n['node_id']: n for n in contracts['nodes']}
+    for key in sorted(actual.keys() & expected.keys()):
+        node, planned = actual[key], expected[key]
+        audited = set(preds[key])
+        if set(planned['depends_on']) != audited:
+            found.append(f'{key}: the sealed Planner edges differ from TLC {sorted(audited)}')
+        if set(node['depends_on']) != audited:
+            found.append(f'{key}: admitted predecessors {sorted(node["depends_on"])} differ from TLC {sorted(audited)}')
+        changed = [field for field in ('node_contract', 'kind', 'capability', 'resources', 'branch')
+                   if node.get(field) != planned.get(field)]
+        # A retained final is a host-checked refinement of its preliminary check.
+        check = node.get('preliminary_check') if node.get('final_contract') else node.get('check')
+        if check != planned.get('check'):
+            changed.append('preliminary check')
+        if changed:
+            found.append(f'{key}: admitted work differs in {", ".join(changed)}')
+        if node.get('hold'):
+            found.append(f'{key}: operator hold blocks modeled work')
+        if node['state'] in {'blocked', 'failed'}:
+            found.append(f'{key}: {node["state"]} work needs recovery before resuming')
+        if node['kind'] == 'build' and node['state'] != 'done' and node.get('node_contract') in by_contract:
+            prelim = by_contract[node['node_contract']]
+            bound = (prelim.get('node_limits') or {}).get('build_attempts')
+            # TLC's default attempts are abstract. Only an explicit build cap is a native job limit.
+            if bound is not None:
+                effective, _ = scheduler.effective_contract(host, task['task_id'], node, contracts, task)
+                budget = effective.get('node_limits') or {}
+                effective_bound = budget.get('build_attempts')
+                if bound != limits[key] or effective_bound is None or effective_bound > limits[key]:
+                    found.append(f'{key}: build attempt ceiling differs from TLC limit {limits[key]}')
+                elif scheduler.remaining_limits(host, task['task_id'], key, budget)['build_attempts'] <= 0:
+                    found.append(f'{key}: the admitted build attempt budget is exhausted')
+
+    try:
+        cap, _, worktrees = parallel.settings(task)
+    except ValueError as exc:
+        return found + [str(exc)]
+    proven_cap = model.get('max_parallel')
+    if type(proven_cap) is not int or cap > proven_cap:
+        found.append(f'runtime parallelism {cap} exceeds the TLC bound {proven_cap}')
+    if cap > 1:
+        hold = parallel.holds(task, worktrees)
+        pending = {key: hold(node) for key, node in actual.items() if key in exclusive and node['state'] != 'done'}
+        # Compare conflicts, since runtime resource names can describe the same lock differently.
+        for a, b in combinations(pending, 2):
+            if set(exclusive[a]).intersection(exclusive[b]) and not pending[a].intersection(pending[b]):
+                found.append(f'{a} and {b}: runtime lacks the mutual exclusion proven by TLC')
+    return found
+
+
 def reprove(nc_doc: dict[str, Any], model: dict[str, Any], directory: Path) -> list[str]:
     """Model-check the node contracts again with TLC (the planner's check) and compare the execution model with
     the one the deliverable claims. A deliverable that was not stored by the planner is trusted only this way."""
