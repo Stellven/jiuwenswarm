@@ -157,24 +157,26 @@ def source_failure(store, tmp_path, case, monkeypatch):
     if owner:
         store.create_task(dict(task_id='owner', objective='Shared ceiling', budget={'max_turns': 1, 'wall_clock_s': 300}))
     cap = {'scheduler': {'max_node_attempts': 1}} if case in {'cold-parallel', 'submitted-cap'} else {}
-    source = {}
-    if case.startswith('cap-gen6'):
-        from test_node_check import git
+    from test_node_check import git
 
-        checkout = store.home / 'agent-workspace' / 'source'
-        checkout.mkdir(parents=True)
-        (checkout / 'fixture.c').write_text('int index_a;\nint index_b;\n')
-        git(checkout, 'init', '-q')
-        git(checkout, 'add', 'fixture.c')
-        git(checkout, 'commit', '-qm', 'Offline source fixture')
-        source = dict(subpath='source', pre_integration_commit=git(checkout, 'rev-parse', 'HEAD'))
-        cap = {'scheduler': {'max_node_attempts': 3}, 'local_commits': True}
+    checkout = store.home / 'agent-workspace' / 'source'
+    checkout.mkdir(parents=True)
+    (checkout / 'fixture.c').write_text('int index_a;\nint index_b;\n')
+    git(checkout, 'init', '-q')
+    git(checkout, 'add', 'fixture.c')
+    git(checkout, 'commit', '-qm', 'Offline source fixture')
+    source = dict(subpath='source', pre_integration_commit=git(checkout, 'rev-parse', 'HEAD'))
+    if case.startswith('cap-gen6'):
+        cap = {'scheduler': {'max_node_attempts': 3}}
+    cap['local_commits'] = case != 'no-local-commits'
+    effects = ['process.exec', 'workspace.read']
+    if case != 'no-task-workspace-write':
+        effects.append('workspace.write')
     task = store.create_task(dict(task_id=task_id, objective=node['objective'], contract_id=contract,
                                  budget={'max_turns': 10, 'wall_clock_s': 300},
                                  constraints={'contract_sha256': sha256(Path(contract).read_bytes()).hexdigest(),
                                               'parallel': parallel, 'auto_finalize': False, **owner, **cap},
-                                 allowed_effects=['process.exec', 'workspace.read', 'workspace.write']
-                                 if source else ['process.exec'], **({'source': source} if source else {})))
+                                 allowed_effects=effects, source=source))
     taskgraph.seed_plan(store, task)
     store.advance_decision(task_id, 0, {'hypothesis': 'Verify fixture references'})
     assert scheduler.finalize(store, task_id, key, node_finalize.draft_final(node), 'Bind source map')['admitted']

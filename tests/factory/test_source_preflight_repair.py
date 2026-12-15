@@ -9,7 +9,8 @@ from test_scheduler_iteration_exhaustion import case, source_failure  # noqa: F4
 
 @pytest.mark.parametrize('case', ['cold-serial', 'cold-parallel', 'fix-zero', 'run-cap', 'wall-cap', 'node-cap',
                                  'owner-cap', 'node-hold', 'operator-hold', 'no-grant', 'empty-grants',
-                                 'stale-binding', 'submitted-cap', 'dispatch-guard', 'read-only', 'inspect-only'])
+                                 'stale-binding', 'submitted-cap', 'dispatch-guard', 'read-only', 'inspect-only',
+                                 'no-local-commits', 'no-task-workspace-write'])
 async def test_cold_source_preflight_respects_current_authority_and_budgets(store, source_failure, case, monkeypatch):
     from jiuwenswarm.factory import final_binding, run_pause, scheduler, scheduler_actions, taskgraph
     from jiuwenswarm.factory.controller import Controller

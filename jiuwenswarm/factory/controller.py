@@ -1188,6 +1188,9 @@ class Controller:
             return 'the node already requires operator action: ' + state['parallel_stuck'][key]
         if not task.get('budget'):
             return 'the run has no Actor budget'
+        if (task.get('constraints', {}).get('local_commits') is not True
+                or 'workspace.write' not in task.get('allowed_effects', ())):
+            return 'Source Workbench requires the existing task local_commits and workspace.write settings'
         remaining = self._remaining(task, state)
         if remaining['turns'] <= 0 or remaining['wall_clock_s'] <= 0:
             return 'the run or its campaign budget has no Actor turn or wall-clock time left'
