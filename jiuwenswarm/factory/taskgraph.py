@@ -758,7 +758,7 @@ def _post_load_repin(host, task, graph, attempts, previous, candidate, staged, p
 
 
 def _contract_repin(host, task, key, graph, attempts):
-    from .contract import load, load_for_task
+    from .contract import _resolve_for_task_target, load, load_for_task
     from .contract_v2 import file_sha256
     from .node_contract import from_contract
 
@@ -767,9 +767,10 @@ def _contract_repin(host, task, key, graph, attempts):
     if (not isinstance(before, dict) or not before.get('contract_sha256')
             or file_sha256(previous.path) != before['contract_sha256']):
         raise ValueError('Repinning requires the currently frozen contract')
-    candidate = load(key)
     if key == before.get('contract_revision'):
         return task, None
+    target = _resolve_for_task_target(dict(task, constraints=dict(before, contract_revision=key)), key)
+    candidate = load(target)
     if (candidate.get('schema'), candidate.get('contract_id')) != ('factory.contract/2', previous['contract_id']):
         raise ValueError('A checked-in revision must retain the format-2 contract identifier')
     if candidate['version'] <= previous['version']:
@@ -820,72 +821,79 @@ def operator_revise(store, task_id, reason, *, dry_run=False, expected_graph_rev
     covers the contract (a cycle, a missing dependency). A dry run computes and checks the same changes
     without recording them. With nothing to change no revision is recorded, so a second revise is a no-op.
     """
+    host = _host(store, task_id, write=not dry_run)
+    with host._transaction():
+        return _operator_revise(host, task_id, reason, dry_run=dry_run, expected_graph_rev=expected_graph_rev,
+                                contract_revision=contract_revision, readable=getattr(store, 'readable', ()))
+
+
+def _operator_revise(host, task_id, reason, *, dry_run=False, expected_graph_rev=None, contract_revision=None,
+                     readable=()):
+    """Apply the checked revision inside the caller's write transaction."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError('Operator patches need a reason')
     from .contract import load_for_task
     from .node_contract import for_task
     from .planner import contract_gate
     from .scheduler import recorded_finals
-    host = _host(store, task_id, write=not dry_run)
-    with host._transaction():
-        graph = plan_get(host, task_id)
-        if expected_graph_rev is not None and expected_graph_rev != graph['rev']:
-            raise StaleRevision('Current plan revision differs from expected_graph_rev')
-        old_task = task = host.get_task(task_id)
-        if not task.get('contract_id'):
-            raise ValueError(f'Task {task_id} has no task contract to revise against')
-        repin = None
-        if contract_revision is not None:
-            if not isinstance(contract_revision, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', contract_revision):
-                raise ValueError('Supply a checked-in contract revision name without its extension')
-            attempts = [dict(row) for row in host._db.execute(
-                'SELECT attempt_id, kind, state, request FROM attempts WHERE task_id=?', (task_id,))]
-            for attempt in attempts:
-                attempt['request'] = json.loads(attempt['request'])
-            task, repin = _contract_repin(host, task, contract_revision, graph, attempts)
-        contracts = for_task(task)
-        if contracts is None:
-            raise ValueError(f'Contract {task["contract_id"]} has no node contracts to revise against')
-        contract = load_for_task(task, task['contract_id'])
-        contract_id = contract.get('contract_id', task['contract_id'])
-        stated = f'{reason.strip()} (contract {contract_id} version {contract.get("version", "?")})'
-        nodes = {n['node_id']: n for n in graph['nodes']}
-        busy = set()  # nodes with live attempts (capped jobs of other nodes may keep running through a revise)
-        for attempt_id, request in host._db.execute(
-                "SELECT attempt_id, request FROM attempts WHERE task_id=? AND state IN ('queued','running','cancel_requested')",
-                (task_id,)):
-            busy |= {k for k, n in nodes.items() if attempt_id in n['attempt_ids']}
-            busy.add(json.loads(request or '{}').get('node_id'))
-        changes, problems = revise_changes(task, nodes, contracts, recorded_finals(host, task_id), stated, busy)
-        if problems:
-            raise ValueError('Revise refused, nothing changed: ' + '; '.join(problems))
-        result = dict(schema='factory.revise/1', task_id=task_id, contract_id=contract_id,
-                      contract_version=contract.get('version'), graph_rev_before=graph['rev'], changes=changes,
-                      dry_run=bool(dry_run), applied=False)
-        if repin:
-            result['contract_pin'] = repin
-            if 'preview' in repin:
-                repin['preview'] = dict(repin['preview'], graph_changes=[change['node_id'] for change in changes])
-        if not changes and not repin:
-            return dict(result, graph_rev=graph['rev'], graph=graph)
-        try:
-            if dry_run:  # the same checks as a recorded revision, on a detached copy
-                trial = json.loads(encoded(nodes))
-                if changes:
-                    _apply(trial, {'revise': changes}, 0, task.get('component_cc'), operator=True)
-                contract_gate(host, task_id, trial, task=task)
-                return dict(result, graph_rev=graph['rev'], graph=_view(task_id, graph['rev'], trial, graph['history']))
-            if repin:
-                host._record_contract_revision(old_task, task, dict(repin, reason=stated, graph_rev_before=graph['rev'],
-                                                                  graph_rev_after=graph['rev'] + bool(changes)))
+    graph = plan_get(host, task_id)
+    if expected_graph_rev is not None and expected_graph_rev != graph['rev']:
+        raise StaleRevision('Current plan revision differs from expected_graph_rev')
+    old_task = task = host.get_task(task_id)
+    if not task.get('contract_id'):
+        raise ValueError(f'Task {task_id} has no task contract to revise against')
+    repin = None
+    if contract_revision is not None:
+        if not isinstance(contract_revision, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', contract_revision):
+            raise ValueError('Supply a checked-in contract revision name without its extension')
+        attempts = [dict(row) for row in host._db.execute(
+            'SELECT attempt_id, kind, state, request FROM attempts WHERE task_id=?', (task_id,))]
+        for attempt in attempts:
+            attempt['request'] = json.loads(attempt['request'])
+        task, repin = _contract_repin(host, task, contract_revision, graph, attempts)
+    contracts = for_task(task)
+    if contracts is None:
+        raise ValueError(f'Contract {task["contract_id"]} has no node contracts to revise against')
+    contract = load_for_task(task, task['contract_id'])
+    contract_id = contract.get('contract_id', task['contract_id'])
+    stated = f'{reason.strip()} (contract {contract_id} version {contract.get("version", "?")})'
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    busy = set()  # nodes with live attempts (capped jobs of other nodes may keep running through a revise)
+    for attempt_id, request in host._db.execute(
+            "SELECT attempt_id, request FROM attempts WHERE task_id=? AND state IN ('queued','running','cancel_requested')",
+            (task_id,)):
+        busy |= {k for k, n in nodes.items() if attempt_id in n['attempt_ids']}
+        busy.add(json.loads(request or '{}').get('node_id'))
+    changes, problems = revise_changes(task, nodes, contracts, recorded_finals(host, task_id), stated, busy)
+    if problems:
+        raise ValueError('Revise refused, nothing changed: ' + '; '.join(problems))
+    result = dict(schema='factory.revise/1', task_id=task_id, contract_id=contract_id,
+                  contract_version=contract.get('version'), graph_rev_before=graph['rev'], changes=changes,
+                  dry_run=bool(dry_run), applied=False)
+    if repin:
+        result['contract_pin'] = repin
+        if 'preview' in repin:
+            repin['preview'] = dict(repin['preview'], graph_changes=[change['node_id'] for change in changes])
+    if not changes and not repin:
+        return dict(result, graph_rev=graph['rev'], graph=graph)
+    try:
+        if dry_run:  # the same checks as a recorded revision, on a detached copy
+            trial = json.loads(encoded(nodes))
             if changes:
-                view = _apply_patch(host, task_id, {'revise': changes}, graph['rev'], 0,
-                                    readable=getattr(store, 'readable', ()), operator=True)
-            else:
-                contract_gate(host, task_id, nodes)
-                view = graph
-        except ValueError as exc:
-            raise ValueError(f'Revise refused, nothing changed: {exc}') from None
+                _apply(trial, {'revise': changes}, 0, task.get('component_cc'), operator=True)
+            contract_gate(host, task_id, trial, task=task)
+            return dict(result, graph_rev=graph['rev'], graph=_view(task_id, graph['rev'], trial, graph['history']))
+        if repin:
+            host._record_contract_revision(old_task, task, dict(repin, reason=stated, graph_rev_before=graph['rev'],
+                                                              graph_rev_after=graph['rev'] + bool(changes)))
+        if changes:
+            view = _apply_patch(host, task_id, {'revise': changes}, graph['rev'], 0,
+                                readable=readable, operator=True)
+        else:
+            contract_gate(host, task_id, nodes)
+            view = graph
+    except ValueError as exc:
+        raise ValueError(f'Revise refused, nothing changed: {exc}') from None
     return dict(result, applied=True, graph_rev=view['rev'], graph=view)
 
 

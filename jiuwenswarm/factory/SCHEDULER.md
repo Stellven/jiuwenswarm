@@ -180,9 +180,16 @@ the release and qualified actor capabilities for this node.
 
 The replan capability takes node_id, reason, evidence_ids, and optionally plan_patch.
 The patch accepts add, update and cancel lists. An update changes dependencies.
-With no patch, FACTORY_REPLANNER receives the task, contract, node contracts and
-request. It can return a checked-in contract_revision. Without a replanner the
-request appears in FACTORY_HOME/REPLAN.md.
+The request pauses the task. With no patch or configured override, a task with a
+Planner handoff uses the built-in Planner. The host checks the current graph and
+task revisions, then commits the verified contract pin, retained contract bytes,
+replan result and release of the matching Scheduler pause together. The same task
+can then continue. An explicit operator pause stays in force.
+
+A custom FACTORY_REPLANNER receives the task, contract, node contracts and
+request. It can surface the request or return a checked-in contract_revision for
+admission. The operator resumes the task after custom handling. When replanning
+is disabled or unavailable, the request appears in FACTORY_HOME/REPLAN.md.
 
 The end_run capability takes node_id, reason and evidence_ids. The final run record
 links the deciding failure to the stop reason. Capsule sign-offs and node verdicts

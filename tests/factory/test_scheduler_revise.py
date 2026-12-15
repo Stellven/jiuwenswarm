@@ -339,7 +339,7 @@ def test_a_capsule_request_goes_to_a_configured_cc_factory(failing, monkeypatch,
 
 def replanner(task, contract, node_contracts, request):
     replanner.seen = request
-    return {'contract_revision': 'rv-replanned'}
+    return {'outcome': 'surfaced'}
 
 
 def test_a_replan_pauses_the_run_and_goes_to_the_planner_seam(failing, monkeypatch):
@@ -351,14 +351,10 @@ def test_a_replan_pauses_the_run_and_goes_to_the_planner_seam(failing, monkeypat
     assert scheduler_actions.run_replans(failing, 'rv')[0]['outcome'] == 'surfaced'
     assert 'split it' in (failing.home / 'REPLAN.md').read_text()
     assert scheduler_actions.run_replans(failing, 'rv') == []  # once per request
-    applied = []
-    from jiuwenswarm.factory import taskgraph
-    monkeypatch.setattr(taskgraph, 'operator_revise',
-                        lambda store, task_id, reason, **kw: applied.append((reason, kw)) or {'rev': 99})
     monkeypatch.setenv('FACTORY_REPLANNER', 'test_scheduler_revise:replanner')
     scheduler_actions.request_replan(failing, 'rv', 'integrate', 'a node is missing', [check])
     done = scheduler_actions.run_replans(failing, 'rv')
-    assert done[0]['outcome'] == 'revised' and applied[0][1] == {'contract_revision': 'rv-replanned'}
+    assert done[0]['outcome'] == 'surfaced' and done[0]['target'] == 'replanner'
     assert replanner.seen['reason'] == 'a node is missing' and run_pause.current(failing, 'rv')  # the operator resumes
 
 

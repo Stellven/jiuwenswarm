@@ -23,9 +23,9 @@ notes so far. The agent may then, each action checked by control code here and r
   decomposition, a missing node). The request is recorded and the run pauses. ``run_replans`` (the controller) then
   calls the replanning seam ``FACTORY_REPLANNER=module:function`` as ``function(task, contract, node_contracts,
   request)``; it returns ``{"contract_revision": "<checked-in revision name>"}`` (new preliminary node contracts)
-  and the factory applies it with the operator revise machinery (``taskgraph.operator_revise``: one atomic graph
-  revision; done nodes whose contracts survive are kept). Without a replanner the request is written to
-  FACTORY_HOME/REPLAN.md. The run stays paused until the operator resumes it.
+  and the factory checks it with the operator revise machinery. The built-in Planner returns a verified revision
+  whose admission can release the matching Scheduler pause. A custom replanner leaves resume to the operator.
+  Without a replanner the request is written to FACTORY_HOME/REPLAN.md.
 
 * ``reopen`` (``reopen_for_merge``, parallel execution with worktrees): the accepted diffs of a join's predecessors
   did not combine (a ``node_merge`` conflict record, parallel.py). The open conflict is a revise candidate of the
@@ -1268,11 +1268,12 @@ def planner_capsule_advice(host, task_id, node_id):
 
 def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-agent', *, turn=None, plan_patch=None):
     """Record a replan request and pause the run; the controller then calls the replanning seam (run_replans)."""
-    from .run_pause import pause
+    from . import run_pause
     from .scheduler import _refuse
     if hasattr(store, '_check'):
         store._check(task_id, write=True)
     host = _host(store)
+    pause = None
     with host._transaction():
         task, graph, node, contracts, prelim = _context(host, task_id, node_id)
         _, stale = _turn_state(host, task, task_id, node, graph, prelim, turn)  # a paused run may still be replanned
@@ -1290,9 +1291,14 @@ def request_replan(store, task_id, node_id, reason, evidence_ids, by='scheduler-
             return dict(admitted=False, problems=found)
         row = host_record(host, task_id, REPLAN_KIND, dict(
             node_id=node_id, reason=reason, evidence_ids=evidence_ids, by=by, at=now, graph_rev=graph['rev'],
-            plan_patch=plan_patch, turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
+            task_revision=task['revision'], plan_patch=plan_patch,
+            turn_id=turn.split('.')[0] if isinstance(turn, str) else None), by=by, module=MODULE,
             limitations='A scheduler request to adjust the plan or return it to the planner.')
-    pause(host, task_id, f'Replan {row["obs_id"]}: ' + reason.strip()[:300], by=by)
+        if run_pause.current(host, task_id) is None:
+            pause = run_pause._record(host, task_id, dict(action='pause', by=by, at=now, cancel_jobs=False,
+                reason=f'Replan {row["obs_id"]}: {reason.strip()[:300]}', replan_request=row['obs_id']))
+    if pause:
+        run_pause._write_current(host, task_id, pause)
     return dict(admitted=True, outcome='replan_requested', request_id=row['obs_id'])
 
 
@@ -1334,10 +1340,27 @@ def _replan_changes(host, task_id, graph, patch, reason):
     return changes
 
 
+def _matching_replan_pause(pause, request, *, legacy=False):
+    return bool(pause and pause['by'] == request['by'] and (
+        pause.get('replan_request') == request['obs_id'] or (
+            legacy and 'task_revision' not in request and
+            pause['reason'] == f'Replan {request["obs_id"]}: {request["reason"].strip()[:300]}')))
+
+
+def _release_replan_pause(host, task_id, request, reason, *, legacy=False):
+    from . import run_pause
+    pause = run_pause.current(host, task_id)
+    if _matching_replan_pause(pause, request, legacy=legacy):
+        return run_pause._record(host, task_id, dict(action='resume', by='controller', at=time.time(), reason=reason,
+                                 pause=pause['obs_id'], replan_request=request['obs_id']))
+    return None
+
+
 def _apply_replan(host, task_id, request):
     from .taskgraph import _apply_patch, plan_get
-    from .run_pause import current, resume
     with host._transaction():
+        if not _replan_pending(host, task_id, request):
+            return None
         graph = plan_get(host, task_id)
         if graph['rev'] != request['graph_rev']:
             raise ValueError('The plan changed since the scheduler requested its patch')
@@ -1346,9 +1369,7 @@ def _apply_replan(host, task_id, request):
         result = host_record(host, task_id, REPLAN_DONE_KIND, dict(request_id=request['obs_id'],
                              outcome='revised', graph_rev=view['rev'], at=time.time()),
                              by='controller', module=MODULE, limitations='The graph admitted the scheduler plan patch.')
-    paused = current(host, task_id)
-    if paused and paused['by'] == request['by'] and paused['reason'].startswith(f'Replan {request["obs_id"]}:'):
-        resume(host, task_id, 'scheduler plan patch admitted', by='controller')
+        _release_replan_pause(host, task_id, request, 'scheduler plan patch admitted', legacy=True)
     return result
 
 
@@ -1357,6 +1378,90 @@ def open_replans(store, task_id):
     handled = {v.get('request_id') for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)
                if v['outcome'] == 'revised' or (v['outcome'] == 'surfaced' and v.get('target') == 'replanner')}
     return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, REPLAN_KIND) if o not in handled]
+
+
+def _replan_pending(host, task_id, request):
+    return any(row['obs_id'] == request['obs_id'] for row in open_replans(host, task_id))
+
+
+def _check_replan_revision(host, task_id, request, task_revision):
+    from .taskgraph import plan_get
+    require_running(host, task_id)
+    if plan_get(host, task_id)['rev'] != request['graph_rev'] or host.get_task(task_id)['revision'] != task_revision:
+        raise ValueError('The task or graph changed since the scheduler requested its replan')
+
+
+def _admit_planner_replan(host, task_id, request, task_revision, result, revision, verified):
+    from hashlib import sha256
+    from .contract import load
+    from .redact import sanitize
+    from .taskgraph import _operator_revise
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', revision):
+        raise ValueError('Supply a checked-in contract revision name without its extension')
+    path = host.home / 'planner_handoff' / 'revisions' / f'{revision}.json'
+    if verified is not None:
+        if verified.request_id != request['obs_id'] or path.resolve() != path:
+            raise ValueError('The verified revision does not belong to this replan request')
+    elif not path.is_file():
+        path = load(revision).path  # a configured external replanner may use a checked-in revision
+    with path.open('rb') as source:
+        data = source.read()
+        if verified is not None:
+            os.fsync(source.fileno())
+    if verified is not None:
+        host._fsync_dir(path.parent)
+        host._fsync_dir(path.parent.parent)
+    digest = sha256(data).hexdigest()
+    if verified is not None and digest != verified.contract_sha256:
+        raise ValueError('The verified replan contract changed before admission')
+    document = json.loads(data)
+    if sanitize(document) != document:
+        raise ValueError('Release contract contains credential material and cannot be retained')
+    artifact_id = 'release-contract:' + digest
+    with host.stage_artifact(task_id, artifact_id, data, 'application/json', None) as register:
+        with host._transaction():
+            if not _replan_pending(host, task_id, request):
+                return None
+            _check_replan_revision(host, task_id, request, task_revision)
+            admission = _operator_revise(host, task_id, 'replan: ' + request['reason'][:300],
+                                         expected_graph_rev=request['graph_rev'], contract_revision=revision)
+            if (not admission['applied'] or (admission.get('contract_pin') or {}).get('contract_sha256') != digest
+                    or (verified is not None and admission['contract_version'] != verified.contract_version)):
+                raise ValueError('The replan did not admit the new pinned contract')
+            register()
+            artifact = host.read_artifact(task_id, artifact_id)
+            if not artifact['complete'] or artifact['sha256'] != digest:
+                raise ValueError('The admitted replan contract artifact is not pinned')
+            revised = host_record(host, task_id, REPLAN_DONE_KIND,
+                                  dict(result, outcome='revised', graph_rev=admission['graph_rev'],
+                                       contract_revision=revision, contract_artifact=artifact_id),
+                                  by='controller', module=MODULE, limitations='Admitted planner contract revision.')
+            if verified is not None and request['by'] == 'scheduler-agent':
+                _release_replan_pause(host, task_id, request, 'verified planner revision admitted')
+            return revised
+
+
+def _record_replan_response(host, task_id, request, result):
+    from . import run_pause
+    note = None
+    with host._transaction():
+        if run_end(host, task_id) or not _replan_pending(host, task_id, request):
+            return False
+        if reason := result.get('stop_reason'):
+            paused = run_pause.current(host, task_id)
+            if paused is None or _matching_replan_pause(paused, request, legacy=True):
+                details = dict(reason=reason, cancel_jobs=False)
+                if paused:
+                    details.update(reason=paused['reason'] + '\n' + reason, supersedes=paused['obs_id'],
+                                   cancel_jobs=paused['cancel_jobs'])
+                note = run_pause._record(host, task_id, dict(details, action='pause', by='scheduler', at=time.time()))
+            result['held_pause'] = (note or paused)['obs_id']
+        host_record(host, task_id, REPLAN_DONE_KIND, result, by='controller', module=MODULE,
+                    limitations='What the planner seam did with a replan request.')
+    if note:
+        run_pause._write_current(host, task_id, note)
+    return True
 
 
 DEFAULT_REPLANNER = 'jiuwenswarm.factory.ai_planner:replan_for_scheduler'
@@ -1376,11 +1481,10 @@ def _replanner():
 
 def run_replans(store, task_id):
     """Deliver open requests to the replanner, pausing on failure so the operator can repair and retry."""
+    from . import run_pause
     from .contract import load_for_task
     from .node_contract import for_task
-    from .run_pause import current
     from .store import NotFound
-    from .taskgraph import operator_revise, plan_get
     host = _host(store)
     results = []
     history = [v for _, v, _ in _records(host, task_id, REPLAN_DONE_KIND)]
@@ -1388,13 +1492,15 @@ def run_replans(store, task_id):
     operator_notes = {v['request_id'] for v in history if v.get('file')}
     for request in open_replans(host, task_id):
         last = previous.get(request['obs_id'], {})
-        paused = current(host, task_id)
-        if paused and last.get('stop_reason') and last['stop_reason'] in paused['reason']:
+        paused = run_pause.current(host, task_id)
+        if paused and last.get('stop_reason') and (last.get('held_pause') == paused['obs_id']
+                                                   or last['stop_reason'] in paused['reason']):
             continue  # retry the failed planner call after the operator resumes
         result = dict(request_id=request['obs_id'], at=time.time())
         try:
             if request.get('plan_patch') is not None:
-                results.append(_apply_replan(host, task_id, request))
+                if applied := _apply_replan(host, task_id, request):
+                    results.append(applied)
                 continue
             planner = _replanner()
             if planner is None and os.environ.get('FACTORY_REPLANNER', '').strip().lower() not in {'none', 'off', '0', 'false'}:
@@ -1412,7 +1518,10 @@ def run_replans(store, task_id):
                               f'{task_id} "<reason>" --contract-revision <name>, and resume.\n\n')
                 result.update(outcome='surfaced', target='operator', file=str(path))
             else:
+                from .ai_planner import VerifiedReplan, replan_for_scheduler
                 task = host.get_task(task_id)
+                task_revision = request.get('task_revision', task['revision'])
+                _check_replan_revision(host, task_id, request, task_revision)
                 contract, nodes = load_for_task(task, task['contract_id']), for_task(task)
                 try:
                     advice = planner_capsule_advice(host, task_id, request['node_id'])
@@ -1423,34 +1532,34 @@ def run_replans(store, task_id):
                 if advice:
                     result['capsule_advice'] = advice
                     request = dict(request, capsule_advice=advice)
+                if not _replan_pending(host, task_id, request):
+                    continue
                 answer = planner(task, contract, nodes, request)
-                revision = answer.get('contract_revision') if isinstance(answer, dict) else None
-                if isinstance(answer, dict) and answer.get('outcome') == 'surfaced' and not revision:
+                verified = None
+                if planner is replan_for_scheduler and type(answer) is VerifiedReplan:
+                    verified = answer
+                    revision = answer.contract_revision
+                elif (planner is not replan_for_scheduler and isinstance(answer, dict)
+                      and answer.get('outcome') in (None, 'revised')):
+                    revision = answer.get('contract_revision')
+                else:
+                    revision = None
+                if isinstance(answer, dict) and answer.get('outcome') == 'surfaced':
                     result.update(outcome='surfaced', target='replanner')
                 elif not isinstance(revision, str) or not revision:
                     result.update(outcome='no_plan', answer=str(answer)[:500])
                 else:
-                    operator_revise(host, task_id, 'replan: ' + request['reason'][:300], contract_revision=revision)
-                    try:
-                        updated_task = host.get_task(task_id)
-                        revised_doc = load_for_task(updated_task, updated_task['contract_id'])
-                        rev_bytes = revised_doc.path.read_bytes()
-                        rev_sha = hashlib.sha256(rev_bytes).hexdigest()
-                        host.put_artifact(task_id, 'release-contract:' + rev_sha, rev_bytes, 'application/json', None)
-                    except Exception:  # noqa: BLE001 - mock operator_revise in unit tests need not repin a file
-                        pass
-                    result.update(outcome='revised', contract_revision=revision,
-                                  graph_rev=plan_get(host, task_id)['rev'])
+                    if admitted := _admit_planner_replan(host, task_id, request, task_revision, result, revision, verified):
+                        results.append(admitted)
+                    continue
         except Exception as exc:  # noqa: BLE001 - a failed replan is recorded once; the run stays paused
             result.update(outcome='error', error=f'{type(exc).__name__}: {exc}'[:500])
         if result['outcome'] in ('no_plan', 'error'):
             reason = 'no plan returned: ' + result['answer'] if result['outcome'] == 'no_plan' else result['error']
             result['stop_reason'] = f'Replan request {request["obs_id"]}: {reason}'
-        host_record(host, task_id, REPLAN_DONE_KIND, result, by='controller', module=MODULE,
-                    limitations='What the planner seam did with a replan request.')
-        if 'stop_reason' in result:
-            _pause_request(host, task_id, result['stop_reason'])
-        results.append(result)
+        if _record_replan_response(host, task_id, request, result):
+            results.append(result)
+    run_pause.clear_replan_note(host, task_id)
     return results
 
 

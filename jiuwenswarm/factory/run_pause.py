@@ -47,8 +47,12 @@ def describe(record):
             f"{record['reason']}")
 
 
+def _heading(task_id, record):
+    return f'# Run paused: {task_id}\n\n{describe(record)}\n'
+
+
 def _write(host, task_id, record):
-    lines = [f'# Run paused: {task_id}', '', describe(record), '',
+    lines = [_heading(task_id, record),
              'Running jobs were ' + ('cancelled.' if record.get('cancel_jobs') else 'left to finish; the next run records them.'),
              '', 'While paused, fix the run with the operator commands (all record host operator records):',
              f'    jiuwenswarm-factory revise {task_id} "<reason>" [--dry-run]   # apply the current contract revision',
@@ -56,6 +60,35 @@ def _write(host, task_id, record):
              '', 'Then resume (lifts the pause and runs the controller again):',
              f'    jiuwenswarm-factory resume {task_id} "<reason>"', '']
     Path(host.home, FILE).write_text('\n'.join(lines), encoding='utf-8')
+
+
+def _write_current(host, task_id, record):
+    with host._transaction(inject=False):
+        if current(host, task_id) == record:
+            _write(host, task_id, record)
+
+
+def clear_replan_note(host, task_id):
+    """Reconcile the advisory note after a committed replan resume, including on retry."""
+    from .store import PersistenceFailed
+
+    path = Path(host.home, FILE)
+    if not path.is_file():
+        return
+    history = records(host, task_id)
+    if len(history) < 2:
+        return
+    pause, resume = history[-2:]
+    if resume['action'] != 'resume' or not resume.get('replan_request') or resume['pause'] != pause['obs_id']:
+        return
+    try:
+        with host._transaction(inject=False):
+            if (records(host, task_id)[-1] == resume and path.is_file()
+                    and path.read_text(encoding='utf-8').startswith(_heading(task_id, pause))):
+                path.unlink()
+    except (PersistenceFailed, UnicodeError):
+        # The note is advisory. The committed pause history governs dispatch.
+        pass
 
 
 def _record(host, task_id, values):
@@ -84,7 +117,7 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
             host_record(host, task_id, ACTOR_UNAVAILABLE, unworked, by='controller', module=__name__,
                         limitations='The actor service was unavailable. Its turn reservation is uncharged.')
         now = current(host, task_id)
-        if now:
+        if now and not (by == 'operator' and now['by'] == 'scheduler-agent' and now.get('replan_request')):
             return dict(now, already=True)
         record = _record(host, task_id, dict(action='pause', reason=reason.strip(), by=by, at=time.time(),
                                              cancel_jobs=bool(cancel_jobs)))
@@ -94,12 +127,15 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
 
 def resume(host, task_id, reason='', by='operator'):
     """Record the end of the pause in force; None when the run is not paused."""
-    now = current(host, task_id)
-    if not now:
-        return None
-    record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator', by=by,
-                                         at=time.time(), pause=now['obs_id']))
-    path = Path(host.home, FILE)
-    if path.exists() and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
-        path.unlink()
+    with host._transaction():
+        now = current(host, task_id)
+        if not now:
+            return None
+        record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator',
+                                             by=by, at=time.time(), pause=now['obs_id']))
+    with host._transaction(inject=False):
+        path = Path(host.home, FILE)
+        if (not current(host, task_id) and path.is_file()
+                and path.read_text(encoding='utf-8').startswith(_heading(task_id, now))):
+            path.unlink()
     return record

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+from dataclasses import dataclass
 import hashlib
 import inspect
 import json
@@ -2039,13 +2040,23 @@ def _run_coro_sync(coro):
     return box.get('result')
 
 
-def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict, *, invoke=None) -> dict:
+@dataclass(frozen=True)
+class VerifiedReplan:
+    request_id: str | None
+    contract_revision: str
+    contract_version: int
+    contract_sha256: str
+    replan_dir: Path
+
+
+def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict,
+                         *, invoke=None) -> VerifiedReplan:
     """Default in-process ``FACTORY_REPLANNER`` hook (`scheduler_actions.py` -> `ai_planner`).
 
     Re-synthesizes a TLC-verified Plan IR / node-contracts revision incorporating the scheduler's
     replan reason and evidence, writes a strictly incremented `factory.contract/2` revision under
     `<home>/planner_handoff/revisions/`, registers it with `extensions.register_contract_dir`, and
-    returns `{'contract_revision': <rev_key>}` for `taskgraph.operator_revise`.
+    returns the exact verified revision for Scheduler admission.
     """
     from . import extensions, scheduler_handoff
 
@@ -2103,7 +2114,15 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
         err = (status or {}).get('error') if isinstance(status, dict) else 'unknown error'
         raise RuntimeError(f'Replanner synthesis did not succeed (state={(status or {}).get("state")!r}: {err})')
 
-    synthesized_contract = json.loads((replan_dir / 'contract.json').read_text(encoding='utf-8'))
+    digests = {}
+    for name in scheduler_handoff.DELIVERABLE:
+        document, data = scheduler_handoff._read(replan_dir / name)
+        digests[name] = _sha(data)
+        if name == 'graph.json':
+            provenance = scheduler_handoff.validate_verified_graph(document)
+        elif name == 'contract.json':
+            synthesized_contract = document
+    scheduler_handoff._accepted_provenance(replan_dir, provenance, digests, replan_dir.name, meta.get('source_intent_id'))
     new_nc = copy.deepcopy(node_contract.from_contract(synthesized_contract) or {})
     if isinstance(node_contracts, dict) and node_contracts.get('staged_release') and not new_nc.get('staged_release'):
         new_nc['staged_release'] = copy.deepcopy(node_contracts['staged_release'])
@@ -2128,16 +2147,13 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
     if rev_path.exists():
         rev_key = f'{base_cid}-replan-v{next_ver}-{uuid.uuid4().hex[:6]}'
         rev_path = revisions_dir / f'{rev_key}.json'
-    _write(rev_path, revised_contract)
+    revision_text = json.dumps(revised_contract, indent=2, ensure_ascii=False) + '\n'
+    _write(rev_path, revision_text)
 
     if (replan_dir / 'ir.json').is_file():
         _write(handoff / 'ir.json', json.loads((replan_dir / 'ir.json').read_text(encoding='utf-8')))
 
-    return {
-        'contract_revision': rev_key,
-        'contract_version': next_ver,
-        'replan_dir': str(replan_dir),
-    }
+    return VerifiedReplan(request.get('obs_id'), rev_key, next_ver, _sha(revision_text.encode('utf-8')), replan_dir)
 
 
 def main_footage(

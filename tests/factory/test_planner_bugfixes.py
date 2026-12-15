@@ -1620,8 +1620,8 @@ def test_audit_fixes_smoke_negation_schema_fallback_replan_and_model_routing(tmp
         {'node_id': 'build_candidate', 'reason': 'retry clean image build', 'obs_id': 'obs-1'},
         invoke=replan_invoke,
     )
-    assert replan_res['contract_version'] == 2
-    assert (bundle_home / 'planner_handoff' / 'revisions' / f"{replan_res['contract_revision']}.json").is_file()
+    assert replan_res.contract_version == 2
+    assert (bundle_home / 'planner_handoff' / 'revisions' / f'{replan_res.contract_revision}.json').is_file()
 
     # 5. [P2-2] Direct ai_planner.synthesize() honors FACTORY_AGENT_OPENAI_BASE_URL + FACTORY_PLANNER_MODEL via default_model_invoke()
     monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:18081/v1')

@@ -1053,7 +1053,7 @@ class LocalLabAndWorkerStub:
 
 def test_seam2_live_owned_checkout_mirror_and_in_process_replanner(tmp_path: Path, monkeypatch):
     import subprocess
-    from jiuwenswarm.factory import scheduler_actions
+    from jiuwenswarm.factory import run_pause, scheduler_actions
 
     # 1. Create a real local git mirror for llama.cpp and capture its 40-char commit SHA
     mirror_root = tmp_path / 'git-mirrors'
@@ -1164,6 +1164,9 @@ def test_seam2_live_owned_checkout_mirror_and_in_process_replanner(tmp_path: Pat
         done = scheduler_actions.run_replans(ctrl.store, tid)
         assert len(done) == 1
         assert done[0]['outcome'] == 'revised', done
+        assert run_pause.current(ctrl.store, tid) is None
+        artifact = ctrl.store.read_artifact(tid, done[0]['contract_artifact'])
+        assert artifact['sha256'] == ctrl.store.get_task(tid)['constraints']['contract_sha256']
         assert not (sched_home / 'REPLAN.md').exists()
         updated_graph = {n['node_id'] for n in ctrl.store._db.execute(
             "SELECT record FROM evidence WHERE task_id=? AND type='plan' ORDER BY cursor DESC LIMIT 1", (tid,)
