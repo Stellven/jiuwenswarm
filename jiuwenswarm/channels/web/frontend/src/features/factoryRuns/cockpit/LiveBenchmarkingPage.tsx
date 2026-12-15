@@ -240,6 +240,7 @@ export function LiveBenchmarkingPage({
     () => scopedLabSeries(snapshot, HARDWARE_MODEL_PROFILES['spark-gb10']),
     [snapshot],
   );
+  const ledgerSeries = useWavePlot ? scopedLabSeries(snapshot, activeProfile) : sparkSeries;
   const dualGeom = useMemo(() => computeDualLogLogRoofline(sparkSeries), [sparkSeries]);
   const waveGeom = useMemo(
     () => computeWaveDualLogLogRoofline(cdrWaves?.waves ?? [], HARDWARE_MODEL_PROFILES['bluezone-sm89']),
@@ -1465,13 +1466,12 @@ export function LiveBenchmarkingPage({
         onJumpToIntake={onOpenWaveIntake ? () => onOpenWaveIntake() : undefined}
       />
 
-      {/* Spark Lab Configuration Results & Pareto Ledger */}
       {series.length > 0 && (
         <div className="ck-card" data-testid="benchmark-ledger-table">
           <div className="ck-card-title">
             <span>Lab Configuration Results &amp; Pareto Ledger (Click Any Row to Focus)</span>
-            <span className="ck-pill ck-pill-muted ck-mono">
-              {dualGeom.points.length} comparable Spark measurements · {series.filter((point) => point.status === 'running').length} in flight
+            <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-benchmark-ledger-scope">
+              {activeProfile.shortName} · {ledgerSeries.filter((point) => point.measured).length} measured · {ledgerSeries.filter((point) => point.status === 'running').length} in flight
             </span>
           </div>
 
@@ -1490,9 +1490,14 @@ export function LiveBenchmarkingPage({
                 </tr>
               </thead>
               <tbody>
-                {[...series].reverse().map((item) => {
+                {ledgerSeries.length === 0 && (
+                  <tr>
+                    <td colSpan={8}>No Lab configuration results for {activeProfile.shortName}.</td>
+                  </tr>
+                )}
+                {[...ledgerSeries].reverse().map((item) => {
                   const seriesIdx = item.cycle - 1;
-                  const dp = pointByCycle.get(item.cycle);
+                  const dp = useWavePlot ? undefined : pointByCycle.get(item.cycle);
                   const stratumMeta = dp ? ROOFLINE_STRATUM_META[dp.stratum] : null;
                   const rowCls = dp?.isPareto ? 'winner-row' : dp?.gateVerdict === 'FAIL' ? 'blocked-row' : '';
                   return (

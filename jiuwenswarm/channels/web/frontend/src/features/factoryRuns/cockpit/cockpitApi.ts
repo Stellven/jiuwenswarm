@@ -712,6 +712,7 @@ const candidate = fields({
   target_profile: optional(string), model: optional(string),
   stack: fields({ C: string, D: string, R: string }),
   decode_tok_s: nullable(number), ttft_ms: nullable(number), vram_peak_mib: nullable(number), speedup_x: nullable(number),
+  tier1_decode_tok_s: optional(number),
   ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
   comparison_baseline: nullable(string), comparison_text: string,
   control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),

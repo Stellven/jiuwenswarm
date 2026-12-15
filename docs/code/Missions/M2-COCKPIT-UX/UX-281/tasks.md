@@ -22,3 +22,7 @@ Run 2026-12-14, repository root `/home/tcpuser01/worktrees/feat-281-ux-test-suit
 - V02 runs the exact pytest command in [the plan](plan.md) with `UX_AUDIT_DIR=/home/tcpuser01/studio-runs/tdd-sprint-2026-12-14/ux-audit-offline/`. Two passed, zero failed or skipped. The fixture has a measured wave and a previous completed campaign. The TDD failure log preserves the stale-snapshot reproduction before the stop-control fix.
 - V03 runs the exact pytest command prefixed by `BLUEZONE_LIVE=1`. Two passed, zero failed or skipped. Evidence is at `/home/tcpuser01/studio-runs/tdd-sprint-2026-12-14/ux-audit-live/`. The deployed launcher still exposes raw JSON and implementation terms. The live landing lacks the dedicated launch action. No kernel-profile view was available.
 - The existing Tailnet server test file passed all 12 tests with `COCKPIT_TEST_BUILT_SPA=1` and `pytest -o addopts="" -q tests/factory/test_cockpit_tailnet_server.py`. Both audit directories contain `pytest.log`, `ux-audit-report.json`, `ux-audit-report.md` and the screenshots. The offline directory also retains the server suite log.
+
+## December 15 isolated Cockpit fixes
+
+UX-281/B03, AC-001–003 and V02. The six assigned findings were fixed on `fix/cockpit-ux-p1-281`, based on `d3f545aa9`. The `test_issue_281_audit_fixes` browser cases passed for both audit viewport sizes. The target catalog was served by the isolated ASGI app and the remaining Studio reads and Lab data used fixtures. See the [completion summary](../../../../../UI_FIX_DONE.md) for the scoped changes and verification limits.

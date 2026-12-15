@@ -6,6 +6,7 @@ import {
   shortSha,
   type CockpitArtifactKind,
   type CockpitLoopTab,
+  type HardwareProfileId,
 } from './cockpitModel';
 import { CdrWaveIntakeCard } from './CdrWaveIntakeCard';
 import { PlannerDemoPlayer } from './PlannerDemoPlayer';
@@ -16,6 +17,7 @@ interface FactoryOverviewPanelProps {
   snapshot: CockpitSnapshot | null;
   selectedPoint?: LiveBenchmarkPoint | null;
   selectedLineage?: CockpitLineage | null;
+  launcherProfile: HardwareProfileId;
   subTab: FactorySubTab;
   onChangeSubTab: (sub: FactorySubTab) => void;
   onNavigate: (tab: CockpitLoopTab, sub?: string) => void;
@@ -27,6 +29,7 @@ export function FactoryOverviewPanel({
   snapshot,
   selectedPoint,
   selectedLineage,
+  launcherProfile,
   subTab,
   onChangeSubTab,
   onNavigate,
@@ -112,7 +115,7 @@ export function FactoryOverviewPanel({
         <CdrWaveIntakeCard
           cdrWaves={snapshot?.cdr_waves}
           continuousRuns={snapshot?.continuous_runs}
-          defaultProfile={activeProfile.id}
+          defaultProfile={launcherProfile}
         />
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
@@ -372,8 +375,8 @@ guards:
 
           <div className="ck-card">
             <div className="ck-card-title">
-              <span>Executable TaskGraph Topology (Click Any Node)</span>
-              <span className="ck-pill ck-pill-l1">build_candidate → deliver</span>
+              <span>TaskGraph Topology (Click Any Node)</span>
+              <span className="ck-pill ck-pill-muted" data-testid="factory-runs-planner-topology-example">EXAMPLE</span>
             </div>
             <svg viewBox="0 0 560 155" width="100%" xmlns="http://www.w3.org/2000/svg">
               <defs>
@@ -383,27 +386,23 @@ guards:
               </defs>
               <g style={{ cursor: 'pointer' }} onClick={() => onOpenArtifact('intent_contract')}>
                 <rect x="10" y="52" width="98" height="46" rx="9" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.8" />
-                <text x="59" y="72" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">prepare_env</text>
-                <text x="59" y="88" textAnchor="middle" fill="#059669" fontSize="9.2" fontWeight="700">DONE ✓</text>
+                <text x="59" y="79" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">prepare_env</text>
               </g>
               <line x1="108" y1="75" x2="144" y2="42" stroke="#2563eb" strokeWidth="2" markerEnd="url(#ck-pl-pa)" />
               <line x1="108" y1="75" x2="144" y2="108" stroke="#2563eb" strokeWidth="2" markerEnd="url(#ck-pl-pa)" />
               <g style={{ cursor: 'pointer' }} onClick={() => onOpenArtifact('plan_json')}>
                 <rect x="148" y="16" width="124" height="46" rx="9" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.8" />
-                <text x="210" y="36" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">build_candidate</text>
-                <text x="210" y="52" textAnchor="middle" fill="#059669" fontSize="9.2" fontWeight="700">CCv2 · VERIFIED ✓</text>
+                <text x="210" y="43" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">build_candidate</text>
               </g>
               <g style={{ cursor: 'pointer' }} onClick={() => onOpenArtifact('plan_json')}>
                 <rect x="148" y="86" width="124" height="46" rx="9" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.8" />
-                <text x="210" y="106" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">pack_weights</text>
-                <text x="210" y="122" textAnchor="middle" fill="#059669" fontSize="9.2" fontWeight="700">SHA-256 · BOUND ✓</text>
+                <text x="210" y="113" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">pack_weights</text>
               </g>
               <line x1="272" y1="39" x2="314" y2="70" stroke="#2563eb" strokeWidth="2" markerEnd="url(#ck-pl-pa)" />
               <line x1="272" y1="109" x2="314" y2="80" stroke="#2563eb" strokeWidth="2" markerEnd="url(#ck-pl-pa)" />
               <g style={{ cursor: 'pointer' }} onClick={() => onOpenArtifact('release_manifest')}>
                 <rect x="318" y="52" width="104" height="46" rx="9" fill="#eff6ff" stroke="#2563eb" strokeWidth="1.8" />
-                <text x="370" y="72" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">seal_release</text>
-                <text x="370" y="88" textAnchor="middle" fill="#059669" fontSize="9.2" fontWeight="700">SEALED ✓</text>
+                <text x="370" y="79" textAnchor="middle" fill="#1e3a8a" fontSize="10.5" fontWeight="800">seal_release</text>
               </g>
               <line x1="422" y1="75" x2="452" y2="75" stroke="#2563eb" strokeWidth="2.4" markerEnd="url(#ck-pl-pa)" />
               <g style={{ cursor: 'pointer' }} onClick={() => onChangeSubTab('scheduler')}>

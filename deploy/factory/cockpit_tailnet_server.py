@@ -235,6 +235,9 @@ def create_cockpit_app(
             'studio_socket_available': bool(resolved_socket and resolved_socket.exists()),
         }
 
+    # The target catalog is local to this checkout and does not require Studio's socket.
+    app.get('/api/factory/intent/targets')(intent_service.targets)
+
     # Proxy other read-only /api/factory/* routes (Intent / Planner / Scheduler / Runs / Capsules)
     # to the live production Studio Unix socket so switching tabs inside OpenJiuwenSwarm works seamlessly.
     @app.get('/api/factory/{subpath:path}')
