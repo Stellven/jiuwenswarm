@@ -4,7 +4,6 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import sys
-import time
 from uuid import uuid4
 
 import pytest
@@ -104,6 +103,9 @@ def test_typed_claim_is_bound_to_linked_candidate_and_exact_native_bytes(store, 
     for wrong in ({'refs': refs, 'source_claims': [claim]}, {'refs': dict(refs, source_claims=[claim])}):
         with pytest.raises(node_check.CheckError, match='values.workbench of the linked observation'):
             checks.start(TASK, NODE, 'cc:' + CC, candidates={OUTPUT: wrong}, step_claim='Misplaced proof', background=False)
+    retained = {'refs': dict(refs, source_claims=[claim])}
+    expected = node_check._sha(dict(kind='evidence', refs=retained['refs'], records=[store.read(TASK, obs_id)]))
+    assert node_check._subject(store, TASK, 'evidence', retained)[0] == expected
     assert not packets
     result = submit(obs_id)
     assert result['passed'], result
@@ -162,6 +164,13 @@ def test_typed_claim_is_bound_to_linked_candidate_and_exact_native_bytes(store, 
     refuse('wrong type', dict(claim, claim_type='fixture.other/1'))
     refuse('malformed claim', [claim])
     refuse('contradictory candidate', claim, commit='b' * 40)
+    refuse('contradictory binding', claim, binding='b' * 64)
+    refuse('contradictory generation', claim, generation={'final_generation': 99})
+
+    untracked = root / 'unclaimed.cpp'
+    untracked.write_text('Outside the certified extents.')
+    refuse('untracked checkout change', claim, dirty=False)
+    untracked.unlink()
 
     replacement = root / 'replacement.cpp'
     replacement.write_bytes(SOURCE)
@@ -172,47 +181,15 @@ def test_typed_claim_is_bound_to_linked_candidate_and_exact_native_bytes(store, 
     assert path.read_bytes() == data
 
 
-@pytest.mark.parametrize('fault', [None, 'missing-transport', 'foreign-dispatch', 'unscoped-native'])
-def test_historical_explicit_claim_needs_independent_native_scope(store, workbench_claim, fault):
-    root, archive, binding, catalog, _, _, submit, packets, args = workbench_claim
-    release = binding['releases'][CC]['release']
-    native = (Host(archive, resources=catalog.host.resources, session_grants=['process.exec'])
-              if fault == 'unscoped-native' else catalog.host)
-    scope = binding['digest']
-    start = time.time()
-    call_time = time.time()
-    result = actor_source_tools._recheck_ranges(native, release, scope, **args)
-    done = time.time()
-    ref = uuid4().hex
-    transport = dict(status='success', result=dict(isError=False, structuredContent=result, content=[]))
-    query = dict(task_id=TASK, node_id=NODE, checkout=str(root),
-                 dispatch='a' * 64 if fault == 'foreign-dispatch' else scope,
-                 node=dict(node_id=NODE, dispatch=scope, generation=dict(final=binding['final_digest'],
-                           final_generation=binding['generation'], reopen=binding['reopen'])))
-    journal = store.home / 'sessions' / (TASK + '.jsonl')
-    journal.parent.mkdir(exist_ok=True)
-    events = [
-        dict(event='turn.start', query=json.dumps(query), t=start),
-        dict(event='chat.tool_call', t=call_time, tool_call=dict(name=source_claim.RECHECK, arguments=args,
-                                                               tool_call_id=ref)),
-        dict(event='chat.tool_result', t=done, tool_call_id=ref, tool_name=source_claim.RECHECK, result=transport),
-        dict(event='turn.end', t=time.time()),
-    ]
-    journal.write_text(''.join(json.dumps(dict(row, turn=1, session_id='offline-actor')) + '\n' for row in events))
-    if fault != 'missing-transport':
-        folder = store.home / 'tool-receipts' / sha256(TASK.encode()).hexdigest() / sha256(b'offline-actor').hexdigest()
-        folder.mkdir(parents=True)
-        (folder / (ref + '.json')).write_text(json.dumps(transport))
-    claim = dict(native_recheck_receipt=ref, inspection_call_ids=result['inspection_call_ids'],
+def test_opaque_workbench_reference_is_refused_even_with_native_calls(store, workbench_claim):
+    _, _, _, _, tool, _, submit, packets, args = workbench_claim
+    result = tool('cc_source_recheck_ranges', args)
+    claim = dict(native_recheck_receipt=uuid4().hex, inspection_call_ids=result['inspection_call_ids'],
                  file_sha256={FILE: sha256(SOURCE).hexdigest()})
     obs = store.append_observation(TASK, dict(kind=OUTPUT, values=dict(node_id=NODE, output=OUTPUT,
-        checkout=str(root), commit=result['checkout']['head'], tree=result['checkout']['tree'], workbench=claim)))
+        checkout=result['checkout']['root'], commit=result['checkout']['head'], tree=result['checkout']['tree'],
+        workbench=claim)))
     verdict = submit(obs['obs_id'])
-    if fault:
-        assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
-        assert not packets
-    else:
-        assert verdict['passed'], verdict
-        proof, = packets[0]['traces']['source_claims']
-        assert proof['ref'] == ref and proof['legacy_transport_sha256'] == sha256(source_claim.encode(transport)).hexdigest()
-        assert proof['ranges'][0]['span_sha256'] == sha256(ANCHOR).hexdigest()
+    assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
+    assert 'Run cc_source_recheck_ranges under this dispatch' in verdict['reason']
+    assert not packets

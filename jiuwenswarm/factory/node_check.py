@@ -1770,11 +1770,6 @@ def _source_claims_current(host, task_id, node_id, row):
 
 
 def _subject(host, task_id, kind, inputs):
-    if kind == 'evidence' and isinstance(inputs, dict):
-        refs = inputs.get('refs')
-        for container in (inputs, refs):
-            if isinstance(container, dict) and {'source_claims', 'workbench'} & container.keys():
-                raise CheckError(source_check_evidence.CLAIM_LOCATION)
     if not isinstance(inputs, dict) or set(inputs) - {'checkout', 'diff_path', 'refs', 'verifier_inputs'}:
         raise CheckError('Each candidate supplies checkout/diff_path or refs and optional verifier_inputs')
     if kind == 'diff':
@@ -2440,6 +2435,13 @@ class NodeChecks:
         if not required <= candidates.keys() <= allowed:
             raise CheckError(f'{selector} needs candidates for {sorted(required)}; received {sorted(candidates)}')
         subjects = {name: dict(kind=outputs[name]['kind'], inputs=inputs) for name, inputs in candidates.items()}
+        for subject in subjects.values():
+            if subject['kind'] != 'evidence':
+                continue
+            inputs = subject['inputs']
+            for container in (inputs, inputs.get('refs')):
+                if isinstance(container, dict) and {'source_claims', 'workbench'} & container.keys():
+                    raise CheckError(source_check_evidence.CLAIM_LOCATION)
         snapshots = {name: _subject(self.store, task_id, sub['kind'], sub['inputs']) for name, sub in subjects.items()}
         digests = {name: snapshot[0] for name, snapshot in snapshots.items()}
         from .candidate_runtime import match_runtime_probes

@@ -13,8 +13,6 @@ from .store import Store
 
 CLAIM_TYPE = 'factory.workbench-source-ranges/1'
 HEX = re.compile(r'[0-9a-f]{64}')
-LEGACY_ID = re.compile(r'[0-9a-f]{32}')
-RECHECK = 'cc.cc_source_recheck_ranges'
 RANGE_FIELDS = {'path', 'offset', 'end_offset', 'sha256'}
 MAX_PROOF_BYTES = 1024 * 1024
 
@@ -75,66 +73,6 @@ def seal(home, consumer, release, identity, stamps, result):
     return dict(claim_type=CLAIM_TYPE, ref=digest)
 
 
-def _legacy(store, consumer, binding, ref, deadline, since):
-    """Require one exact tool call/result pair in the admitted task Actor journal."""
-    task_id, node_id = consumer['task_id'], consumer['node_id']
-    path = store.home / 'sessions' / (task_id + '.jsonl')
-    journal = _read(path, 32 * 1024 * 1024)
-    starts, ends, calls, results = {}, {}, [], []
-    for line in journal.splitlines():
-        event = json.loads(line)
-        kind = event.get('event_type', event.get('event'))
-        turn = event.get('turn')
-        if kind == 'turn.start':
-            starts.setdefault(turn, []).append(event)
-        elif kind == 'turn.end':
-            ends.setdefault(turn, []).append(event)
-        elif kind == 'chat.tool_call' and (event.get('tool_call') or {}).get('tool_call_id') == ref:
-            calls.append(event)
-        elif kind == 'chat.tool_result' and event.get('tool_call_id') == ref:
-            results.append(event)
-    call, = calls
-    result, = results
-    start, = starts[call['turn']]
-    finish, = ends[call['turn']]
-    session = start['session_id']
-    args = call['tool_call']['arguments']
-    transport = result['result']
-    if not isinstance(transport, dict) or transport.get('status') != 'success' or transport['result']['isError'] is not False:
-        raise ValueError('Historical Workbench tool call did not succeed')
-    packet = transport['result']
-    output = packet.get('structuredContent')
-    if output is None:
-        block, = packet['content']
-        if block['type'] != 'text':
-            raise ValueError('Invalid historical Workbench response')
-        output = json.loads(block['text'])
-    query = json.loads(start['query'])
-    node = query['node']
-    dispatch = consumer['binding']
-    if (call['tool_call']['name'] != RECHECK or result['tool_name'] != RECHECK
-            or not isinstance(session, str) or not session
-            or result['turn'] != call['turn'] or result['session_id'] != session or call['session_id'] != session
-            or finish.get('session_id', session) != session
-            or not since <= start['t'] <= call['t'] <= result['t'] <= min(finish['t'], deadline)
-            or query['task_id'] != task_id or query['node_id'] != node_id or node['node_id'] != node_id
-            or query.get('dispatch', node.get('dispatch')) != dispatch or node.get('dispatch', dispatch) != dispatch
-            or node['generation'] != dict(final=binding['final_digest'], final_generation=binding['generation'],
-                                          reopen=binding['reopen'])
-            or not isinstance(output, dict) or query.get('checkout', query.get('workspace')) != output['checkout']['root']
-            or output.keys() != {'checkout', 'dispatch', 'inspection_call_ids', 'ranges'}
-            or args.keys() != {'expected_head', 'ranges'} or args['expected_head'] != output['checkout']['head']
-            or args['ranges'] != [{k: r[k] for k in RANGE_FIELDS} for r in output['ranges']]):
-        raise ValueError('Historical Workbench receipt differs from its admitted Actor call')
-    # The opaque transport ID has no independent custody. Require an exact copy of
-    # the paired response in the task's transport archive, then validate all native calls.
-    directory = store.home / 'tool-receipts' / sha256(task_id.encode()).hexdigest()
-    retained, = directory.glob('*/' + ref + '.json')
-    if json.loads(_read(retained, MAX_PROOF_BYTES)) != transport:
-        raise ValueError('Historical Workbench transport differs from the Actor journal')
-    return output, (call['t'], result['t']), sha256(encode(transport)).hexdigest()
-
-
 def _native(read, call, consumer, release, checkout, capability, inputs):
     receipt = read(call)
     if (receipt['call_id'] != call or receipt['producer'] != CC or receipt['release'] != release
@@ -159,7 +97,7 @@ def snapshot(workbench, paths):
     return identity, {path: workbench.source_stamp(path) for path in dict.fromkeys(paths)}
 
 
-def _verify(store, read, consumer, release, proof, bounds, identity=None, stamps=None):
+def _verify(store, read, consumer, release, proof, bounds, identity, stamps):
     """Authenticate each exact native request and compare the archived bytes with current source."""
     if proof['dispatch'] != consumer['binding']:
         raise ValueError('Workbench proof belongs to another dispatch')
@@ -170,9 +108,9 @@ def _verify(store, read, consumer, release, proof, bounds, identity=None, stamps
     range_inputs(requested)
     workbench = Workbench(store, consumer['task_id'], checkout=checkout['root'], bound_node=consumer['node_id'])
     current, current_stamps = snapshot(workbench, (row['path'] for row in requested))
-    if checkout != {k: current[k] for k in ('root', 'head', 'tree')} or (identity is not None and current != identity):
+    if checkout != {k: current[k] for k in ('root', 'head', 'tree')} or current != identity:
         raise ValueError('Workbench checkout identity changed')
-    if stamps is not None and current_stamps != stamps:
+    if current_stamps != stamps:
         raise ValueError('Certified Workbench file was replaced or modified')
 
     def evidence(receipt):
@@ -198,8 +136,6 @@ def _verify(store, read, consumer, release, proof, bounds, identity=None, stamps
         require_source_guard(workbench, 'read', inputs)
         if path not in files:
             data, _ = workbench.bytes(path)
-            if stamps is None and current_stamps[path][-1] > int(start['started'] * 1_000_000_000):
-                raise ValueError('Certified Workbench file was replaced or modified')
             files[path] = data, sha256(data).hexdigest()
         data, actual_digest = files[path]
         archived = _native(read, call, consumer, release, checkout, 'read', inputs)
@@ -254,36 +190,26 @@ def resolve(store, req, binding, name, subject, read, since):
         deadline = original['created']
         if original['values'].get('node_id') != node_id or values.get('output', name) != name:
             raise ValueError('Workbench claim addresses a different output or node')
-        for key, expected in dict(task_id=task_id, dispatch=binding['digest'],
-                                  final_contract=binding['final_digest']).items():
+        generation = dict(final=binding['final_digest'], final_generation=binding['generation'],
+                          reopen=binding['reopen'])
+        for key, expected in dict(task_id=task_id, dispatch=binding['digest'], binding=binding['digest'],
+                                  final_contract=binding['final_digest'], generation=generation).items():
             if values.get(key, expected) != expected:
-                raise ValueError('Workbench claim addresses a different task or dispatch')
+                raise ValueError('Workbench claim addresses a different task, dispatch or generation')
 
-        legacy = 'native_recheck_receipt' in claim
-        if legacy:
-            ref = claim['native_recheck_receipt']
-            if (claim.keys() != {'native_recheck_receipt', 'inspection_call_ids', 'file_sha256'}
-                    or not isinstance(ref, str) or not LEGACY_ID.fullmatch(ref)):
-                raise ValueError('Invalid historical Workbench claim')
-            source, bounds, transport_digest = _legacy(store, consumer, binding, ref, deadline, since)
-            hashes = {row['path']: row['sha256'] for row in source['ranges']}
-            if (values.get('commit') != source['checkout']['head'] or values.get('tree') != source['checkout']['tree']
-                    or claim['inspection_call_ids'] != source['inspection_call_ids'] or claim['file_sha256'] != hashes):
-                raise ValueError('Historical Workbench receipt differs from the submitted source scope')
-            verified = _verify(store, read, consumer, release, source, bounds)
-            verified['legacy_transport_sha256'] = transport_digest
-        else:
-            ref = claim.get('ref')
-            if (claim.keys() != {'claim_type', 'ref'} or claim['claim_type'] != CLAIM_TYPE
-                    or not isinstance(ref, str) or not HEX.fullmatch(ref)):
-                raise ValueError('Invalid typed Workbench claim')
-            data = _read(store.home / 'source-claims' / ref, MAX_PROOF_BYTES)
-            proof = json.loads(data)
-            if (sha256(data).hexdigest() != ref or proof['format'] != CLAIM_TYPE or proof['consumer'] != consumer
-                    or proof['release'] != release or not since <= proof['issued_at'] <= deadline):
-                raise ValueError('Retained Workbench proof differs from its reference or review scope')
-            verified = _verify(store, read, consumer, release, proof['result'], (since, proof['issued_at']),
-                               proof['identity'], proof['stamps'])
+        if 'native_recheck_receipt' in claim:
+            raise ValueError('Run cc_source_recheck_ranges under this dispatch and link its typed Workbench reference')
+        ref = claim.get('ref')
+        if (claim.keys() != {'claim_type', 'ref'} or claim['claim_type'] != CLAIM_TYPE
+                or not isinstance(ref, str) or not HEX.fullmatch(ref)):
+            raise ValueError('Invalid typed Workbench claim')
+        data = _read(store.home / 'source-claims' / ref, MAX_PROOF_BYTES)
+        proof = json.loads(data)
+        if (sha256(data).hexdigest() != ref or proof['format'] != CLAIM_TYPE or proof['consumer'] != consumer
+                or proof['release'] != release or not since <= proof['issued_at'] <= deadline):
+            raise ValueError('Retained Workbench proof differs from its reference or review scope')
+        verified = _verify(store, read, consumer, release, proof['result'], (since, proof['issued_at']),
+                           proof['identity'], proof['stamps'])
         checkout = verified['checkout']
         if (values.get('dirty', False) is not False
                 or any(values.get(k, expected) != expected for k, expected in (
