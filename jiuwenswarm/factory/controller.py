@@ -144,7 +144,8 @@ def configure_agent(task, grants=(), home=None, node_id=None, cwd=None):
                 'FACTORY_CAPPED_REPLAY_REGISTRY', 'FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX',
                 'FACTORY_LAB_MANAGER_URL', 'FACTORY_MUSE_DEMO',
                 'FACTORY_REVIEW_MODEL', 'FACTORY_REVIEW_TIMEOUT', 'FACTORY_REVIEW_MAX_DIFF',
-                'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT'):
+                'FACTORY_CHECKER_MEMORY_BYTES', 'FACTORY_VERIFY_TIMEOUT',
+                'FACTORY_FAST_INSPECT_ENGINE', 'FACTORY_PARALLEL_TOOL_CALLS'):
         if key in os.environ:
             env[key] = os.environ[key]
     if 'FACTORY_BRIDGE_DIR' not in env:
