@@ -52,3 +52,29 @@ def test_scoped_revision_rows_do_not_override_native_outcome(planned):
     ended = scheduler.close_turn(planned, 'pf', turn['turn_id'], scheduler_agent.ITERATION_EXHAUSTED)
     assert ended['outcome'] == 'iteration_exhausted' and not ended['proposals']
     assert not scheduler_actions.revisions(planned, 'pf', 'integrate')
+
+
+def test_other_authenticated_turn_does_not_mask_this_native_exhaustion(planned):
+    task, node = 'pf', 'integrate'
+    first = scheduler.issue_turn(planned, task, node, 1, deadline_s=30)
+    second = scheduler.issue_turn(planned, task, node, 2, deadline_s=30)
+    evidence = planned.append_observation(task, dict(kind='fixture_input', values={'why': 'recompute fixture'}))
+    replanned = scheduler_actions.request_replan(
+        planned, task, node, 'Revise the fixture plan', [evidence['obs_id']], turn=second['token'])
+    assert replanned['admitted']
+    scheduler.record_native_exhaustion(planned, task, node, 1, 'finalize', first['token'])
+
+    older = scheduler.close_turn(planned, task, first['turn_id'], scheduler_agent.ITERATION_EXHAUSTED)
+    later = scheduler.close_turn(planned, task, second['turn_id'], 0)
+
+    assert older['outcome'] == 'iteration_exhausted' and older['proposals'] == 0
+    assert later['outcome'] == 'replan_requested' and later['proposals'] == 1
+
+
+def test_confirmed_native_exhaustion_survives_child_signal(planned):
+    task, node = 'pf', 'integrate'
+    turn = scheduler.issue_turn(planned, task, node, 1, deadline_s=30)
+    scheduler.record_native_exhaustion(planned,task,node,1,'finalize',turn['token'])
+    ended = scheduler.close_turn(planned, task, turn['turn_id'], returncode=-15)
+    assert ended['outcome']=='iteration_exhausted', ended
+    assert ended['returncode']==scheduler_agent.ITERATION_EXHAUSTED
