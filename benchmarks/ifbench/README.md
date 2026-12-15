@@ -137,6 +137,7 @@ Resolved configuration is retained with each run for later analysis.
 | `configs/reference-full.toml`, `baseline` / `baseline_short` | Larger reference workload and a shorter variant; different sample/context counts from compact |
 | `profile` | Separate Nsight Systems execution; never supplies formal speed results |
 | `probe` | Budget estimation only; never relabeled as a formal performance request |
+| `configs/cache-retention.toml`, `cache_retention` | Opt-in single-slot prompt reuse, pressure and rewrite experiment |
 
 From the repository root, after binding the three deployment variables:
 
@@ -174,6 +175,61 @@ external executables, virtual environments and dataset caches are not copied.
 output outside that tree as well.
 The portable additions have offline regression coverage; the historical result
 below is not a new run of these templates on Spark.
+
+## Measuring prompt cache retention
+
+Use a dedicated llama.cpp instance and a GGUF with an embedded tokenizer.
+The example runs on CPU and binds to loopback at `127.0.0.2:5175`. It needs
+no Lab Agent. From the repository root, set the two paths and run the set.
+
+```bash
+export IFBENCH_SERVER=/absolute/path/to/llama-server
+export IFBENCH_MODEL=/absolute/path/to/model.gguf
+python -m benchmarks.ifbench run \
+  --config benchmarks/ifbench/configs/cache-retention.toml \
+  --set cache_retention --out runs
+```
+
+The server must support `/props`, `/tokenize` and streamed `/v1/completions`
+with token ID prompts. The template selects one slot, disables the separate
+RAM prompt cache and chunk reuse, and uses raw token IDs without a chat
+template. With `--no-server`, point the configuration at an idle, dedicated
+endpoint. Requests replace slot 0's context. The local file hashes then
+describe the declared configuration only. IFBench leaves process memory
+unavailable and marks the external run non-comparable.
+
+The versioned synthetic fixture runs one warm-up and five independent cases.
+Each starts with the same 512-token prime with prefix reuse disabled. When the
+server reports cache counters, the prime must have zero hits. All completions
+have the same output budget and must return the digit `7`.
+
+| Follow-up | What changes after the prime |
+|---|---|
+| `unrelated` | Different history with the same total input length and final question |
+| `immediate` | The exact prime token IDs followed by the final question |
+| `paused` | The same follow-up after a 12-second idle interval |
+| `pressure` | Two unrelated requests occupy the same slot during the 12 seconds. The client waits out the remaining time. |
+| `rewrite` | A short summary replaces the long history before the same final question |
+
+Tune `prefix_tokens`, `pause_s`, `pressure_requests` and `max_tokens` under
+`[cache_retention]`. Keep these fixed across comparisons. If traffic overruns
+the interval by more than 50 ms, increase the pause for both cases and rerun.
+An incomplete run retains its evidence and exits unsuccessfully. This set
+always starts fresh and skips the normal speed probe.
+
+Read `report.md` for the comparison and `report.json` for deltas and fixture
+identity. The manifest pins the host, engine, checkpoint and settings.
+`cache_retention.jsonl` records each request in order, including primes and
+traffic. Match its sequence to `requests.jsonl` for raw token IDs, client
+events and server counters. TTFT ends at the first nonempty generated text.
+Total latency runs through stream completion. Peak RSS uses engine process
+samples within that request and can be unavailable on short requests.
+
+Full reuse requires reported hits covering the exact prime. Hits beyond the
+common token prefix with the preceding request stay unattributed. A missing
+counter leaves reuse unknown. A lower TTFT alone cannot establish a cache hit.
+The pressure comparison measures same-slot replacement under these settings.
+It does not establish the cause of eviction in a production cache.
 
 ## Running with M2 `lab-agent`
 

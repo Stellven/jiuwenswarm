@@ -1,0 +1,31 @@
+# A dedicated llama.cpp CPU endpoint. Raw token IDs use the tokenizer in the pinned GGUF.
+portable_paths = true
+sample_interval_s = 0.1
+
+[checkpoint]
+path = "${IFBENCH_MODEL}"
+hash = true
+
+[server]
+engine_name = "llama.cpp"
+command = ["${IFBENCH_SERVER}", "-m", "${IFBENCH_MODEL}", "--alias", "ifbench-model",
+           "--host", "127.0.0.2", "--port", "5175", "--device", "none", "-ngl", "0",
+           "-t", "6", "-c", "4096", "-np", "1", "--metrics", "--no-webui",
+           "--cache-ram", "0", "--cache-reuse", "0", "--no-context-shift"]
+base_url = "http://127.0.0.2:5175"
+model = "ifbench-model"
+ready_timeout_s = 120
+
+[generation]
+temperature = 0
+seed = 1234
+
+[sets.cache_retention]
+benchmarks = ["cache_retention"]
+budget = {}
+
+[cache_retention]
+prefix_tokens = 512
+pause_s = 12
+pressure_requests = 2
+max_tokens = 2
