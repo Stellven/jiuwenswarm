@@ -5,6 +5,7 @@ Imported by both ``assemble_core.py`` and ``check_core.py``; imports nothing fro
 """
 from __future__ import annotations
 
+import math
 import re
 
 import yaml
@@ -49,6 +50,13 @@ DIMENSION_SHAPE_RE = re.compile(
 _DIM_AXIS_MAP = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
 
 
+def _axis_repr(value):
+    try:
+        return repr(value)
+    except ValueError:
+        return '<integer exceeds Python decimal conversion limit>'
+
+
 def dimension_shape_error(val):
     """Validate dimension_shape as CxDxR / 'C D R' string or {C, D, R} positive-int mapping."""
     if isinstance(val, str):
@@ -61,17 +69,31 @@ def dimension_shape_error(val):
         axes = set()
         for k, v in val.items():
             if not isinstance(k, str) or k.lower() not in _DIM_AXIS_MAP:
-                return f'invalid dimension_shape axis {k!r}; expected C/D/R or compute/data/runtime'
+                return f'invalid dimension_shape axis {_axis_repr(k)}; expected C/D/R or compute/data/runtime'
             axis = _DIM_AXIS_MAP[k.lower()]
             if axis in axes:
                 return f'duplicate dimension_shape axis {axis} ({k!r})'
             axes.add(axis)
             if type(v) is not int or v < 1:
-                return f'dimension_shape[{k!r}] must be an integer >= 1, got {v!r}'
+                return f'dimension_shape[{k!r}] must be an integer >= 1, got {_axis_repr(v)}'
         if axes != {'C', 'D', 'R'}:
             return 'dimension_shape object must cover all three axes (C, D, R)'
         return None
     return f'dimension_shape must be a string or object, got {type(val).__name__}'
+
+
+def _matrix_covers_minimum(contract, minimum):
+    """A candidate arm can generate an entire C/D/R wave at dispatch."""
+    ec = contract.get('execution_constraints')
+    shape = ec.get('dimension_shape') if isinstance(ec, dict) else None
+    if shape is None or dimension_shape_error(shape):
+        return False
+    try:
+        widths = shape.values() if isinstance(shape, dict) else map(int, re.findall(r'[0-9]+', shape))
+        return math.prod(widths) >= minimum
+    except ValueError:
+        # An axis may exceed Python's decimal conversion limit.
+        return False
 
 
 def parent_winner_error(val):
@@ -1056,7 +1078,8 @@ def check_arms_block(c, meas, KIND, checks, optional, undecided, bad, *, has_gro
             max_d = deliv.get('max_deliveries', min_d if has_grounded_delivery else None)
             if max_d is not None and cand_arms and len(cand_arms) > max_d:
                 bad('DELIVERY', '/measurement/arms', f'candidate arm count {len(cand_arms)} exceeds delivery.max_deliveries ({max_d})')
-            if min_d is not None and len(cand_arms) < min_d:
+            if (min_d is not None and len(cand_arms) < min_d
+                    and not (cand_arms and _matrix_covers_minimum(c, min_d))):
                 bad('DELIVERY', '/measurement/arms', f'candidate arm count {len(cand_arms)} below delivery.min_deliveries ({min_d})')
     else:
         wanted = KIND.get('arms_when_optional') if optional and 'arms_when_optional' in KIND else KIND['arms']
@@ -1076,7 +1099,8 @@ def check_arms_block(c, meas, KIND, checks, optional, undecided, bad, *, has_gro
             min_d = deliv.get('min_deliveries', 1)
             max_d = deliv.get('max_deliveries', min_d)
             sem_cands = _semantic_cand_arms(arms)
-            if (sem_cands and (len(sem_cands) > max_d or len(sem_cands) < min_d)) or any(
+            below_min = len(sem_cands) < min_d and not _matrix_covers_minimum(c, min_d)
+            if (sem_cands and (len(sem_cands) > max_d or below_min)) or any(
                 a['id'] == 'off' or a['id'].startswith('on-') for a in arms
             ):
                 bad(

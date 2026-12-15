@@ -971,6 +971,9 @@ def problems(ir, selection, catalog=None):
         if delivery.get('declared'):
             min_d = int(delivery.get('min_deliveries') or 1)
             max_d = int(delivery.get('max_deliveries') or min_d)
+            # A wave expands at dispatch. Its sinks describe the work, not each combination.
+            if delivery.get('matrix_wave'):
+                min_d, max_d = 1, min(max_d, MAX_STEPS - 1)
             if not (min_d <= len(deliver_steps) <= max_d):
                 found.append(
                     f'steps: contract delivery requires {min_d}..{max_d} terminal deliver step(s), got {len(deliver_steps)}'

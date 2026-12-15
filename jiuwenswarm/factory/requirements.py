@@ -7,8 +7,11 @@ so planner modules share a single source of truth.
 """
 from __future__ import annotations
 
+from decimal import Decimal
+from functools import wraps
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 
@@ -88,7 +91,45 @@ def _has_deferred_build_delivery(document) -> bool:
 
 
 def _canonical_json_bytes(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    try:
+        return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    except ValueError as exc:
+        if 'integer string conversion' not in str(exc):
+            raise
+
+    # Preserve JSON numeric tokens even beyond Python's int-to-string limit.
+    # Do not change the process-wide limit or replace an integer with a user-constructible object.
+    if type(value) is int:
+        return str(Decimal(value)).encode('ascii')
+    if isinstance(value, dict):
+        def key_bytes(key):
+            if not isinstance(key, str):
+                key = _canonical_json_bytes(key).decode('ascii')
+            return _canonical_json_bytes(key)
+
+        return b'{' + b','.join(
+            key_bytes(key) + b':' + _canonical_json_bytes(value[key]) for key in sorted(value)
+        ) + b'}'
+    return b'[' + b','.join(map(_canonical_json_bytes, value)) + b']'
+
+
+def _integer_safe_findings(check):
+    """Keep typed diagnostics if Python cannot format an integer in a message or an inline digest."""
+    @wraps(check)
+    def checked(*args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except ValueError as exc:
+            if 'integer string conversion' not in str(exc):
+                raise
+            return [{
+                'code': 'schema_validation_error', 'field': '(top)', 'component': 'planner',
+                'stage': 'contract_admission', 'expected': 'serializable contract field',
+                'observed': 'oversized integer', 'reason': 'integer exceeds Python decimal conversion limit',
+                'next_owner': 'intent_compiler', 'issue_ref': '#134',
+            }]
+
+    return checked
 
 
 def _normalize_digest(raw) -> str | None:
@@ -151,6 +192,7 @@ def _is_strict_int(value) -> bool:
     return type(value) is int
 
 
+@_integer_safe_findings
 def delivery_problems(document) -> list[dict]:
     """Structured typed validation findings for the optional ``delivery`` block (#115 / #133)."""
     if not isinstance(document, dict):
@@ -161,6 +203,10 @@ def delivery_problems(document) -> list[dict]:
     found: list[dict] = []
 
     def _err(field: str, expected: str, observed, reason: str) -> None:
+        try:
+            str(observed)
+        except ValueError:
+            observed = '<integer exceeds Python decimal conversion limit>'
         found.append({
             'code': 'invalid_delivery_spec',
             'field': field,
@@ -248,7 +294,7 @@ def delivery_info(document) -> dict:
         if declared and 'distinct' not in block:
             defaults_applied.append({'field': 'delivery.distinct', 'value': distinct, 'source': 'planner_default'})
 
-    return {
+    info = {
         'declared': declared,
         'source': src_field if declared else mode_source,
         'mode': mode,
@@ -258,6 +304,18 @@ def delivery_info(document) -> dict:
         'distinct': distinct,
         'defaults_applied': defaults_applied,
     }
+    ec = document.get('execution_constraints') if isinstance(document, dict) else None
+    if declared and isinstance(ec, dict) and ec.get('dimension_shape') is not None:
+        from .variant_matrix import parse_dimension_shape
+
+        try:
+            shape = parse_dimension_shape(ec['dimension_shape'])
+        except (TypeError, ValueError):
+            return info
+        # This only relaxes the static minimum. A smaller grid cannot invalidate a static plan.
+        if math.prod(shape.values()) >= min_d:
+            info['matrix_wave'] = True
+    return info
 
 
 def objective_terms(document):
@@ -1697,7 +1755,8 @@ def grounding_problems(
                 cand_arms,
                 f'Contract declares {len(cand_arms)} candidate arms {cand_arms} but delivery.max_deliveries is {dinfo["max_deliveries"]}.',
             )
-        if cand_arms and len(cand_arms) < dinfo['min_deliveries'] and not pinfo['staged_packs']:
+        if (cand_arms and len(cand_arms) < dinfo['min_deliveries']
+                and not pinfo['staged_packs'] and not dinfo.get('matrix_wave')):
             _refuse(
                 'delivery_cardinality_conflict',
                 'measurement.arms',
@@ -1833,6 +1892,9 @@ def grounding_problems(
             )
 
     return found
+
+
+grounding_problems = _integer_safe_findings(grounding_problems)
 
 
 def open_info(document):
@@ -2519,7 +2581,13 @@ def problems(document):
         ]
     from jsonschema import Draft202012Validator
     validator = Draft202012Validator(json.loads(SCHEMA.read_text(encoding='utf-8')))
-    errors = sorted(validator.iter_errors(document), key=lambda e: [str(p) for p in e.absolute_path])
+    try:
+        errors = sorted(validator.iter_errors(document), key=lambda e: [str(p) for p in e.absolute_path])
+    except ValueError as exc:
+        # jsonschema may format an oversized integer while reporting a type/oneOf error.
+        if 'integer string conversion' not in str(exc):
+            raise
+        return ['(top): integer exceeds Python decimal conversion limit']
     found = [('/'.join(str(p) for p in e.absolute_path) or '(top)') + ': ' + e.message for e in errors]
     if found:
         return found
