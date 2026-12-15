@@ -122,7 +122,7 @@ def test_custom_replanner_keeps_authority_and_leaves_pause(replanning, mode, mon
         seen.append(args[-1]['obs_id'])
         if mode == 'surface':
             return {'outcome': 'surfaced'}
-        result = ai_planner.replan_for_scheduler(*args)
+        result = ai_planner.replan_for_scheduler(*args, include_proof=True)
         assert type(result) is ai_planner.VerifiedReplan
         if mode == 'typed':
             return result

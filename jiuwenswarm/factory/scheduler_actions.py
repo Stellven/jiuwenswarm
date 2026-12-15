@@ -1534,9 +1534,13 @@ def run_replans(store, task_id):
                     request = dict(request, capsule_advice=advice)
                 if not _replan_pending(host, task_id, request):
                     continue
-                answer = planner(task, contract, nodes, request)
+                builtin_planner = planner is replan_for_scheduler
+                if builtin_planner:
+                    answer = planner(task, contract, nodes, request, include_proof=True)
+                else:
+                    answer = planner(task, contract, nodes, request)
                 verified = None
-                if planner is replan_for_scheduler and type(answer) is VerifiedReplan:
+                if builtin_planner and type(answer) is VerifiedReplan:
                     verified = answer
                     revision = answer.contract_revision
                 elif (planner is not replan_for_scheduler and isinstance(answer, dict)

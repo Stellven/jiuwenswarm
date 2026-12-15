@@ -2050,13 +2050,13 @@ class VerifiedReplan:
 
 
 def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None, request: dict,
-                         *, invoke=None) -> VerifiedReplan:
+                         *, invoke=None, include_proof=False) -> dict | VerifiedReplan:
     """Default in-process ``FACTORY_REPLANNER`` hook (`scheduler_actions.py` -> `ai_planner`).
 
     Re-synthesizes a TLC-verified Plan IR / node-contracts revision incorporating the scheduler's
     replan reason and evidence, writes a strictly incremented `factory.contract/2` revision under
     `<home>/planner_handoff/revisions/`, registers it with `extensions.register_contract_dir`, and
-    returns the exact verified revision for Scheduler admission.
+    returns its revision mapping. The integrated Scheduler requests the host verification object.
     """
     from . import extensions, scheduler_handoff
 
@@ -2153,7 +2153,10 @@ def replan_for_scheduler(task: dict, contract: dict, node_contracts: dict | None
     if (replan_dir / 'ir.json').is_file():
         _write(handoff / 'ir.json', json.loads((replan_dir / 'ir.json').read_text(encoding='utf-8')))
 
-    return VerifiedReplan(request.get('obs_id'), rev_key, next_ver, _sha(revision_text.encode('utf-8')), replan_dir)
+    if include_proof:
+        return VerifiedReplan(request.get('obs_id'), rev_key, next_ver,
+                              _sha(revision_text.encode('utf-8')), replan_dir)
+    return dict(contract_revision=rev_key, contract_version=next_ver, replan_dir=str(replan_dir))
 
 
 def main_footage(
