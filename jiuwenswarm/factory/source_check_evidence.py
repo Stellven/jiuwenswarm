@@ -221,7 +221,9 @@ def _claims(packet, *, linked_workbench=False):
                     problems[name].append(f'Submit the exact frozen {frozen.get("name", "input")} artifact '
                                           f'with SHA256 {digest} in this task.')
     if locked and not recorded:
-        for name in packet['outputs']:
+        for name, subject in packet['outputs'].items():
+            if subject.get('kind') == 'diff':
+                continue
             problems[name].append(f'Submit the host-recorded {locked["id"]} and exact artifact '
                                   f'for the active contract SHA256 {locked.get("sha256")}.')
     return claims, problems

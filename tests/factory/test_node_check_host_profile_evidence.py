@@ -156,3 +156,21 @@ def test_source_check_evidence_accepts_gui_cuda_op_profile():
     claims, problems = _claims(packet, linked_workbench=False)
     assert dict(problems) == {}
     assert {'output': 'engine_map', 'artifact': 'wave-kernel-profile'} in claims
+
+
+def test_source_check_evidence_skips_locked_profile_on_diff_outputs():
+    from jiuwenswarm.factory.source_check_evidence import _claims
+
+    packet = {
+        'outputs': {
+            'change': {
+                'kind': 'diff',
+                'refs': {},
+                'records': [],
+            }
+        },
+        'artifact_sources': {},
+        'locked_source_profile': {'id': 'cuda-op-profile', 'sha256': 'a' * 64, 'size': 123},
+    }
+    claims, problems = _claims(packet, linked_workbench=False)
+    assert dict(problems) == {}

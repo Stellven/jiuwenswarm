@@ -3130,7 +3130,8 @@ class NodeChecks:
                     output_scope=output_scope, lab_delivery=(task.get('constraints') or {}).get('lab_delivery'),
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
-        if source_audit and any(item['source'] == 'contract:cuda-op-profile' for item in binding['inputs'].values()):
+        if (source_audit and any(s['kind'] == 'evidence' for s in outputs.values())
+                and any(item['source'] == 'contract:cuda-op-profile' for item in binding['inputs'].values())):
             from .contract import load_for_task
             declared = load_for_task(task, task['contract_id'])['inputs']['cuda-op-profile']
             packet['locked_source_profile'] = dict(id='cuda-op-profile', **_trace_fields(declared, ('sha256', 'size')))
