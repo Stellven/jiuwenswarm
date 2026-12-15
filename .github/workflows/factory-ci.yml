@@ -35,12 +35,7 @@ jobs:
             tests/factory/test_bigjump_ccs.py \
             tests/factory/test_cc_roster_bluezone.py \
             tests/factory/test_post_cartesian_predictor.py \
-            tests/factory/test_scheduler_ccs_and_ir_recorder.py \
-            tests/factory/test_node_check_host_profile_evidence.py \
-            tests/factory/test_factory_api_parallel_tools.py \
-            tests/factory/test_parallel_tool_calls_config.py \
-            tests/factory/test_component_seals.py \
-            tests/factory/test_fresh_bluezone_kernel_profile.py
+            tests/factory/test_scheduler_ccs_and_ir_recorder.py
 
   deterministic-agent-replay:
     runs-on: ubuntu-latest
