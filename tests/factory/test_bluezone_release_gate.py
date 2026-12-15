@@ -254,7 +254,7 @@ def test_fixed_matrix_request_and_legacy_profiles():
         _verify_identity(old, SHA, PIN)
 
 
-def fake_measurement(directory, *, flat=False, disqualification=None):
+def fake_measurement(directory, *, flat=False, disqualification=None, admitted_count=CAP):
     """Offline-only artifacts exercising the same wire format as the managed wave."""
     from jiuwenswarm.factory.release_gate.ontology import MANIFEST, PACK, _digest
 
@@ -293,7 +293,7 @@ def fake_measurement(directory, *, flat=False, disqualification=None):
     binding = None
     if disqualification != 'stock_only':
         board.append(candidate)
-        batch['admitted'].append('deliver_1')
+        batch['admitted'] = [f'deliver_{cell}' for cell in range(1, admitted_count + 1)]
         source = {'base_commit': revision, 'head_tree': '2' * 40}
         row = {'combo_id': candidate_id, 'quant': MODEL['quant'], 'node_id': 'deliver_1',
                'batch_id': batch['batch_id'], 'package_id': 'fixture-package', 'bundle_sha256': DIGEST,
@@ -315,7 +315,7 @@ def fake_measurement(directory, *, flat=False, disqualification=None):
     _write(directory / 'wave-handoff.json', {
         'campaign_id': WAVE, 'continuous_campaign_id': CID, 'target_profile': TARGET,
         'release_gate': IDENTITY, 'scope': scope, 'dimension_shape': SHAPE,
-        'counts': {'planned': CAP, 'admitted': len(deliveries), 'distinct': len(deliveries)},
+        'counts': {'planned': CAP, 'admitted': len(batch['admitted']), 'distinct': len(deliveries)},
         'deliveries': deliveries,
         'gpu_ids': gpus, 'vram_limit_mib': 16376, 'pipeline': [batch], 'engine_revision': revision,
         'accounting': {'scheduler_observed_tokens': 32, 'cost_usd': None},
@@ -358,6 +358,20 @@ def test_failed_evidence_and_paired_flat(tmp_path):
     ):
         with pytest.raises(GateError, match=reason):
             release_receipt({**evidence, **mutation}, SHA)
+
+
+@pytest.mark.parametrize('flat', [False, True])
+def test_incomplete_admission_preserves_measurement_without_passing(tmp_path, flat):
+    wave = tmp_path / WAVE
+    evidence = fake_measurement(wave, flat=flat, admitted_count=63)
+    receipt = release_receipt(evidence, SHA)
+    assert receipt['state'] == 'failed'
+    assert receipt['reason'] == 'candidate_admission_incomplete'
+    assert receipt['counts'] == {'planned': CAP, 'admitted': 63, 'distinct': 1}
+    assert receipt['coverage']['admitted'] == list(range(1, 64))
+    assert receipt['coverage']['paired'] == [1]
+    assert receipt['candidate_decode_tok_s'] == evidence['candidate_decode_tok_s']
+    assert not (wave / 'release-rsi-handoff.json').exists()
 
 
 @pytest.mark.parametrize('artifact,field,value', [
@@ -577,7 +591,9 @@ async def test_offline_cockpit_posts_and_completes_only_matching_wave(release_ap
             assert record['reason'] == 'live_campaign_completion_missing'
 
 
-@pytest.mark.parametrize('case,expected', [('improved', 'passed'), ('flat', 'pending'), ('stop', 'cancelled')])
+@pytest.mark.parametrize('case,expected', [
+    ('improved', 'passed'), ('flat', 'pending'), ('partial', 'failed'), ('stop', 'cancelled'),
+])
 def test_offline_browser_release_path(chromium, release_app, monkeypatch, tmp_path, case, expected):
     from jiuwenswarm.factory import gui_wave_executor
     from jiuwenswarm.factory.release_gate import http
@@ -588,7 +604,8 @@ def test_offline_browser_release_path(chromium, release_app, monkeypatch, tmp_pa
     def measured(executor, campaign, iteration, spec, command):
         assert release.wait(30)
         return {'status': 'completed', 'wave_id': WAVE, 'intent_id': LINEAGE['intent_id'],
-                'release_evidence': fake_measurement(tmp_path / WAVE, flat=case == 'flat')}
+                'release_evidence': fake_measurement(
+                    tmp_path / WAVE, flat=case == 'flat', admitted_count=63 if case == 'partial' else CAP)}
 
     monkeypatch.setattr(gui_wave_executor.WaveExecutor, 'run', measured)
     posts = []

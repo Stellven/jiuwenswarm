@@ -121,7 +121,7 @@ def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir):
                     or iterations[0]['status'] != 'completed'
                     or iterations[0]['iteration'] != scope['iteration'] or iterations[0]['wave_id'] != scope['wave_id']):
                 raise GateError('failed', 'live_campaign_completion_missing')
-            decision = rsi_decision(journal, evidence) if evidence['verdict'] == 'flat' else None
+            decision = rsi_decision(journal, evidence) if evidence.get('rsi_handoff_sha256') else None
             receipt = release_receipt(evidence, sha, rsi=decision)
             return dict(result, state=receipt['state'], reason=receipt['reason'], evidence=evidence, rsi=decision)
         except GateError as exc:

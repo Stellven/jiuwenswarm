@@ -208,7 +208,7 @@ def wave_evidence(directory, release, cid):
         'artifacts': dict(zip(ARTIFACTS, (request_sha, handoff_sha, board_sha, inputs_sha), strict=True)),
         'accounting': handoff.get('accounting', {}),
     }
-    if verdict == 'flat':
+    if verdict == 'flat' and counts['admitted'] == CAP:
         # Publish an immutable input for RSI. A handoff alone grants no release.
         path = directory / 'release-rsi-handoff.json'
         handoff = {'schema': 'factory.bluezone-rsi-handoff/2', 'evidence': evidence}
@@ -324,7 +324,9 @@ def release_receipt(evidence, sha, *, rsi=None):
         'candidate_decode_tok_s': rate, 'candidate_id': candidate,
         'accounting': {'scheduler_observed_tokens': tokens, 'cost_usd': cost},
     }
-    if verdict == 'flat':
+    if counts['admitted'] != CAP:
+        result.update(state='failed', reason='candidate_admission_incomplete')
+    elif verdict == 'flat':
         handoff_sha = evidence.get('rsi_handoff_sha256')
         _require(matches(DIGEST, handoff_sha), 'rsi_handoff_invalid')
         result['rsi_handoff_sha256'] = handoff_sha

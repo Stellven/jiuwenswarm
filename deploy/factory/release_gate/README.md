@@ -9,7 +9,8 @@ wave uses the same cooperative `FACTORY_GPU_LOCK_DIR` as the recovery operator
 and Lab.
 
 Receipt coverage records the cells actually planned, admitted, represented by
-distinct sources, and measured with eligible GPU pairs. Evidence and RSI
+distinct sources, and measured with eligible GPU pairs. All 64 cells must
+reach admission before the release can pass. Evidence and RSI
 handoffs use v2. The poller reads v1 non-passing terminal receipts for custody,
 and a v1 pass leaves its dispatch fence in place.
 
