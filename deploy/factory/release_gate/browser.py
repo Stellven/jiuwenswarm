@@ -115,10 +115,10 @@ def _open_launcher(page):
 def _fill(page):
     from playwright.sync_api import expect
 
+    page.get_by_test_id('wave-intake-profile').select_option(TARGET)
     field = page.get_by_test_id('factory-runs-wave-intake-prompt')
     field.fill(prompt())
     expect(field).to_have_value(prompt())
-    page.get_by_test_id('wave-intake-profile').select_option(TARGET)
     page.get_by_test_id('wave-shape-input').fill('x'.join(str(SHAPE[axis]) for axis in 'CDR'))
     page.get_by_test_id('continuous-run-iterations-k').fill('1')
     page.get_by_test_id('continuous-run-deliveries-n').fill(str(CAP))

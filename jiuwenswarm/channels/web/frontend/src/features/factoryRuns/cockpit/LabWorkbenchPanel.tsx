@@ -186,7 +186,13 @@ export function LabWorkbenchPanel({
           ))}
         </div>
 
-        <div style={{ overflowX: 'auto' }}>
+        <div
+          className="ck-lab-table-scroll"
+          role="region"
+          aria-label="Lab Manager request queue"
+          tabIndex={0}
+          data-testid="factory-runs-lab-request-queue-scroll"
+        >
           <table className="ck-table">
             <thead>
               <tr>
@@ -382,7 +388,13 @@ export function LabWorkbenchPanel({
           </span>
         </div>
 
-        <div style={{ overflowX: 'auto' }}>
+        <div
+          className="ck-lab-table-scroll"
+          role="region"
+          aria-label="Lab Agent outcomes and custody"
+          tabIndex={0}
+          data-testid="factory-runs-lab-outcomes-scroll"
+        >
           <table className="ck-table">
             <thead>
               <tr>
@@ -477,6 +489,8 @@ export function LabWorkbenchPanel({
                               onSelectRequest(item.request_id);
                               setDrawerRequestId(item.request_id);
                             }}
+                            data-testid="factory-runs-lab-diagnosis"
+                            data-variant={item.request_id}
                           >
                             {diagCount} diag
                           </button>

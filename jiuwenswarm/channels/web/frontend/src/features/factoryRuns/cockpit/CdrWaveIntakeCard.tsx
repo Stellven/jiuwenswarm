@@ -9,6 +9,7 @@ import {
 import {
   HARDWARE_MODEL_PROFILES,
   buildContinuousRunSchedule,
+  matchesBenchmarkScope,
   type HardwareProfileId,
 } from './cockpitModel';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
@@ -26,14 +27,14 @@ const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
 const FRESH_BLUEZONE_PROMPT =
   'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
 
-const PROMPT_PRESETS: Array<{
+const PROMPT_PRESETS: Record<HardwareProfileId, {
   label: string;
   profile: HardwareProfileId;
   shape: string;
   deliveriesPerRun: number;
   prompt: string;
-}> = [
-  {
+}> = {
+  'bluezone-sm89': {
     label: 'Granite Hill-Climb (bluezone-sm89)',
     profile: 'bluezone-sm89',
     shape: '4x2x4',
@@ -41,7 +42,7 @@ const PROMPT_PRESETS: Array<{
     prompt:
       'Accelerate Granite-4.0-H-Tiny (7B-A1B) useful decode throughput on bluezone-sm89 (2x RTX 4080 SUPER, 16,376 MiB VRAM/card) across Q4_K_M and Q2_K strata with Stage 1 & greedy parity gates.',
   },
-  {
+  'spark-gb10': {
     label: 'MiMo IQ2_XS (spark-gb10)',
     profile: 'spark-gb10',
     shape: '4x2x2',
@@ -49,7 +50,7 @@ const PROMPT_PRESETS: Array<{
     prompt:
       'Optimize MiMo (>200B MoE) decode throughput and Client TTFT on spark-gb10 (DGX Spark GB10, 108 GiB cgroup cap) with paired baseline vs candidate verification.',
   },
-];
+};
 
 export function CdrWaveIntakeCard({
   cdrWaves,
@@ -58,15 +59,16 @@ export function CdrWaveIntakeCard({
   initialParentWinner = '',
   initialContinuousMode = true,
 }: CdrWaveIntakeCardProps) {
-  const [prompt, setPrompt] = useState<string>(PROMPT_PRESETS[0].prompt);
+  const initialPreset = PROMPT_PRESETS[defaultProfile];
+  const [prompt, setPrompt] = useState(initialPreset.prompt);
   const [targetProfile, setTargetProfile] = useState<HardwareProfileId>(defaultProfile);
-  const [dimensionShape, setDimensionShape] = useState<string>('4x2x4');
-  const [parentWinner, setParentWinner] = useState<string>(initialParentWinner);
+  const [dimensionShape, setDimensionShape] = useState(initialPreset.shape);
+  const [selectedParentWinner, setParentWinner] = useState(initialParentWinner);
 
   // Issue #258: Continuous Run (N Iterations) controls
   const [continuousMode, setContinuousMode] = useState<boolean>(initialContinuousMode);
   const [iterationsK, setIterationsK] = useState<number>(8);
-  const [deliveriesPerRun, setDeliveriesPerRun] = useState<number>(32);
+  const [deliveriesPerRun, setDeliveriesPerRun] = useState(initialPreset.deliveriesPerRun);
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
   const [finalists, setFinalists] = useState<1 | 3>(1);
@@ -83,9 +85,7 @@ export function CdrWaveIntakeCard({
   });
 
   useEffect(() => {
-    if (initialParentWinner) {
-      setParentWinner(initialParentWinner);
-    }
+    setParentWinner(initialParentWinner);
   }, [initialParentWinner]);
 
   const activeCampaign: ContinuousRunCampaign | null = useMemo(() => {
@@ -104,6 +104,7 @@ export function CdrWaveIntakeCard({
       { value: '', label: 'None (start Iteration 1 from GPU stock baseline)' },
     ];
     for (const step of cdrWaves?.carryover_progression ?? []) {
+      if (!matchesBenchmarkScope(step, HARDWARE_MODEL_PROFILES[targetProfile])) continue;
       opts.push({
         value: `${step.wave_id}:${step.best_candidate_id}`,
         label: `${step.label} → ${step.best_candidate_id} (${step.best_decode_tok_s.toFixed(1)} tok/s${
@@ -112,7 +113,19 @@ export function CdrWaveIntakeCard({
       });
     }
     return opts;
-  }, [cdrWaves?.carryover_progression]);
+  }, [cdrWaves?.carryover_progression, targetProfile]);
+  const parentWinner = parentOptions.some((option) => option.value === selectedParentWinner)
+    ? selectedParentWinner
+    : '';
+
+  const applyPreset = (profile: HardwareProfileId) => {
+    const preset = PROMPT_PRESETS[profile];
+    if (profile !== targetProfile) setParentWinner('');
+    setTargetProfile(profile);
+    setPrompt(preset.prompt);
+    setDimensionShape(preset.shape);
+    setDeliveriesPerRun(preset.deliveriesPerRun);
+  };
 
   const shapeSummary = useMemo(() => {
     const m = dimensionShape.trim().match(/^(\d+)\s*[x×]\s*(\d+)\s*[x×]\s*(\d+)$/i);
@@ -143,7 +156,7 @@ export function CdrWaveIntakeCard({
       schema: continuousMode ? 'factory.continuous-run-intent/1' : 'factory.cdr-wave-intent/1',
       objective: prompt.trim(),
       target_profile: prof.id,
-      model: prof.id === 'bluezone-sm89' ? 'Granite-4.0-H-Tiny' : 'MiMo',
+      model: prof.model,
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
       hardware_guard: {
         memory_kind: prof.memoryKind,
@@ -253,7 +266,7 @@ export function CdrWaveIntakeCard({
       message: `Submitting ${iterations} × ${deliveries} deliveries to Cockpit...`,
     });
     try {
-      const selectedPrompt = freshBluezone && prompt === PROMPT_PRESETS[0].prompt
+      const selectedPrompt = freshBluezone && prompt === PROMPT_PRESETS['bluezone-sm89'].prompt
         ? FRESH_BLUEZONE_PROMPT
         : prompt.trim();
       const res = await cockpitApi.startContinuousRun(
@@ -394,18 +407,14 @@ export function CdrWaveIntakeCard({
           )}
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          {PROMPT_PRESETS.map((preset) => (
+          {Object.values(PROMPT_PRESETS).map((preset) => (
             <button
               key={preset.label}
               type="button"
               className="ck-btn ck-btn-ghost"
               style={{ padding: '3px 9px', fontSize: 10.5 }}
-              onClick={() => {
-                setPrompt(preset.prompt);
-                setTargetProfile(preset.profile);
-                setDimensionShape(preset.shape);
-                setDeliveriesPerRun(preset.deliveriesPerRun);
-              }}
+              onClick={() => applyPreset(preset.profile)}
+              data-testid={`factory-runs-wave-intake-preset-${preset.profile}`}
             >
               Preset: {preset.label}
             </button>
@@ -563,7 +572,7 @@ export function CdrWaveIntakeCard({
               Target Profile
               <select
                 value={targetProfile}
-                onChange={(e) => setTargetProfile(e.target.value as HardwareProfileId)}
+                onChange={(e) => applyPreset(e.target.value as HardwareProfileId)}
                 style={{
                   width: '100%',
                   marginTop: 4,

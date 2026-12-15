@@ -321,6 +321,113 @@ def test_harness_detects_browser_and_layout_regressions(browser, tmp_path):
 
 
 @pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    from jiuwenswarm.factory.cockpit_schema import build_live_benchmark_series
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    snapshot_path = "/api/factory/cockpit/snapshot"
+    snapshot = cockpit_client.get(snapshot_path).json()
+    blocked_request = {
+        "request_id": "blocked-fixture", "state": "blocked", "diagnosis_count": 1,
+        "hardware": "Fixture GPU hardware identifiers and execution provenance " * 5,
+    }
+    snapshot["loops"]["lab"]["requests"] = [blocked_request]
+    series = build_live_benchmark_series(deliveries=[
+        {"delivery_id": "bluezone-fixture"}, {"delivery_id": "spark-fixture"},
+    ])["series"]
+    series[0].update(target_profile="bluezone-sm89", model="Granite-4.0-H-Tiny", generation_label="Bluezone fixture row")
+    series[1].update(target_profile="spark-gb10", model="MiMo", generation_label="Spark fixture row")
+    snapshot["live_benchmark"]["series"] = series
+    studio_reads = {
+        "/api/factory/intent/environment": {"ready": True},
+        "/api/factory/intent/presets": {"presets": []},
+        "/api/factory/intent/runs": {"runs": [], "busy": []},
+    }
+    backend = OfflineCockpit(cockpit_client)
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == snapshot_path:
+            route.fulfill(json=snapshot)
+        elif path == "/api/factory/cockpit/lab/requests/blocked-fixture":
+            route.fulfill(json={**blocked_request, "status": "live", "messages": [], "diagnoses": []})
+        elif path in studio_reads:
+            route.fulfill(json=studio_reads[path])
+        else:
+            backend.route(route)
+
+    with browser.new_context(viewport={"width": width, "height": height}) as context:
+        context.route("**/*", serve)
+        page = context.new_page()
+        console_errors = []
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.goto(OFFLINE_ORIGIN)
+        nav = page.get_by_role("navigation", name="3-Loop Cockpit Navigation")
+        expect(nav.get_by_role("button")).to_have_count(7)
+        assert nav.evaluate("""nav => [...nav.querySelectorAll('button')].every(button => {
+            const bounds = nav.getBoundingClientRect();
+            const rect = button.getBoundingClientRect();
+            return rect.left >= bounds.left && rect.right <= bounds.right &&
+                   rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+        })""")
+
+        page.get_by_test_id("cockpit-nav-benchmark").click()
+        ledger = page.get_by_test_id("benchmark-ledger-table")
+        scope = ledger.get_by_test_id("factory-runs-benchmark-ledger-scope")
+        expect(scope).to_contain_text("BLUEZONE sm_89")
+        expect(ledger).to_contain_text("Bluezone fixture row")
+        expect(ledger).not_to_contain_text("Spark fixture row")
+        page.get_by_role("button", name=re.compile("^SPARK GB10")).click()
+        expect(scope).to_contain_text("SPARK GB10")
+        expect(ledger).to_contain_text("Spark fixture row")
+        expect(ledger).not_to_contain_text("Bluezone fixture row")
+
+        page.get_by_test_id("factory-runs-benchmark-continuous-run").click()
+        target = page.get_by_role("combobox", name="Target Profile", exact=True)
+        objective = page.get_by_test_id("factory-runs-wave-intake-prompt")
+        starting_point = page.get_by_label("Starting point")
+        expect(target).to_have_value("spark-gb10")
+        expect(objective).to_have_value(re.compile("MiMo.*spark-gb10"))
+        expect(starting_point.locator("option")).to_have_count(1)
+        target.select_option("bluezone-sm89")
+        expect(objective).to_have_value(re.compile("Granite.*bluezone-sm89"))
+        starting_point.select_option("fixture-wave:fixture-candidate")
+        target.select_option("spark-gb10")
+        expect(starting_point).to_have_value("")
+        expect(starting_point.locator("option")).to_have_count(1)
+
+        targets_url = f"{OFFLINE_ORIGIN}/api/factory/intent/targets"
+        with page.expect_response(targets_url) as catalog:
+            page.get_by_role("button", name="Classic View ↗").click()
+        assert catalog.value.ok and catalog.value.json()["targets"]
+        expect(page.get_by_text("Classic Studio Stage Inspector (intent)")).to_be_visible()
+        assert not console_errors
+
+        page.get_by_role("button", name="← Back to Cockpit View").click()
+        page.get_by_role("button", name="2. Planner (TaskGraph)").click()
+        example = page.get_by_test_id("factory-runs-planner-topology-example")
+        expect(example).to_have_text("EXAMPLE")
+        expect(example.locator("../..").locator("svg")).not_to_contain_text(re.compile("DONE|VERIFIED|BOUND|SEALED"))
+
+        page.get_by_test_id("cockpit-nav-lab").click()
+        blocked = page.get_by_role("button", name="Blocked/Failed (1)", exact=True)
+        blocked.click()
+        diagnosis = page.get_by_test_id("factory-runs-lab-diagnosis")
+        diagnosis.focus()
+        expect(diagnosis).to_be_in_viewport()
+        diagnosis.press("Enter")
+        expect(page.get_by_test_id("lab-request-detail-drawer")).to_be_visible()
+        assert blocked.evaluate("""button => {
+            const rect = button.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth;
+        }""")
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
 def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height):
     from playwright.sync_api import expect
 

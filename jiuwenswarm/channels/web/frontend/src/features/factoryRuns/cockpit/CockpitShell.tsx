@@ -383,7 +383,7 @@ export function CockpitShell({
 
   return (
     <div className="sf-cockpit" data-testid="unified-cockpit-shell" data-appearance="light">
-      {/* ==================== TIER-1 TOP COMMAND BAR (54px) ==================== */}
+      {/* ==================== TIER-1 TOP COMMAND BAR ==================== */}
       <header className="ck-topbar" data-testid="cockpit-topbar">
         <div className="ck-brand">
           <div className="ck-brand-mark" aria-hidden="true">
@@ -971,6 +971,7 @@ export function CockpitShell({
                     snapshot={snapshot}
                     selectedPoint={selectedPoint}
                     selectedLineage={selectedLineage}
+                    launcherProfile={benchmarkHw.profile.id}
                     subTab={factorySub}
                     onChangeSubTab={(next) => {
                       setFactorySub(next);
