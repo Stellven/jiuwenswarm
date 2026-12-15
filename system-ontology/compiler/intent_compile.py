@@ -21,6 +21,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent
@@ -634,16 +635,8 @@ def _record_read(chunk_file, doc_id, chunk_ids):
             os.unlink(lock)
 
 
-def _ingestion_guard(work, strict_docs, allow_undigested):
+def _ingestion_guard(work, strict_docs, allow_undigested, full_reads):
     docs = work / 'extracted_docs'
-    full_reads = set()
-    for path in sorted(docs.glob('*.full-read.json')):
-        import full_document
-        doc_id = path.name.removesuffix('.full-read.json')
-        if not full_document.verified(work, doc_id):
-            print(f'[INGESTION_GUARD] Full read for "{doc_id}" differs from its grounded snapshot.')
-            return 1
-        full_reads.add(doc_id)
     chunk_files = sorted(docs.glob('*.chunks.json'))
     if not chunk_files:
         return 0
@@ -653,6 +646,8 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
     blocked = False
     for chunk_file in chunk_files:
         doc_id = chunk_file.name.removesuffix('.chunks.json')
+        if doc_id in full_reads:
+            continue
         chunks_sha = _chunks_sha256(chunk_file)
         try:
             chunks = json.loads(chunk_file.read_text(encoding='utf-8'))['chunks']
@@ -663,7 +658,7 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
         receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
         if not _valid_receipt(receipt, doc_id):
             receipt = {}
-        read = chunk_ids if doc_id in full_reads else _read_chunk_ids(chunk_file, chunks_sha)
+        read = _read_chunk_ids(chunk_file, chunks_sha)
         if not chunk_ids or not (receipt or chunk_ids <= read):
             print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
@@ -841,19 +836,68 @@ def cmd_check_digest(args):
     return 1 if failed else 0
 
 
+def _required_read_pin(value):
+    doc_id, _, digest = value.partition('=')
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', doc_id) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise argparse.ArgumentTypeError('expected DOCUMENT_ID=RECEIPT_SHA256')
+    return doc_id, digest
+
+
+def _verify_full_reads(work, required, allow_undigested):
+    import full_document
+
+    docs = work / 'extracted_docs'
+    sidecars = set() if allow_undigested else {
+        path.name.removesuffix('.full-read.json') for path in docs.glob('*.full-read.json')
+    }
+    if not (sidecars or required):
+        return None, None, set()
+    request = full_document.request_bytes(work)
+    resources = json.loads(request).get('workspace_resources') or {}
+    reads = {row['id']: None for row in resources.get('documents', ()) if row.get('id') in sidecars} | required
+    if not reads:
+        return None, None, set()
+    snapshot = full_document.snapshot(work, request)
+    for doc_id, digest in reads.items():
+        full_document.verify(work, doc_id, snapshot, expected_digest=digest)
+    return request, snapshot[0], reads.keys()
+
+
 def cmd_verify(args):
+    import yaml
+
+    work = pathlib.Path(args.work_dir).resolve()
+    required = dict(args.required_full_read)
+    if len(required) != len(args.required_full_read):
+        print('[INGESTION_GUARD] Duplicate required full read.')
+        return 1
+    try:
+        request, ground_snapshot, full_reads = _verify_full_reads(work, required, args.allow_undigested_docs)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+        print('[INGESTION_GUARD] Full read could not verify the request, ground, extraction and receipt snapshot.')
+        return 1
+    if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs, full_reads):
+        return 1
+    if request is None:
+        return _assemble_verify(args, work, work / 'request.json', None)
+    with tempfile.TemporaryDirectory(prefix='intent-verify-') as temporary:
+        req_p = pathlib.Path(temporary) / 'request.json'
+        req_p.write_bytes(request)
+        return _assemble_verify(args, work, req_p, ground_snapshot)
+
+
+def _assemble_verify(args, work, req_p, ground_snapshot):
     import assemble_core as asm
     import sheet_core as sheet
 
-    work = pathlib.Path(args.work_dir).resolve()
-    if _ingestion_guard(work, args.strict_docs, args.allow_undigested_docs):
-        return 1
     meta_p = work / 'meta.json'
     meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
     onto = pathlib.Path(args.ontology or meta.get('ontology') or find_default_ontology()).resolve()
     target_id = args.target or meta.get('target') or DEFAULT_TARGET
+    if ground_snapshot is not None and target_id != ground_snapshot['pins'].get('target_spec'):
+        print('[INGESTION_GUARD] Verification target differs from the grounded snapshot.')
+        return 1
 
-    req_p = work / 'request.json'
     dec_p = work / 'decision.yaml'
     con_p = work / 'contract.yaml'
     chk_p = work / 'check.txt'
@@ -865,7 +909,7 @@ def cmd_verify(args):
             return 1
 
     # 1. Deterministic assembly
-    ok, res = asm.assemble_contract(onto, target_id, req_p, dec_p, con_p)
+    ok, res = asm.assemble_contract(onto, target_id, req_p, dec_p, con_p, ground_snapshot=ground_snapshot)
     if not ok:
         for line in res:
             print(line, file=sys.stderr)
@@ -990,6 +1034,8 @@ def main():
     p_ver.add_argument('--target', default=None)
     p_ver.add_argument('--strict-docs', action='store_true', help='Also fail when a digested chunked document still has unread hard-signal chunks')
     p_ver.add_argument('--allow-undigested-docs', action='store_true', help='Debug escape hatch: skip the chunked-document ingestion guard')
+    p_ver.add_argument('--required-full-read', action='append', type=_required_read_pin, default=[],
+                       metavar='DOCUMENT_ID=RECEIPT_SHA256', help='Require an exact native full-read receipt for this verification')
     p_ver.set_defaults(func=cmd_verify)
 
     p_rev = sub.add_parser('review-brief', help='Print an optional blind-review prompt for a strong reviewer model.')

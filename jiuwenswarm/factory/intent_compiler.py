@@ -37,6 +37,9 @@ ROUNDS = 3
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
 FULL_DOCUMENT_MAX_BYTES = 32 * 1024
+# Keep these outer snapshot limits aligned with compiler/scripts/full_document.py.
+FULL_DOCUMENT_MAX_CHUNKS_BYTES = 3 * 1024 * 1024
+FULL_DOCUMENT_MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 FULL_DOCUMENT_READ_FORMAT = 'intent.full-document-read/1'
 RESOURCE_ID = re.compile(r'[a-z0-9][a-z0-9-]*')
 RESOURCE_ROLES = {
@@ -1634,6 +1637,7 @@ async def compile_intent(
     feedback: dict[str, Any] | None = None
     tool_context = []
     required_context = []
+    required_receipts = {}
     try:
         for doc_id, limit in (required_document_reads or {}).items():
             text, receipt = await asyncio.to_thread(
@@ -1645,8 +1649,9 @@ async def compile_intent(
             if len('\n\n'.join(required_context)) > MAX_TOOL_CONTEXT_CHARS:
                 raise ValueError('Required Intent documents exceed the prompt budget')
             _keep_full_document_receipt(run.directory, doc_id, receipt)
+            required_receipts[doc_id] = _sha(receipt)
             record['tool_calls'].append(dict(kind='read_doc', args_summary=doc_id, ok=True, required=True,
-                                             receipt_sha256=_sha(receipt)))
+                                             receipt_sha256=required_receipts[doc_id]))
             run.save_record(record)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return run.fail(run.scrub(str(exc)), phase='grounding', task_id=request_id)
@@ -1793,9 +1798,12 @@ async def compile_intent(
         sht_p = run.directory / 'sheet.txt'
         for artifact in (chk_p, con_p, sht_p):
             artifact.unlink(missing_ok=True)
+        verify_args = ['verify', '--work-dir', str(run.directory), '--ontology', str(onto), '--target', target]
+        for doc_id, digest in required_receipts.items():
+            verify_args.extend(('--required-full-read', f'{doc_id}={digest}'))
         ver_proc = await asyncio.to_thread(
             _run_cli,
-            ['verify', '--work-dir', str(run.directory), '--ontology', str(onto), '--target', target],
+            verify_args,
             onto=onto,
             timeout=90,
         )
@@ -1904,6 +1912,8 @@ async def compile_intent(
             canonical_contract_sha256=canonical_contract_sha256,
         )
         handoff = dict(contract_id=cid, obligations_count=len(req.obligations_list(contract_doc)), **intake)
+        if planner_ok and required_receipts:
+            handoff.update(intent_run_id=run.intent_id, required_document_receipts=required_receipts)
         run.emit('intent.completed' if planner_ok else 'intent.failed', task_id=cid,
                  round_num=number, outputs=record['outputs'], **handoff)
         return run.update(

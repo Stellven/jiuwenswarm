@@ -193,7 +193,7 @@ def _load_ground_yaml(out_p, req_path):
     return None
 
 
-def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path, review_path=None):
+def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path, review_path=None, *, ground_snapshot=None):
     onto = pathlib.Path(onto_dir).resolve()
     req_path = pathlib.Path(request_path).resolve()
     dec_path = pathlib.Path(decision_path).resolve()
@@ -266,7 +266,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     model_obj = ws.objects[target['given']['model']]
     hw = ws.objects[target['given']['hardware']]
     env_obj = ws.objects.get(target['given'].get('environment'))
-    grd_doc = _load_ground_yaml(out_p, req_path)
+    grd_doc = ground_snapshot if ground_snapshot is not None else _load_ground_yaml(out_p, req_path)
     facts, g_errs = extract_grounding_facts(req, target, model_obj, hw, grd=grd_doc)
     if g_errs:
         return False, [f'[GROUNDING] {p}: {m}' for p, m in g_errs]

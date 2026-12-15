@@ -437,10 +437,7 @@ class Store:
                     destination.parent.mkdir(exist_ok=True)
                     self._fsync_dir(root)
                     if destination.exists():
-                        if destination.stat().st_size != size:
-                            raise PersistenceFailed('Artifact integrity check failed')
-                        if not self._db.execute('SELECT 1 FROM artifacts WHERE sha256=? LIMIT 1', (sha256,)).fetchone():
-                            self._verify_blob(destination, sha256, size)  # an orphan from a crash: check it once
+                        self._verify_blob(destination, sha256, size)
                     else:
                         os.replace(temp, destination)
                         temp = None
