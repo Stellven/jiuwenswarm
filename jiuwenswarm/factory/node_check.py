@@ -4323,29 +4323,56 @@ class NodeChecks:
                     return owner, True
             return owner, attempt_id in previous
 
+        def _is_host_task_profile_obs(rec):
+            vals = rec.get('values') or {}
+            return (
+                rec.get('obs_id') == 'gui-cuda-op-profile'
+                and rec.get('kind') == 'cuda_op_profile'
+                and not rec.get('error')
+                and not rec.get('host_run')
+                and not vals.get('node_id')
+                and not vals.get('attempt_id')
+            )
+
+        def _is_host_task_profile_artifact(rec):
+            if rec.get('artifact_id') != 'wave-kernel-profile' or rec.get('producer_attempt') is not None:
+                return False
+            try:
+                parent = self.store.read(task_id, 'gui-cuda-op-profile')
+            except NotFound:
+                return False
+            return (_is_host_task_profile_obs(parent)
+                    and 'wave-kernel-profile' in (parent.get('source_artifacts') or ()))
+
         unlinked, stale, artifacts = [], [], set()
         for ref in found['evidence_ids']:
             record = self.store.read(task_id, ref)
             if 'obs_id' in record:
-                values = record.get('values') or {}
-                scope = record.get('host_run') or {}
-                producer, expired = attempt_scope(values.get('attempt_id'))
-                owner = values.get('node_id') or producer
-                linked = (owner == node_id and producer in (None, node_id)
-                          and scope.get('node_id', node_id) == node_id)
-                if linked and 'dispatch_digest' in scope and binding is None:
-                    from .final_binding import frozen_binding
-                    binding = (frozen_binding(host, task_id, node_id) or {}).get('digest')
-                expired = (expired or (later is not None and ref not in later) or
-                           ('dispatch_digest' in scope and (not binding or scope['dispatch_digest'] != binding)))
+                if _is_host_task_profile_obs(record):
+                    linked, expired = True, False
+                else:
+                    values = record.get('values') or {}
+                    scope = record.get('host_run') or {}
+                    producer, expired = attempt_scope(values.get('attempt_id'))
+                    owner = values.get('node_id') or producer
+                    linked = (owner == node_id and producer in (None, node_id)
+                              and scope.get('node_id', node_id) == node_id)
+                    if linked and 'dispatch_digest' in scope and binding is None:
+                        from .final_binding import frozen_binding
+                        binding = (frozen_binding(host, task_id, node_id) or {}).get('digest')
+                    expired = (expired or (later is not None and ref not in later) or
+                               ('dispatch_digest' in scope and (not binding or scope['dispatch_digest'] != binding)))
             elif 'attempt_id' in record:
                 owner, expired = attempt_scope(record['attempt_id'], record.get('request'))
                 linked = owner == node_id
             elif 'artifact_id' in record:
-                owner, expired = attempt_scope(record.get('producer_attempt'))
-                linked = owner == node_id
-                if not linked:
-                    artifacts.add(ref)
+                if _is_host_task_profile_artifact(record):
+                    linked, expired = True, False
+                else:
+                    owner, expired = attempt_scope(record.get('producer_attempt'))
+                    linked = owner == node_id
+                    if not linked:
+                        artifacts.add(ref)
             else:
                 linked = False
             if not linked:

@@ -251,7 +251,7 @@ def _require_unreviewed_preflight(host, task_id, node, source):
         if not requests or requests[-1]['generation'] != source['generation']:
             continue
         result, _ = decisive(host, task_id, node, label)
-        if not result or result['outcome'] not in ('pass', 'superseded'):
+        if not result or result.get('state') != 'finished' or result['outcome'] not in ('pass', 'superseded', 'fail', 'error'):
             raise ValueError('a separate review is pending or needs its existing disposition')
         if set(source['candidates']) & set(requests[-1].get('candidates', {})) and any(
                 digest != source['candidates'][name] for name, digest in requests[-1]['candidates'].items()
