@@ -29,6 +29,10 @@ jobs:
             tests/factory/test_cdr_traits_and_scheduler_ccs.py \
             tests/factory/test_granite_production_matrix.py \
             tests/factory/test_lab_stats.py \
+            tests/factory/test_lab_quality.py \
+            tests/factory/test_lab_quality_report.py \
+            tests/factory/test_lab_quality_run.py \
+            tests/unit/test_ifbench_held_out_quality.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
             tests/factory/test_spark_command_adapter.py \
             tests/factory/test_engineering_report.py \
