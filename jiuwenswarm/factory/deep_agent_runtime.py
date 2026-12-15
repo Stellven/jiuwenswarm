@@ -213,9 +213,10 @@ class FactoryDecisionWrapUpRail(DeepAgentRail):
 
 
 class _TransportRetryModel(Model):
-    def __init__(self, *, allow_unverified_status_retries: bool, **kwargs):
+    def __init__(self, *, allow_unverified_status_retries: bool, require_pre_submission_proof: bool, **kwargs):
         super().__init__(**kwargs)
         self._allow_unverified_status_retries = allow_unverified_status_retries
+        self._require_pre_submission_proof = require_pre_submission_proof
 
     async def invoke(self, *args, **kwargs):
         invoke = super().invoke
@@ -229,6 +230,7 @@ class _TransportRetryModel(Model):
         reply = await retry_model_call(
             call,
             allow_unverified_status_retries=self._allow_unverified_status_retries,
+            require_pre_submission_proof=self._require_pre_submission_proof,
         )
         if reply.finish_reason == 'content_filter':
             raise ModelRefusal('Model refused the completion')
@@ -246,6 +248,7 @@ def build_openai_model(
     use_shared_http_client: bool = True,
     retry_transport: bool = False,
     allow_unverified_status_retries: bool = False,
+    require_pre_submission_proof: bool = False,
 ) -> Model:
     """Build an openjiuwen Model pointing strictly at an OpenAI-compatible completions endpoint."""
     client_kwargs: dict[str, Any] = dict(
@@ -272,7 +275,11 @@ def build_openai_model(
         model_config=ModelRequestConfig(**req_kwargs),
     )
     if retry_transport:
-        return _TransportRetryModel(allow_unverified_status_retries=allow_unverified_status_retries, **model_kwargs)
+        return _TransportRetryModel(
+            allow_unverified_status_retries=allow_unverified_status_retries,
+            require_pre_submission_proof=require_pre_submission_proof,
+            **model_kwargs,
+        )
     return Model(**model_kwargs)
 
 
@@ -306,8 +313,7 @@ def build_factory_deep_agent(
         max_retries=max_retries,
         use_shared_http_client=use_shared_http_client,
         retry_transport=retry_transport,
-        # Preserve the Scheduler's existing HTTP status retry policy.
-        allow_unverified_status_retries=role == 'scheduler',
+        require_pre_submission_proof=role == 'scheduler',
     )
     if max_iterations is None:
         if role == 'actor':

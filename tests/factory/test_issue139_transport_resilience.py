@@ -2,6 +2,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+import uuid
 
 import httpx
 from mcp.types import CallToolResult
@@ -108,11 +109,20 @@ def revision(check):
                           evidence_ids=[check])))
 
 
-def test_three_502s_during_scheduler_repair_complete_on_attempt_one(store, failed_review, bridge, scheduler_runner):
+def verified_pre_submission():
+    code = 'model_unavailable_before_submission'
+    return httpx.Response(503, headers={'x-request-id': f'chatcmpl-{uuid.uuid4().hex}'},
+                          json={'error': {'code': code, 'message': code}})
+
+
+def test_three_verified_503s_during_scheduler_repair_complete_on_attempt_one(
+    store, failed_review, bridge, scheduler_runner,
+):
     script, requests = bridge
     script.extend([
         tool_message('brief', 'factory.scheduler', 'brief', {'node_id': 'inspect'}),
-        502, 502, 502, revision(failed_review), dict(role='assistant', content='Revision submitted.'),
+        *(verified_pre_submission() for _ in range(3)),
+        revision(failed_review), dict(role='assistant', content='Revision submitted.'),
     ])
     ctrl = Controller(store=store, scheduler=scheduler_runner)
     state = ctrl._load('rv')
@@ -130,7 +140,7 @@ def test_three_502s_during_scheduler_repair_complete_on_attempt_one(store, faile
 def test_scheduler_exhaustion_releases_the_same_logical_attempt(store, failed_review, bridge, scheduler_runner, monkeypatch):
     monkeypatch.setenv('FACTORY_TRANSPORT_MAX_RETRIES', '2')
     script, requests = bridge
-    script.extend([429, 503, 504])
+    script.extend(verified_pre_submission() for _ in range(3))
     ctrl = Controller(store=store, scheduler=scheduler_runner)
     assert ctrl._revise_failed('rv', ctrl._load('rv')) == ['inspect']
     ended, = scheduler.turn_outcomes(store, 'rv')
