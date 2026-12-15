@@ -351,6 +351,7 @@ export interface CdrWaveCandidate {
   control: boolean;
   evaluated: boolean;
   decode_tok_s: number | null;
+  tier1_decode_tok_s?: number;
   ttft_ms: number | null;
   vram_peak_mib: number | null;
   speedup_x: number | null;
@@ -391,6 +392,7 @@ export interface CdrWaveArtifactRef {
 
 export interface CdrWaveSummary {
   wave_id: string;
+  status?: 'running' | 'completed' | 'failed';
   label: string;
   campaign_group?: string | null;
   objective: string;
@@ -493,6 +495,8 @@ export interface ContinuousRunCampaign {
   observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
+  report_sha256?: string | null;
+  error?: string | null;
   stop_after_current: boolean;
   created_at: number;
   created_at_iso: string | null;
@@ -503,6 +507,7 @@ export interface ContinuousRunCampaign {
 
 export interface ContinuousRunsPayload {
   active_campaign_id: string | null;
+  blocker?: { code: string; message: string };
   campaigns: ContinuousRunCampaign[];
 }
 
@@ -1011,8 +1016,11 @@ export const cockpitApi = {
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
     finalists?: 1 | 3;
-  }): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
-    const resp = await fetch(apiUrl('/api/factory/cockpit/continuous-runs'), {
+    weight_quant?: 'Q4_K_M';
+    kv_cache?: 'f16';
+  }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
+    const path = '/api/factory/cockpit/continuous-runs';
+    const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -1021,7 +1029,7 @@ export const cockpitApi = {
       body: JSON.stringify(payload),
     });
     const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
-      detail?: string | { code?: string };
+      detail?: string | { code?: string; message?: string };
       error?: string;
     };
     if (resp.ok) {
@@ -1029,10 +1037,12 @@ export const cockpitApi = {
     }
     // The launcher maps known rejection codes to guidance without showing server diagnostics.
     const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
+    const message = typeof body.detail === 'object' ? body.detail?.message : undefined;
     return {
       ok: false,
       status: resp.status,
       detail: detail || body.error || `HTTP ${resp.status}`,
+      message,
     };
   },
 

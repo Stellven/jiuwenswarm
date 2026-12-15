@@ -128,5 +128,7 @@ else:
     monkeypatch.setenv('FACTORY_JAVA', str(java))
     monkeypatch.setenv('FACTORY_TLA2TOOLS', str(jar))
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     return java

@@ -118,6 +118,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                 raise ValueError(f'Node {node_id} has no frozen scheduler dispatch')
             require_binding_current(store, task_id, node_id, pins)
         bound = {cc: pin['release'] for cc, pin in (pins or {}).get('releases', {}).items()}
+        source_release = bound.get('factory.source_workbench')
         final = None
         selected = selected_capsules(store, task_id, node_id, bound_releases=bound) if node_id else {}
         for pin in selected.values():
@@ -166,6 +167,8 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
                     if pin['release'] == release and pin.get('registration') and bound.get(cc) == release:
                         return dict(task_id=task_id, node_id=node_id, cc=cc, binding=pins['digest'],
                                     registration=pin['registration'])
+                if source_release == release:
+                    return dict(task_id=task_id, node_id=node_id, cc='factory.source_workbench', binding=pins['digest'])
             return None
 
         def describe(self, release):
@@ -243,6 +246,7 @@ def actor_catalog(roots, store_dir, grants, workspace, home, task_id, node_id=No
 
     class ActorCatalog(Catalog):
         dispatch_digest = pins['digest'] if pins else None
+        source_claim_context = (Path(home).resolve(), task_id, node_id, workspace) if source_release and not scheduler else None
 
         def scan(self):
             from jiuwenswarm.ccv2.roles import read_audience_roles

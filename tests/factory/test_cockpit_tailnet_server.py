@@ -687,6 +687,8 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
 """, encoding='utf-8')
     monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', f'{sys.executable} {script}')
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     prefix = '/api/factory/cockpit'

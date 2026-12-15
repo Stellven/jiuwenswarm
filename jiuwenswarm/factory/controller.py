@@ -670,6 +670,7 @@ class Controller:
         with self._lock():
             task = self.store.get_task(task_id)
             state = self._load(task_id)
+            self._restore_source_preflight_reservations(task_id, state)
             if 'pending_turn_rev' in state:
                 state['missing_decision'] = task['current_decision_rev'] == state['pending_turn_rev']
             # An operator fix (e.g. baseline-import) reopens an inconclusive task; accept/reject stay final.
@@ -684,8 +685,10 @@ class Controller:
                 return self.status(task_id)
             missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
             if missing and not self.grants:
-                # No grants at all: every native capsule call would be denied. Fail before a model turn.
-                # (A deliberate subset of grants is the operator's choice and stays allowed.)
+                # A retained preflight can expose the missing grant as an actionable hold.
+                self._recover_source_preflights(task, state)
+                if self._paused(task_id, state):
+                    return self._finish(task_id, state, 'paused')
                 raise ValueError('Task allows effects with no operator grant: ' + ', '.join(missing)
                                  + '. Re-run with ' + ' '.join('--grant ' + m for m in missing))
             state['started'] = state['started'] if state['started'] is not None else self.clock()
@@ -742,7 +745,8 @@ class Controller:
                     return self._finish(task_id, state, 'delivered')
                 remaining = self._remaining(task, state)
                 if remaining['wall_clock_s'] <= 0:
-                    return self._finish(task_id, state, 'partial')
+                    self._recover_source_preflights(task, state)
+                    return self._finish(task_id, state, 'paused' if self._paused(task_id, state) else 'partial')
                 decisions = self._snapshot(task_id)['decisions']
                 latest = max(decisions, key=lambda d: d['rev'], default={})
                 action = latest.get('action', {}).get('type')
@@ -755,7 +759,8 @@ class Controller:
                     state['idle_turns'] = 0
                     continue
                 if remaining['turns'] <= 0:
-                    return self._finish(task_id, state, 'partial')
+                    self._recover_source_preflights(task, state)
+                    return self._finish(task_id, state, 'paused' if self._paused(task_id, state) else 'partial')
                 active = [a for a in self._snapshot(task_id)['attempts'] if a['state'] in ACTIVE]
                 if active:
                     if os.environ.get('FACTORY_YIELD_ON_JOBS') == '1':
@@ -849,7 +854,9 @@ class Controller:
                     from .taskgraph import plan_get as _plan_get
                     _first_id = work['runnable'][0]['node_id']
                     _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
-                    if _first_node and execute_direct_node(self.store, task_id, _first_node):
+                    if (_first_node and not any(work['runnable'][0].get('capsule_repairs', {}).get(kind)
+                                        for kind in ('scheduler_exhaustion', 'host_preflight'))
+                            and execute_direct_node(self.store, task_id, _first_node)):
                         state['idle_turns'] = 0
                         self._save(task_id, state)
                         continue
@@ -1012,7 +1019,9 @@ class Controller:
                     self._clear_scheduler_stuck(state, key)
                 elif record['check_id']:
                     decisive = open_conflict(self.store, task_id, key, node) or actions.latest_failure(self.store, task_id, node)
-                    if decisive is None or decisive['obs_id'] != record['check_id']:
+                    preflight = actions.current_source_preflight(self.store, task_id, node)
+                    if (not preflight or preflight['obs_id'] != record['check_id']) and (
+                            decisive is None or decisive['obs_id'] != record['check_id']):
                         self._clear_scheduler_stuck(state, key)
         return replans, resolved
 
@@ -1071,6 +1080,9 @@ class Controller:
                 return
             elif actions.attempts_used(self.store, task_id, key) >= actions.max_attempts(task):
                 reason = 'cap'
+            if exhausted := sched.exhausted_turn(self.store, task_id, key, check):
+                sched.hold_exhausted_turn(self.store, task_id, exhausted)
+                return
             budget = self._turn_budget(task, state)
             if reason is None:
                 if tries.get(tag, 0) >= SCHEDULER_TRIES:
@@ -1106,7 +1118,7 @@ class Controller:
                 self._clear_scheduler_stuck(state, key)
                 tries.pop(tag, None)
                 return
-            if outcome in {'cc_requested', 'replan_requested', 'ended'}:
+            if outcome in {'cc_requested', 'replan_requested', 'ended', sched.SCHEDULER_ITERATION_EXHAUSTED}:
                 return
             if current(self.store, task_id):
                 return
@@ -1116,7 +1128,14 @@ class Controller:
 
     def _end_scheduler_turn(self, task_id, state, key, turn_id, code, error):
         from . import scheduler as sched
-        ended = sched.close_turn(self.store, task_id, turn_id, code, error=error)
+        from .scheduler_agent import ITERATION_EXHAUSTED
+        blocked = None
+        if code == ITERATION_EXHAUSTED:
+            task = self.store.get_task(task_id)
+
+            def blocked(*scope):
+                return self._source_preflight_blocker(task, {'turns': 0, **state}, *scope)
+        ended = sched.close_turn(self.store, task_id, turn_id, code, error=error, preflight_blocked=blocked)
         state.setdefault('scheduler_outcomes', {})[key] = ended['outcome']
         if ended['outcome'] == 'cc_requested':
             self._scheduler_requests(task_id, state)
@@ -1156,10 +1175,86 @@ class Controller:
                 self._run_scheduler_node(task_id, state, item['node_id'])
         return [i['node_id'] for i in all_pending if i['node_id'] in state.get('parallel_stuck', {})]
 
+    def _source_preflight_blocker(self, task, state, node, binding, final):
+        from jiuwenswarm.ccv2.ccv2 import Host
+
+        from .parallel import settings
+        from .scheduler import actor_kits, check_ceiling
+        from .source_check_evidence import CC, READS
+
+        key = node['node_id']
+        task = self.store.get_task(task['task_id'])
+        if key in state.get('parallel_stuck', {}) and state['parallel_stuck'][key] != 'cap':
+            return 'the node already requires operator action: ' + state['parallel_stuck'][key]
+        if not task.get('budget'):
+            return 'the run has no Actor budget'
+        if (task.get('constraints', {}).get('local_commits') is not True
+                or 'workspace.write' not in task.get('allowed_effects', ())):
+            return 'Source Workbench requires the existing task local_commits and workspace.write settings'
+        remaining = self._remaining(task, state)
+        if remaining['turns'] <= 0 or remaining['wall_clock_s'] <= 0:
+            return 'the run or its campaign budget has no Actor turn or wall-clock time left'
+        _, per_node, _ = settings(task)
+        used = state.get('nodes', {}).get(key, {}).get('turns', 0) - len(unworked_turns(self.store, task['task_id'], key))
+        if per_node is not None and used >= per_node:
+            return f'the node has used its {per_node} Actor turns'
+        granted = set(task.get('allowed_effects', ())) & set(self.grants)
+        kit = actor_kits(self.store, binding).get(CC)
+        if kit and READS.issubset(kit['capabilities']):
+            declaration, _ = Host(self.home / 'ccstore').release(kit['release'])
+            for capability in READS:
+                effects = set(declaration['capabilities'][capability].get('changes', ()))
+                if not effects <= granted:
+                    break
+                try:
+                    check_ceiling(final, CC, capability, effects=effects)
+                except ValueError:
+                    break
+            else:
+                return None
+        return 'the Actor lacks a granted Source Workbench capability within the final authority ceiling'
+
+    def _recover_source_preflights(self, task, state, busy=()):
+        from .scheduler_actions import recover_source_preflights
+
+        task_id = task['task_id']
+        recover_source_preflights(self.store, task_id,
+                                  lambda *scope: self._source_preflight_blocker(task, state, *scope), busy=busy)
+        # A prior cap disposition remains in the store. An authorized evidence correction can use the same final.
+        from .scheduler import next_work
+        if any(reason == 'cap' for reason in state.get('parallel_stuck', {}).values()):
+            for item in next_work(self.store, task_id)['runnable']:
+                if item.get('capsule_repairs', {}).get('host_preflight') and state['parallel_stuck'].get(item['node_id']) == 'cap':
+                    state['parallel_stuck'].pop(item['node_id'])
+                    self._save(task_id, state)
+
+    def _restore_source_preflight_reservations(self, task_id, state):
+        from .scheduler_actions import FIX_TURN_KIND, _records
+
+        # The fix reservation is committed before starting the Actor. Recover its charge if the
+        # Controller stopped between that commit and the session state write.
+        for _, fix, _ in _records(self.store, task_id, FIX_TURN_KIND):
+            if fix.get('preflight_authorization') and fix['turn'] > state['turns']:
+                info = state.setdefault('nodes', {}).setdefault(fix['node_id'], dict(turns=0, gen=0))
+                info['turns'] += 1
+                state['turns'] = fix['turn']
+
+    def _reserve_source_preflight(self, task, state, item):
+        from .scheduler_actions import record_fix_turn
+
+        return record_fix_turn(self.store, task['task_id'], item, state['turns'] + 1,
+                               preflight_blocked=lambda *scope: self._source_preflight_blocker(task, state, *scope))
+
     def _revise_failed(self, task_id, state):
         """Return the nodes that received a revise turn after a failed check."""
         from . import scheduler_actions as actions
+        from .run_pause import current
+
         actions.close_failed_attempts(self.store, task_id)
+        task = self.store.get_task(task_id)
+        self._recover_source_preflights(task, state)
+        if current(self.store, task_id):
+            return []
         failures = actions.failures(self.store, task_id)
         if not failures:
             return []
@@ -1348,7 +1443,8 @@ class Controller:
             held = {n['node_id']: n['hold'] for n in plan_get(self.store, task_id)['nodes'] if n.get('hold')}
         except Exception:  # noqa: BLE001 - a task without a plan holds nothing
             held = {}
-        return dict(paused=None if pause is None else {k: pause[k] for k in ('reason', 'by', 'at', 'cancel_jobs', 'obs_id')},
+        pause_keys = ('reason', 'by', 'at', 'cancel_jobs', 'obs_id', 'failure_classification', 'scheduler_turn')
+        return dict(paused=None if pause is None else {k: pause[k] for k in pause_keys if k in pause},
                     held_nodes=held, pause_records=len(records(self.store, task_id)),
                     pending_operator_notes=pending_summary(self.home, task_id, state))
 

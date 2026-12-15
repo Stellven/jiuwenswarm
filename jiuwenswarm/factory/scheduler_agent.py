@@ -26,7 +26,7 @@ Each task has its own profile (``<home>/scheduler-agent/<task>``: workspace, cap
 controller issues one turn token per turn (``scheduler.issue_turn``) and passes it as
 ``FACTORY_SCHEDULER_TURN``; admission rechecks it. The subprocess deadline is capped by the run's
 remaining wall-clock budget. Exit codes: 0 completed, 75 exhausted transport retries,
-124 timed out, 1 failed.
+80 iterations exhausted, 124 timed out, 1 failed.
 """
 from __future__ import annotations
 
@@ -48,6 +48,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TURN_TIMEOUT_S = 900
 UNAVAILABLE = 69  # EX_UNAVAILABLE: the model API is not configured, so the turn never started
 TRANSPORT_EXHAUSTED = 75  # EX_TEMPFAIL: the model bridge retry budget is exhausted
+ITERATION_EXHAUSTED = 80
+SCHEDULER_ITERATION_EXHAUSTED = 'iteration_exhausted'
+TURN_FAILURES = {TRANSIENT_TRANSPORT: TRANSPORT_EXHAUSTED, SCHEDULER_ITERATION_EXHAUSTED: ITERATION_EXHAUSTED}
 CAPSULES = Path(__file__).with_name('scheduler_ccs')
 
 
@@ -161,7 +164,19 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     name = payload.get('tool_call', {}).get('name', 'unknown')
                     calls[name] = calls.get(name, 0) + 1
                 if kind in {'chat.error', 'error'}:
-                    outcome = TRANSIENT_TRANSPORT if payload.get('code') == TRANSIENT_TRANSPORT else 'stream_error'
+                    code = payload.get('code')
+                    if code == SCHEDULER_ITERATION_EXHAUSTED and stream is None:
+                        from .scheduler import record_native_exhaustion
+                        from .store import Store
+
+                        with Store(home) as store:
+                            record_native_exhaustion(store, task_id, node_id, attempt, mode,
+                                                     os.environ.get('FACTORY_SCHEDULER_TURN'))
+                    if code == TRANSIENT_TRANSPORT:
+                        outcome = code
+                    elif outcome != SCHEDULER_ITERATION_EXHAUSTED and (
+                            code != SCHEDULER_ITERATION_EXHAUSTED or outcome != TRANSIENT_TRANSPORT):
+                        outcome = code if code in TURN_FAILURES else 'stream_error'
                 usage = payload.get('usage') or payload.get('tokens')
                 if isinstance(usage, dict):
                     for uk, uv in usage.items():
@@ -178,7 +193,8 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                             emit({'event': 'turn.early_exit', 'reason': 'admitted', 'node_id': node_id})
                             break
             emit({'event': 'turn.end', 'node_id': node_id})
-            outcome = {TRANSIENT_TRANSPORT: TRANSIENT_TRANSPORT, 'stream_error': 'error'}.get(outcome, 'ok')
+            if outcome not in TURN_FAILURES:
+                outcome = 'error' if outcome == 'stream_error' else 'ok'
     finally:
         telemetry_emit(Path(home).resolve(), 'scheduler.turn', task_id, node_id=node_id, attempt=attempt,
                        duration_ms=(clock() - started) * 1000, tool_calls=calls, tokens=tokens, outcome=outcome,
@@ -273,7 +289,7 @@ def main(argv=None):
     except asyncio.TimeoutError:
         outcome = 'timeout'
     print(json.dumps({'node_id': args.node, 'outcome': outcome}))
-    return {'ok': 0, 'timeout': 124, TRANSIENT_TRANSPORT: TRANSPORT_EXHAUSTED}.get(outcome, 1)
+    return {'ok': 0, 'timeout': 124, **TURN_FAILURES}.get(outcome, 1)
 
 
 if __name__ == '__main__':

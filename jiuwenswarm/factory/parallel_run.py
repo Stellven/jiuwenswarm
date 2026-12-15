@@ -241,11 +241,16 @@ async def serial_node_turn(c, task, state, item, timeout):
         message['operator_notes'] = legacy_notes + message.get('operator_notes', [])
     query = json.dumps(message, ensure_ascii=False)
     decision_rev = message['decision_rev']
+    repairs = item.get('capsule_repairs', {})
+    preflight = repairs.get('host_preflight') or repairs.get('scheduler_exhaustion')
+    if preflight and not c._reserve_source_preflight(task, state, item):
+        return
     info['turns'] += 1
     state['turns'] += 1
     turn = state['turns']
     c._save(task_id, state)
-    record_fix_turn(c.store, task_id, item, turn)
+    if not preflight:
+        record_fix_turn(c.store, task_id, item, turn)
     before = node_signature(c.store, task_id, key)
     try:
         session = f'{task_id}-{key}-g{info["gen"]}'
@@ -327,6 +332,10 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 action=('Inspect the retained changes. Submit the existing candidate to its first required check '
                         'when it meets the node contract. If incomplete, make the smallest correction needed for '
                         'that handoff. Keep the current scope and report concrete blockers.')))
+        repairs = item.get('capsule_repairs', {})
+        preflight = repairs.get('host_preflight') or repairs.get('scheduler_exhaustion')
+        if preflight and not c._reserve_source_preflight(task, state, item):
+            return
         first = fresh or info['turns'] == 0 or info.pop('needs_context', False)
         info['turns'] += 1
         state['turns'] += 1
@@ -338,7 +347,8 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
         c._save(task_id, state)
         before = node_signature(host, task_id, key)
         query = node_message(c, task, state, item, checkout, first, notes)
-        actions.record_fix_turn(host, task_id, item, turn)
+        if not preflight:
+            actions.record_fix_turn(host, task_id, item, turn)
         _event(c, task_id, event='node.start', node=key, turn=turn, **({'retained_handoff': handoff} if handoff else {}))
         last_node_starts[key] = turn
         try:
@@ -457,6 +467,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
             remaining = c._remaining(task, state)
             if remaining['wall_clock_s'] <= 0:
                 await cancel_all()
+                c._recover_source_preflights(task, state)
                 return finish('paused' if c._paused(task_id, state) else 'partial')
             c._reconcile(task_id)
             if c._paused(task_id, state):
@@ -493,6 +504,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 continue  # Recovery may have recorded a task-wide infrastructure pause.
             busy.update(checking)
             actions.close_failed_attempts(host, task_id, busy)
+            c._recover_source_preflights(task, state, busy)
+            if current(host, task_id):
+                continue
             failures = actions.failures(host, task_id)
             for item in failures:
                 key = item['node_id']
@@ -575,7 +589,9 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     held.update({r: key for r in hold(graph_nodes[key])})
                     busy.add(key)
                     dispatch = (item['final_contract'], item.get('generation'))
-                    if graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch:
+                    if (graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch
+                            and not any(item.get('capsule_repairs', {}).get(kind)
+                                        for kind in ('scheduler_exhaustion', 'host_preflight'))):
                         direct_dispatches[key] = dispatch
                         inflight['direct', key] = asyncio.create_task(asyncio.to_thread(run_direct, graph_nodes[key]))
                         continue

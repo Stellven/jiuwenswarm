@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .redact import sanitize
+from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 
 
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
@@ -26,6 +27,9 @@ except ValueError:
 HANDOFF_ITERATIONS = 5
 ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
 
+
+class SchedulerIterationExhausted(RuntimeError):
+    """DeepAgent exhausted the Scheduler's native iteration bound."""
 
 
 def valid_model_endpoint(endpoint):
@@ -53,8 +57,9 @@ def runtime_problems(role, *, model=None):
     return problems
 
 
-def read_api_key(name):
-    if filename := os.environ.get(f'{name}_FILE'):
+def read_api_key(name, *, environ=None):
+    env = os.environ if environ is None else environ
+    if filename := env.get(f'{name}_FILE'):
         try:
             secret = Path(filename).read_text(encoding='utf-8').strip()
         except (OSError, UnicodeError):
@@ -62,7 +67,7 @@ def read_api_key(name):
         if not secret:
             raise ValueError(f'{name}_FILE is empty')
         return secret
-    return os.environ.get(name) or 'not-required'
+    return env.get(name) or 'not-required'
 
 
 def model_api_settings(role, model=None):
@@ -74,6 +79,7 @@ def model_api_settings(role, model=None):
 
 
 MAX_TOOL_RESULT_CHARS = 32000
+MAX_TOOL_OUTPUT_BYTES = 8192
 
 
 def _serialized_len(obj):
@@ -147,7 +153,8 @@ def _persist_tool_receipt(receipt_dir, receipt_id, payload, *, extra_secrets=())
 
 
 def _scheduler_model_brief(payload, receipt_id):
-    """Keep the editable final and current constraints together in the first tool result."""
+    """Keep the editable final and capsule summaries together in the first tool result."""
+    limit = MAX_TOOL_OUTPUT_BYTES
     if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
         try:
             payload = json.loads(payload[0].get('text', ''))
@@ -162,13 +169,12 @@ def _scheduler_model_brief(payload, receipt_id):
     result = {'brief': {'draft_final': brief['draft_final']}}
     if receipt_id is not None:
         result['receipt_id'] = receipt_id
-    if _serialized_len(result) > MAX_TOOL_RESULT_CHARS:
+    if _serialized_len(result) > limit:
         return None
     summary = result['brief']
     preliminary = brief.get('preliminary') or {}
     failure = brief.get('failure') or {}
-    capsules = {name: {key: entry[key] for key in ('release', 'version', 'checker_tools_by_output')
-                       if key in entry} for name, entry in (brief.get('capsules') or {}).items()}
+    capsules = brief.get('capsules') or {}
     sections = {
         'latest_operator_note': brief.get('latest_operator_note'),
         'slots': preliminary.get('slots'),
@@ -177,12 +183,31 @@ def _scheduler_model_brief(payload, receipt_id):
                     if key in failure},
         'refusals': (brief.get('refusals') or [])[-2:],
         'inputs': brief.get('inputs'),
-        'capsules': capsules,
-        'rule': brief.get('rule'),
     }
     for key, value in sections.items():
-        if value and _serialized_len({**result, 'brief': {**summary, key: value}}) <= MAX_TOOL_RESULT_CHARS:
+        if value and _serialized_len({**result, 'brief': {**summary, key: value}}) <= limit:
             summary[key] = value
+    if capsules:
+        for purpose_length in (72, 48, 24, 0):
+            projected = {name: entry.get('purpose', '')[:purpose_length] for name, entry in capsules.items()}
+            if _serialized_len({**result, 'brief': {**summary, 'capsules': projected}}) <= limit:
+                summary['capsules'] = projected
+                break
+        else:
+            projected = {}
+        for name, entry in capsules.items():
+            if name not in projected:
+                continue
+            tools = entry.get('checker_tools_by_output')
+            if not tools:
+                continue
+            purpose = projected[name]
+            projected[name] = {'purpose': purpose, 'checker_tools_by_output': tools}
+            if _serialized_len(result) > limit:
+                projected[name] = purpose
+    rule = brief.get('rule')
+    if rule and _serialized_len({**result, 'brief': {**summary, 'rule': rule}}) <= limit:
+        summary['rule'] = rule
     return result
 
 
@@ -469,6 +494,12 @@ async def _run(request, mcp_path, role, events, settings):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
+            if role == 'actor' and any(tool.name == 'cc_source_recheck_ranges' for tool in page.tools):
+                instructions += (' For Workbench source evidence, call cc_source_recheck_ranges with the exact byte '
+                                 'ranges. Publish an observation through factory.evidence.publish with this node in '
+                                 'values.node_id and the returned workbench object verbatim in values.workbench. '
+                                 'Submit that observation ID in candidates[output].refs.evidence_ids for the '
+                                 'Source Workbench check.')
             if role == 'actor' and {'cc_source_find', 'cc_source_edit'} <= {tool.name for tool in page.tools}:
                 instructions += (' Use cc_source_find to locate call sites by literal and cc_source_edit to edit '
                                  'without guessing byte offsets or digests. Batch independent anchors for the '
@@ -501,6 +532,10 @@ async def _run(request, mcp_path, role, events, settings):
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
                                              events, timeout, authorize=lambda args: _handoff_allows(packet, args),
                                              receipt_dir=receipt_dir)
+    # The pinned ReAct runtime returns this exact terminal result when its loop
+    # exhausts. A model answer, tool result or exception detail is not this result.
+    if role == 'scheduler' and result == {'result_type': 'error', 'output': ITERATIONS_EXHAUSTED}:
+        raise SchedulerIterationExhausted(ITERATIONS_EXHAUSTED)
     if result.get('result_type') != 'answer':
         raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
     events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))
@@ -527,7 +562,12 @@ async def runtime_stream(request, mcp_path, *, role):
             cause = exc
             while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
                 cause = cause.exceptions[0]
-            code = TRANSIENT_TRANSPORT if isinstance(cause, TransientTransportError) else 'TURN_FAILED'
+            if isinstance(cause, TransientTransportError):
+                code = TRANSIENT_TRANSPORT
+            elif role == 'scheduler' and isinstance(cause, SchedulerIterationExhausted):
+                code = SCHEDULER_ITERATION_EXHAUSTED
+            else:
+                code = 'TURN_FAILED'
             events.put_nowait(dict(event_type='chat.error', code=code,
                                    detail=f'{type(cause).__name__}: {cause}'[:500]))
         finally:

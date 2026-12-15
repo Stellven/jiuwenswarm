@@ -96,6 +96,13 @@ def _client(tmp_path: Path, invoke=None) -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def isolated_studio_discovery(monkeypatch):
+    from jiuwenswarm.gateway.channel_manager.web import production_studio
+
+    monkeypatch.setattr(production_studio, 'settings', lambda: None)
+
+
 def _granite_spec_info() -> tuple[dict[str, Any], str, str, list[str], bool]:
     ws = so_check.Workspace(ONTO_ROOT)
     spec = ws.objects[GRANITE_TARGET]
