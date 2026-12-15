@@ -1430,11 +1430,14 @@ _MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('qwen', re.compile(r'\bqwen(?:[-_\s]?\d+(?:\.\d+)?)?\b', re.IGNORECASE)),
     ('deepseek', re.compile(r'\bdeepseek\b', re.IGNORECASE)),
     ('granite', re.compile(r'(?<![a-z0-9])granite(?:[-_\s]?\d+(?:\.\d+)?)?(?![a-z0-9])', re.IGNORECASE)),
+    ('lfm', re.compile(r'(?<![a-z0-9])lfm(?:[-_\s]?\d+(?:\.\d+)?)?(?![a-z0-9])', re.IGNORECASE)),
 )
 _MIMO_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('flash', re.compile(r'\bflash(?:[-_\s]mopd)?\b', re.IGNORECASE)),
     ('pro', re.compile(r'\bmimo[-_\s]v?\d*(?:\.\d+)?[-_\s]*pro\b|\bpro\b', re.IGNORECASE)),
 )
+# Only pack quantizations belong here. Runtime precision (f16 KV, bf16 norms)
+# is independent of the weight format, including in mixed-precision requests.
 _QUANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('iq2_xxs', re.compile(r'\b(?:ud[-_\s]?)?iq2[-_\s]?xxs\b', re.IGNORECASE)),
     ('iq2_xs', re.compile(r'\b(?:uniform[-_\s]?)?iq2[-_\s]?xs\b', re.IGNORECASE)),

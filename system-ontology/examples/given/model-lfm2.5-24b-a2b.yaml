@@ -1,0 +1,89 @@
+kind: model
+id: model/lfm2.5-24b-a2b
+title: "LiquidAI LFM2.5-24B-A2B (24B-A2B Hybrid Short-Conv + Attention + MoE)"
+default_status: vendor_stated
+note: "LiquidAI LFM2.5-24B-A2B is a 24B total, ~2B active Hybrid Short-Convolution + Attention + Mixture-of-Experts language model targeted for llama.cpp inference on Bluezone. Exact staged GGUF pack filenames, serialized byte sizes, and SHA-256 digests are intentionally not fabricated in this catalog entry and must be verified from the staged Bluezone model pack manifest at runtime."
+operations:
+  - id: expert_router
+    kind: selection
+    selects: {operation: expert_ffn, out_of: 64, pick: 4, per: "token per layer"}
+    note: "Sparse MoE router selecting top-4 of 64 experts per token per MoE layer (vendor-stated LFM2.5-24B-A2B config; staged GGUF tensor byte sizes remain unverified pending pack manifest)."
+  - id: expert_ffn
+    kind: compute
+    reads: [moe_weights]
+    note: "Sparse Mixture-of-Experts FFN routing tokens across selected expert blocks (~2B active parameters per token out of 24B total)."
+  - id: hybrid_short_conv
+    kind: compute
+    reads: [conv_weights]
+    writes: [conv_recurrent_state]
+    note: "Gated short-convolution / multiplicative mixing layers maintaining fixed-size per-sequence recurrent convolution state."
+  - id: attention_blocks
+    kind: compute
+    reads: [attention_weights, token_embedding]
+    writes: [attention_kv]
+    note: "Grouped-query attention layers reading and updating per-sequence KV cache under lossless f16 or quantized KV cache regimes."
+  - id: output_projection
+    kind: compute
+    reads: [output_head_weights]
+    note: "Language-model vocabulary output projection."
+data:
+  - id: conv_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Short-convolution and gating projection weights; serialized byte size depends on the staged GGUF quantization pack (unverified pending Bluezone pack manifest)."
+  - id: attention_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Attention projection weights; serialized byte size depends on the staged GGUF quantization pack."
+  - id: moe_weights
+    kind: weight
+    partitioned_by: [layer, expert]
+    note: "Routed MoE expert weights; serialized byte size depends on the staged GGUF quantization pack."
+  - id: token_embedding
+    kind: weight
+    note: "Input token embedding table."
+  - id: output_head_weights
+    kind: weight
+    note: "Output head projection weights."
+  - id: attention_kv
+    kind: model_state
+    note: "Per-sequence attention KV cache evaluated under lossless f16 KV cache greedy parity."
+  - id: conv_recurrent_state
+    kind: model_state
+    note: "Fixed-size per-sequence short-convolution recurrent state."
+statements:
+  - subject: model/lfm2.5-24b-a2b
+    property: architecture
+    value: "Hybrid Short-Convolution + Attention + MoE (lfm2moe)"
+    status: vendor_stated
+    source: "liquidai-lfm2.5-24b-a2b-model-card"
+  - subject: model/lfm2.5-24b-a2b
+    property: params_total
+    value: 24000000000
+    status: vendor_stated
+    source: "liquidai-lfm2.5-24b-a2b-model-card"
+  - subject: model/lfm2.5-24b-a2b
+    property: params_active_per_token
+    value: 2000000000
+    status: vendor_stated
+    source: "liquidai-lfm2.5-24b-a2b-model-card"
+  - subject: model/lfm2.5-24b-a2b
+    property: modality_in
+    value: text
+    status: vendor_stated
+    source: "liquidai-lfm2.5-24b-a2b-model-card"
+  - subject: model/lfm2.5-24b-a2b
+    property: modality_out
+    value: text
+    status: vendor_stated
+    source: "liquidai-lfm2.5-24b-a2b-model-card"
+  - subject: model/lfm2.5-24b-a2b
+    property: checkpoint_format
+    value: GGUF
+    status: reported
+    source: "bluezone-sm89 llama.cpp inference profile (staged GGUF pack SHA-256 unverified pending manifest pin)"
+  - subject: model/lfm2.5-24b-a2b
+    property: checkpoint_digest_status
+    value: unverified_pending_staged_pack_manifest
+    status: reported
+    source: "local catalog provenance policy: zero fabricated GGUF filenames or SHA-256 digests"
