@@ -107,7 +107,7 @@ def _pack(config, entry):
     if len(files) != len(section['members']):
         raise ValueError('Weight pack names must be unique')
     entrypoint = safe_relative(entry['entrypoint'])
-    return files, entrypoint, release.pack_identity(section)['sha256']
+    return files, entrypoint, release.pack_identity(section)
 
 
 def _file_identity(stream):
@@ -158,7 +158,7 @@ def verify_model(config, name):
     models, names = _configured_models(config)
     model_id = names[name]
     entry = models[model_id]
-    files, entrypoint, digest = _pack(config, entry)
+    files, entrypoint, identity = _pack(config, entry)
     before = {filename: _fingerprint(path) for filename, (_, path) in files.items()}
     _check_shards(files, entrypoint)
     for row, path in files.values():
@@ -167,7 +167,7 @@ def verify_model(config, name):
                 raise ValueError('A staged file does not match the pack SHA-256')
     if before != {filename: _fingerprint(path) for filename, (_, path) in files.items()}:
         raise ValueError('A staged file changed while being verified')
-    receipt = dict(pack_sha256=digest, entrypoint=entrypoint, files=before)
+    receipt = dict(pack_sha256=identity['sha256'], entrypoint=entrypoint, files=before)
     destination = _verification_path(config, model_id)
     with tempfile.NamedTemporaryFile(mode='w', dir=config.parent, encoding='utf-8', delete=False) as output:
         temporary = Path(output.name)
@@ -232,7 +232,7 @@ def resolve_source_model(package, subject, environ=None):
     model_id = names[name]
     entry = models[model_id]
     try:
-        files, entrypoint, digest = _pack(config, entry)
+        files, entrypoint, identity = _pack(config, entry)
         expected = {filename: _fingerprint(path) for filename, (_, path) in files.items()}
         receipt = json.loads(_verification_path(config, model_id).read_text(encoding='utf-8'))
         path = files[entrypoint][1]
@@ -240,7 +240,7 @@ def resolve_source_model(package, subject, environ=None):
         library_paths = tuple(str((config.parent / item).resolve()) for item in _strings(entry.get('library_paths', [])))
     except (KeyError, OSError, TypeError, ValueError):
         raise SourceModelError('model_not_verified', 'The staged model pack is unavailable or needs verification') from None
-    if receipt != dict(pack_sha256=digest, entrypoint=entrypoint, files=expected):
+    if receipt != dict(pack_sha256=identity['sha256'], entrypoint=entrypoint, files=expected):
         raise SourceModelError('model_not_verified', 'The staged model pack changed after verification')
     if any(arg.partition('=')[0] in RESERVED_ARGS for arg in flags):
         raise SourceModelError('model_launch_config_invalid', 'Local launch arguments override a sealed model or workload setting')
@@ -250,11 +250,17 @@ def resolve_source_model(package, subject, environ=None):
         sealed = {row['name']: (row['size'], row['sha256']) for row in sealed_pack['members']}
         if observed != sealed or (sealed_pack.get('first') and sealed_pack['first'] != entrypoint):
             raise SourceModelError('model_identity_mismatch', 'The staged model does not match the sealed release pack')
-    for pin in _requested_model(package).get('files', []):
+    requested = _requested_model(package)
+    for field in ('pack_manifest_sha256', 'manifest_sha256'):
+        pinned = requested.get(field)
+        if pinned is not None and (not isinstance(pinned, str)
+                                   or pinned.strip().lower().removeprefix('sha256:') != identity['manifest_sha256']):
+            raise SourceModelError('model_identity_mismatch', 'The staged manifest does not match the sealed contract')
+    for pin in requested.get('files', []):
         row, _ = files.get(pin['name'], ({}, None))
         if row.get('size') != pin['size'] or (pin.get('sha256') and row.get('sha256') != pin['sha256']):
             raise SourceModelError('model_identity_mismatch', 'The staged model does not match the sealed contract files')
-    return SourceModel(model_id, path, flags, library_paths, digest)
+    return SourceModel(model_id, path, flags, library_paths, identity['sha256'])
 
 
 def main():

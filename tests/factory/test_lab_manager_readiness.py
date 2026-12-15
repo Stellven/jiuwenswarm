@@ -253,6 +253,19 @@ def test_pre_dispatch_rejects_missing_model_recipe_and_profile_mismatch(tmp_path
         assert _http_json(pinned_url, method="PUT", body=pinned, token=FACTORY)[0] == 201
         assert len(target_box["puts"]) == 2
 
+        # A name and a manifest on two different inventory entries cannot be combined.
+        pinned["contract"]["document"]["subject"]["model"]["pack_manifest_sha256"] = "sha256:" + "c" * 64
+        inventory = health_state["body"]["capabilities"]["models"]
+        inventory["mimo-iq2-xs"]["pack_manifest_sha256"] = "d" * 64
+        inventory["unrelated"] = {"pack_manifest_sha256": "c" * 64}
+        manifest_url = gw_url + "/v1/requests/labreq-8888888888888888/package"
+        st, err = _http_json(manifest_url, method="PUT", body=pinned, token=FACTORY)
+        assert (st, err["code"]) == (412, "model_not_staged")
+        assert len(target_box["puts"]) == 2
+        inventory["mimo-iq2-xs"]["pack_manifest_sha256"] = "c" * 64
+        assert _http_json(manifest_url, method="PUT", body=pinned, token=FACTORY)[0] == 201
+        assert mgr.req_custody["labreq-8888888888888888"]["pack_manifest_sha256"] == "c" * 64
+
         # 6. RemoteMailbox gets immediate 412 RemoteError when target advertises ready=False
         health_state["body"]["readiness"] = {"ready": False, "issues": ["disk_low"]}
         rm = RemoteMailbox(gw_url, token=FACTORY, cache=tmp_path / "rm-cache", retries=3)
