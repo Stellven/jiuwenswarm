@@ -8,6 +8,7 @@ import pytest
 from jiuwenswarm.factory import gui_wave_executor as waves
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import FactoryCockpitService
 from test_cockpit_joined_completion import PROMPT, _write, _write_joined_wave
+from test_node_kit_fixtures import contract_capsules  # noqa: F401
 
 
 CAMPAIGN = 'crun-0123456789ab'
@@ -56,7 +57,7 @@ def test_measured_history_stays_visible_without_parent_authority(tmp_path):
 
 
 @pytest.fixture
-def joined_parent(tmp_path, monkeypatch):
+def joined_parent(tmp_path, monkeypatch, contract_capsules):
     directory = tmp_path / WAVE
     spec = dict(prompt=PROMPT, campaign_id=CAMPAIGN, wave_id=WAVE, iteration=1,
                 target_profile=waves.BLUEZONE, deliveries_per_run=1)
