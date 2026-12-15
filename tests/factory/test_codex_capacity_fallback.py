@@ -1,6 +1,7 @@
 """Exercise the eligible bridge route through the SDK and native stdio protocol."""
 
 import asyncio
+import hashlib
 import json
 import sys
 
@@ -166,6 +167,8 @@ async def test_scheduler_exhaustion_pauses_without_spending_another_turn(offline
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
 @pytest.mark.parametrize(('case', 'status', 'code', 'eligibility'), [
     ('delta', 424, 'model_capacity_unavailable', 'output_observed'),
+    ('plan', 424, 'model_capacity_unavailable', 'output_observed'),
+    ('diff', 424, 'model_capacity_unavailable', 'output_observed'),
     ('item', 424, 'model_capacity_unavailable', 'output_observed'),
     ('usage', 424, 'model_capacity_unavailable', 'output_observed'),
     ('unknown', 424, 'model_delivery_unknown', 'not_capacity'),
@@ -181,6 +184,10 @@ async def test_ineligible_response_never_enters_fallback(offline_bridge, case, s
     bridge = offline_bridge
     replies = {
         'delta': dict(OVERLOAD, before_terminal=[('item/agentMessage/delta', {'delta': 'PRIVATE_FIXTURE_PARTIAL'})]),
+        'plan': dict(OVERLOAD, before_terminal=[('turn/plan/updated', {
+            'explanation': None, 'plan': [{'step': 'Fixture step', 'status': 'inProgress'}],
+        })]),
+        'diff': dict(OVERLOAD, before_terminal=[('turn/diff/updated', {'diff': 'Fixture diff'})]),
         'item': dict(OVERLOAD, items=[{'type': 'agentMessage', 'text': PROPOSAL}]),
         'usage': dict(OVERLOAD, before_terminal=[
             ('thread/tokenUsage/updated', {'tokenUsage': {'last': {'outputTokens': 7}}}),
@@ -240,6 +247,49 @@ async def test_audit_failure_vetoes_fallback_and_success(offline_bridge):
     assert events[-1]['code'] == 'model_delivery_unknown' and not bridge.effects()
     assert len(bridge.native('turn/start')) == len(bridge.attempts()) + 1
     assert [t['model'] for t in bridge.native('turn/start')] == [MODEL, *ALTERNATES][:len(bridge.attempts()) + 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
+async def test_unknown_notification_does_not_veto_strict_capacity(offline_bridge):
+    bridge = offline_bridge
+    bridge.scenario([dict(OVERLOAD, before_terminal=[
+        ('item/agentMessage/futureStatus', {}),
+    ]), FINAL])
+    assert (await actor_turn(bridge))[-1]['event_type'] == 'chat.final'
+    assert check_attempts(bridge, [MODEL, ALTERNATES[0]])[0]['fallback_eligibility'] == 'eligible'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offline_bridge', [{**CHAIN, 'fail_timings': True}], indirect=True)
+async def test_audited_success_survives_timing_sink_loss(offline_bridge):
+    bridge = offline_bridge
+    bridge.scenario([OVERLOAD, FINAL])
+    assert (await actor_turn(bridge))[-1]['event_type'] == 'chat.final'
+    _, receipt = check_attempts(bridge, [MODEL, ALTERNATES[0]])
+    [(_, response, _)] = bridge.packets
+    assert response.status_code == 200 and receipt['outcome'] == 'stop'
+    assert receipt['response_sha256'] == hashlib.sha256(response.content).hexdigest()
+    assert not bridge.effects()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offline_bridge', [
+    {'fail_timings': True, 'timings_only': True},
+    {**CHAIN, 'fail_timings': True, 'fail_attempt': 2},
+], ids=['legacy-timing-receipt', 'both-sinks'], indirect=True)
+async def test_unavailable_authoritative_receipt_still_fails_closed(offline_bridge):
+    bridge = offline_bridge
+    bridge.scenario([OVERLOAD, PROPOSAL] if bridge.fallback_models else [PROPOSAL])
+    events = await actor_turn(bridge)
+    [(_, response, _)] = bridge.packets
+    assert response.status_code == 424 and response.headers['x-should-retry'] == 'false'
+    assert response.json()['error']['code'] == 'bridge_provenance_unavailable'
+    assert events[-1]['code'] == 'model_delivery_unknown' and not bridge.effects()
+    assert [row['model'] for row in bridge.native('turn/start')] == [MODEL, *bridge.fallback_models][:2]
+    if bridge.fallback_models:
+        [eligible] = bridge.attempts()
+        assert eligible['response_sha256'] is None and eligible['fallback_eligibility'] == 'eligible'
 
 
 @pytest.mark.parametrize(('fallback', 'ledger', 'error'), [

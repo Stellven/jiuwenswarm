@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -479,6 +480,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=
             'native_instruction_chars': len(prepared.instructions),
         }
         last_receipt = {}
+        audited_response = None
         account_pin = None
 
         def response_receipt(response):
@@ -488,7 +490,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=
             }
 
         async def attempt(selected, ordinal):
-            nonlocal last_receipt, account_pin
+            nonlocal last_receipt, audited_response, account_pin
             attempt_start = time.monotonic()
             provenance = _provenance({})
             tokens = {}
@@ -575,8 +577,11 @@ def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=
                         record_attempt(last_receipt)
                     except Exception:
                         response = error(424, 'bridge_provenance_unavailable', request_id=request_id)
-                        last_receipt.update(response_receipt(response), outcome='bridge_provenance_unavailable',
-                                            fallback_eligibility='audit_failed')
+                        last_receipt = {**last_receipt, **response_receipt(response),
+                                        'outcome': 'bridge_provenance_unavailable',
+                                        'fallback_eligibility': 'audit_failed'}
+                    else:
+                        audited_response = response
             return response
 
         try:
@@ -612,7 +617,12 @@ def create_app(invoke, *, model, token, observe=lambda _: None, fallback_models=
                     'elapsed_ms': round((ended - queued) * 1000),
                 })
             except Exception:
-                result = error(424, 'bridge_provenance_unavailable', request_id=request_id)
+                # Keep the exact response committed by the authoritative sink.
+                # Without that receipt, the legacy timing sink remains required.
+                if audited_response is None or result is not audited_response:
+                    result = error(424, 'bridge_provenance_unavailable', request_id=request_id)
+                else:
+                    logging.getLogger(__name__).warning('Bridge timing telemetry write failed')
         return result
 
     return app

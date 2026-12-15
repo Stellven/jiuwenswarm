@@ -88,12 +88,14 @@ async def offline_bridge(tmp_path, monkeypatch, request):
     owner = SubscriptionService(root)
 
     def observe(row):
+        if config.get('fail_timings'):
+            raise OSError('Scripted timing sink failure')
         with (root / 'bridge-timings.jsonl').open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(row, separators=(',', ':')) + '\n')
         bridge.timings.append(row)
 
     fallback = {}
-    if config:
+    if config and not config.get('timings_only'):
         from jiuwenswarm.server.runtime.codex_subscription.factory_api import AttemptLedger
         ledger = AttemptLedger(root / 'attempts.sqlite')
 
