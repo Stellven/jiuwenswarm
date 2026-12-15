@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .redact import sanitize
+from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 
 
 BASE_URL = 'FACTORY_AGENT_OPENAI_BASE_URL'
@@ -26,6 +27,9 @@ except ValueError:
 HANDOFF_ITERATIONS = 5
 ITERATIONS_EXHAUSTED = 'Max iterations reached without completion'
 
+
+class SchedulerIterationExhausted(RuntimeError):
+    """DeepAgent exhausted the Scheduler's native iteration bound."""
 
 
 def valid_model_endpoint(endpoint):
@@ -507,6 +511,10 @@ async def _run(request, mcp_path, role, events, settings):
                                              client, handoff_tools, json.dumps(packet), request.request_id + '-handoff',
                                              events, timeout, authorize=lambda args: _handoff_allows(packet, args),
                                              receipt_dir=receipt_dir)
+    # The pinned ReAct runtime returns this exact terminal result when its loop
+    # exhausts. A model answer, tool result or exception detail is not this result.
+    if role == 'scheduler' and result == {'result_type': 'error', 'output': ITERATIONS_EXHAUSTED}:
+        raise SchedulerIterationExhausted(ITERATIONS_EXHAUSTED)
     if result.get('result_type') != 'answer':
         raise RuntimeError(f'Jiuwen {role} did not complete the turn: {str(result.get("output"))[:300]}')
     events.put_nowait(dict(event_type='chat.final', content=result.get('output', '')))
@@ -533,7 +541,12 @@ async def runtime_stream(request, mcp_path, *, role):
             cause = exc
             while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
                 cause = cause.exceptions[0]
-            code = TRANSIENT_TRANSPORT if isinstance(cause, TransientTransportError) else 'TURN_FAILED'
+            if isinstance(cause, TransientTransportError):
+                code = TRANSIENT_TRANSPORT
+            elif role == 'scheduler' and isinstance(cause, SchedulerIterationExhausted):
+                code = SCHEDULER_ITERATION_EXHAUSTED
+            else:
+                code = 'TURN_FAILED'
             events.put_nowait(dict(event_type='chat.error', code=code,
                                    detail=f'{type(cause).__name__}: {cause}'[:500]))
         finally:
