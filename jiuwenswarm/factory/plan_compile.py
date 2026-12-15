@@ -1913,6 +1913,15 @@ def expand_multi_deliver_ir(ir: dict, delivery_count: int = 4, *, branch_labels:
     branch_kinds = {'integrate', 'tune', 'build', 'deliver'}
     shared = [s for s in steps if s.get('kind') not in branch_kinds]
     per_branch = [s for s in steps if s.get('kind') in branch_kinds]
+    total_steps = len(shared) + count * len(per_branch)
+    if total_steps > plan_ir.MAX_STEPS:
+        raise ValueError(
+            f'expand_multi_deliver_ir cannot clone {count} branches '
+            f'({total_steps} steps > plan_ir.MAX_STEPS={plan_ir.MAX_STEPS}); '
+            f'high-cardinality multi-delivery (up to {req.MAX_DELIVERIES}) must use '
+            'matrix/CDR wave dispatch (execution_constraints.dimension_shape / '
+            'variant_matrix.plan_dimensional_wave) rather than static TaskGraph branch cloning'
+        )
     branch_ids = {s['id'] for s in per_branch}
     labels = list(branch_labels or [f'v{i}' for i in range(1, count + 1)])
 

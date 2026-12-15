@@ -279,8 +279,8 @@ class FactoryIntentService:
             return dict(status, planner_compatible=False)
         return status
 
-    def environment(self) -> dict[str, Any]:
-        doc = intent_compiler.doctor(ontology_dir=self.ontology_dir)
+    def environment(self, target: str | None = None) -> dict[str, Any]:
+        doc = intent_compiler.doctor(ontology_dir=self.ontology_dir, target=target or intent_compiler.DEFAULT_TARGET)
         return self.public({
             'ready': doc['ready'],
             'ontology_dir': doc['ontology_dir'],
@@ -416,14 +416,28 @@ class FactoryIntentService:
         ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, list[dict[str, Any]]], dict[str, Any]] | None:
             if cancelled.is_set():
                 return None
-            options = self._compile_options(payload)
+            payload_nested = payload.get('compile_options')
+            if payload_nested is not None and not isinstance(payload_nested, dict):
+                raise HTTPException(400, 'compile_options must be an object')
+            raw_opts = {
+                **(self._compile_options(payload_nested) if isinstance(payload_nested, dict) else {}),
+                **self._compile_options(payload),
+            }
+            options = self._compile_options(raw_opts) if raw_opts else {}
             session = self.stage0_detail(session_id)
-            locked_options = (session.get('task_input') or {}).get('compile_options') or {}
+            locked_task = session.get('task_input') or {}
+            locked_options = locked_task.get('compile_options') or {}
             if not isinstance(locked_options, dict):
                 raise HTTPException(400, 'Locked Stage-0 compile_options must be an object')
-            if any(key in locked_options and locked_options[key] != value for key, value in options.items()):
+            locked_ec = locked_task.get('execution_constraints')
+            locked_effective = {
+                **(self._compile_options(locked_ec) if isinstance(locked_ec, dict) else {}),
+                **self._compile_options(locked_options),
+            }
+            if any(key in locked_effective and locked_effective[key] != value for key, value in options.items()):
                 raise HTTPException(400, 'Compile options conflict with the locked Stage-0 task input')
-            options = {**self._compile_options(locked_options), **options}
+            merged_options = {**locked_effective, **options}
+            options = self._compile_options(merged_options) if merged_options else {}
             code_dir, uploads = _parse_code_dir_and_uploads(payload)
             if cancelled.is_set():
                 return None
@@ -598,8 +612,19 @@ class FactoryIntentService:
         nested = (input_json or {}).get('compile_options', {})
         if not isinstance(nested, dict):
             raise HTTPException(400, 'compile_options must be an object')
-        options = {**self._compile_options(nested), **self._compile_options(input_json or {}),
-                   **self._compile_options(payload)}
+        payload_nested = payload.get('compile_options')
+        if payload_nested is not None and not isinstance(payload_nested, dict):
+            raise HTTPException(400, 'compile_options must be an object')
+        ec_nested = (input_json or {}).get('execution_constraints')
+        ec_opts = self._compile_options(ec_nested) if isinstance(ec_nested, dict) else {}
+        merged_options = {
+            **self._compile_options(nested),
+            **ec_opts,
+            **self._compile_options(input_json or {}),
+            **(self._compile_options(payload_nested) if isinstance(payload_nested, dict) else {}),
+            **self._compile_options(payload),
+        }
+        options = self._compile_options(merged_options) if merged_options else {}
         if preset_id and options:
             raise HTTPException(400, 'Run options require custom compilation')
         slug = _optional(payload.get('id')) or _optional(payload.get('slug'))
@@ -703,8 +728,8 @@ def attach_intent_routes(app: FastAPI, service: FactoryIntentService | None = No
     call = service._to_thread_http
 
     @app.get(PREFIX + '/environment')
-    async def environment():
-        return await call(service.environment)
+    async def environment(target: str | None = Query(None, max_length=250)):
+        return await call(service.environment, target) if target else await call(service.environment)
 
     @app.get(PREFIX + '/presets')
     async def presets():

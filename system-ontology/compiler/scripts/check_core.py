@@ -28,14 +28,22 @@ from grounding_checks import (  # noqa: E402
     REF_ARM_ROLES,
     SHARD_NAME_PATH_RE,
     arms_fit,
+    baseline_arm_ids as compute_baseline_arm_ids,
+    build_polarity_map,
     check_arms_block,
     check_grounding,
     delivery_problems,
+    dimension_shape_error,
     exp_model_profile,
     exp_obs_def,
     exp_platform,
     exp_target_boundary,
+    expected_bound_basis,
     find_engine_doc,
+    linked_uncomputed_reqs,
+    obligation_compares_baseline,
+    obligation_referenced_reqs,
+    parent_winner_error,
     rev_matches,
     stock_evidence_description,
 )
@@ -139,17 +147,7 @@ def main():
     nt_doc = yaml.load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
     TYPES = {t['id']: t for t in nt_doc['types']}
     REQS = {r['id']: r for r in target['contract']['requirements']}
-    POLARITY = {k: dict(v) for k, v in checks.get('quantity_polarity', {}).items()}
-    for qname, qdoc in ws.quantities.items():
-        pe = POLARITY.setdefault(qname, {})
-        if 'better' in qdoc:
-            better = str(qdoc['better']).strip().lower()
-            pe['better'] = 'lower' if better.startswith('lower') else ('higher' if better.startswith('higher') else better)
-        for qk in ('measured_by_quantity', 'absolute_relation'):
-            if qk in qdoc:
-                pe[qk] = qdoc[qk]
-        if 'absolute_relation' not in pe and 'better' in pe:
-            pe['absolute_relation'] = 'at_most' if pe['better'] == 'lower' else 'at_least'
+    POLARITY = build_polarity_map(checks, ws.quantities)
     OPEN_CANDIDATES = checks.get('open_means_primary_candidates', {})
 
     output = io.StringIO()
@@ -257,14 +255,22 @@ def main():
             bad('SOURCE', f'/measurement/observed/{rid}/definition', f'operational definition of {rid} does not match pinned target')
 
     rc = req.get('constraints') or {}
+    g_ec = req['grounding'].get('execution_constraints') if isinstance(req.get('grounding'), dict) and isinstance(req['grounding'].get('execution_constraints'), dict) else {}
     exp_ec = {k: (list(rc[k]) if k == 'allowed_effects' else dict(rc[k])) for k in ('allowed_effects', 'budget') if k in rc}
     for key in ('dimension_shape', 'parent_winner'):
         if key in rc:
             exp_ec[key] = rc[key]
+        elif key in g_ec:
+            exp_ec[key] = g_ec[key]
     if req.get('notes'):
         exp_ec['operational_notes'] = list(req['notes'])
     if c.get('execution_constraints') != (exp_ec or None):
         bad('SOURCE', '/execution_constraints', 'execution_constraints must match request constraints/notes exactly')
+    if isinstance(c.get('execution_constraints'), dict):
+        if 'dimension_shape' in c['execution_constraints'] and (ds_err := dimension_shape_error(c['execution_constraints']['dimension_shape'])):
+            bad('SHAPE', '/execution_constraints/dimension_shape', ds_err)
+        if 'parent_winner' in c['execution_constraints'] and (pw_err := parent_winner_error(c['execution_constraints']['parent_winner'])):
+            bad('SHAPE', '/execution_constraints/parent_winner', pw_err)
     exp_ws_res = req.get('workspace_resources') or None
     if c.get('workspace_resources') != exp_ws_res:
         bad('SOURCE', '/workspace_resources', 'workspace_resources does not match request.json')
@@ -430,10 +436,15 @@ def main():
             bad('KIND', '/scope/changed_parts', 'open means requires changed_parts: open')
         if changed:
             bad('SCOPE_HONESTY', '/scope/parts', 'open means cannot pre-name changed parts')
-        if aim_req := REQS.get(terms.get('aims_at', '')):
-            for nt in OPEN_CANDIDATES.get(aim_req.get('quantity'), []):
-                if nt in relied:
-                    bad('SCOPE_HONESTY', '/scope/parts', f'{nt} is a primary candidate to change for {aim_req.get("quantity")}; do not lock it as relied_on under open means')
+        aim_check_ids = list(terms['requirements']) if terms.get('requirements') else ([terms['aims_at']] if terms.get('aims_at') else [])
+        seen_locked = set()
+        for aim_id in aim_check_ids:
+            if aim_req := REQS.get(aim_id):
+                qty = aim_req.get('quantity')
+                for nt in OPEN_CANDIDATES.get(qty, []):
+                    if nt in relied and (nt, qty) not in seen_locked:
+                        seen_locked.add((nt, qty))
+                        bad('SCOPE_HONESTY', '/scope/parts', f'{nt} is a primary candidate to change for {qty}; do not lock it as relied_on under open means')
     if (kind == 'change') != bool(changed):
         bad('KIND', '/scope/parts', 'change contracts name >=1 changed part; other kinds name none')
 
@@ -449,7 +460,7 @@ def main():
         and not role_tagged
         and not has_grounded_delivery
     )
-    baseline_arm_ids = {a['id'] for a in meas['arms'] if a.get('role') in REF_ARM_ROLES} | {'reference', 'baseline'}
+    baseline_arm_ids = compute_baseline_arm_ids(meas['arms'])
     has_stock_policy = bool(meas.get('stock_report_ref') and meas.get('shared_stock_policy'))
 
     def screen_ev(ev, req_ids):
@@ -486,15 +497,7 @@ def main():
     elif comp_ids:
         bad('COMPARABLE', '/measurement/reference_evidence', f'comparable evidence exists and was omitted: {comp_ids}')
 
-    UNCOMPUTED_REQS = {r['id'] for r in target['contract']['requirements'] if 'has not been computed' in str(r.get('note', '')).lower()}
-    LINKED_UNCOMPUTED = {}
-    for rid, r in REQS.items():
-        if rid in UNCOMPUTED_REQS:
-            LINKED_UNCOMPUTED[rid] = rid
-        elif mq := POLARITY.get(r.get('quantity'), {}).get('measured_by_quantity'):
-            for oid_r, other_r in REQS.items():
-                if other_r.get('quantity') == mq and oid_r in UNCOMPUTED_REQS:
-                    LINKED_UNCOMPUTED[rid] = oid_r
+    LINKED_UNCOMPUTED = linked_uncomputed_reqs(target, POLARITY)
 
     used_u, used_n, used_arms, used_reqs, used_parts = set(), set(), set(), set(), set()
     by_item, needs_baseline_any = {}, False
@@ -544,11 +547,7 @@ def main():
             used_arms.add(arm)
             if arm not in arm_ids:
                 bad('SOURCE', p + '/arms', f'unknown arm {arm}')
-        o_reqs = ({f['requirement']} if f.get('requirement') in REQS else set()) | {
-            rid for rid in (o.get('deliverable') or {}).get('verifies', []) if rid in REQS
-        }
-        txt = o.get('observe', '') + ' ' + str((o.get('bound') or {}).get('against', ''))
-        o_reqs.update(rid for rid in REQS if re.search(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])', txt))
+        o_reqs = obligation_referenced_reqs(o, REQS)
         for rid in o_reqs:
             used_reqs.add(rid)
             if rid not in meas['observed']:
@@ -564,25 +563,16 @@ def main():
                     p + '/depends_on',
                     f'uses {rid} (requires instrument for {LINKED_UNCOMPUTED[rid]}) without depending on an instrument need for {LINKED_UNCOMPUTED[rid]}',
                 )
-        compares_base = (
-            (o['form'] == 'bound' and o['bound']['basis'] == 'relative_to_ref')
-            or f.get('item') == 'OPT-OFF'
-            or (
-                kind != 'characterize'
-                and o['judged_by'] == 'comparison'
-                and (bool(baseline_arm_ids.intersection(o.get('arms', []))) or 'baseline' in (o.get('observe', '') + ' ' + str(v)).lower())
-            )
-        )
+        compares_base = obligation_compares_baseline(o, kind, baseline_arm_ids)
         if compares_base and not isinstance(ref_ev, list) and not has_stock_policy:
             needs_baseline_any = True
             if 'N-baseline' not in deps:
                 bad('COMPARABLE', p + '/depends_on', 'compares against reference/baseline with no comparable reference_evidence, so depends_on must include N-baseline')
         if o['form'] == 'bound':
             b, rel, bb = o['bound'], o['bound']['relation'], o['bound']['basis']
-            if rel in ('at_most', 'at_least', 'holds') and bb != 'absolute':
-                bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: absolute')
-            if rel in ('no_worse_than_ref', 'below_ref', 'above_ref') and bb != 'relative_to_ref':
-                bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: relative_to_ref')
+            exp_basis = expected_bound_basis(rel)
+            if exp_basis and bb != exp_basis:
+                bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: {exp_basis}')
             rmeta = REQS.get(f.get('requirement'), {}) if f.get('origin') == 'target_requirement' else {}
             qn = b.get('quantity') or rmeta.get('quantity')
             is_beh = bool(rmeta) and not rmeta.get('quantity')
@@ -643,7 +633,10 @@ def main():
             floor, lv = so_check.contract_floor(target), o.get('levels') or {}
             if floor is None and 'rule' in v:
                 bad('BINDING', p + '/verdict', 'cannot give rule on output_level while allowed_transformations is UNSET')
-            if floor is not None and 'withheld' in v:
+            if floor is not None and 'withheld' in v and (
+                'U-allowed' in held(v)
+                or any('allowed_transformations' in a for w in held(v) if w in undecided for a in undecided[w].get('about', []))
+            ):
                 bad('BINDING', p + '/verdict', f'target allows {floor}; do not withhold')
             if KIND['means'] == 'named' and local_unverified:
                 if lv != {'status': 'unbounded until N-local-diff (local code_dir is unverified)'}:
@@ -726,7 +719,7 @@ def main():
                 bad('DEPENDENCY', f'/obligations/{o["id"]}/depends_on', f'evidence obligation must depend on source_change {sorted(src_ids)} in source_only mode')
 
     # --- KIND ---
-    aimed_ids = terms.get('requirements') or ([terms['aims_at']] if 'aims_at' in terms else [])
+    aimed_ids = list(terms['requirements']) if terms.get('requirements') else ([terms['aims_at']] if terms.get('aims_at') else [])
     for entry in KIND['owes']:
         when = entry.get('when')
         if when is not None and when not in {'optional', 'not_optional', 'not_source_only'}:
@@ -817,8 +810,26 @@ def main():
                     bad('MUST', '/obligations', f'missing must-rule of {tid}')
         if KIND['means'] == 'open' and 'MUST-DECLARED' not in by_item:
             bad('MUST', '/obligations', 'open means requires MUST-DECLARED obligation')
-        if len([o for o in obligations if o['from']['origin'] == 'output_level']) != 1:
-            bad('LEVEL', '/obligations', 'engine_changed contract needs 1 output_level obligation')
+        ol_obs = [o for o in obligations if o['from']['origin'] == 'output_level']
+        if not ol_obs:
+            bad('LEVEL', '/obligations', 'engine_changed contract needs at least 1 output_level obligation')
+        elif len(ol_obs) > 1:
+            seen_regimes = set()
+            for o in ol_obs:
+                regime_key = (
+                    o.get('level'),
+                    o['from'].get('item'),
+                    o['from'].get('requirement'),
+                    tuple(sorted(o.get('arms') or [])),
+                )
+                if regime_key in seen_regimes:
+                    bad(
+                        'LEVEL',
+                        f'/obligations/{o["id"]}',
+                        'duplicate output_level regime; multiple output_level obligations must cover distinct correctness regimes (differing by level, from.item/requirement, or arms)',
+                    )
+                    break
+                seen_regimes.add(regime_key)
         if kind != 'enable' and not isinstance(ref_ev, list) and not has_stock_policy and not any('comparable_evidence_for' in n for n in needs.values()):
             bad('COMPARABLE', '/open/needs', 'needs a comparable baseline evidence need when no reference evidence is comparable')
     if needs_baseline_any and not isinstance(ref_ev, list) and not has_stock_policy and 'N-baseline' not in needs:

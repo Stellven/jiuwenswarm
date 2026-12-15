@@ -962,7 +962,7 @@ def test_http_compile_options_survive_lock_launch_and_restart(tmp_path, stage0_e
             url = f"{PREFIX}/runs"
         before = set(tmp_path.iterdir())
         for key, value in (("delivery_count", True), ("delivery_count", 1.0), ("delivery_count", "1"),
-                           ("delivery_count", 0), ("delivery_count", 17), ("delivery_mode", "invalid"),
+                           ("delivery_count", 0), ("delivery_count", 4097), ("delivery_mode", "invalid"),
                            ("packs", [{"arm": "x"}]), ("stock_report_ref", [])):
             resp = client.post(url, json={**payload, key: value}, headers=ORIGIN)
             assert resp.status_code == 400 and set(tmp_path.iterdir()) == before
@@ -995,6 +995,30 @@ def test_http_compile_options_survive_lock_launch_and_restart(tmp_path, stage0_e
         for status in (det["status"], next(r for r in listing if r["id"] == rid)):
             assert {k: status[k] for k in options} == options
         assert det["clarification"] is None
+
+
+def test_compile_options_delivery_bounds_4096():
+    assert intent_compiler.compile_options({"delivery_count": 64}, ontology_dir=ONTO_ROOT)["delivery_count"] == 64
+    assert intent_compiler.compile_options({"delivery_count": 4096}, ontology_dir=ONTO_ROOT)["delivery_count"] == 4096
+    opts_range = intent_compiler.compile_options(
+        {"min_deliveries": 1, "max_deliveries": 64, "dimension_shape": "4x4x4"},
+        ontology_dir=ONTO_ROOT,
+    )
+    assert opts_range["min_deliveries"] == 1
+    assert opts_range["max_deliveries"] == 64
+    assert intent_compiler.compile_options(
+        {"min_deliveries": 1, "max_deliveries": 4096},
+        ontology_dir=ONTO_ROOT,
+    )["max_deliveries"] == 4096
+    for bad in (
+        {"delivery_count": 0},
+        {"delivery_count": 4097},
+        {"min_deliveries": 0, "max_deliveries": 64},
+        {"min_deliveries": 1, "max_deliveries": 4097},
+        {"min_deliveries": 65, "max_deliveries": 64},
+    ):
+        with pytest.raises(ValueError):
+            intent_compiler.compile_options(bad, ontology_dir=ONTO_ROOT)
 
 
 def test_http_detail_reads_clarification_artifact(tmp_path):

@@ -116,9 +116,13 @@ def render_sheet(contract_path, out_path=None):
             tags = []
             if 'default_on' in ft:
                 tags.append(f'default_on={"true" if ft["default_on"] else "false"}')
-            opt_f = ft.get('opt_out') or ft.get('flag')
-            if opt_f:
-                tags.append(f'opt_out={opt_f}')
+            if ft.get('opt_in'):
+                tags.append(f'opt_in={ft["opt_in"]}')
+            if ft.get('opt_out'):
+                tags.append(f'opt_out={ft["opt_out"]}')
+            elif not ft.get('opt_in') and ft.get('flag'):
+                label = 'opt_in' if ft.get('default_on') is False else 'opt_out'
+                tags.append(f'{label}={ft["flag"]}')
             f_bits.append(f'{nm} ({", ".join(tags)})' if tags else nm)
         put('Features: ' + '; '.join(f_bits), 2)
     prof = s['model'].get('profile') or {}
@@ -139,8 +143,12 @@ def render_sheet(contract_path, out_path=None):
             f'{p["pool"]}({p.get("kind", "?")})={p["value"]} {p["unit"]}' + (f' {p["unit_basis"]}' if p.get('unit_basis') else '')
             for p in plat.get('allocatable_pools', [])
         ) or 'n/a'
+        gpu_s = plat.get('gpu', '?')
+        if plat.get('gpu_count') and plat['gpu_count'] > 1:
+            gpu_s = f'{plat["gpu_count"]}x {gpu_s}'
+        sm_part = f' | sm={plat["sm"]}' if plat.get('sm') else ''
         put(
-            f'Platform: arch={plat.get("arch", "?")} | cpu={plat.get("cpu_count", "?")} | gpu={plat.get("gpu", "?")} '
+            f'Platform: arch={plat.get("arch", "?")} | cpu={plat.get("cpu_count", "?")} | gpu={gpu_s}{sm_part} '
             f'| cuda={plat.get("cuda", "?")} | unified={plat.get("unified_memory", False)} | pools: {pools_s}',
             2,
         )
@@ -273,6 +281,14 @@ def render_sheet(contract_path, out_path=None):
             put('Allowed effects: ' + ', '.join(ec['allowed_effects']), 2)
         if ec.get('budget'):
             put('Budget: ' + ', '.join(f'{k}={v}' for k, v in ec['budget'].items()), 2)
+        if ec.get('dimension_shape') is not None:
+            ds = ec['dimension_shape']
+            ds_s = ', '.join(f'{k}={v}' for k, v in ds.items()) if isinstance(ds, dict) else str(ds)
+            put(f'Dimension shape: {ds_s}', 2)
+        if ec.get('parent_winner'):
+            pw = ec['parent_winner']
+            pw_s = ', '.join(f'{k}={v}' for k, v in pw.items()) if isinstance(pw, dict) else str(pw)
+            put(f'Parent winner: {pw_s}', 2)
         for note in ec.get('operational_notes', []):
             put(f'Note: {note}', 2)
     put()

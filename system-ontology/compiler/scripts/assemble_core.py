@@ -14,8 +14,17 @@ import jsonschema
 import yaml
 
 from grounding_checks import (
+    baseline_arm_ids,
+    build_polarity_map,
     delivery_problems,
+    dimension_shape_error,
+    exp_platform,
+    expected_bound_basis,
     extract_grounding_facts,
+    linked_uncomputed_reqs,
+    obligation_compares_baseline,
+    obligation_referenced_reqs,
+    parent_winner_error,
     stock_evidence_description,
     policy_report_ref,
     norm_features,
@@ -58,65 +67,7 @@ def extract_model_profile(model):
 
 
 def extract_platform(hw, env):
-    env = env or {}
-    sw = env.get('software') or {}
-    cpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'cpu'), None)
-    gpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'gpu'), None)
-    pools_by_id = {p['id']: p for p in (hw.get('memory_pools') or [])}
-    plat = {}
-    arch = ((cpu or {}).get('properties') or {}).get('isa_family', {}).get('value') or (sw.get('machine') or {}).get('value')
-    if arch is not None:
-        plat['arch'] = str(arch)
-    cpu_cnt = (sw.get('cpu_count') or {}).get('value') or ((cpu or {}).get('properties') or {}).get('core_count', {}).get('value')
-    if cpu_cnt is not None:
-        plat['cpu_count'] = int(cpu_cnt)
-    gpu_name = (sw.get('gpu_name') or {}).get('value')
-    gpu_arch = ((gpu or {}).get('properties') or {}).get('architecture', {}).get('value')
-    if gpu_name and gpu_arch:
-        plat['gpu'] = f'{gpu_name} ({gpu_arch})'
-    elif gpu_name or gpu_arch:
-        plat['gpu'] = str(gpu_name or gpu_arch)
-    if (sw.get('cuda') or {}).get('value') is not None:
-        plat['cuda'] = str(sw['cuda']['value'])
-    if (sw.get('gpu_driver') or {}).get('value') is not None:
-        plat['gpu_driver'] = str(sw['gpu_driver']['value'])
-    if (sw.get('os') or {}).get('value') is not None:
-        plat['os'] = str(sw['os']['value'])
-    if any(p.get('kind') == 'unified_ram' for p in pools_by_id.values()):
-        plat['unified_memory'] = True
-    alloc_pools = []
-    for a in (env.get('allocatable') or []):
-        entry = {'pool': a['pool']}
-        if a['pool'] in pools_by_id and 'kind' in pools_by_id[a['pool']]:
-            entry['kind'] = pools_by_id[a['pool']]['kind']
-        for k in ('value', 'unit', 'unit_basis', 'status'):
-            if k in a:
-                entry[k] = a[k]
-        alloc_pools.append(entry)
-    if alloc_pools:
-        plat['allocatable_pools'] = alloc_pools
-    bw = {}
-    for p in pools_by_id.values():
-        pbw = (p.get('properties') or {}).get('bandwidth')
-        if isinstance(pbw, dict) and 'value' in pbw and 'unit' in pbw:
-            bw[f'{p["id"]}_nominal'] = f'{pbw["value"]} {pbw["unit"]}'
-    bw_best, storage = {}, {}
-    for st in (env.get('statements') or []):
-        prop, subj = str(st.get('property', '')), str(st.get('subject', ''))
-        if prop.endswith('bandwidth') and 'value' in st and 'unit' in st:
-            key, val = f'{subj}_{prop}', float(st['value'])
-            if key not in bw_best or val > bw_best[key][0]:
-                bw_best[key] = (val, f'{st["value"]} {st["unit"]}')
-        elif prop == 'capacity_reported_by_os' and subj in pools_by_id and pools_by_id[subj].get('kind') in ('nvme', 'ssd', 'disk'):
-            ub = f' ({st["unit_basis"]})' if 'unit_basis' in st else ''
-            storage[f'{subj}_reported'] = f'{st["value"]} {st["unit"]}{ub}'
-    for k, (_, v_str) in bw_best.items():
-        bw[k] = v_str
-    if bw:
-        plat['bandwidth'] = bw
-    if storage:
-        plat['storage'] = storage
-    return plat
+    return exp_platform(hw, env)
 
 
 def extract_target_boundary(target):
@@ -155,16 +106,23 @@ def extract_req_definition(r, workload_def):
     return defn
 
 
-def extract_execution_constraints(req):
+def extract_execution_constraints(req, grd=None):
     exec_c = {}
     req_c = req.get('constraints') or {}
     if 'allowed_effects' in req_c:
         exec_c['allowed_effects'] = list(req_c['allowed_effects'])
     if 'budget' in req_c:
         exec_c['budget'] = dict(req_c['budget'])
+    g_ec = {}
+    if isinstance(req.get('grounding'), dict) and isinstance(req['grounding'].get('execution_constraints'), dict):
+        g_ec.update(req['grounding']['execution_constraints'])
+    if isinstance(grd, dict) and isinstance(grd.get('grounding'), dict) and isinstance(grd['grounding'].get('execution_constraints'), dict):
+        g_ec.update(grd['grounding']['execution_constraints'])
     for key in ('dimension_shape', 'parent_winner'):
         if key in req_c:
             exec_c[key] = req_c[key]
+        elif key in g_ec:
+            exec_c[key] = g_ec[key]
     if req.get('notes'):
         exec_c['operational_notes'] = list(req['notes'])
     return exec_c or None
@@ -433,6 +391,16 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         }
 
     obligations = [dict(o) for o in dec['obligations']]
+    for o in obligations:
+        if o.get('form') == 'bound' and isinstance(o.get('bound'), dict) and 'basis' not in o['bound']:
+            b = dict(o['bound'])
+            derived_basis = expected_bound_basis(b.get('relation'))
+            if derived_basis:
+                ordered = {'relation': b['relation'], 'basis': derived_basis}
+                for bk, bv in b.items():
+                    if bk not in ordered:
+                        ordered[bk] = bv
+                o['bound'] = ordered
     next_o = max((int(o['id'][1:]) for o in obligations), default=0) + 1
 
     if kind_cfg['engine_changed']:
@@ -644,6 +612,55 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         for n in dec.get('extra_needs', [])
     }
 
+    base_arms = baseline_arm_ids(arms)
+    has_stock_policy = bool(srr is not None and ssp is not None)
+    needs_base_attach = (not isinstance(reference_evidence, list)) and (not has_stock_policy)
+    polarity_map = build_polarity_map(CHECKS, ws.quantities)
+    linked_uncomp = linked_uncomputed_reqs(target, polarity_map)
+    inst_need_by_req = {
+        n['for_requirement']: nid
+        for nid, n in auto_needs.items()
+        if n.get('need') == 'instrument' and n.get('for_requirement')
+    }
+    known_needs = {**auto_needs, **extra_n}
+
+    def _settled_by_ob(nid, oid):
+        return bool(re.search(r'\b' + re.escape(oid) + r'\b', str(known_needs.get(nid, {}).get('settled_by', ''))))
+
+    for o in obligations:
+        deps = list(o.get('depends_on') or [])
+        changed_deps = False
+        if (
+            needs_base_attach
+            and obligation_compares_baseline(o, kind, base_arms)
+            and 'N-baseline' not in deps
+            and not _settled_by_ob('N-baseline', o['id'])
+        ):
+            deps.append('N-baseline')
+            changed_deps = True
+        o_reqs = obligation_referenced_reqs(o, REQS)
+        for rid in [r['id'] for r in target['contract']['requirements'] if r['id'] in o_reqs]:
+            req_inst_target = linked_uncomp.get(rid)
+            if not req_inst_target:
+                continue
+            if any(
+                d.startswith('N-')
+                and known_needs.get(d, {}).get('need') == 'instrument'
+                and known_needs[d].get('for_requirement') == req_inst_target
+                for d in deps
+            ):
+                continue
+            nid = inst_need_by_req.get(req_inst_target)
+            if nid and nid not in deps and not _settled_by_ob(nid, o['id']):
+                deps.append(nid)
+                changed_deps = True
+        for ri in re.findall(r'\bN-inst-[a-z0-9-]+\b', str((o.get('verdict') or {}).get('instrument', ''))):
+            if ri in auto_needs and ri not in deps and not _settled_by_ob(ri, o['id']):
+                deps.append(ri)
+                changed_deps = True
+        if changed_deps:
+            o['depends_on'] = deps
+
     ref_u, ref_n = set(), set()
     if local_unverified:
         ref_n.add('N-local-diff')
@@ -746,9 +763,17 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     if rel_defects:
         open_sec['target_defects'] = rel_defects
 
-    exec_c = extract_execution_constraints(req)
+    exec_c = extract_execution_constraints(req, grd=grd_doc)
+    if exec_c:
+        if 'dimension_shape' in exec_c and (ds_err := dimension_shape_error(exec_c['dimension_shape'])):
+            return False, [f'[GROUNDING] /execution_constraints/dimension_shape: {ds_err}']
+        if 'parent_winner' in exec_c and (pw_err := parent_winner_error(exec_c['parent_winner'])):
+            return False, [f'[GROUNDING] /execution_constraints/parent_winner: {pw_err}']
     prov_sec = dict(facts['provenance'])
-    delivery_sec = dict(dec['delivery']) if 'delivery' in dec else (dict(req['delivery']) if isinstance(req.get('delivery'), dict) and req['delivery'] else None)
+    req_delivery = req.get('delivery') if isinstance(req.get('delivery'), dict) and req['delivery'] else None
+    if req_delivery is None and isinstance(req.get('grounding'), dict) and isinstance(req['grounding'].get('delivery'), dict) and req['grounding']['delivery']:
+        req_delivery = req['grounding']['delivery']
+    delivery_sec = dict(dec['delivery']) if 'delivery' in dec else (dict(req_delivery) if req_delivery else None)
     if delivery_sec is not None:
         d_errs = delivery_problems(delivery_sec)
         if d_errs:

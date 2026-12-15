@@ -63,6 +63,43 @@ import './planner/planner.css';
 import './softwareFactory.css';
 
 const LIVE_INTENT = new Set(['pending', 'running']);
+const MAX_INTENT_DELIVERIES = 4096;
+
+function parseOptionalDeliveryBound(
+  raw: string,
+  fieldName: 'min_deliveries' | 'max_deliveries',
+): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${fieldName} must be an integer between 1 and ${MAX_INTENT_DELIVERIES}`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_INTENT_DELIVERIES) {
+    throw new Error(`${fieldName} must be between 1 and ${MAX_INTENT_DELIVERIES}`);
+  }
+  return value;
+}
+
+function parseOptionalDimensionShape(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const xMatch = trimmed.match(/^([1-9]\d*)\s*[xX×]\s*([1-9]\d*)\s*[xX×]\s*([1-9]\d*)$/);
+  if (xMatch) {
+    return `${xMatch[1]}x${xMatch[2]}x${xMatch[3]}`;
+  }
+  const spaceMatch = trimmed.match(/^([1-9]\d*)\s+([1-9]\d*)\s+([1-9]\d*)$/);
+  if (spaceMatch) {
+    return `${spaceMatch[1]}x${spaceMatch[2]}x${spaceMatch[3]}`;
+  }
+  throw new Error('dimension_shape must be three positive integers like 4x4x4');
+}
+
+function mergeOfficialPresets(serverPresets: IntentPreset[]): IntentPreset[] {
+  const seen = new Set(serverPresets.map((p) => p.id));
+  const extras = DEFAULT_OFFICIAL_PRESETS.filter((p) => p.source === 'prompt_preset' && !seen.has(p.id));
+  return [...serverPresets, ...extras];
+}
 
 const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
   {
@@ -123,6 +160,21 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     target: 'spec/mimo-mxfp4-on-dgx-spark/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+  },
+  {
+    id: 'granite-4-0-h-tiny-bluezone-cdr',
+    slug: 'granite-4-0-h-tiny-bluezone-cdr',
+    title: 'Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER)',
+    source: 'prompt_preset',
+    text: 'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches, run up to 64 deliveries across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
+    objective:
+      'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches, run up to 64 deliveries across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
+    target: 'spec/granite-4.0-h-tiny-on-bluezone-sm89/target',
+    repo: 'https://github.com/ggml-org/llama.cpp',
+    revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
+    min_deliveries: 1,
+    max_deliveries: 64,
+    dimension_shape: '4x4x4',
   },
 ];
 
@@ -707,21 +759,48 @@ function IntentCompilerStage({
   const [requestRevision, setRequestRevision] = useState(
     DEFAULT_OFFICIAL_PRESETS[0].revision ?? '9048bad8d6e3a0f9f1726e238e451181c7e02613',
   );
+  const [requestMinDeliveries, setRequestMinDeliveries] = useState(
+    DEFAULT_OFFICIAL_PRESETS[0].min_deliveries != null ? String(DEFAULT_OFFICIAL_PRESETS[0].min_deliveries) : '',
+  );
+  const [requestMaxDeliveries, setRequestMaxDeliveries] = useState(
+    DEFAULT_OFFICIAL_PRESETS[0].max_deliveries != null ? String(DEFAULT_OFFICIAL_PRESETS[0].max_deliveries) : '',
+  );
+  const [requestDimensionShape, setRequestDimensionShape] = useState(
+    DEFAULT_OFFICIAL_PRESETS[0].dimension_shape ?? '',
+  );
   const [docs, setDocs] = useState<Attachment[]>([]);
   const [datasets, setDatasets] = useState<Attachment[]>([]);
   const [codeDir, setCodeDir] = useState('');
   const [codeRole, setCodeRole] = useState<string>(codeRoles[0]);
   const [taskDir, setTaskDir] = useState('');
   const taskBundleDir = taskDir.trim();
-  const [bundleOverrides, setBundleOverrides] = useState({ slug: '', target: '', repo: '', revision: '' });
+  const [bundleOverrides, setBundleOverrides] = useState({
+    slug: '', target: '', repo: '', revision: '', minDeliveries: '', maxDeliveries: '', dimensionShape: '',
+  });
   const requestFields = taskBundleDir
     ? bundleOverrides
-    : { slug: requestSlug, target: requestTarget, repo: requestRepo, revision: requestRevision };
+    : {
+        slug: requestSlug,
+        target: requestTarget,
+        repo: requestRepo,
+        revision: requestRevision,
+        minDeliveries: requestMinDeliveries,
+        maxDeliveries: requestMaxDeliveries,
+        dimensionShape: requestDimensionShape,
+      };
   function editField(key: keyof typeof requestFields, value: string) {
     if (taskBundleDir) {
       setBundleOverrides((previous) => ({ ...previous, [key]: value }));
     } else {
-      const setters = { slug: setRequestSlug, target: setRequestTarget, repo: setRequestRepo, revision: setRequestRevision };
+      const setters = {
+        slug: setRequestSlug,
+        target: setRequestTarget,
+        repo: setRequestRepo,
+        revision: setRequestRevision,
+        minDeliveries: setRequestMinDeliveries,
+        maxDeliveries: setRequestMaxDeliveries,
+        dimensionShape: setRequestDimensionShape,
+      };
       setters[key](value);
     }
   }
@@ -755,8 +834,9 @@ function IntentCompilerStage({
       .presets()
       .then((res) => {
         if (res.presets.length > 0) {
-          setPresets(res.presets);
-          setChosenPreset((old) => old || res.presets[0].id);
+          const merged = mergeOfficialPresets(res.presets);
+          setPresets(merged);
+          setChosenPreset((old) => old || merged[0].id);
         }
       })
       .catch(() => {});
@@ -775,6 +855,9 @@ function IntentCompilerStage({
     setRequestTarget(preset.target || 'spec/muse-spark-open-on-dgx-spark/target');
     setRequestRepo(preset.repo || 'https://github.com/ggml-org/llama.cpp');
     setRequestRevision(preset.revision || '9048bad8d6e3a0f9f1726e238e451181c7e02613');
+    setRequestMinDeliveries(preset.min_deliveries != null ? String(preset.min_deliveries) : '');
+    setRequestMaxDeliveries(preset.max_deliveries != null ? String(preset.max_deliveries) : '');
+    setRequestDimensionShape(preset.dimension_shape ?? '');
     if (switchToCustom) {
       setMode('custom');
     }
@@ -853,19 +936,44 @@ function IntentCompilerStage({
           throw new Error(t(resourceKey + 'sizeLimit'));
         }
       }
-      const res =
-        mode === 'preset'
-          ? await intentApi.startPreset(chosenPreset)
-          : await intentApi.startRequest({
-              ...(taskBundleDir ? { task_dir: taskBundleDir } : { text: requestText }),
-              ...(docs.length ? { docs: await Promise.all(docs.map(uploadFile)) } : {}),
-              ...(datasets.length ? { datasets: await Promise.all(datasets.map(uploadFile)) } : {}),
-              ...(codeDir.trim() ? { code_dir: { path: codeDir.trim(), role: codeRole } } : {}),
-              ...(requestFields.slug.trim() ? { slug: requestFields.slug.trim() } : {}),
-              ...(requestFields.target.trim() ? { target: requestFields.target.trim() } : {}),
-              ...(requestFields.repo.trim() ? { repo: requestFields.repo.trim() } : {}),
-              ...(requestFields.revision.trim() ? { revision: requestFields.revision.trim() } : {}),
-            });
+      const chosenPresetObj = presets.find((p) => p.id === chosenPreset);
+      let res: { id: string };
+      if (mode === 'preset') {
+        if (chosenPresetObj?.source === 'prompt_preset') {
+          res = await intentApi.startRequest({
+            text: chosenPresetObj.text || chosenPresetObj.objective || '',
+            slug: chosenPresetObj.slug || chosenPresetObj.id,
+            ...(chosenPresetObj.target ? { target: chosenPresetObj.target } : {}),
+            ...(chosenPresetObj.repo ? { repo: chosenPresetObj.repo } : {}),
+            ...(chosenPresetObj.revision ? { revision: chosenPresetObj.revision } : {}),
+            ...(chosenPresetObj.min_deliveries != null ? { min_deliveries: chosenPresetObj.min_deliveries } : {}),
+            ...(chosenPresetObj.max_deliveries != null ? { max_deliveries: chosenPresetObj.max_deliveries } : {}),
+            ...(chosenPresetObj.dimension_shape ? { dimension_shape: chosenPresetObj.dimension_shape } : {}),
+          });
+        } else {
+          res = await intentApi.startPreset(chosenPreset);
+        }
+      } else {
+        const parsedMin = parseOptionalDeliveryBound(requestFields.minDeliveries, 'min_deliveries');
+        const parsedMax = parseOptionalDeliveryBound(requestFields.maxDeliveries, 'max_deliveries');
+        if (parsedMin !== undefined && parsedMax !== undefined && parsedMin > parsedMax) {
+          throw new Error(`min_deliveries (${parsedMin}) cannot exceed max_deliveries (${parsedMax})`);
+        }
+        const parsedShape = parseOptionalDimensionShape(requestFields.dimensionShape);
+        res = await intentApi.startRequest({
+          ...(taskBundleDir ? { task_dir: taskBundleDir } : { text: requestText }),
+          ...(docs.length ? { docs: await Promise.all(docs.map(uploadFile)) } : {}),
+          ...(datasets.length ? { datasets: await Promise.all(datasets.map(uploadFile)) } : {}),
+          ...(codeDir.trim() ? { code_dir: { path: codeDir.trim(), role: codeRole } } : {}),
+          ...(requestFields.slug.trim() ? { slug: requestFields.slug.trim() } : {}),
+          ...(requestFields.target.trim() ? { target: requestFields.target.trim() } : {}),
+          ...(requestFields.repo.trim() ? { repo: requestFields.repo.trim() } : {}),
+          ...(requestFields.revision.trim() ? { revision: requestFields.revision.trim() } : {}),
+          ...(parsedMin !== undefined ? { min_deliveries: parsedMin } : {}),
+          ...(parsedMax !== undefined ? { max_deliveries: parsedMax } : {}),
+          ...(parsedShape !== undefined ? { dimension_shape: parsedShape } : {}),
+        });
+      }
       sawFreshRunIdsRef.current.add(res.id);
       await refreshRuns();
       window.location.hash = factoryHref('intent', res.id);
@@ -953,7 +1061,13 @@ function IntentCompilerStage({
                   title={p.text || p.objective || p.id}
                 >
                   <code>{p.id}</code>
-                  <small>{p.source === 'compiler_example' ? 'Ontology example' : 'Shipped contract'}</small>
+                  <small>
+                    {p.source === 'compiler_example'
+                      ? 'Ontology example'
+                      : p.source === 'prompt_preset'
+                        ? 'Live compile preset'
+                        : 'Shipped contract'}
+                  </small>
                 </button>
               );
             })}
@@ -1080,6 +1194,47 @@ function IntentCompilerStage({
                 placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
                 onChange={(e) => editField('revision', e.target.value)}
                 data-testid="sf-intent-revision-input"
+              />
+            </label>
+            <div className="sf-meta-grid">
+              <label className="factory-planner-field">
+                <span>Min Deliveries (1..4096)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_INTENT_DELIVERIES}
+                  step={1}
+                  className="sf-meta-input"
+                  value={requestFields.minDeliveries}
+                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (e.g. 1)'}
+                  onChange={(e) => editField('minDeliveries', e.target.value)}
+                  data-testid="sf-intent-min-deliveries-input"
+                />
+              </label>
+              <label className="factory-planner-field">
+                <span>Max Deliveries (1..4096)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_INTENT_DELIVERIES}
+                  step={1}
+                  className="sf-meta-input"
+                  value={requestFields.maxDeliveries}
+                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (e.g. 64)'}
+                  onChange={(e) => editField('maxDeliveries', e.target.value)}
+                  data-testid="sf-intent-max-deliveries-input"
+                />
+              </label>
+            </div>
+            <label className="factory-planner-field">
+              <span>Dimension Shape (C×D×R, optional)</span>
+              <input
+                type="text"
+                className="sf-meta-input"
+                value={requestFields.dimensionShape}
+                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (e.g. 4x4x4)'}
+                onChange={(e) => editField('dimensionShape', e.target.value)}
+                data-testid="sf-intent-dimension-shape-input"
               />
             </label>
             <details className="sf-resource-panel" data-testid="factory-runs-intent-resource-panel">

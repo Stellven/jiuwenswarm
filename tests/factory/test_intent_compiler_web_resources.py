@@ -72,7 +72,7 @@ def test_task_bundle_precedes_input_and_legacy_text_still_compiles(tmp_path):
     result = asyncio.run(compile_example(PRELOAD, text_or_input=load(PRELOAD / 'request.json')['description']))
     assert result['state'] == 'succeeded', result
     assert [preset['id'] for preset in compiler.presets()] == list(compiler.OFFICIAL_TASK_ORDER)
-    assert len(compiler.OFFICIAL_TASK_ORDER) == 4
+    assert len(compiler.OFFICIAL_TASK_ORDER) == 5
 
 
 def test_http_upload_read_digest_and_verified_contract(tmp_path):

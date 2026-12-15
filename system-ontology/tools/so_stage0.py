@@ -310,8 +310,14 @@ def _collect_target_questions(qctx: _QuestionContext, add: Callable[[dict[str, A
         rec_gib = max(1, math.floor((cap_b / GIB) * 0.90))
         rec_mem = f"{rec_gib} GiB"
         headroom_gib = max(0.0, round(cap_gib - rec_gib, 2))
+        is_device_vram = str(target.get("default_pool_kind") or "").lower() == "device_ram"
+        headroom_label = (
+            f"{rec_mem} (leaves {headroom_gib:.2f} GiB of {cap_gib:.2f} GiB VRAM headroom)"
+            if is_device_vram
+            else f"{rec_mem} (leaves {headroom_gib:.2f} GiB of {cap_gib:.2f} GiB for OS)"
+        )
         mem_options = [
-            {"id": rec_mem, "label": f"{rec_mem} (leaves {headroom_gib:.2f} GiB of {cap_gib:.2f} GiB for OS)", "recommended": True},
+            {"id": rec_mem, "label": headroom_label, "recommended": True},
         ]
         if rec_mem != "1 GiB":
             mem_options.append({"id": "1 GiB", "label": "1 GiB (smoke/version probe)", "recommended": False})
@@ -366,19 +372,27 @@ def _collect_target_questions(qctx: _QuestionContext, add: Callable[[dict[str, A
 
 
 def build_binding_mismatch_question(mismatch: dict[str, Any], *, zh: bool = False) -> dict[str, Any]:
-    """Build a blocking Stage-0 typed clarification card for a model or pack binding mismatch."""
+    """Build a blocking Stage-0 typed clarification card for a model, pack, or hardware binding mismatch."""
     exact = [b for b in mismatch["possible_bindings"] if b.get("exact_match")]
     rec_id = exact[0]["target_id"] if len(exact) == 1 else None
     exact_opts = [
         {"id": b["target_id"], "label": f"{b['model_title']} ({', '.join(b['packs']) or 'unspecified'})" + (f" on {b['hardware_title']}" if b.get("hardware_title") else ""), "recommended": bool(rec_id and b["target_id"] == rec_id)}
         for b in exact
     ]
-    prompt = (
-        f"目标 '{mismatch['target_id']}' 与输入意图指定的模型/权重包不匹配，锁定前需要精确绑定或澄清："
-        if zh else f"Target '{mismatch['target_id']}' mismatches written model/pack intent; exact binding or clarification required:"
-    )
-    return {
-        "id": "select_target", "kind": "model_pack_mismatch", "mismatch_kind": mismatch["kind"],
+    is_hw_only = mismatch.get("kind") == "hardware_mismatch"
+    if is_hw_only:
+        prompt = (
+            f"目标 '{mismatch['target_id']}' 与输入意图指定的硬件平台不匹配，锁定前需要精确硬件/目标绑定或澄清："
+            if zh else f"Target '{mismatch['target_id']}' mismatches written hardware intent; exact hardware/target binding or clarification required:"
+        )
+    else:
+        prompt = (
+            f"目标 '{mismatch['target_id']}' 与输入意图指定的模型/权重包不匹配，锁定前需要精确绑定或澄清："
+            if zh else f"Target '{mismatch['target_id']}' mismatches written model/pack intent; exact binding or clarification required:"
+        )
+    out: dict[str, Any] = {
+        "id": "select_target", "kind": "hardware_mismatch" if is_hw_only else "model_pack_mismatch",
+        "mismatch_kind": mismatch["kind"],
         "impact": 98, "blocking": True, "recommended_option_id": rec_id, "prompt": prompt, "detail": mismatch["detail"],
         "ambiguous_fields": list(mismatch["ambiguous_fields"]),
         "requested_model": ", ".join(mismatch["requested_models"]) or None, "requested_pack": ", ".join(mismatch["requested_packs"]) or None,
@@ -386,6 +400,11 @@ def build_binding_mismatch_question(mismatch: dict[str, Any], *, zh: bool = Fals
         "mismatched_target_id": mismatch["target_id"], "target_model": mismatch["target_model"], "target_packs": list(mismatch["target_packs"]),
         "possible_bindings": copy.deepcopy(mismatch["possible_bindings"]), "options": exact_opts,
     }
+    if mismatch.get("requested_hardware"):
+        out["requested_hardware"] = list(mismatch["requested_hardware"])
+    if mismatch.get("target_hardware"):
+        out["target_hardware"] = mismatch["target_hardware"]
+    return out
 
 
 def _collect_questions(qctx: _QuestionContext) -> tuple[list[dict[str, Any]], int, str | None, list[dict[str, Any]]]:
@@ -409,8 +428,9 @@ def _collect_questions(qctx: _QuestionContext) -> tuple[list[dict[str, Any]], in
     if res.status == "mismatch":
         assert res.mismatch is not None
         q_mm = build_binding_mismatch_question(res.mismatch, zh=zh)
-        add(q_mm, "model_pack_mismatch")
-        if not q_mm["options"]:
+        reason = "hardware_mismatch" if res.mismatch.get("kind") == "hardware_mismatch" else "model_pack_mismatch"
+        add(q_mm, reason)
+        if not q_mm["options"] and reason != "hardware_mismatch":
             open_policy.append(EXTERNAL_MODEL_POLICY_QUESTION)
     elif res.status == "ambiguous":
         add({
@@ -557,6 +577,26 @@ def _is_det(item: dict[str, Any] | None) -> bool:
     return item is not None and item.get("origin") == "deterministic"
 
 
+def _target_packaging(chosen_target: dict[str, Any] | None) -> str | None:
+    if not chosen_target:
+        return None
+    b = chosen_target.get("doc", {}).get("boundary")
+    if isinstance(b, dict):
+        pkg = so_check.raw(b.get("packaging"))
+        if isinstance(pkg, str) and pkg not in ("UNSET", "open", ""):
+            return pkg
+    return None
+
+
+def _target_is_native_discrete(chosen_target: dict[str, Any] | None) -> bool:
+    if not chosen_target:
+        return False
+    pkg = _target_packaging(chosen_target)
+    if pkg is not None and pkg != "container":
+        return True
+    return str(chosen_target.get("default_pool_kind") or "").lower() == "device_ram" and pkg != "container"
+
+
 def _synthesize_workload(
     mode: str,
     use_harness: bool,
@@ -568,8 +608,13 @@ def _synthesize_workload(
     h_perf = (harness.get("primary_perf") or {}) if (use_harness and harness) else {}
     seed_val = h_gen.get("seed") if h_gen.get("seed") is not None else 1234
     reps_val = 1 if mode == "build_smoke" else (h_perf.get("repeats") if h_perf.get("repeats") is not None else 3)
+    native_discrete = _target_is_native_discrete(chosen_target)
     if mode == "build_smoke":
-        workload = "One bounded build with existing defaults and one version probe on the delivered image, swap disabled."
+        workload = (
+            "One bounded native build with existing defaults and one version probe on the delivered runtime binary."
+            if native_discrete
+            else "One bounded build with existing defaults and one version probe on the delivered image, swap disabled."
+        )
     elif use_harness and harness:
         workload = so_probe_harness.format_harness_workload(harness)
     elif chosen_target and isinstance(wl_raw := so_check.raw(chosen_target["doc"]["contract"].get("workload")), str) and wl_raw != "UNSET":
@@ -582,7 +627,22 @@ def _synthesize_workload(
         if it["field"] == "deliverable" and it["value"] not in deliverables:
             deliverables.append(str(it["value"]))
     if not deliverables:
-        deliverables = ["reproducible_container", "replayable_run_artifacts"] if mode == "build_smoke" else ["reproducible_container", "benchmark_report", "replayable_run_artifacts"]
+        if chosen_target and native_discrete:
+            base_delivs = [
+                str(d["item"])
+                for d in ((chosen_target["doc"].get("delivery") or {}).get("deliverables") or [])
+                if isinstance(d, dict) and isinstance(d.get("item"), str) and d["item"].strip()
+            ]
+            if base_delivs:
+                deliverables = [d for d in base_delivs if d != "benchmark_report"] if mode == "build_smoke" else base_delivs
+            else:
+                deliverables = (
+                    ["native_x86_64_runtime_build", "replayable_run_artifacts"]
+                    if mode == "build_smoke"
+                    else ["native_x86_64_runtime_build", "benchmark_report", "replayable_run_artifacts"]
+                )
+        else:
+            deliverables = ["reproducible_container", "replayable_run_artifacts"] if mode == "build_smoke" else ["reproducible_container", "benchmark_report", "replayable_run_artifacts"]
     return workload, deliverables, seed_val, reps_val
 
 
@@ -606,6 +666,8 @@ def build_stage0_plan(
         raise Stage0ValidationError("raw_text must be a non-empty string", path="raw_text", code="empty_input")
     base_onto = pathlib.Path(onto_dir).resolve() if onto_dir else default_ontology_root()
     hints = dict(hints or {})
+    clean_compile_options = so_catalog.validate_compile_options(compile_options)
+    compile_options = clean_compile_options or None
     clean_answers = validate_answers(dict(answers or {}))
     pid = plan_id or f"s0-{uuid.uuid4().hex[:10]}"
     zh = so_security.is_cjk(raw_text)
@@ -775,6 +837,28 @@ def build_stage0_plan(
         fields["harness"] = ResolvedField(harness["config_name"], "probed", f"ifbench:{harness['config_name']}", harness_req["quote"] if harness_req else None).to_dict()
 
     q_thresh = None if clean_answers.get("quality_threshold") == "keep_unset" else clean_answers.get("quality_threshold")
+    tgt_doc = chosen_target["doc"] if chosen_target else None
+    tgt_boundary = tgt_doc.get("boundary") if (tgt_doc and isinstance(tgt_doc.get("boundary"), dict)) else {}
+    tgt_form_raw = so_check.raw(tgt_boundary.get("form")) if tgt_boundary else None
+    folded_form = tgt_form_raw if isinstance(tgt_form_raw, str) and tgt_form_raw not in ("UNSET", "open", "") else "service"
+    tgt_pkg = _target_packaging(chosen_target)
+    is_native_discrete = _target_is_native_discrete(chosen_target)
+    if tgt_pkg and tgt_pkg != "container":
+        folded_pkg_entry = {"field": "boundary.packaging", "value": tgt_pkg, "reason": "Target native runtime packaging", "provenance_class": "catalog_resolved"}
+    elif is_native_discrete:
+        folded_pkg_entry = {"field": "boundary.packaging", "value": "native_binary", "reason": "Discrete GPU native runtime packaging", "provenance_class": "policy_default"}
+    else:
+        folded_pkg_entry = {"field": "boundary.packaging", "value": "container", "reason": "Standard reproducible container packaging", "provenance_class": "policy_default"}
+    tgt_reqs = (tgt_doc.get("contract") or {}).get("requirements") if tgt_doc else []
+    tgt_acct = next(
+        (str(r["accounting_boundary"]) for r in (tgt_reqs or []) if isinstance(r, dict) and r.get("quantity") in ("memory_budget", "peak_memory") and isinstance(r.get("accounting_boundary"), str) and r["accounting_boundary"].strip()),
+        None,
+    )
+    if is_native_discrete or (chosen_target and str(chosen_target.get("default_pool_kind") or "").lower() == "device_ram"):
+        acct_val = tgt_acct or "Per-GPU discrete VRAM sampled via nvidia_smi_sampled_process_vram"
+        folded_acct_entry = {"field": "accounting_boundary", "value": acct_val, "reason": "Discrete GPU VRAM accounting boundary", "provenance_class": "catalog_resolved" if tgt_acct else "policy_default"}
+    else:
+        folded_acct_entry = {"field": "accounting_boundary", "value": "Engine cgroup including charged file cache, swap disabled", "reason": "Standard isolated memory boundary prose", "provenance_class": "policy_default"}
     plan = {
         **({"compile_options": copy.deepcopy(compile_options)} if compile_options else {}),
         "schema": "stage0.plan/1", "plan_id": pid, "slug": eff_slug, "raw_text": raw_text.strip(),
@@ -814,9 +898,9 @@ def build_stage0_plan(
         "folded_defaults": [
             {"field": "generation.seed", "value": seed_val, "reason": "Harness seed" if h_gen.get("seed") is not None else "Deterministic greedy seed", "provenance_class": "probed" if h_gen.get("seed") is not None else "policy_default"},
             {"field": "measurement.repetitions", "value": reps_val, "reason": "Harness repeats" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else f"Policy {reps_val}-run repeatability count", "provenance_class": "probed" if (f_mode.value != "build_smoke" and h_perf.get("repeats") is not None) else "policy_default"},
-            {"field": "boundary.form", "value": "service", "reason": "Standard factory engine form", "provenance_class": "policy_default"},
-            {"field": "boundary.packaging", "value": "container", "reason": "Standard reproducible container packaging", "provenance_class": "policy_default"},
-            {"field": "accounting_boundary", "value": "Engine cgroup including charged file cache, swap disabled", "reason": "Standard isolated memory boundary prose", "provenance_class": "policy_default"},
+            {"field": "boundary.form", "value": folded_form, "reason": "Standard factory engine form", "provenance_class": "policy_default"},
+            folded_pkg_entry,
+            folded_acct_entry,
         ],
         "rejected_extractions": rejected, "open_policy_questions": open_policy,
         "answers": clean_answers, "overlay_check": None, "digests": None,
@@ -930,6 +1014,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--revision", default=None)
         p.add_argument("--harness", default=None, help="Catalog .toml name or path to a local IFBench .toml file.")
         p.add_argument("--answers", default=None)
+        p.add_argument("--delivery-count", type=int, default=None)
+        p.add_argument("--min-deliveries", type=int, default=None)
+        p.add_argument("--max-deliveries", type=int, default=None)
+        p.add_argument("--dimension-shape", default=None)
+        p.add_argument("--parent-winner", default=None)
         if cmd == "lock":
             p.add_argument("--out-dir", required=True)
             p.add_argument("--overlay-dir", default=None)
@@ -959,11 +1048,26 @@ def main(argv: list[str] | None = None) -> int:
                 harness_hint = args.harness
 
         hints = {k: v for k, v in (("target", args.target), ("engine_repo", args.repo), ("engine_revision", args.revision), ("harness", harness_hint)) if v}
+        cli_compile_options: dict[str, Any] = {}
+        if args.delivery_count is not None:
+            cli_compile_options["delivery_count"] = args.delivery_count
+        if args.min_deliveries is not None:
+            cli_compile_options["min_deliveries"] = args.min_deliveries
+        if args.max_deliveries is not None:
+            cli_compile_options["max_deliveries"] = args.max_deliveries
+        if args.dimension_shape is not None:
+            raw_ds = args.dimension_shape.strip()
+            cli_compile_options["dimension_shape"] = json.loads(raw_ds) if raw_ds.startswith("{") else raw_ds
+        if args.parent_winner is not None:
+            cli_compile_options["parent_winner"] = json.loads(args.parent_winner)
         answers = json.loads(pathlib.Path(args.answers).read_text(encoding="utf-8")) if args.answers else {}
         if not isinstance(answers, dict):
             raise Stage0ValidationError("--answers JSON must be an object", path="answers", code="invalid_answer")
         onto_path = pathlib.Path(args.ontology)
-        plan = build_stage0_plan(args.text, onto_dir=onto_path, slug=args.slug, hints=hints, harness_toml=harness_toml, answers=answers)
+        plan = build_stage0_plan(
+            args.text, onto_dir=onto_path, slug=args.slug, hints=hints,
+            compile_options=cli_compile_options or None, harness_toml=harness_toml, answers=answers,
+        )
         if args.cmd == "plan":
             txt = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
             if args.out:

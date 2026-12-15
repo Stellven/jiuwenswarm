@@ -25,6 +25,9 @@ export type IntentPreset = {
   engine?: string;
   repo?: string;
   revision?: string;
+  min_deliveries?: number;
+  max_deliveries?: number;
+  dimension_shape?: string;
   obligations_count?: number;
   has_sheet?: boolean;
   planner_problems?: string[];
@@ -566,6 +569,9 @@ export const intentApi = {
     target?: string;
     repo?: string;
     revision?: string;
+    min_deliveries?: number;
+    max_deliveries?: number;
+    dimension_shape?: string;
     input_json?: JsonRecord;
   }) =>
     fetchJson<{ id: string }>('/api/factory/intent', '/runs', {

@@ -239,11 +239,13 @@ def test_omitted_delivery_backward_compatible(tmp_path):
 @pytest.mark.parametrize('delivery', [
     {'min_deliveries': 4, 'max_deliveries': 4, 'mode': 'source_only', 'distinct': True},
     {'min_deliveries': 2, 'max_deliveries': 4},
-    {'min_deliveries': 1, 'max_deliveries': 1}, {'min_deliveries': 16, 'max_deliveries': 16},
+    {'min_deliveries': 1, 'max_deliveries': 1},
+    {'min_deliveries': 1, 'max_deliveries': 64},
+    {'min_deliveries': 4096, 'max_deliveries': 4096},
     {'min_deliveries': 4}, {'max_deliveries': 4},
     {'mode': 'source_only'}, {'mode': 'built'}, {'distinct': True}, {'distinct': False},
 ], ids=[
-    'fixed-4-source-only-distinct', 'range-2-4', 'boundary-1-1', 'boundary-16-16',
+    'fixed-4-source-only-distinct', 'range-2-4', 'boundary-1-1', 'range-1-64', 'boundary-4096-4096',
     'min-only-4', 'max-only-4', 'mode-source-only', 'mode-built', 'distinct-true', 'distinct-false',
 ])
 def test_valid_delivery_shapes_end_to_end(tmp_path, delivery):
@@ -293,8 +295,8 @@ def _assert_compiler_rejects_delivery(tmp_path: Path, baseline_contract: tuple[P
 
 
 @pytest.mark.parametrize('bad_delivery', [
-    {'min_deliveries': 0}, {'min_deliveries': -1}, {'min_deliveries': 17},
-    {'max_deliveries': 0}, {'max_deliveries': -1}, {'max_deliveries': 17},
+    {'min_deliveries': 0}, {'min_deliveries': -1}, {'min_deliveries': 4097},
+    {'max_deliveries': 0}, {'max_deliveries': -1}, {'max_deliveries': 4097},
     {'min_deliveries': True}, {'min_deliveries': False}, {'max_deliveries': True}, {'max_deliveries': False},
     {'min_deliveries': 2.5}, {'max_deliveries': 2.5},
     {'mode': 'source_change'}, {'distinct': 'yes'}, {'distinct': 1},
@@ -302,7 +304,7 @@ def _assert_compiler_rejects_delivery(tmp_path: Path, baseline_contract: tuple[P
     {}, {'min_deliveries': 5, 'max_deliveries': 3},
     {'min_deliveries': 2.0}, {'max_deliveries': 2.0}, {'min_deliveries': 1.0e1},
 ], ids=[
-    'min-0', 'min-neg1', 'min-17', 'max-0', 'max-neg1', 'max-17',
+    'min-0', 'min-neg1', 'min-4097', 'max-0', 'max-neg1', 'max-4097',
     'min-true', 'min-false', 'max-true', 'max-false',
     'min-float-2.5', 'max-float-2.5',
     'bad-mode', 'distinct-str', 'distinct-int',

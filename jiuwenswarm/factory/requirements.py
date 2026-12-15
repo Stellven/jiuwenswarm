@@ -22,6 +22,9 @@ LEGACY_FORMATS = frozenset({'factory.task-input/1', 'factory.requirements/1'})
 SCHEMA = Path(__file__).with_name('schemas') / 'intent-contract-2.schema.json'
 SHIPPED = Path(__file__).with_name('requirements')
 PINNED_COMMIT_SHA = re.compile(r'^[0-9a-fA-F]{40}$')
+MAX_DELIVERIES = 4096
+_CONTRACT_TOP_KEYS = frozenset({'schema', 'contract', 'objective', 'subject', 'obligations', 'measurement', 'basis'})
+_DELIVERY_KEYS = frozenset({'min_deliveries', 'max_deliveries', 'mode', 'distinct'})
 
 
 def is_pinned_commit_sha(raw: str | None) -> bool:
@@ -139,6 +142,8 @@ def _raw_delivery_block(document) -> tuple[dict | None, str]:
     obj = objective_info(document)
     if 'delivery' in obj:
         return obj.get('delivery'), 'objective.delivery'
+    if not (_CONTRACT_TOP_KEYS & document.keys()) and (_DELIVERY_KEYS & document.keys()):
+        return document, 'delivery'
     return None, 'default'
 
 
@@ -178,13 +183,13 @@ def delivery_problems(document) -> list[dict]:
     min_d = raw.get('min_deliveries')
     max_d = raw.get('max_deliveries')
     if 'min_deliveries' in raw:
-        if not _is_strict_int(min_d) or not (1 <= min_d <= 16):
-            _err(f'{src_field}.min_deliveries', 'integer in 1..16', min_d,
-                 'min_deliveries must be a strict integer in 1..16 (whole floats and booleans are rejected)')
+        if not _is_strict_int(min_d) or not (1 <= min_d <= MAX_DELIVERIES):
+            _err(f'{src_field}.min_deliveries', f'integer in 1..{MAX_DELIVERIES}', min_d,
+                 f'min_deliveries must be a strict integer in 1..{MAX_DELIVERIES} (whole floats and booleans are rejected)')
     if 'max_deliveries' in raw:
-        if not _is_strict_int(max_d) or not (1 <= max_d <= 16):
-            _err(f'{src_field}.max_deliveries', 'integer in 1..16', max_d,
-                 'max_deliveries must be a strict integer in 1..16 (whole floats and booleans are rejected)')
+        if not _is_strict_int(max_d) or not (1 <= max_d <= MAX_DELIVERIES):
+            _err(f'{src_field}.max_deliveries', f'integer in 1..{MAX_DELIVERIES}', max_d,
+                 f'max_deliveries must be a strict integer in 1..{MAX_DELIVERIES} (whole floats and booleans are rejected)')
     if _is_strict_int(min_d) and _is_strict_int(max_d) and min_d > max_d:
         _err(
             f'{src_field}.min_deliveries',
@@ -458,10 +463,13 @@ def target_info(document):
     gpu = str(platform.get('gpu') or '')
     arch = str(platform.get('arch') or '')
     cuda = str(platform.get('cuda') or '')
-    hw_hint = f'{name} {hardware} {gpu}'.lower()
+    sm_raw = platform.get('sm')
+    hw_hint = f'{name} {hardware} {gpu} {sm_raw or ""}'.lower()
 
     if 'dgx-spark' in hw_hint or 'dgx spark' in hw_hint or 'gb10' in hw_hint:
         profile = 'spark-gb10'
+    elif any(tok in hw_hint for tok in ('bluezone-sm89', 'bluezone', '4080', 'sm89', 'sm_89')):
+        profile = 'bluezone-sm89'
     elif 'jetson' in hw_hint or 'orin' in hw_hint:
         profile = 'jetson-orin'
     elif hardware:
@@ -469,21 +477,45 @@ def target_info(document):
     else:
         profile = _slug_profile(name)
 
-    sm_raw = platform.get('sm')
     if sm_raw is not None and str(sm_raw).strip():
-        sm = str(sm_raw).strip().removeprefix('sm_')
+        sm_txt = str(sm_raw).strip()
+        m_sm = re.fullmatch(r'(?:sm_?)?(\d+[a-z]?)', sm_txt, re.IGNORECASE)
+        sm = m_sm.group(1) if m_sm else sm_txt.removeprefix('sm_')
     elif 'gb10' in hw_hint or 'blackwell' in hw_hint or 'dgx-spark' in hw_hint:
         sm = '121'
+    elif profile == 'bluezone-sm89' or any(tok in hw_hint for tok in ('bluezone', '4080', 'sm89', 'sm_89')):
+        sm = '89'
     else:
         sm = ''
+
+    raw_gpu_count = platform.get('gpu_count')
+    if raw_gpu_count is None:
+        raw_gpu_count = machine.get('gpu_count')
+    gpu_count = raw_gpu_count if _is_strict_int(raw_gpu_count) and raw_gpu_count >= 1 else None
 
     memory_gb = _safe_memory_gb(machine.get('memory_gb'))
     pools = platform.get('allocatable_pools') if isinstance(platform.get('allocatable_pools'), list) else []
     if memory_gb is None and pools:
         first_pool = pools[0] if isinstance(pools[0], dict) else {}
         val = first_pool.get('value')
-        if isinstance(val, (int, float)):
-            memory_gb = float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            unit = str(first_pool.get('unit') or 'GB').strip().lower()
+            if unit == 'mib':
+                memory_gb = round(float(val) / 1024.0, 4)
+            elif unit == 'mb':
+                memory_gb = round(float(val) / 1000.0, 4)
+            elif unit == 'kib':
+                memory_gb = round(float(val) / (1024.0 ** 2), 6)
+            elif unit == 'kb':
+                memory_gb = round(float(val) / 1_000_000.0, 6)
+            elif unit == 'tib':
+                memory_gb = round(float(val) * 1024.0, 4)
+            elif unit == 'tb':
+                memory_gb = round(float(val) * 1000.0, 4)
+            elif unit in {'b', 'bytes'}:
+                memory_gb = round(float(val) / 1_000_000_000.0, 6)
+            else:
+                memory_gb = float(val)
 
     physical_target = str(
         machine.get('physical_target')
@@ -503,6 +535,7 @@ def target_info(document):
         'environment': str(machine.get('environment') or ''),
         'arch': arch,
         'gpu': gpu,
+        **({'gpu_count': gpu_count} if gpu_count is not None else {}),
         'cuda': cuda,
         'sm': sm,
         'memory_gb': memory_gb,
@@ -530,7 +563,7 @@ def constraints_info(document):
     budget = ec.get('budget') if isinstance(ec.get('budget'), dict) else {}
     max_turns = budget.get('max_turns')
     wall_clock_s = budget.get('wall_clock_s')
-    return {
+    result = {
         'allowed_effects': allowed_effects,
         'budget': {
             'max_turns': int(max_turns) if isinstance(max_turns, (int, float)) and max_turns > 0 else DEFAULT_BUDGET['max_turns'],
@@ -538,6 +571,12 @@ def constraints_info(document):
         },
         'operational_notes': [str(n) for n in (ec.get('operational_notes') or [])],
     }
+    if 'dimension_shape' in ec and ec['dimension_shape'] is not None:
+        raw_shape = ec['dimension_shape']
+        result['dimension_shape'] = dict(raw_shape) if isinstance(raw_shape, dict) else str(raw_shape).strip()
+    if 'parent_winner' in ec and isinstance(ec['parent_winner'], dict):
+        result['parent_winner'] = {str(k): str(v) for k, v in ec['parent_winner'].items()}
+    return result
 
 
 def scope_parts(document):
@@ -1078,6 +1117,32 @@ def _semantic_arm_role(arm: dict, idx: int, total: int) -> str:
     return 'candidate'
 
 
+def features_info(document) -> list[dict]:
+    """Extract declared feature switches, preserving ``default_on: false`` and ``opt_in``/``opt_out``."""
+    if not isinstance(document, dict):
+        return []
+    obj = objective_info(document)
+    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
+    deliv_raw = _raw_delivery_block(document)[0]
+    raw_features = (
+        obj.get('features')
+        or scope.get('features')
+        or (deliv_raw.get('features') if isinstance(deliv_raw, dict) else None)
+        or []
+    )
+    out: list[dict] = []
+    for item in raw_features:
+        if isinstance(item, dict) and item:
+            entry = dict(item)
+            for key in ('id', 'name', 'opt_in', 'opt_out', 'flag', 'description'):
+                if key in entry and isinstance(entry[key], str):
+                    entry[key] = entry[key].strip()
+            out.append(entry)
+        elif isinstance(item, str) and item.strip():
+            out.append({'name': item.strip()})
+    return out
+
+
 def provenance_info(document) -> dict:
     """Extract follow-up parent lineage (#160), Run 3 pinned engine (#161), and stock-reuse policy (#143)."""
     if not isinstance(document, dict):
@@ -1239,15 +1304,7 @@ def provenance_info(document) -> dict:
         if cross_quant_ref_arm:
             shared_stock_policy.setdefault('cross_quant_reference_arm', cross_quant_ref_arm)
 
-    obj = objective_info(document)
-    scope = document.get('scope') if isinstance(document.get('scope'), dict) else {}
-    raw_features = (
-        obj.get('features')
-        or scope.get('features')
-        or ((_raw_delivery_block(document)[0] or {}).get('features') if isinstance(_raw_delivery_block(document)[0], dict) else None)
-        or []
-    )
-    features = [dict(f) if isinstance(f, dict) else {'name': str(f)} for f in raw_features if f]
+    features = features_info(document)
 
     comparison_policy = {
         **{k: v for k, v in comp_dict.items() if k not in {'shared_stock_policy'}},
@@ -1372,6 +1429,7 @@ _MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('muse', re.compile(r'\bmuse(?:[-_\s]spark)?\b', re.IGNORECASE)),
     ('qwen', re.compile(r'\bqwen(?:[-_\s]?\d+(?:\.\d+)?)?\b', re.IGNORECASE)),
     ('deepseek', re.compile(r'\bdeepseek\b', re.IGNORECASE)),
+    ('granite', re.compile(r'(?<![a-z0-9])granite(?:[-_\s]?\d+(?:\.\d+)?)?(?![a-z0-9])', re.IGNORECASE)),
 )
 _MIMO_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('flash', re.compile(r'\bflash(?:[-_\s]mopd)?\b', re.IGNORECASE)),
@@ -1798,6 +1856,107 @@ def _sanitize_extension_value(value):
     return value
 
 
+_EQUIV_NORMALIZE = {
+    'byte_identical_output': 'byte_identical_output',
+    'byte_identical': 'byte_identical_output',
+    'bit_exact': 'bit_exact_tokens',
+    'bit_exact_tokens': 'bit_exact_tokens',
+    'numeric': 'numeric',
+    'distribution_exact': 'distribution_exact',
+    'within_ref_spread': 'approximate',
+    'approximate': 'approximate',
+    'not_required': 'not_required',
+}
+_EQUIV_RANK = {
+    'not_required': 0,
+    'approximate': 1,
+    'distribution_exact': 2,
+    'numeric': 3,
+    'bit_exact_tokens': 4,
+    'byte_identical_output': 5,
+}
+
+
+def correctness_regimes(document, *, ref_arm_id: str | None = None) -> dict:
+    """Derive single- or dual-regime correctness equivalence policy from obligations.
+
+    Single-regime contracts keep exact backward-compatible equivalence mapping (e.g. sole
+    ``bit_exact`` -> ``bit_exact_tokens``). Dual-regime contracts (e.g. lossless f16 KV
+    ``bit_exact`` paired with quantized KV ``approximate`` quality) preserve every per-obligation
+    regime in ``regimes`` and ``equivalence_by_obligation`` with ``mixed_regimes: True`` and set
+    the contract-wide ``equivalence`` floor to the shared bound so quantized arms are not falsely
+    forced into ``bit_exact_tokens``.
+    """
+    obs = obligations_list(document)
+    source_only = _is_source_only(document)
+    has_ref = bool(ref_arm_id)
+    if ref_arm_id is None and isinstance(document, dict):
+        arms_in = measurement_info(document)['arms']
+        has_ref = any(
+            _arm_role(arm, idx, len(arms_in)) in {'reference', 'baseline'}
+            for idx, arm in enumerate(arms_in)
+        )
+
+    output_level_count = sum(
+        1 for ob in obs
+        if isinstance(ob.get('from'), dict) and ob['from'].get('origin') == 'output_level'
+    )
+    regimes: list[dict] = []
+    equivalence_by_obligation: dict[str, str] = {}
+    distinct_levels: set[str] = set()
+    for ob in obs:
+        origin = ob.get('from') if isinstance(ob.get('from'), dict) else {}
+        raw_level = str(ob.get('level') or '').strip().lower()
+        is_output_level = origin.get('origin') == 'output_level'
+        if not raw_level and not (is_output_level and output_level_count >= 2):
+            continue
+        oid = str(ob.get('id') or '').strip()
+        norm = _EQUIV_NORMALIZE.get(raw_level, 'approximate') if raw_level else 'approximate'
+        if norm in {'bit_exact_tokens', 'numeric', 'distribution_exact'} and not has_ref:
+            norm = 'approximate'
+        distinct_levels.add(norm)
+        entry = {
+            'obligation_id': oid,
+            'raw_level': raw_level or 'approximate',
+            'equivalence': norm,
+            'arms': [str(a) for a in (ob.get('arms') or []) if str(a).strip()],
+            'statement': str(ob.get('statement') or '').strip(),
+        }
+        if origin.get('origin'):
+            entry['origin'] = str(origin['origin'])
+        if origin.get('requirement'):
+            entry['requirement'] = str(origin['requirement'])
+        regimes.append(entry)
+        if oid:
+            equivalence_by_obligation[oid] = norm
+
+    if source_only:
+        equivalence = 'not_required'
+        strictest = 'not_required'
+        mixed_regimes = False
+    elif not distinct_levels:
+        equivalence = 'approximate'
+        strictest = 'approximate'
+        mixed_regimes = False
+    elif len(distinct_levels) == 1:
+        sole = next(iter(distinct_levels))
+        equivalence = sole
+        strictest = sole
+        mixed_regimes = False
+    else:
+        mixed_regimes = True
+        equivalence = min(distinct_levels, key=lambda lv: _EQUIV_RANK.get(lv, 1))
+        strictest = max(distinct_levels, key=lambda lv: _EQUIV_RANK.get(lv, 1))
+
+    return {
+        'equivalence': equivalence,
+        'strictest_equivalence': strictest,
+        'mixed_regimes': mixed_regimes,
+        'regimes': regimes,
+        'equivalence_by_obligation': equivalence_by_obligation,
+    }
+
+
 def summary_metadata(document):
     """Compact JSON-ready summary used by HTTP API and UI views."""
     engine = engine_info(document)
@@ -1828,9 +1987,13 @@ def summary_metadata(document):
         'target': target,
         'delivery': dinfo,
         'provenance': prov,
+        'features': prov['features'],
+        'correctness_regimes': correctness_regimes(document),
         'constraints': {
             'allowed_effects': ec['allowed_effects'],
             'budget': ec['budget'],
+            **({'dimension_shape': ec['dimension_shape']} if 'dimension_shape' in ec else {}),
+            **({'parent_winner': ec['parent_winner']} if 'parent_winner' in ec else {}),
         },
         'notes': ec['operational_notes'],
         'changed_parts': [p.get('node_type') for p in changed if p.get('node_type')],
@@ -1949,6 +2112,7 @@ def to_contract(document):
             ('hardware', target['hardware']),
             ('arch', target['arch']),
             ('gpu', target['gpu']),
+            ('gpu_count', target.get('gpu_count')),
             ('cuda', target['cuda']),
             ('sm', f"sm_{target['sm']}" if target['sm'] else ''),
             ('nodes', target['node_count']),
@@ -2091,18 +2255,9 @@ def to_contract(document):
     raw_ckpt = model['checkpoint'] or model['manifest'] or model['name']
     safe_file = re.sub(r'[^A-Za-z0-9._-]+', '_', raw_ckpt.rsplit('/', 1)[-1]).strip('_') or 'model.safetensors'
 
-    # Derive correctness equivalence floor from obligations instead of hardcoding 'approximate'
-    ob_levels = {str(o.get('level') or '').strip().lower() for o in obs if o.get('level')}
-    if source_only:
-        equivalence = 'not_required'
-    elif 'byte_identical_output' in ob_levels or 'byte_identical' in ob_levels:
-        equivalence = 'byte_identical_output'
-    elif 'bit_exact' in ob_levels or 'bit_exact_tokens' in ob_levels:
-        equivalence = 'bit_exact_tokens' if ref_arm_id else 'approximate'
-    elif 'numeric' in ob_levels:
-        equivalence = 'numeric' if ref_arm_id else 'approximate'
-    else:
-        equivalence = 'approximate'
+    # Derive correctness equivalence floor and per-obligation regimes from obligations
+    eq_info = correctness_regimes(document, ref_arm_id=ref_arm_id or '')
+    equivalence = eq_info['equivalence']
 
     workload_def = _safe_contract_text(str(meas['workload'].get('definition') or 'Run contract measurement workload.'), 'Run contract measurement workload.')
     engine_fields = {
@@ -2133,6 +2288,14 @@ def to_contract(document):
             f"Parent source commit: {prov_meta['parent']['commit']}",
             'Parent source provenance recorded.',
         ))
+    if eq_info['mixed_regimes']:
+        regime_summary = ', '.join(
+            f"{oid}={lvl}" for oid, lvl in eq_info['equivalence_by_obligation'].items()
+        )
+        provenance_notes.append(_safe_contract_text(
+            f"Mixed correctness regimes (floor={equivalence}, strictest={eq_info['strictest_equivalence']}): {regime_summary}",
+            'Mixed correctness regimes recorded.',
+        ))
     for op_note in safe_op_notes:
         note_entry = _safe_contract_text(f'Operational note: {op_note}', '')
         if note_entry and note_entry not in provenance_notes:
@@ -2162,6 +2325,9 @@ def to_contract(document):
             'delivery': dinfo,
             'model_pack': pinfo,
             'provenance': prov_meta,
+            'correctness_regimes': eq_info,
+            **({'dimension_shape': ec['dimension_shape']} if 'dimension_shape' in ec else {}),
+            **({'parent_winner': ec['parent_winner']} if 'parent_winner' in ec else {}),
             'defaults_applied': dinfo['defaults_applied'],
         }),
         'factory.delivery': _sanitize_extension_value({
@@ -2185,6 +2351,11 @@ def to_contract(document):
             'comparison_policy': prov_meta['comparison_policy'],
         }),
     }
+    if eq_info['mixed_regimes']:
+        extensions['factory.correctness-regimes'] = _sanitize_extension_value({
+            'format': 'factory.correctness-regimes/1',
+            **eq_info,
+        })
     pinned_inputs: dict = {}
     if ws_resources:
         extensions['factory.workspace-resources'] = _sanitize_extension_value({
