@@ -31,6 +31,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 SPEC = Path(__file__).with_name('tla') / 'TaskGraphExec.tla'
@@ -39,6 +40,9 @@ DEFAULT_JAR = REPO / 'third_party' / 'tlaplus' / 'tla2tools.jar'
 MAX_PARALLEL = int(os.environ.get('FACTORY_PLANNER_MAX_PARALLEL', '4'))
 ATTEMPTS = int(os.environ.get('FACTORY_PLANNER_ATTEMPTS', '2'))
 TIMEOUT_S = int(os.environ.get('FACTORY_TLC_TIMEOUT_S', '300'))
+
+_TLC_SUCCESS = 'Model checking completed. No error has been found.'
+_PROBE_TIMEOUT_S = 5
 
 INVARIANTS = ('TypeOK', 'DependencyOrder', 'ExclusiveResources', 'ParallelBound', 'AttemptBound',
               'NoStuck', 'DeliveredMeansAllDone')
@@ -60,15 +64,77 @@ class TlaUnavailable(RuntimeError):
     """TLC cannot run here: no Java or no tla2tools.jar."""
 
 
+def _java(env):
+    return env.get('FACTORY_JAVA') or shutil.which('java', path=env.get('PATH', os.defpath))
+
+
+def _jar(env):
+    return Path(env.get('FACTORY_TLA2TOOLS') or DEFAULT_JAR).expanduser()
+
+
 def tools():
     """(java, jar) or raise TlaUnavailable."""
-    jar = Path(os.environ.get('FACTORY_TLA2TOOLS') or DEFAULT_JAR).expanduser()
-    java = os.environ.get('FACTORY_JAVA') or shutil.which('java')
+    jar = _jar(os.environ)
+    java = _java(os.environ)
     if not java:
         raise TlaUnavailable('Java 11+ is required to run TLC (set FACTORY_JAVA or put java on PATH)')
     if not jar.is_file():
         raise TlaUnavailable(f'tla2tools.jar not found at {jar} (set FACTORY_TLA2TOOLS)')
     return java, jar
+
+
+class PlannerRuntimeError(ValueError):
+    """A launch rejection with a fixed public remedy. Never forward JVM diagnostics."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _tlc_command(java, jar, directory, cfg_name, module, *, workers):
+    return [java, '-Xmx4g', '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', workers, '-cleanup',
+            '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module]
+
+
+def _check_java(java, **options):
+    error = PlannerRuntimeError(
+        'planner_java_unavailable', 'Set FACTORY_JAVA to a working Java 11+ executable or put Java 11+ on PATH.')
+    if not java:
+        raise error
+    try:
+        version = subprocess.run([java, '-XshowSettings:properties', '-version'], **options)
+    except (OSError, subprocess.SubprocessError):
+        raise error from None
+    major = re.search(rb'(?m)^\s*java\.specification\.version\s*=\s*([0-9]{1,3})\s*$', version.stderr + version.stdout)
+    if not major or int(major[1]) < 11:
+        raise error
+
+
+def preflight(env):
+    """Qualify the managed worker in a fresh proof directory. Planner still proves each real graph."""
+    error = PlannerRuntimeError(
+        'planner_tlc_unavailable', 'Set FACTORY_TLA2TOOLS to the full path of a working tla2tools.jar '
+        'and check that the worker can write temporary files.')
+    try:
+        with tempfile.TemporaryDirectory(prefix='factory-tlc-') as scratch:
+            directory = Path(scratch)
+            options = dict(cwd=directory, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=_PROBE_TIMEOUT_S, check=True)
+            java = _java(env)
+            _check_java(java, **options)
+            jar = _jar(env)
+            # Planner changes to the proof directory before starting TLC.
+            if not jar.is_absolute() or not jar.is_file():
+                raise error
+            (directory / 'Probe.tla').write_text(
+                "---- MODULE Probe ----\nVARIABLE x\nInit == x = TRUE\nNext == x' = x\n====\n", encoding='utf-8')
+            (directory / 'Probe.cfg').write_text('INIT Init\nNEXT Next\n', encoding='utf-8')
+            command = _tlc_command(java, jar, directory, 'Probe', 'Probe.tla', workers='1')
+            result = subprocess.run(command, **options)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise error from None
+    if _TLC_SUCCESS.encode() not in result.stdout.splitlines():
+        raise error
 
 
 def _sha(path):
@@ -278,8 +344,7 @@ def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
     effective_timeout = TIMEOUT_S if timeout is None else timeout
     try:
         result = subprocess.run(
-            [java, '-Xmx4g', '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', 'auto', '-cleanup',
-             '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module],
+            _tlc_command(java, jar, directory, cfg_name, module, workers='auto'),
             cwd=directory, capture_output=True, text=True, timeout=effective_timeout, check=False)
         output, timed_out = result.stdout + result.stderr, False
     except subprocess.TimeoutExpired as exc:
@@ -299,7 +364,7 @@ def _execute_tlc_runs(directory, model, module_name, cfg_builder, *, java, jar, 
             entry.update(passed=False, error='timeout')
             problems.append(f'TLC could not finish the {name} check within {timeout or TIMEOUT_S}s; '
                             'the graph allows too many interleavings: order more steps or split the work')
-        elif 'Model checking completed. No error has been found.' in output:
+        elif _TLC_SUCCESS in output:
             entry['passed'] = True
         else:
             violation = _violation(output, model)

@@ -231,6 +231,8 @@ def test_cockpit_ux(request, browser, tmp_path):
                     for state, status, detail, guidance in (
                         ("authorization", 401, "Cockpit operator authentication required.", r"operator access.*sign in"),
                         ("read-only", 403, "This Cockpit is running in read-only mode.", r"read-only.*copy run request"),
+                        ("java", 400, {"code": "planner_java_unavailable"}, r"FACTORY_JAVA.*Java 11"),
+                        ("tlc", 400, {"code": "planner_tlc_unavailable"}, r"FACTORY_TLA2TOOLS.*tla2tools.jar"),
                         ("busy", 400, "Continuous run ux-active is already running; stop it before starting another.",
                          r"active.*try again"),
                     ):

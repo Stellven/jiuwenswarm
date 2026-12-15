@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 
 import yaml
 
+from . import tla_check
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
@@ -116,6 +117,15 @@ def wave_id(campaign_id, iteration):
     return value
 
 
+def _worker_environment():
+    env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+    env.pop('COCKPIT_OPERATOR_TOKEN', None)
+    env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
+    env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
+    env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+    return env
+
+
 class WaveExecutor:
     def __init__(self, root=None):
         self.root = Path(root).expanduser().resolve() if root else _configured_path(
@@ -151,6 +161,7 @@ class WaveExecutor:
             raise ValueError('Configured Cockpit wave executor is unavailable')
         if target != BLUEZONE:
             raise ValueError('The integrated Cockpit wave executor supports bluezone-sm89')
+        tla_check.preflight(_worker_environment())
         return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
 
     def run(self, campaign, iteration, spec, command):
@@ -167,10 +178,7 @@ class WaveExecutor:
             outcome = directory / 'wave-result.json'
             parent = self._parent(campaign, spec)
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
-            env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
-            env.pop('COCKPIT_OPERATOR_TOKEN', None)
-            env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-            env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
+            env = _worker_environment()
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:
@@ -382,6 +390,8 @@ async def execute_wave(spec, directory):
         raise ValueError('The integrated GUI lab supports bluezone-sm89')
     if problems := runtime_problems('actor', model=ACTOR_MODEL):
         raise ValueError(', '.join(problems))
+    # A later wave may run long after Cockpit admitted the campaign.
+    tla_check.preflight(os.environ)
     inputs = _inputs(directory.parent)
     gpus = _gpu_ids()
     check_isolation()

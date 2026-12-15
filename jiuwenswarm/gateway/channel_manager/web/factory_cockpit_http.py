@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
-from jiuwenswarm.factory import lab_mailbox
+from jiuwenswarm.factory import lab_mailbox, tla_check
 from jiuwenswarm.factory.cc_catalog import (
     build_cc_factory_catalog,
     ingest_external_repo_recipe,
@@ -189,6 +189,8 @@ class FactoryCockpitService:
         try:
             res = self.continuous_controller.start_campaign(payload)
             return public_cockpit_value(res, extra_secrets=self._secrets())
+        except tla_check.PlannerRuntimeError as exc:
+            raise HTTPException(400, {'code': exc.code, 'message': str(exc)}) from None
         except ValueError as exc:
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 

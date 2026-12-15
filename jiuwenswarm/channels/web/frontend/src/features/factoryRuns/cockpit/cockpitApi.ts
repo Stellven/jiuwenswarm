@@ -813,14 +813,19 @@ export const cockpitApi = {
       },
       body: JSON.stringify(payload),
     });
-    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & { detail?: string; error?: string };
+    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
+      detail?: string | { code?: string };
+      error?: string;
+    };
     if (resp.ok) {
       return { ok: true, status: resp.status, campaign: body };
     }
+    // The launcher maps known rejection codes to guidance without showing server diagnostics.
+    const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
     return {
       ok: false,
       status: resp.status,
-      detail: body.detail || body.error || `HTTP ${resp.status}`,
+      detail: detail || body.error || `HTTP ${resp.status}`,
     };
   },
 

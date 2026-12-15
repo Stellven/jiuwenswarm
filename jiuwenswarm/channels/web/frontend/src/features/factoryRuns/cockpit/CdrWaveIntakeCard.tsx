@@ -273,6 +273,21 @@ export function CdrWaveIntakeCard({
         });
         return;
       }
+      if (res.status === 400 && res.detail === 'planner_java_unavailable') {
+        setSubmitState({
+          tone: 'err',
+          message: 'Run blocked. On the worker, set FACTORY_JAVA to a Java 11+ executable or add Java 11+ to PATH.',
+        });
+        return;
+      }
+      if (res.status === 400 && res.detail === 'planner_tlc_unavailable') {
+        setSubmitState({
+          tone: 'err',
+          message:
+            'TLC failed. Set FACTORY_TLA2TOOLS to the full path of tla2tools.jar and check worker temp permissions.',
+        });
+        return;
+      }
       if (res.status === 400 && /already running/i.test(res.detail ?? '')) {
         setSubmitState({ tone: 'err', message: 'A run is already active. Wait for it to finish, then try again.' });
         return;
