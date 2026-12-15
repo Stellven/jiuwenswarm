@@ -112,9 +112,13 @@ Production sets `$FACTORY_LAB_MANAGER_URL` to the lab manager's `http(s)://` end
 
 | Route | What happens |
 |---|---|
-| `queue` | Development only. The factory's own lab queue, the system behind `factory.lab_client`, works every request it can run, in process, each time the lab manager is asked for `status` or `report`. No separate lab agent runs. Refused when a lab manager endpoint is configured |
+| `queue` | Development only. The factory's own lab queue, the system behind `factory.lab_client`, works every request it can run, in process, each time the lab manager is asked for `status` or `report`. The Manager rejects this route when an endpoint is configured or a new source custody request would be published. |
 | `mailbox` | Requests wait for a lab agent reading the mailbox |
-| `auto` (default) | `mailbox` for an HTTP endpoint (or `$FACTORY_LAB_MANAGER_URL`); `queue` only for a local mailbox directory with no endpoint configured |
+| `auto` (default) | `mailbox` for an HTTP endpoint or dispatch-bound source custody with `wait_for_report=false`. Other local requests use `queue`. |
+
+With no configured endpoint or mailbox, source custody uses the mailbox under the Factory
+store for the batch. The persisted custody binding keeps the request on the mailbox route
+when a later Manager reconciles or reads the publication.
 
 A request the queue cannot run (a format-2 contract, a subject that is not a factory-built image) is left open for a lab agent, and `status` says why. Planning is unchanged: the task graph's measure steps still call `factory.lab_client`, so testing runs on the lab CC system as before.
 

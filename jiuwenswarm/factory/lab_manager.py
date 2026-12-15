@@ -30,9 +30,10 @@ and its lab agents. Production names the lab manager with ``$FACTORY_LAB_MANAGER
 (an ``http(s)://`` endpoint); then the route is always ``mailbox`` and ``queue`` is refused.
 ``queue`` is a development mode: the factory's own lab queue, the system behind
 ``factory.lab_client``, works every request it can run, in process, whenever the lab
-manager is asked for the status or the report. ``auto`` (the default) is ``mailbox`` for an
-HTTP endpoint and ``queue`` (development) only for a local mailbox directory with no lab
-manager endpoint configured. A request the queue cannot run stays open for a lab agent.
+manager is asked for the status or the report. ``auto`` (the default) uses ``mailbox`` for
+an HTTP endpoint or a dispatch-bound source custody send, and ``queue`` for other local
+requests. An explicit ``queue`` route rejects new source custody publications. A request
+the queue cannot run stays open for a lab agent.
 """
 from __future__ import annotations
 
@@ -431,6 +432,7 @@ class LabManager:
         route = route or os.environ.get('FACTORY_LAB_ROUTE', 'auto')
         if route not in {'auto', 'queue', 'mailbox'}:
             raise ValueError('FACTORY_LAB_ROUTE is auto, queue or mailbox')
+        self._configured_route = route
         remote = str(getattr(self.mailbox, 'root', '')).startswith(('http://', 'https://'))
         if route == 'queue' and (remote or manager_url()):
             raise ValueError('The in-process lab queue is a development mode; a lab manager endpoint is configured')
@@ -452,7 +454,24 @@ class LabManager:
             return None
         from .lab_agent import LabAgent, QueueAdapter, accepted_by
         thread = self.mailbox.thread(request_id)
-        if not request_published(thread) or thread['state'] in TERMINAL:
+        if not request_published(thread):
+            return None
+        # Status, replay and report can be handled by a fresh Manager with the default
+        # development route. Honor the existing publication binding for this request.
+        task_id = package['origin']['task_id']
+        try:
+            receipt = self.store._get('observations', task_id, request_id + ':request')
+        except NotFound:
+            try:
+                receipt = json.loads(self.store.artifact_bytes(task_id, request_id + ':send-intent'))
+            except NotFound:
+                receipt = {}
+            delivery = receipt.get('delivery', {})
+        else:
+            delivery = receipt['values'].get('delivery', {}) if receipt['kind'] == 'lab_request' else {}
+        if delivery.get('custody'):
+            return 'mailbox'
+        if thread['state'] in TERMINAL:
             return None
         owner = accepted_by(thread)
         if owner not in (None, QUEUE_LAB):
@@ -1211,7 +1230,8 @@ class LabManager:
             self._wait_for_report(task_id, package, status, min(wait_s, max(0, poll_deadline - time.monotonic())))
         return status
 
-    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing, *, actor_node=None):
+    def _publication_binding(self, task_id, request_id, package, wait_for_report, retained, existing, previous_intent=None,
+                             *, actor_node=None):
         node_id = package['origin'].get('node_id')
         task = self.store.get_task(task_id)
         graph_node = None
@@ -1219,26 +1239,30 @@ class LabManager:
             from .taskgraph import plan_get
             graph_node = next((n for n in plan_get(self.store, task_id)['nodes'] if n['node_id'] == node_id), None)
         custody = (graph_node and custody_delivery(task, graph_node)
-                   and not wait_for_report and self.route == 'mailbox' and direct_source_package(package))
+                   and not wait_for_report and direct_source_package(package))
+        recorded_delivery = (existing or previous_intent or {}).get('delivery', {})
         caller = actor_node if actor_node is not None else os.environ.get('FACTORY_NODE_ID')
-        if retained or custody:
+        if retained or custody or recorded_delivery.get('custody'):
             if node_id and node_id != caller:
                 raise ScopeDenied('Only the delivery node that composed the package can publish it')
             try:
                 authorization = json.loads(self.store.artifact_bytes(task_id, 'lab-publication:' + request_id))
             except NotFound:
                 authorization = None
-            if (existing or authorization) and request_published(self.mailbox.thread(request_id)):
+            published_binding = existing or authorization
+            if published_binding is None and custody and previous_intent and not recorded_delivery:
+                # A legacy queue publication could have committed before its unbound receipt.
+                published_binding = previous_intent
+            if published_binding and request_published(self.mailbox.thread(request_id)):
                 # A completed transfer may outlive the original dispatch. Reconcile the posted
                 # bytes with the sealed package and durable authorization without issuing a new POST.
-                if existing is None:
-                    delivery = authorization['delivery']
-                else:
-                    delivery = existing.get('delivery', {})
-                if wait_for_report and not delivery:
+                delivery = published_binding.get('delivery', {})
+                if wait_for_report and (not delivery or delivery.get('custody')):
                     raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
                 return None, delivery  # Recovery can only read the already published request.
 
+        if custody and self._configured_route == 'queue':
+            raise ValueError('Source custody requires the mailbox route. Set FACTORY_LAB_ROUTE to auto or mailbox.')
         contract, current_digest = self._contract(task, package['contract']['id'])
         if package['contract']['sha256'] != current_digest:
             raise ValueError('The lab package was sealed under a stale contract. Compose it again.')
@@ -1286,7 +1310,8 @@ class LabManager:
             raise ScopeDenied('Lab package was sealed by another Factory run')
         engine = ((package.get('release') or {}).get('document') or {}).get('engine') or {}
         retained = engine if engine.get('build_attempt_id') else None
-        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing, actor_node=actor_node)
+        dispatch, delivery = self._publication_binding(task_id, request_id, package, wait_for_report, retained, existing,
+                                                       previous_intent, actor_node=actor_node)
         if existing is not None and existing.get('delivery', {}) != delivery:
             raise ValueError('Request key already belongs to another delivery dispatch or wait policy')
         may_publish = existing is None and dispatch is not None
@@ -1395,11 +1420,10 @@ class LabManager:
             kind='lab_request', values=values,
             source_artifacts=['lab-package:' + package_id],
             limitations='A request records what was asked of a lab, not that it was done.'))
-        if self.route == 'queue':
+        route = 'mailbox' if delivery.get('custody') else self.route
+        if route == 'queue':
             route = self._advance(request_id, package)
             thread = self.mailbox.thread(request_id)
-        else:
-            route = self.route
         status = self._thread_status(thread, route)
         if transfer is not None:
             status['transfer'] = transfer

@@ -301,12 +301,150 @@ def mark_done(store, node_id, evidence):
     return plan_patch(store, 'lt', {'update': [dict(node_id=node_id, state='done', evidence_ids=evidence)]}, rev, 1)
 
 
+@pytest.mark.parametrize('route', [None, 'queue'], ids=['absent-env', 'explicit-queue'])
+def test_actor_source_custody_uses_local_mailbox(store, tmp_path, monkeypatch, route):
+    import asyncio
+    from datetime import timedelta
+    import tomllib
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from jiuwenswarm.factory import scheduler_brief
+    from jiuwenswarm.factory.controller import configure_agent
+    from jiuwenswarm.factory.final_binding import frozen_binding
+    from jiuwenswarm.factory.lab_agent import QueueAdapter
+    from jiuwenswarm.factory.lab_mailbox import Mailbox, request_id_for
+    from jiuwenswarm.factory.lab_manager import custody_receipt, package_run_id
+    from jiuwenswarm.factory.store import NotFound
+
+    route_keys = ('FACTORY_LAB_ROUTE', 'FACTORY_LAB_MAILBOX', 'FACTORY_LAB_MANAGER_URL')
+    for key in route_keys:
+        monkeypatch.delenv(key, raising=False)
+    if route is not None:
+        monkeypatch.setenv('FACTORY_LAB_ROUTE', route)
+    monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: STAR.parents[1] / 'ccs')
+    root = tmp_path / 'checkout'
+    git(tmp_path, 'init', '-q', str(root))
+    (root / 'source.c').write_text('int value(void) { return 1; }\n')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    base = git(root, 'rev-parse', 'HEAD')
+    (root / 'source.c').write_text('int value(void) { return 2; }\n')
+    git(root, 'commit', '-qam', 'candidate')
+    head_tree = git(root, 'rev-parse', 'HEAD^{tree}')
+
+    task_id, node_id, cc = 'source-custody-route', 'publish_source', 'factory.lab_manager'
+    declaration = tiny_nodes()['nodes'][-1]
+    declaration['node_id'] = node_id
+    declaration.pop('predecessors')
+    declaration.pop('inputs')
+    declaration['ccs'][0]['cc'] = cc
+    path = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[declaration]))
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    task = store.create_task(dict(task_id=task_id, objective='Publish exact source custody', contract_id=path,
+                                  allowed_effects=['process.exec'], constraints=dict(lab_delivery='custody',
+                                                                                    contract_sha256=digest)))
+    seed_plan(store, task)
+    finalize_planned_node(store, task_id, node_id)
+    node, = plan_get(store, task_id)['nodes']
+    binding = scheduler.bind_dispatch(store, task_id, node)
+    assert binding == frozen_binding(store, task_id, node_id)
+
+    config_path = configure_agent(task, ['process.exec'], store.home, node_id=node_id, cwd=root)
+    config = tomllib.loads(config_path.read_text())['mcp_servers']['cc']
+    assert {key: config['env'][key] for key in route_keys if key in config['env']} == (
+        {} if route is None else {'FACTORY_LAB_ROUTE': route})
+    params = StdioServerParameters(command=config['command'], args=config['args'],
+                                   env=dict(config['env'], TMPDIR=str(tmp_path), PYTHONDONTWRITEBYTECODE='1'))
+
+    async def actor_send():
+        timeout = timedelta(seconds=config['startup_timeout_sec'])
+        async with stdio_client(params) as (read, write), ClientSession(read, write, read_timeout_seconds=timeout) as session:
+            await session.initialize()
+
+            async def call(capability, **inputs):
+                result = await session.call_tool('cc_call', dict(cc=cc, capability=capability, inputs=inputs))
+                return result.structuredContent or json.loads(result.content[0].text)
+
+            source = await call('source_bundle', checkout=str(root), base=base, recipe='source-only', include_base=True)
+            assert source['state'] == 'succeeded', source
+            subject = source['outputs']['result']['subject']
+            compose = await call('compose', lab_task=lab_task(dict(stock=subject, cache=subject)), node_id=node_id)
+            assert compose['state'] == 'succeeded', compose
+            package_id = compose['outputs']['result']['package_id']
+            inputs = dict(package_id=package_id, idem_key='candidate', wait_for_report=False)
+            sent = await call('send', **inputs)
+            replay = await call('send', **inputs) if route is None else None
+            return subject, inputs, sent, replay
+
+    subject, inputs, sent, replay = asyncio.run(actor_send())
+    box = Mailbox(store.home / 'lab-mailbox')
+    package = json.loads(store.artifact_bytes(task_id, 'lab-package:' + inputs['package_id']))
+    request_id = request_id_for(task_id, inputs['package_id'], inputs['idem_key'], run_id=package_run_id(package))
+    receipt_id = request_id + ':request'
+    if route == 'queue':
+        assert sent['state'] == 'failed', sent
+        assert 'Source custody requires the mailbox route' in json.dumps(sent)
+        assert not (box.root / 'requests' / request_id).exists()
+        assert box.delivery_receipt(request_id) is None
+        assert not store.query(task_id, kinds=['lab_request'])['items']
+        with pytest.raises(NotFound):
+            store.read_artifact(task_id, request_id + ':send-intent')
+        return
+
+    assert sent['state'] == replay['state'] == 'succeeded', (sent, replay)
+    status = sent['outputs']['result']
+    assert status == replay['outputs']['result']
+    assert status['route'] == 'mailbox' and status['state'] == 'requested' and status['published']
+    assert 'report_wait' not in status
+    assert box.package(request_id) == package
+    journal = box.delivery_receipt(request_id)
+    assert journal['state'] == 'requested' and journal['package_id'] == inputs['package_id']
+    assert journal['origin']['node_id'] == node_id
+    assert box.delivery_queue() == [journal]
+    published, = box.thread(request_id)['messages']
+    assert published['type'] == 'request' and published['sender'] == 'factory'
+    artifact = store.read_artifact(task_id, subject['identity']['artifact_id'])
+    bundle = store.home / artifact['location']
+    assert len(published['files']) == 2
+    for attachment in published['files']:
+        assert attachment['sha256'] == artifact['sha256']
+        assert lab_build.sha256_file(box.file_path(request_id, attachment)) == artifact['sha256']
+    source = lab_build.read_bundle(bundle)['source']
+    assert source['base_bundle'] and source['base_commit'] == base and source['head_tree'] == head_tree
+    receipt = store.read(task_id, receipt_id)
+    assert receipt['values']['delivery'] == dict(node_id=node_id, dispatch=binding['digest'],
+                                                 final_digest=binding['final_digest'], custody=True)
+    assert custody_receipt(store, task, node) == receipt_id
+    def refuse_queue(*_):
+        pytest.fail('Source custody reached the in-process Lab queue')
+
+    monkeypatch.setattr(QueueAdapter, 'unsupported', refuse_queue)
+    manager = LabManager(store)
+    assert manager.status(task_id, request_id) == status
+    assert manager.report(task_id, request_id, expected_node_id=node_id)['state'] == 'requested'
+    assert LabManager(store, route='queue').send(task_id, **inputs, actor_node=node_id) == status
+    assert box.delivery_queue() == [journal]
+    with pytest.raises(ValueError, match='another delivery dispatch or wait policy'):
+        manager.send(task_id, **dict(inputs, wait_for_report=True), actor_node=node_id)
+    assert not (store.home / 'lab-state' / 'factory-queue').exists()
+
+    decision = store.advance_decision(task_id, 0, {'hypothesis': 'The sealed source is in Lab custody'})
+    plan_patch(store, task_id, {'update': [dict(node_id=node_id, state='done', evidence_ids=[receipt_id])]},
+               plan_get(store, task_id)['rev'], decision['rev'])
+    done, = plan_get(store, task_id)['nodes']
+    assert done['state'] == 'done'
+    assert custody_receipt(store, task, done, done['evidence_ids']) == receipt_id
+
+
 def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(store, tmp_path, monkeypatch):
     import asyncio
 
     from jiuwenswarm.factory import run_record, telemetry
     from jiuwenswarm.factory.controller import Controller
     from jiuwenswarm.factory.lab_collect import collect_pending
+    from jiuwenswarm.factory.lab_mailbox import request_id_for
+    from jiuwenswarm.factory.lab_manager import package_run_id
 
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
     node_id = 'publish_source'
@@ -336,12 +474,12 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
     shipped = manager.source_bundle(task_id, root, base, 'hello', include_base=True)
     package = manager.compose(task_id, lab_task(dict(stock=shipped['subject'], cache=shipped['subject'])),
                               contract_id=path, node_id=node_id)['package_id']
+    sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package))
     assert run_record.run_metrics(store, task_id)['candidates_accepted'] == 0
     calls = []
 
     async def actor(_):
-        from jiuwenswarm.factory.lab_mailbox import request_id_for
-        request_id = request_id_for(task_id, package, 'candidate')
+        request_id = request_id_for(task_id, package, 'candidate', run_id=package_run_id(sealed))
         original = manager._observation
 
         def lose_receipt(*_args):
@@ -351,11 +489,15 @@ def test_source_custody_closes_before_worker_accepts_and_survives_lost_receipt(s
             fault.setattr(manager, '_observation', lose_receipt)
             with pytest.raises(OSError, match='lost local commit'):
                 manager.send(task_id, package, 'candidate')
-        assert manager.mailbox.thread(request_id)['state'] == 'requested'
+        publication = manager.mailbox.delivery_receipt(request_id)
+        assert publication['state'] == 'requested'
         assert run_record.run_metrics(store, task_id)['candidates_accepted'] == 0
         assert telemetry.summary(telemetry.read_events(store.home, task_id))['metrics']['candidates_accepted'] == 0
         assert manager._observation == original
-        calls.append(manager.send(task_id, package, 'candidate')['request_id'])
+        recovered = LabManager(store, route='auto')
+        assert recovered.status(task_id, request_id)['route'] == 'mailbox'
+        calls.append(recovered.send(task_id, package, 'candidate')['request_id'])
+        assert recovered.mailbox.delivery_queue() == [publication]
         yield {'event': 'chat.final'}
 
     result = asyncio.run(Controller(store=store, facade=actor).run(task_id))
