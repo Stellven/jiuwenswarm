@@ -827,6 +827,194 @@ def test_operator_recovery_hands_retained_source_to_the_pinned_runtime(operator_
         assert json.loads(f.ledger.read_text())['completed_iterations'] == 0
 
 
+@pytest.mark.parametrize(('legacy_release', 'failure'), [
+    pytest.param(False, {}, id='generic'),
+    pytest.param(True, {}, id='retained-q4'),
+    pytest.param(False, {'error_kind': 'stable_defect'}, id='permanent'),
+    pytest.param(False, {'retry_packet_missing': True}, id='missing-review-evidence'),
+])
+@pytest.mark.asyncio
+async def test_operator_repair_continues_the_same_task_after_normal_release_repauses(
+        operator_recovery, monkeypatch, legacy_release, failure):
+    import asyncio
+    from dataclasses import replace
+    import time
+    from types import SimpleNamespace
+
+    from httpx import ASGITransport, AsyncClient
+
+    import cockpit_tailnet_server
+    from jiuwenswarm.factory import node_check, scheduler, scheduler_actions
+    from jiuwenswarm.factory import cockpit_recovery
+    from jiuwenswarm.factory.cockpit_recovery import RecoveryRepair, RecoveryTarget
+
+    f = operator_recovery
+    # The ASGI fixture needs no socket-based event-loop wakeup. Keep the native
+    # recovery worker thread and its leases, and run only HTTP offloads inline.
+    async def inline(operation, *args):
+        return operation(*args)
+
+    monkeypatch.setattr(cockpit_tailnet_server, 'asyncio', SimpleNamespace(to_thread=inline))
+    monkeypatch.setattr(Controller, '_run', f.native_run)
+    monkeypatch.setattr(node_check, '_spawn', lambda *a, **k: pytest.fail('unexpected automatic retry'))
+    output = 'cc:factory.lab_manager'
+    with Store(f.home) as store:
+        run_pause.resume(store, f.task_id, 'Replace the fixture setup pause')
+        graph = taskgraph.plan_get(store, f.task_id)
+        node, = graph['nodes']
+        binding = scheduler.bind_dispatch(store, f.task_id, node)
+        packet = dict(format=node_check.FORMAT, task_id=f.task_id, node_id='deliver', output=output,
+                      subjects={}, candidates={}, generation=scheduler.attempt_generation(store, f.task_id, node, graph),
+                      binding=binding['digest'], reviewer='synthetic reviewer', step_claim='checked fixture',
+                      signoffs={}, catalog_roots=None, key='a' * 64)
+
+        def reviewed_failure(host):
+            checks = node_check.NodeChecks(host)
+            seq = checks._request(f.task_id, 'deliver', output, packet)
+            values = dict(
+                packet, request_seq=seq, state='finished', passed=False, outcome='error', error_kind='transient_transport',
+                reason='synthetic reviewer failure', issues=[], findings=[], measurements=[])
+            return checks._record(f.task_id, 'deliver', dict(values, **failure), [])
+
+        failures = [reviewed_failure(store) for _ in range(scheduler_actions.ERROR_RETRIES + 1)]
+        scheduler_actions.retry_check_errors(store, f.task_id)
+        first_pause = run_pause.current(store, f.task_id)
+        put(f.state_path, dict(json.loads(f.state_path.read_text()), outcome='paused', finished=first_pause['at'],
+                              stop_reason=run_pause.describe(first_pause) + ' (PAUSE.md; fixture)'))
+
+    continued = []
+    handed_off = []
+
+    def controller(home, *, grants):
+        assert home == f.home
+
+        async def actor(_query):
+            assert run_pause.current(ctrl.store, f.task_id) is None
+            continued.append(f.task_id)
+            LabManager(ctrl.store, route='mailbox').send(f.task_id, f.package, 'candidate', actor_node='deliver')
+            yield {'event': 'chat.final'}
+
+        ctrl = Controller(home, grants=grants, facade=actor)
+        return ctrl
+
+    async def q4_boundary(request, directory, *, retained_batches, physical_gpus, gpu_lease):
+        batch, = retained_batches
+        assert batch.task_id == f.task_id and batch.sources[0]['package_id'] == f.package
+        assert request == json.loads(f.request_path.read_text()) and directory == f.home.parent
+        assert set(physical_gpus) == set(GPUS)
+        with measurement_lease(physical_gpus, gpu_lease):
+            for path in (f.root / '.gui-wave.lock', f.home / 'controller.lock'):
+                with pytest.raises(RuntimeError, match='fixture owner'), file_lease(path, 'fixture owner'):
+                    pytest.fail('lost ownership before handing off to the original wave')
+        handed_off.append(batch.task_id)
+        raise RuntimeError('Synthetic boundary before wave execution')
+
+    monkeypatch.setattr(recovery, 'Controller', controller)
+    options = dict(auth=f.auth, headers={'origin': f.origin})
+
+    def client_for(app):
+        return AsyncClient(transport=ASGITransport(app), base_url=f.origin)
+
+    async def wait_for(client, status):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            found = (await client.get(f.route, auth=f.auth)).json()
+            if found['status'] == status:
+                return found
+            await asyncio.sleep(.02)
+        pytest.fail(f'expected {status}, got {found}')
+
+    with monkeypatch.context() as patch:
+        if legacy_release:
+            native_resume = run_pause.resume
+
+            def q4_resume(store, task_id, reason, **kwargs):
+                return native_resume(store, task_id, reason.replace(
+                    'Cockpit recovery ', 'Authorized Cockpit checkpoint recovery ', 1), **kwargs)
+
+            patch.setattr(run_pause, 'resume', q4_resume)
+        async with client_for(f.app()) as client:
+            preview = (await client.post(f.route, json={'action': 'preview'}, **options)).json()
+            old_confirmation = {'action': 'resume', 'confirmation': preview['confirmation']}
+            response = await client.post(f.route, json=old_confirmation, **options)
+            assert response.json()['status'] == 'pause_released', response.json()
+            original = await wait_for(client, 'continuation_blocked')
+            assert original['continuation'] == 'factory_batch_unsettled'
+    assert not continued
+    with Store(f.home) as store:
+        fresh = run_pause.current(store, f.task_id)
+        assert fresh['obs_id'] != first_pause['obs_id'] and fresh['reason'] == first_pause['reason']
+        assert run_pause.records(store, f.task_id)[-2]['obs_id'] == original['release_id']
+
+    first_path = f.root / '.campaigns' / f'{CAMPAIGN}.cockpit-recovery.json'
+    first_bytes = first_path.read_bytes()
+    bound = RecoveryRepair(original['receipt_id'], fresh['obs_id'], failures[-1]['obs_id'])
+    followup = f.app(repair=bound, target=RecoveryTarget(f.inspect_target, q4_boundary))
+    if failure:
+        async with client_for(followup) as client:
+            response = await client.post(f.route, json={'action': 'preview'}, **options)
+            assert response.json()['code'] == 'repair_ineligible'
+        with Store(f.home) as store:
+            assert run_pause.current(store, f.task_id) == fresh
+        assert first_path.read_bytes() == first_bytes and not continued
+        return
+    for changed, code in (
+        (replace(bound, prior_receipt_id='recovery-' + 'b' * 64), 'repair_anchor_changed'),
+        (replace(bound, current_pause_id=first_pause['obs_id']), 'repair_anchor_changed'),
+        (replace(bound, exhausted_check_id=failures[0]['obs_id']), 'repair_ineligible'),
+        (replace(bound, exhausted_check_id='node-check:foreign:node:1:01234567'), 'repair_ineligible'),
+    ):
+        async with client_for(f.app(repair=changed)) as client:
+            assert (await client.post(f.route, json={'action': 'preview'}, **options)).json()['code'] == code
+    changed_target = RecoveryTarget(lambda _: 'different-q4-target', q4_boundary)
+    async with client_for(f.app(repair=bound, target=changed_target)) as client:
+        response = await client.post(f.route, json={'action': 'preview'}, **options)
+        assert response.json()['code'] == 'runtime_changed'
+    async with client_for(followup) as client:
+        body = {'action': 'preview'}
+        assert (await client.post(f.route, json=body, headers=options['headers'])).status_code == 401
+        assert (await client.post(f.route, json=dict(body, repair_check_id=bound.exhausted_check_id),
+                                  **options)).status_code == 400
+        assert (await client.post(f.route, json=old_confirmation, **options)).json()['code'] == 'stale_checkpoint'
+        preview = (await client.post(f.route, json=body, **options)).json()
+        assert preview['pause_id'] == fresh['obs_id'] and preview['task_id'] == f.task_id
+        assert preview['previous_recovery_receipt'] == original['receipt_id']
+        apply = {'action': 'resume', 'confirmation': preview['confirmation']}
+        with monkeypatch.context() as patch:
+            patch.setenv('FACTORY_REVIEW_MODEL', 'different-reviewer')
+            assert (await client.post(f.route, json=apply, **options)).json()['code'] == 'worker_changed'
+        with monkeypatch.context() as patch:
+            patch.setattr(cockpit_recovery, 'time', SimpleNamespace(time=lambda: preview['expires_at']))
+            assert (await client.post(f.route, json=apply, **options)).json()['code'] == 'expired'
+        for path in (f.root / '.gui-wave.lock', f.home / 'controller.lock', f.lock_dir / f'{GPUS[0]}.lock'):
+            with file_lease(path, 'fixture owner'):
+                assert (await client.post(f.route, json=apply, **options)).json()['code'] == 'checkpoint_blocked'
+        assert first_path.read_bytes() == first_bytes and not continued
+        receipt = (await client.post(f.route, json=apply, **options)).json()
+        assert receipt['status'] == 'pause_released', receipt
+        assert receipt['receipt_id'] != original['receipt_id']
+        assert receipt['previous_recovery_receipt'] == original['receipt_id']
+        assert receipt['repair_check_id'] == failures[-1]['obs_id']
+        terminal = await wait_for(client, 'continuation_failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cockpit_recovery, 'time', SimpleNamespace(time=lambda: preview['expires_at'] + 1))
+        async with client_for(f.app(repair=bound)) as client:
+            assert (await client.post(f.route, json=apply, **options)).json() == terminal
+            assert (await client.post(f.route, json=old_confirmation, **options)).json()['code'] == 'stale_checkpoint'
+    async with client_for(f.app()) as client:
+        assert (await client.get(f.route, auth=f.auth)).json() == original
+    with Store(f.home) as store:
+        releases = [record for record in run_pause.records(store, f.task_id) if record.get('transport_repair')]
+        release, = releases
+        assert release['obs_id'] == terminal['release_id']
+        assert release['pause'] == fresh['obs_id'] and release['transport_repair']['check_id'] == failures[-1]['obs_id']
+    assert continued == handed_off == [f.task_id]
+    assert first_path.read_bytes() == first_bytes
+    assert json.loads(f.ledger.read_text())['completed_iterations'] == 0
+    assert sorted(p.name for p in f.root.glob('gui-wave-*')) == [f.home.parent.name]
+
+
 @pytest.mark.skipif(os.getenv('COCKPIT_TEST_BUILT_SPA') != '1', reason='Requires built SPA and Chromium')
 def test_operator_recovery_from_built_cockpit(operator_recovery):
     from base64 import b64encode

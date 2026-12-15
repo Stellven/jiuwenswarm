@@ -429,6 +429,74 @@ def _lost_review(host, task_id, request, previous):
                                           'Review worker did not report and its reserved packet is unavailable')), [])
 
 
+def _transport_exhaustion(request, result):
+    return dict(check_id=result['obs_id'], request_id=request['obs_id'], key=request['key'],
+                generation=request['generation'], request_seq=request['seq'])
+
+
+def _transport_repair_consumed(host, task_id, request, result):
+    if not result or result.get('error_kind') != 'transient_transport':
+        return False
+    from . import run_pause
+    rows = host._db.execute(
+        """SELECT "values" FROM observations WHERE task_id=? AND kind=?
+           AND json_extract(host_run, '$.module')=? AND json_extract(host_run, '$.by')='operator'
+           AND json_extract("values", '$.transport_repair.check_id')=?""",
+        (task_id, run_pause.KIND, run_pause.__name__, result['obs_id']),
+    )
+    expected = _transport_exhaustion(request, result)
+    return any((row := json.loads(raw)).get('action') == 'resume' and row.get('pause')
+               and row.get('transport_repair') == expected for (raw,) in rows)
+
+
+def _check_pause_reason(node_id, request, result):
+    reason = ('could not recover' if result.get('retry_packet_missing') else f'still errored after {ERROR_RETRIES} retries')
+    return f'Check {node_id}.{request["output"]} {reason}: ' + result['reason']
+
+
+def authorize_transport_repair(host, task_id, pause, repair):
+    """Identify the same current exhaustion on both sides of the first Cockpit release."""
+    from . import node_check, run_pause
+    from .scheduler import _graph
+
+    history = run_pause.records(host, task_id)[-3:]
+    if len(history) == 3:
+        previous, release, current = history
+        lineage = (
+            current == pause and current['action'] == previous['action'] == 'pause'
+            and previous['obs_id'] == repair.previous_pause and release['obs_id'] == repair.previous_release
+            and release['action'] == 'resume' and release['pause'] == previous['obs_id']
+            # The retained Q4 launcher and the generic Cockpit used distinct release text.
+            and release['reason'] in (f'Cockpit recovery {repair.previous_receipt}',
+                                      f'Authorized Cockpit checkpoint recovery {repair.previous_receipt}')
+            and previous['at'] <= release['at'] <= current['at']
+            and previous['reason'] == current['reason']
+            and all(host._get('observations', task_id, row['obs_id'])['host_run']
+                    == {'by': by, 'module': run_pause.__name__}
+                    for row, by in zip(history, ('scheduler', 'operator', 'scheduler'), strict=True))
+        )
+        if lineage:
+            graph = _graph(host, task_id)
+            for node in graph['nodes']:
+                key = node['node_id']
+                if not node.get('final_contract') or node.get('hold') or node['state'] in {'done', 'cancelled', 'superseded'}:
+                    continue
+                for request, result, attempts in _error_retries(host, task_id, node, graph, recover=False):
+                    if (result and result['obs_id'] == repair.check_id and attempts >= ERROR_RETRIES
+                            and result.get('outcome') == 'error' and result.get('error_kind') == 'transient_transport'
+                            and not result.get('retry_packet_missing') and not node_check.review_inconclusive(result)
+                            and current['reason'] == _check_pause_reason(key, request, result)
+                            and not _active(host, task_id, key)):
+                        observed = host._get('observations', task_id, repair.check_id)
+                        if (observed['kind'] == node_check.KIND
+                                and observed['created'] <= previous['at']
+                                and all(field in result for field in DECISION_PACKET_FIELDS)
+                                and node_check._packet_digest(_decision_retry_packet(result)) == request['packet_sha256']
+                                and node_check.requests_for(host, task_id, node, request['output'])[-1] == request):
+                            return _transport_exhaustion(request, result)
+    raise ValueError('The repair must name the exact exhausted transient reviewer check across the original release')
+
+
 def _error_retries(host, task_id, node, graph, *, recover=True):
     """Match finished results to their generation and request before counting consecutive errors."""
     from .node_check import current_checks, node_request_superseded, requests_for
@@ -468,6 +536,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             continue
         latest = requests[-1]
         result = finished.get(latest['seq'])
+        if _transport_repair_consumed(host, task_id, latest, result):
+            continue  # Let the same task submit a fresh check without retrying the old reservation.
         if (result and result.get('outcome') == 'superseded') or node_request_superseded(host, task_id, node, latest):
             continue
         prior_errors = []
@@ -475,6 +545,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             previous = finished.get(req['seq'])
             if req['key'] != latest['key'] or not previous or previous.get('outcome') != 'error':
                 break
+            if _transport_repair_consumed(host, task_id, req, previous):
+                break  # A fresh request has its own ordinary bounded retry budget.
             prior_errors.append(previous)
         if recover and not result:
             result = _lost_review(host, task_id, latest, prior_errors[0] if prior_errors else None)
@@ -540,10 +612,10 @@ def _pause_check_error(host, task_id, node_id, request, result):
         return (history and history[-1]['obs_id'] == request['obs_id']
                 and finished and finished['obs_id'] == result['obs_id']
                 and not _active(host, task_id, node_id)
+                and not _transport_repair_consumed(host, task_id, request, result)
                 and not node_request_superseded(host, task_id, node, request))
 
-    reason = ('could not recover' if result.get('retry_packet_missing') else f'still errored after {ERROR_RETRIES} retries')
-    return pause(host, task_id, f'Check {node_id}.{request["output"]} {reason}: ' + result['reason'],
+    return pause(host, task_id, _check_pause_reason(node_id, request, result),
                  by='scheduler', condition=still_current)
 
 

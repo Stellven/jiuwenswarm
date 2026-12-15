@@ -105,6 +105,18 @@ export function CampaignRecoveryControl() {
           <dd className="ck-mono" style={{ overflowWrap: 'anywhere' }}>
             {checkpoint.checkpoint}
           </dd>
+          {checkpoint.previous_recovery_receipt && (
+            <>
+              <dt>First host receipt</dt>
+              <dd className="ck-mono" style={{ overflowWrap: 'anywhere' }}>
+                {checkpoint.previous_recovery_receipt}
+              </dd>
+              <dt>Exhausted reviewer check</dt>
+              <dd className="ck-mono" style={{ overflowWrap: 'anywhere' }}>
+                {checkpoint.repair_check_id}
+              </dd>
+            </>
+          )}
           {checkpoint.receipt_id && (
             <>
               <dt>Host receipt</dt>

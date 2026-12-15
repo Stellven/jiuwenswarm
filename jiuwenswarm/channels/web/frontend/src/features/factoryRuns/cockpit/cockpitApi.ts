@@ -500,6 +500,8 @@ export interface CampaignRecovery {
   expires_at?: number;
   receipt_id?: string;
   release_id?: string;
+  previous_recovery_receipt?: string;
+  repair_check_id?: string;
   continuation?: string;
   code?: string;
   iterations?: number;

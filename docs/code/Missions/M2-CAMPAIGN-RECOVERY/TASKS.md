@@ -17,3 +17,4 @@
 | Legacy identity, custody, reviewer readiness and exclusive ownership | CR-298/AC-001 |
 | Continue the retained wave and original schedule; reconcile a certified completion | CR-298/AC-002 |
 | Read-only diagnosis and rollback proof | CR-298/AC-003 |
+| #319 follow-up on `47a7d6d94` over the #302/#308 integration | CR-298/AC-001, AC-002 |

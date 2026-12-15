@@ -220,3 +220,62 @@ def test_same_evidence_retries_remain_bounded(store, tmp_path, monkeypatch, infr
         actions.retry_check_errors(store, TASK)
         assert len(reservations) == len(history(store)) == 2  # SC-04: missing reviewer is stable_defect, halts without extra retry
         assert 'still errored after 2 retries' in run_pause.current(store, TASK)['reason']
+
+
+def test_transport_repair_preserves_check_evidence_and_restarts_the_fresh_retry_budget(store, tmp_path, monkeypatch):
+    _, candidates = prepare(store, tmp_path)
+    reviewer = TransientNodeError()
+    checks = node_check.NodeChecks(store, reviewer=reviewer)
+    passing = signoff(checks, candidates)
+    failures = [request(checks, candidates)]
+    workers = []
+    monkeypatch.setattr(node_check, '_spawn', lambda argv, **kwargs: workers.append(Path(argv[-1])))
+    monkeypatch.setattr(node_check, 'default_reviewer', lambda: reviewer)
+    for _ in range(actions.ERROR_RETRIES):
+        actions.retry_check_errors(store, TASK)
+        with Store(store.home) as worker:
+            failures.append(node_check.NodeChecks(worker)._decide(json.loads((workers[-1] / 'request.json').read_text())))
+    assert all(row['error_kind'] == 'transient_transport' for row in failures)
+    actions.retry_check_errors(store, TASK)
+    first = run_pause.current(store, TASK)
+    receipt_id = 'recovery-' + 'a' * 64
+    previous_release = run_pause.resume(store, TASK, f'Cockpit recovery {receipt_id}', expected=first)
+
+    actions.retry_check_errors(store, TASK)
+    fresh_pause = run_pause.current(store, TASK)
+    assert fresh_pause['obs_id'] != first['obs_id'] and fresh_pause['reason'] == first['reason']
+    assert len(history(store)) == 3
+
+    def repair_for(check):
+        return run_pause.TransportRepair(receipt_id, first['obs_id'], previous_release['obs_id'], check['obs_id'])
+
+    with pytest.raises(ValueError, match='exact exhausted transient'):
+        run_pause.resume(store, TASK, expected=fresh_pause, verify=lambda: None, repair=repair_for(failures[0]))
+    with pytest.raises(ValueError, match='exact authorized operator'):
+        run_pause.resume(store, TASK, expected=fresh_pause, repair=repair_for(failures[-1]))
+    assert run_pause.current(store, TASK) == fresh_pause
+
+    repair = repair_for(failures[-1])
+    release = run_pause.resume(store, TASK, expected=fresh_pause, verify=lambda: None, repair=repair)
+    assert release['transport_repair']['check_id'] == failures[-1]['obs_id']
+    assert release['pause'] == fresh_pause['obs_id']
+    with pytest.raises(ValueError, match='pause changed'):
+        run_pause.resume(store, TASK, expected=fresh_pause, verify=lambda: None, repair=repair)
+
+    with Store(store.home) as restarted:
+        assert actions.retry_check_errors(restarted, TASK) == (set(), set())
+        assert not run_pause.current(restarted, TASK) and len(workers) == actions.ERROR_RETRIES
+        assert node_check.NodeChecks(restarted).status(TASK, NODE)['done_blocked_by']
+        with pytest.raises(ValueError, match='cannot be done.*temporary transport reset'):
+            close(restarted, passing, failures[-1])
+
+        fresh = request(node_check.NodeChecks(restarted, reviewer=reviewer), candidates)
+        assert fresh['key'] == failures[-1]['key'] and fresh['obs_id'] != failures[-1]['obs_id']
+        actions.retry_check_errors(restarted, TASK)
+        assert not run_pause.current(restarted, TASK) and len(workers) == actions.ERROR_RETRIES + 1
+        assert [row['seq'] for row in history(restarted)] == [1, 2, 3, 4, 5]
+        reviewed = node_check.NodeChecks(restarted, reviewer=RoleReviewer())._decide(
+            json.loads((workers[-1] / 'request.json').read_text()))
+        assert reviewed['passed'] and reviewed['request_seq'] == 5
+        close(restarted, passing, reviewed)
+        assert node(restarted)['state'] == 'done'

@@ -10,7 +10,9 @@
 | Affected paths | Managed Bluezone worker, Factory Controller, paired Lab lease, campaign ledger and CPU fixtures |
 | Feature records | [Specification](spec.md), [Plan and operator runbook](plan.md), [Work and evidence](tasks.md) |
 
-## CR-IF-001@r1
+The #319 follow-up covers a first Cockpit release that returned to the same exhausted transient reviewer check. Its operator launcher may authorize one follow-up for the original campaign, wave and Factory task.
+
+## CR-IF-001@r2
 
 | Field | Agreement |
 | --- | --- |
@@ -21,3 +23,4 @@
 | Authority and side effects | The shared wave runner lock protects campaign writes. Existing Factory locks fence admitted stores. The paired GPU lease spans model-to-Lab continuation. Ledger-only completion reads physical evidence. |
 | Compatibility | Accept the legacy Planner graph ID and separately verify the Factory task mapping. Preserve exact seed provenance. Unknown admitted mappings or incomplete Lab checkpoints require reconciliation. |
 | Connected verification | CPU fixtures invoke the managed worker command, real Scheduler admission, Factory Controller and campaign ledger. Model and GPU work use offline substitutes. Combined #295, #296, #297 and #303 and the legacy production Lab protocol require approved qualification. |
+| #319 browser follow-up | The operator launcher may supply `RecoveryScope.repair` with the first receipt ID, new pause ID and exhausted check ID. The HMAC preview binds this scope, the retained checkpoint and the first failed receipt. The host writes a separate follow-up receipt linked to the first receipt, check and native release. Scheduler authorization is rechecked in the release transaction. An exact confirmation replay reads the persisted follow-up receipt. |

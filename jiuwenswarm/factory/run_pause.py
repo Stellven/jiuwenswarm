@@ -12,6 +12,7 @@ revise, note, hold, release, reopen, excuse, retire.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import time
 from pathlib import Path
@@ -19,6 +20,14 @@ from pathlib import Path
 KIND = 'operator_pause'
 ACTOR_UNAVAILABLE = 'actor_turn_unavailable'
 FILE = 'PAUSE.md'
+
+
+@dataclass(frozen=True)
+class TransportRepair:
+    previous_receipt: str
+    previous_pause: str
+    previous_release: str
+    check_id: str
 
 
 def records(host, task_id):
@@ -92,7 +101,7 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
     return record
 
 
-def resume(host, task_id, reason='', by='operator', *, expected=None, verify=None):
+def resume(host, task_id, reason='', by='operator', *, expected=None, verify=None, repair: TransportRepair | None = None):
     """Record the end of the pause in force; None when the run is not paused."""
     with host._transaction():
         now = current(host, task_id)
@@ -102,8 +111,14 @@ def resume(host, task_id, reason='', by='operator', *, expected=None, verify=Non
             return None
         if verify is not None:
             verify()
-        record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator',
-                                             by=by, at=time.time(), pause=now['obs_id']))
+        values = dict(action='resume', reason=(reason or '').strip() or 'resumed by operator',
+                      by=by, at=time.time(), pause=now['obs_id'])
+        if repair is not None:
+            from .scheduler_actions import authorize_transport_repair
+            if by != 'operator' or expected is None or verify is None:
+                raise ValueError('Transport repair requires an exact authorized operator pause release')
+            values['transport_repair'] = authorize_transport_repair(host, task_id, now, repair)
+        record = _record(host, task_id, values)
     path = Path(host.home, FILE)
     if path.exists() and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
         path.unlink()

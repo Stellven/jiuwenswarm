@@ -9,6 +9,7 @@ from . import gui_wave_executor as wave
 from . import gui_wave_recovery as recovery, run_pause
 from .contract import atomic_json
 from .gui_wave_isolation import file_lease, gpu_locks
+from .scheduler_actions import authorize_transport_repair
 from .store import Store, encoded
 
 
@@ -259,13 +260,16 @@ def resume_paused_campaign(root, campaign_id, anchor, task_id, *, runtime, autho
         def verify():
             current = paused_stage(root, campaign_id, anchor, task_id)
             recovery.require(current.report == stage.report, 'The native recovery checkpoint changed')
-            authorize(current)
+            return authorize(current)
 
-        verify()
+        repair = verify()
+        if repair is not None:
+            with recovery.readonly_store(batch.home) as store:
+                authorize_transport_repair(store, task_id, batch.pause, repair)
         receipt_id = claimed(stage)
         with Store(batch.home) as store:
             release = run_pause.resume(store, task_id, f'Cockpit recovery {receipt_id}',
-                                       expected=batch.pause, verify=verify)
+                                       expected=batch.pause, verify=verify, repair=repair)
         resumed = _stage(root, campaign_id, anchor, q4=True)
         recovery.require(resumed.report['action'] == 'resume_batch'
                          and resumed.batches[-1].signature.get('pause_release') == release['obs_id'],
