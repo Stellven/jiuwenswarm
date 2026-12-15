@@ -357,6 +357,21 @@ def _source_receipt(native, receipt, pin):
     return out
 
 
+def _inspector_ranges(row, file_bytes):
+    ranges = []
+    if 'covered_lines' in row:
+        ranges.extend(_ranges(_fields(row, 'covered_lines')))
+    if 'start_line' in row or 'end_line' in row:
+        ranges.extend(_ranges(_fields(row, 'start_line', 'end_line')))
+    endpoints = [row[key] for key in ('end_offset', 'next_offset', 'returned_end_exclusive') if key in row]
+    if endpoints or 'offset' in row:
+        if 'offset' not in row or not endpoints:
+            raise ValueError('incomplete byte extent')
+        for end in endpoints:
+            ranges.extend(_ranges(dict(offset=row['offset'], end_offset=end, bytes=row.get('bytes', file_bytes))))
+    return ranges
+
+
 def inspector_claims(subject, scope):
     """Read receipt citations from the submitted engine map's structured source fields."""
     def rows(value):
@@ -372,10 +387,8 @@ def inspector_claims(subject, scope):
             return
         identity = dict(path=row['path'], sha256=digest, **_fields(row, 'bytes'))
         for group in groups:
-            if 'returned_end_exclusive' in group:
-                group = dict(group, end_offset=group['returned_end_exclusive'])
             try:
-                ranges = _ranges(group)
+                ranges = _inspector_ranges(group, row.get('bytes'))
             except ValueError:
                 continue
             refs = _refs(group) + [group.get('call')]

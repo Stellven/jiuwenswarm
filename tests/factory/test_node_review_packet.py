@@ -145,6 +145,16 @@ def test_inspector_projects_only_authenticated_cited_source_pages(store):
     assert all(row['result_sha256'] == sha(encoded(result)) for row in shown['tool_results'])
     assert 'private source!' not in json.dumps(shown)
     assert not evidence.inspector_receipts(claims, trace, archived, 'another-release')['calls']
+    groups = values['source_files'][0]['bounded_reads']
+    groups[0] = dict(end_offset=16, bounded_read_call_ids=['native'])
+    assert not list(evidence.inspector_claims(subject, scope))
+    groups[0] = dict(offset=0, end_offset=16, covered_lines='1', bounded_read_call_ids=['native'])
+    claims = list(evidence.inspector_claims(subject, scope))
+    assert claims[0][-1] == [('lines', 1, 1), ('bytes', 0, 16)]
+    assert not evidence.inspector_receipts(claims, trace, archived, release)['calls']
+    groups[0] = dict(offset=0, end_offset=15, returned_end_exclusive=16, bounded_read_call_ids=['native'])
+    claims = list(evidence.inspector_claims(subject, scope))
+    assert not evidence.inspector_receipts(claims, trace, archived, release)['calls']
     assert not node_check._attempt_traces(store, 't', node, 10, {}, cc_id='factory.engine_inspector')['calls']
 
 
