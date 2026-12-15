@@ -1,6 +1,6 @@
 {
   "schema": "factory.component-seals/1",
-  "updated_at": "2026-12-15T17:35:26+00:00",
+  "updated_at": "2026-12-16T14:47:38+00:00",
   "components": {
     "browser_intake": {
       "stage_order": 1,
@@ -11,15 +11,11 @@
         "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/TailnetCockpit.tsx",
         "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/CdrWaveIntakeCard.tsx"
       ],
-      "status": "sealed",
-      "sealed_digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
-      "sealed_at": "2026-12-15T17:24:42+00:00",
-      "sealed_file_digests": {
-        "deploy/factory/cockpit_tailnet_server.py": "c0cf7c2bd4bc43fe172214b64e2886a68d94a98e1a3416a9d544b504f42f617a",
-        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/TailnetCockpit.tsx": "8afd0b379d5705f626f9c7c03ef6470b61eb0982ef08d99ff703f0171635e479",
-        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/CdrWaveIntakeCard.tsx": "c8054c614f6f76d7bdd11b87e86b0c63f505fcc3ac4dcbeffbaad4b460569dc8"
-      },
-      "consecutive_passes": 3,
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
       "receipts": [
         {
           "receipt_id": "crun-d010ed02d399-browser-submit",
@@ -44,6 +40,14 @@
           "digest": "b46107fc10ab5234ae95fa147b5793e588ecdae2797624821fcfdedd72a6252e",
           "evidence": "Real Playwright submit on :19210 (1x2)",
           "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "local-329-browser-intake-c38b102526b895fc",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "72f62b657ffcbaac9e698763927e93eabc424e253558b90dfa4565a089230e8d",
+          "evidence": "M2 106c60049 with #329. Deterministic replay through the built SPA, including a submitted prompt, the campaign ID and history. Four passed, paid Bluezone gate skipped.",
+          "recorded_at": "2026-12-15T18:12:02+00:00"
         }
       ]
     },
@@ -55,14 +59,11 @@
         "jiuwenswarm/factory/reviewer_preflight.py",
         "jiuwenswarm/factory/fresh_bluezone.py"
       ],
-      "status": "sealed",
-      "sealed_digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
-      "sealed_at": "2026-12-15T17:24:42+00:00",
-      "sealed_file_digests": {
-        "jiuwenswarm/factory/fresh_bluezone.py": "f3a0424d0fb19e23c91a162f9d36156dd4f5fc5dc6c32e2aca26a5941b5bf02f",
-        "jiuwenswarm/factory/reviewer_preflight.py": "bb3b6b731e5984c64e188cabd8412dcd97c6f8d663cee4f5d37b17841e1f563f"
-      },
-      "consecutive_passes": 3,
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
       "receipts": [
         {
           "receipt_id": "pr378-ci-preflight-verify",
@@ -87,6 +88,14 @@
           "digest": "1ab517a1f5b8266229bea7d8dd1dec77b5df0f9d7cfe3531199d0b5f62f2a127",
           "evidence": "Bluezone fail-closed preflight passed with gpt-6.2-sol + clean CUDA",
           "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "local-329-reviewer-preflight-b8e7b878581c047a",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "0d8bb9e15ac4f4882d08f7ad2b734997ecefd303d06c7d1910529bfdb4481ce6",
+          "evidence": "M2 106c60049 with #329. Missing reviewer, launch and worker preflight, Fresh Bluezone inputs and seed profile validation. 25 passed using local fixtures.",
+          "recorded_at": "2026-12-15T18:12:02+00:00"
         }
       ]
     },
@@ -144,15 +153,11 @@
         "jiuwenswarm/factory/plan_select.py",
         "jiuwenswarm/factory/tla_check.py"
       ],
-      "status": "sealed",
-      "sealed_digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
-      "sealed_at": "2026-12-15T17:24:42+00:00",
-      "sealed_file_digests": {
-        "jiuwenswarm/factory/ai_planner.py": "80a5344735b0cef7682f619e190dff6e22e2e43c45e53a49d62bdb4769a913e9",
-        "jiuwenswarm/factory/plan_select.py": "e0b57011509c8a5a017323adc0e77e77e103e759474fbfbb5e26b33ddbe99b93",
-        "jiuwenswarm/factory/tla_check.py": "d23eb74d35036cc11aa178c9e448186cf6e279f25e071e78f7983efc20d66b04"
-      },
-      "consecutive_passes": 3,
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
       "receipts": [
         {
           "receipt_id": "pr376-tlc-preflight",
@@ -177,6 +182,14 @@
           "digest": "c2a5f2a672a4a42e4c249fc612b96191c176c180b1454d36f53e2a78fc2b4ae9",
           "evidence": "Live 1x2 E2E Planner+TLC handoff_state=ready (6 nodes)",
           "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "local-329-planner-tlc-23638876b728c16e",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "21faff6a38fffa69db58a7b49f2db407bbf04d863a0b4bd5b7254ee0af23c7ea",
+          "evidence": "M2 106c60049 with #329. Two Java 17 TLC graph checks including a negative case, two parked-wave sizing cases and one lifecycle selection case. Five passed.",
+          "recorded_at": "2026-12-15T18:12:02+00:00"
         }
       ]
     },
@@ -248,16 +261,11 @@
         "jiuwenswarm/factory/gui_wave_lab.py",
         "jiuwenswarm/factory/kernel_profile.py"
       ],
-      "status": "sealed",
-      "sealed_digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
-      "sealed_at": "2026-12-15T17:24:42+00:00",
-      "sealed_file_digests": {
-        "deploy/lab_agent/lab_loop_manager.py": "12b502f7640e327b727068d1cd704bb9912adea90450a81b5c31f5e73311d094",
-        "deploy/lab_agent/spark_command_adapter.py": "08d340f5a62165aed9b0da218657f11412987473d6292ac78789213ac6294c70",
-        "jiuwenswarm/factory/gui_wave_lab.py": "4cae01cd86590eeff0487ce6ceb7ee27994863e727e5a759f8c1c3fc6c72eceb",
-        "jiuwenswarm/factory/kernel_profile.py": "d7b5e7feeef0b322f79afe06e69d3b34d2a23da5c515a1c64ca0786347adeecb"
-      },
-      "consecutive_passes": 3,
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
       "receipts": [
         {
           "receipt_id": "run5-39-baseline-471toks",
@@ -282,6 +290,14 @@
           "digest": "c1d5b3f9b45e4942c554ae97860180c0d7a3aa2ebb34b319b9bcf19facaab92a",
           "evidence": "Verified dual-GPU lossless Q4_K_M+f16 KV 558.43 tok/s 100% parity",
           "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "local-329-lab-execution-20d59a7dd3513996",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "20a396b58ad26795e945c049bf5ddcbc64cd1c6ec60f7b9ccdd7a97f5959f104",
+          "evidence": "M2 106c60049 with #329. Kernel profiling, Spark command adapter, GPU lock, paired ranking and managed receipt tests. 93 passed using local fixtures. No live GPU run.",
+          "recorded_at": "2026-12-15T18:12:02+00:00"
         }
       ]
     },
@@ -330,6 +346,22 @@
           "digest": "cb9a46f6f2f5d827369133b26740e36d109ea64527211abca757ca9bb57e5764",
           "evidence": "M2 d3f545aa9 with #329. Local Cockpit API and Chromium replay against the built SPA. Four tests passed in test_cockpit_wave_history_ui.py and test_cockpit_evidence_rejection.py using synthetic receipts.",
           "recorded_at": "2026-12-15T17:35:26+00:00"
+        },
+        {
+          "receipt_id": "local-329-cockpit-readback-890e89f4ab6aac55",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "ed99b2724042dbf22bc4c7d871db8511c0b2ebfa6fc349810306a6bce9c8212d",
+          "evidence": "M2 106c60049 with #329. Cockpit history and evidence rejection tests against the built SPA, including the waiting state in Chromium. Four passed using synthetic receipts.",
+          "recorded_at": "2026-12-15T18:12:02+00:00"
+        },
+        {
+          "receipt_id": "local-329-cockpit-readback-af80981183a2daf2",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "544c65ef7bd7aa5b4fc3b98ae13318d98268fc60cd41b1ebc01e68bba7f29848",
+          "evidence": "M2 0ae568df4 with #329. All four tests in test_cockpit_wave_history_ui.py and test_cockpit_evidence_rejection.py passed against the built Cockpit in Chromium using synthetic receipts.",
+          "recorded_at": "2026-12-16T14:47:38+00:00"
         }
       ]
     }
