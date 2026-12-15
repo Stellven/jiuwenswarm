@@ -262,6 +262,23 @@ def preflight(root):
     return staged
 
 
+def _verified_seed_kernel_profile(fresh):
+    raw = os.environ.get('FACTORY_BLUEZONE_SEED_KERNEL_PROFILE', '').strip()
+    if not raw:
+        return None, None
+    path = Path(raw).expanduser().resolve(strict=True)
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if data.get('schema') != 'factory.kernel-profile/1':
+        raise ValueError('FACTORY_BLUEZONE_SEED_KERNEL_PROFILE must use schema factory.kernel-profile/1')
+    expected_sha = fresh.identity['seed']['executable_sha256']
+    actual_sha = (data.get('provenance') or {}).get('executable_sha256')
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f'FACTORY_BLUEZONE_SEED_KERNEL_PROFILE executable_sha256 mismatch: {actual_sha} != {expected_sha}'
+        )
+    return data, lab_build.sha256_file(path)
+
+
 def qualify(directory, fresh, gpus, vram_limit):
     """Collect stock and seed measurements before exposing either as Planner evidence."""
     from .gui_wave_lab import benchmark
@@ -279,9 +296,15 @@ def qualify(directory, fresh, gpus, vram_limit):
     if not seed['parity']:
         raise ValueError('The configured Bluezone seed failed paired stock parity')
     receipts = {file.name: lab_build.sha256_file(file) for file in sorted((qualification / 'lab').glob('*.json'))}
+    kernel_profile, kp_sha = _verified_seed_kernel_profile(fresh)
+    if kp_sha:
+        receipts['seed-kernel-profile.json'] = kp_sha
     os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(source)
-    return {'schema': 'factory.bluezone-measured-profile/1', 'inputs': fresh.identity,
-            'gpu_ids': list(gpus), 'stock': baseline, 'seed': seed, 'receipts': receipts}
+    profile = {'schema': 'factory.bluezone-measured-profile/1', 'inputs': fresh.identity,
+               'gpu_ids': list(gpus), 'stock': baseline, 'seed': seed, 'receipts': receipts}
+    if kernel_profile is not None:
+        profile['kernel_profile'] = kernel_profile
+    return profile
 
 
 def intent_input(batch_id, goal, identity, shape=SHAPE):
