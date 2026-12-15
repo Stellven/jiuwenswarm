@@ -25,6 +25,8 @@ def _recheck_ranges(host, release, dispatch, expected_head, ranges, *, workbench
         consumer = host.consumer_scope(release)
         if not consumer or consumer['binding'] != dispatch:
             raise ValueError('Source claim requires the current bound consumer')
+        if host.resources.get('workspace') != source_claim.workspace_resource(workbench):
+            raise ValueError('Source claim requires the assigned Workbench workspace resource')
         identity, stamps = source_claim.snapshot(workbench, (row['path'] for row in ranges))
 
     def checkout():
@@ -40,10 +42,15 @@ def _recheck_ranges(host, release, dispatch, expected_head, ranges, *, workbench
         receipt, result = _native_result(host, release, 'read',
                                          dict(path=row['path'], offset=row['offset'], limit=limit))
         endpoint = result['bytes'] if result['next_offset'] is None else result['next_offset']
+        text = result['text'].encode('utf-8')
         if (result['path'] != row['path'] or result['sha256'] != row['sha256']
                 or result['bytes'] < row['end_offset'] or endpoint != row['end_offset']
-                or len(result['text'].encode('utf-8')) != limit):
+                or len(text) != limit):
             raise ValueError(f"Bound source bytes differ for {row['path']}")
+        if workbench is not None:
+            data, _ = workbench.bytes(row['path'])
+            if text != data[row['offset']:row['end_offset']]:
+                raise ValueError(f"Bound source bytes differ for {row['path']}")
         verified.append(dict(row, bounded_read_call_ids=[receipt]))
     final, final_identity = checkout()
     if final_identity != native_checkout:
@@ -123,7 +130,7 @@ def register(server, catalog):
             if context := getattr(catalog, 'source_claim_context', None):
                 home, task_id, node_id, workspace = context
                 with Store(home) as store:
-                    workbench = Workbench(store, task_id, checkout=workspace, bound_node=node_id)
+                    workbench = Workbench(store, task_id, bound_node=node_id, actor_workspace=workspace)
                     return _recheck_ranges(catalog.host, release, catalog.dispatch_digest, expected_head, ranges,
                                            workbench=workbench)
             return _recheck_ranges(catalog.host, release, catalog.dispatch_digest, expected_head, ranges)

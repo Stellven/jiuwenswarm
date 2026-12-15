@@ -1,25 +1,33 @@
 """Exercise the native Workbench handoff with an offline reviewer and scratch Git source."""
 import asyncio
 from copy import deepcopy
+from datetime import timedelta
 from hashlib import sha256
 import json
+import shlex
 import sys
+import tomllib
 from uuid import uuid4
 
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.memory import create_connected_server_and_client_session
 import pytest
 
 from jiuwenswarm.ccv2.agent_mcp import build
 from jiuwenswarm.ccv2.ccv2 import Host
-from jiuwenswarm.factory import actor_source_tools, node_check, node_worker, scheduler, source_claim, taskgraph
+from jiuwenswarm.factory import (actor_source_tools, cc_selection, node_check, node_worker, scheduler,
+                                scheduler_actions, source_claim, taskgraph)
+from jiuwenswarm.factory.controller import configure_agent
 from jiuwenswarm.factory.deep_agent_runtime import compact_text_payload
 from jiuwenswarm.factory.node_finalize import draft_final
+from jiuwenswarm.factory.source_workbench import Workbench
 from test_node_check import git
 from test_node_contracts import tiny_nodes, write_contract
 from test_node_kit_fixtures import source_rule_replies
 
 TASK, NODE, OUTPUT = 'scratch-claim', 'inspect_engine', 'engine_map'
 CC = source_claim.CC
-FILE = 'fixture.cpp'
+FILE = ':(glob)fixture.cpp'
 SOURCE = 'é\nsource α\nspare\n'.encode()
 ANCHOR = 'source α'.encode()
 OFFSET = len('é\n'.encode())
@@ -27,11 +35,17 @@ OFFSET = len('é\n'.encode())
 
 @pytest.fixture
 def workbench_claim(store, tmp_path, monkeypatch):
-    root = store.home / 'agent-workspace' / 'source'
+    return setup_workbench(store, tmp_path, monkeypatch)
+
+
+def setup_workbench(store, tmp_path, monkeypatch, *, shared=False):
+    workspace = store.home / 'agent-workspace'
+    subpath = 'repos/source' if shared else 'source'
+    root = workspace / subpath
     root.mkdir(parents=True)
     (root / FILE).write_bytes(SOURCE)
     git(root, 'init', '-q')
-    git(root, 'add', FILE)
+    git(root, '--literal-pathspecs', 'add', '--', FILE)
     git(root, 'commit', '-qm', 'Fixture source')
     head = git(root, 'rev-parse', 'HEAD')
     grants = ['workspace.read', 'workspace.write', 'process.exec']
@@ -43,22 +57,37 @@ def workbench_claim(store, tmp_path, monkeypatch):
     dependent.update(predecessors=[NODE], inputs=[{'name': 'change', 'from': f'{NODE}.{OUTPUT}'}])
     for successor in (dependent, deliver):
         successor['ccs'][0]['cc'] = CC
+    constraints = dict(local_commits=True)
+    if shared:
+        constraints['parallel'] = dict(max_nodes=2, worktrees=False)
     task = store.create_task(dict(task_id=TASK, objective='Inspect scratch source',
-                                  source=dict(subpath=root.name, pre_integration_commit=head),
-                                  constraints=dict(local_commits=True), allowed_effects=grants,
+                                  source=dict(subpath=subpath, pre_integration_commit=head),
+                                  constraints=constraints, allowed_effects=grants,
                                   contract_id=write_contract(tmp_path, document)))
     taskgraph.seed_plan(store, task)
+    archive = store.home / 'ccstore'
+    capsule = node_check.capsule_folder(CC)
+    if shared:
+        host = Host(archive)
+        release = host.prepare(capsule)
+        declaration, folder = host.release(release)
+        pin = dict(cc=CC, version=declaration['version'], release=release, folder=str(folder),
+                   capabilities=['inspect', 'read'])
+        registration = scheduler.host_record(store, TASK, cc_selection.KIND, dict(pin, qualification={}),
+                                             **cc_selection.PROVENANCE, limitations='Scratch registration fixture')
+        scheduler.host_record(store, TASK, scheduler_actions.CC_RESOLVED_KIND,
+                              dict(node_id=NODE, request_id='fixture', selected=dict(pin, registration=registration['obs_id'])),
+                              by='controller', module='scheduler_actions', limitations='Scratch selection fixture')
     final = scheduler.finalize(store, TASK, NODE, draft_final(node), 'Bind the Workbench role')
     assert final['admitted'], final
     active = next(n for n in taskgraph.plan_get(store, TASK)['nodes'] if n['node_id'] == NODE)
     binding = scheduler.bind_dispatch(store, TASK, active)
+    assigned = workspace if shared else root
     for key, value in dict(FACTORY_HOME=store.home, FACTORY_TASK_ID=TASK, FACTORY_NODE_ID=NODE,
-                           FACTORY_WORKSPACE=root, FACTORY_ACTOR_DISPATCH_DIGEST=binding['digest'],
+                           FACTORY_WORKSPACE=assigned, FACTORY_ACTOR_DISPATCH_DIGEST=binding['digest'],
                            FACTORY_PYTHON=sys.executable).items():
         monkeypatch.setenv(key, str(value))
-    archive = store.home / 'ccstore'
-    ccs = node_check.capsule_folder(CC).parent
-    catalog = node_worker.actor_catalog([ccs], archive, grants, root, store.home, TASK, NODE)
+    catalog = node_worker.actor_catalog([capsule.parent], archive, grants, assigned, store.home, TASK, NODE)
     actor = build(catalog)
     actor_source_tools.register(actor, catalog)
 
@@ -86,6 +115,11 @@ def workbench_claim(store, tmp_path, monkeypatch):
     extent = dict(path=FILE, sha256=sha256(SOURCE).hexdigest(), offset=OFFSET, end_offset=OFFSET + len(ANCHOR))
     args = dict(expected_head=head, ranges=[extent])
     return root, archive, binding, catalog, tool, checks, submit, packets, args
+
+
+def publish_claim(store, claim, **fields):
+    return store.append_observation(TASK, dict(kind=OUTPUT, values=dict(
+        node_id=NODE, output=OUTPUT, workbench=claim, **fields)))['obs_id']
 
 
 def test_typed_claim_is_bound_to_linked_candidate_and_exact_native_bytes(store, workbench_claim):
@@ -193,3 +227,156 @@ def test_opaque_workbench_reference_is_refused_even_with_native_calls(store, wor
     assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
     assert 'Run cc_source_recheck_ranges under this dispatch' in verdict['reason']
     assert not packets
+
+
+def seal_native_claim(workbench, host, binding, extent, *, read_host=None):
+    """Recreate a retained claim independently of the current issuance checks."""
+    release = binding['releases'][CC]['release']
+    start = host.call(release, 'inspect', {'limit': 1})
+    page = (read_host or host).call(release, 'read', dict(path=extent['path'], offset=extent['offset'],
+                                                        limit=extent['end_offset'] - extent['offset']))
+    end = host.call(release, 'inspect', {'limit': 1})
+    assert all(call['state'] == 'succeeded' for call in (start, page, end)), (start, page, end)
+    checkout = {key: start['outputs']['result'][key] for key in ('root', 'head', 'tree')}
+    info = workbench.root.stat()
+    stamps = {extent['path']: workbench.source_stamp(extent['path'])}
+    result = dict(dispatch=binding['digest'], checkout=checkout, inspection_call_ids=[start['call'], end['call']],
+                  ranges=[dict(extent, bounded_read_call_ids=[page['call']])])
+    return source_claim.seal(workbench.store.home, host.consumer_scope(release), release,
+                             dict(checkout, device=info.st_dev, inode=info.st_ino), stamps, result)
+
+
+def test_shared_checkout_recertifies_and_submits_through_native_mcp(store, tmp_path, monkeypatch):
+    root, archive, binding, catalog, _, _, submit, packets, args = setup_workbench(store, tmp_path, monkeypatch,
+                                                                                shared=True)
+    task = store.get_task(TASK)
+    workspace = store.home / 'agent-workspace'
+    assert root.parent != workspace
+    reviewer = tmp_path / 'offline_source_reviewer.py'
+    reviewer.write_text('''import json, os, sys
+assert os.environ['FACTORY_REVIEW_ROLE'] == 'checker'
+packet = json.loads(sys.stdin.read().splitlines()[-1])
+proof, = packet['traces']['source_claims']
+assert proof['consumer']['registration']
+keys = ('path', 'sha256', 'offset', 'end_offset', 'span_sha256')
+fact = dict(kind='source_claim', **proof['checkout'], ranges=[
+    {key: row[key] for key in keys} for row in proof['ranges']])
+rules = [dict(rule=number, status='pass', evidence='Reviewed the exact scratch source', citations=[proof['ref']],
+              judgment=dict(scope={name: item['scope'] for name, item in scopes.items()}, facts={proof['ref']: fact}))
+         for number, scopes in packet['traces']['rule_evidence'].items()]
+print(json.dumps(dict(verdict='pass', rules=rules, findings=[])))
+''')
+    config_path = configure_agent(task, task['allowed_effects'], store.home, node_id=NODE, cwd=None)
+    config = tomllib.loads(config_path.read_text())['mcp_servers']['cc']
+    assert config['env']['FACTORY_WORKSPACE'] == str(workspace)
+    monkeypatch.setenv('PYTHONPATH', config['env']['PYTHONPATH'])
+    monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join([sys.executable, str(reviewer)]))
+    server = build(catalog)
+    actor_source_tools.register(server, catalog)
+
+    async def submit_over_mcp():
+        async with create_connected_server_and_client_session(server, timedelta(seconds=25)) as session:
+            async def call(name, arguments):
+                reply = await session.call_tool(name, arguments)
+                assert not reply.isError, reply
+                return reply.structuredContent or json.loads(reply.content[0].text)
+
+            async def native(cc, capability, **inputs):
+                receipt = await call('cc_call', dict(cc=cc, capability=capability, inputs=inputs))
+                assert receipt['state'] == 'succeeded', receipt
+                return receipt['outputs']
+
+            certified = await call('cc_source_recheck_ranges', args)
+            assert certified['checkout']['root'] == str(root)
+            published = await native('factory.evidence', 'publish', type='observation', record=dict(kind=OUTPUT,
+                                     values=dict(node_id=NODE, output=OUTPUT, workbench=certified['workbench'])))
+            refs = {'evidence_ids': [published['record']['obs_id']]}
+            await native('factory.node_check', 'start', node_id=NODE, output='cc:' + CC,
+                         candidates={OUTPUT: {'refs': refs}}, step_claim='Review native shared checkout')
+            async with asyncio.timeout(30):
+                while True:
+                    status = await native('factory.node_check', 'status', node_id=NODE)
+                    if row := status['result']['signoffs'].get(CC):
+                        if row['state'] == 'finished':
+                            assert row['passed'], row.get('reason')
+                            break
+                    await asyncio.sleep(.1)
+            return certified
+
+    certified = asyncio.run(submit_over_mcp())
+    release = binding['releases'][CC]['release']
+    with Host.archived_calls(archive, include_resources=True) as read:
+        call_ids = [*certified['inspection_call_ids'], *certified['ranges'][0]['bounded_read_call_ids']]
+        for call_id in call_ids:
+            receipt = read(call_id)
+            assert receipt['resources'] == dict(workspace=dict(kind='workspace', path=str(workspace)))
+            assert receipt['consumer_scope'] == catalog.host.consumer_scope(release)
+            assert receipt['consumer_scope']['registration'] and receipt['release'] == release
+
+    # Native read still succeeds when started from the checkout, but the mixed
+    # receipt must fail even with the exact release and registered consumer.
+    wrong = type(catalog.host)(archive, resources=dict(workspace=dict(kind='workspace', path=str(root))),
+                               session_grants=task['allowed_effects'])
+    workbench = Workbench(store, TASK, checkout=root, bound_node=NODE)
+    mixed = seal_native_claim(workbench, catalog.host, binding, args['ranges'][0], read_host=wrong)
+    verdict = submit(publish_claim(store, mixed), 'Reject mixed shared checkout resources')
+    assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
+    assert 'outside the exact consumer, release or request' in verdict['reason']
+    assert not packets
+
+
+@pytest.mark.parametrize('source', ['ignored', 'assume-unchanged'])
+def test_certification_requires_pinned_blob_at_issuance_and_review(store, workbench_claim, source):
+    root, _, binding, catalog, tool, _, submit, packets, args = workbench_claim
+    path = 'ignored.cpp' if source == 'ignored' else FILE
+    data = b'working source outside the pinned blob\n'
+    if source == 'ignored':
+        (root / '.git' / 'info' / 'exclude').write_text(path + '\n')
+    else:
+        git(root, '--literal-pathspecs', 'update-index', '--assume-unchanged', '--', path)
+    (root / path).write_bytes(data)
+    assert git(root, 'status', '--porcelain', '--untracked-files=all') == ''
+    extent = dict(path=path, offset=0, end_offset=len(data), sha256=sha256(data).hexdigest())
+    reason = 'tracked regular file' if source == 'ignored' else 'differ from the pinned Git blob'
+    with pytest.raises(ToolError, match=reason):
+        tool('cc_source_recheck_ranges', dict(args, ranges=[extent]))
+    assert not (store.home / 'source-claims').exists()
+
+    workbench = Workbench(store, TASK, checkout=root, bound_node=NODE)
+    retained = seal_native_claim(workbench, catalog.host, binding, extent)
+    verdict = submit(publish_claim(store, retained))
+    assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
+    assert reason in verdict['reason']
+    assert not packets
+
+
+def test_source_witness_is_current_after_review(store, workbench_claim):
+    root, _, _, _, tool, checks, submit, packets, args = workbench_claim
+    ref = tool('cc_source_recheck_ranges', args)['workbench']
+    reviewer = checks._reviewer
+
+    def review_and_change(prompt, *, role, workspace):
+        reply = reviewer(prompt, role=role, workspace=workspace)
+        git(root, '--literal-pathspecs', 'update-index', '--assume-unchanged', '--', FILE)
+        (root / FILE).write_bytes(SOURCE[:-1] + b' ')
+        assert git(root, 'status', '--porcelain', '--untracked-files=all') == ''
+        return reply
+
+    review_and_change.identity = reviewer.identity
+    checks._reviewer = review_and_change
+    verdict = submit(publish_claim(store, ref))
+    assert verdict['outcome'] == 'superseded' and not verdict['passed'], verdict
+    assert 'changed during review' in verdict['reason'] and len(packets) == 1
+
+
+def test_explicit_generation_matches_json_types(store, workbench_claim):
+    _, _, binding, _, tool, _, submit, packets, args = workbench_claim
+    claim = tool('cc_source_recheck_ranges', args)['workbench']
+    generation = dict(final=binding['final_digest'], final_generation=binding['generation'], reopen=binding['reopen'])
+    for invalid in (float(binding['generation']), True, False):
+        verdict = submit(publish_claim(store, claim, generation=dict(generation, final_generation=invalid)))
+        assert verdict['evidence_diagnostic'] == 'source_evidence_unresolved', verdict
+        assert 'different task, dispatch or generation' in verdict['reason']
+        assert not packets
+    verdict = submit(publish_claim(store, claim, generation=generation))
+    assert verdict['passed'] and len(packets) == 1, verdict

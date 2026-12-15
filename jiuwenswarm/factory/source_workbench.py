@@ -47,7 +47,7 @@ def replacement_text(text, replacements):
 
 
 class Workbench:
-    def __init__(self, store, task_id, *, checkout=None, bound_node=None):
+    def __init__(self, store, task_id, *, checkout=None, bound_node=None, actor_workspace=None):
         if hasattr(store, '_check'):
             store._check(task_id, write=True)
         self.store = getattr(store, '_store', store)
@@ -66,13 +66,18 @@ class Workbench:
         max_nodes, _, worktrees = settings(task)
         node_id = bound_node or os.environ.get('FACTORY_NODE_ID')
         if bound_node and max_nodes > 1 and worktrees:
-            self._bind_worktree(checkout, bound_node)
+            self._bind_worktree(actor_workspace if actor_workspace is not None else checkout, bound_node)
         elif node_id and max_nodes > 1 and worktrees:
             self._bind_worktree(os.environ.get('FACTORY_WORKSPACE'), node_id)
         if checkout is not None and Path(checkout).absolute() != self.root:
             if node_id or max_nodes <= 1 or not worktrees:
                 raise ScopeDenied('Candidate checkout differs from the assigned workbench')
             self._bind_worktree(checkout)
+        # The shared parallel driver starts the actor at agent-workspace. The
+        # task source still identifies the checkout, even for nested subpaths.
+        self.actor_workspace = base if max_nodes > 1 and not worktrees else self.root
+        if actor_workspace is not None and Path(actor_workspace).absolute() != self.actor_workspace:
+            raise ScopeDenied('Actor workspace differs from the assigned Workbench workspace')
         if self.git('rev-parse', '--show-toplevel').strip() != str(self.root):
             raise ScopeDenied('Task source must identify the Git checkout root')
         git_dir = self.git('rev-parse', '--absolute-git-dir').strip()

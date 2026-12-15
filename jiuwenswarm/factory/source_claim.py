@@ -73,28 +73,57 @@ def seal(home, consumer, release, identity, stamps, result):
     return dict(claim_type=CLAIM_TYPE, ref=digest)
 
 
-def _native(read, call, consumer, release, checkout, capability, inputs):
+def workspace_resource(workbench):
+    return dict(kind='workspace', path=str(workbench.actor_workspace))
+
+
+def _native(read, call, consumer, release, workspace, capability, inputs):
     receipt = read(call)
     if (receipt['call_id'] != call or receipt['producer'] != CC or receipt['release'] != release
             or receipt['completeness'] != 'complete'
             or receipt.get('consumer_scope') != consumer or receipt['capability'] != capability
-            or receipt['resources'].get('workspace') != dict(kind='workspace', path=checkout['root'])
+            or receipt['resources'].get('workspace') != workspace
             or receipt['inputs'] != inputs):
         raise ValueError('Native Workbench receipt is outside the exact consumer, release or request')
     return receipt
 
 
 def _checkout_identity(workbench):
-    head, tree = workbench.git('rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
+    head, tree = workbench.git('--no-replace-objects', 'rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
     info = workbench.root.stat()
     return dict(root=str(workbench.root), head=head, tree=tree, device=info.st_dev, inode=info.st_ino)
+
+
+def _require_committed_bytes(workbench, head, path):
+    _parts(path)
+    # Read mode and size from the pinned tree before loading the blob. Git's
+    # clean status alone can omit paths marked ignored or assume-unchanged.
+    listing = workbench.git('--no-replace-objects', '--literal-pathspecs', 'ls-tree', '-lz', '--full-tree',
+                            head, '--', path, binary=True, max_bytes=8192)
+    entry, _, name = listing.partition(b'\t')
+    fields = entry.split()
+    if (name != os.fsencode(path) + b'\0' or len(fields) != 4
+            or fields[0] not in (b'100644', b'100755') or fields[1] != b'blob'):
+        raise ValueError(f'Certified source must be a tracked regular file at the pinned HEAD: {path}')
+    size = int(fields[3])
+    if not 0 <= size <= MAX_FILE_BYTES:
+        raise ValueError(f'Committed source file exceeds the Workbench size bound: {path}')
+    blob = workbench.git('--no-replace-objects', 'cat-file', 'blob', fields[2].decode('ascii'),
+                         binary=True, max_bytes=size)
+    data, _ = workbench.bytes(path)
+    if data != blob:
+        raise ValueError(f'Certified source bytes differ from the pinned Git blob: {path}')
 
 
 def snapshot(workbench, paths):
     identity = _checkout_identity(workbench)
     if workbench.git('status', '--porcelain', '--untracked-files=all'):
         raise ValueError('Source certification requires a clean Workbench checkout')
-    return identity, {path: workbench.source_stamp(path) for path in dict.fromkeys(paths)}
+    stamps = {}
+    for path in dict.fromkeys(paths):
+        stamps[path] = workbench.source_stamp(path)
+        _require_committed_bytes(workbench, identity['head'], path)
+    return identity, stamps
 
 
 def _verify(store, read, consumer, release, proof, bounds, identity, stamps):
@@ -117,7 +146,8 @@ def _verify(store, read, consumer, release, proof, bounds, identity, stamps):
         return {key: receipt[key] for key in ('call_id', 'request_sha256', 'receipt_sha256', 'build_record_sha256')
                 if key in receipt}
 
-    start, end = (_native(read, call, consumer, release, checkout, 'inspect', {'limit': 1})
+    workspace = workspace_resource(workbench)
+    start, end = (_native(read, call, consumer, release, workspace, 'inspect', {'limit': 1})
                   for call in (prior, final))
     previous = start['finished']
     if not bounds[0] <= start['started'] <= previous < end['started'] <= end['finished'] <= bounds[1]:
@@ -138,7 +168,7 @@ def _verify(store, read, consumer, release, proof, bounds, identity, stamps):
             data, _ = workbench.bytes(path)
             files[path] = data, sha256(data).hexdigest()
         data, actual_digest = files[path]
-        archived = _native(read, call, consumer, release, checkout, 'read', inputs)
+        archived = _native(read, call, consumer, release, workspace, 'read', inputs)
         result = archived['outputs']['result']
         endpoint = result['next_offset'] if result['next_offset'] is not None else result['bytes']
         if (not previous < archived['started'] <= archived['finished'] < end['started'] or result['path'] != path
@@ -194,7 +224,7 @@ def resolve(store, req, binding, name, subject, read, since):
                           reopen=binding['reopen'])
         for key, expected in dict(task_id=task_id, dispatch=binding['digest'], binding=binding['digest'],
                                   final_contract=binding['final_digest'], generation=generation).items():
-            if values.get(key, expected) != expected:
+            if encode(values.get(key, expected)) != encode(expected):
                 raise ValueError('Workbench claim addresses a different task, dispatch or generation')
 
         if 'native_recheck_receipt' in claim:
