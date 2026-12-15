@@ -25,6 +25,7 @@ from so_binding import (  # noqa: E402
     GENERIC_ALIAS_STOP,
     compute_target_identity,
     extract_aliases,
+    extract_hardware_aliases,
 )
 
 GIB = float(so_check.UNIT_BYTES["GiB"])
@@ -33,6 +34,7 @@ DEC_GB = float(so_check.UNIT_BYTES["GB"])
 DEFAULT_ENGINE_NAME = "llama.cpp"
 DEFAULT_ENGINE_REPO = "https://github.com/ggml-org/llama.cpp"
 DEFAULT_ENGINE_REV = "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+MAX_DELIVERIES = 4096
 
 # Canonical Stage-0 strategy enum domains shared by extraction, advisor, and coordinator.
 VALID_MODES = frozenset({"improve", "characterize", "adapt_quantize", "deliver", "build_smoke", "investigate"})
@@ -40,7 +42,7 @@ VALID_FREEDOMS = frozenset({"no_source_edits", "runtime_strategy_only", "weights
 VALID_SAFETY_BARS = frozenset({"L0_alive", "L1_sane_logits", "L2_greedy_exact", "L3_eval_non_regression"})
 
 # Mirrors jiuwenswarm/factory/targets.PROFILES without touching frozen Planner code.
-PLANNER_SUPPORTED_PROFILES = frozenset({"jetson-orin", "spark-gb10"})
+PLANNER_SUPPORTED_PROFILES = frozenset({"bluezone-sm89", "jetson-orin", "spark-gb10"})
 
 EXTERNAL_MODEL_POLICY_QUESTION = {
     "id": "OQ-external-model-hub-policy",
@@ -70,6 +72,112 @@ _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _STRICT_MEM_RE = re.compile(r"^\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$")
+_DIM_SHAPE_STR_RE = re.compile(
+    r"^\s*(?:([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)|([1-9][0-9]*)\s+([1-9][0-9]*)\s+([1-9][0-9]*))\s*$"
+)
+_DIM_SHAPE_KEY_MAP = {
+    "c": "C", "compute": "C",
+    "d": "D", "data": "D",
+    "r": "R", "runtime": "R",
+}
+
+
+def validate_compile_options(raw_options: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate Stage-0 ``compile_options`` delivery bounds (1..4096), ``dimension_shape``, and ``parent_winner``."""
+    if raw_options is None:
+        return None
+    if not isinstance(raw_options, dict):
+        raise Stage0ValidationError("compile_options must be an object", path="compile_options", code="invalid_compile_options")
+    if not raw_options:
+        return {}
+    opts = copy.deepcopy(raw_options)
+    if so_security.contains_host_path(opts):
+        raise Stage0ValidationError("compile_options contains a local host path", path="compile_options", code="host_path")
+
+    if "delivery_mode" in opts and opts["delivery_mode"] is not None:
+        if opts["delivery_mode"] not in ("source_only", "built"):
+            raise Stage0ValidationError(
+                f"invalid delivery_mode {opts['delivery_mode']!r}",
+                path="compile_options.delivery_mode", code="invalid_compile_options",
+            )
+
+    for key in ("delivery_count", "min_deliveries", "max_deliveries"):
+        if key in opts and opts[key] is not None:
+            val = opts[key]
+            if type(val) is not int or not (1 <= val <= MAX_DELIVERIES):
+                raise Stage0ValidationError(
+                    f"{key} must be an integer in 1..{MAX_DELIVERIES} (got {val!r})",
+                    path=f"compile_options.{key}", code="invalid_compile_options",
+                )
+
+    d_min = opts.get("min_deliveries")
+    d_max = opts.get("max_deliveries")
+    d_cnt = opts.get("delivery_count")
+    if d_min is not None and d_max is not None and d_min > d_max:
+        raise Stage0ValidationError(
+            f"min_deliveries ({d_min}) must not exceed max_deliveries ({d_max})",
+            path="compile_options.min_deliveries", code="invalid_compile_options",
+        )
+    if d_cnt is not None:
+        if d_min is not None and d_cnt < d_min:
+            raise Stage0ValidationError(
+                f"delivery_count ({d_cnt}) is below min_deliveries ({d_min})",
+                path="compile_options.delivery_count", code="invalid_compile_options",
+            )
+        if d_max is not None and d_cnt > d_max:
+            raise Stage0ValidationError(
+                f"delivery_count ({d_cnt}) exceeds max_deliveries ({d_max})",
+                path="compile_options.delivery_count", code="invalid_compile_options",
+            )
+
+    if "dimension_shape" in opts and opts["dimension_shape"] is not None:
+        shape = opts["dimension_shape"]
+        if isinstance(shape, str):
+            if not _DIM_SHAPE_STR_RE.fullmatch(shape):
+                raise Stage0ValidationError(
+                    f"invalid dimension_shape {shape!r} (expected 'CxDxR' positive integers)",
+                    path="compile_options.dimension_shape", code="invalid_compile_options",
+                )
+        elif isinstance(shape, dict):
+            if len(shape) != 3:
+                raise Stage0ValidationError(
+                    "dimension_shape object must specify exactly 3 axes (C, D, R)",
+                    path="compile_options.dimension_shape", code="invalid_compile_options",
+                )
+            seen_axes: set[str] = set()
+            for k, v in shape.items():
+                axis = _DIM_SHAPE_KEY_MAP.get(str(k).strip().lower()) if isinstance(k, str) else None
+                if axis is None or axis in seen_axes:
+                    raise Stage0ValidationError(
+                        f"invalid or duplicate dimension_shape axis {k!r}",
+                        path="compile_options.dimension_shape", code="invalid_compile_options",
+                    )
+                if type(v) is not int or v < 1:
+                    raise Stage0ValidationError(
+                        f"dimension_shape.{k} must be a positive integer (got {v!r})",
+                        path=f"compile_options.dimension_shape.{k}", code="invalid_compile_options",
+                    )
+                seen_axes.add(axis)
+        else:
+            raise Stage0ValidationError(
+                "dimension_shape must be a 'CxDxR' string or {C, D, R} object",
+                path="compile_options.dimension_shape", code="invalid_compile_options",
+            )
+
+    if "parent_winner" in opts and opts["parent_winner"] is not None:
+        pw = opts["parent_winner"]
+        if not isinstance(pw, dict) or not pw:
+            raise Stage0ValidationError(
+                "parent_winner must be a non-empty mapping of strings",
+                path="compile_options.parent_winner", code="invalid_compile_options",
+            )
+        for k, v in pw.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                raise Stage0ValidationError(
+                    "parent_winner entries require non-empty string keys and values",
+                    path="compile_options.parent_winner", code="invalid_compile_options",
+                )
+    return opts
 
 
 class Stage0ValidationError(ValueError):
@@ -215,6 +323,8 @@ def assess_planner_seam(hw_ref: str | None, hw_title: str = "") -> dict[str, Any
     combined = f"{hw_ref or ''} {hw_title}".lower()
     if any(tok in combined for tok in ("dgx-spark", "dgx spark", "gb10")):
         profile = "spark-gb10"
+    elif any(tok in combined for tok in ("bluezone-sm89", "bluezone", "sm89", "sm_89", "4080")):
+        profile = "bluezone-sm89"
     elif any(tok in combined for tok in ("jetson-orin", "jetson orin", "orin", "jetson")):
         profile = "jetson-orin"
     else:
@@ -466,7 +576,7 @@ def build_catalog_index(
     hardwares = {
         h["id"]: {
             "id": h["id"], "title": h.get("title") or h["id"],
-            "aliases": extract_aliases(h["id"], include_hardware_tokens=True),
+            "aliases": extract_hardware_aliases(h),
             "seam": assess_planner_seam(h["id"], h.get("title", "")),
         }
         for h in workspace.of_kind("hardware")
@@ -524,6 +634,7 @@ def build_catalog_index(
             "architecture_detail": m_info["architecture_detail"] if m_info else "coarse",
             "hardware": given["hardware"], "hardware_title": h_info["title"] if h_info else given["hardware"],
             "environment": given["environment"], "default_pool": default_pool,
+            "default_pool_kind": str(hw_obj.pools[default_pool].get("kind") or "") if (hw_obj and default_pool in hw_obj.pools) else "",
             "allocatable_gib": alloc_gib,
             "pool_capacity_bytes": round(pool_cap_b) if pool_cap_b is not None else None,
             "pool_capacity_is_allocatable": bool(hw_obj.has_allocatable(default_pool)) if (hw_obj and default_pool in hw_obj.pools) else False,

@@ -1,0 +1,103 @@
+kind: engine_spec
+id: spec/granite-4.0-h-tiny-on-bluezone-sm89/target
+title: "Optimize llama.cpp inference for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2x RTX 4080 SUPER)"
+spec_level: target
+ontology_version: 0.6.1
+given:
+  model: model/granite-4.0-h-tiny
+  hardware: hw/bluezone-sm89
+  environment: env/bluezone-sm89-cuda132
+boundary:
+  form: {value: service, status: proposed, source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"}
+  packaging: {value: native_x86_64_binary, resolution: required, source: "bluezone-sm89 native CUDA 13.2 runtime recipe (llama-bluezone-native-runtime)"}
+  base:
+    upstream: "https://github.com/ggml-org/llama.cpp"
+    version: "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+interface:
+  input: {modality: text, resolution: required}
+  output: {modality: text, resolution: required}
+  streaming: {value: true, status: proposed, resolution: required, source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"}
+execution: open
+state: open
+composition: open
+policy: open
+binding: open
+contract:
+  requirements:
+    - id: c-mem
+      quantity: memory_budget
+      kind: pass_fail
+      value: 16376
+      unit: MiB
+      unit_basis: binary
+      pool: gpu_vram
+      accounting_boundary: "Per-GPU discrete VRAM on Bluezone (2x RTX 4080 SUPER, sm_89) measured via nvidia_smi_sampled_process_vram; excludes 184 GiB host DDR5 RAM."
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+    - id: c-context
+      quantity: context_length
+      kind: pass_fail
+      value: 4096
+      unit: tokens
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+    - id: c-decode
+      quantity: decode_rate
+      kind: objective
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+      includes_first_token: false
+      workload: "Paired greedy decode requests on Bluezone (2x RTX 4080 SUPER, sm_89) with matched staged Granite-4.0-H-Tiny GGUF weights, ctx=4096, seed 1234, up to 64 generated tokens across >=3 warm repetitions per measured arm."
+      note: "Primary throughput objective: maximize decode tokens/s relative to baseline llama.cpp 9048bad8."
+    - id: c-peak
+      quantity: peak_memory
+      kind: objective
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+      pool: gpu_vram
+      accounting_boundary: "Per-GPU discrete GPU process VRAM sampled via nvidia_smi_sampled_process_vram on Bluezone (same boundary as c-mem)."
+      workload: "Whole Bluezone inference run including model load, warmup, and paired prefill/decode repetitions."
+      note: "Primary memory objective: minimize peak discrete VRAM while staying within c-mem (16,376 MiB per card)."
+    - id: c-ttft
+      quantity: ttft
+      kind: report
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+      timing_start: "Bluezone inference request submission after model load and warmup."
+      timing_end: "First non-empty generated token arrives."
+      workload: "Paired identical prompts on Bluezone with matched staged Granite-4.0-H-Tiny GGUF weights and >=3 warm repetitions."
+    - id: f16_kv_greedy_parity
+      quantity: quality_score
+      kind: pass_fail
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+      baseline: "Baseline llama.cpp 9048bad8 on Bluezone (bluezone-sm89, 2x RTX 4080 SUPER) with matched staged Granite-4.0-H-Tiny GGUF weights, lossless f16 KV cache, greedy decoding (temperature=0), seed 1234."
+      taskset: "Paired greedy parity prompt suite under lossless f16 KV cache."
+      comparison: "Token-by-token greedy output parity (bit_exact) against baseline llama.cpp 9048bad8 on lossless f16 KV cache."
+      threshold: "100% greedy token identity on lossless f16 KV cache"
+    - id: quantized_kv_quality
+      quantity: quality_score
+      kind: pass_fail
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+      baseline: "Baseline llama.cpp 9048bad8 on Bluezone (bluezone-sm89, 2x RTX 4080 SUPER) with matched staged Granite-4.0-H-Tiny GGUF weights, greedy decoding (temperature=0), seed 1234."
+      taskset: "Held-out quality evaluation and logit/perplexity comparison suite for quantized KV cache arms."
+      comparison: "Output quality non-regression (approximate/numeric equivalence regime) relative to baseline llama.cpp 9048bad8 when quantized KV cache is active."
+      threshold: "No quality degradation beyond agreed repeatability/evaluation tolerance on quantized KV cache"
+    - id: opt_in_default_off
+      kind: behavior
+      text: "Every optimization must remain off by default behind an explicit opt-in switch; with all optimization switches off, behavior matches baseline llama.cpp 9048bad8."
+      status: proposed
+      source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"
+  allowed_transformations: {value: [placement, caching, scheduling, numeric, approximate], status: proposed, resolution: required, source: "bluezone-sm89 Granite-4.0-H-Tiny target profile (lossless f16 KV parity plus quantized KV cache regime)"}
+  workload: {value: "Bluezone (bluezone-sm89, 2x RTX 4080 SUPER, native x86_64 Linux + CUDA 13.2), matched staged Granite-4.0-H-Tiny GGUF weights, ctx=4096, seed 1234, greedy decoding, paired A/B arms across >=3 warm repetitions with peak VRAM sampled via nvidia_smi_sampled_process_vram.", status: proposed, resolution: required, source: "bluezone-sm89 Granite-4.0-H-Tiny target profile"}
+delivery:
+  model_checkpoint:
+    value: "IBM Granite-4.0-H-Tiny (7B-A1B Hybrid Mamba2 + MoE; staged GGUF pack digest unverified pending Bluezone pack manifest)"
+    status: reported
+    resolution: required
+    source: "bluezone-sm89 Granite-4.0-H-Tiny target profile (no fabricated GGUF filename or SHA-256)"
+  deliverables:
+    - {item: native_x86_64_runtime_build, resolution: required}
+    - {item: benchmark_report, resolution: required}
+    - {item: replayable_run_artifacts, resolution: required}

@@ -32,8 +32,10 @@ import yaml
 
 from .redact import sanitize
 from . import ai_planner, footage, requirements as req
+from .variant_matrix import parse_dimension_shape
 
 ROUNDS = 3
+MAX_DELIVERIES = 4096
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
 RESOURCE_ID = re.compile(r'[a-z0-9][a-z0-9-]*')
@@ -441,17 +443,70 @@ def _json_or_str_arg(value: Any) -> str | None:
     return text or None
 
 
+_DIMENSION_SHAPE_SCHEMA = {
+    'oneOf': [
+        {
+            'type': 'string',
+            'pattern': r'^\s*([1-9][0-9]*\s*[xX]\s*[1-9][0-9]*\s*[xX]\s*[1-9][0-9]*|[1-9][0-9]*\s+[1-9][0-9]*\s+[1-9][0-9]*)\s*$',
+        },
+        {
+            'type': 'object',
+            'minProperties': 3,
+            'maxProperties': 3,
+            'propertyNames': {'enum': ['C', 'D', 'R', 'c', 'd', 'r', 'compute', 'data', 'runtime']},
+            'additionalProperties': {'type': 'integer', 'minimum': 1},
+        },
+    ],
+}
+_PARENT_WINNER_SCHEMA = {
+    'type': 'object',
+    'propertyNames': {'minLength': 1},
+    'additionalProperties': {'type': 'string', 'minLength': 1},
+}
+
+
 def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
     """Extract and validate run options using the same schema as a locked Stage-0 input."""
+    if not isinstance(payload, dict):
+        raise ValueError('Compile options payload must be a mapping')
     from jsonschema import Draft202012Validator
     schema_path = ontology_root(ontology_dir) / 'compiler' / 'references' / 'task-input.schema.json'
     if not schema_path.is_file():
         schema_path = _bundled_ontology_root() / 'compiler' / 'references' / 'task-input.schema.json'
     definitions = json.loads(schema_path.read_text(encoding='utf-8'))['$defs']
-    schema = definitions['compile_options']
-    options = {key: payload[key] for key in schema['properties'] if key in payload}
-    if 'delivery_count' in options and type(options['delivery_count']) is not int:
-        raise ValueError('delivery_count must be an integer in 1..16')
+    base_schema = definitions['compile_options']
+    props = dict(base_schema['properties'])
+    for key in ('delivery_count', 'min_deliveries', 'max_deliveries'):
+        props[key] = {'type': 'integer', 'minimum': 1, 'maximum': MAX_DELIVERIES}
+    props.setdefault('dimension_shape', _DIMENSION_SHAPE_SCHEMA)
+    props.setdefault('parent_winner', _PARENT_WINNER_SCHEMA)
+    schema = {**base_schema, 'properties': props}
+
+    options = {key: payload[key] for key in props if key in payload}
+    for key in ('delivery_count', 'min_deliveries', 'max_deliveries'):
+        if key in options:
+            val = options[key]
+            if type(val) is not int or not (1 <= val <= MAX_DELIVERIES):
+                raise ValueError(f'{key} must be an integer in 1..{MAX_DELIVERIES}')
+    if (
+        'min_deliveries' in options
+        and 'max_deliveries' in options
+        and options['min_deliveries'] > options['max_deliveries']
+    ):
+        raise ValueError(
+            f"min_deliveries ({options['min_deliveries']}) cannot exceed "
+            f"max_deliveries ({options['max_deliveries']})"
+        )
+    if 'dimension_shape' in options:
+        parse_dimension_shape(options['dimension_shape'])
+    if 'parent_winner' in options:
+        pw = options['parent_winner']
+        if not isinstance(pw, dict) or any(
+            not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+            for k, v in pw.items()
+        ):
+            raise ValueError('parent_winner must be a mapping of non-empty strings')
+
     error = next(Draft202012Validator({**schema, '$defs': definitions}).iter_errors(options), None)
     if error:
         raise ValueError('Invalid compile option ' + '.'.join(map(str, error.absolute_path)))
@@ -488,6 +543,10 @@ def build_past_run_context(
     reference_pack: str | dict[str, Any] | None = None,
     delivery_mode: str | None = None,
     delivery_count: int | None = None,
+    min_deliveries: int | None = None,
+    max_deliveries: int | None = None,
+    dimension_shape: str | dict[str, int] | None = None,
+    parent_winner: dict[str, str] | None = None,
     tactics: Iterable[dict[str, Any]] | None = None,
 ) -> str:
     """Format past-run provenance, stacked parent basis, pack routing, and baseline policy for Stage 1."""
@@ -516,7 +575,13 @@ def build_past_run_context(
         basis_parts.append(f'engine_identity={parent_engine_identity}')
     if basis_parts:
         lines.append('- **Stacked Run Basis:** ' + ', '.join(basis_parts))
-    if mode or delivery_mode or delivery_count is not None:
+    if (
+        mode
+        or delivery_mode
+        or delivery_count is not None
+        or min_deliveries is not None
+        or max_deliveries is not None
+    ):
         deliv_parts = []
         if mode:
             deliv_parts.append(f'mode={mode}')
@@ -524,11 +589,32 @@ def build_past_run_context(
             deliv_parts.append(f'delivery_mode={delivery_mode}')
         if delivery_count is not None:
             deliv_parts.append(f'delivery_count={int(delivery_count)}')
+        if min_deliveries is not None:
+            deliv_parts.append(f'min_deliveries={int(min_deliveries)}')
+        if max_deliveries is not None:
+            deliv_parts.append(f'max_deliveries={int(max_deliveries)}')
         lines.append('- **Run Delivery Policy:** ' + ', '.join(deliv_parts))
     if delivery_count is not None and int(delivery_count) > 1:
         lines.append(
             f'- **Parallel Multi-Delivery Target:** Emit {int(delivery_count)} disjoint parallel branches '
             f'(basis.delivery_count = {int(delivery_count)}).'
+        )
+    elif (max_deliveries is not None and int(max_deliveries) > 1) or (
+        min_deliveries is not None and int(min_deliveries) > 1
+    ):
+        lo = int(min_deliveries) if min_deliveries is not None else 1
+        hi = int(max_deliveries) if max_deliveries is not None else lo
+        lines.append(
+            f'- **Multi-Delivery Range:** delivery.min_deliveries = {lo}, delivery.max_deliveries = {hi}.'
+        )
+    if dimension_shape is not None:
+        shape_arg = _json_or_str_arg(dimension_shape)
+        if shape_arg:
+            lines.append(f'- **CDR Dimension Shape:** {shape_arg}')
+    if isinstance(parent_winner, dict) and parent_winner:
+        lines.append(
+            '- **Parent Winner (control choices):** '
+            + json.dumps(parent_winner, sort_keys=True, ensure_ascii=False)
         )
     if physical_target:
         lines.append(f'- **Physical Target:** {str(physical_target).strip()}')
@@ -1265,6 +1351,10 @@ def _append_ground_run_flags(
     physical_target: str | None = None,
     delivery_mode: str | None = None,
     delivery_count: int | None = None,
+    min_deliveries: int | None = None,
+    max_deliveries: int | None = None,
+    dimension_shape: str | dict[str, int] | None = None,
+    parent_winner: dict[str, str] | None = None,
     mode: str | None = None,
 ) -> None:
     pack_items = [packs] if isinstance(packs, (str, dict)) else list(packs or [])
@@ -1295,6 +1385,10 @@ def _append_ground_run_flags(
         ('--physical-target', physical_target),
         ('--delivery-mode', eff_delivery_mode),
         ('--delivery-count', str(delivery_count) if delivery_count is not None else None),
+        ('--min-deliveries', str(min_deliveries) if min_deliveries is not None else None),
+        ('--max-deliveries', str(max_deliveries) if max_deliveries is not None else None),
+        ('--dimension-shape', _json_or_str_arg(dimension_shape)),
+        ('--parent-winner', _json_or_str_arg(parent_winner)),
     ):
         if raw_val is not None and str(raw_val).strip():
             ground_args.extend([flag, str(raw_val).strip()])
@@ -1332,6 +1426,10 @@ async def compile_intent(
     past_context: str | None = None,
     delivery_mode: str | None = None,
     delivery_count: int | None = None,
+    min_deliveries: int | None = None,
+    max_deliveries: int | None = None,
+    dimension_shape: str | dict[str, int] | None = None,
+    parent_winner: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     onto = ontology_root(ontology_dir)
@@ -1341,6 +1439,8 @@ async def compile_intent(
         packs = [packs] if isinstance(packs, (str, dict)) else list(packs)
     options = compile_options({k: v for k, v in {
         'delivery_mode': delivery_mode, 'delivery_count': delivery_count,
+        'min_deliveries': min_deliveries, 'max_deliveries': max_deliveries,
+        'dimension_shape': dimension_shape, 'parent_winner': parent_winner,
         'parent_commit': parent_commit, 'parent_run': parent_run, 'parent_tree': parent_tree,
         'parent_engine_identity': parent_engine_identity, 'parent_report_ref': parent_report_ref,
         'stock_report_ref': stock_report_ref, 'shared_stock_policy': shared_stock_policy,
@@ -1386,6 +1486,10 @@ async def compile_intent(
         parent_revision=parent_commit or parent_revision,
         delivery_mode=delivery_mode,
         delivery_count=delivery_count,
+        min_deliveries=min_deliveries,
+        max_deliveries=max_deliveries,
+        dimension_shape=dimension_shape,
+        parent_winner=parent_winner,
         ontology_dir=onto.name,
         max_rounds=rounds,
     )
@@ -1440,6 +1544,10 @@ async def compile_intent(
         physical_target=physical_target,
         delivery_mode=delivery_mode,
         delivery_count=delivery_count,
+        min_deliveries=min_deliveries,
+        max_deliveries=max_deliveries,
+        dimension_shape=dimension_shape,
+        parent_winner=parent_winner,
         mode=mode,
     )
 
@@ -1518,6 +1626,10 @@ async def compile_intent(
             reference_pack=reference_pack,
             delivery_mode=delivery_mode,
             delivery_count=delivery_count,
+            min_deliveries=min_deliveries,
+            max_deliveries=max_deliveries,
+            dimension_shape=dimension_shape,
+            parent_winner=parent_winner,
         ))
     )
 
@@ -1568,6 +1680,7 @@ async def compile_intent(
         'request_id': request_id,
         'target': target,
         'ontology_dir': onto.name,
+        **({'compile_options': options} if options else {}),
         'inspected_types': list(candidate_types),
         'rounds': [],
         'tool_calls': [],

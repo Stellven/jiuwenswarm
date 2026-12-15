@@ -32,22 +32,150 @@ _GROUNDING_ABOUT_RE = re.compile(
 )
 SHARD_NAME_PATH_RE = re.compile(r'^/subject/model/(?:(?:packs/\d+|reference_pack)/)?files/\d+/name$')
 FEATURE_OPT_PATH_RE = re.compile(
-    r'^/objective/features/\d+/(?:opt_out|flag)$|^/provenance/parent/inherited_opt_outs/\d+$'
+    r'^/objective/features/\d+/(?:opt_in|opt_out|flag)$|^/provenance/parent/inherited_opt_outs/\d+$'
 )
+MAX_DELIVERIES = 4096
+RELATION_BASIS = {
+    'at_most': 'absolute',
+    'at_least': 'absolute',
+    'holds': 'absolute',
+    'no_worse_than_ref': 'relative_to_ref',
+    'below_ref': 'relative_to_ref',
+    'above_ref': 'relative_to_ref',
+}
+DIMENSION_SHAPE_RE = re.compile(
+    r'^\s*([1-9][0-9]*\s*[xX]\s*[1-9][0-9]*\s*[xX]\s*[1-9][0-9]*|[1-9][0-9]*\s+[1-9][0-9]*\s+[1-9][0-9]*)\s*$'
+)
+_DIM_AXIS_MAP = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
+
+
+def dimension_shape_error(val):
+    """Validate dimension_shape as CxDxR / 'C D R' string or {C, D, R} positive-int mapping."""
+    if isinstance(val, str):
+        if not DIMENSION_SHAPE_RE.fullmatch(val):
+            return f'invalid dimension_shape {val!r}; expected positive integer triplet like "4x4x4" or "4 4 4"'
+        return None
+    if isinstance(val, dict):
+        if len(val) != 3:
+            return 'dimension_shape object must specify exactly 3 axes (C, D, R)'
+        axes = set()
+        for k, v in val.items():
+            if not isinstance(k, str) or k.lower() not in _DIM_AXIS_MAP:
+                return f'invalid dimension_shape axis {k!r}; expected C/D/R or compute/data/runtime'
+            axis = _DIM_AXIS_MAP[k.lower()]
+            if axis in axes:
+                return f'duplicate dimension_shape axis {axis} ({k!r})'
+            axes.add(axis)
+            if type(v) is not int or v < 1:
+                return f'dimension_shape[{k!r}] must be an integer >= 1, got {v!r}'
+        if axes != {'C', 'D', 'R'}:
+            return 'dimension_shape object must cover all three axes (C, D, R)'
+        return None
+    return f'dimension_shape must be a string or object, got {type(val).__name__}'
+
+
+def parent_winner_error(val):
+    """Validate parent_winner as a mapping of non-empty strings to non-empty strings."""
+    if not isinstance(val, dict):
+        return f'parent_winner must be a JSON object, got {type(val).__name__}'
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            return f'parent_winner key must be a non-empty string, got {k!r}'
+        if not isinstance(v, str) or not v.strip():
+            return f'parent_winner[{k!r}] must be a non-empty string, got {v!r}'
+    return None
+
+
+def expected_bound_basis(relation):
+    """Single source of truth mapping a bound relation to its deterministic basis."""
+    return RELATION_BASIS.get(relation)
+
+
+def build_polarity_map(checks, quantities):
+    """Build registered quantity polarity map from checks.yaml overlaid with ontology quantities."""
+    polarity = {k: dict(v) for k, v in (checks.get('quantity_polarity') or {}).items()}
+    for qname, qdoc in (quantities or {}).items():
+        pe = polarity.setdefault(qname, {})
+        if 'better' in qdoc:
+            better = str(qdoc['better']).strip().lower()
+            pe['better'] = 'lower' if better.startswith('lower') else ('higher' if better.startswith('higher') else better)
+        for qk in ('measured_by_quantity', 'absolute_relation'):
+            if qk in qdoc:
+                pe[qk] = qdoc[qk]
+        if 'absolute_relation' not in pe and 'better' in pe:
+            pe['absolute_relation'] = 'at_most' if pe['better'] == 'lower' else 'at_least'
+    return polarity
+
+
+def baseline_arm_ids(arms):
+    """Return arm IDs representing baseline/reference/stock/parent arms."""
+    return {a['id'] for a in (arms or []) if a.get('role') in REF_ARM_ROLES} | {'reference', 'baseline'}
+
+
+def obligation_compares_baseline(ob, kind, base_arms):
+    """Return True when an obligation compares against a reference/baseline arm."""
+    f = ob.get('from') or {}
+    v = ob.get('verdict') or {}
+    return (
+        (ob.get('form') == 'bound' and (ob.get('bound') or {}).get('basis') == 'relative_to_ref')
+        or f.get('item') == 'OPT-OFF'
+        or (
+            kind != 'characterize'
+            and ob.get('judged_by') == 'comparison'
+            and (
+                bool(base_arms.intersection(ob.get('arms') or []))
+                or 'baseline' in (str(ob.get('observe', '')) + ' ' + str(v)).lower()
+            )
+        )
+    )
+
+
+def obligation_referenced_reqs(ob, reqs_by_id):
+    """Return the set of target requirement IDs referenced by an obligation."""
+    f = ob.get('from') or {}
+    o_reqs = ({f['requirement']} if f.get('requirement') in reqs_by_id else set()) | {
+        rid for rid in (ob.get('deliverable') or {}).get('verifies', []) if rid in reqs_by_id
+    }
+    txt = str(ob.get('observe', '')) + ' ' + str((ob.get('bound') or {}).get('against', ''))
+    o_reqs.update(rid for rid in reqs_by_id if re.search(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])', txt))
+    return o_reqs
+
+
+def linked_uncomputed_reqs(target, polarity_map):
+    """Map target requirements that require an instrument need to the uncomputed requirement ID."""
+    reqs = (target.get('contract') or {}).get('requirements') or []
+    reqs_by_id = {r['id']: r for r in reqs}
+    uncomputed = {r['id'] for r in reqs if 'has not been computed' in str(r.get('note', '')).lower()}
+    linked = {}
+    for rid, r in reqs_by_id.items():
+        if rid in uncomputed:
+            linked[rid] = rid
+        elif mq := (polarity_map.get(r.get('quantity')) or {}).get('measured_by_quantity'):
+            for oid_r, other_r in reqs_by_id.items():
+                if other_r.get('quantity') == mq and oid_r in uncomputed:
+                    linked[rid] = oid_r
+    return linked
 
 
 def delivery_problems(delivery):
-    """Check delivery rules beyond JSON Schema Draft 2020-12 (integral floats, min <= max)."""
+    """Check delivery rules beyond JSON Schema Draft 2020-12 (bool/float rejection, 1..4096 bounds, min <= max)."""
     issues = []
     for key in ('min_deliveries', 'max_deliveries'):
-        if isinstance(delivery.get(key), float):
+        if key not in delivery:
+            continue
+        val = delivery[key]
+        if isinstance(val, bool):
+            issues.append((f'/delivery/{key}', 'must be an integer, got boolean'))
+        elif isinstance(val, float):
             issues.append((f'/delivery/{key}', 'must be an integer, got float'))
+        elif not isinstance(val, int):
+            issues.append((f'/delivery/{key}', f'must be an integer in 1..{MAX_DELIVERIES}'))
+        elif not (1 <= val <= MAX_DELIVERIES):
+            issues.append((f'/delivery/{key}', f'must be between 1 and {MAX_DELIVERIES}, got {val}'))
     min_d, max_d = delivery.get('min_deliveries'), delivery.get('max_deliveries')
     if (
-        isinstance(min_d, int)
-        and not isinstance(min_d, bool)
-        and isinstance(max_d, int)
-        and not isinstance(max_d, bool)
+        type(min_d) is int
+        and type(max_d) is int
         and min_d > max_d
     ):
         issues.append(('/delivery', f'min_deliveries ({min_d}) must be <= max_deliveries ({max_d})'))
@@ -216,7 +344,7 @@ def norm_features(raw_features, path_prefix='/objective/features'):
             continue
         rec = {
             k: str(feat[k]).strip()
-            for k in ('id', 'name', 'opt_out', 'flag', 'description')
+            for k in ('id', 'name', 'opt_in', 'opt_out', 'flag', 'description')
             if feat.get(k) is not None and str(feat[k]).strip()
         }
         for bk in ('default_on', 'optional'):
@@ -490,24 +618,68 @@ def exp_model_profile(model_obj):
     return prof
 
 
+def _cell_val(node):
+    return node.get('value') if isinstance(node, dict) else node
+
+
 def exp_platform(hw, env):
     sw = (env or {}).get('software') or {}
     pools = {p['id']: p for p in (hw.get('memory_pools') or [])}
     cpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'cpu'), None)
-    gpu = next((u for u in hw.get('compute_units', []) if u.get('kind') == 'gpu'), None)
+    gpus = [u for u in hw.get('compute_units', []) if u.get('kind') == 'gpu']
+    gpu = gpus[0] if gpus else None
     plat = {}
-    arch = ((cpu or {}).get('properties') or {}).get('isa_family', {}).get('value') or (sw.get('machine') or {}).get('value')
+    arch = _cell_val(((cpu or {}).get('properties') or {}).get('isa_family')) or _cell_val(sw.get('machine'))
     if arch is not None:
         plat['arch'] = str(arch)
-    ccnt = (sw.get('cpu_count') or {}).get('value') or ((cpu or {}).get('properties') or {}).get('core_count', {}).get('value')
+    ccnt = _cell_val(sw.get('cpu_count')) or _cell_val(((cpu or {}).get('properties') or {}).get('core_count'))
     if ccnt is not None:
         plat['cpu_count'] = int(ccnt)
-    gn, ga = (sw.get('gpu_name') or {}).get('value'), ((gpu or {}).get('properties') or {}).get('architecture', {}).get('value')
+    gn = _cell_val(sw.get('gpu_name')) or _cell_val(((gpu or {}).get('properties') or {}).get('model'))
+    ga = _cell_val(((gpu or {}).get('properties') or {}).get('architecture'))
     if gn or ga:
         plat['gpu'] = f'{gn} ({ga})' if (gn and ga) else str(gn or ga)
-    for k in ('cuda', 'gpu_driver', 'os'):
-        if (sw.get(k) or {}).get('value') is not None:
-            plat[k] = str(sw[k]['value'])
+    sw_gcnt = _cell_val(sw.get('gpu_count'))
+    stmt_gcnt = next((st.get('value') for st in (hw.get('statements') or []) if st.get('property') == 'gpu_count' and st.get('value') is not None), None)
+    unit_gcnt = None
+    if gpus:
+        total_g = 0
+        for u in gpus:
+            uprops = u.get('properties') or {}
+            uc = _cell_val(uprops.get('count'))
+            if uc is None:
+                uc = _cell_val(uprops.get('gpu_count'))
+            total_g += int(uc) if uc is not None else 1
+        unit_gcnt = total_g
+    raw_gcnt = sw_gcnt if sw_gcnt is not None else (stmt_gcnt if stmt_gcnt is not None else unit_gcnt)
+    if raw_gcnt is not None and int(raw_gcnt) > 1:
+        plat['gpu_count'] = int(raw_gcnt)
+    cuda_val = _cell_val(sw.get('cuda'))
+    if cuda_val is None:
+        cuda_val = _cell_val(sw.get('cuda_version'))
+    if cuda_val is not None:
+        plat['cuda'] = str(cuda_val)
+    sm_val = _cell_val(sw.get('sm'))
+    if sm_val is None:
+        for u in gpus:
+            uprops = u.get('properties') or {}
+            for sk in ('sm', 'sm_arch', 'cuda_arch'):
+                cand = _cell_val(uprops.get(sk))
+                if cand is not None and str(cand).strip():
+                    sm_val = cand
+                    break
+            if sm_val is not None:
+                break
+    if sm_val is None:
+        for st in [*(hw.get('statements') or []), *((env or {}).get('statements') or [])]:
+            if st.get('property') in ('sm', 'sm_arch', 'cuda_arch') and st.get('value') is not None and str(st['value']).strip():
+                sm_val = st['value']
+                break
+    if sm_val is not None and str(sm_val).strip():
+        plat['sm'] = str(sm_val).strip()
+    for k in ('gpu_driver', 'os'):
+        if _cell_val(sw.get(k)) is not None:
+            plat[k] = str(_cell_val(sw.get(k)))
     if any(p.get('kind') == 'unified_ram' for p in pools.values()):
         plat['unified_memory'] = True
     alloc = [
@@ -911,7 +1083,7 @@ def check_arms_block(c, meas, KIND, checks, optional, undecided, bad, *, has_gro
                     'DELIVERY',
                     '/measurement/arms',
                     f'grounded delivery requires {min_d}..{max_d} role-tagged candidate arm(s) (found {len(sem_cands)} semantic candidate(s) {sem_cands}); '
-                    'declare explicit role: stock + role: candidate arm(s) and express opt-outs in objective.features and arms.recorded_settings instead of legacy off / on-* solo arms',
+                    'declare explicit role: stock + role: candidate arm(s) and express opt-in (default_on: false, opt_in) or opt-out (default_on: true, opt_out) switches in objective.features and arms.recorded_settings instead of legacy off / on-* solo arms',
                 )
     if len(arm_ids) != len(set(arm_ids)):
         bad('KIND', '/measurement/arms', 'duplicate arm id in measurement.arms')

@@ -3136,12 +3136,15 @@ class ContinuousRunController:
         if iterations_k < 1 or iterations_k > 20:
             raise ValueError('iterations_k must be between 1 and 20')
 
+        raw_deliveries = payload.get('deliveries_per_run', 32)
+        if isinstance(raw_deliveries, bool) or isinstance(raw_deliveries, float):
+            raise ValueError('deliveries_per_run must be an integer between 1 and 4096')
         try:
-            deliveries_per_run = int(payload.get('deliveries_per_run', 32))
+            deliveries_per_run = int(raw_deliveries)
         except (TypeError, ValueError):
-            raise ValueError('deliveries_per_run must be an integer between 1 and 256') from None
-        if deliveries_per_run < 1 or deliveries_per_run > 256:
-            raise ValueError('deliveries_per_run must be between 1 and 256')
+            raise ValueError('deliveries_per_run must be an integer between 1 and 4096') from None
+        if deliveries_per_run < 1 or deliveries_per_run > 4096:
+            raise ValueError('deliveries_per_run must be between 1 and 4096')
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'

@@ -185,8 +185,8 @@ export function CdrWaveIntakeCard({
 
   const handleSubmitSingleWave = async () => {
     if (isTailnetCockpit()) {
-      if (!shapeSummary || shapeSummary.total > 256) {
-        setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 256 deliveries.' });
+      if (!shapeSummary || shapeSummary.total > 4096) {
+        setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 4096 deliveries.' });
         return;
       }
       await startCockpitRun(1, shapeSummary.total, false);
@@ -290,7 +290,7 @@ export function CdrWaveIntakeCard({
 
   const handleStartContinuousRun = async () => {
     const iterations = Math.max(1, Math.min(20, Math.round(iterationsK || 8)));
-    const deliveries = Math.max(1, Math.min(256, Math.round(deliveriesPerRun || 32)));
+    const deliveries = Math.max(1, Math.min(4096, Math.round(deliveriesPerRun || 32)));
     setIterationsK(iterations);
     setDeliveriesPerRun(deliveries);
     await startCockpitRun(iterations, deliveries, carryOverBest);
@@ -625,9 +625,9 @@ export function CdrWaveIntakeCard({
                   <input
                     type="number"
                     min={1}
-                    max={256}
+                    max={4096}
                     value={deliveriesPerRun}
-                    onChange={(e) => setDeliveriesPerRun(Math.max(1, Math.min(256, Number(e.target.value) || 32)))}
+                    onChange={(e) => setDeliveriesPerRun(Math.max(1, Math.min(4096, Number(e.target.value) || 32)))}
                     style={{
                       width: '100%',
                       marginTop: 4,

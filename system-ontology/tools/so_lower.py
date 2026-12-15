@@ -150,18 +150,44 @@ def _req_id(base_spec: dict[str, Any], quantity: str) -> str:
     return f"req-{quantity.replace('_', '-')}"
 
 
+def _is_device_vram_pool(hw_doc: dict[str, Any] | None, pool: str) -> bool:
+    if not isinstance(hw_doc, dict):
+        return False
+    for p in hw_doc.get("memory_pools") or []:
+        if isinstance(p, dict) and p.get("id") == pool:
+            return str(p.get("kind") or "").lower() == "device_ram"
+    return False
+
+
+def _is_native_packaging(base_spec: dict[str, Any]) -> bool:
+    b = base_spec.get("boundary")
+    if isinstance(b, dict):
+        pkg = so_check.raw(b.get("packaging"))
+        return isinstance(pkg, str) and pkg not in ("UNSET", "open", "", "container")
+    return False
+
+
 def _build_requirements(
     base_spec: dict[str, Any],
     sf: dict[str, Any],
     ic: dict[str, Any],
     source_tag: str,
     pool: str,
+    *,
+    hw_doc: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     base_mem = _base_req(base_spec, "memory_budget")
     mem_id = _req_id(base_spec, "memory_budget")
     base_peak = _base_req(base_spec, "peak_memory")
     peak_id = _req_id(base_spec, "peak_memory")
-    acct_bound = str((base_mem or {}).get("accounting_boundary") or "The engine cgroup, including charged file cache, with swap disabled.")
+    is_device_vram = _is_device_vram_pool(hw_doc, pool)
+    is_native_pkg = _is_native_packaging(base_spec)
+    default_acct = (
+        "Per-GPU discrete VRAM sampled via nvidia_smi_sampled_process_vram."
+        if is_device_vram
+        else "The engine cgroup, including charged file cache, with swap disabled."
+    )
+    acct_bound = str((base_mem or {}).get("accounting_boundary") or default_acct)
     peak_bound = str((base_peak or {}).get("accounting_boundary") or f"The same engine boundary as {mem_id}.")
 
     harness = sf.get("harness") if ic.get("use_harness") else None
@@ -172,10 +198,15 @@ def _build_requirements(
     reqs: list[dict[str, Any]] = []
     if ic.get("memory_limit"):
         parsed_mem = so_catalog.parse_strict_byte_quantity(str(ic["memory_limit"]), path="intent_choices.memory_limit")
+        smoke_bound = (
+            "Per-GPU discrete VRAM during the bounded version probe."
+            if is_device_vram
+            else "The engine cgroup during the bounded version probe, with swap disabled."
+        )
         reqs.append({
             "id": mem_id, "quantity": "memory_budget", "kind": "pass_fail",
             **parsed_mem, "pool": pool,
-            "accounting_boundary": acct_bound if ic["mode"] != "build_smoke" else "The engine cgroup during the bounded version probe, with swap disabled.",
+            "accounting_boundary": acct_bound if ic["mode"] != "build_smoke" else smoke_bound,
             "status": "proposed", "source": source_tag,
         })
     elif base_mem is not None and ic["mode"] != "build_smoke":
@@ -185,7 +216,8 @@ def _build_requirements(
         reqs.append({
             "id": peak_id, "quantity": "peak_memory", "kind": "report",
             "status": "proposed", "source": source_tag, "pool": pool,
-            "accounting_boundary": peak_bound, "workload": "One version probe on the delivered image.",
+            "accounting_boundary": peak_bound,
+            "workload": "One version probe on the delivered runtime binary." if is_native_pkg else "One version probe on the delivered image.",
         })
         return reqs
 
@@ -198,7 +230,11 @@ def _build_requirements(
     elif base_ctx is not None:
         reqs.append(copy.deepcopy(base_ctx))
 
-    base_qual = _base_req(base_spec, "quality_score")
+    base_quals = [
+        r for r in ((base_spec.get("contract") or {}).get("requirements") or [])
+        if isinstance(r, dict) and r.get("quantity") == "quality_score"
+    ]
+    base_qual = base_quals[0] if base_quals else None
     qual_id = _req_id(base_spec, "quality_score")
     q_thresh = ic.get("quality_threshold")
     if qtasks:
@@ -219,12 +255,15 @@ def _build_requirements(
             "comparison": "Non-regression vs reference on held-out prompts.",
             "threshold": str(q_thresh) if q_thresh else "no degradation beyond repeatability spread",
         })
-    elif base_qual is not None:
-        preserved_q = copy.deepcopy(base_qual)
-        if q_thresh:
-            preserved_q["threshold"] = str(q_thresh)
-            preserved_q["source"] = source_tag
-        reqs.append(preserved_q)
+        for extra_q in base_quals[1:]:
+            reqs.append(copy.deepcopy(extra_q))
+    elif base_quals:
+        for bq in base_quals:
+            preserved_q = copy.deepcopy(bq)
+            if q_thresh and (len(base_quals) == 1 or so_check.is_unset(preserved_q.get("threshold"))):
+                preserved_q["threshold"] = str(q_thresh)
+                preserved_q["source"] = source_tag
+            reqs.append(preserved_q)
 
     if harness and harness.get("primary_perf"):
         perf = harness["primary_perf"]
@@ -244,7 +283,7 @@ def _build_requirements(
         })
     else:
         for r in base_spec["contract"]["requirements"]:
-            if r.get("kind") == "report" and r.get("quantity") in ("ttft", "decode_rate"):
+            if r.get("kind") in ("report", "objective") and r.get("quantity") in ("ttft", "decode_rate"):
                 reqs.append(copy.deepcopy(r))
 
     reqs.append(
@@ -284,7 +323,8 @@ def build_v061_target(
     source_tag = f"stage0:{plan['plan_id']}"
     spec_id = f"spec/{plan['slug']}/target"
     pool = str(sf.get("default_pool") or "mem0")
-    reqs = _build_requirements(base_spec, sf, ic, source_tag, pool)
+    hw_doc = workspace.objects.get((base_spec.get("given") or {}).get("hardware"))
+    reqs = _build_requirements(base_spec, sf, ic, source_tag, pool, hw_doc=hw_doc)
 
     tx_val = FREEDOM_TO_TRANSFORMATIONS.get(str(ic.get("freedom")), "UNSET")
     allowed_tx: Any = "UNSET" if tx_val == "UNSET" else {"value": list(tx_val), "status": "proposed", "resolution": "required", "source": source_tag}
@@ -300,14 +340,16 @@ def build_v061_target(
     delivery["deliverables"] = [{"item": d, "resolution": "required"} for d in (ic.get("deliverables") or [])]
 
     title_line = so_security.scrub_text(" ".join(plan["raw_text"].splitlines()[:1]))[:120]
+    default_boundary = (
+        {"form": {"value": "service", "status": "proposed"}, "packaging": {"value": "native_binary", "resolution": "required"}}
+        if _is_device_vram_pool(hw_doc, pool)
+        else {"form": {"value": "service", "status": "proposed"}, "packaging": {"value": "container", "resolution": "required"}}
+    )
     spec = {
         "kind": "engine_spec", "id": spec_id, "title": title_line, "spec_level": "target",
         "ontology_version": str(base_spec.get("ontology_version") or "0.6.1"),
         "given": copy.deepcopy(base_spec["given"]),
-        "boundary": copy.deepcopy(base_spec.get("boundary") or {
-            "form": {"value": "service", "status": "proposed"},
-            "packaging": {"value": "container", "resolution": "required"},
-        }),
+        "boundary": copy.deepcopy(base_spec.get("boundary") or default_boundary),
         "interface": iface,
         "execution": "open", "state": "open", "composition": "open", "policy": "open", "binding": "open",
         "contract": {
@@ -336,10 +378,18 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
         raise so_catalog.Stage0ValidationError(rev_reason, path="system_facts.engine.revision", code="invalid_revision")
 
     ic = plan["intent_choices"]
+    clean_opts = so_catalog.validate_compile_options(plan.get("compile_options"))
+    exec_constraints: dict[str, Any] = {}
+    if isinstance(plan.get("execution_constraints"), dict):
+        exec_constraints.update(copy.deepcopy(plan["execution_constraints"]))
+    if clean_opts:
+        for ec_key in ("dimension_shape", "parent_winner"):
+            if ec_key in clean_opts and clean_opts[ec_key] is not None and ec_key not in exec_constraints:
+                exec_constraints[ec_key] = copy.deepcopy(clean_opts[ec_key])
     doc: dict[str, Any] = {
         "schema": "intent.task-input/1",
         "task_id": plan["slug"],
-        **({"compile_options": copy.deepcopy(plan["compile_options"])} if plan.get("compile_options") else {}),
+        **({"compile_options": clean_opts} if clean_opts else {}),
         "intent": {
             "goal": so_security.scrub_text(plan["raw_text"]),
             "kind_hint": MODE_TO_KIND_HINT.get(str(ic["mode"]), "improve"),
@@ -350,6 +400,7 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
             ],
         },
         "anchors": {"target_spec": spec_id, "engine": {"repository": repo.strip(), "revision": rev}},
+        **({"execution_constraints": exec_constraints} if exec_constraints else {}),
     }
     schema_path = base_onto / "compiler" / "references" / "task-input.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))

@@ -27,6 +27,7 @@ import jsonschema
 import yaml
 
 from check_core import host_path_pattern
+from grounding_checks import MAX_DELIVERIES, dimension_shape_error, parent_winner_error
 import repo_policy as _repo_policy
 from repo_policy import (
     REPOSITORY_FIELD_PATHS,
@@ -197,6 +198,28 @@ def validate_task_input(raw):
     if errs:
         lines = [f'[TASK-INPUT-SCHEMA] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in errs]
         raise PreflightError('\n'.join(lines))
+    co = raw.get('compile_options') if isinstance(raw.get('compile_options'), dict) else {}
+    ec = raw.get('execution_constraints') if isinstance(raw.get('execution_constraints'), dict) else {}
+    for k in ('delivery_count', 'min_deliveries', 'max_deliveries'):
+        if k in co:
+            v = co[k]
+            if type(v) is not int or not (1 <= v <= MAX_DELIVERIES):
+                raise PreflightError(f'[TASK-INPUT-SCHEMA] /compile_options/{k}: must be an integer in 1..{MAX_DELIVERIES}, got {v!r}')
+    if 'min_deliveries' in co and 'max_deliveries' in co and co['min_deliveries'] > co['max_deliveries']:
+        raise PreflightError(
+            f'[TASK-INPUT-SCHEMA] /compile_options: min_deliveries ({co["min_deliveries"]}) must be <= max_deliveries ({co["max_deliveries"]})'
+        )
+    if 'delivery_count' in co:
+        dc = co['delivery_count']
+        if 'min_deliveries' in co and co['min_deliveries'] != dc:
+            raise PreflightError(f'[TASK-INPUT-SCHEMA] /compile_options: delivery_count ({dc}) conflicts with min_deliveries ({co["min_deliveries"]})')
+        if 'max_deliveries' in co and co['max_deliveries'] != dc:
+            raise PreflightError(f'[TASK-INPUT-SCHEMA] /compile_options: delivery_count ({dc}) conflicts with max_deliveries ({co["max_deliveries"]})')
+    for container, prefix in ((co, '/compile_options'), (ec, '/execution_constraints')):
+        if 'dimension_shape' in container and (err := dimension_shape_error(container['dimension_shape'])):
+            raise PreflightError(f'[TASK-INPUT-SCHEMA] {prefix}/dimension_shape: {err}')
+        if 'parent_winner' in container and (err := parent_winner_error(container['parent_winner'])):
+            raise PreflightError(f'[TASK-INPUT-SCHEMA] {prefix}/parent_winner: {err}')
 
 
 def discover_task_dir_resources(task_dir):
@@ -1131,6 +1154,13 @@ def check_request_prose(raw):
     exec_constraints = _expect_dict(raw.get('execution_constraints'), 'execution_constraints')
     if exec_constraints is not None:
         check('execution_constraints.notes', exec_constraints.get('notes'))
+        if isinstance(exec_constraints.get('parent_winner'), dict):
+            for pk, pv in exec_constraints['parent_winner'].items():
+                check(f'execution_constraints.parent_winner.{pk}', pv)
+    comp_opts = _expect_dict(raw.get('compile_options'), 'compile_options')
+    if comp_opts is not None and isinstance(comp_opts.get('parent_winner'), dict):
+        for pk, pv in comp_opts['parent_winner'].items():
+            check(f'compile_options.parent_winner.{pk}', pv)
     validate_request_repositories(raw)
     for key in ('resources', 'workspace_resources'):
         resources = _expect_dict(raw.get(key), key)
@@ -1229,14 +1259,19 @@ def normalize_request(raw, ws, target_id, *, req_id=None, engine_repo=None, engi
         if outcomes:
             norm['desired_outcomes'] = outcomes
         ec = raw.get('execution_constraints') or {}
+        co = raw.get('compile_options') or {}
         constraints = {}
         if 'allowed_effects' in ec:
             constraints['allowed_effects'] = list(ec['allowed_effects'])
         if 'budget' in ec:
             constraints['budget'] = dict(ec['budget'])
         for key in ('dimension_shape', 'parent_winner'):
+            if key in ec and key in co and ec[key] != co[key]:
+                raise PreflightError(f'{key} in execution_constraints conflicts with compile_options')
             if key in ec:
                 constraints[key] = ec[key]
+            elif key in co:
+                constraints[key] = co[key]
         if constraints:
             norm['constraints'] = constraints
         if ec.get('notes'):

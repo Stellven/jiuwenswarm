@@ -1,29 +1,66 @@
 kind: hardware
 id: hw/bluezone-sm89
-title: Bluezone with two RTX 4080 SUPER GPUs
+title: "Bluezone sm_89 (2x NVIDIA GeForce RTX 4080 SUPER, 16,376 MiB VRAM/card, 184 GiB DDR5 host RAM)"
 compute_units:
-  - {id: gpu0, kind: gpu}
-  - {id: gpu1, kind: gpu}
+  - id: cpu0
+    kind: cpu
+    properties:
+      isa_family: {value: amd64, status: reported, source: "factory target profile bluezone-sm89", note: "x86_64 native Linux host"}
+  - id: gpu0
+    kind: gpu
+    properties:
+      model: {value: "NVIDIA GeForce RTX 4080 SUPER", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#gpu"}
+      architecture: {value: "Ada Lovelace", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#gpu"}
+      sm: {value: sm_89, status: vendor_stated, source: "factory target profile bluezone-sm89"}
+  - id: gpu1
+    kind: gpu
+    properties:
+      model: {value: "NVIDIA GeForce RTX 4080 SUPER", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#gpu"}
+      architecture: {value: "Ada Lovelace", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#gpu"}
+      sm: {value: sm_89, status: vendor_stated, source: "factory target profile bluezone-sm89"}
 memory_pools:
   - id: gpu_vram
     kind: device_ram
-    capacity_nominal: {value: 16, unit: GiB, status: vendor_stated}
+    capacity_nominal: {value: 16, unit: GiB, unit_basis: binary, status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory", note: "16 GiB nominal GDDR6X discrete VRAM on gpu0; 16,376 MiB reported usable by nvidia-smi"}
+    properties:
+      type: {value: "GDDR6X discrete VRAM", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory"}
+      bandwidth: {value: 736, unit: GB/s, status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory-bandwidth"}
   - id: gpu1_vram
     kind: device_ram
-    capacity_nominal: {value: 16, unit: GiB, status: vendor_stated}
+    capacity_nominal: {value: 16, unit: GiB, unit_basis: binary, status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory", note: "16 GiB nominal GDDR6X discrete VRAM on gpu1; 16,376 MiB reported usable by nvidia-smi"}
+    properties:
+      type: {value: "GDDR6X discrete VRAM", status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory"}
+      bandwidth: {value: 736, unit: GB/s, status: vendor_stated, source: "nvidia-rtx-4080-super-specs#memory-bandwidth"}
+  - id: host_ram
+    kind: host_ram
+    capacity_nominal: {value: 184, unit: GiB, unit_basis: binary, status: reported, source: "bluezone-sm89 host hardware inventory", note: "Host DDR5 system RAM on the Bluezone x86_64 node, separate from discrete GPU VRAM"}
+    properties:
+      type: {value: "DDR5 host RAM", status: reported, source: "bluezone-sm89 host hardware inventory"}
 access_paths:
   - {id: gpu0-vram, kind: direct, unit: gpu0, pool: gpu_vram}
   - {id: gpu1-vram, kind: direct, unit: gpu1, pool: gpu1_vram}
+  - {id: cpu0-host-ram, kind: direct, unit: cpu0, pool: host_ram}
+  - {id: host-ram-to-gpu0-vram, kind: transfer, origin: host_ram, destination: gpu_vram}
+  - {id: host-ram-to-gpu1-vram, kind: transfer, origin: host_ram, destination: gpu1_vram}
+  - {id: gpu0-vram-to-gpu1-vram, kind: transfer, origin: gpu_vram, destination: gpu1_vram, note: "Discrete multi-GPU peer or host-staged transfer between gpu0 and gpu1"}
+  - {id: gpu1-vram-to-gpu0-vram, kind: transfer, origin: gpu1_vram, destination: gpu_vram, note: "Discrete multi-GPU peer or host-staged transfer between gpu1 and gpu0"}
 ---
 kind: environment
 id: env/bluezone-sm89-cuda132
 hardware: hw/bluezone-sm89
 software:
+  os: {value: "Linux x86_64 (native_x86_64)", status: reported, source: "bluezone-sm89 native runtime recipe (llama-bluezone-native-runtime)"}
   machine: {value: x86_64, status: measured}
+  execution_mode: {value: native_x86_64, status: reported, source: "bluezone-sm89 native runtime ABI contract"}
+  gpu_name: {value: "NVIDIA GeForce RTX 4080 SUPER", status: reported, source: "bluezone-sm89 host hardware inventory (2 GPUs, sm_89)"}
+  gpu_count: {value: 2, status: reported, source: "bluezone-sm89 host hardware inventory"}
+  cuda: {value: '13.2', status: measured, source: "bluezone-sm89 live native runtime CUDA 13.2 series enforcement"}
   cuda_version: {value: '13.2', status: measured}
+  vram_telemetry_boundary: {value: nvidia_smi_sampled_process_vram, status: reported, source: "bluezone-sm89 lab adapter CUDA process VRAM sampler"}
 allocatable:
-  - {pool: gpu_vram, value: 16376, unit: MiB, status: measured, source: Bluezone lab}
-  - {pool: gpu1_vram, value: 16376, unit: MiB, status: measured, source: Bluezone lab}
+  - {pool: gpu_vram, value: 16376, unit: MiB, unit_basis: binary, status: measured, source: Bluezone lab}
+  - {pool: gpu1_vram, value: 16376, unit: MiB, unit_basis: binary, status: measured, source: Bluezone lab}
+  - {pool: host_ram, value: 184, unit: GiB, unit_basis: binary, status: reported, source: "bluezone-sm89 host DDR5 system RAM (excluded from per-GPU discrete VRAM accounting)"}
 ---
 kind: model
 id: model/granite-4.0-h-tiny-q2-k

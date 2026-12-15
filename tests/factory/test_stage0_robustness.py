@@ -205,8 +205,9 @@ def test_zero_vague_adjectives_and_exact_headroom_format():
     }
     collected: list[dict[str, Any]] = []
     qctx = so_stage0._QuestionContext(
-        zh=False, answers={}, host_paths=[], chosen_target=tiny_target, target_candidates=[],
-        unknown_tokens=[], catalog={}, bare_items=[], conflicts=[], advisor_options=[],
+        zh=False, answers={}, host_paths=[],
+        resolution=so_stage0.so_binding.TargetResolution(status="resolved", target=tiny_target),
+        catalog={}, bare_items=[], conflicts=[], advisor_options=[],
         need_advisor_confirmation=False, eff_streaming=True, eff_mem="2 GiB", eff_ctx=None,
         eff_mode="improve", eff_safety="L2_greedy_exact", has_explicit_mem=True, harness_has_quality=True,
     )
@@ -622,8 +623,9 @@ def test_so_stage0_omits_duplicate_1gib_option_for_small_pools(cap_gib: float, e
     }
     collected: list[dict[str, Any]] = []
     qctx = so_stage0._QuestionContext(
-        zh=False, answers={}, host_paths=[], chosen_target=target, target_candidates=[],
-        unknown_tokens=[], catalog={}, bare_items=[], conflicts=[], advisor_options=[],
+        zh=False, answers={}, host_paths=[],
+        resolution=so_stage0.so_binding.TargetResolution(status="resolved", target=target),
+        catalog={}, bare_items=[], conflicts=[], advisor_options=[],
         need_advisor_confirmation=False, eff_streaming=True, eff_mem="16 GiB", eff_ctx=None,
         eff_mode="improve", eff_safety="L2_greedy_exact", has_explicit_mem=True, harness_has_quality=True,
     )

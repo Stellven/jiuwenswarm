@@ -314,8 +314,15 @@ def _parse_docs(raw_docs: Any, so_security: Any) -> list[dict[str, Any]]:
 
 
 def _parse_compile_options(payload, ontology_dir):
+    nested = payload.get("compile_options")
+    if nested is not None and not isinstance(nested, dict):
+        raise Stage0Error("compile_options must be a JSON object")
     try:
-        return intent_compiler.compile_options(payload, ontology_dir)
+        merged = {
+            **(intent_compiler.compile_options(nested, ontology_dir) if isinstance(nested, dict) else {}),
+            **intent_compiler.compile_options(payload, ontology_dir),
+        }
+        return intent_compiler.compile_options(merged, ontology_dir) if merged else {}
     except ValueError as exc:
         raise Stage0Error(str(exc)) from None
 
@@ -566,7 +573,9 @@ class Stage0SessionStore:
 
             updated_req = dict(stored_req)
             if options:
-                updated_req["compile_options"] = {**stored_req.get("compile_options", {}), **options}
+                updated_req["compile_options"] = _parse_compile_options(
+                    {**stored_req.get("compile_options", {}), **options}, onto,
+                )
             if payload.get("text") is not None:
                 if not isinstance(payload["text"], str):
                     raise Stage0Error("Expected string for 'text'")
