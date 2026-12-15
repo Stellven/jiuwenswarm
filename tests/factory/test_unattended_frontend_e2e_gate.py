@@ -13,6 +13,10 @@ from test_deterministic_agent_replay_e2e import RUNS, _open_intake
 ORIGIN = 'http://100.95.174.50:19210'
 BUILDER = 'backend.build_cuda_decode_optimizer'
 INSPECTORS = {'factory.engine_inspector', 'factory.source_workbench'}
+SMOKE_PROMPT = (
+    'Optimize steady-state greedy decode throughput for Granite-4.0-H-Tiny on Bluezone SM89. '
+    'Keep Q4_K_M weights and F16 KV caches unchanged and preserve exact greedy parity.'
+)
 
 pytestmark = pytest.mark.skipif(os.getenv('BLUEZONE_LIVE_E2E') != '1', reason='Paid Bluezone gate is opt-in')
 
@@ -130,8 +134,9 @@ def test_unattended_frontend_bluezone_gate():
         context = browser.new_context(http_credentials={'username': 'operator', 'password': token, 'origin': ORIGIN})
         page = context.new_page()
         _open_intake(page, ORIGIN)
+        intent_text = os.getenv('E2E_PROMPT') or (SMOKE_PROMPT if shape == SMOKE_SHAPE else prompt())
         page.get_by_test_id('wave-intake-profile').select_option('bluezone-sm89')
-        page.get_by_test_id('factory-runs-wave-intake-prompt').fill(prompt())
+        page.get_by_test_id('factory-runs-wave-intake-prompt').fill(intent_text)
         page.get_by_test_id('factory-runs-fresh-bluezone-shape').select_option(choice)
         with page.expect_response(lambda res: res.request.method == 'POST'
                                   and res.url == ORIGIN + RUNS + '/fresh-bluezone', timeout=120_000) as submitted:
