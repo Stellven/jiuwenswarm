@@ -18,7 +18,7 @@ import re
 import subprocess
 from tempfile import NamedTemporaryFile
 
-from . import perf_predictor, tactics_ledger as ledger
+from . import perf_predictor, post_cartesian_predictor, tactics_ledger as ledger, targets
 from .redact import sanitize
 from .release import digest_of
 
@@ -412,6 +412,8 @@ def _prediction_inputs(combo):
     pack = {}
     for _, option in combo.selections:
         for key, value in option.prediction_inputs.items():
+            if key == 'target_bottleneck':
+                continue  # Option intent is used by the wave ranker, never the roofline.
             target, updates = (pack, value) if key == 'pack' else (inputs, {key: value})
             for field_name, setting in updates.items():
                 if field_name in target and target[field_name] != setting:
@@ -448,7 +450,7 @@ def _score(row):
     return 0
 
 
-def _kernel_priority(profile, bindings):
+def _kernel_priority(profile, bindings, *, allow_fallback=True):
     from .profile_measurements import target_scores
     from .profile_bindings import matching_share, operator_shares
 
@@ -470,6 +472,8 @@ def _kernel_priority(profile, bindings):
                 continue
             if identity in declarative:
                 matches.append(declarative[identity])
+                continue
+            if not allow_fallback:
                 continue
             name = re.sub(r"^[cdr][:_.-]", "", slot.name.lower()).replace("-", "_")
             for cc, target in scores:
@@ -779,7 +783,7 @@ def plan_dimensional_wave(
     include_stock_control: bool = True, telemetry_out: dict | None = None, fixed_controls=None,
     kernel_profile=None, kernel_profile_path=None, profile_bindings=None, release_store=None,
     model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
-    target_profile: str | None = None, quality_authority=None,
+    target_profile: str | None = None, quality_authority=None, tactic_history=None, base_commit=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -796,6 +800,10 @@ def plan_dimensional_wave(
     if profile:
         from .profile_bindings import release_bindings
 
+        reported_target = profile['provenance'].get('target_profile')
+        if reported_target and target_profile and reported_target != target_profile:
+            raise ValueError('Kernel profile targets a different wave profile')
+        target_profile = target_profile or reported_target
         profile_bindings = release_bindings(slots, store=release_store, legacy=profile_bindings)
     priority = _kernel_priority(profile, profile_bindings) if profile else None
     if max_combos is not None and (type(max_combos) is not int or max_combos < 0):
@@ -835,10 +843,29 @@ def plan_dimensional_wave(
                             if option.name != 'stock' for trait in option.cdr_traits}
                       for key, group in dimensions.items() if shape[key] > 1}
     rules = tuple(tactics_ledger or ())
+    history = None
+    if ranking_mode == 'post_cartesian':
+        history = post_cartesian_predictor.WaveHistory(
+            tactic_history, rules, slot_names=options.keys(), target_profile=target_profile,
+            model_id=quality_authority[2] if quality_authority and len(quality_authority) > 2 else None,
+            base_commit=base_commit or (screening_context or {}).get('base_commit'),
+        )
+        rules = history.rules
+    memory_budget = None
+    if history is not None and model_fully_resident and target_profile:
+        spec = targets.hardware_spec(target_profile)
+        memory_budget = spec['usable_vram_gib'] - spec['kv_reserve_gib']
+
+    def fits_resident_budget(inputs):
+        size = inputs['pack'].get('size_gb')
+        return not (memory_budget is not None and type(size) in (int, float) and size > memory_budget)
+
     stock_control = None
     if keep_stock:
         stock = VariantCombo(tuple((slot, options[slot.name]['stock']) for slot in ordered))
-        if any(option.name != 'stock' for option in baseline.values()) and _admissible_inputs(stock, rules) is not None:
+        inputs = _admissible_inputs(stock, rules)
+        if (any(option.name != 'stock' for option in baseline.values())
+                and inputs is not None and fits_resident_budget(inputs)):
             stock_control = stock
     if ranking_mode not in ('per_dimension', 'post_cartesian'):
         raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
@@ -858,6 +885,17 @@ def plan_dimensional_wave(
         for group in per_slot_opts:
             raw_total *= max(len(group), 1)
 
+        binding_affinity = (_kernel_priority(profile, profile_bindings, allow_fallback=False)
+                            if history is not None and profile else None)
+
+        def history_rank(combo, pack_id):
+            affinity = priority(combo) if priority else 0.0
+            if history is None:
+                return affinity, None
+            alignment = post_cartesian_predictor.bottleneck_alignment(combo, profile['bottleneck_class']) if profile else 0
+            evidence = max(alignment, binding_affinity(combo)) if binding_affinity else 0.0
+            return affinity + alignment, history.decision(combo.choices, pack_id, profile=profile, affinity=evidence)
+
         from itertools import islice
         if raw_total <= cartesian_cap and (not priority or ranking_mode == 'post_cartesian'):
             raw_iter = product(*per_slot_opts)
@@ -865,12 +903,25 @@ def plan_dimensional_wave(
             # Strictly bounded guard: cap per-dimension soft width by cube root of cartesian_cap AND islice
             dim_cap = max(2, int(cartesian_cap ** (1.0 / 3.0)))
             pools = []
+
+            def beam_priority(combo):
+                # A complete choice can be ranked against exact history even
+                # inside a beam when all other dimensions are pinned.
+                if len(combo.selections) == len(ordered):
+                    inputs = _prediction_inputs(combo)
+                    if inputs is None or not fits_resident_budget(inputs):
+                        return -math.inf
+                    affinity, decision = history_rank(combo, inputs['pack'].get('id'))
+                    return -math.inf if decision == 'blocked' else affinity
+                return priority(combo) if priority else 0.0
+
             for key, group in dimensions.items():
                 future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
                 soft_w = min(shape[key], dim_cap) if priority and ranking_mode == 'per_dimension' else (
                     min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
                 )
-                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor, priority))
+                pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor,
+                                             beam_priority if history is not None else priority))
             raw_iter = islice(
                 (
                     tuple(sorted((*pinned, *(pair for dim_sel in sel for pair in dim_sel)), key=lambda p: p[0].name))
@@ -880,63 +931,77 @@ def plan_dimensional_wave(
             )
 
         admissible_combos = []
+        memory_pruned_count = 0
         pruned_count = 0
         for sel in raw_iter:
             combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
-            if _admissible_inputs(combo, rules) is not None:
-                admissible_combos.append(combo)
-            else:
+            inputs = _admissible_inputs(combo, rules)
+            if inputs is None:
                 pruned_count += 1
+                continue
+            if not fits_resident_budget(inputs):
+                memory_pruned_count += 1
+                continue
+            admissible_combos.append((combo, inputs['pack'].get('id')))
 
         anchor_choices = {name: opt.name for name, opt in baseline.items()}
         stock_choices = {name: 'stock' for name in options}
-        anchors, candidates, stock_fallback = [], [], None
-        for combo in admissible_combos:
+        anchor, candidates = None, []
+        for combo, pack_id in admissible_combos:
             if combo.choices == anchor_choices:
-                anchors.append(combo)
+                anchor = combo
             elif combo.choices == stock_choices and anchor_choices != stock_choices:
-                if include_stock_control:
-                    anchors.append(combo)
-                else:
-                    stock_fallback = combo  # Skip stock from candidate budget unless parent anchor was pruned
+                stock_control = combo
             else:
-                candidates.append(combo)
-        if not anchors and stock_fallback is not None:
-            anchors.append(stock_fallback)
-        if stock_control is not None and not any(combo.choices == stock_choices for combo in anchors):
-            anchors.insert(1, stock_control)
+                candidates.append((combo, pack_id))
+        anchors = [anchor] if anchor is not None else []
+        if stock_control is not None and (include_stock_control or not anchors):
+            anchors.append(stock_control)
 
         scored = []
-        for combo in candidates:
+        history_pruned_count = revisited_count = 0
+        for combo, pack_id in candidates:
+            affinity, decision = history_rank(combo, pack_id)
+            if decision == 'blocked':
+                history_pruned_count += 1
+                continue
+            revisited_count += decision == 'revisited'
             sc = float(predictor(combo)) if predictor is not None else 0.0
-            scored.append((sc, combo))
+            scored.append((affinity, sc, combo))
         scored.sort(key=lambda item: (
-            -priority(item[1]) if priority else 0,
             -item[0],
-            sum(option is not baseline[slot.name] for slot, option in item[1].selections) if priority else 0,
-            tuple(sorted(item[1].choices.items())),
+            -item[1] if math.isfinite(item[1]) else math.inf,
+            sum(option is not baseline[slot.name] for slot, option in item[2].selections) if priority else 0,
+            tuple(item[2].choices.items()),
         ))
 
         limit = max_combos if max_combos is not None else (shape['C'] * shape['D'] * shape['R'])
-        # 100% of remaining N slots go to top-predicted new candidates + anchor(s)
         selected = list(anchors[:limit])
-        for _, combo in scored:
-            if len(selected) >= limit:
-                break
-            selected.append(combo)
+        anchor_count = len(selected)
+        budget = limit - anchor_count
+        ranked = [combo for _, _, combo in scored]
+        if history is not None:
+            groups = {dim: tuple(slot.name for slot in group) for dim, group in dimensions.items()
+                      if shape[dim] > 1 and any(len(slot.options) > 1 for slot in group)}
+            selected.extend(post_cartesian_predictor.select_diverse(ranked, groups, budget))
+        else:
+            selected.extend(ranked[:budget])
 
         if telemetry_out is not None:
             telemetry_out.update({
                 'ranking_mode': ranking_mode,
                 **({'kernel_bottleneck': profile['bottleneck_class']} if priority else {}),
                 'raw_cartesian_count': raw_total,
-                'pruned_count': pruned_count,
-                'admissible_count': len(admissible_combos),
+                'pruned_count': pruned_count + memory_pruned_count + history_pruned_count,
+                'admissible_count': len(admissible_combos) - history_pruned_count,
                 'surviving_count': len(selected),
-                'anchor_count': len(anchors),
-                'new_candidate_count': max(0, len(selected) - len(anchors)),
+                'anchor_count': anchor_count,
+                'new_candidate_count': len(selected) - anchor_count,
+                **(dict(history_pruned_count=history_pruned_count, memory_pruned_count=memory_pruned_count,
+                        history_revisited_count=revisited_count) if history is not None else {}),
                 'top_scored': [
-                    {'choices': dict(c.choices), 'score': round(s, 4)} for s, c in scored[:min(12, len(scored))]
+                    {'choices': c.choices, 'score': round(s, 4) if math.isfinite(s) else None}
+                    for _, s, c in scored[:12]
                 ],
             })
         return selected

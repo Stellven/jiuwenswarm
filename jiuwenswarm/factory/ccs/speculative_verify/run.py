@@ -71,17 +71,21 @@ def main() -> None:
     cap = packet.get('capability')
     inputs = packet.get('inputs') or {}
     if cap in {'locate_hooks', 'local_patch_check'}:
-        reply = dispatch_actor_tool(
-            packet,
-            default_patterns=DOMAIN_HOOK_PATTERNS,
-        )
+        reply = dispatch_actor_tool(cap, inputs, domain_patterns=DOMAIN_HOOK_PATTERNS)
         print(json.dumps(reply))
         return
     if cap == 'verify':
-        out = verify(inputs)
-        print(json.dumps(dict(state='succeeded' if out['done'] else 'failed', outputs=out)))
-        return
-    print(json.dumps(dict(state='failed', error=f'Unknown capability: {cap}')))
+        try:
+            out = verify(inputs)
+            for row in out['checks']:
+                row['stage'] = 'native CC execution'
+            print(json.dumps(dict(outcome='ok', outputs=out)))
+            return
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            error = str(exc)
+    else:
+        error = f'Unknown capability: {cap}'
+    print(json.dumps(dict(outcome='error', error=dict(code='INVALID_INPUT', message=error))))
 
 
 if __name__ == '__main__':

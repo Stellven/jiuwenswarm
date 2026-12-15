@@ -38,18 +38,20 @@ def main() -> None:
     packet = json.loads(sys.stdin.read() or '{}')
     cap = packet.get('capability')
     inputs = packet.get('inputs') or {}
-    if cap == 'analyze_profile':
-        prof = dict(inputs.get('profile') or {})
-        if prof.get('achieved_bw_gbs') is not None and prof.get('bw_utilization_pct') is None:
-            prof['bw_utilization_pct'] = round(float(prof['achieved_bw_gbs']) / GB10_PEAK_BW_GBS * 100.0, 1)
-        out = summarize_bottlenecks_for_actor(prof)
-        print(json.dumps(dict(state='succeeded', outputs=out)))
-        return
-    if cap == 'check_parity_gate':
-        out = check_parity_gate(inputs)
-        print(json.dumps(dict(state='succeeded' if out['passed'] else 'failed', outputs=out)))
-        return
-    print(json.dumps(dict(state='failed', error=f'Unknown capability: {cap}')))
+    try:
+        if cap == 'analyze_profile':
+            prof = dict(inputs.get('profile') or {})
+            if prof.get('achieved_bw_gbs') is not None and prof.get('bw_utilization_pct') is None:
+                prof['bw_utilization_pct'] = round(float(prof['achieved_bw_gbs']) / GB10_PEAK_BW_GBS * 100.0, 1)
+            out = summarize_bottlenecks_for_actor(prof)
+        elif cap == 'check_parity_gate':
+            out = check_parity_gate(inputs)
+        else:
+            raise ValueError(f'Unknown capability: {cap}')
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        print(json.dumps(dict(outcome='error', error=dict(code='INVALID_INPUT', message=str(exc)))))
+    else:
+        print(json.dumps(dict(outcome='ok', outputs=out)))
 
 
 if __name__ == '__main__':

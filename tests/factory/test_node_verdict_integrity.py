@@ -362,19 +362,19 @@ def test_retired_sealed_verifier(store, tmp_path, folder, capability):
         )
 
 
-@pytest.mark.parametrize('subject', ['checkout', 'index'])
+@pytest.mark.parametrize('subject', ['checkout', 'observed_checkout', 'index'])
 def test_live_source_pin(store, checkout, monkeypatch, subject):
     from jiuwenswarm.factory.ccs.muse_nvfp4_reader.tests import muse_pack_fixture
 
     store.create_task(dict(task_id='live', objective='verify pins', source=dict(subpath='src')))
     monkeypatch.setenv('FACTORY_HOME', str(store.home))
     monkeypatch.setenv('FACTORY_TASK_ID', 'live')
-    if subject == 'checkout':
+    if subject in ('checkout', 'observed_checkout'):
         root = store.home / 'agent-workspace/src'
         shutil.copytree(checkout, root)
         commit = git(root, 'rev-parse', 'HEAD')
         entry = dict(verifier='factory.engine_inspector.verify_source', inputs=dict(expected_commit=commit))
-        inputs = dict(commit=commit)
+        inputs = {'commit' if subject == 'checkout' else 'observed_commit': commit}
         changed = root / 'a.c'
     else:
         index = muse_pack_fixture.make_checkpoint(store.home / 'checkpoint')

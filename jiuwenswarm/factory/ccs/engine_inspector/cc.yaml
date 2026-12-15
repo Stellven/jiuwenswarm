@@ -1,6 +1,6 @@
 cc: '2'
 id: factory.engine_inspector
-version: 1.3.2
+version: 1.3.3
 bindings:
   image_measurement:
     kind: native
@@ -30,10 +30,13 @@ capabilities:
     needs: [python]
     changes: [workspace.read, process.exec]
   verify_source:
-    guarantees: [fresh_verdict]
+    guarantees: [fresh_verdict, 'candidate_input_alias:commit', 'candidate_input_alias:observed_commit']
     using: verifier
-    does: Inspect the owned checkout and require a clean HEAD matching the cited revision and the pinned stock commit.
-    takes: {commit: text, expected_commit: text}
+    does: Re-read the owned checkout and require a clean HEAD matching the task or checker pin and any cited revision.
+    takes:
+      expected_commit: {kind: text, optional: true, description: Required when the task has no source pin.}
+      commit: {kind: text, optional: true, description: Legacy name for a cited revision.}
+      observed_commit: {kind: text, optional: true, description: Revision cited by the actor's inspection.}
     gives: {done: json, checks: json}
     needs: [python]
     changes: [workspace.read, process.exec]

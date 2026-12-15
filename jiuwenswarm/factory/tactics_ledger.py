@@ -9,6 +9,7 @@ Adapted from uSmith (arXiv:2612.02898, Sec. 3.1):
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import time
 
@@ -118,11 +119,16 @@ def record_tactic(store, task_id: str, tactic: dict) -> dict:
         lesson=str(tactic.get('lesson') or ''),
         evidence_ids=list(tactic.get('evidence_ids') or ()),
     )
-    for key in ('target_profile', 'model_id', 'gate_policy', 'candidate_request_id', 'quality_evidence_id'):
+    for key in ('target_profile', 'model_id', 'base_commit', 'kernel_bottleneck', 'gate_policy',
+                'candidate_request_id', 'quality_evidence_id'):
         if (value := tactic.get(key)) is not None:
             if not isinstance(value, str) or not value:
                 raise ValueError(f'{key} must be a nonempty identifier')
             entry[key] = value
+    if (gain := tactic.get('decode_gain_pct')) is not None:
+        if type(gain) not in (float, int) or not math.isfinite(gain):
+            raise ValueError('decode_gain_pct must be a finite matched decode gain')
+        entry['decode_gain_pct'] = gain
     if (traits := tactic.get('cdr_traits')) is not None:
         if not isinstance(traits, (list, tuple)) or any(not isinstance(trait, str) or not trait for trait in traits):
             raise ValueError('cdr_traits must list active trait identifiers')
@@ -199,10 +205,10 @@ def list_tactics(
     return filtered
 
 
-def matrix_negative_rules(store=None) -> list[dict]:
+def matrix_negative_rules(store=None, *, history=None) -> list[dict]:
     """Use the latest outcome per tactic; older failures can be superseded."""
     latest = {}
-    for row in list_tactics(store, limit=None):
+    for row in list_tactics(store, limit=None) if history is None else history:
         latest.setdefault(row.get('tactic_id'), row)
     return [row for row in latest.values() if row.get('outcome') in MATRIX_NEGATIVE_OUTCOMES]
 

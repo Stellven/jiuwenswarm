@@ -3425,10 +3425,10 @@ class NodeChecks:
         return declaration['capabilities'][verifier['capability']], declaration['defs']
 
     def _admit_subject_inputs(self, entry, verifier, inputs, worker_keys, records):
-        """The verifier inputs a worker may supply: required subject ports of the verifier, never a policy input.
+        """The verifier inputs a worker may supply: required subject ports or explicit candidate aliases.
 
-        The contract owns policy (pinned values: targets, tolerances, switches); an optional port the contract did
-        not pin is a policy switch and is refused, as is a key the verifier does not take. For an evidence output
+        The contract owns policy (pinned values: targets, tolerances, switches). Undeclared keys and optional
+        policy inputs are refused. For an evidence output
         each supplied subject value must be one of the cited records (``records``). Returns the subject keys."""
         pinned = set(entry.get('inputs') or {})
         keys = sorted(set(worker_keys or ()) - pinned)
@@ -3437,13 +3437,15 @@ class NodeChecks:
         if not verifier:
             raise CheckError(f'Output {entry["name"]} has no capsule verifier to take verifier_inputs')
         from jiuwenswarm.ccv2.ccv2 import port
+        from .node_contract import candidate_input_aliases
         capability, defs = self._capability_spec(verifier)
         takes = capability['takes']
+        aliases = candidate_input_aliases(capability, defs) if records is not None else ()
         problems = []
         for key in keys:
             if key not in takes:
                 problems.append(f'{key} is not an input of {verifier["cc"]}.{verifier["capability"]}')
-            elif port(takes[key], defs)['optional']:
+            elif port(takes[key], defs)['optional'] and key not in aliases:
                 problems.append(f'{key} is an optional (policy) input; only the node contract may set it')
         if problems:
             guidance = (' For a diff check, submit the checkout as the candidate and omit guessed verifier '
@@ -3507,12 +3509,15 @@ class NodeChecks:
 
         A sealed capability with several required inputs can identify its candidate with
         guarantees: [candidate_input:<port>]. A single unpinned required input is unambiguous.
+        Optional aliases require at least one unpinned value and all supplied aliases must agree.
         Without a unique subject, independent capsule verdicts cannot form an accepted set.
         """
         from urllib.parse import unquote, urlsplit
         from jiuwenswarm.ccv2.ccv2 import port
+        from .node_contract import candidate_input_aliases
 
         capability, defs = self._capability_spec(verifier)
+        aliases = candidate_input_aliases(capability, defs)
         required = [key for key, spec in capability['takes'].items()
                     if key not in entry.get('inputs', {}) and not port(spec, defs)['optional']]
         selected = [g.removeprefix('candidate_input:') for g in capability['guarantees']
@@ -3520,6 +3525,13 @@ class NodeChecks:
         if selected and (len(selected) != 1 or selected[0] not in required):
             raise CheckError(f'{entry["verifier"]}: candidate_input must name one required unpinned input')
         keys = selected or required
+        if aliases:
+            keys = [key for key in aliases if key in inputs and key not in entry.get('inputs', {})]
+            if not keys:
+                raise CheckError(f'{entry["verifier"]}: supply a cited candidate input via one of {", ".join(aliases)}')
+            if any(inputs[key] != inputs[keys[0]] for key in aliases if key in inputs):
+                raise CheckError(f'{entry["verifier"]}: candidate input aliases must agree')
+            keys = keys[:1]
         if len(keys) != 1 or keys[0] not in inputs:
             return None
         value = inputs[keys[0]]
