@@ -36,6 +36,8 @@ from . import ai_planner, footage, requirements as req
 ROUNDS = 3
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
+FULL_DOCUMENT_MAX_BYTES = 32 * 1024
+FULL_DOCUMENT_READ_FORMAT = 'intent.full-document-read/1'
 RESOURCE_ID = re.compile(r'[a-z0-9][a-z0-9-]*')
 RESOURCE_ROLES = {
     'doc': ('reference', 'design_spec', 'paper', 'policy_note', 'benchmark_spec'),
@@ -235,6 +237,55 @@ def _run_cli(args: list[str], *, onto: Path | None = None, timeout: int = 120) -
         timeout=timeout,
         check=False,
     )
+
+
+def verify_full_document_receipt(receipt: bytes, doc_id: str, data: bytes) -> dict:
+    """Check a native receipt's whole UTF-8 byte range against the supplied bytes."""
+    read = json.loads(receipt)
+    text = data.decode('utf-8')
+    expected = dict(schema=FULL_DOCUMENT_READ_FORMAT, doc_id=doc_id, text_sha256=_sha(data),
+                    size_bytes=len(data), char_count=len(text), read_byte_ranges=[[0, len(data)]])
+    if (not data or not isinstance(read, dict) or any(read.get(key) != value for key, value in expected.items())
+            or any(type(read[key]) is not int for key in ('size_bytes', 'char_count'))
+            or any(type(pos) is not int for pos in read['read_byte_ranges'][0])):
+        raise ValueError('Intent full-read receipt does not cover the exact pinned bytes')
+    return read
+
+
+def read_full_document(work_dir: str | Path, doc_id: str, *, max_bytes: int = FULL_DOCUMENT_MAX_BYTES,
+                       ontology_dir: str | Path | None = None) -> tuple[str, bytes]:
+    """Run native read-doc on the grounded snapshot without writing any read state."""
+    if (not isinstance(doc_id, str) or not RESOURCE_ID.fullmatch(doc_id)
+            or type(max_bytes) is not int or not 0 < max_bytes <= FULL_DOCUMENT_MAX_BYTES):
+        raise ValueError('Required Intent document needs a logical ID and a valid byte budget')
+    proc = _run_cli(['read-doc', '--work-dir', str(Path(work_dir).resolve()), doc_id,
+                     '--full-receipt', str(max_bytes)], onto=ontology_root(ontology_dir))
+    if proc.returncode or len(proc.stdout) > 6 * max_bytes + 4096:
+        raise ValueError('Native Intent full read could not verify the exact pinned document')
+    lines = proc.stdout.split('\n')
+    if len(lines) != 3 or lines[-1]:
+        raise ValueError('Native Intent full read returned an invalid result')
+    text = json.loads(lines[1])
+    if not isinstance(text, str) or len(data := text.encode('utf-8')) > max_bytes:
+        raise ValueError('Native Intent full read returned text outside its byte budget')
+    receipt = (lines[0] + '\n').encode('utf-8')
+    verify_full_document_receipt(receipt, doc_id, data)
+    return text, receipt
+
+
+def _keep_full_document_receipt(directory: Path, doc_id: str, receipt: bytes) -> None:
+    path = directory / 'extracted_docs' / f'{doc_id}.full-read.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        temp.write_bytes(receipt)
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != len(receipt) or path.read_bytes() != receipt:
+                raise ValueError('Existing native Intent full-read receipt differs from the grounded snapshot')
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def doctor(*, ontology_dir: str | Path | None = None, target: str = DEFAULT_TARGET) -> dict[str, Any]:
@@ -1332,11 +1383,16 @@ async def compile_intent(
     past_context: str | None = None,
     delivery_mode: str | None = None,
     delivery_count: int | None = None,
+    required_document_reads: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     onto = ontology_root(ontology_dir)
     if directory is None:
         raise TypeError('compile_intent requires directory')
+    if required_document_reads:
+        previous = Path(directory) / 'extracted_docs'
+        if any(previous.glob('*.read.json')) or any(previous.glob('*.full-read.json')):
+            raise ValueError('Required Intent reads need a new run when an existing read receipt is present')
     if packs is not None:
         packs = [packs] if isinstance(packs, (str, dict)) else list(packs)
     options = compile_options({k: v for k, v in {
@@ -1577,6 +1633,23 @@ async def compile_intent(
 
     feedback: dict[str, Any] | None = None
     tool_context = []
+    required_context = []
+    try:
+        for doc_id, limit in (required_document_reads or {}).items():
+            text, receipt = await asyncio.to_thread(
+                read_full_document, run.directory, doc_id, max_bytes=limit, ontology_dir=onto,
+            )
+            if json.loads(receipt)['ground_sha256'] != _sha(ground_text):
+                raise ValueError('Required Intent document was read from a different grounding snapshot')
+            required_context.append(f'## Required Intent document ({doc_id})\n{text}')
+            if len('\n\n'.join(required_context)) > MAX_TOOL_CONTEXT_CHARS:
+                raise ValueError('Required Intent documents exceed the prompt budget')
+            _keep_full_document_receipt(run.directory, doc_id, receipt)
+            record['tool_calls'].append(dict(kind='read_doc', args_summary=doc_id, ok=True, required=True,
+                                             receipt_sha256=_sha(receipt)))
+            run.save_record(record)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return run.fail(run.scrub(str(exc)), phase='grounding', task_id=request_id)
     if notes:
         record['resource_notes'] = notes
         _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True))
@@ -1597,7 +1670,7 @@ async def compile_intent(
                     inspected_yaml,
                     onto=onto,
                     feedback=feedback,
-                    tool_context=tool_context,
+                    tool_context=required_context + tool_context,
                     chunked_docs=chunked_docs,
                     past_context=eff_past_context or None,
                 )

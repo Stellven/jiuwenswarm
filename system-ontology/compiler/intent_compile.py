@@ -3,7 +3,7 @@
     python -B intent_compile.py doctor [--ontology DIR] [--target SPEC_ID]
     python -B intent_compile.py ground (--task-dir DIR | --input FILE | --text TEXT) --out-dir DIR [--id ID] [--ontology DIR] [--target SPEC_ID] [--repo URL] [--revision REV] [--doc SPEC ...] [--dataset SPEC ...] [--code-dir SPEC]
     python -B intent_compile.py type <node_type_id> [<id> ...] [--ontology DIR]
-    python -B intent_compile.py read-doc --work-dir DIR <doc_id> [--chunk C1[,C2] | --offset N --limit N]
+    python -B intent_compile.py read-doc --work-dir DIR <doc_id> [--chunk C1[,C2] | --offset N --limit N | --full-receipt MAX_BYTES]
     python -B intent_compile.py check-digest --work-dir DIR --digest FILE [FILE ...] [--strict]
     python -B intent_compile.py verify --work-dir DIR [--ontology DIR] [--target SPEC_ID] [--strict-docs] [--allow-undigested-docs]
     python -B intent_compile.py review-brief --work-dir DIR
@@ -635,7 +635,16 @@ def _record_read(chunk_file, doc_id, chunk_ids):
 
 
 def _ingestion_guard(work, strict_docs, allow_undigested):
-    chunk_files = sorted((work / 'extracted_docs').glob('*.chunks.json'))
+    docs = work / 'extracted_docs'
+    full_reads = set()
+    for path in sorted(docs.glob('*.full-read.json')):
+        import full_document
+        doc_id = path.name.removesuffix('.full-read.json')
+        if not full_document.verified(work, doc_id):
+            print(f'[INGESTION_GUARD] Full read for "{doc_id}" differs from its grounded snapshot.')
+            return 1
+        full_reads.add(doc_id)
+    chunk_files = sorted(docs.glob('*.chunks.json'))
     if not chunk_files:
         return 0
     if allow_undigested:
@@ -654,7 +663,7 @@ def _ingestion_guard(work, strict_docs, allow_undigested):
         receipt = _fresh_state(chunk_file, 'receipt', chunks_sha)
         if not _valid_receipt(receipt, doc_id):
             receipt = {}
-        read = _read_chunk_ids(chunk_file, chunks_sha)
+        read = chunk_ids if doc_id in full_reads else _read_chunk_ids(chunk_file, chunks_sha)
         if not chunk_ids or not (receipt or chunk_ids <= read):
             print(f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested (run check-digest) or fully read (run read-doc) for the current ground snapshot.')
             blocked = True
@@ -669,6 +678,22 @@ def cmd_read_doc(args):
     import ground_core as ground
 
     work = pathlib.Path(args.work_dir).resolve()
+    if args.full_receipt is not None:
+        import full_document
+        import yaml
+
+        if any(value is not None for value in (args.chunk, args.offset, args.limit)):
+            print('[ERROR] --full-receipt requires an unsliced read', file=sys.stderr)
+            return 1
+        try:
+            receipt, text = full_document.read(work, args.doc_id, args.full_receipt)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError):
+            print('[ERROR] Full read could not verify the exact pinned document', file=sys.stderr)
+            return 1
+        print(json.dumps(receipt))
+        print(json.dumps(text))
+        return 0
+
     chunk_file = work / 'extracted_docs' / f'{args.doc_id}.chunks.json'
     try:
         doc = ground.load_doc(work, args.doc_id)
@@ -949,6 +974,8 @@ def main():
     p_rd.add_argument('--chunk', default=None, help='Chunk id(s) to print, e.g. C1 or C1,C2')
     p_rd.add_argument('--offset', type=int, default=None, help='Start character offset into the chunked text')
     p_rd.add_argument('--limit', type=int, default=None, help=f'Characters to print (default {READ_DOC_DEFAULT_LIMIT}, max {READ_DOC_MAX_LIMIT})')
+    p_rd.add_argument('--full-receipt', type=int, metavar='MAX_BYTES',
+                      help='Emit a full UTF-8 byte receipt and exact text as two JSON lines, without writing read state')
     p_rd.set_defaults(func=cmd_read_doc)
 
     p_cd = sub.add_parser('check-digest', help='Validate intent.resource-digest/1 files: every verbatim quote must exist in its chunk; warn on uncovered hard signals.')

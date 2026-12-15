@@ -455,7 +455,7 @@ def write_doc_chunks(work_dir, doc_chunks):
     return written
 
 
-def load_doc(work_dir, doc_id):
+def load_doc(work_dir, doc_id, *, snapshot=None):
     """Load one grounded document as {doc_id, role, tier, chunks} from its chunk file or inline ground.yaml text."""
     if not RES_ID_RE.match(str(doc_id)):
         raise PreflightError(f'invalid document id "{doc_id}" (must match ^[a-z0-9][a-z0-9-]*$)')
@@ -463,13 +463,15 @@ def load_doc(work_dir, doc_id):
     chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
     ground_file = work / 'ground.yaml'
     try:
-        if chunk_file.is_file():
-            payload = json.loads(chunk_file.read_text(encoding='utf-8'))
+        packet, chunk_bytes = snapshot if snapshot is not None else (None, None)
+        if chunk_bytes is not None or (snapshot is None and chunk_file.is_file()):
+            payload = json.loads(chunk_bytes if snapshot is not None else chunk_file.read_text(encoding='utf-8'))
             chunks = payload.get('chunks') if isinstance(payload, dict) else None
             if not isinstance(chunks, list) or not chunks:
                 raise PreflightError(f'document "{doc_id}": chunk file has no chunks')
             return dict(payload, tier='chunked')
-        packet = yaml.safe_load(ground_file.read_text(encoding='utf-8')) if ground_file.is_file() else {}
+        if snapshot is None:
+            packet = yaml.safe_load(ground_file.read_text(encoding='utf-8')) if ground_file.is_file() else {}
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
         raise PreflightError(f'document "{doc_id}": grounded files are unreadable ({exc})') from exc
     if not isinstance(packet or {}, dict):
