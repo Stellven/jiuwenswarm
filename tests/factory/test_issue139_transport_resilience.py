@@ -240,3 +240,16 @@ def test_http_400_consumes_logical_tries_without_transport_retry(planned, bridge
     assert all('failure_classification' not in e for e in ended)
     assert state['finalize_tries']['integrate'] == SCHEDULER_TRIES
     assert state['parallel_stuck']['integrate'] == 'tries'
+
+
+def test_http_400_after_a_scheduler_tool_does_not_replay_the_turn(planned, bridge, scheduler_runner):
+    script, requests = bridge
+    script.extend([tool_message('brief', 'factory.scheduler', 'brief', {'node_id': 'integrate'}), 400])
+    controller = Controller(store=planned, scheduler=scheduler_runner)
+    state = controller._load('pf')
+    assert controller._run_scheduler_node('pf', state, 'integrate')
+    assert len(requests) == 2 and not script
+    assert any(message.get('tool_call_id') == 'brief' for message in requests[-1]['messages'])
+    [ended] = scheduler.turn_outcomes(planned, 'pf')
+    assert ended['outcome'] == 'model_delivery_unknown'
+    assert run_pause.current(planned, 'pf')

@@ -25,8 +25,9 @@ Each task has its own profile (``<home>/scheduler-agent/<task>``: workspace, cap
 ``mcp.toml``), so two runs in one factory home never share a task-specific configuration. The
 controller issues one turn token per turn (``scheduler.issue_turn``) and passes it as
 ``FACTORY_SCHEDULER_TURN``; admission rechecks it. The subprocess deadline is capped by the run's
-remaining wall-clock budget. Exit codes: 0 completed, 75 exhausted transport retries,
-78 model capacity unavailable, 124 timed out, 1 failed.
+remaining wall-clock budget. Exit codes: 0 completed, 65 rejected model reply, 69 unavailable,
+75 exhausted transport retries, 76 uncertain model delivery, 78 model capacity unavailable,
+124 timed out, 1 failed.
 """
 from __future__ import annotations
 
@@ -42,13 +43,21 @@ import sys
 import time
 import uuid
 
-from .transport import MODEL_CAPACITY_UNAVAILABLE, TRANSIENT_TRANSPORT
+from .transport import (
+    INVALID_MODEL_REPLY, INVALID_MODEL_REQUEST, MODEL_CAPACITY_UNAVAILABLE, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 TURN_TIMEOUT_S = 900
 UNAVAILABLE = 69  # EX_UNAVAILABLE: the model API is not configured, so the turn never started
 TRANSPORT_EXHAUSTED = 75  # EX_TEMPFAIL: the model bridge retry budget is exhausted
 CAPACITY_UNAVAILABLE = 78
+MODEL_STOP_EXIT_CODES = {
+    INVALID_MODEL_REPLY: 65,
+    TRANSIENT_TRANSPORT: TRANSPORT_EXHAUSTED,
+    MODEL_DELIVERY_UNKNOWN: 76,
+    MODEL_CAPACITY_UNAVAILABLE: CAPACITY_UNAVAILABLE,
+}
 CAPSULES = Path(__file__).with_name('scheduler_ccs')
 
 
@@ -163,7 +172,14 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     calls[name] = calls.get(name, 0) + 1
                 if kind in {'chat.error', 'error'}:
                     code = payload.get('code')
-                    outcome = code if code in (TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE) else 'stream_error'
+                    # The SDK has already decided which individual calls it can retry.
+                    # An unclassified stream failure cannot authorize replay of the turn.
+                    if code == INVALID_MODEL_REQUEST and not calls:
+                        outcome = 'stream_error'
+                    else:
+                        outcome = (code if isinstance(code, str) and code in MODEL_STOP_EXIT_CODES
+                                   else MODEL_DELIVERY_UNKNOWN)
+                    break
                 usage = payload.get('usage') or payload.get('tokens')
                 if isinstance(usage, dict):
                     for uk, uv in usage.items():
@@ -180,8 +196,7 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                             emit({'event': 'turn.early_exit', 'reason': 'admitted', 'node_id': node_id})
                             break
             emit({'event': 'turn.end', 'node_id': node_id})
-            if outcome not in (TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE):
-                outcome = 'error' if outcome == 'stream_error' else 'ok'
+            outcome = {'error': 'ok', 'stream_error': 'error'}.get(outcome, outcome)
     finally:
         telemetry_emit(Path(home).resolve(), 'scheduler.turn', task_id, node_id=node_id, attempt=attempt,
                        duration_ms=(clock() - started) * 1000, tool_calls=calls, tokens=tokens, outcome=outcome,
@@ -276,8 +291,7 @@ def main(argv=None):
     except asyncio.TimeoutError:
         outcome = 'timeout'
     print(json.dumps({'node_id': args.node, 'outcome': outcome}))
-    return {'ok': 0, 'timeout': 124, TRANSIENT_TRANSPORT: TRANSPORT_EXHAUSTED,
-            MODEL_CAPACITY_UNAVAILABLE: CAPACITY_UNAVAILABLE}.get(outcome, 1)
+    return {'ok': 0, 'timeout': 124, **MODEL_STOP_EXIT_CODES}.get(outcome, 1)
 
 
 if __name__ == '__main__':

@@ -165,6 +165,63 @@ async def test_scheduler_exhaustion_pauses_without_spending_another_turn(offline
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
+@pytest.mark.parametrize(('failure', 'status', 'outcome'), [
+    ('unknown', 424, 'model_delivery_unknown'),
+    ('rejected', 422, 'invalid_model_reply'),
+    ('later_503', 503, 'model_delivery_unknown'),
+])
+async def test_scheduler_pauses_without_replaying_an_earlier_effect(
+        offline_bridge, tmp_path, monkeypatch, failure, status, outcome):
+    bridge = offline_bridge
+    if failure == 'later_503':
+        bridge.scenario([PROPOSAL, OVERLOAD, PROPOSAL, FINAL],
+                        accounts=['ready', 'ready', 'pre_disconnect', 'ready'])
+    else:
+        failed = failed_native_turn('other') if failure == 'unknown' else REPLIES['malformed']
+        bridge.scenario([PROPOSAL, failed, PROPOSAL, FINAL])
+    monkeypatch.setattr(scheduler_agent, 'configure', lambda *_: bridge.mcp)
+    real_turn = scheduler_agent.turn
+    loop = asyncio.get_running_loop()
+
+    async def same_loop(*args, **kwargs):
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(real_turn(*args, **kwargs), loop))
+
+    monkeypatch.setattr(scheduler_agent, 'turn', same_loop)
+    task, node = 'scheduler-effect', 'inspect'
+    calls = []
+
+    def runner(home, task_id, node_id, *, attempt, **_):
+        calls.append(attempt)
+        return scheduler_agent.main(['--home', str(home), '--task', task_id, '--node', node_id,
+                                     '--attempt', str(attempt)])
+
+    def drive():
+        from jiuwenswarm.factory.store import Store
+
+        with Store(tmp_path / 'factory') as store:
+            write_task(store, tmp_path, task, [node])
+            controller = Controller(store=store, grants=['process.exec'], scheduler=runner)
+            state = controller._load(task)
+            assert controller._run_scheduler_node(task, state, node)
+            assert calls == [1]
+            [ended] = scheduler.turn_outcomes(store, task)
+            assert ended['outcome'] == ended['failure_classification'] == outcome
+            assert run_pause.current(store, task)
+            assert asyncio.run(controller.resume(task))['outcome'] == 'paused'
+
+    await asyncio.to_thread(drive)
+    assert calls == [1] and bridge.effects() == [{'effect': 'fixture_lookup'}]
+    [(_, first, _), (history, last, _)] = bridge.packets
+    assert [first.status_code, last.status_code] == [200, status]
+    assert last.headers['x-should-retry'] == 'false'
+    call_id = first.json()['choices'][0]['message']['tool_calls'][0]['id']
+    assert [m['tool_call_id'] for m in history['messages'] if m['role'] == 'tool'] == [call_id]
+    assert [row['model'] for row in bridge.native('turn/start')] == [MODEL, MODEL]
+    assert bridge.attempts()[-1]['response_sha256'] == hashlib.sha256(last.content).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
 @pytest.mark.parametrize(('case', 'status', 'code', 'eligibility'), [
     ('delta', 424, 'model_capacity_unavailable', 'output_observed'),
     ('plan', 424, 'model_capacity_unavailable', 'output_observed'),

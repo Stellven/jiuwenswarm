@@ -25,7 +25,7 @@ import json
 import os
 import time
 
-from .transport import MODEL_CAPACITY_UNAVAILABLE, TRANSIENT_TRANSPORT
+from .transport import INVALID_MODEL_REPLY, MODEL_CAPACITY_UNAVAILABLE, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT
 from .variant_matrix import parse_dimension_shape
 
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
@@ -47,7 +47,8 @@ MISSING_FINAL_REASON = 'scheduler finished successfully without recording a fina
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE)
+                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT, MODEL_CAPACITY_UNAVAILABLE,
+                 MODEL_DELIVERY_UNKNOWN, INVALID_MODEL_REPLY)
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -1177,7 +1178,7 @@ def hmac_equal(a, b):
 
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
-    from .scheduler_agent import CAPACITY_UNAVAILABLE, TRANSPORT_EXHAUSTED
+    from .scheduler_agent import MODEL_STOP_EXIT_CODES
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
@@ -1186,8 +1187,7 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
     refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
     detail = dict(proposals=len(mine), refusals=len(refusals))
-    transport_failure = {TRANSPORT_EXHAUSTED: TRANSIENT_TRANSPORT,
-                         CAPACITY_UNAVAILABLE: MODEL_CAPACITY_UNAVAILABLE}.get(returncode)
+    transport_failure = next((outcome for outcome, code in MODEL_STOP_EXIT_CODES.items() if code == returncode), None)
     if transport_failure:
         detail['failure_classification'] = transport_failure
     for refusal in refusals:
@@ -1250,17 +1250,23 @@ def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None, error=
                                         outcome=found, returncode=returncode, at=time.time(), **detail),
         host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler'),
         limitations='The outcome of one scheduler turn; the proposal records hold the detail.'))
-    if found == 'host_error':
+    reason = _turn_pause_reason(row['values'])
+    if reason:
         from .run_pause import pause
-        pause(host, task_id, _host_error_reason(row['values']), by='scheduler')
-    if detail.get('failure_classification') == MODEL_CAPACITY_UNAVAILABLE:
-        from .run_pause import pause
-        pause(host, task_id, f'Scheduler model capacity unavailable on node {issued["node_id"]}', by='scheduler')
+        pause(host, task_id, reason, by='scheduler')
     return dict(row['values'], obs_id=row['obs_id'])
 
 
-def _host_error_reason(outcome):
-    return f'Host validation failed for node {outcome["node_id"]}: ' + ', '.join(outcome['problems'])
+def _turn_pause_reason(turn):
+    node = turn['node_id']
+    if turn['outcome'] == 'host_error':
+        return f'Host validation failed for node {node}: ' + ', '.join(turn['problems'])
+    return {
+        TRANSIENT_TRANSPORT: f'Scheduler model bridge retries exhausted on node {node}',
+        MODEL_CAPACITY_UNAVAILABLE: f'Scheduler model capacity unavailable on node {node}',
+        MODEL_DELIVERY_UNKNOWN: f'Scheduler model delivery uncertain on node {node}. Reconcile before resuming.',
+        INVALID_MODEL_REPLY: f'Scheduler model reply rejected on node {node}. Review retained evidence before resuming.',
+    }.get(turn.get('failure_classification'))
 
 
 def seal_admitted_turn(store, task_id, node_id):
@@ -1287,16 +1293,16 @@ def reconcile_turns(store, task_id, running=()):
     nodes in ``running`` are still in flight in this controller (a parallel run) and stay open."""
     host = getattr(store, '_store', store)
     from . import run_pause
-    # A controller may have stopped after committing the host error but before recording its pause.
+    # A controller may have stopped after committing the outcome but before recording its pause.
     # A subsequent operator resume acknowledges that pause; replay must never undo it.
     pauses = _host_records(host, task_id, run_pause.KIND)
     for _, values, rowid in _host_records(host, task_id, TURN_END_KIND):
-        if values['outcome'] != 'host_error':
+        reason = _turn_pause_reason(values)
+        if not reason:
             continue
         prior = next((p for _, p, seq in reversed(pauses) if seq < rowid), None)
         if prior and prior['action'] == 'pause':
             continue
-        reason = _host_error_reason(values)
         if not any(seq > rowid and p['action'] == 'pause' and reason in p['reason'] for _, p, seq in pauses):
             from .scheduler_actions import _pause_request
             _pause_request(host, task_id, reason)

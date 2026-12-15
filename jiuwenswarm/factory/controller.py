@@ -1109,8 +1109,6 @@ class Controller:
                 else:
                     tries[tag] = attempt - 1
                 self._save(task_id, state)
-                if outcome == TRANSIENT_TRANSPORT:
-                    pause(self.store, task_id, f'Scheduler model bridge retries exhausted on node {key}', by='scheduler')
                 return
             # Only a completed finalize on the still-current brief owes this exact final.
             if (not check and outcome in {'missing_final', 'admitted', 'revised'}

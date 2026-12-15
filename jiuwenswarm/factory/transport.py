@@ -13,6 +13,7 @@ TRANSIENT_TRANSPORT = 'transient_transport'
 MODEL_DELIVERY_UNKNOWN = 'model_delivery_unknown'
 MODEL_CAPACITY_UNAVAILABLE = 'model_capacity_unavailable'
 INVALID_MODEL_REPLY = 'invalid_model_reply'
+INVALID_MODEL_REQUEST = 'invalid_model_request'
 
 
 class TransientTransportError(RuntimeError):
@@ -47,6 +48,15 @@ class ModelCapacityUnavailable(_BridgeCompletionError):
 
 class ModelRefusal(RuntimeError):
     """The provider explicitly refused the completion."""
+
+
+def model_request_invalid(exc):
+    """Recognize a bad HTTP request through the SDK and openJiuwen wrappers."""
+    while exc is not None:
+        if isinstance(exc, (openai.APIStatusError, httpx.HTTPStatusError)):
+            return exc.response.status_code == 400
+        exc = exc.__cause__
+    return False
 
 
 def _transport_outcome(exc, *, allow_unverified_status_retries):

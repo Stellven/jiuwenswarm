@@ -116,6 +116,28 @@ def test_a_controller_restart_during_a_turn_closes_it_and_a_late_proposal_is_ref
     assert outcomes(planned) == ['interrupted', 'admitted']
 
 
+def test_model_stop_pause_is_recovered_and_operator_resume_is_preserved(planned, monkeypatch):
+    task, node = 'pf', 'integrate'
+    turn = scheduler.issue_turn(planned, task, node, 1, deadline_s=600)
+    exit_code = scheduler_agent.MODEL_STOP_EXIT_CODES['model_delivery_unknown']
+
+    def interrupted_pause(*_, **__):
+        raise RuntimeError('Controller stopped before recording the pause')
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(run_pause, 'pause', interrupted_pause)
+        with pytest.raises(RuntimeError, match='before recording the pause'):
+            scheduler.close_turn(planned, task, turn['turn_id'], exit_code)
+    assert outcomes(planned) == ['model_delivery_unknown']
+    assert run_pause.current(planned, task) is None
+    scheduler.reconcile_turns(planned, task)
+    assert run_pause.current(planned, task)['by'] == 'scheduler'
+    run_pause.resume(planned, task, 'Fixture reconciliation complete')
+    scheduler.reconcile_turns(planned, task)
+    assert run_pause.current(planned, task) is None
+    assert outcomes(planned) == ['model_delivery_unknown']
+
+
 def test_the_turn_deadline_is_capped_by_the_remaining_budget(store, tmp_path, contract_capsules):
     from test_node_contracts import write_contract
     from test_node_finalize import preliminary_nodes
