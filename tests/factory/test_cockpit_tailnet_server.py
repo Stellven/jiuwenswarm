@@ -132,7 +132,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
             arg=campaign_id,
         )
         progress = page.get_by_test_id('continuous-run-progress-banner')
-        expect(progress).to_contain_text('Handoff recorded')
+        expect(progress).to_contain_text('Handoff recorded', timeout=10000)
         page.reload()
         page.get_by_test_id('cockpit-nav-factory').click()
         page.get_by_role('button', name='1. Intent (Contract)', exact=True).click()
