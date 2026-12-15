@@ -150,14 +150,29 @@ def _claims(packet, *, linked_workbench=False):
                 except ValueError:
                     pass
         if locked:
-            artifacts = packet['artifact_sources'] | {row['artifact_id']: row for row in records if 'artifact_id' in row}
+            artifacts = packet['artifact_sources'] | {row['artifact_id']: row for row in records if isinstance(row, dict) and 'artifact_id' in row}
             for record in records:
-                value = record.get('values', {})
-                if not (record.get('kind') == 'operator_input' and record.get('host_run') and isinstance(value, dict)
-                        and value.get('key') == locked['id'] and _sha(locked.get('sha256'))
-                        and value.get('sha256') == locked['sha256'] and value.get('bytes') == locked.get('size')):
+                if not isinstance(record, dict):
                     continue
-                aid = value.get('artifact_id')
+                value = record.get('values', {})
+                if not isinstance(value, dict) or not _sha(locked.get('sha256')):
+                    continue
+                is_operator_input = (
+                    record.get('kind') == 'operator_input' and record.get('host_run')
+                    and value.get('key') == locked['id']
+                    and value.get('sha256') == locked['sha256'] and value.get('bytes') == locked.get('size')
+                )
+                is_gui_cuda_profile = (
+                    record.get('obs_id') == 'gui-cuda-op-profile' and record.get('kind') == 'cuda_op_profile'
+                    and not record.get('error') and not record.get('host_run')
+                    and not value.get('node_id') and not value.get('attempt_id')
+                    and locked.get('id') == 'cuda-op-profile'
+                    and value.get('sha256') == locked['sha256']
+                    and 'wave-kernel-profile' in (record.get('source_artifacts') or ())
+                )
+                if not (is_operator_input or is_gui_cuda_profile):
+                    continue
+                aid = value.get('artifact_id') if is_operator_input else 'wave-kernel-profile'
                 artifact = artifacts.get(aid, {})
                 content = artifact.get('content')
                 if (aid not in record.get('source_artifacts', []) or not isinstance(content, str)
