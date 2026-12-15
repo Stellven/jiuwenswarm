@@ -581,7 +581,7 @@ export function CdrWaveIntakeCard({
                   border: '1px solid #cbd5e1',
                   fontSize: 11,
                 }}
-                data-testid="factory-runs-wave-intake-profile"
+                data-testid="wave-intake-profile"
               >
                 <option value="bluezone-sm89">bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)</option>
                 <option value="spark-gb10">spark-gb10 (DGX Spark GB10 · MiMo)</option>

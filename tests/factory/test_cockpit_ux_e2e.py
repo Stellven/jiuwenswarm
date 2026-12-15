@@ -387,7 +387,7 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         expect(ledger).not_to_contain_text("Bluezone fixture row")
 
         page.get_by_test_id("factory-runs-benchmark-continuous-run").click()
-        target = page.get_by_test_id("factory-runs-wave-intake-profile")
+        target = page.get_by_role("combobox", name="Target Profile", exact=True)
         objective = page.get_by_test_id("factory-runs-wave-intake-prompt")
         starting_point = page.get_by_label("Starting point")
         expect(target).to_have_value("spark-gb10")
