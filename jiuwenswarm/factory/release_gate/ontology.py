@@ -70,9 +70,10 @@ def verify_contract(document, count):
 
 
 def verify_plan(graph, count):
-    leaves = {node['node_id'] for node in graph['nodes'] if node.get('kind') == 'deliver'}
+    deliver = [node['node_id'] for node in graph['nodes'] if node.get('kind') == 'deliver']
+    leaves = set(deliver)
     routes = graph['delivery_routes']
-    if (len(leaves) != count or len(routes) != count
+    if (len(deliver) != count or len(leaves) != count or len(routes) != count
             or {route['deliver_node_id'] for route in routes} != leaves):
         raise GateError('failed', 'candidate_cap_invalid')
     if any(route.get('delivery_mode') != 'source_only' or route.get('pack_id') != PACK

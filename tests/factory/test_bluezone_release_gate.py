@@ -1,6 +1,7 @@
 """Release-gate regressions. All deployments, measurements and authorities here are fixtures."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -18,9 +19,10 @@ from deploy.factory.release_gate.browser import _verify_identity, run_journey
 from jiuwenswarm.factory.release_gate import deployment as release_deployment
 from jiuwenswarm.factory.release_gate.campaigns import ReleaseCampaigns, lease
 from jiuwenswarm.factory.release_gate.contract import (
-    CAP, MODEL, RELEASE, RUNS, SHAPE, TARGET, GateError, campaign_id, prompt, workload,
+    CAP, CELLS, MODEL, RELEASE, RUNS, SHAPE, TARGET, GateError, campaign_id, prompt, validate_submission, wave_scope,
+    workload,
 )
-from jiuwenswarm.factory.release_gate.evidence import release_receipt, rsi_decision, wave_evidence
+from jiuwenswarm.factory.release_gate.evidence import delivery_scope, release_receipt, rsi_decision, wave_evidence
 
 SHA = 'a' * 40
 TREE = 'b' * 40
@@ -45,6 +47,7 @@ PIN = release_deployment.deployment_pin(IDENTITY)
 TOKEN = 'private-controlled-test-credential'
 LINEAGE = {'intent_id': 'intent-20261214T000000Z-aaaaaa', 'plan_id': 'plan-20261214T000000Z-bbbbbb',
            'run_id': 'c' * 24, 'task_id': 'offline-fixture', 'contract_sha256': DIGEST, 'graph_sha256': DIGEST}
+REQUEST = json.loads(Path(__file__).with_name('fixtures').joinpath('bluezone-release-request.json').read_text())
 
 
 def _write(path, data):
@@ -223,11 +226,8 @@ def test_browser_requires_the_full_submit_identity(monkeypatch):
     response = Mock()
     page.expect_response.return_value = nullcontext(SimpleNamespace(value=response))
     response.ok = True
-    response.request.post_data_json = {
-        'prompt': prompt(), 'target_profile': TARGET, 'dimension_shape': SHAPE,
-        'iterations_k': 1, 'deliveries_per_run': CAP, 'carry_over_best': False,
-    }
-    body = {'campaign_id': CID, 'execution_mode': 'live', 'release_gate': IDENTITY}
+    response.request.post_data_json = REQUEST
+    body = {**REQUEST, 'campaign_id': CID, 'execution_mode': 'live', 'release_gate': IDENTITY}
     response.json.return_value = body
     _submit(page, ORIGIN, SHA, IDENTITY, lambda: None)
     response.json.return_value = {**body, 'release_gate': {**IDENTITY, 'frontend_sha256': '0' * 64}}
@@ -235,10 +235,36 @@ def test_browser_requires_the_full_submit_identity(monkeypatch):
         _submit(page, ORIGIN, SHA, IDENTITY, lambda: None)
 
 
+def test_fixed_matrix_request_and_legacy_profiles():
+    from jiuwenswarm.factory.variant_matrix import parse_dimension_shape
+
+    validate_submission(REQUEST)
+    assert REQUEST['prompt'] == prompt()
+    assert REQUEST['dimension_shape'] == SHAPE == {'C': 8, 'D': 1, 'R': 8}
+    assert len(CELLS) == len(set(CELLS)) == CAP == 64
+    assert all(cell[1] == 1 for cell in CELLS)
+    for shape in ({'C': 8, 'D': 2, 'R': 4}, {'C': 16, 'D': 1, 'R': 8}):
+        assert parse_dimension_shape(shape) == shape
+        with pytest.raises(GateError, match='release_request_mismatch'):
+            validate_submission({**REQUEST, 'dimension_shape': shape})
+    with pytest.raises(GateError, match='release_request_mismatch'):
+        validate_submission({**REQUEST, 'kv_cache': 'q8_0'})
+    old = {key: value for key, value in IDENTITY.items() if key != 'evidence_schema'}
+    with pytest.raises(GateError, match='workload_pin_mismatch'):
+        _verify_identity(old, SHA, PIN)
+
+
 def fake_measurement(directory, *, flat=False, disqualification=None):
-    """Controlled retained bytes in the current managed wave format."""
+    """Offline-only artifacts exercising the same wire format as the managed wave."""
+    from jiuwenswarm.factory.release_gate.ontology import MANIFEST, PACK, _digest
+
     gpus = [f'GPU-{num}2345678-1234-1234-1234-123456789abc' for num in (1, 2)]
     candidate_id = WAVE + '-1'
+    scope = wave_scope(IDENTITY, CID)
+    pins = {'stock': DIGEST, 'model': MODEL['sha256']}
+    binary_sha = 'd' * 64
+    revision = '1' * 40
+    base = 'stock-q4-k-m'
     def measurement(candidate, role, rates):
         rows = [{'gpu': gpu, 'decode_tok_s': rate, 'parity': True, 'vram_peak_mib': 100,
                  'ttft_p95_ms': 4, 'itl_p95_ms': 6} for gpu, rate in zip(gpus, rates, strict=True)]
@@ -250,23 +276,54 @@ def fake_measurement(directory, *, flat=False, disqualification=None):
         candidate['parity'] = False
     elif disqualification == 'unpaired':
         candidate['gpu_results']['tier2'] = candidate['gpu_results']['tier2'][:1]
-    board = [measurement('stock', 'baseline', (100, 100))]
+    board = [measurement(base, 'baseline', (100, 100))]
+    cells = {f'deliver_{cell}': cell for cell in range(1, CAP + 1)}
+    contract = directory / LINEAGE['intent_id'] / 'contract.yaml'
+    graph = directory / LINEAGE['plan_id'] / 'graph.json'
+    _write(contract, {'fixture': True})
+    _write(graph, {
+        'nodes': [{'node_id': node, 'kind': 'deliver'} for node in cells],
+        'delivery_routes': [{'deliver_node_id': node, 'delivery_mode': 'source_only', 'pack_id': PACK,
+                             'pack_manifest_sha256': _digest(MANIFEST)} for node in cells],
+    })
+    batch = {**LINEAGE, 'batch_id': WAVE + '-batch1', 'cells': cells,
+             'contract_sha256': hashlib.sha256(contract.read_bytes()).hexdigest(),
+             'graph_sha256': hashlib.sha256(graph.read_bytes()).hexdigest(), 'admitted': []}
     deliveries = []
+    binding = None
     if disqualification != 'stock_only':
         board.append(candidate)
-        deliveries.append({'combo_id': candidate_id, 'quant': MODEL['quant']})
-    _write(directory / 'wave-request.json', {'release_gate': IDENTITY, 'campaign_id': CID})
+        batch['admitted'].append('deliver_1')
+        source = {'base_commit': revision, 'head_tree': '2' * 40}
+        row = {'combo_id': candidate_id, 'quant': MODEL['quant'], 'node_id': 'deliver_1',
+               'batch_id': batch['batch_id'], 'package_id': 'fixture-package', 'bundle_sha256': DIGEST,
+               'executable_sha256': binary_sha, 'source': source}
+        binding = delivery_scope(scope, batch, row)
+        deliveries.append(dict(row, release_scope=binding))
+        _write(directory / 'builds' / f'{candidate_id}.json',
+               dict(source, status='succeeded', image_built=False, release_scope=binding, executable_sha256=binary_sha))
+    for row in board:
+        stock = row['id'] == base
+        for tier, results in row['gpu_results'].items():
+            _write(directory / 'lab' / f"{row['id']}-{tier}.json", {
+                'scope': scope, 'delivery': None if stock else binding,
+                'executable_sha256': DIGEST if stock else binary_sha, 'input_sha256': pins,
+                'id': row['id'], 'tier': int(tier[-1]), 'results': results,
+            })
+    _write(directory / 'wave-request.json', dict(REQUEST, release_gate=IDENTITY, campaign_id=CID,
+                                                wave_id=WAVE, iteration=1))
     _write(directory / 'wave-handoff.json', {
         'campaign_id': WAVE, 'continuous_campaign_id': CID, 'target_profile': TARGET,
-        'release_gate': IDENTITY,
+        'release_gate': IDENTITY, 'scope': scope, 'dimension_shape': SHAPE,
         'counts': {'planned': CAP, 'admitted': len(deliveries), 'distinct': len(deliveries)},
         'deliveries': deliveries,
-        'gpu_ids': gpus, 'vram_limit_mib': 16376, 'pipeline': [LINEAGE], 'engine_revision': '1' * 40,
+        'gpu_ids': gpus, 'vram_limit_mib': 16376, 'pipeline': [batch], 'engine_revision': revision,
         'accounting': {'scheduler_observed_tokens': 32, 'cost_usd': None},
     })
-    _write(directory / f'{WAVE}-leaderboard.json', {'campaign_id': WAVE, 'target': TARGET, 'results': board})
+    _write(directory / f'{WAVE}-leaderboard.json',
+           {'campaign_id': WAVE, 'target': TARGET, 'scope': scope, 'results': board})
     _write(directory / 'lab/inputs.json', {
-        'sha256': {'stock': DIGEST, 'model': MODEL['sha256']}, 'quant': MODEL['quant'], 'kv': MODEL['kv'],
+        'sha256': pins, 'quant': MODEL['quant'], 'kv': MODEL['kv'], 'scope': scope, 'execution_mode': 'live',
         'model_size': MODEL['size'], 'campaign_id': WAVE, 'gpu_ids': gpus,
     })
     return wave_evidence(directory, IDENTITY, CID)
@@ -284,32 +341,66 @@ def test_restart_only_recovers_owned_campaign_after_worker_lease(tmp_path):
 
 
 def test_failed_evidence_and_paired_flat(tmp_path):
-    evidence = fake_measurement(tmp_path, flat=True)
+    wave = tmp_path / WAVE
+    evidence = fake_measurement(wave, flat=True)
     receipt = release_receipt(evidence, SHA)
     assert receipt['state'] == 'pending'
     assert receipt['reason'] == 'rsi_decision_missing'
-    assert (tmp_path / 'release-rsi-handoff.json').is_file()
+    assert (wave / 'release-rsi-handoff.json').is_file()
     for mutation, reason in (
         ({'mode': 'declarative'}, 'live_campaign_identity_missing'),
         ({'identity': {**IDENTITY, 'executor_sha': NEWER}}, 'deployment_sha_mismatch'),
         ({'identity': {**IDENTITY, 'model': {**MODEL, 'kv': {'k': 'q8', 'v': 'f16'}}}}, 'workload_pin_mismatch'),
         ({'counts': {'planned': 65, 'admitted': 1, 'distinct': 1}}, 'candidate_cap_invalid'),
         ({'counts': {'planned': 64, 'admitted': 65, 'distinct': 1}}, 'candidate_cap_invalid'),
+        ({'counts': {'planned': 64, 'admitted': 2, 'distinct': 1}}, 'candidate_cap_invalid'),
+        ({'iteration': 2}, 'live_campaign_identity_missing'),
     ):
         with pytest.raises(GateError, match=reason):
             release_receipt({**evidence, **mutation}, SHA)
 
 
+@pytest.mark.parametrize('artifact,field,value', [
+    ('wave-request.json', 'dimension_shape', {'C': 8, 'D': 2, 'R': 4}),
+    ('wave-request.json', 'prompt', 'Changed prompt'),
+    ('wave-request.json', 'iteration', 2),
+    ('lab/inputs.json', 'execution_mode', 'mock'),
+    (f'builds/{WAVE}-1.json', 'head_tree', '3' * 40),
+    (f'lab/{WAVE}-1-tier2.json', 'scope', {'wave_id': f'{WAVE}0'}),
+    (f'lab/{WAVE}-1-tier2.json', 'delivery', {'task_id': 'some-other-task'}),
+    ('wave-handoff.json', 'counts', {'planned': 64, 'admitted': 2, 'distinct': 1}),
+    ('wave-handoff.json', 'deliveries', 'duplicate'),
+    ('wave-handoff.json', 'pipeline', 'duplicate_cell'),
+    (f'{WAVE}-leaderboard.json', 'results', 'duplicate'),
+])
+def test_mismatched_native_evidence_fails_closed(tmp_path, artifact, field, value):
+    wave = tmp_path / WAVE
+    fake_measurement(wave)
+    path = wave / artifact
+    data = json.loads(path.read_text())
+    if value == 'duplicate':
+        data[field].append(data[field][-1])
+    elif value == 'duplicate_cell':
+        data[field][0]['cells']['deliver_2'] = 1
+    else:
+        data[field] = value
+    _write(path, data)
+    with pytest.raises(GateError):
+        wave_evidence(wave, IDENTITY, CID)
+    assert json.loads(path.read_text()) == data
+
+
 @pytest.mark.parametrize('disqualification', ['stock_only', 'parity', 'unpaired'])
 def test_wave_requires_a_paired_parity_qualified_candidate(tmp_path, disqualification):
+    wave = tmp_path / WAVE
     with pytest.raises(GateError, match='candidate_measurement_missing') as failure:
-        fake_measurement(tmp_path, disqualification=disqualification)
+        fake_measurement(wave, disqualification=disqualification)
     assert failure.value.state == 'failed'
-    assert not (tmp_path / 'release-rsi-handoff.json').exists()
+    assert not (wave / 'release-rsi-handoff.json').exists()
 
 
 def test_rsi_acceptance_cannot_promote_baseline_only_receipt(tmp_path):
-    evidence = fake_measurement(tmp_path, flat=True)
+    evidence = fake_measurement(tmp_path / WAVE, flat=True)
     decision = {'receipt_sha256': DIGEST, 'decision_sha256': DIGEST, 'disposition': 'accept_flat'}
     assert release_receipt(evidence, SHA, rsi=decision)['state'] == 'passed'
     evidence.update(candidate_id=None, candidate_decode_tok_s=None)
@@ -430,8 +521,9 @@ async def test_offline_release_route_errors(release_app, monkeypatch, tmp_path):
             response = await client.request(method, path, headers=request_headers)
             assert response.status_code == status
             assert response.json() == {'state': state, 'reason': reason}
-        campaign = {'campaign_id': CID, 'status': 'completed', 'execution_mode': 'live',
-                    'completed_iterations': 1, 'release_gate': IDENTITY}
+        campaign = {**REQUEST, 'campaign_id': CID, 'status': 'completed', 'execution_mode': 'live',
+                    'completed_iterations': 1, 'release_gate': IDENTITY, 'wave_id': WAVE,
+                    'iterations': [{'status': 'completed', 'iteration': 1, 'wave_id': WAVE}]}
         store = ReleaseCampaigns(tmp_path)
         store.save(campaign)
         response = await client.get(f'{RELEASE}/{SHA}', headers=headers)
@@ -448,6 +540,41 @@ async def test_offline_release_route_errors(release_app, monkeypatch, tmp_path):
         response = await client.get(f'{RELEASE}/{SHA}', headers=headers)
         assert response.json()['state'] == 'passed'
         assert response.json()['evidence']['identity'] == IDENTITY
+        store.save({**campaign, 'wave_id': WAVE + '0', 'release_evidence': evidence})
+        response = await client.get(f'{RELEASE}/{SHA}', headers=headers)
+        assert response.json()['reason'] == 'live_campaign_completion_missing'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('matching', [True, False])
+async def test_offline_cockpit_posts_and_completes_only_matching_wave(release_app, monkeypatch, tmp_path, matching):
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+
+    def fixture_run(_executor, _campaign, _iteration, spec, _command):
+        assert spec['dimension_shape'] == SHAPE
+        return {'status': 'completed', 'wave_id': WAVE if matching else WAVE + '0',
+                'release_evidence': fake_measurement(tmp_path / WAVE)}
+
+    monkeypatch.setattr(WaveExecutor, 'run', fixture_run)
+    headers = {'x-bluezone-release-token': TOKEN, 'x-bluezone-release-sha': SHA}
+    async with AsyncClient(transport=ASGITransport(app=release_app), base_url=ORIGIN, headers=headers) as client:
+        wrong = await client.post(RUNS, json={**REQUEST, 'dimension_shape': '8x2x4'})
+        assert wrong.status_code == 400
+        post = await client.post(RUNS, json=REQUEST)
+        assert post.status_code == 200
+        validate_submission(post.json())
+        assert post.json()['release_gate'] == IDENTITY
+        async with asyncio.timeout(5):
+            while True:
+                record = (await client.get(f'{RELEASE}/{SHA}')).json()
+                if record['state'] != 'running':
+                    break
+                await asyncio.sleep(.01)
+        assert record['state'] == ('passed' if matching else 'failed')
+        saved = ReleaseCampaigns(tmp_path).read(SHA)
+        assert saved['completed_iterations'] == int(matching)
+        if not matching:
+            assert record['reason'] == 'live_campaign_completion_missing'
 
 
 @pytest.mark.parametrize('case,expected', [('improved', 'passed'), ('flat', 'pending'), ('stop', 'cancelled')])
@@ -460,7 +587,7 @@ def test_offline_browser_release_path(chromium, release_app, monkeypatch, tmp_pa
 
     def measured(executor, campaign, iteration, spec, command):
         assert release.wait(30)
-        return {'status': 'completed', 'intent_id': LINEAGE['intent_id'],
+        return {'status': 'completed', 'wave_id': WAVE, 'intent_id': LINEAGE['intent_id'],
                 'release_evidence': fake_measurement(tmp_path / WAVE, flat=case == 'flat')}
 
     monkeypatch.setattr(gui_wave_executor.WaveExecutor, 'run', measured)
@@ -502,8 +629,6 @@ def test_offline_browser_release_path(chromium, release_app, monkeypatch, tmp_pa
     else:
         assert result['identity']['frontend_build'] == BUILD_RECEIPT
     assert checks == [CID]
-    assert posts[0] == (RUNS, {'prompt': prompt(), 'target_profile': TARGET, 'dimension_shape': SHAPE,
-                              'iterations_k': 1, 'deliveries_per_run': CAP, 'carry_over_best': False,
-                              'initial_parent_winner': None})
+    assert posts[0] == (RUNS, REQUEST)
     assert [path for path, _ in posts] == [RUNS] + ([f'{RUNS}/{CID}/stop-after-current'] if case == 'stop' else [])
     assert TOKEN not in json.dumps(result)

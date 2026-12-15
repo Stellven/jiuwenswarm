@@ -239,17 +239,21 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
     quant = 'Q2_K'
     receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
     if release:
-        from .release_gate.contract import MODEL
+        from .release_gate.contract import MODEL, campaign_id, wave_scope
         from .release_gate.deployment import check_window
         check_window(release['m2_sha'], cover_budget=False)
         if pins['model'] != MODEL['sha256'] or KV != MODEL['kv']:
             raise ValueError('Measured model or KV differs from the release pin')
         quant = MODEL['quant']
-        receipt.update({'kv': KV, 'quant': quant, 'campaign_id': directory.name, 'model_size': inputs['model'].stat().st_size})
+        scope = wave_scope(release, campaign_id(release['m2_sha']))
+        receipt.update({'kv': KV, 'quant': quant, 'campaign_id': directory.name, 'model_size': inputs['model'].stat().st_size,
+                        'scope': scope, 'execution_mode': 'live'})
     write_json(evidence / 'inputs.json', receipt)
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
+        if release and sha256_file(binary) != candidate['executable_sha256']:
+            raise ValueError('Lab executable differs from the admitted build')
         pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit)
                    for gpu, device in gpus.items()]
         rows, samples = [], {}
@@ -263,10 +267,16 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
                              'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
-        write_json(evidence / f"{candidate['id']}-tier{tier}.json", {'results': rows, 'samples': samples})
+        measured = {'results': rows, 'samples': samples}
+        if release:
+            measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
+                            tier=tier, executable_sha256=candidate['executable_sha256'], input_sha256=pins)
+        write_json(evidence / f"{candidate['id']}-tier{tier}.json", measured)
         return rows, samples
 
     stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
+    if release:
+        stock['executable_sha256'] = pins['stock']
     candidates = {row['id']: row for row in contenders}
     with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)

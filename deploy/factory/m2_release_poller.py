@@ -22,7 +22,8 @@ REMOTE = f"https://github.com/{REPOSITORY}.git"
 REF = "refs/heads/M2"
 STATE_DIR = Path("/var/lib/ai4r-m2-release-check")
 BROWSER_COMMAND = Path("/opt/ai4r/m2-release-check/bin/browser-release-check")
-RECEIPT_SCHEMA = "ai4r.m2-release-check/1"
+RECEIPT_SCHEMA = "ai4r.m2-release-check/2"
+LEGACY_RECEIPT_SCHEMA = "ai4r.m2-release-check/1"
 TERMINAL_STATUSES = {"passed", "failed", "cancelled", "missing_evidence"}
 POLL_SECONDS = 30
 RECEIPT_LIMIT = 64 * 1024
@@ -180,7 +181,6 @@ def read_receipt(path, active):
     except (ValueError, RecursionError):
         return None, "invalid_terminal_receipt"
     expected = {
-        "schema": RECEIPT_SCHEMA,
         "repository": REPOSITORY,
         "ref": REF,
         "sha": active["sha"],
@@ -191,6 +191,9 @@ def read_receipt(path, active):
     status = receipt.get("status")
     if not isinstance(status, str) or status not in TERMINAL_STATUSES:
         return None, "invalid_terminal_status"
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        if receipt.get("schema") != LEGACY_RECEIPT_SCHEMA or status == "passed":
+            return None, "unsupported_terminal_receipt_schema"
     return (status, hashlib.sha256(raw).hexdigest()), None
 
 

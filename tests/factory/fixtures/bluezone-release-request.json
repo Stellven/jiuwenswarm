@@ -1,0 +1,13 @@
+{
+  "carry_over_best": false,
+  "deliveries_per_run": 64,
+  "dimension_shape": {
+    "C": 8,
+    "D": 1,
+    "R": 8
+  },
+  "initial_parent_winner": null,
+  "iterations_k": 1,
+  "prompt": "Improve steady-state greedy decode throughput for Granite-4.0-H-Tiny on the Bluezone SM89 target. Keep the exact pinned Q4_K_M weights and F16 key and value caches. Use the pinned stock engine as the reference and keep exact greedy-token parity and the target's per-GPU memory limit. Produce distinct, narrowly scoped llama.cpp source candidates for one wave of at most 64 deliveries. Retain the same-quant baseline and paired measurements even when no candidate improves.",
+  "target_profile": "bluezone-sm89"
+}

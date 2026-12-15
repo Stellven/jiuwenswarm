@@ -3159,8 +3159,9 @@ class ContinuousRunController:
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         if release_gate:
-            from .release_gate.contract import GateError, campaign_id as release_id, validate_submission
+            from .release_gate.contract import SHAPE, GateError, campaign_id as release_id, validate_submission
             validate_submission(payload)
+            dimension_shape = dict(SHAPE)
             if self.release_campaigns is None:
                 raise GateError('pending', 'release_cockpit_unconfigured')
             campaign_id = release_id(release_gate['m2_sha'])
@@ -3326,6 +3327,16 @@ class ContinuousRunController:
                            if command else runner(camp_copy, idx, spec)) or {}
                 if outcome.get('status') == 'failed':
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
+                if camp_copy.get('release_gate'):
+                    from .release_gate.contract import GateError
+                    from .release_gate.evidence import release_receipt
+
+                    identity = camp_copy['release_gate']
+                    evidence = outcome.get('release_evidence') or {}
+                    if (outcome.get('status') != 'completed' or outcome.get('wave_id') != camp_copy['wave_id']
+                            or evidence.get('identity') != identity):
+                        raise GateError('failed', 'live_campaign_completion_missing')
+                    release_receipt(evidence, identity['m2_sha'])
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)

@@ -18,3 +18,5 @@
 | Acceptance bullet 5 | M2-299/AC-004 | Dedicated host service and credential-free observation. Local offline verification precedes any separately authorized activation. |
 
 [M2-RELEASE-IF-001 r1](M2-299/TASK.md#m2-release-if-001-r1) connects the outbound poller to the Bluezone browser worker through its installed adapter. Boundary coverage is in [M2-299 verification](M2-299/tasks.md). Commissioning and live verification need an exact deployed candidate and a separately authorized window.
+
+#344 advances the terminal envelope to r2. The [compatibility rules](M2-299/TASK.md#m2-release-if-001-r2) apply when reconciling receipts across the upgrade.

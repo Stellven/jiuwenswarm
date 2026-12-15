@@ -7,7 +7,8 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 from jiuwenswarm.factory.release_gate.contract import (
-    ACTIVE, CAP, RELEASE, RUNS, TARGET, GateError, campaign_id, prompt, release_read_path, validate_submission, workload,
+    ACTIVE, CAP, RELEASE, RUNS, SHAPE, TARGET, GateError, campaign_id, prompt, release_read_path, validate_submission,
+    wave_scope,
 )
 from jiuwenswarm.factory.release_gate.deployment import PIN_FIELDS, valid_frontend_build
 from jiuwenswarm.factory.release_gate.evidence import release_receipt
@@ -22,7 +23,7 @@ REASONS = {
     'model_identity_mismatch', 'model_pin_unavailable', 'release_auth_required',
     'release_campaign_not_owned', 'release_cockpit_unconfigured', 'release_evidence_missing', 'release_request_mismatch',
     'release_route_forbidden',
-    'rsi_decision_missing', 'stopped_after_current', 'wave_failed',
+    'rsi_decision_missing', 'stopped_after_current', 'task_provenance_invalid', 'wave_failed', 'workload_pin_mismatch',
 }
 
 
@@ -117,7 +118,7 @@ def _fill(page):
     field.fill(prompt())
     expect(field).to_have_value(prompt())
     page.get_by_test_id('wave-intake-profile').select_option(TARGET)
-    page.get_by_test_id('wave-shape-input').fill('8x2x4')
+    page.get_by_test_id('wave-shape-input').fill('x'.join(str(SHAPE[axis]) for axis in 'CDR'))
     page.get_by_test_id('continuous-run-iterations-k').fill('1')
     page.get_by_test_id('continuous-run-deliveries-n').fill(str(CAP))
     page.get_by_test_id('factory-runs-continuous-run-carryover-checkbox').uncheck()
@@ -142,6 +143,7 @@ def _submit(page, origin, sha, identity, before_submit):
     if (body.get('campaign_id') != campaign_id(sha) or body.get('execution_mode') != 'live'
             or body.get('release_gate') != identity):
         raise GateError('failed', 'live_campaign_identity_missing')
+    validate_submission(body)
 
 
 def _banner(page, cid):
@@ -168,8 +170,7 @@ def _verify_identity(identity, sha, pin):
     if (not valid_frontend_build(identity, pin['frontend_build']['package_lock_sha256'])
             or any(identity[key] != pin[key] for key in PIN_FIELDS)):
         raise GateError('pending', 'deployment_unverified')
-    if any(identity.get(key) != value for key, value in workload().items()):
-        raise GateError('failed', 'workload_pin_mismatch')
+    wave_scope(identity, campaign_id(sha))
     return identity
 
 
@@ -206,7 +207,9 @@ def run_journey(page, origin, sha, pin, *, before_submit, on_running, wait=8.0, 
                 if initial_identity is not None and identity != initial_identity:
                     raise GateError('failed', 'deployment_changed_during_run')
                 if status == 'completed' and record.get('evidence'):
-                    expect(_banner(page, cid)).to_contain_text('Completed', timeout=30_000)
+                    banner = _banner(page, cid)
+                    expect(banner).to_contain_text('Iteration 1 / 1 · Completed', timeout=30_000)
+                    expect(banner).to_contain_text(f'{cid} · {TARGET} · {CAP} deliv/run')
                     if record['evidence'].get('identity') != identity:
                         raise GateError('failed', 'deployment_changed_during_run')
                     receipt = release_receipt(record['evidence'], sha, rsi=record.get('rsi'))

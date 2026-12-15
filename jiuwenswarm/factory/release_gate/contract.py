@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import re
+
+from ..variant_matrix import parse_dimension_shape
 
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}')
 TARGET = 'bluezone-sm89'
-CAP = 64
-SHAPE = {'C': 8, 'D': 2, 'R': 4}
+SHAPE = parse_dimension_shape('8x1x8')
+CELLS = tuple(product(*(range(1, width + 1) for width in SHAPE.values())))
+CAP = len(CELLS)
+EVIDENCE_SCHEMA = 'factory.bluezone-release-evidence/2'
 PROMPT_REVISION = 'bluezone-1x64/v1'
 MODEL = {
     'id': 'ibm-granite/granite-4.0-h-tiny',
@@ -42,11 +47,14 @@ def prompt():
 
 def workload():
     return {
+        'evidence_schema': EVIDENCE_SCHEMA,
         'prompt_revision': PROMPT_REVISION,
         'prompt_sha256': hashlib.sha256(prompt().encode()).hexdigest(),
         'target': TARGET,
         'iterations': 1,
         'candidate_cap': CAP,
+        'dimension_shape': dict(SHAPE),
+        'matrix_sha256': hashlib.sha256(json.dumps(CELLS, separators=(',', ':')).encode()).hexdigest(),
         'model': MODEL,
     }
 
@@ -66,17 +74,52 @@ def release_read_path(path, sha):
     return path in {RUNS, PREFIX + '/snapshot', f'{RELEASE}/{sha}', f'{RELEASE}/{sha}/preflight'}
 
 
-def validate_submission(payload):
+def validate_workload(payload):
+    try:
+        shape = parse_dimension_shape(payload.get('dimension_shape'))
+    except ValueError:
+        shape = None
     if (
         payload.get('prompt') != prompt()
         or payload.get('target_profile') != TARGET
         or type(payload.get('iterations_k')) is not int or payload['iterations_k'] != 1
         or type(payload.get('deliveries_per_run')) is not int or payload['deliveries_per_run'] != CAP
-        or payload.get('dimension_shape') != SHAPE
-        or payload.get('carry_over_best') is not False
+        or shape != SHAPE
+        or payload.get('weight_quant', MODEL['quant']) != MODEL['quant']
+        or payload.get('kv_cache', MODEL['kv']['k']) != MODEL['kv']['k']
+    ):
+        raise GateError('failed', 'release_request_mismatch')
+
+
+def validate_submission(payload):
+    validate_workload(payload)
+    if (
+        payload.get('carry_over_best') is not False
         or payload.get('initial_parent_winner') or payload.get('parent_winner')
         or any(key in payload for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict'))
     ):
+        raise GateError('failed', 'release_request_mismatch')
+
+
+def wave_scope(identity, cid):
+    expected = workload()
+    if (campaign_id(identity.get('m2_sha')) != cid
+            or identity.get('executor_sha') != identity['m2_sha']
+            or json.dumps({key: identity.get(key) for key in expected}, sort_keys=True)
+            != json.dumps(expected, sort_keys=True)):
+        raise GateError('failed', 'workload_pin_mismatch')
+    return {
+        'campaign_id': cid, 'wave_id': f'gui-wave-{cid}-iter1', 'iteration': 1,
+        'identity': identity,
+    }
+
+
+def validate_wave_request(request, scope):
+    validate_workload(request)
+    if (request.get('release_gate') != scope['identity']
+            or any(type(request.get(key)) is not type(scope[key]) or request[key] != scope[key]
+                   for key in ('campaign_id', 'wave_id', 'iteration'))
+            or any(request.get(key) for key in ('parent', 'parent_winner', 'resolved_parent_winner', 'profiling'))):
         raise GateError('failed', 'release_request_mismatch')
 
 

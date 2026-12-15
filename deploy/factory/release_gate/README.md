@@ -2,11 +2,16 @@
 
 The [outbound poller and commissioning guide](../m2-release-check.md) owns
 installation, canonical M2 observation and serial dispatch. The browser drives
-the existing Cockpit with one wave of at most 64 Granite-4.0-H-Tiny Q4_K_M
-candidates and F16 KV. Preflight, submit and terminal evidence bind the
+the existing Cockpit with one 8/1/8 wave of 64 requested Granite-4.0-H-Tiny Q4_K_M
+cells and F16 KV. Preflight, submit and terminal evidence bind the prompt hash, matrix and
 installed SHA, source tree, frontend lock and sealed SPA digest. The managed
 wave uses the same cooperative `FACTORY_GPU_LOCK_DIR` as the recovery operator
 and Lab.
+
+Receipt coverage records the cells actually planned, admitted, represented by
+distinct sources, and measured with eligible GPU pairs. Evidence and RSI
+handoffs use v2. The poller reads v1 non-passing terminal receipts for custody,
+and a v1 pass leaves its dispatch fence in place.
 
 A flat result with a paired parity-qualified candidate writes
 `release-rsi-handoff.json` in the retained wave. With an

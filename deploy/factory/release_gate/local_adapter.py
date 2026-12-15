@@ -34,7 +34,7 @@ REASONS = COCKPIT_REASONS | {
     "stopped_before_submission", "superseded_before_submission", "workload_pin_mismatch",
 }
 EVIDENCE_FIELDS = (
-    "wave_id", "counts", "pipeline", "artifacts", "engine_revision", "stock_sha256",
+    "wave_id", "iteration", "counts", "coverage", "pipeline", "paired_evidence", "artifacts", "engine_revision", "stock_sha256",
     "baseline_decode_tok_s", "candidate_decode_tok_s", "candidate_id", "accounting",
     "rsi_handoff_sha256", "rsi",
 )

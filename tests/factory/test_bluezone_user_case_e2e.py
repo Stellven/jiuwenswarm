@@ -344,7 +344,7 @@ def managed_batch_wave(tmp_path, monkeypatch):
     profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [16, 1], "gpu_us_per_token": 12.0}]}))
     stock = tmp_path / "stock"
     stock.write_bytes(b"fixture stock")
-    gpus = {"fixture-gpu-0": "0", "fixture-gpu-1": "1"}
+    gpus = {f"GPU-{number}2345678-1234-1234-1234-123456789abc": str(number) for number in (1, 2)}
     monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
     monkeypatch.setattr(gui_wave_executor, "_inputs",
                         lambda _, **_kw: {"profile": profile, "stock": stock, "model": stock, "cuda": tmp_path})
@@ -484,17 +484,23 @@ def managed_batch_wave(tmp_path, monkeypatch):
         monkeypatch.setattr(taskgraph, "plan_get", lambda store, _: {"nodes": store.nodes})
         monkeypatch.setattr(lab_manager, "custody_receipt", lambda _store, _task, node, *_args:
                             node["node_id"] if node["evidence_ids"] else None)
-        return asyncio.run(gui_wave_executor.execute_wave({
+        spec = {
             "target_profile": BLUEZONE, "campaign_id": campaign, "prompt": "Improve decode throughput",
             "dimension_shape": {"C": 1, "D": 1, "R": 1}, "deliveries_per_run": count, **spec_overrides,
-        }, wave))
+        }
+        if release:
+            spec["wave_id"] = wave.name
+            gui_wave_executor.write_json(wave / "wave-request.json", spec)
+        return asyncio.run(gui_wave_executor.execute_wave(spec, wave))
 
     def build(_module, arguments, **_kwargs):
         _, bundle, cache, _cuda = arguments
-        builds.append(lab_build.read_bundle(bundle)["source"]["head_tree"])
+        source = lab_build.read_bundle(bundle)["source"]
+        builds.append(source["head_tree"])
         binary = cache / "llama-server"
         binary.write_bytes(b"fixture executable")
-        return {"app": str(cache), "executable_sha256": lab_build.sha256_file(binary)}
+        return {"app": str(cache), "executable_sha256": lab_build.sha256_file(binary), "status": "succeeded",
+                "image_built": False, "head_tree": source["head_tree"], "base_commit": source["base_commit"]}
 
     def measure(binary, _inputs, gpu, _device, tier, _vram_limit):
         measurements.append((binary == stock, gpu, tier))
@@ -569,7 +575,7 @@ def test_managed_batch_recovery(managed_batch_wave, count, outcomes, sizes, surv
 
 def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, monkeypatch):
     from jiuwenswarm.factory.release_gate import contract as release_contract, deployment
-    from jiuwenswarm.factory.release_gate.evidence import _lineage
+    from jiuwenswarm.factory.release_gate.evidence import release_receipt, wave_evidence
 
     run, wave, requested, builds, _, _ = managed_batch_wave
     sha = "0123456789ab" + "a" * 28
@@ -577,13 +583,14 @@ def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, m
     release = {**identity, **release_contract.workload(), "m2_sha": sha}
     monkeypatch.setattr(deployment, "deployment", lambda: identity)
     monkeypatch.setattr(deployment, "check_window", lambda *_a, **_kw: None)
-    benchmark = gui_wave_lab.benchmark
-
-    def fixture_benchmark(*args, release):
-        assert release["model"] == release_contract.MODEL
-        return benchmark(*args)
-
-    monkeypatch.setattr(gui_wave_lab, "benchmark", fixture_benchmark)
+    inputs = gui_wave_executor._inputs(wave.parent)
+    model = wave.parent / "fixture-q4.gguf"
+    with model.open("wb") as stream:
+        stream.truncate(release_contract.MODEL["size"])
+    monkeypatch.setattr(gui_wave_executor, "_inputs", lambda *_a, **_kw: dict(inputs, model=model))
+    digest = lab_build.sha256_file
+    monkeypatch.setattr(lab_build, "sha256_file",
+                        lambda path: release_contract.MODEL["sha256"] if path == model else digest(path))
     result = run(
         release_contract.CAP,
         {2: "timeout", 3: "duplicate", 4: "partial_empty", **dict.fromkeys(range(5, 19), "exhausted")},
@@ -596,14 +603,19 @@ def test_managed_release_wave_recovers_distinct_deliveries(managed_batch_wave, m
     assert handoff["counts"] == {"planned": 8, "admitted": 6, "distinct": 5}
     assert len(builds) == len(set(builds)) == 5
     assert {row["quant"] for row in handoff["deliveries"]} == {"Q4_K_M"}
-    first, retry = handoff["pipeline"]
+    first, retry, empty = handoff["pipeline"]
     assert (first["batch_id"], retry["batch_id"], retry["retry_of"]) == (
         requested[0][0], requested[2][0], requested[1][0],
     )
-    for batch in _lineage(handoff["pipeline"]):
-        assert batch["task_id"] in {first["batch_id"], retry["batch_id"]}
+    assert empty["admitted"] == []
+    for batch in handoff["pipeline"]:
+        assert batch["task_id"] == batch["batch_id"]
         assert batch["contract_sha256"] == lab_build.sha256_file(wave / batch["intent_id"] / "contract.yaml")
         assert batch["graph_sha256"] == lab_build.sha256_file(wave / batch["plan_id"] / "graph.json")
+    receipt = release_receipt(wave_evidence(wave, release, "crun-0123456789ab"), sha)
+    assert receipt["state"] == "passed"
+    assert receipt["coverage"]["planned"] == list(range(1, 9))
+    assert len(receipt["coverage"]["paired"]) == 4
 
 
 @pytest.mark.parametrize(("outcome", "error", "match"), [

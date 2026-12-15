@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from .campaigns import ReleaseCampaigns
-from .contract import ACTIVE, RELEASE, RUNS, GateError, campaign_id, release_read_path, validate_submission, workload
+from .contract import ACTIVE, RELEASE, RUNS, GateError, campaign_id, release_read_path, validate_submission, wave_scope, workload
 from .deployment import admission, check_window, deployment
 from .evidence import release_receipt, rsi_decision
 
@@ -114,6 +114,13 @@ def attach_release(app, *, controller, wave_root, dist, token, rsi_ops_dir):
                 raise GateError('failed', 'release_evidence_missing')
             if evidence.get('identity') != result['identity'] or result['identity'] != identity(sha):
                 raise GateError('pending', 'deployment_unverified')
+            validate_submission(campaign)
+            scope = wave_scope(result['identity'], campaign['campaign_id'])
+            iterations = campaign['iterations']
+            if (campaign['wave_id'] != scope['wave_id'] or len(iterations) != 1
+                    or iterations[0]['status'] != 'completed'
+                    or iterations[0]['iteration'] != scope['iteration'] or iterations[0]['wave_id'] != scope['wave_id']):
+                raise GateError('failed', 'live_campaign_completion_missing')
             decision = rsi_decision(journal, evidence) if evidence['verdict'] == 'flat' else None
             receipt = release_receipt(evidence, sha, rsi=decision)
             return dict(result, state=receipt['state'], reason=receipt['reason'], evidence=evidence, rsi=decision)

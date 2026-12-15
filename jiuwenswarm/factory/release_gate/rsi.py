@@ -15,6 +15,8 @@ def verify(directory, sha):
     if directory.name != wave:
         raise ValueError('Wave directory does not match the requested M2 SHA')
     stored = read_object(directory / 'release-rsi-handoff.json')
+    if stored.get('schema') != 'factory.bluezone-rsi-handoff/2':
+        raise ValueError('Unsupported Bluezone RSI handoff schema')
     identity = stored['evidence']['identity']
     verified = wave_evidence(directory, identity, cid)
     receipt = release_receipt(verified, sha)

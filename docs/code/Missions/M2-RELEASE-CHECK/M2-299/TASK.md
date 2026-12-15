@@ -12,6 +12,8 @@
 
 ## M2-RELEASE-IF-001 r1
 
+The invocation fields also apply to r2 below.
+
 The poller invokes the operator-installed executable
 `/opt/ai4r/m2-release-check/bin/browser-release-check` with zero arguments, no stdin and a
 new private campaign directory as its working directory. `PATH` is `/usr/bin:/bin`
@@ -58,3 +60,7 @@ request settled. The poller records receipt-based recovery and an unknown exit
 code if it did not observe the process exit. The [offline boundary verification](plan.md)
 exercises a local child process and the adapter's same-attempt recovery.
 Live browser, GPU and RSI verification remain with the browser owner.
+
+## M2-RELEASE-IF-001 r2
+
+#344 keeps the invocation and terminal states and requires `ai4r.m2-release-check/2` for a new passing receipt. The poller still accepts v1 failed, cancelled and missing-evidence receipts for terminal custody. A v1 pass or unknown schema keeps the dispatch fence. Existing files and settled database history retain their original metadata.

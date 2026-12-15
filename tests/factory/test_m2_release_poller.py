@@ -95,11 +95,24 @@ class DispatchTests(unittest.TestCase):
     def write_receipt(self, row, **overrides):
         path = self.state_dir / "campaigns" / row["campaign_id"] / "receipt.json"
         receipt = {
-            "schema": "ai4r.m2-release-check/1", "repository": REPO, "ref": REF,
+            "schema": poller.RECEIPT_SCHEMA, "repository": REPO, "ref": REF,
             "sha": row["sha"], "campaign_id": row["campaign_id"], "status": "passed",
         }
         path.write_text(json.dumps(receipt | overrides))
         return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_legacy_pass_keeps_its_dispatch_fence(self):
+        service = self.open_poller((SHA_A, SHA_A, SHA_A))
+        with patch.object(poller.subprocess, "Popen"):
+            service.tick()
+        row = self.rows()[0]
+        self.write_receipt(row, schema=poller.LEGACY_RECEIPT_SCHEMA)
+        path = poller.receipt_path(self.state_dir, row["campaign_id"])
+        original = path.read_bytes()
+        self.assertEqual(poller.read_receipt(path, row), (None, "unsupported_terminal_receipt_schema"))
+        self.assertEqual(path.read_bytes(), original)
+        self.write_receipt(row, schema=poller.LEGACY_RECEIPT_SCHEMA, status="failed")
+        self.assertEqual(poller.read_receipt(path, row)[0][0], "failed")
 
     @patch.object(poller.subprocess, "Popen")
     def test_coalesces_without_cancelling_and_never_dispatches_same_sha_again(self, launch):

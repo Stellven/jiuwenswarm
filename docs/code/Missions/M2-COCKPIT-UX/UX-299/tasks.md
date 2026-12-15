@@ -48,3 +48,23 @@ The sandbox run used the staged polling-selector wrapper for in-process ASGI
 and produced 62 passes, 8 subtest passes and 3 Chromium setup errors. #299
 remains open for the authorized release journey and the clearance specified in
 [commissioning](../../../../../deploy/factory/m2-release-check.md#commissioning).
+
+## #344 fixed-Q4 correction
+
+The corrective patch applies to #309 `686b303f1b5af0fec4a09225401c4a012fa0f250`, with canonical base `3f4c70d3`. AC-002 and AC-003 passed in the in-process Cockpit, managed worker, native evidence and RSI fixtures. The generated browser request fixture uses the existing prompt with C/D/R 8/1/8. AC-004 is pending the orchestrator's exact Chromium run. TypeScript and Vite built the SPA with the existing lockfile and Node v24.23.0.
+
+Run from the isolated patch root. Here `verify` is the private scratch directory containing `home`, `tmp`, `data`, the built SPA in `dist` and the local `offline_selector.py` test shim for sandboxed asyncio polling.
+
+```sh
+export HOME="$verify/home" TMPDIR="$verify/tmp" JIUWENSWARM_DATA_DIR="$verify/data"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD:$verify" BLUEZONE_TEST_DIST="$verify/dist"
+export RSI_TEST_NODE=/home/tcpuser01/.local/share/rsidemo/operations/bin/node
+/home/tcpuser01/jiuwenswarm-m2/.venv/bin/python -m pytest -o addopts="" -p no:cacheprovider \
+  -p offline_selector -o log_cli=false -q --tb=short \
+  tests/factory/test_bluezone_release_gate.py tests/factory/test_m2_release_poller.py \
+  tests/factory/test_m2_release_browser_adapter.py tests/factory/test_bluezone_user_case_e2e.py \
+  tests/factory/test_variant_matrix.py \
+  -k 'not offline_browser and (not test_bluezone_user_case_e2e or managed_batch_recovery or managed_release_wave)'
+```
+
+Observed 116 passes and 8 subtest passes. The Factory CI test list separately produced 165 passes and 10 failures. The same 10 cases failed on the exact unpatched #309 in this sandbox. Six compiled-arm fixtures recorded empty launch lists and four OCI fixtures failed opening local sockets. Hosted CI and live evidence are unverified.

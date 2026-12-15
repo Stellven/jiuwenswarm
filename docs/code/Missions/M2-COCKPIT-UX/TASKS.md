@@ -45,3 +45,5 @@ The audit and visual fixes use the existing Cockpit routes. UX-286 extends the C
 ## Bluezone M2 release gate allocation
 
 [UX-299](UX-299/TASK.md) owns the #299 gate linked to #248. It depends on protected M2, the #303 managed Bluezone wave and RSI receipt custody. The [native work and evidence](UX-299/tasks.md) record deployment and verification readiness.
+
+#344 revises UX-299/AC-002 and AC-003 on draft #309 to bind the fixed Q4 matrix and the native evidence for each reported result.

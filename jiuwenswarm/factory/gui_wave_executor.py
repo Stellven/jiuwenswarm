@@ -424,14 +424,13 @@ async def execute_wave(spec, directory):
     quant = 'Q2_K'
     if release:
         from . import telemetry
-        from .release_gate.contract import CAP, MODEL, SHAPE, campaign_id, prompt, workload
+        from .release_gate.contract import MODEL, validate_wave_request, wave_scope, workload
         from .release_gate.deployment import ROOT, check_window, deployment
+        from .release_gate.evidence import delivery_scope
         sha = release['m2_sha']
-        if (release != {**deployment(), **workload(), 'm2_sha': sha}
-                or release['executor_sha'] != sha or spec['campaign_id'] != campaign_id(sha)
-                or spec['prompt'] != prompt() or spec['deliveries_per_run'] != CAP
-                or spec['dimension_shape'] != SHAPE or spec['iteration'] != 1 or spec['iterations_k'] != 1
-                or spec.get('parent') or spec.get('profiling')):
+        scope = wave_scope(release, spec['campaign_id'])
+        validate_wave_request(spec, scope)
+        if release != {**deployment(), **workload(), 'm2_sha': sha} or directory.name != scope['wave_id']:
             raise ValueError('Release wave differs from its pinned deployment or workload')
         check_window(sha)
         quant = MODEL['quant']
@@ -455,7 +454,8 @@ async def execute_wave(spec, directory):
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
     if batch_size < 1:
         raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
-    batches = deque((min(batch_size, count - offset), None) for offset in range(0, count, batch_size))
+    batches = deque((range(offset + 1, min(offset + batch_size, count) + 1), None)
+                    for offset in range(0, count, batch_size))
     if release:
         from .release_gate.ontology import prepare_ontology, verify_contract, verify_plan
 
@@ -521,7 +521,8 @@ async def execute_wave(spec, directory):
                       json.dumps(sanitize(feedback['values']['top_kernels']), ensure_ascii=True))
     batch_index = 0
     while batches:
-        delivery_count, retry_of = batches.popleft()
+        cells, retry_of = batches.popleft()
+        delivery_count = len(cells)
         batch_index += 1
         batch_id = f'{directory.name}-batch{batch_index}'
         intent_id = intent_compiler.new_intent_id()
@@ -568,11 +569,12 @@ async def execute_wave(spec, directory):
             if reason == 'tlc_timeout' and delivery_count > 1:
                 # Replace only this unadmitted budget, with distinct attempt identities.
                 half = delivery_count // 2
-                batches.extendleft(((delivery_count - half, batch_id), (half, batch_id)))
+                batches.extendleft(((cells[half:], batch_id), (cells[:half], batch_id)))
             continue
         graph_path = plan_dir / 'graph.json'
         if release:
             leaves = verify_plan(read_object(graph_path), delivery_count)
+            batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
             planned_count += len(leaves)
             release_pins = {
                 'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
@@ -624,6 +626,11 @@ async def execute_wave(spec, directory):
         if outcome == 'delivered' and not batch_deliveries:
             raise ValueError('Scheduler reported delivery without current Lab source custody')
         batch['run_id'] = handoff['run_id']
+        if release:
+            admitted = [row['node_id'] for row in batch_deliveries]
+            if len(admitted) != len(set(admitted)) or not set(admitted) <= leaves:
+                raise ValueError('Factory delivered duplicate or unplanned release cells')
+            batch.update(task_id=task_id, admitted=admitted, **release_pins)
         if outcome == 'partial':
             record_failure(batch, 'scheduler', 'partial')
         for row in batch_deliveries:
@@ -633,15 +640,15 @@ async def execute_wave(spec, directory):
             if tree not in head_trees:
                 head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
+                if release:
+                    row['release_scope'] = delivery_scope(scope, batch, row)
                 deliveries.append(row)
         if release:
             admitted_count += len(batch_deliveries)
             events = telemetry.read_events(home, task_id)
             if any(event.get('tokens') for event in events):
                 observed_tokens.append(telemetry.summary(events)['metrics']['model_turns']['total_tokens'])
-        if batch_deliveries:
-            if release:
-                batch.update(task_id=task_id, **release_pins)
+        if release or batch_deliveries:
             provenance.append(batch)
     if not deliveries:
         raise RuntimeError('No usable candidates survived batch admission; see retained batch and stage receipts')
@@ -670,12 +677,18 @@ async def execute_wave(spec, directory):
                 raise ValueError('Isolated build returned an invalid executable path')
             if lab_build.sha256_file(binary) != build['executable_sha256']:
                 raise ValueError('Isolated build executable differs from its receipt')
+            if release and (build.get('status') != 'succeeded' or build.get('image_built') is not False
+                            or any(build.get(key) != row['source'][key] for key in ('base_commit', 'head_tree'))):
+                raise ValueError('Native build does not match the admitted source')
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
-            write_json(builds / f"{row['id']}.json", failure)
+            write_json(builds / f"{row['id']}.json",
+                       {**failure, 'release_scope': row['release_scope']} if release else failure)
             failures.append(failure)
             continue
+        if release:
+            build['release_scope'] = row['release_scope']
         write_json(builds / f"{row['id']}.json", build)
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
         row['executable_sha256'] = candidate['executable_sha256']
@@ -695,7 +708,8 @@ async def execute_wave(spec, directory):
             {'combo_id': row['id'], 'quant': quant, 'source': row['source'],
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
-             'node_id': row['node_id']}
+             'node_id': row['node_id'],
+             **({'release_scope': row['release_scope']} if release else {})}
             for row in deliveries
         ],
         'pipeline': provenance, 'profile_sha256': hashlib.sha256(profile_bytes).hexdigest(),
@@ -705,6 +719,7 @@ async def execute_wave(spec, directory):
     board = {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
     if release:
         handoff['release_gate'] = release
+        handoff['scope'] = board['scope'] = scope
         handoff['counts'] = {'planned': planned_count, 'admitted': admitted_count, 'distinct': len(deliveries)}
         handoff['engine_revision'] = revision
         handoff['accounting'] = {
