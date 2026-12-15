@@ -15,7 +15,8 @@ from . import contract_v2
 from .contract import atomic_json
 from .lab_mailbox import MailboxError
 from .lab_manager import PAIRED_VERIFICATION_EXTENSION
-from .lab_packaging import PACKAGE_V2_SCHEMA, WAVE_COMPARISON_EXTENSION, seal_lab_package_v2, validate_lab_package_v2
+from .lab_packaging import (PACKAGE_V2_SCHEMA, WAVE_COMPARISON_EXTENSION, build_v2_execution_package,
+                            seal_lab_package_v2, validate_lab_package_v2)
 from .lab_screening import BIT_EXACT, PERFORMANCE_METRICS, PERFORMANCE_STAGES, gate_policy, performance_panel
 from .lab_stats import paired_bootstrap_ci, pareto_frontier
 from .release import digest_of
@@ -95,7 +96,9 @@ def _screened_out(candidates):
         stage1, stage2a = (candidate['stages'][stage] for stage in ('stage1', 'stage2a'))
         if stage1['status'] == 'rejected' or stage2a['status'] == 'rejected':
             (slot, option), = [(slot, option) for slot, option in candidate['choices'].items() if option != 'stock']
-            rows.append(dict(slot=slot, option=option, reason=(stage1 if stage1['status'] == 'rejected' else stage2a)['reason']))
+            rejected = stage1 if stage1['status'] == 'rejected' else stage2a
+            rows.append(dict(slot=slot, option=option, reason=rejected['reason'],
+                             **candidate.get('screening_pins', {})))
     return sorted(rows, key=lambda row: (row['slot'], row['option']))
 
 
@@ -112,11 +115,39 @@ def _ready(record):
 
 
 def _identity(record):
+    assembly = record['assembly_receipt']
     return (record['candidate_id'], record['engine_id'], record['target_id'], record['role'],
-            record['model']['pack_manifest_sha256'], record['assembly_receipt']['executable']['sha256'])
+            record['model']['pack_manifest_sha256'], assembly.get('builder_receipt_sha256'),
+            assembly['executable']['sha256'])
 
 
-def _stage1(manifest, choices, record):
+def _check_compiled_receipt(row, record):
+    if 'compiled_receipt' not in row:
+        return
+    receipt = row['compiled_receipt']
+    if not isinstance(receipt, dict):
+        raise ValueError('The handoff compiled receipt must identify the prepared Stage 1 build')
+    assembly = record['assembly_receipt']
+    build = {key: assembly.get(key) for key in ('archive_sha256', 'builder_receipt_sha256')}
+    build.update(engine_id=record['engine_id'], binary_sha256=assembly['executable']['sha256'],
+                 executable_sha256=assembly['executable']['sha256'])
+    supplied = {key: receipt[key] for key in build.keys() & receipt.keys()}
+    nested = {field: receipt[field].get('sha256') for field in ('compiled_engine', 'executable') if field in receipt}
+    expected = {'compiled_engine': record['engine_id'], 'executable': assembly['executable']['sha256']}
+    custody = {key: record.get(key) for key in ('candidate_id', 'task_id', 'request_id', 'package_id', 'run_id', 'node_id')}
+    source = (record.get('build_receipt') or {}).get('document', {}).get('source')
+    if (not (supplied or nested)
+            or any(value is None or build[key] != value for key, value in supplied.items())
+            or any(value is None or expected[key] != value for key, value in nested.items())
+            or any(value is None or receipt[key] != value for key, value in custody.items() if key in receipt)
+            or ('source' in receipt and receipt['source'] != source)):
+        raise ValueError('Stage 1 compiled build differs from the receipt sealed for the handoff choice')
+
+
+def _stage1(manifest, row, record):
+    from deploy.lab_agent.activation_parity_prefix import _fixture
+
+    choices = row['choices']
     contract = record['contract']['document']
     settings = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION) or {}
     if (settings.get('handoff_manifest') != manifest or settings.get('handoff_choices') != choices
@@ -124,8 +155,15 @@ def _stage1(manifest, choices, record):
             or WAVE_COMPARISON_EXTENSION in record.get('extensions', {})):
         raise ValueError('Stage 1 must run the fast gate for the exact sealed handoff choice')
     policy = gate_policy(settings, launch=_candidate_launch(record))
-    requests = (contract.get('workload') or {}).get('requests') or []
-    if len(requests) != 2 or any(not 16 <= row['params'].get('n_predict', 0) <= 32 for row in requests):
+    _check_compiled_receipt(row, record)
+    release = record['release']
+    assembly = record['assembly_receipt']
+    package = build_v2_execution_package(
+        rec=record, release_doc=release['document'], release_digest=release['digest'],
+        container_entrypoint=assembly['container_entrypoint'], image_digest=assembly['image_digest'],
+    )
+    _, _, requests = _fixture(package, native=True)
+    if any(not 16 <= request['params']['n_predict'] <= 32 for request in requests):
         raise ValueError('Stage 1 must pin two quick 16–32 token gate prompts')
     pack = record['release']['document']['pack']
     model_digest = manifest['model_sha256']
@@ -141,17 +179,27 @@ def _admit(manager, plan):
             or manifest.get('schema') != 'factory.lab-handoff-manifest/1'):
         raise ValueError('A Bluezone Factory screening handoff is required')
     rows = [row for row in manifest['screening_plan']['tier1_main_effects'] if row['order'] == 1]
-    choices = {digest_of(row['choices']) for row in rows}
+    choices = {digest_of(row['choices']): row for row in rows}
     if (not choices or len(rows) != len(choices) or len(deliveries) != len(choices)
             or any(sum(option != 'stock' for option in row['choices'].values()) != 1 for row in rows)):
         raise ValueError('Provide exactly one screening delivery per single-slot handoff choice')
     screen_prompts, held_prompts = set(), set()
     candidates, request_ids, panels, stock_pins = {}, set(), {}, set()
+    option_pins = {}
+    for slot in manifest['slots']:
+        for option in slot['options']:
+            selection = (slot['name'], option['name'])
+            pin = option.get('option_sha256')
+            if selection in option_pins or (pin is not None and not re.fullmatch(r'[a-f0-9]{64}', pin)):
+                raise ValueError('Invalid or duplicate sealed screening slot option')
+            option_pins[selection] = pin
     for delivery in deliveries:
         key = digest_of(delivery['choices'])
         requests = delivery['requests']
         if key not in choices or key in candidates or set(requests) != set(STAGES):
             raise ValueError('Each single-slot choice requires exactly the three screening stage requests')
+        if not option_pins.keys() >= delivery['choices'].items():
+            raise ValueError('Screening choices must match the declared slots and options')
         records = {}
         for stage in STAGES:
             request_id = requests[stage]
@@ -165,7 +213,7 @@ def _admit(manager, plan):
                 raise ValueError(f'{request_id} has already been dispatched')
             records[stage] = record
         initial = records['stage1']
-        policy, env_gate, stage1_stock, probes = _stage1(manifest, delivery['choices'], initial)
+        policy, env_gate, stage1_stock, probes = _stage1(manifest, choices[key], initial)
         screen_prompts.update(row['params']['prompt'].strip() for row in probes)
         initial_launch = _candidate_launch(initial)
         initial_launch['env'] = {**initial_launch['env'], env_gate: '1'}
@@ -193,9 +241,19 @@ def _admit(manager, plan):
             snapshots[stage] = {'stock_arm': stock['id'], 'candidate_arm': record['arm']['id'],
                                 'test': record['tests'][0]['id'], 'requests': [row['id'] for row in panel],
                                 'input_tokens': [row['expect']['rendered_prompt_tokens'] for row in panel]}
+        assembly = initial['assembly_receipt']
         candidates[key] = {'choices': delivery['choices'], 'candidate_id': initial['candidate_id'],
+                           'build': dict(engine_id=initial['engine_id'], executable_sha256=assembly['executable']['sha256'],
+                                         builder_receipt_sha256=assembly.get('builder_receipt_sha256')),
+                           'target_id': initial['target_id'],
                            'gate_policy': policy, 'panels': snapshots,
                            'stages': {stage: {'request_id': requests[stage], 'status': 'waiting'} for stage in STAGES}}
+        selection, = (item for item in delivery['choices'].items() if item[1] != 'stock')
+        if option_pin := option_pins.get(selection):
+            candidates[key]['screening_pins'] = dict(
+                option_sha256=option_pin, base_commit=manifest['base_commit'],
+                pack_manifest_sha256=initial['model']['pack_manifest_sha256'], target_profile=initial['target_profile'],
+            )
         if policy != BIT_EXACT:
             candidates[key]['quality_gate'] = 'pending_held_out_non_inferiority'
     if screen_prompts & held_prompts:
@@ -249,6 +307,26 @@ def _measure(stage, panel, evidence):
                 peak_memory_bytes=observations[arm_ids[1]][1], gpu_uuid=next(iter(gpu_ids)))
 
 
+def _failed_token_parity(stage, panel, evidence):
+    test = panel['test']
+    arms = evidence['live']['compiled_tests'][test]['arms']
+    stock, candidate = (arms[panel[arm]]['requests'] for arm in ('stock_arm', 'candidate_arm'))
+    output, repeats = PERFORMANCE_STAGES[stage]
+    mismatch = False
+    for request in panel['requests']:
+        parity = []
+        for base, tuned in zip(stock[request]['completions'], candidate[request]['completions'], strict=True):
+            tokens = [sample['token_ids'] for sample in (base, tuned)]
+            if any(not isinstance(ids, list) or len(ids) != output
+                   or any(type(token) is not int or token < 0 for token in ids) for ids in tokens):
+                raise ValueError('Exact parity requires both complete token sequences')
+            parity.append(int(tokens[0] == tokens[1]))
+        if stock[request]['bit_exact_parity'] != [1] * repeats or candidate[request]['bit_exact_parity'] != parity:
+            raise ValueError('Stage 2 parity summary differs from the measured token sequences')
+        mismatch |= not all(parity)
+    return mismatch
+
+
 def _finish(stage, candidate, report):
     if not report['valid']:
         return {'status': 'failed', 'reason': 'invalid_lab_report'}
@@ -267,9 +345,19 @@ def _finish(stage, candidate, report):
                 or (candidate['gate_policy'] == BIT_EXACT and body.get('outcome') != 'completed')):
             return {'status': 'failed', 'reason': 'unverified_stage1_gate'}
         return {'status': 'passed'}
-    if report['verdict'] != 'pass':
+    parity_rejection = (stage == 'stage2a' and candidate['gate_policy'] == BIT_EXACT
+                        and report['verdict'] == 'fail' and body.get('outcome') == 'failed'
+                        and not body.get('not_run'))
+    if report['verdict'] != 'pass' and not parity_rejection:
         return {'status': 'failed', 'reason': 'unverified_performance_report'}
-    metrics = _measure(stage, candidate['panels'][stage], evidence)
+    panel = candidate['panels'][stage]
+    metrics = _measure(stage, panel, evidence)
+    if parity_rejection:
+        execution = evidence['execution']['compiled_tests'][panel['test']]
+        if (execution.get('status') == 'observed' and execution.get('gate_policy') == BIT_EXACT
+                and _failed_token_parity(stage, panel, evidence)):
+            return {'status': 'rejected', 'reason': 'stage2a_token_parity_failed', **metrics}
+        return {'status': 'failed', 'reason': 'unverified_performance_report'}
     if stage == 'stage2a' and metrics['paired_bootstrap_ci']['point_ratio'] <= 1:
         return {'status': 'rejected', 'reason': 'no_positive_main_effect', **metrics}
     return {'status': 'passed', **metrics}

@@ -79,11 +79,11 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
                       target_profile=None, telemetry_out=None, ir_recorder=None,
-                      model_fully_resident=None, screened_out=None):
+                      model_fully_resident=None, screened_out=None, screening_context=None):
     """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
 
-    The host supplies the campaign's screened_out rows explicitly. Intent and
-    task constraints cannot declare a measured screening rejection.
+    The host supplies the campaign's screened_out rows and the source base,
+    pack manifest digest and target profile of the next wave explicitly.
     """
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
@@ -95,6 +95,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
+    if screening_context is not None and resolved_target is not None:
+        screening_context = {**screening_context, 'target_profile': resolved_target}
     if parent_winner in ('latest', 'previous_best', 'auto'):
         resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
         if resolved:
@@ -121,6 +123,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
             ranking_mode=ranking_mode, include_stock_control=inc_stock,
             telemetry_out=telem, model_fully_resident=model_fully_resident, screened_out=screened_out,
+            screening_context=screening_context,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(
@@ -141,7 +144,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     return variant_matrix.plan_exploration_batch(
         slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,
         max_combos=16 if max_combos is None else max_combos, phase=phase,
-        model_fully_resident=model_fully_resident, screened_out=screened_out,
+        model_fully_resident=model_fully_resident, screened_out=screened_out, screening_context=screening_context,
     )
 
 

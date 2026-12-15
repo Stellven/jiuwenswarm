@@ -20,3 +20,10 @@ additional Lab Manager, screening, native assembly, and Tier 3 profiling
 regressions passed locally. The offline Bluezone user-case suite had two
 passes, three opt-in live skips, and one expected failure. Live pack staging
 and the Bluezone screening timing target remain pending.
+
+The PR #273 review follow-up regression selection is in
+`tests/factory/test_bluezone_screening_regressions.py` and
+`tests/factory/test_lab_deploy_spark.py`. It covers AC-001 build and fixture
+admission, removed-target resumption, AC-003 parity and exact exclusion scope,
+and adapter digest preservation for previously sealed deliveries. Live
+screening and the real 10–15-candidate timing run remain pending.

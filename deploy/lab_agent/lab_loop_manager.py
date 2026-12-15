@@ -2846,7 +2846,7 @@ class NSparkLabManager:
                 "assembly_required_before_dispatch",
                 f"Request {request_id} must complete OCI assembly before dispatching to Lab Agent",
             )
-        mb = self._mailbox(target_id, "factory")
+        mb = self._v2_delivery_mailbox(target_id)
         thread = mb.thread(agent_req_id)
         published = request_published(thread)
         if not published:
@@ -2948,7 +2948,7 @@ class NSparkLabManager:
         if not agent_req_id or not target_id:
             raise ValueError(f"Delivery {request_id!r} has not been assembled/dispatched to a Lab Agent")
 
-        mb = self._mailbox(target_id, "factory")
+        mb = self._v2_delivery_mailbox(target_id)
         thread = mb.thread(agent_req_id)
         state = thread.get("state")
         if state != "reported":
@@ -3054,6 +3054,11 @@ class NSparkLabManager:
             "discord_notification": discord_receipt,
             "delivery": self.deliveries.get(request_id),
         }
+
+    def _v2_delivery_mailbox(self, target_id: str) -> RemoteMailbox:
+        if target_id not in self.targets_cfg:
+            raise MailboxError(f"Delivery target {target_id!r} is not configured")
+        return self._mailbox(target_id, "factory")
 
     def screening_report(self, request_id: str, stage: str) -> dict:
         result = self.collect_v2_delivery(request_id)
