@@ -188,7 +188,7 @@ def _task_contract(task, requested_id, reader):
     return result
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, before_publish=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.pending-')
@@ -198,6 +198,8 @@ def atomic_json(path, value):
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish(Path(temporary))
         os.replace(temporary, path)
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:

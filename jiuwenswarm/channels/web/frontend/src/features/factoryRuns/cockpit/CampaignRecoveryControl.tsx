@@ -3,6 +3,7 @@ import { cockpitApi, type CampaignRecovery } from './cockpitApi';
 
 const receiptLabels: Record<string, string> = {
   accepted: 'Host accepted the recovery request',
+  reconciliation_required: 'Recovery needs operator reconciliation',
   pause_released: 'Host released the exact Factory pause',
   completed: 'Original campaign completed',
   stopped_gracefully: 'Original campaign stopped after the current iteration',
@@ -156,6 +157,7 @@ export function CampaignRecoveryControl() {
       {status.receipt_id && (
         <p role="status" data-testid="factory-runs-campaign-recovery-status">
           {receiptLabels[status.status] ?? status.status}
+          {status.detail && ` · ${status.detail}`}
           {status.continuation && ` · ${status.continuation}`}
           {status.code === 'expired' && ' · The preview expired before the native pause was released.'}
         </p>

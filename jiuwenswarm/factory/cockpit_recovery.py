@@ -1,5 +1,6 @@
 """Operator-authorized continuation of a retained Bluezone campaign."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -10,7 +11,7 @@ import threading
 import time
 from typing import Callable
 
-from . import gui_wave_executor as wave, gui_wave_recovery as recovery
+from . import cockpit_recovery_receipt, gui_wave_executor as wave, gui_wave_recovery as recovery
 from .contract import atomic_json
 from .gui_campaign_continuation import Stage, paused_stage, resume_paused_campaign
 from .run_pause import TransportRepair
@@ -145,10 +146,23 @@ class CampaignRecovery:
     def _public(receipt):
         return {key: receipt[key] for key in PUBLIC_RECEIPT_FIELDS if key in receipt}
 
+    def _receipt_view(self, receipt):
+        if receipt['status'] != 'accepted':
+            return self._public(receipt)
+        view = cockpit_recovery_receipt.accepted_status(
+            self._path, receipt, self.scope.root, wave.wave_id(self.scope.campaign_id, self.scope.iteration))
+        latest = self._receipt()
+        if latest and latest.get('receipt_id') == receipt.get('receipt_id') and latest['status'] != 'accepted':
+            return self._public(latest)
+        public = self._public(receipt)
+        for field in ('release_id', 'released_at', 'finished_at', 'continuation', 'code'):
+            public.pop(field, None)
+        return dict(public, **view)
+
     def status(self):
         receipt = self._receipt()
         if receipt is not None:
-            return self._public(receipt)
+            return self._receipt_view(receipt)
         if not self._key:
             return {'status': 'unavailable'}
         return dict(self.identity, status='ready' if self.scope.target else 'unavailable',
@@ -200,7 +214,7 @@ class CampaignRecovery:
     def preview(self):
         receipt = self._receipt()
         if receipt is not None:
-            return self._public(receipt)
+            return self._receipt_view(receipt)
         try:
             stage = paused_stage(self.scope.root, self.scope.campaign_id, self.scope.iteration, self.scope.task_id)
             repair, first_receipt_digest = self._repair_release(stage)
@@ -232,7 +246,7 @@ class CampaignRecovery:
         with self._mutex:
             receipt = self._receipt()
             if receipt is not None and receipt['confirmation_sha256'] == confirmation_sha:
-                return self._public(receipt)
+                return self._receipt_view(receipt)
             if self.scope.repair is not None:
                 original = self._receipt(first=True)
                 if original is not None and original['confirmation_sha256'] == confirmation_sha:
@@ -276,6 +290,7 @@ class CampaignRecovery:
 
     def _restore(self, expires, checkpoint, confirmation_sha, response, ready):
         receipt = None
+        receipt_locks = ExitStack()
 
         def claimed(stage):
             nonlocal receipt
@@ -287,7 +302,8 @@ class CampaignRecovery:
             if self.scope.repair is not None:
                 candidate.update(previous_recovery_receipt=self.scope.repair.prior_receipt_id,
                                  repair_check_id=self.scope.repair.exhausted_check_id)
-            atomic_json(self._path, candidate)
+            cockpit_recovery_receipt.publish_accepted(
+                self._path, candidate, receipt_locks, self.scope.root, stage.batches[-1].home)
             receipt = candidate
             return receipt_id
 
@@ -335,6 +351,7 @@ class CampaignRecovery:
                 response['error'] = exc if isinstance(exc, Refused) else Refused(
                     'checkpoint_blocked', 'The checkpoint changed, is ineligible, or another worker owns its lease.')
         finally:
+            receipt_locks.close()
             with self._mutex:
                 self._submitting = False
             ready.set()

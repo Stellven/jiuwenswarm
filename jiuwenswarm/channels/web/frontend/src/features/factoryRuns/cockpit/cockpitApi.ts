@@ -483,6 +483,7 @@ export interface CampaignRecovery {
     | 'ready'
     | 'preview'
     | 'accepted'
+    | 'reconciliation_required'
     | 'pause_released'
     | 'completed'
     | 'stopped_gracefully'
@@ -502,6 +503,7 @@ export interface CampaignRecovery {
   release_id?: string;
   previous_recovery_receipt?: string;
   repair_check_id?: string;
+  detail?: string;
   continuation?: string;
   code?: string;
   iterations?: number;
