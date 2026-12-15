@@ -781,7 +781,7 @@ def _policy_contradictions(task_input: dict, allowed: set[str], changed_parts: l
     return problems
 
 
-def context(task_input, catalog=None):
+def context(task_input, catalog=None, *, cc_lifecycle=None):
     """Task-derived matching and ranking. Advisory CC hints use the full installed catalog."""
     catalog = catalog or plan_catalog.load()
     engine = req.engine_info(task_input)
@@ -877,6 +877,23 @@ def context(task_input, catalog=None):
             continue
         candidates.append(_candidate(capsule, spec, query_text, target, must_include=False))
 
+    lifecycle_blockers, lifecycle_offers = [], {}
+    if cc_lifecycle is not None and req.is_open_means_task(task_input) and not changed_parts:
+        from .cc_scorecard import DEFAULT_CAP
+        from .final_binding import release_digest
+        from .plan_catalog import bound_active_lanes
+
+        if cc_lifecycle['target_profile'] != target.get('profile'):
+            raise ValueError('CC lifecycle scorecard targets a different Planner profile')
+        eligible = resolve_task_ccs(task_input, catalog, candidates, rejected_by_cap)['open_means_candidates']
+        releases = {c['capsule']: release_digest(catalog['capsules'][c['capsule']]['path']) for c in eligible}
+        active = set(bound_active_lanes(releases, cc_lifecycle, cap=DEFAULT_CAP))
+        candidates = [c for c in candidates if c['capsule'] in active]
+        lifecycle_offers = {cc: releases[cc] for cc in sorted(active)}
+        if releases and not active:
+            lifecycle_blockers = [dict(cc=cc, release=release, state=cc_lifecycle['capsules'][release]['state'])
+                                  for cc, release in sorted(releases.items())]
+
     candidates.sort(key=lambda c: (-c['features']['name_match'], c['capsule']))
     used_units: set[str] = set()
     for cand in sorted(candidates, key=lambda c: c['capsule']):
@@ -896,6 +913,8 @@ def context(task_input, catalog=None):
         cand['unit'] = uid
     unrealizable = _policy_contradictions(task_input, allowed, changed_parts, obligations)
     cc_resolution = resolve_task_ccs(task_input, catalog, candidates, rejected_by_cap)
+    if lifecycle_blockers:
+        cc_resolution['gaps'] = [gap for gap in cc_resolution['gaps'] if gap.get('part') != 'open-means']
 
     diff_units = {c['unit']: catalog['capsules'][c['capsule']]['component']
                   for c in candidates if c['kind'] == 'builder' and catalog['capsules'][c['capsule']]['component']}
@@ -952,6 +971,7 @@ def context(task_input, catalog=None):
         candidates=candidates,
         rejected=rejected,
         unrealizable=unrealizable,
+        lifecycle_blockers=lifecycle_blockers, lifecycle_offers=lifecycle_offers,
         missing_capabilities=list(cc_resolution['gaps']),
         optional_missing_capabilities=list(cc_resolution['optional_gaps']),
         cc_resolution=cc_resolution,

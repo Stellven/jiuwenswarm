@@ -173,7 +173,6 @@ namespaces = false
 jiuwenswarm = [
     "factory/AGENT.md",
     "factory/ccs/**/*",
-    "factory/capability_capsules/**/*",
     "factory/lab_control/README.md",
     "factory/labkit/**/*",
     "factory/schemas/*.json",

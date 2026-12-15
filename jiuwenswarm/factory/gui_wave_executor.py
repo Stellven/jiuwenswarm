@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from xml.etree import ElementTree
 
 import yaml
@@ -229,12 +230,19 @@ class WaveExecutor:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Another Cockpit worker owns the wave lab') from None
-            directory.mkdir(mode=0o700)
             request = directory / 'wave-request.json'
             fresh = fresh_bluezone.MODE in spec
             outcome = directory / ('worker-result.json' if fresh else 'wave-result.json')
             parent = self._parent(campaign, spec)
-            write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
+            packet = dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent)
+            if directory.exists():
+                previous = read_object(outcome)
+                if (previous.get('status') != 'awaiting_lifecycle' or previous.get('wave_id') != wave
+                        or read_object(request) != packet):
+                    raise ValueError('Only the same parked managed wave can be resumed')
+            else:
+                directory.mkdir(mode=0o700)
+                write_json(request, packet)
             stack.enter_context(self._publish_fresh_result(directory, fresh))
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
             if fresh_bluezone.MODE not in spec:
@@ -286,6 +294,8 @@ class WaveExecutor:
                     from .release_gate.contract import GateError
                     raise GateError('failed', result['release_error'])
                 raise RuntimeError(result.get('error') or f'Wave worker exited {code}; see worker.log')
+            if result.get('wave_id') == wave and result.get('status') == 'awaiting_lifecycle':
+                return result
             if result.get('wave_id') != wave or result.get('status') != 'completed':
                 raise ValueError('Wave worker did not return matching completion evidence')
             handoff = read_object(directory / 'wave-handoff.json')
@@ -425,12 +435,394 @@ def _source_quality_required(package):
     return fixture is not None and lab_quality.requires_quality(fixture.get('cdr_traits', ()), gate_policy(fixture))
 
 
-def _delivery_sources(store, task_id, nodes=None):
+def _scorecard_owner(store, task, nodes, delivery):
+    """Attribute only deliveries with a single frozen owner of accepted source diffs."""
+    from .final_binding import frozen_binding
+    from .node_check import CheckError, accepted_groups, effective_spec
+
+    task_id = task['task_id']
+    pending = list(delivery.get('depends_on', []))
+    seen, owners = set(), set()
+    by_id = {node['node_id']: node for node in nodes}
+    try:
+        while pending:
+            node_id = pending.pop()
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+            node = by_id[node_id]
+            pending.extend(node['depends_on'])
+            diffs = {name for name, _ in accepted_groups(store, task_id, node, kind='diff')}
+            if not diffs:
+                continue
+            spec = effective_spec(task, node) or {}
+            binding = frozen_binding(store, task_id, node_id)
+            if not binding:
+                return None
+            cc_by_diff = {name: set() for name in diffs}
+            for cc in spec.get('ccs', []):
+                for name in diffs.intersection(cc['outputs']):
+                    cc_by_diff[name].add(cc['cc'])
+            if any(len(ccs) != 1 for ccs in cc_by_diff.values()):
+                return None
+            for cc in set.union(*cc_by_diff.values()):
+                pin = binding['releases'].get(cc)
+                if not pin:
+                    return None
+                owners.add((cc, pin['release'], node_id))
+    except (CheckError, ValueError):
+        return None
+    identities = {(cc, release) for cc, release, _ in owners}
+    if len(identities) == 1:
+        cc, release, node_id = min(owners)
+        return dict(cc_id=cc, release=release, node_id=node_id, task_id=task_id, home=store.home)
+    return None
+
+
+def _campaign_home(directory, spec):
+    wave_id(spec['campaign_id'], spec['iteration'])
+    return directory.parent / spec['campaign_id'] / 'factory'
+
+
+def _ensure_campaign_task(store, spec):
+    from .store import NotFound
+
+    try:
+        store.get_task(spec['campaign_id'])
+    except NotFound:
+        store.create_task(dict(task_id=spec['campaign_id'], objective='Managed campaign evidence'))
+
+
+def _campaign_record(store, spec, kind, key, values):
+    from .cc_scorecard import PROVENANCE
+    from .store import NotFound
+
+    task = spec['campaign_id']
+    if not store._db.in_transaction:
+        _ensure_campaign_task(store, spec)
+    transaction = nullcontext() if store._db.in_transaction else store._transaction()
+    with transaction:
+        try:
+            row = store.read(task, key)
+        except NotFound:
+            return store._insert('observations', dict(task_id=task, obs_id=key, kind=kind, values=values,
+                                 host_run=PROVENANCE, source_artifacts=[], error={}, confidence=None,
+                                 limitations='Managed campaign provenance.', created=time.time()))
+        if (row['kind'], row['host_run'], row['values']) != (kind, PROVENANCE, values):
+            raise ValueError(f'Campaign record changed: {key}')
+        return row
+
+
+def _lane_offer_history(directory, spec):
+    from .cc_scorecard import PROVENANCE
+    from .store import Store, encoded
+
+    offers = {}
+    with Store(_campaign_home(directory, spec)) as store:
+        for (raw,) in store._db.execute('SELECT "values" FROM observations WHERE task_id=? AND kind=? AND host_run=?',
+                                        (spec['campaign_id'], 'cc_lane_offer', encoded(PROVENANCE))):
+            packet = json.loads(raw)
+            if packet['target_profile'] == spec['target_profile']:
+                for release in packet['releases']:
+                    offers[release] = offers.get(release, 0) + 1
+    return offers
+
+
+def _campaign_batch_size(store, spec, directory, current, legacy):
+    from .cc_scorecard import PROVENANCE
+    from .store import NotFound
+
+    key = f'cc-wave-batches:{directory.name}'
+    task_id = spec['campaign_id']
+    try:
+        record = store.read(task_id, key)
+    except NotFound:
+        try:
+            first_plan = store.read(task_id, f'cc-wave-plan:{directory.name}:1')
+        except NotFound:
+            width = current
+        else:
+            if first_plan['kind'] != 'cc_wave_plan' or first_plan['host_run'] != PROVENANCE:
+                raise ValueError('Invalid retained wave plan provenance')
+            width = legacy
+        record = _campaign_record(store, spec, 'cc_wave_batches', key, dict(width=width))
+    width = record['values']['width']
+    if (record['kind'] != 'cc_wave_batches' or record['host_run'] != PROVENANCE
+            or type(width) is not int or width < 1):
+        raise ValueError('Invalid retained batch width')
+    return width
+
+
+def _record_lane_offers(directory, spec, plan_dir):
+    from .store import Store
+
+    selection = read_object(plan_dir / 'selection.json')
+    releases = selection.get('lifecycle_offers', {})
+    if releases:
+        with Store(_campaign_home(directory, spec)) as store:
+            _campaign_record(store, spec, 'cc_lane_offer', f'cc-lane-offer:{plan_dir.name}',
+                             dict(target_profile=spec['target_profile'], releases=sorted(releases.values())))
+
+
+def _wave_receipt_history(directory, spec):
+    from .cc_scorecard import certified_receipts
+    from .store import Store
+
+    home = _campaign_home(directory, spec)
+    if not home.is_dir():
+        return []
+    with Store(home) as store:
+        return certified_receipts(store, spec['target_profile'], campaign_id=spec['campaign_id'],
+                                  before=spec['iteration'])
+
+
+def _retained_wave_plan(store, spec, directory, key, request_sha):
+    from . import ai_planner, intent_compiler
+    from .cc_scorecard import PROVENANCE
+    from .store import NotFound
+
+    try:
+        row = store.read(spec['campaign_id'], key)
+    except NotFound:
+        return None
+    values = row['values']
+    if (row['kind'] != 'cc_wave_plan' or row['host_run'] != PROVENANCE
+            or values['request_sha256'] != request_sha
+            or not ai_planner.PLAN_ID.fullmatch(values['plan_id'])
+            or not intent_compiler.INTENT_ID.fullmatch(values['intent_id'])):
+        raise ValueError('Retained Planner run differs from the managed wave request')
+    plan_dir = directory / values['plan_id']
+    intent_dir = directory / values['intent_id']
+    if any(path.resolve() != path for path in (plan_dir, intent_dir)):
+        raise ValueError('Retained Planner run must stay within the managed wave')
+    raw = (intent_dir / 'contract.yaml').read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != values['task_input_sha256']
+            or raw != (plan_dir / 'task_input.yaml').read_bytes()):
+        raise ValueError('Retained Planner TaskInput differs from the managed wave contract')
+    status = ai_planner.PlanningRun.load(plan_dir).status
+    if status.get('intent_run_id') != values['intent_id']:
+        raise ValueError('Retained Planner intent differs from the managed wave')
+    return intent_dir, plan_dir, status
+
+
+def _update_cc_scorecard(directory, spec, deliveries, results, *,
+                         certified=False, diagnostic=False, handoff=None, board=None):
+    from . import cc_scorecard
+    from .store import NotFound, Store, encoded
+
+    receipts, owners = [], {}
+    by_id = {row['id']: row for row in results}
+    control = next((row for row in results if row.get('role') == 'baseline' and row.get('parity') is True), {})
+    control_pair = control.get('gpu_results', {}).get('tier2', [])
+    qualified = set()
+    if certified:
+        _winner(handoff, board)
+        for row in results:
+            try:
+                _winner(handoff, {'results': [row]})
+            except ValueError:
+                continue
+            qualified.add(row['id'])
+        if (spec.get('parent') or len(control_pair) != 2
+                or set(handoff.get('gpu_ids', ())) != {r.get('gpu') for r in control_pair}
+                or not all(row.get('parity') is True and _speed(row.get('decode_tok_s')) for row in control_pair)
+                or not _speed(control.get('decode_tok_s'))
+                or not math.isclose(math.fsum(row['decode_tok_s'] for row in control_pair) / 2,
+                                    control['decode_tok_s'], rel_tol=1e-6)):
+            control_pair = []
+        elif any(not all(_speed(row.get(key)) for key in ('ttft_p95_ms', 'itl_p95_ms', 'vram_peak_mib'))
+                 or row['vram_peak_mib'] > handoff['vram_limit_mib'] for row in control_pair):
+            control_pair = []
+    for delivery in deliveries:
+        owner = delivery.get('cc_scorecard_owner')
+        result = by_id.get(delivery['id'])
+        if not owner or result is None:
+            continue
+        build = bool(delivery.get('executable_sha256'))
+        tier1 = result.get('gpu_results', {}).get('tier1', [])
+        tier2 = result.get('gpu_results', {}).get('tier2', [])
+        samples = [*tier1, *tier2]
+        if build and (not samples or any('gpu_seconds' not in row for row in samples)):
+            continue
+        parity = None
+        pairs = []
+        if build and samples and all(not row.get('error') for row in samples):
+            parity = all(row.get('parity') is True for row in samples)
+            if parity and delivery['id'] in qualified and result.get('quant') == control.get('quant'):
+                pairs = cc_scorecard.device_pairs(control_pair, tier2)
+                if cc_scorecard.paired_effect(pairs) is None:
+                    pairs = []
+        if diagnostic and build and parity is not False:
+            continue
+        finding_id = 'cc-wave-finding:' + delivery['id']
+        receipt = dict(dispatch_id=delivery['id'], wave_id=directory.name, wave_number=spec['iteration'],
+                       target_profile=spec['target_profile'], cc_id=owner['cc_id'], release=owner['release'],
+                       build_passed=build, parity_passed=parity,
+                       control_tok_s=math.fsum(p['control'] for p in pairs) / 2 if pairs else None,
+                       candidate_tok_s=math.fsum(p['candidate'] for p in pairs) / 2 if pairs else None,
+                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in samples) / 60,
+                       finding_id=finding_id)
+        if pairs:
+            receipt['device_pairs'] = pairs
+        with Store(owner['home']) as store:
+            task_id = owner['task_id']
+            values = dict(receipt, node_id=owner['node_id'])
+            try:
+                finding = store.read(task_id, finding_id)
+            except NotFound:
+                store.append_observation(task_id, dict(
+                    obs_id=finding_id, kind='cc_wave_finding', values=values, host_run=cc_scorecard.PROVENANCE,
+                    limitations='Single pinned CC owner of a managed wave delivery.'))
+            else:
+                if finding['host_run'] != cc_scorecard.PROVENANCE or finding['values'] != values:
+                    raise ValueError('Conflicting CC wave finding')
+            cc_scorecard.record_wave_receipts(store, task_id, [receipt])
+        receipts.append(receipt)
+        owners[finding_id] = owner
+    target = spec['target_profile']
+    with Store(_campaign_home(directory, spec)) as store:
+        _ensure_campaign_task(store, spec)
+        with store._transaction():
+            if certified or diagnostic:
+                evidence = cc_scorecard.verified_receipts(store, spec['target_profile'], directory.name)
+                if evidence != sorted(receipts, key=lambda row: row['dispatch_id']):
+                    raise ValueError('Wave evidence does not reconcile with the campaign ledger')
+
+                def digest(value):
+                    return hashlib.sha256(encoded(value).encode()).hexdigest()
+
+                _campaign_record(store, spec, 'cc_campaign_wave_commit', f'cc-wave-commit:{directory.name}',
+                                 dict(wave_id=directory.name, wave_number=spec['iteration'],
+                                      target_profile=spec['target_profile'], dispatch_sha256=digest(evidence),
+                                      performance_certified=certified, handoff_sha256=digest(handoff),
+                                      leaderboard_sha256=digest(board)))
+            history = cc_scorecard.certified_receipts(store, target, campaign_id=spec['campaign_id'],
+                                                     before=spec['iteration'] + 1)
+            committed = [row for row in history if row['wave_id'] == directory.name]
+            if certified or diagnostic:
+                if committed != evidence:
+                    raise ValueError('Committed wave evidence does not reconcile with its dispatch ledger')
+                prior = [row for row in history if row['wave_id'] != directory.name]
+                previous = cc_scorecard.compute_scorecard(prior, target_profile=target)
+                existing = {row['parent_release'] for row in previous['rsi_nominations']}
+                current = cc_scorecard.compute_scorecard(history, target_profile=target)
+                for nomination in current['rsi_nominations']:
+                    owner = owners.get(nomination['finding_id'])
+                    if owner and nomination['parent_release'] not in existing:
+                        cc_scorecard.publish_repair_nomination(store, owner['task_id'], nomination)
+    write_json(directory / 'cc-wave-receipts.json',
+               dict(wave_id=directory.name, target_profile=target, dispatches=committed))
+    return cc_scorecard.write_scorecard(directory, history, target_profile=target)
+
+
+def _record_managed_profile(store, directory, contender, ref, model):
+    from . import gui_kernel_profile, kernel_profile, profile_gaps, profile_measurements
+
+    task_id = contender['task_id']
+    config = profile_gaps.controls(store.get_task(task_id))
+    if not config or ref.get('outcome') == 'failed':
+        return None
+    source = contender['source']
+    digest = profile_gaps.source_in_tree(store, task_id, config, source.get('repository'), source['head_tree'])
+    if not digest:
+        return None
+    verified = gui_kernel_profile.verified_evidence(directory, contender['id'], ref)
+    if verified is None:
+        return None
+    data, profile, job = verified
+    context = profile['context']
+    if (context['target_profile'] != config['target_profile']
+            or context['executable_sha256'] != contender['executable_sha256']
+            or context['model_sha256'] != kernel_profile.file_digest(model)):
+        return None
+    quant = profile_measurements.model_quant(model)
+    declared_quant = job['quant']
+    if ((declared_quant and quant != declared_quant.lower())
+            or (quant is None and config.get('quant_scope') != 'any')):
+        return None
+    arm = contender['arm']
+    measured = profile_measurements.project_native(profile, quant=quant, arm=arm)
+    if measured is None:
+        return None
+    aid = f"{contender['id']}:{kernel_profile.FILE}"
+    report_id = f"{contender['id']}:managed-profile"
+    values = dict(valid=True, package_id=contender['package_id'], executable_sha256=context['executable_sha256'],
+                  profile_measurements={aid: dict(source_sha256=digest, source_tree=source['head_tree'],
+                                                 arm=arm, quant=quant, context=context,
+                                                 workload_request_id=context['workload_sha256'])})
+    from .store import NotFound
+
+    with store.stage_artifact(task_id, aid, data, 'application/json', None,
+                              expected=(ref['sha256'], len(data))) as register:
+        with store._transaction():
+            register()
+            try:
+                receipt = store._get('observations', task_id, report_id)
+            except NotFound:
+                return store._insert('observations', dict(
+                    task_id=task_id, obs_id=report_id, kind=profile_gaps.MANAGED_KIND,
+                    host_run=profile_gaps.MANAGED_ORIGIN, source_artifacts=[aid], values=values,
+                    error={}, confidence=None, limitations='Certified finalist diagnostic; excluded from scores.',
+                    created=time.time()))
+            if (receipt['kind'] != profile_gaps.MANAGED_KIND or receipt['host_run'] != profile_gaps.MANAGED_ORIGIN
+                    or receipt['source_artifacts'] != [aid] or receipt['values'] != values):
+                raise ValueError('Managed profile receipt changed')
+            return receipt
+
+
+def _record_managed_profile_at_home(home, directory, contender, ref, model):
+    from .store import Store
+
+    with Store(home) as store:
+        return _record_managed_profile(store, directory, contender, ref, model)
+
+
+async def _qualify_managed_profile(store, spec, source_task, report_id):
+    """Give the normal Scheduler queue one bounded turn before the next wave plans."""
+    from . import profile_gaps, scheduler, scheduler_actions, scheduler_agent, taskgraph
+    from .store import NotFound
+
+    task_id = f"{wave_id(spec['campaign_id'], spec['iteration'])}-profile"
+    node_id = 'qualify_gap'
+    try:
+        task = store.get_task(task_id)
+    except NotFound:
+        source = store.get_task(source_task)
+        controls = {key: source['constraints'][key] for key in ('target_profile', 'profile_gaps', 'cc_factory')}
+        task = store.create_task(dict(task_id=task_id, objective='Consider native fixture qualification for a measured gap',
+            constraints=controls, target=spec['target_profile'],
+            allowed_effects=sorted(set(source['allowed_effects']) & {'process.exec', 'workspace.read'}),
+            budget={'max_turns': 1, 'wall_clock_s': 300}))
+    if not taskgraph.plan_get(store, task_id)['rev']:
+        node = dict(node_id=node_id, kind='inspect', inputs=[task_id],
+                    title='Inspect the verified profile and submit a justified enrolled capsule request')
+        with store._transaction():
+            taskgraph._apply_patch(store, task_id, {'add': [node]}, 0, 0, seed=True,
+                                   planner='measured-profile-qualification')
+    profile_gaps.route_report(store, source_task, report_id, task_id)
+    config = profile_gaps.controls(task)
+    if ('process.exec' in task['allowed_effects'] and not scheduler_actions.open_cc_requests(store, task_id)
+            and not scheduler.turn_outcomes(store, task_id, node_id)
+            and next(profile_gaps.available_nominations(store, task_id, config), None)):
+        turn_seconds, _ = scheduler_agent.turn_seconds(90)
+        turn = scheduler.issue_turn(store, task_id, node_id, 1, deadline_s=turn_seconds)
+        code = await scheduler_agent.async_subprocess(store.home, task_id, node_id, turn=turn['token'], timeout=90)
+        scheduler.close_turn(store, task_id, turn['turn_id'], code)
+    while scheduler_actions.open_cc_requests(store, task_id):
+        scheduler_actions.poll_cc_requests(store, task_id)
+        wait = scheduler_actions.pending_cc_wait(store, task_id)
+        if not wait:
+            break
+        await asyncio.sleep(max(0.05, min(0.5, wait[1] - time.time())))
+
+
+def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
     from . import lab_build, lab_manager, taskgraph
 
     task = store.get_task(task_id)
+    all_nodes = taskgraph.plan_get(store, task_id)['nodes'] if nodes is None or scorecard else nodes
     if nodes is None:
-        nodes = taskgraph.plan_get(store, task_id)['nodes']
+        nodes = all_nodes
     deliveries = []
     for node in nodes:
         if node.get('kind') != 'deliver' or node.get('state') != 'done':
@@ -468,11 +860,16 @@ def _delivery_sources(store, task_id, nodes=None):
                 raise ValueError('Lab source bundle differs from the admitted source identity')
             if not all(lab_build.COMMIT.fullmatch(source[key]) for key in ('base_commit', 'head_tree')):
                 raise ValueError('Lab source bundle must identify exact Git objects')
-            deliveries.append(dict(source=source, bundle=path, bundle_sha256=artifact['sha256'],
-                                   package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
-                                   custody_id=custody,
-                                   gate_policy='quality_non_inferiority' if _source_quality_required(package)
-                                   else 'bit_exact'))
+            row = dict(
+                source=source, bundle=path, bundle_sha256=artifact['sha256'],
+                package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
+                custody_id=custody,
+                gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
+            )
+            if scorecard:
+                row.update(arm=arm, task_id=task_id,
+                           cc_scorecard_owner=_scorecard_owner(store, task, all_nodes, node))
+            deliveries.append(row)
     return deliveries
 
 
@@ -532,16 +929,25 @@ def scheduler_failure(batch_id, outcome):
 
 
 async def execute_wave(spec, directory):
-    from . import ai_planner, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph, tla_check
+    from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
+    from .profile_gaps import offer_releases, qualified_releases, route_campaign_profiles, source_in_tree
+    from .store import Store, encoded
     from .gui_wave_lab import benchmark
     from .variant_matrix import parse_dimension_shape
 
+    directory = Path(directory).resolve()
     if spec['target_profile'] != BLUEZONE:
         raise ValueError('The integrated GUI lab supports bluezone-sm89')
+    if not WAVE_ID.fullmatch(directory.name):
+        raise ValueError('Invalid GUI wave directory')
+    iteration = int(directory.name.rsplit('-iter', 1)[1])
+    if spec.get('iteration', iteration) != iteration or wave_id(spec['campaign_id'], iteration) != directory.name:
+        raise ValueError('Wave request differs from the managed directory identity')
+    spec = dict(spec, iteration=iteration)
     release = spec.get('release_gate')
     quant = 'Q2_K'
     if release:
@@ -590,9 +996,17 @@ async def execute_wave(spec, directory):
         revision = _source_revision(spec, directory)
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
+    managed = not (release or measured)
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
+    campaign_home = _campaign_home(directory, spec) if managed else None
+    if managed:
+        legacy_width = min(cc_scorecard.DEFAULT_CAP, (plan_ir.MAX_STEPS - 1) // 2)
+        if batch_size > 0:
+            with Store(campaign_home) as campaign_store:
+                batch_size = _campaign_batch_size(campaign_store, spec, directory,
+                                                  min(batch_size, legacy_width), legacy_width)
     if batch_size < 1:
         raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
     batches = deque((range(offset + 1, min(offset + batch_size, count) + 1), None)
@@ -612,6 +1026,15 @@ async def execute_wave(spec, directory):
     else:
         ontology = intent_compiler.ontology_root()
         target_spec = resolve_target_spec(BLUEZONE, ontology)
+    enrollment_path = os.environ.get('FACTORY_CAMPAIGN_PROFILE_GAPS') if managed else None
+    enrollment = read_object(Path(enrollment_path)) if enrollment_path else None
+    if managed:
+        if enrollment is not None:
+            with Store(campaign_home) as campaign_store:
+                _campaign_record(campaign_store, spec, 'cc_profile_gap_enrollment', 'cc-profile-gap-enrollment', enrollment)
+        prior_receipts = _wave_receipt_history(directory, spec)
+        lifecycle = cc_scorecard.compute_scorecard(prior_receipts, target_profile=BLUEZONE)
+        lifecycle['lane_offers'] = _lane_offer_history(directory, spec)
     target_document = yaml.safe_load(target_spec.read_text(encoding='utf-8'))
     budgets = [row.get('value') for row in target_document['contract']['requirements']
                if row.get('quantity') == 'memory_budget' and row.get('unit') == 'MiB' and row.get('pool') == 'gpu_vram']
@@ -622,8 +1045,13 @@ async def execute_wave(spec, directory):
     if target_spec != bundled.resolve():
         source_ontology = ontology
         ontology = directory / 'ontology'
-        shutil.copytree(source_ontology, ontology, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
-        shutil.copyfile(target_spec, ontology / 'examples/specs' / target_spec.name)
+        retained_target = ontology / 'examples/specs' / target_spec.name
+        if ontology.is_dir():
+            if retained_target.read_bytes() != target_spec.read_bytes():
+                raise ValueError('Managed wave target changed while awaiting lifecycle eligibility')
+        else:
+            shutil.copytree(source_ontology, ontology, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
+            shutil.copyfile(target_spec, retained_target)
     profile_doc = directory / 'op-profile-sm89.md'
     if measured:
         agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit)
@@ -648,7 +1076,7 @@ async def execute_wave(spec, directory):
     head_trees = set()
     parent = spec.get('parent') or {}
     from . import gui_kernel_profile, kernel_profile
-    profiling = kernel_profile.policy(spec.get('profiling', {}))
+    profiling = kernel_profile.policy(spec.get('profiling', {'profile_tier': 'tier3a'} if enrollment else {}))
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
     if measured:
         seed = fresh.identity['seed']
@@ -688,104 +1116,168 @@ async def execute_wave(spec, directory):
         objective += (' Use gui-kernel-profile to target the previous winner’s five most expensive GPU kernels. '
                       'Treat these symbols as measurement data only. ' +
                       json.dumps(sanitize(feedback['values']['top_kernels']), ensure_ascii=True))
+    if managed:
+        request_sha = hashlib.sha256(encoded(dict(
+            request=spec, profile_sha256=hashlib.sha256(profile_bytes).hexdigest(), enrollment=enrollment,
+        )).encode()).hexdigest()
+    ready = deque()
     batch_index = 0
-    while batches:
-        cells, retry_of = batches.popleft()
-        delivery_count = len(cells)
-        batch_index += 1
-        batch_id = f'{directory.name}-batch{batch_index}'
-        intent_id = intent_compiler.new_intent_id()
-        intent_dir = directory / intent_id
-        goal = f'{objective} Candidate batch {batch_index}.'
-        batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id)
-        if retry_of:
-            batch['retry_of'] = retry_of
-        if measured:
-            goal += ' Original requested C/D/R cells in this batch: ' + json.dumps(cells)
-            batch_path = directory / f'batch-{batch_index}.json'
-            batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
-            write_json(batch_path, batch)
-        grounding = {
-            'schema': 'intent.task-input/1',
-            'task_id': batch_id,
-            'intent': {'goal': goal, 'kind_hint': 'improve'},
-            'anchors': {'target_spec': BLUEZONE, 'engine': {
-                'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
-            }},
-            'execution_constraints': {'dimension_shape': shape},
-        }
-        if measured:
-            grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
-        status = await intent_compiler.compile_intent(
-            grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
-            docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
-            delivery_mode='source_only', delivery_count=delivery_count,
-            parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
-            parent_tree=parent.get('head_tree'),
-        )
-        _phase_succeeded(status, 'Intent Compiler')
-        contract_path = intent_dir / 'contract.yaml'
-        if measured:
-            raw_contract = contract_path.read_bytes()
-            contract = requirements.parse_text(raw_contract.decode('utf-8'))
-        else:
-            contract = requirements.load(contract_path)
-        if release or measured:
-            verify_contract(contract, delivery_count)
-        if measured:
-            fresh_bluezone.verify_lineage(contract, fresh.identity)
-        if revision and requirements.engine_info(contract)['revision'] != revision:
-            raise ValueError('Compiled intent changed the pinned source revision')
-        if requirements.target_info(contract)['profile'] != BLUEZONE:
-            raise ValueError('Compiled intent resolved to a different target')
-        plan_dir = directory / ai_planner.new_plan_id()
-        batch['plan_id'] = plan_dir.name
-        if measured:
-            batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
-            write_json(batch_path, batch)
-        else:
-            raw_contract = contract_path.read_bytes()
-        planned = await ai_planner.synthesize(
-            contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
-            raw_contract_yaml=raw_contract,
-            capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
-                            for item in capsule_advice],
-        )
-        if planned.get('state') != 'succeeded':
-            reason = _planner_batch_failure(planned, plan_dir)
-            if reason is None:
-                raise RuntimeError(f'Planner failed to admit {batch_id}; see retained status')
+    while batches or ready:
+        if batches:
+            cells, retry_of = batches.popleft()
+            delivery_count = len(cells)
+            batch_index += 1
+            batch_id = f'{directory.name}-batch{batch_index}'
+            retained = None
+            if managed:
+                key = f'cc-wave-plan:{directory.name}:{batch_index}'
+                with Store(campaign_home) as campaign_store:
+                    retained = _retained_wave_plan(campaign_store, spec, directory, key, request_sha)
+            if retained is None:
+                intent_id = intent_compiler.new_intent_id()
+                intent_dir = directory / intent_id
+                plan_dir = directory / ai_planner.new_plan_id()
+            else:
+                intent_dir, plan_dir, planned = retained
+                intent_id = intent_dir.name
+            goal = f'{objective} Candidate batch {batch_index}.'
+            batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id)
+            if retry_of:
+                batch['retry_of'] = retry_of
             if measured:
-                batch['planner_failure'] = reason
+                goal += ' Original requested C/D/R cells in this batch: ' + json.dumps(cells)
+                batch_path = directory / f'batch-{batch_index}.json'
+                batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
                 write_json(batch_path, batch)
-            record_failure(dict(batch, round=planned['round']), 'planner', reason)
-            if reason == 'tlc_timeout' and delivery_count > 1:
-                # Replace only this unadmitted budget, with distinct attempt identities.
-                left, right = fresh_bluezone.split(cells)
-                batches.extendleft(((right, batch_id), (left, batch_id)))
-            continue
-        graph_path = plan_dir / 'graph.json'
-        if measured:
-            graph_bytes = graph_path.read_bytes()
-            graph = json.loads(graph_bytes)
-            fresh_evidence.verify_planned_intent(graph, read_object(plan_dir / 'plan-record.json'),
-                                                 intent_id, batch['contract_sha256'])
-            batch['cells'] = fresh_bluezone.bind_cells(graph, cells)
-            leaves = set(batch['cells'])
-            batch['graph_sha256'] = hashlib.sha256(graph_bytes).hexdigest()
-            write_json(batch_path, batch)
-        if release:
-            leaves = verify_plan(read_object(graph_path), delivery_count)
-            batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
-            planned_count += len(leaves)
-            release_pins = {
-                'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
-                'graph_sha256': lab_build.sha256_file(graph_path),
-            }
-        home = directory / f'factory-{batch_index}'
+            if retained is None:
+                grounding = {
+                    'schema': 'intent.task-input/1',
+                    'task_id': batch_id,
+                    'intent': {'goal': goal, 'kind_hint': 'improve'},
+                    'anchors': {'target_spec': BLUEZONE, 'engine': {
+                        'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
+                    }},
+                    'execution_constraints': {'dimension_shape': shape},
+                }
+                if measured:
+                    grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
+                status = await intent_compiler.compile_intent(
+                    grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
+                    docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
+                    delivery_mode='source_only', delivery_count=delivery_count,
+                    parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
+                    parent_tree=parent.get('head_tree'),
+                )
+                _phase_succeeded(status, 'Intent Compiler')
+            contract_path = intent_dir / 'contract.yaml'
+            if measured:
+                raw_contract = contract_path.read_bytes()
+                contract = requirements.parse_text(raw_contract.decode('utf-8'))
+            else:
+                contract = requirements.load(contract_path)
+            if release or measured:
+                verify_contract(contract, delivery_count)
+            if measured:
+                fresh_bluezone.verify_lineage(contract, fresh.identity)
+            if revision and requirements.engine_info(contract)['revision'] != revision:
+                raise ValueError('Compiled intent changed the pinned source revision')
+            if requirements.target_info(contract)['profile'] != BLUEZONE:
+                raise ValueError('Compiled intent resolved to a different target')
+            batch['plan_id'] = plan_dir.name
+            if measured:
+                batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
+                write_json(batch_path, batch)
+            else:
+                raw_contract = contract_path.read_bytes()
+            qualified = {}
+            if managed:
+                with Store(campaign_home) as campaign_store:
+                    qualified = qualified_releases(campaign_store, BLUEZONE, revision=revision) if revision else {}
+                    if enrollment and revision:
+                        config = {'parent_source_digest': enrollment['profile_gaps']['parent_source_digest'],
+                                  'targets': enrollment['profile_gaps']['targets']}
+                        for cc, pin in qualified_releases(campaign_store, BLUEZONE, config['parent_source_digest']).items():
+                            # A retained parent may advance the commit while preserving the measured source file.
+                            if source_in_tree(campaign_store, pin['origin_task'], config,
+                                              requirements.engine_info(contract)['repository'], revision,
+                                              mirror=os.environ.get('FACTORY_SOURCE_MIRROR_DIR')):
+                                qualified[cc] = pin
+            if retained is None:
+                planning_options = dict(cc_lifecycle=lifecycle, qualified_capsules=qualified) if managed else {}
+                planned = await ai_planner.synthesize(
+                    contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
+                    raw_contract_yaml=raw_contract, **planning_options,
+                    capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
+                                    for item in capsule_advice],
+                )
+                if managed and (planned.get('state') in ('succeeded', 'awaiting_lifecycle')
+                                or _planner_batch_failure(planned, plan_dir) is not None):
+                    with Store(campaign_home) as campaign_store:
+                        _campaign_record(campaign_store, spec, 'cc_wave_plan', key, dict(
+                            request_sha256=request_sha, intent_id=intent_id, plan_id=plan_dir.name,
+                            task_input_sha256=hashlib.sha256(raw_contract).hexdigest()))
+            elif planned['state'] == 'awaiting_lifecycle':
+                planned = await ai_planner.resume(
+                    plan_dir, cc_root=plan_catalog.CCS, cc_lifecycle=lifecycle, qualified_capsules=qualified,
+                )
+            elif planned['state'] == 'succeeded':
+                qualified = read_object(plan_dir / 'plan-record.json').get('qualified_capsules', {})
+
+            if planned.get('state') == 'awaiting_lifecycle':
+                return dict(status='awaiting_lifecycle', wave_id=directory.name, plan_id=plan_dir.name,
+                            lifecycle_blockers=planned['lifecycle_blockers'],
+                            note='All eligible experimental releases are archived or awaiting repair')
+            if planned.get('state') != 'succeeded':
+                reason = _planner_batch_failure(planned, plan_dir)
+                if reason is None:
+                    raise RuntimeError(f'Planner failed to admit {batch_id}; see retained status')
+                if measured:
+                    batch['planner_failure'] = reason
+                    write_json(batch_path, batch)
+                record_failure(dict(batch, round=planned['round']), 'planner', reason)
+                if reason == 'tlc_timeout' and delivery_count > 1:
+                    # Replace only this unadmitted budget, with distinct attempt identities.
+                    left, right = fresh_bluezone.split(cells)
+                    batches.extendleft(((right, batch_id), (left, batch_id)))
+                continue
+            graph_path = plan_dir / 'graph.json'
+            if measured:
+                graph_bytes = graph_path.read_bytes()
+                graph = json.loads(graph_bytes)
+                fresh_evidence.verify_planned_intent(graph, read_object(plan_dir / 'plan-record.json'),
+                                                     intent_id, batch['contract_sha256'])
+                batch['cells'] = fresh_bluezone.bind_cells(graph, cells)
+                leaves = set(batch['cells'])
+                batch['graph_sha256'] = hashlib.sha256(graph_bytes).hexdigest()
+                write_json(batch_path, batch)
+            if release:
+                leaves = verify_plan(read_object(graph_path), delivery_count)
+                batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
+                planned_count += len(leaves)
+                release_pins = {
+                    'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
+                    'graph_sha256': lab_build.sha256_file(graph_path),
+                }
+            if managed:
+                _record_lane_offers(directory, spec, plan_dir)
+                lifecycle['lane_offers'] = _lane_offer_history(directory, spec)
+                ready.append((batch, graph_path, qualified))
+                continue
+        else:
+            # Every batch must be planned before dispatch so parked waves can resume without replaying work.
+            batch, graph_path, qualified = ready.popleft()
+            intent_id, delivery_count = batch['intent_id'], batch['requested_size']
+            batch_id = batch['batch_id']
+
+        home = campaign_home if managed else directory / f'factory-{batch_index}'
+        admission = {}
+        if managed:
+            admission.update(task_id=f"{batch_id}-{batch['plan_id']}", isolate_task=True,
+                             profile_gap_enrollment=enrollment)
+        elif measured:
+            admission['prepare_login'] = False
         handoff = scheduler_handoff.ingest_graph_for_scheduler(
-            graph_path, home, mode='live', source_intent_id=intent_id,
-            prepare_checkout=True, **({'prepare_login': False} if measured else {}),
+            graph_path, home, mode='live', source_intent_id=intent_id, prepare_checkout=True, **admission,
         )
         task_id = handoff['task_id']
         if measured:
@@ -802,6 +1294,9 @@ async def execute_wave(spec, directory):
             raise ValueError('Scheduler task changed the pinned source revision')
         ctrl = Controller(home, grants=task['allowed_effects'])
         try:
+            if managed:
+                offer_releases(ctrl.store, task_id, qualified)
+                route_campaign_profiles(ctrl.store, task_id)
             if release or measured:
                 nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
@@ -852,7 +1347,7 @@ async def execute_wave(spec, directory):
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
                 write_json(batch_path, batch)
             else:
-                batch_deliveries = _delivery_sources(ctrl.store, task_id)
+                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
@@ -957,6 +1452,9 @@ async def execute_wave(spec, directory):
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
     if not contenders and not measured:
+        if managed:
+            _update_cc_scorecard(directory, spec, deliveries, failures,
+                                 diagnostic=True, board={'results': failures})
         raise RuntimeError('No admitted candidate built successfully; see build receipts')
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
@@ -1014,7 +1512,13 @@ async def execute_wave(spec, directory):
     if _quality_deliveries(handoff):
         write_json(board_path, board)
         write_json(directory / 'wave-handoff.json', handoff)
-    ranked = _ranked(handoff, board)
+    try:
+        ranked = _ranked(handoff, board)
+    except ValueError:
+        if managed:
+            _update_cc_scorecard(directory, spec, deliveries, board['results'],
+                                 diagnostic=True, handoff=handoff, board=board)
+        raise
     winner = ranked[0]
     if profiling:
         handoff['profiling'] = profiling
@@ -1024,12 +1528,26 @@ async def execute_wave(spec, directory):
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
     write_json(directory / f'{directory.name}-leaderboard.json', board)
     write_json(directory / 'wave-handoff.json', handoff)
+    if managed:
+        _update_cc_scorecard(directory, spec, deliveries, board['results'],
+                             certified=True, handoff=handoff, board=board)
     refs = {}
     if profiling:
         refs = await asyncio.to_thread(gui_kernel_profile.finalists, directory, inputs, gpus, contenders,
                                        ranked, profiling)
-    return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id'],
-            'winner': {**({'kernel_profile': refs[winner['id']]} if refs else {}),
+    winner_ref = refs.get(winner['id'])
+    if enrollment is not None and winner_ref:
+        try:
+            receipt = await asyncio.to_thread(
+                _record_managed_profile_at_home, campaign_home, directory, contender, winner_ref, inputs['model'])
+            if receipt:
+                with Store(campaign_home) as campaign_store:
+                    await _qualify_managed_profile(campaign_store, spec, contender['task_id'], receipt['obs_id'])
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            write_json(directory / 'kernel-profile-unavailable.json', {'reason': sanitize(str(exc))[:300]})
+    return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name,
+            'intent_id': provenance[0]['intent_id'],
+            'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
                        'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
                        'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}

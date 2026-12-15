@@ -8,13 +8,16 @@ from jiuwenswarm.factory import node_check, node_contract, node_finalize, schedu
 from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
 from jiuwenswarm.factory.store import encoded
 
-from test_node_check_binding import new_task, node_of, update
+from test_node_check import git
+from test_node_check_binding import node_of, update
+from test_node_contracts import write_contract
 from test_node_kit_fixtures import RoleReviewer, judge_candidate
 from test_scheduler_runtime_v2 import proposal
 
 TASK = 'inspection'
 NODE = 'inspect_engine'
 SPECIALISTS = ('factory.engine_inspector', 'factory.source_workbench')
+SOURCE = b'int engine_map;\n'
 
 
 def inspection():
@@ -42,13 +45,44 @@ def checks(store, tmp_path, monkeypatch):
                     predecessors=[NODE], hands_to='lab_manager', verifier=dict(review=True),
                     outputs=[dict(name='request', kind='lab_request')],
                     ccs=[dict(cc='factory.evidence', outputs=['request'], checker=dict(tools=[]))])
-    new_task(store, tmp_path, TASK, dict(format=node_contract.FORMAT, nodes=[inspection(), delivery]))
+    checkout = store.home / 'agent-workspace' / 'source'
+    checkout.mkdir(parents=True)
+    (checkout / 'engine.c').write_bytes(SOURCE)
+    git(checkout, 'init', '-q')
+    git(checkout, 'add', 'engine.c')
+    git(checkout, 'commit', '-qm', 'Fixture source')
+    contract = write_contract(tmp_path, dict(format=node_contract.FORMAT, nodes=[inspection(), delivery]))
+    task = store.create_task(dict(
+        task_id=TASK, objective='Inspect the engine', contract_id=contract,
+        source=dict(subpath='source', pre_integration_commit=git(checkout, 'rev-parse', 'HEAD')),
+        constraints=dict(local_commits=True), allowed_effects=['workspace.read', 'workspace.write', 'process.exec'],
+    ))
+    taskgraph.seed_plan(store, task)
+    store.advance_decision(TASK, 0, {'hypothesis': 'Inspect the pinned source checkout'})
     return node_check.NodeChecks(store, reviewer=RoleReviewer())
 
 
-def observation(store, digest, artifacts=(), node=NODE):
+def workbench_claim(store):
+    from jiuwenswarm.factory.actor_source_tools import _recheck_ranges
+    from jiuwenswarm.factory.final_binding import frozen_binding
+    from jiuwenswarm.factory.node_worker import actor_catalog
+    from jiuwenswarm.factory.source_workbench import Workbench
+
+    cc = SPECIALISTS[1]
+    task = store.get_task(TASK)
+    workbench = Workbench(store, TASK, bound_node=NODE)
+    catalog = actor_catalog([node_check.capsule_folder(cc).parent], store.home / 'ccstore',
+                            task['allowed_effects'], workbench.root, store.home, TASK, NODE)
+    binding = frozen_binding(store, TASK, NODE)
+    extent = dict(path='engine.c', offset=0, end_offset=len(SOURCE), sha256=hashlib.sha256(SOURCE).hexdigest())
+    receipt = _recheck_ranges(catalog.host, binding['releases'][cc]['release'], binding['digest'],
+                              task['source']['pre_integration_commit'], [extent], workbench=workbench)
+    return receipt['workbench']
+
+
+def observation(store, digest, artifacts=(), node=NODE, **evidence):
     return store.append_observation(TASK, dict(
-        kind='engine_map', values=dict(node_id=node), source_artifacts=list(artifacts),
+        kind='engine_map', values=dict(node_id=node, **evidence), source_artifacts=list(artifacts),
         host_run=dict(node_id=node, dispatch_digest=digest) if digest else {},
     ))['obs_id']
 
@@ -65,7 +99,8 @@ def test_six_supporting_artifacts_are_not_roots_but_reach_all_three_reviewers(st
     digest = bind(store)
     profiles = [store.put_artifact(TASK, f'profile-{i}', json.dumps({'sample': i}).encode(),
                                    'application/json', None)['artifact_id'] for i in range(6)]
-    roots = [observation(store, digest, profiles[i:i + 2]) for i in range(0, 6, 2)]
+    roots = [observation(store, digest, profiles[:2], workbench=workbench_claim(store))]
+    roots.extend(observation(store, digest, profiles[i:i + 2]) for i in (2, 4))
     submitted = candidate(roots + profiles)
     expected = dict(output='engine_map', unlinked_ids=profiles, stale_ids=[],
                     parent_observations={aid: roots[i // 2] for i, aid in enumerate(profiles)})
@@ -135,7 +170,7 @@ def test_revised_inspection_requires_new_receipts_and_both_current_signoffs(stor
     assert not result['passed'] and len(checks.reviewer.packets) == 1
     assert result['evidence_rejection'] == dict(
         output='engine_map', unlinked_ids=[artifact], stale_ids=[old], parent_observations={})
-    fresh = candidate([observation(store, current, [artifact])])
+    fresh = candidate([observation(store, current, [artifact], workbench=workbench_claim(store))])
     assert submit(checks, SPECIALISTS[1], fresh)['passed']
     with pytest.raises(node_check.CheckError, match='needs a passing sign-off'):
         checks.start(TASK, NODE, 'node', candidates=fresh, background=False)

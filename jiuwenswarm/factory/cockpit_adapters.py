@@ -51,7 +51,7 @@ SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|ht
 ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
 
 _HOST_PATH_PATTERNS = (
-    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/folders|tmp)/[^\s"\'`,;)}\]]+'),
+    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp)/[^\s"\'`,;)}\]]+'),
     re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:\\(?:Users|Windows|Temp)\\[^\s"\'`,;)}\]]+'),
 )
 
@@ -3359,6 +3359,8 @@ class ContinuousRunController:
             if release_gate or self._wave_executor is None or self._iteration_runner is not None:
                 raise ValueError('The managed Fresh Bluezone executor is unavailable')
             payload = fresh_bluezone.request(payload)
+        if resume_id := payload.get('resume_campaign_id'):
+            return self._resume_campaign(resume_id)
         prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
         if not prompt:
             raise ValueError('A plain-English optimization prompt is required')
@@ -3382,8 +3384,9 @@ class ContinuousRunController:
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
         from .kernel_profile import policy
-        profiling = policy({key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
-                            if key in payload})
+        profile_options = {key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
+                           if key in payload}
+        profiling = policy(profile_options)
         if profiling and target_profile != 'bluezone-sm89':
             raise ValueError('GPU diagnostics require bluezone-sm89')
         carry_over_best = bool(payload.get('carry_over_best', True))
@@ -3426,7 +3429,7 @@ class ContinuousRunController:
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
             'total_deliveries_budget': iterations_k * deliveries_per_run,
-            **({'profiling': profiling} if profiling else {}),
+            **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
             'status': 'running',
@@ -3505,16 +3508,38 @@ class ContinuousRunController:
                 raise
             return self._snapshot_campaign(campaign)
 
-    def _run_claimed_campaign(self, campaign_id, command, claim):
+    def _resume_campaign(self, campaign_id):
+        with self._lock:
+            campaign = self._campaigns.get(campaign_id)
+            if not campaign or campaign.get('status') != 'awaiting_lifecycle':
+                raise ValueError('Only a campaign awaiting lifecycle eligibility can be resumed')
+            active = self._campaigns.get(self._active_id) or {}
+            if active.get('status') in {'running', 'stopping_after_current'}:
+                raise ValueError('Another continuous run is already active')
+            command = self._wave_executor.command_for(campaign['target_profile'])
+            if not command:
+                raise ValueError('A managed wave executor is required to resume the campaign')
+            index = campaign['current_iteration']
+            latest = next((item['best_candidate_id'] for item in reversed(campaign['iterations'][:index - 1])
+                           if item.get('best_candidate_id')), None)
+            campaign['status'] = 'running'
+            self._active_id = campaign_id
+            thread = threading.Thread(target=self._run_claimed_campaign, args=(campaign_id, command, None, index, latest),
+                                      name=f'cockpit-{campaign_id}', daemon=True)
+            self._threads[campaign_id] = thread
+            thread.start()
+            return self._snapshot_campaign(campaign)
+
+    def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
         try:
-            self._execute_campaign(campaign_id, command)
+            self._execute_campaign(campaign_id, command, start, latest_winner)
         except Exception as exc:  # noqa: BLE001
             # Setup and receipt processing can fail outside the worker call.
             with self._lock:
                 campaign = self._campaigns[campaign_id]
                 now = time.time()
                 error = sanitize(str(exc))[:240] or type(exc).__name__
-                iteration = campaign['iterations'][campaign['current_iteration'] - 1]
+                iteration = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
                 iteration.update(status='failed', note=error, finished_at=now)
                 campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
         finally:
@@ -3525,10 +3550,10 @@ class ContinuousRunController:
                 finally:
                     claim.__exit__(None, None, None)
 
-    def _execute_campaign(self, campaign_id: str, command: list[str] | None = None) -> None:
+    def _execute_campaign(self, campaign_id: str, command: list[str] | None = None,
+                          start: int = 1, latest_winner: str | None = None) -> None:
         runner = self._iteration_runner or self._default_run_iteration
-        latest_winner: str | None = None
-        for idx in range(1, 21):
+        for idx in range(start, 21):
             with self._lock:
                 camp = self._campaigns.get(campaign_id)
                 if camp is None or idx > camp['iterations_k']:
@@ -3613,6 +3638,16 @@ class ContinuousRunController:
                     return
                 it = camp['iterations'][idx - 1]
                 it['status'] = str(outcome.get('status') or 'completed')
+                if it['status'] == 'awaiting_lifecycle':
+                    it['note'] = str(outcome['note'])[:240]
+                    it['lifecycle_blockers'] = outcome['lifecycle_blockers']
+                    it['plan_id'] = outcome['plan_id']
+                    camp['status'] = 'awaiting_lifecycle'
+                    camp['updated_at'] = time.time()
+                    camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                    return
+                it.pop('lifecycle_blockers', None)
+                it.pop('plan_id', None)
                 it['intent_id'] = outcome.get('intent_id') or it['intent_id']
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):

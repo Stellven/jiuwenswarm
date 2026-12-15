@@ -26,6 +26,58 @@ def _text(value, limit):
     return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
 
 
+ROI_ROUTE = 'cc_roi_repair_route'
+
+
+def route_nomination(store, source_task, nomination_id, task_id, node_id):
+    """Copy verified provenance into an explicitly enrolled active repair route."""
+    from . import cc_exact_patch, cc_scorecard
+    from .scheduler import _graph
+    from jiuwenswarm.ccv2.ccv2 import Host
+
+    if not isinstance(store, Store):
+        raise TypeError('A repair route requires a trusted Factory connection')
+    task = store.get_task(task_id)
+    enrollment = task.get('constraints', {}).get('cc_roi_repair') or {}
+    if (enrollment.get('source_task'), enrollment.get('nomination_id'), enrollment.get('node_id')) != (
+            source_task, nomination_id, node_id):
+        raise ValueError('Destination is not enrolled for this nomination')
+    nomination = store.read(source_task, nomination_id)
+    values = nomination['values']
+    if nomination['kind'] != cc_scorecard.NOMINATION or nomination['host_run'] != cc_scorecard.PROVENANCE:
+        raise ValueError('Expected a trusted CC repair nomination')
+    finding = store.read(source_task, values['finding_id'])
+    fail = finding['values']
+    if (finding['kind'] != 'cc_wave_finding' or finding['host_run'] != cc_scorecard.PROVENANCE
+            or (fail['cc_id'], fail['release'], fail['node_id']) !=
+            (values['cc'], values['parent_release'], values['node_id'])
+            or fail['build_passed'] is not False and fail['parity_passed'] is not False):
+        raise ValueError('Nomination no longer matches the failed dispatch')
+    packet = dict(cc=values['cc'], parent_release=values['parent_release'], check_profile=enrollment['check_profile'],
+                  node_id=node_id, source_task=source_task, nomination_id=nomination_id,
+                  source_finding_id=values['finding_id'], why=values['why'])
+    cc_exact_patch.profile_for(store, task_id, packet)
+    declaration, _ = Host(store.home / 'ccstore').release(packet['parent_release'])
+    if declaration['id'] != packet['cc']:
+        raise ValueError('Nomination parent belongs to another capsule')
+    ref = 'cc-roi-route:' + hashlib.sha256(encoded(packet).encode()).hexdigest()
+    with store._transaction():
+        node = next((node for node in _graph(store, task_id)['nodes'] if node['node_id'] == node_id), None)
+        if node is None or node['state'] in {'done', 'cancelled', 'superseded'}:
+            raise ValueError('The enrolled repair route requires an active node')
+        try:
+            prior = store.read(task_id, ref)
+        except NotFound:
+            store._insert('observations', dict(obs_id=ref, task_id=task_id, kind=ROI_ROUTE, values=packet,
+                source_artifacts=[], error={}, host_run=ORIGIN, confidence=None, created=time.time(),
+                limitations='Historical nomination routed into an enrolled repair task.'))
+        else:
+            if (prior['kind'], prior['host_run'], prior['values']) != (ROI_ROUTE, ORIGIN, packet):
+                raise ValueError('Existing repair route differs from the nomination')
+    return dict(finding_id=ref, task_id=task_id, node_id=node_id,
+                direct={key: packet[key] for key in ('cc', 'parent_release', 'check_profile')})
+
+
 def submit(store, task_id, node_id, proposal):
     """Trusted local intake. Publishing a proposal never opens or approves a request."""
     from .scheduler import _graph
@@ -75,6 +127,11 @@ def submit(store, task_id, node_id, proposal):
     finding = store.read(task_id, proposal['finding_id'])
     if not isinstance(finding.get('values'), dict):
         raise ValueError('The Factory finding must be an observation with structured values')
+    if finding['kind'] == ROI_ROUTE:
+        expected = finding['values']
+        if (finding['host_run'] != ORIGIN or mode != 'direct' or expected['node_id'] != node_id
+                or any(proposal.get(key) != expected[key] for key in ('cc', 'parent_release', 'check_profile'))):
+            raise ValueError('Proposal does not match its enrolled ROI repair route')
     values = {key: value for key, value in proposal.items() if key != 'patch_base64'}
     values['node_id'] = node_id
     if mode == 'direct':
@@ -185,7 +242,16 @@ def main():
     parser.add_argument('home', type=Path)
     parser.add_argument('task_id')
     parser.add_argument('node_id')
+    parser.add_argument('--nomination', nargs=2, metavar=('SOURCE_TASK', 'NOMINATION_ID'))
     args = parser.parse_args()
+    if args.nomination:
+        with Store(args.home) as store:
+            try:
+                result = route_nomination(store, *args.nomination, args.task_id, args.node_id)
+            except (ValueError, NotFound) as exc:
+                parser.exit(2, f'{exc}\n')
+        print(json.dumps(result))
+        return
     data = sys.stdin.buffer.read(2 * MAX_PATCH + 1)
     if len(data) > 2 * MAX_PATCH:
         parser.error('Capsule proposal exceeds input size limit')

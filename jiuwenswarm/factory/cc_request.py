@@ -270,6 +270,7 @@ def validate_and_reload(
     cc_root: Path | str | None,
     *,
     previous_catalog: dict[str, Any] | None = None,
+    qualified_capsules: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Validate installed CCv2 bundle(s) via ``ccv2.load`` and reload ``plan_catalog``."""
     effective_root = cc_root
@@ -295,7 +296,7 @@ def validate_and_reload(
         if bdir.parent not in reload_roots:
             reload_roots.append(bdir.parent)
 
-    catalog = plan_catalog.reload(reload_roots if reload_roots else None)
+    catalog = plan_catalog.reload(reload_roots if reload_roots else None, qualified=qualified_capsules)
     prev_ids = set((previous_catalog or {}).get('capsules', {}).keys())
 
     explicit_ids: list[str] = []

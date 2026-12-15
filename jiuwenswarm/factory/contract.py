@@ -30,6 +30,18 @@ def register_task_base(task_id: str | None, base_dir: str | Path | None, contrac
         _TASK_CONTRACT_BASES[(tid, str(contract_id))] = resolved
 
 
+def planner_handoff_directory(task, base):
+    """Locate a Scheduler-admitted handoff from the original task contract reference."""
+    approved = Path(task.get('contract_id') or '')
+    classic = Path('planner_handoff')
+    task_id = str(task.get('task_id') or '')
+    if approved == classic / 'contract.json':
+        return Path(base) / classic
+    if re.fullmatch(r'[A-Za-z0-9_-]+', task_id) and approved == classic / task_id / 'contract.json':
+        return Path(base) / classic / task_id
+    return None
+
+
 def _resolve_for_task_target(task: dict, target: str) -> str | Path:
     if not target:
         return target
@@ -52,7 +64,9 @@ def _resolve_for_task_target(task: dict, target: str) -> str | Path:
     if (isinstance(constraints, dict) and target == constraints.get('contract_revision')
             and re.fullmatch(r'[A-Za-z0-9_-]+', target)):
         for base in candidate_bases:
-            candidate = base.resolve() / 'planner_handoff' / 'revisions' / f'{target}.json'
+            home = base.resolve()
+            handoff = planner_handoff_directory(task, home) or home / 'planner_handoff'
+            candidate = handoff / 'revisions' / f'{target}.json'
             if candidate.is_file() and candidate.resolve() == candidate:
                 return candidate
 

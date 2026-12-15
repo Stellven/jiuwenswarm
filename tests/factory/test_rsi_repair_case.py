@@ -48,7 +48,7 @@ def handoff_socket(environ):
                 thread.join()
 
 
-async def invoke_node(home, workspace, inputs, key):
+async def invoke_node(home, workspace, inputs, key, *, cc='engine.precision_lab', operation='evaluate'):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     env = dict(os.environ, FACTORY_HOME=str(home), FACTORY_TASK_ID='task', FACTORY_NODE_ID='inspect',
@@ -59,7 +59,7 @@ async def invoke_node(home, workspace, inputs, key):
     async with stdio_client(worker) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            result = await session.call_tool('cc_call', {'cc': 'engine.precision_lab', 'capability': 'evaluate',
+            result = await session.call_tool('cc_call', {'cc': cc, 'capability': operation,
                                                          'inputs': inputs, 'key': key})
             assert not result.isError, result.content
 

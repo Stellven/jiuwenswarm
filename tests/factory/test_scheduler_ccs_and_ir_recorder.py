@@ -139,7 +139,7 @@ def test_codex_p1_fixes_roles_envelope_dispatch_and_carryover(tmp_path):
 
 
 def test_previous_best_requires_quality_for_measured_candidate(tmp_path, monkeypatch):
-    from jiuwenswarm.factory import lab_quality_report, tactics_ledger
+    from jiuwenswarm.factory import lab_quality_report, scheduler, tactics_ledger
     from jiuwenswarm.factory.rsi_predictor_bridge import resolve_previous_best
     from jiuwenswarm.factory.store import Store
     from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec
@@ -176,7 +176,8 @@ def test_previous_best_requires_quality_for_measured_candidate(tmp_path, monkeyp
             return resolve_previous_best(store, target_profile='bluezone-sm89', model_id='granite', **lookup)
 
         assert resolve() == control
-        slots = [SlotSpec('D', (), (SlotOption('new_precision', cdr_traits=('D:D1.precision',)),))]
+        slots = [SlotSpec('D', (), (SlotOption('stock'), SlotOption('new_precision', cdr_traits=('D:D1.precision',))),
+                          dimension='D')]
         winner('undeclared', 115, candidate)
         assert resolve(slots=slots) == control
         assert resolve(slots=slots, choices=candidate) is None
@@ -194,6 +195,15 @@ def test_previous_best_requires_quality_for_measured_candidate(tmp_path, monkeyp
         assert resolve(slots=slots, choices=candidate, expected_quality_identity=identity) == candidate
         assert resolve(slots=slots, choices=candidate,
                        expected_quality_identity={**identity, 'model_sha256': 'e' * 64}) is None
+
+        # A lane cap can freeze a parent as a control. It still needs the matching quality receipt.
+        batch = dict(slots=slots, dimension_shape='1x2x1', tactics_store=store, target_profile='bluezone-sm89',
+                     include_stock_control=True, active_lane_cap=1)
+        with pytest.raises(ValueError, match='passing retained'):
+            scheduler.plan_matrix_batch(**batch, parent_winner=candidate, quality_parent_identity=other_identity)
+        selected = scheduler.plan_matrix_batch(**batch, parent_winner='latest', quality_parent_identity=identity)
+        choices = [combo.choices for combo in selected]
+        assert len(choices) == 2 and candidate in choices and {'D': 'stock'} in choices
 
 
 @pytest.mark.parametrize("policy", [

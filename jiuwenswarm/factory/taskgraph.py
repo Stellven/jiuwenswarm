@@ -769,7 +769,7 @@ def _post_load_repin(host, task, graph, attempts, previous, candidate, staged, p
 
 
 def _contract_repin(host, task, key, graph, attempts):
-    from .contract import load, load_for_task
+    from .contract import load, load_for_task, planner_handoff_directory
     from .contract_v2 import file_sha256
     from .node_contract import from_contract
 
@@ -778,7 +778,9 @@ def _contract_repin(host, task, key, graph, attempts):
     if (not isinstance(before, dict) or not before.get('contract_sha256')
             or file_sha256(previous.path) != before['contract_sha256']):
         raise ValueError('Repinning requires the currently frozen contract')
-    candidate = load(key)
+    handoff = planner_handoff_directory(task, host.home)
+    path = handoff / 'revisions' / f'{key}.json' if handoff else None
+    candidate = load(path if path and path.is_file() and path.resolve() == path else key)
     if key == before.get('contract_revision'):
         return task, None
     if (candidate.get('schema'), candidate.get('contract_id')) != ('factory.contract/2', previous['contract_id']):

@@ -130,12 +130,8 @@ def test_open_means_improve_rejects_observability_only_ir():
     assert any('observability' in p.lower() for p in probs), probs
 
 
-def test_mimo_open_means_end_to_end_synthesis_tlc_and_live_scheduler_handoff(tmp_path: Path):
-    """Decoupled open-means MiMo Plan IR compiles, proves 2-pass TLC, and passes live Scheduler handoff."""
-    tla_check.tools()
-    doc = req.load(MIMO_CONTRACT)
-
-    mimo_ir = {
+def mimo_plan_ir():
+    return {
         'format': 'factory.plan-ir/1',
         'merge': {'option': 'M1', 'why': 'Merge independent prefix state cache and host expert store diffs cleanly.'},
         'steps': [
@@ -179,6 +175,13 @@ def test_mimo_open_means_end_to_end_synthesis_tlc_and_live_scheduler_handoff(tmp
             },
         ],
     }
+
+def test_mimo_open_means_end_to_end_synthesis_tlc_and_live_scheduler_handoff(tmp_path: Path):
+    """Decoupled open-means MiMo Plan IR compiles, proves 2-pass TLC, and passes live Scheduler handoff."""
+    tla_check.tools()
+    doc = req.load(MIMO_CONTRACT)
+
+    mimo_ir = mimo_plan_ir()
 
     async def invoke_standin(_prompt: str, _system: str) -> dict:
         return {'text': json.dumps(mimo_ir), 'identity': 'standin-mimo-planner'}

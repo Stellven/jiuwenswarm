@@ -184,12 +184,12 @@ class Trace:
     def capsule_evidence(self):
         kinds = (*CC_REQUEST_KINDS, *CC_FACTORY_KINDS, *CC_QUALIFICATION_KINDS,
                  'cc_request_registration', 'node_check', 'node_dispatch_binding',
-                 'replan_request', 'replan_result')
+                 'replan_request', 'replan_result', 'cc_wave_finding', 'cc_roi_repair_nomination')
         rows = self.db.execute(f'SELECT * FROM observations WHERE task_id=? AND kind IN '
                                f'({",".join("?" for _ in kinds)}) ORDER BY rowid', (self.task, *kinds))
         records = {row['obs_id']: row for row in rows}
         requests, jobs, registrations, qualifications, bindings, findings = {}, {}, {}, {}, {}, []
-        quarantines = []
+        quarantines, repair_nominations = [], []
 
         def cited(row, names):
             return dict(observation_id=row['obs_id'], kind=row['kind'], recorded_at=row['created'],
@@ -237,7 +237,18 @@ class Trace:
                                      and value.get('target') is not None)
                 require(host == CC_FACTORY and row['task_id'] == self.task
                         and (value.get('task_id') == self.task or legacy_validation), f'Wrong CC Factory scope: {ref}')
-            if kind == 'cc_request':
+            if kind == 'cc_roi_repair_nomination':
+                origin = {'by': 'scheduler', 'module': 'jiuwenswarm.factory.cc_scorecard'}
+                finding = records.get(value.get('finding_id'))
+                require(host == origin and finding is not None and json.loads(finding['host_run']) == origin,
+                        f'Invalid CC ROI repair nomination provenance: {ref}')
+                source = lookup(value['finding_id'], 'cc_wave_finding')
+                require(source.get('release') == value.get('parent_release') and source.get('cc_id') == value.get('cc')
+                        and source.get('node_id') == value.get('node_id')
+                        and (source.get('build_passed') is False or source.get('parity_passed') is False),
+                        f'CC ROI repair nomination differs from the pinned finding: {ref}')
+                repair_nominations.append(cited(row, 'node_id cc finding_id parent_release why'))
+            elif kind == 'cc_request':
                 cc = (value.get('target') or {}).get('cc')
                 release = value.get('target_release')
                 # Early scheduler requests could record only the capability, so an absent target remains explicit.
@@ -567,7 +578,7 @@ class Trace:
 
         return dict(cc_requests=list(requests.values()), cc_factory_jobs=list(jobs.values()),
                     planner_capsule_advice=planner_advice, cc_dispatch_bindings=dispatches,
-                    cc_release_quarantines=quarantines,
+                    cc_release_quarantines=quarantines, cc_roi_repair_nominations=repair_nominations,
                     qualification_receipts=list(qualifications.values()), checker_findings=findings,
                     cc_evidence_unavailable=[label for values, label in (
                         (requests, 'no_recorded_cc_request'), (jobs, 'no_recorded_cc_factory_job'),

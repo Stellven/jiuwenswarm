@@ -80,6 +80,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
                       target_profile=None, telemetry_out=None, ir_recorder=None,
+                      kernel_profile=None, kernel_profile_path=None,
+                      cc_scorecard=None, active_lane_cap=None,
                       model_fully_resident=None, screened_out=None, screening_context=None):
     """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
 
@@ -96,6 +98,22 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     if dimension_shape is not None:
         wave['dimension_shape'] = dimension_shape
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
+    bindings = None
+    if kernel_profile is not None or kernel_profile_path is not None:
+        from .profile_measurements import load_profile, read_path
+        from .profile_bindings import catalog_bindings
+        from .scheduler_brief import ccs_root
+
+        if kernel_profile_path is not None:
+            if kernel_profile is not None:
+                raise ValueError('Supply kernel_profile or kernel_profile_path')
+            kernel_profile, kernel_profile_path = read_path(kernel_profile_path), None
+        measurement = load_profile(kernel_profile)
+        reported_target = (measurement or {}).get('provenance', {}).get('target_profile')
+        if reported_target and resolved_target and reported_target != resolved_target:
+            raise ValueError('Kernel profile targets a different wave profile')
+        resolved_target = resolved_target or reported_target
+        bindings = catalog_bindings(ccs_root())
     if screening_context is not None and resolved_target is not None:
         screening_context = {**screening_context, 'target_profile': resolved_target}
     quality_lookup = dict(target_profile=resolved_target, slots=slots, expected_quality_identity=quality_parent_identity)
@@ -106,6 +124,57 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             wave['parent_winner'] = resolved
     elif parent_winner is not None:
         wave['parent_winner'] = parent_winner
+
+    fixed_controls = None
+    if active_lane_cap is None and isinstance(constraints, Mapping):
+        active_lane_cap = constraints.get('active_lane_cap')
+    if cc_scorecard is not None or active_lane_cap is not None:
+        from dataclasses import replace
+        from .cc_scorecard import DEFAULT_CAP, FORMAT, certified_receipts, compute_scorecard
+        from .plan_catalog import bound_active_lanes
+
+        variant_matrix.validate_slot_disjointness(slots)
+        slots = variant_matrix._eligible_slots(
+            slots, model_fully_resident, dimensional=bool(wave or rsi_predictor is not None
+                                                         or ranking_mode == 'post_cartesian'),
+            screened_out=screened_out, screening_context=screening_context,
+        )
+        scorecard = cc_scorecard if cc_scorecard is not None else {'schema': FORMAT, 'capsules': {}}
+        if cc_scorecard is not None and scorecard['target_profile'] != resolved_target:
+            raise ValueError('CC lifecycle scorecard targets a different wave profile')
+        parent = wave.get('parent_winner') or {}
+        releases = {(slot.cc_id or slot.name, slot.cc_release or ''): slot.cc_release for slot in slots
+                    if any(option.name != 'stock' for option in slot.options)}
+        if cc_scorecard is None and tactics_store is not None and resolved_target:
+            host = getattr(tactics_store, '_store', tactics_store)
+            observed = certified_receipts(host, resolved_target)
+            scores = {}
+            for (cc, _), release in releases.items():
+                if release:
+                    score = compute_scorecard(observed, releases={cc: release}, target_profile=resolved_target)
+                    scores.update(score['capsules'])
+            scorecard = dict(scorecard, capsules=scores)
+        cap = DEFAULT_CAP if active_lane_cap is None else active_lane_cap
+        selected_ccs = bound_active_lanes(releases, scorecard, cap=cap)
+        ranked = {cc: rank for rank, cc in enumerate(selected_ccs)}
+        def identity(slot):
+            return slot.cc_id or slot.name, slot.cc_release or ''
+
+        eligible = sorted((slot for slot in slots if identity(slot) in ranked),
+                          key=lambda slot: (ranked[identity(slot)], slot.name))
+        admitted = set()
+        for slot in eligible:
+            for option in slot.options:
+                if len(admitted) < cap and option.name not in ('stock', parent.get(slot.name)):
+                    admitted.add((slot.name, option.name))
+        slots = [replace(slot, options=tuple(option for option in slot.options
+                 if option.name in ('stock', parent.get(slot.name)) or (slot.name, option.name) in admitted))
+                 for slot in slots]
+        varying = {name for name, _ in admitted}
+        fixed_controls = set(parent) - varying
+        controls = 2 if parent and include_stock_control else 1
+        max_combos = cap + controls if max_combos is None else min(max_combos, cap + controls)
+
     if wave or rsi_predictor is not None or ranking_mode == 'post_cartesian':
         if predictor is None and rsi_predictor is not None:
             prof = resolved_target or 'bluezone-sm89'
@@ -123,8 +192,9 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         selected = variant_matrix.plan_dimensional_wave(
             slots, **wave, max_combos=max_combos, predictor=predictor,
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
-            ranking_mode=ranking_mode, include_stock_control=inc_stock,
-            telemetry_out=telem, model_fully_resident=model_fully_resident, screened_out=screened_out,
+            ranking_mode=ranking_mode, include_stock_control=inc_stock, fixed_controls=fixed_controls,
+            telemetry_out=telem, kernel_profile=kernel_profile, profile_bindings=bindings, release_store=tactics_store,
+            model_fully_resident=model_fully_resident, screened_out=screened_out,
             screening_context=screening_context, target_profile=resolved_target,
             quality_authority=(tactics_store, quality_parent_identity),
         )
@@ -147,6 +217,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     return variant_matrix.plan_exploration_batch(
         slots, tactics_store=tactics_store, measured_main_effects=measured_main_effects,
         max_combos=16 if max_combos is None else max_combos, phase=phase,
+        kernel_profile=kernel_profile, profile_bindings=bindings,
         model_fully_resident=model_fully_resident, screened_out=screened_out, screening_context=screening_context,
     )
 
@@ -806,7 +877,9 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
     from . import plan_catalog
     from .cc_roles import release_kit
     from .node_check import _require_active_release
+    from .profile_gaps import task_releases
     from .scheduler_actions import require_running
+    from .scheduler_brief import ccs_root
     from .taskgraph import dispatch_precondition
 
     if not isinstance(extra_cc_ids, (list, tuple)) or not extra_cc_ids or not all(
@@ -837,19 +910,29 @@ def admit_extra_capsules(store, task_id, node_id, extra_cc_ids, *, reason):
         if not additions:
             return {}
 
-        installed = plan_catalog.reload(capsule_roots({}))['capsules']
+        reserved = selected_catalog(host, task_id, node_id)
+        installed = catalog(include_nested=True, store=host, task_id=task_id)
+        builtin = plan_catalog.load(qualified=task_releases(host, task_id))['capsules']
         capsules = Host(host.home / 'ccstore')
         allowed = set(task.get('allowed_effects', []))
         admitted = {}
         for cc in additions:
-            if cc not in installed:
+            pin = reserved.get(cc)
+            if pin:
+                release = pin['release']
+            elif cc in installed:
+                release = capsules.prepare(ccs_root() / installed[cc]['folder'])
+            elif cc in builtin:
+                release = capsules.prepare(builtin[cc]['path'])
+            else:
                 raise ValueError(f'Unknown installed capsule {cc!r}')
-            release = capsules.prepare(installed[cc]['path'])
             declaration, bundle = capsules.release(release)
             if declaration['id'] != cc:
                 raise ValueError(f'Installed release {release} does not belong to {cc}')
             caps = []
             for capability in release_kit(declaration, bundle, 'actor')['capabilities']:
+                if pin and capability not in pin['capabilities']:
+                    continue
                 effects = set(declaration['capabilities'][capability].get('changes', []))
                 if not effects <= allowed:
                     continue
@@ -877,6 +960,8 @@ def actor_kits(host, binding):
     bound = {cc: pin['release'] for cc, pin in binding['releases'].items()}
     selected = selected_capsules(host, binding['task_id'], binding['node_id'], bound_releases=bound)
     extras = extra_capsules(host, binding)
+    from .profile_gaps import task_releases
+    offered = task_releases(host, binding['task_id'])
     bound.update({cc: pin['release'] for cc, pin in extras.items()})
     capsules = Host(host.home / 'ccstore')
     kits = {}
@@ -884,17 +969,20 @@ def actor_kits(host, binding):
         declaration, bundle = capsules.release(release)
         kit = release_kit(declaration, bundle, 'actor')
         # Material names are read through the actor MCP under the same release pin.
-        qualification = extras.get(cc) or selected.get(cc)
+        qualification = extras.get(cc) or selected.get(cc) or offered.get(cc)
         caps = kit['capabilities']
-        if qualification:
+        if qualification and qualification['release'] == release:
             caps = [cap for cap in caps if cap in qualification['capabilities']]
         kits[cc] = dict(release=release, materials=list(kit['materials']), capabilities=caps)
     return kits
 
 
 def selected_catalog(host, task_id, node_id):
+    from .profile_gaps import task_releases
     from .scheduler_actions import selected_capsules
-    return selected_capsules(host, task_id, node_id) if node_id else {}
+    if not node_id:
+        return {}
+    return task_releases(host, task_id) | selected_capsules(host, task_id, node_id)
 
 
 def capsule_roots(selected):
@@ -909,34 +997,38 @@ def clear_catalog_cache():
     clear_declaration_cache()
 
 
-def catalog(*, profile=None, include_nested=False):
+def catalog(*, profile=None, include_nested=False, store=None, task_id=None):
     """Read the live capsule inventory for the scheduler brief.
 
     Drops legacy nested ``*/components/*/cc.yaml`` sub-capsules by default and supports
     active-roster filtering via ``cc_roster.filter_catalog(found, profile=profile)``.
     """
     import yaml
+    from .capsules import declarations, remember_source
     from .cc_declaration import parse_declaration
+    from .profile_gaps import task_releases
     from .scheduler_brief import ccs_root, doc_purpose
     from jiuwenswarm.ccv2.roles import read_audience_roles
 
     root = ccs_root()
-    found = {}
-    paths = set(root.glob('*/cc.yaml'))
-    if include_nested:
-        paths |= set(root.glob('*/components/*/cc.yaml'))
-    for path in sorted(paths):
+    qualified = task_releases(store, task_id) if store is not None and task_id is not None else {}
+    found, seen = {}, {}
+    for path in declarations(root, include_nested=include_nested):
         try:
             declaration = parse_declaration(path.read_text(encoding='utf-8'))
         except (OSError, yaml.YAMLError):
             continue
         if isinstance(declaration, dict) and declaration.get('id'):
+            if not remember_source(seen, declaration['id'], path.parent, pin=qualified.get(declaration['id'])):
+                continue
             purpose = declaration.get('purpose') or declaration.get('does') or declaration.get('summary') \
                 or doc_purpose(path.parent, declaration)
             found[declaration['id']] = dict(version=str(declaration.get('version', '')), folder=str(path.parent.relative_to(root)),
                                             purpose=str(purpose)[:300],
                                             capabilities=sorted((declaration.get('capabilities') or {}).keys()))
             entry = found[declaration['id']]
+            if 'profile_bindings' in declaration:
+                entry['profile_bindings'] = declaration['profile_bindings']
             try:
                 roles = read_audience_roles(declaration, path.parent)['capabilities']
             except ValueError as exc:
@@ -946,6 +1038,9 @@ def catalog(*, profile=None, include_nested=False):
     if profile:
         from . import cc_roster
         found = cc_roster.filter_catalog(found, profile=profile)
+    for cc, pin in qualified.items():
+        found[cc] = dict(pin, purpose='Qualified fixture operations offered for this task',
+                         capability_roles={op: 'actor' for op in pin['capabilities']})
     return found
 
 
@@ -982,7 +1077,10 @@ def planner_binding_advice(host, task, prelim):
     return (any(slot['at'] == 'ccs' for slot in prelim.get('slots', []))
             and bool((task.get('constraints') or {}).get('contract_sha256'))
             and bool(task.get('contract_id'))
-            and (host.home / task['contract_id']).resolve() == (host.home / 'planner_handoff' / 'contract.json').resolve())
+            and (host.home / task['contract_id']).resolve() in {
+                (host.home / 'planner_handoff' / 'contract.json').resolve(),
+                (host.home / 'planner_handoff' / task['task_id'] / 'contract.json').resolve(),
+            })
 
 
 def proposal_problems(contract, document, prelim, final, known, task=None, *, planner_advice=False):
@@ -1038,8 +1136,11 @@ def assess_proposal(host, task, document, prelim, final, rationale, worker_brief
         found += worker_brief_problems(host, task['task_id'], worker_brief, selected=selected)
         if found:
             return found, 'malformed', {}
-        known = catalog()
-        known.update({cc: dict(pin, purpose='Qualified capsule returned for this node') for cc, pin in selected.items()})
+        known = catalog(store=host, task_id=task['task_id'])
+        known.update({cc: dict(pin, purpose='Qualified capsule offered to this node') for cc, pin in selected.items()})
+        for entry in final.get('ccs', ()):
+            if selected.get(entry['cc'], {}).get('origin_task') and entry['checker'].get('tools'):
+                return ['An experimental profile release has only qualified actor operations'], 'refused', known
         work_cap = (final.get('work') or {}).get('capability', '')
         owner, _, cap = work_cap.rpartition('.')
         if owner in selected and cap not in selected[owner]['capabilities']:
@@ -1694,7 +1795,7 @@ def auto_finalize_ready(store, task_id, node_id=None, *, busy=(), stuck=(), work
     graph = plan_get(host, task_id)
     nodes = {n['node_id']: n for n in graph['nodes']}
     contracts = _contracts(host, task)
-    known = catalog()
+    known = catalog(store=host, task_id=task_id)
     finalized = []
     for item in candidates:
         key = item['node_id']

@@ -255,6 +255,8 @@ def dispatched_catalog(host, task_id, roots=None, *, candidate=None):
     if not candidate and outer and outer[:2] == (host.home, task_id):
         yield
         return
+    from .profile_gaps import task_releases
+    offered = task_releases(host, task_id)
     pins, selected = {}, {}
     for kind, raw in host._db.execute(
             'SELECT kind, "values" FROM observations WHERE task_id=? AND (kind=? OR '
@@ -268,7 +270,7 @@ def dispatched_catalog(host, task_id, roots=None, *, candidate=None):
             selected.setdefault(record['node_id'], {})[release['cc']] = release
         elif kind == FINAL_KIND:
             # Newly admitted finals can be checked by the graph before their first dispatch.
-            for cc, release in selected.get(record['node_id'], {}).items():
+            for cc, release in (offered | selected.get(record['node_id'], {})).items():
                 if record.get('cc_releases', {}).get(cc) == release['release']:
                     pins.setdefault(record['node_contract'], {})[cc] = release
     if candidate:

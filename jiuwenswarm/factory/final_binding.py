@@ -191,8 +191,9 @@ def require_for_node(host, task, node, *, purpose, graph=None, document=None):
 def release_digest(folder, *, ccstore=None):
     """Use a stored release's verified identity, or hash a catalog source tree."""
     from jiuwenswarm.ccv2.ccv2 import Host, load, release_manifest_bytes, sha, tree_files
+    from .capsules import canonical_path
     try:
-        folder = Path(folder).resolve()
+        folder = canonical_path(folder)
         if ccstore is not None and folder.name == 'bundle' and folder.parent.parent == Path(ccstore).resolve() / 'releases':
             release = folder.parent.name
             Host.verified_release(Path(ccstore), release)
@@ -225,7 +226,9 @@ def _releases(store, ccs, ccs_roots=None, pins=None):
         try:
             if pins is None:
                 folder = str(capsule_folder(cc, ccs_roots).absolute())
-                release = host.prepare(folder)
+                candidate = Path(folder)
+                release = (release_digest(candidate, ccstore=host.store)
+                           if candidate.is_relative_to(host.store / 'releases') else host.prepare(folder))
             else:
                 record = pins.get(cc) or {}
                 pin = record.get('release')

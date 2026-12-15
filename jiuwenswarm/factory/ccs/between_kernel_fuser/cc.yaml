@@ -1,6 +1,11 @@
 cc: '2'
 id: backend.build_between_kernel_fuser
-version: 1.2.0
+version: 1.3.0
+profile_bindings:
+  op_types: [FUSE, RMS_NORM]
+  bottleneck_classes: [launch_overhead, memory_bw]
+  hardware_targets: [bluezone-sm89]
+  quant_scope: [q2_k, q4_k_s, q4_k_m]
 materials:
   method:
     path: METHOD.md

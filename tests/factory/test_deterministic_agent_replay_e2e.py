@@ -455,14 +455,16 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             origin = str(client.base_url).rstrip('/')
             page.route(origin + '/**', forward)
             _open_intake(page, origin)
+            page.get_by_test_id('wave-intake-profile').select_option('bluezone-sm89')
             page.get_by_test_id('factory-runs-wave-intake-prompt').fill(PROMPT)
-            page.get_by_test_id("wave-intake-profile").select_option("bluezone-sm89")
             page.get_by_test_id('wave-shape-input').fill('2x1x1')
             page.get_by_test_id('intake-mode-single').click()
             with page.expect_response(lambda result: result.request.method == 'POST' and result.url.endswith(RUNS)) as post:
                 page.get_by_test_id('factory-runs-wave-intake-submit').click()
-            assert post.value.ok, post.value.text()
-            campaign_id = post.value.json()['campaign_id']
+            response = post.value
+            assert response.ok, response.text()
+            assert response.request.post_data_json['prompt'] == PROMPT
+            campaign_id = response.json()['campaign_id']
             row = _campaign(client, campaign_id)
             digest = _assert_report(client, row, root)
             _open_intake(page, origin)
