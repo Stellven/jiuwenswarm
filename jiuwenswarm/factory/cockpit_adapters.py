@@ -912,11 +912,11 @@ class FactoryLoopAdapter:
                 rows = con.execute(
                     """SELECT rowid, kind, created, "values", host_run FROM observations
                        WHERE task_id=? AND kind IN ('taskgraph_patch', 'node_dispatch_binding',
-                           'node_check_blocker', 'node_check_request', 'node_check', 'operator_pause')
+                           'node_check_blocker', 'node_check_request', 'node_check', 'operator_pause', 'operator_halt')
                        ORDER BY rowid""", (task_id,),
                 )
                 graph_history, blockers, checks, progress, node_progress = [], [], {}, [], []
-                pause = None
+                pause = halt = None
                 for order, kind, at, raw, host_run in rows:
                     values = json.loads(raw)
                     if kind == taskgraph.KIND:
@@ -927,6 +927,11 @@ class FactoryLoopAdapter:
                         node_progress.append((values.get('node_id'), at, 'Node dispatched'))
                     elif kind == 'node_check_blocker':
                         blockers.append((order, at, values))
+                    elif kind == 'operator_halt':
+                        if (json.loads(host_run or '{}') == {
+                            'by': 'controller halt policy', 'module': 'jiuwenswarm.factory.halt_policy'
+                        } and str(values.get('key') or '').startswith('attempts:')):
+                            halt = (at, values)
                     elif kind == 'operator_pause':
                         if json.loads(host_run or '{}').get('module') == 'jiuwenswarm.factory.run_pause':
                             action = values.get('action')
@@ -967,6 +972,19 @@ class FactoryLoopAdapter:
                         ).fetchone()
                         if candidate_at is not None:
                             progress.append((candidate_at, 'Candidate recorded'))
+                if halt and campaign['status'] in {'running', 'stopping_after_current'} and Path(task_id).name == task_id:
+                    halted_at, halted = halt
+                    session_path = batch / 'sessions' / f'{task_id}.state.json'
+                    state = (_read_json_file(session_path) if not session_path.is_symlink()
+                             and not session_path.parent.is_symlink() else None)
+                    if (isinstance(state, dict) and state.get('outcome') == 'paused'
+                            and halted.get('key') in (state.get('halts_seen') or ())
+                            and halted.get('node_id') in nodes):
+                        reason = 'Factory exhausted the allowed node-contract revisions.'
+                        return dict(status='failed', error=reason, last_progress={'at': halted_at, 'label': 'Task halted'},
+                                    factory_halt=dict(observed_at=halted_at, node_id=halted['node_id'],
+                                                      category='final_contract_attempts_exhausted', reason=reason,
+                                                      action='Review the halted task and its retained Factory evidence.'))
                 result: dict[str, Any] = {}
                 running = campaign['status'] == 'running' and not campaign.get('stop_after_current')
                 if running and not graph['ready_frontier'] and not any(

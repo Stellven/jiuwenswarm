@@ -1047,6 +1047,31 @@ def test_cockpit_projects_current_wave_checker_blocker(tmp_path, monkeypatch):
             assert current['status'] == 'running' and 'factory_pause' not in current
             assert current['last_progress'] == {'label': 'Check passed', 'at': 120}
 
+            exhausted = dict(key='attempts:inspect:node-check-42', node_id='inspect', reason='Private budget detail')
+            observe('operator_halt', 125, exhausted)
+            assert projection()['campaigns'][0]['status'] == 'running'
+            trusted = {'by': 'controller halt policy', 'module': 'jiuwenswarm.factory.halt_policy'}
+            store.append_observation(task_id, dict(kind='operator_halt', created=126, values=exhausted,
+                                                   host_run=trusted))
+            assert projection()['campaigns'][0]['status'] == 'running'
+            session = store.home / 'sessions' / f'{task_id}.state.json'
+            session.parent.mkdir(exist_ok=True)
+            session.write_text(json.dumps(dict(outcome='paused', halts_seen=[exhausted['key']])))
+            observe('node_check', 127,
+                    {'node_id': 'inspect', 'output': selector, 'state': 'finished', 'outcome': 'pass'})
+            halted = projection()
+            assert halted['active_campaign_id'] is None
+            current = halted['campaigns'][0]
+            assert current['status'] == 'failed' and 'factory_pause' not in current
+            assert current['error'] == 'Factory exhausted the allowed node-contract revisions.'
+            assert current['factory_halt']['node_id'] == 'inspect'
+            assert current['factory_halt']['observed_at'] == 126
+            assert current['last_progress'] == {'at': 126, 'label': 'Task halted'}
+            assert 'Private budget detail' not in json.dumps(current)
+            assert json.loads(receipt.read_text())['status'] == 'running'
+
+            session.write_text(json.dumps(dict(outcome=None, halts_seen=[exhausted['key']])))
+            assert projection()['campaigns'][0]['status'] == 'running'
             Store(wave / 'factory-2').close()
             assert 'blocker' not in projection()['campaigns'][0]
 
