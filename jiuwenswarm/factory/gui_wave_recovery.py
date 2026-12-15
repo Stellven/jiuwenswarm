@@ -167,14 +167,15 @@ def _check_intent(directory, request, task_id, metadata, graph, accepted):
 
 def _factory_pause_checkpoint(store, task_id, state):
     records = store._db.execute(
-        """SELECT obs_id, "values" FROM observations WHERE task_id=? AND kind=?
+        """SELECT obs_id, "values", json_extract(host_run, '$.by')
+           FROM observations WHERE task_id=? AND kind=?
            AND json_extract(host_run, '$.module')=? ORDER BY created DESC, rowid DESC LIMIT 2""",
         (task_id, run_pause.KIND, run_pause.__name__),
     ).fetchall()
     persisted_pause = state.get('outcome') == 'paused'
     if not records:
         return persisted_pause, None
-    release_id, raw = records[0]
+    release_id, raw, release_by = records[0]
     latest = json.loads(raw)
     if latest.get('action') == 'pause':
         return True, None
@@ -183,19 +184,38 @@ def _factory_pause_checkpoint(store, task_id, state):
     if latest.get('action') != 'resume' or len(records) != 2:
         return True, None
 
-    pause_id, raw = records[1]
+    pause_id, raw, _ = records[1]
     pause = json.loads(raw)
     finished = state.get('finished')
     # A no-run release changes the host receipt. The Controller clears its old
     # session outcome on entry, which recovery must authorize independently.
     if (
         pause.get('action') == 'pause' and latest.get('pause') == pause_id
+        and release_by == latest.get('by')
         and all(type(value) in (int, float) for value in (pause.get('at'), finished, latest.get('at')))
         and pause['at'] <= finished <= latest['at']
         and str(state.get('stop_reason') or '').startswith(run_pause.describe(pause) + ' (PAUSE.md;')
     ):
-        return False, release_id
+        return False, dict(latest, obs_id=release_id)
     return True, None
+
+
+def _verifier_evidence_digest(store, task_id):
+    from . import final_binding, node_check
+    from .scheduler_actions import END_KIND
+
+    # Keep receipt order as well as content. Older requests and verdicts can
+    # still determine consecutive retries, and some consumers use row order
+    # to select the current reservation. Native results reserve their kind,
+    # while requests and dispatch bindings identify their issuer in host_run.
+    rows = store._db.execute(
+        'SELECT * FROM observations WHERE task_id=? AND kind IN (?, ?, ?, ?, ?) ORDER BY rowid',
+        (task_id, node_check.REQUEST_KIND, node_check.KIND, final_binding.FINAL_KIND,
+         final_binding.BINDING_KIND, END_KIND),
+    )
+    evidence = [store._decode('observations', row) for row in rows
+                if row['kind'] == node_check.KIND or json.loads(row['host_run'] or '{}')]
+    return digest(encoded(evidence).encode())
 
 
 def inspect_batch(directory, request, home):
@@ -290,6 +310,8 @@ def inspect_batch(directory, request, home):
             artifact = retained_path(home / row[0])
             require(artifact.is_relative_to(home / 'artifacts'), 'Factory artifact escapes the original store')
         records = store.dump(task_id)
+        verifier_evidence = _verifier_evidence_digest(store, task_id)
+        attempts = sorted(records['attempts'], key=lambda row: row['attempt_id'])
         require(any(row['artifact_id'] == f'release-contract:{contract_sha}' and row['sha256'] == contract_sha
                     for row in records['artifacts']), 'Admitted contract artifact digest differs')
         busy = any(row['state'] in ACTIVE | {'unknown'} for row in records['attempts'])
@@ -322,11 +344,16 @@ def inspect_batch(directory, request, home):
             action = 'resume_batch'
 
     pipeline = dict(intent_id=metadata['source_intent_id'], plan_id=plan_id, run_id=run_id)
-    signature = dict(pipeline, intent=intent_sha, admission=receipt, task=digest(encoded(task).encode()),
+    # The feed cursor moves on every observation, including the native release.
+    # Bind the task and relevant durable evidence independently of that counter.
+    task_pin = {key: value for key, value in task.items() if key != 'evidence_cursor'}
+    signature = dict(pipeline, intent=intent_sha, admission=receipt, task=digest(encoded(task_pin).encode()),
                      envelope=file_digest(handoff / 'task.json'), session=file_digest(state_path),
-                     graph=digest(encoded(current).encode()))
+                     graph=digest(encoded(current).encode()), attempts=digest(encoded(attempts).encode()),
+                     verifier_evidence=verifier_evidence)
     if pause_release is not None:
-        signature['pause_release'] = pause_release
+        signature['pause_release'] = pause_release['obs_id']
+        signature['pause_release_receipt'] = digest(encoded(pause_release).encode())
     return Batch(home, task_id, pipeline, signature, count, task['allowed_effects'], action, sources,
                  revision, source, parent, pause)
 

@@ -22,6 +22,24 @@ class Stage:
     request: dict = field(default_factory=dict)
     batches: list = field(default_factory=list)
     completion: dict | None = None
+    native_pins: dict | None = None
+
+
+def _stage_checkpoint(stage, *, release=None):
+    report = {key: value for key, value in stage.report.items() if key != 'checkpoint'}
+    signatures = [batch.signature for batch in stage.batches]
+    native_pins = stage.native_pins
+    if release is not None:
+        # Project the native commit from the authorized snapshot. Everything
+        # else must still match when the retained stage is read for dispatch.
+        report['action'] = 'resume_batch'
+        signatures[-1] = dict(signatures[-1], pause_release=release['obs_id'],
+                              pause_release_receipt=recovery.digest(encoded(release).encode()))
+        native_pins = dict(native_pins, pause=None)
+    pins = [stage.campaign, stage.request, signatures, report]
+    if native_pins is not None:
+        pins.append(native_pins)
+    return recovery.digest(encoded(pins).encode())
 
 
 def _next_request(root, campaign, idx):
@@ -134,13 +152,14 @@ def _stage(root, campaign_id, anchor, *, q4=False):
         )):
             report['action'] = 'wave_stage_unresolved'
     report['wave_id'] = stage.directory.name
-    pins = [campaign, stage.request, [batch.signature for batch in stage.batches], report]
     if q4:
-        pins.append({
+        stage.native_pins = {
             'gpu_inputs': recovery._gpu_pin(stage.directory)[1] if stage.directory.exists() else None,
+            'wave_request': recovery.file_digest(stage.directory / 'wave-request.json')
+            if stage.directory.exists() else None,
             'pause': stage.batches[-1].pause if stage.batches else None,
-        })
-    report['checkpoint'] = recovery.digest(encoded(pins).encode())
+        }
+    report['checkpoint'] = _stage_checkpoint(stage)
     return stage
 
 
@@ -206,14 +225,14 @@ def _continue_locked(root, campaign_id, anchor, stage, locks, *, runtime=None, g
                 _lock_stores(wave_locks, stage, set())
             else:
                 _lock_stores(locks, stage, owned)
-            refreshed = _stage(root, campaign_id, anchor, q4=runtime is not None)
-            recovery.require(refreshed.report == stage.report, 'Wave state changed while acquiring ownership')
-            stage = refreshed
-            idx = stage.report['iteration']
             if validate_runtime is not None:
                 validate_runtime(stage)
                 pinned, _ = recovery._gpu_pin(stage.directory)
                 recovery.require(not pinned or set(gpus) == pinned, 'Physical GPUs differ from retained Lab pins')
+            refreshed = _stage(root, campaign_id, anchor, q4=runtime is not None)
+            recovery.require(refreshed.report == stage.report, 'Wave state changed while acquiring ownership')
+            stage = refreshed
+            idx = stage.report['iteration']
             if action == 'consume_completion':
                 recovery.consume_completion(root, campaign_id, idx, stage.completion)
             elif action == 'start_next_iteration':
@@ -270,10 +289,13 @@ def resume_paused_campaign(root, campaign_id, anchor, task_id, *, runtime, autho
         with Store(batch.home) as store:
             release = run_pause.resume(store, task_id, f'Cockpit recovery {receipt_id}',
                                        expected=batch.pause, verify=verify, repair=repair)
-        resumed = _stage(root, campaign_id, anchor, q4=True)
-        recovery.require(resumed.report['action'] == 'resume_batch'
-                         and resumed.batches[-1].signature.get('pause_release') == release['obs_id'],
-                         'The exact native pause release could not be verified')
         released(release['obs_id'])
+        expected = _stage_checkpoint(stage, release=release)
+        try:
+            resumed = _stage(root, campaign_id, anchor, q4=True)
+        except recovery.RecoveryError:
+            resumed = None
+        if resumed is None or resumed.report.get('checkpoint') != expected:
+            return dict(stage.report, action='native_recovery_checkpoint_changed')
         return _continue_locked(root, campaign_id, anchor, resumed, locks, runtime=runtime, gpus=gpus,
                                 lease=lease, owned=owned, validate_runtime=validate_runtime)
