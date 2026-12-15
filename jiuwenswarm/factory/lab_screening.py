@@ -46,6 +46,9 @@ def gate_policy(settings, *, launch=None):
     expected = matched[0].get('gate_policy')
     if not isinstance(expected, str) or expected not in POLICIES:
         raise ValueError('The Stage 1 delivery has no recognized gate_policy')
+    from .lab_quality import requires_quality
+    if expected == BIT_EXACT and any(requires_quality(row.get('cdr_traits')) for row in matched):
+        raise ValueError('Active D1/D5/D8 traits require the held-out quality gate_policy')
     if 'gate_policy' in settings and declared != expected:
         raise ValueError('Stage 1 gate_policy differs from the sealed handoff delivery')
     if launch is not None:

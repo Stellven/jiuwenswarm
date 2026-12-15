@@ -16,6 +16,7 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
             SlotOption(
                 name=str(o["name"]),
                 cdr_traits=tuple(o.get("cdr_traits") or ()),
+                gate_policy=o.get("gate_policy", "bit_exact"),
                 requires_traits=tuple(o.get("requires_traits") or ()),
                 conflicts_with_traits=tuple(o.get("conflicts_with_traits") or ()),
                 prediction_inputs=dict(o.get("prediction_inputs") or {}),
@@ -43,6 +44,7 @@ def select_wave(payload: dict) -> dict:
     combos = plan_dimensional_wave(
         slots,
         parent_winner=parent_winner,
+        target_profile=target_profile,
         max_combos=max_combos,
         tactics_ledger=tactics_rules,
         predictor=lambda c: pred.score(c, target_profile=target_profile).predicted_tok_s,

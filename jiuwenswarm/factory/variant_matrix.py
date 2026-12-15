@@ -129,7 +129,8 @@ def effective_gate_policy(combo: VariantCombo) -> str:
     if any(option.name != 'stock' and option.gate_policy == 'quality_non_inferiority'
            for _, option in combo.selections):
         return 'quality_non_inferiority'
-    if any(trait.startswith(('D:D1', 'D:D5', 'D:D8')) for trait in _active_traits(combo)):
+    from .lab_quality import requires_quality
+    if requires_quality(_active_traits(combo)):
         return 'quality_non_inferiority'
     return 'bit_exact'
 
@@ -684,6 +685,36 @@ def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predict
     return pool
 
 
+def _check_quality_parent(slots, choices, target_profile, authority=None):
+    """A native selector and a direct export must enforce the same rule as the Scheduler.
+
+    The host owns the read-only Store and expected identity. No paths,
+    credentials, inline pass flags or receipts come from the CC payload.
+    """
+    if not choices:
+        return
+    from .rsi_predictor_bridge import choices_require_quality, resolve_previous_best
+    if not choices_require_quality(slots, choices):
+        return
+    if authority is not None:
+        store, identity = authority
+        if resolve_previous_best(store, choices=choices, slots=slots, target_profile=target_profile,
+                                 expected_quality_identity=identity) is not None:
+            return
+    elif pin := os.environ.get('FACTORY_QUALITY_PARENT'):
+        from .lab_quality_report import retained_quality_passes
+        from .store import Store
+        host = json.loads(Path(pin).read_bytes())
+        expected = host['identity']
+        if target_profile and host['target_profile'] == target_profile:
+            with Store.open_readonly(Path(host['store'])) as store:
+                if retained_quality_passes(store, host['task_id'], host['evidence_id'],
+                                           candidate_id=expected['candidate_id'], choices=dict(choices),
+                                           candidate_identity=expected):
+                    return
+    raise ValueError('The selected parent requires a passing retained Lab quality receipt for its exact identity')
+
+
 def plan_dimensional_wave(
     slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
     parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
@@ -691,6 +722,7 @@ def plan_dimensional_wave(
     ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
     include_stock_control: bool = True, telemetry_out: dict | None = None,
     model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
+    target_profile: str | None = None, quality_authority=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -722,6 +754,7 @@ def plan_dimensional_wave(
     if max_combos == 0:
         return []
     parent = parent_winner or {}
+    _check_quality_parent(ordered, parent, target_profile, quality_authority)
     baseline = {name: by_name[parent.get(name, 'stock')] for name, by_name in options.items()}
     dimensions = {key: [] for key in 'CDR'}
     for slot in ordered:
@@ -910,6 +943,7 @@ def export_screening_handoff(
     """Seal Lab deliveries and any known residency of the pinned model pack."""
     validate_slot_disjointness(slots)
     slots = _eligible_slots(slots, model_fully_resident)
+    _check_quality_parent(slots, parent_winner, target_profile)
     if target_profile is not None and (not isinstance(target_profile, str) or not target_profile.strip()):
         raise ValueError('target_profile must be a nonempty string when supplied')
     if model_fully_resident:
@@ -1010,6 +1044,7 @@ def export_sealed_wave_bundle(
     shape = parse_dimension_shape(dimension_shape)
     profile(target_profile)
     parent = dict(parent_winner or {})
+    _check_quality_parent([slot for combo in combos for slot, _ in combo.selections], parent, target_profile)
     selections = [(combo, _serialize_combo_entry(combo, None)) for combo in combos]
     labels = Counter(row["label"] for _, row in selections)
     deliveries = {}

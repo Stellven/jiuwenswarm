@@ -1,0 +1,23 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "cdr_wave_selector/cc.yaml",
+      "from_version": null,
+      "from_release": null,
+      "from_commit": null,
+      "to_version": "1.1.0",
+      "to_release": "e9e43b2e3c443a355546467144ab4c7914d39e2db6f0796de47d5567deec1821",
+      "changed_files": [
+        "CHECKER.md",
+        "METHOD.md",
+        "SKILL.md",
+        "cc.yaml",
+        "roles.json",
+        "run.py"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Bind gated carryover to host-verified retained quality evidence (#228)"
+    }
+  ]
+}

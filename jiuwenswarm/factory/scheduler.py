@@ -75,7 +75,7 @@ def matrix_wave_options(constraints):
     return options
 
 
-def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None,
+def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None, quality_parent_identity=None,
                       max_combos=None, tactics_store=None, measured_main_effects=None,
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
@@ -98,13 +98,14 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     resolved_target = target_profile or (constraints.get('target_profile') if isinstance(constraints, Mapping) else None)
     if screening_context is not None and resolved_target is not None:
         screening_context = {**screening_context, 'target_profile': resolved_target}
+    quality_lookup = dict(target_profile=resolved_target, slots=slots, expected_quality_identity=quality_parent_identity)
+    resolved = None
     if parent_winner in ('latest', 'previous_best', 'auto'):
-        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
+        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, **quality_lookup)
         if resolved:
             wave['parent_winner'] = resolved
     elif parent_winner is not None:
         wave['parent_winner'] = parent_winner
-
     if wave or rsi_predictor is not None or ranking_mode == 'post_cartesian':
         if predictor is None and rsi_predictor is not None:
             prof = resolved_target or 'bluezone-sm89'
@@ -124,7 +125,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
             ranking_mode=ranking_mode, include_stock_control=inc_stock,
             telemetry_out=telem, model_fully_resident=model_fully_resident, screened_out=screened_out,
-            screening_context=screening_context,
+            screening_context=screening_context, target_profile=resolved_target,
+            quality_authority=(tactics_store, quality_parent_identity),
         )
         if ir_recorder is not None:
             ir_recorder.record_step(
