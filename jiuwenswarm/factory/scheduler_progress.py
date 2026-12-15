@@ -31,13 +31,22 @@ class TurnProgress:
         self.scope = (node_id, attempt, mode, check_id)
         self.token = token
         self.records = []
+        self.unavailable = False
 
     def record(self, phase, call_id):
+        if self.unavailable:
+            raise RuntimeError('Scheduler dispatch evidence is unavailable')
         values = dict(phase=phase, call_id=call_id)
         if self.token:
             from .scheduler import record_turn_progress
             from .store import Store
 
-            with Store(self.home) as store:
-                record_turn_progress(store, self.task_id, self.token, self.scope, values)
+            try:
+                with Store(self.home) as store:
+                    record_turn_progress(store, self.task_id, self.token, self.scope, values)
+            except Exception:
+                # A tool wrapper can catch its error and propose another model call.
+                # This turn must stop using dispatch after any write-ahead failure.
+                self.unavailable = True
+                raise
         self.records.append(values)

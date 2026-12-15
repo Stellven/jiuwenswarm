@@ -19,7 +19,7 @@ from test_scheduler_runtime_v2 import proposal, write_task
 TASK, NODE = 'scheduler-deadline', 'inspect'
 
 
-async def drive(home, bridge, monkeypatch, *, on_retry=None):
+async def drive(home, bridge, monkeypatch, *, on_retry=None, prepare=None):
     monkeypatch.setattr(scheduler_agent, 'configure', lambda *_: bridge.mcp)
     loop = asyncio.get_running_loop()
     native_turn = scheduler_agent.turn
@@ -44,6 +44,8 @@ async def drive(home, bridge, monkeypatch, *, on_retry=None):
     def run():
         with Store(home) as store:
             write_task(store, home.parent, TASK, [NODE])
+            if prepare is not None:
+                prepare(store)
             controller = Controller(store=store, grants=['process.exec'], scheduler=runner)
             controller._run_scheduler_node(TASK, controller._load(TASK), NODE)
 
@@ -130,6 +132,31 @@ async def test_uncertain_dispatch_cannot_reopen_scheduler_turn(offline_bridge, t
         late = scheduler.finalize(reopened, TASK, NODE, proposal(NODE, 'final'), 'Late reply', turn=token)
         assert not late['admitted'] and any('has ended' in problem for problem in late['problems'])
         assert scheduler.turn_outcomes(reopened, TASK) == [ended]
+
+
+@pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
+@pytest.mark.parametrize(('phase', 'native_calls'), [('model_started', 0), ('tool_dispatched', 1)])
+async def test_turn_stops_when_dispatch_evidence_cannot_commit(offline_bridge, tmp_path, monkeypatch, phase,
+                                                             native_calls):
+    bridge = offline_bridge
+    bridge.scenario([PROPOSAL, FINAL])
+    home = tmp_path / 'factory'
+
+    def reject(store):
+        store._db.execute(f"""
+            CREATE TRIGGER reject_progress BEFORE INSERT ON observations
+            WHEN NEW.kind = 'scheduler_turn_progress' AND json_extract(NEW."values", '$.phase') = '{phase}'
+            BEGIN SELECT RAISE(ABORT, 'Fixture failed to record progress'); END
+        """)
+
+    [(attempt, code, _)] = await drive(home, bridge, monkeypatch, prepare=reject)
+    assert (attempt, code) == (1, 76)
+    assert len(bridge.packets) == len(bridge.native('turn/start')) == native_calls
+    assert not bridge.effects()
+    with Store(home) as store:
+        [ended] = scheduler.turn_outcomes(store, TASK)
+        assert ended['outcome'] == MODEL_DELIVERY_UNKNOWN
+        assert run_pause.current(store, TASK)
 
 
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
