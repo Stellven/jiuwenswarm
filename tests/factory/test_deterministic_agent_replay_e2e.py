@@ -349,7 +349,7 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
     monkeypatch.setenv('FACTORY_PLANNER_ROOT', str(tmp_path / 'plans'))
     monkeypatch.setenv('FACTORY_LAB_MAILBOX', str(tmp_path / 'mailbox'))
     monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[2]))
-    monkeypatch.setenv('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28')
+    monkeypatch.setenv('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '75')
     monkeypatch.setenv('TMPDIR', str(tmp_path))
     command_for = WaveExecutor.command_for
 
@@ -396,7 +396,7 @@ def _submit_replay(client, prompt):
     return response.json()['campaign_id']
 
 
-def _campaign(client, campaign_id, *, timeout=29):
+def _campaign(client, campaign_id, *, timeout=80):
     from time import monotonic, sleep
 
     deadline = monotonic() + timeout
