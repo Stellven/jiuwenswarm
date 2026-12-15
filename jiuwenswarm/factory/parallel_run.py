@@ -266,9 +266,15 @@ async def serial_node_turn(c, task, state, item, timeout):
     if error in SESSION_ERRORS:
         info['gen'] += 1
         info['needs_context'] = True
+        info['turn_failed_streak'] = info.get('turn_failed_streak', 0) + 1
+    else:
+        info['turn_failed_streak'] = 0
     state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', []))
                                                | {n['note_id'] for n in notes})
-    state['idle_turns'] = 0 if item.get('capsule_repairs') or node_signature(c.store, task_id, key) != before else state.get('idle_turns', 0) + 1
+    if error in SESSION_ERRORS and info['missing_decision'] and info['turn_failed_streak'] >= 2:
+        state['idle_turns'] = state.get('idle_turns', 0) + 1
+    else:
+        state['idle_turns'] = 0 if item.get('capsule_repairs') or node_signature(c.store, task_id, key) != before else state.get('idle_turns', 0) + 1
     c._save(task_id, state)
 
 
