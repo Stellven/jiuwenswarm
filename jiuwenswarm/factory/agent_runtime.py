@@ -241,22 +241,29 @@ def _tool(client, definition, events, timeout, agent_id, authorize=None, *, rece
         except (OSError, TimeoutError) as exc:
             payload = {'error': f'{type(exc).__name__}: {exc}'}
             receipt = payload
+            tool_returned = False
         else:
-            if progress is not None:
-                progress.record('tool_returned', call_id)
+            tool_returned = True
         events.put_nowait(dict(event_type='chat.tool_result', tool_call_id=call_id,
                                tool_name=f'cc.{name}', result=receipt))
+        brief = None
         if (name == 'cc_call' and arguments.get('cc') == 'factory.scheduler'
                 and arguments.get('capability') == 'brief'):
             brief = _scheduler_model_brief(payload, call_id)
-            if brief is not None:
-                if not _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets):
-                    brief.pop('receipt_id', None)
-                return json.dumps(brief, ensure_ascii=True)
-        if len(tool_payload_text(payload).encode('utf-8', errors='replace')) <= DEFAULT_MAX_TOOL_OUTPUT_BYTES:
-            return payload
-        receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets)
-        return compact_text_payload(payload, receipt_ref=call_id, receipt_path=receipt_path)
+        if brief is not None:
+            if not _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets):
+                brief.pop('receipt_id', None)
+            model_payload = json.dumps(brief, ensure_ascii=True)
+        elif len(tool_payload_text(payload).encode('utf-8', errors='replace')) > DEFAULT_MAX_TOOL_OUTPUT_BYTES:
+            receipt_path = _persist_tool_receipt(receipt_dir, call_id, receipt, extra_secrets=extra_secrets)
+            model_payload = compact_text_payload(payload, receipt_ref=call_id, receipt_path=receipt_path)
+        else:
+            model_payload = payload
+        # A Controller can close the turn before the tool returns. Preserve its result
+        # receipt even though the closed turn cannot take another dispatch.
+        if progress is not None and tool_returned:
+            progress.record('tool_returned', call_id)
+        return model_payload
 
     return LocalFunction(ToolCard(id=f'{agent_id}-{name}', name=name, description=definition.description or name,
                                  input_params=definition.inputSchema), call)

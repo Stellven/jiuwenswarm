@@ -135,9 +135,11 @@ async def test_uncertain_dispatch_cannot_reopen_scheduler_turn(offline_bridge, t
 
 
 @pytest.mark.parametrize('offline_bridge', [CHAIN], indirect=True)
-@pytest.mark.parametrize(('phase', 'native_calls'), [('model_started', 0), ('tool_dispatched', 1)])
+@pytest.mark.parametrize(('phase', 'native_calls', 'effects'), [
+    ('model_started', 0, 0), ('tool_dispatched', 1, 0), ('tool_returned', 1, 1),
+])
 async def test_turn_stops_when_dispatch_evidence_cannot_commit(offline_bridge, tmp_path, monkeypatch, phase,
-                                                             native_calls):
+                                                             native_calls, effects):
     bridge = offline_bridge
     bridge.scenario([PROPOSAL, FINAL])
     home = tmp_path / 'factory'
@@ -152,7 +154,8 @@ async def test_turn_stops_when_dispatch_evidence_cannot_commit(offline_bridge, t
     [(attempt, code, _)] = await drive(home, bridge, monkeypatch, prepare=reject)
     assert (attempt, code) == (1, 76)
     assert len(bridge.packets) == len(bridge.native('turn/start')) == native_calls
-    assert not bridge.effects()
+    assert len(bridge.effects()) == effects
+    assert len(list((bridge.root / 'receipts').rglob('*.json'))) == effects
     with Store(home) as store:
         [ended] = scheduler.turn_outcomes(store, TASK)
         assert ended['outcome'] == MODEL_DELIVERY_UNKNOWN
