@@ -325,6 +325,7 @@ class FactoryLoopAdapter:
         scheduler_service: Any = None,
         factory_service: Any = None,
         extra_store_dirs: list[str | Path] | None = None,
+        managed_wave_root: Path | None = None,
     ):
         self.intent_service = intent_service
         self.planner_service = planner_service
@@ -334,6 +335,7 @@ class FactoryLoopAdapter:
             [Path(p).expanduser() for p in extra_store_dirs if p]
             if extra_store_dirs is not None else None
         )
+        self._managed_wave_root = managed_wave_root
         self._wave_dir_index: dict[str, Path] = {}
 
     def _extra_store_roots(self) -> list[Path]:
@@ -977,8 +979,35 @@ class FactoryLoopAdapter:
                     return target
         return None
 
+    @staticmethod
+    def _historical_starting_point(folder: Path) -> dict[str, Any] | None:
+        receipt = folder / 'results.json'
+        if receipt.is_symlink():
+            return None
+        result = engineering_report._object(_read_json_file(receipt))
+        evaluation = engineering_report._object(result.get('evaluation'))
+        best = engineering_report._object(evaluation.get('best'))
+        if (best.get('arm') != 'carryover' or best.get('parity') is not True
+                or 'chosen' not in evaluation or evaluation['chosen'] is not None):
+            return None
+        handoff = folder / 'wave-handoff.json'
+        metadata = engineering_report._object(_read_json_file(handoff)) if not handoff.is_symlink() else {}
+        target = engineering_report._text(metadata.get('target_profile'), result.get('target_profile'))
+        if not target:
+            return None
+        pair = [row for row in engineering_report._records(evaluation.get('tier2'))
+                if row.get('arm') == 'carryover' and row.get('runtime') == best.get('runtime')
+                and row.get('tier') == 2 and row.get('parity') is True and type(row.get('gpu')) is int]
+        rate = engineering_report._number(best.get('tier2_tok_s'))
+        paired = (len(pair) == 2 and pair[0]['gpu'] != pair[1]['gpu'] and bool(best.get('runtime'))
+                  and best in engineering_report._records(evaluation.get('certified')))
+        return {'kind': 'historical_carryover', 'wave_id': folder.name, 'label': folder.name,
+                'target_profile': target, 'paired_decode_tok_s': rate if paired and rate and rate > 0 else None}
+
     def _scan_cdr_waves(self) -> dict[str, Any]:
         """Read-only scan of C x D x R wave directories in extra_store_dirs using engineering_report schema."""
+        from .gui_wave_executor import WAVE_ID, verified_parent
+
         candidate_dirs: list[Path] = []
         seen_paths: set[str] = set()
 
@@ -1043,6 +1072,10 @@ class FactoryLoopAdapter:
         seen_labels: set[str] = set()
         waves_out: list[dict[str, Any]] = []
         progression: list[dict[str, Any]] = []
+        starting_points = {}
+        for folder in candidate_dirs:
+            if not folder.name.startswith('gui-wave-') and (point := self._historical_starting_point(folder)):
+                starting_points[folder.name] = point
         active_profile: dict[str, Any] | None = None
         wave_index: dict[str, Path] = {}
 
@@ -1158,6 +1191,17 @@ class FactoryLoopAdapter:
                             references = result['kernel_profiles']
                 except (ValueError, AttributeError, OSError, KeyError, TypeError):
                     pass
+            if folder.parent == self._managed_wave_root and WAVE_ID.fullmatch(folder.name):
+                try:
+                    winner = verified_parent(folder, handoff_doc.get('target_profile'))
+                except (OSError, ValueError):
+                    pass
+                else:
+                    starting_points[folder.name] = {
+                        'kind': 'verified_parent', 'wave_id': folder.name, 'label': wave.label,
+                        'target_profile': handoff_doc['target_profile'], 'candidate_id': winner['id'],
+                        'parent_ref': f"{folder.name}:{winner['id']}", 'paired_decode_tok_s': winner['decode_tok_s'],
+                    }
             cand_rows: list[dict[str, Any]] = []
             for cand in wave.candidates:
                 dec = cand.decode
@@ -1448,6 +1492,7 @@ class FactoryLoopAdapter:
         return {
             'waves': waves_out,
             'carryover_progression': progression,
+            'starting_points': list(starting_points.values()),
             'active_profile': active_profile,
         }
 
@@ -3199,8 +3244,12 @@ class ContinuousRunController:
         if profiling and target_profile != 'bluezone-sm89':
             raise ValueError('GPU diagnostics require bluezone-sm89')
         carry_over_best = bool(payload.get('carry_over_best', True))
-        raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
-        initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
+        raw_init_parent = payload.get('initial_parent_winner')
+        if raw_init_parent in (None, ''):
+            raw_init_parent = payload.get('parent_winner')
+        if raw_init_parent is not None and not isinstance(raw_init_parent, str):
+            raise ValueError('Starting point must identify a managed wave winner')
+        initial_parent = (raw_init_parent or '').strip() or None
 
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
@@ -3250,6 +3299,12 @@ class ContinuousRunController:
 
         command = (self._wave_executor.command_for(target_profile)
                    if self._wave_executor is not None and self._iteration_runner is None else None)
+        if initial_parent and self._iteration_runner is None:
+            if not command:
+                raise ValueError('A starting point requires a managed wave executor')
+            self._wave_executor._parent(campaign, {
+                'iteration': 1, 'target_profile': target_profile, 'resolved_parent_winner': initial_parent,
+            })
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:

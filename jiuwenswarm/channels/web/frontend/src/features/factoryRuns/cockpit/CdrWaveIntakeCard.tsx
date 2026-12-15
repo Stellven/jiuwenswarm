@@ -103,20 +103,10 @@ export function CdrWaveIntakeCard({
     return serverLatest ?? null;
   }, [continuousRuns, localCampaign]);
 
-  const parentOptions = useMemo(() => {
-    const opts: Array<{ value: string; label: string }> = [
-      { value: '', label: 'None (start Iteration 1 from GPU stock baseline)' },
-    ];
-    for (const step of cdrWaves?.carryover_progression ?? []) {
-      opts.push({
-        value: `${step.wave_id}:${step.best_candidate_id}`,
-        label: `${step.label} → ${step.best_candidate_id} (${step.best_decode_tok_s.toFixed(1)} tok/s${
-          step.best_speedup_x ? ` · ${step.best_speedup_x.toFixed(3)}×` : ''
-        })`,
-      });
-    }
-    return opts;
-  }, [cdrWaves?.carryover_progression]);
+  const startingPoints = (cdrWaves?.starting_points ?? []).filter((point) => point.target_profile === targetProfile);
+  const parentUnavailable = Boolean(
+    parentWinner && !startingPoints.some((point) => point.kind === 'verified_parent' && point.parent_ref === parentWinner),
+  );
 
   const shapeSummary = useMemo(() => {
     const m = dimensionShape.trim().match(/^(\d+)\s*[x×]\s*(\d+)\s*[x×]\s*(\d+)$/i);
@@ -176,6 +166,10 @@ export function CdrWaveIntakeCard({
   }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, parentWinner, profiling, prompt, shapeSummary, targetProfile]);
 
   const handleCopyJson = async () => {
+    if (parentUnavailable) {
+      setSubmitState({ tone: 'err', message: 'Choose an available starting point before copying the request.' });
+      return;
+    }
     try {
       await navigator.clipboard.writeText(JSON.stringify(intentPayload, null, 2));
       setSubmitState({
@@ -190,7 +184,7 @@ export function CdrWaveIntakeCard({
   };
 
   const handleSubmitSingleWave = async () => {
-    if (isTailnetCockpit()) {
+    if (isTailnetCockpit() || parentWinner) {
       if (!shapeSummary || shapeSummary.total > 256) {
         setSubmitState({ tone: 'err', message: 'Enter a C×D×R shape with 1 to 256 deliveries.' });
         return;
@@ -211,7 +205,7 @@ export function CdrWaveIntakeCard({
           requirement: prompt.trim(),
           target_profile: intentPayload.target_profile,
           dimension_shape: intentPayload.dimension_shape,
-          parent_winner: parentWinner || null,
+          parent_winner: null,
         }),
       });
       if (resp.status === 403) {
@@ -241,6 +235,10 @@ export function CdrWaveIntakeCard({
   };
 
   const startCockpitRun = async (iterations: number, deliveries: number, carryOver: boolean) => {
+    if (parentUnavailable) {
+      setSubmitState({ tone: 'err', message: 'Choose an available starting point before launching the run.' });
+      return;
+    }
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
@@ -717,11 +715,38 @@ export function CdrWaveIntakeCard({
               }}
               data-testid="factory-runs-wave-intake-starting-point"
             >
-              {parentOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
+              <option value="" data-testid="factory-runs-wave-intake-stock-option">
+                None (start Iteration 1 from GPU stock baseline)
+              </option>
+              {parentUnavailable && (
+                <option value={parentWinner} disabled data-testid="factory-runs-wave-intake-unavailable-option">
+                  Selected starting point unavailable for this target
                 </option>
-              ))}
+              )}
+              {startingPoints.map((point) => {
+                const rate = point.paired_decode_tok_s;
+                const measurement = rate == null ? '' : ` · ${rate.toFixed(2)} tok/s paired`;
+                return point.kind === 'verified_parent' ? (
+                  <option
+                    key={point.parent_ref}
+                    value={point.parent_ref}
+                    data-testid="factory-runs-wave-intake-parent-option"
+                    data-variant={point.wave_id}
+                  >
+                    {point.candidate_id} · Verified source{measurement}
+                  </option>
+                ) : (
+                  <option
+                    key={point.wave_id}
+                    value={`history:${point.wave_id}`}
+                    disabled
+                    data-testid="factory-runs-wave-intake-history-option"
+                    data-variant={point.wave_id}
+                  >
+                    {point.label} · Historical carryover (no arm selected){measurement}
+                  </option>
+                );
+              })}
             </select>
           </label>
 
@@ -743,7 +768,7 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
+                disabled={(isTailnetCockpit() || Boolean(parentWinner)) && (isRunningCampaign || submitting)}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >

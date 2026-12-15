@@ -414,9 +414,20 @@ export interface CdrWaveProgressionPoint {
   updated_at_iso: string | null;
 }
 
+export type CdrStartingPoint = {
+  wave_id: string;
+  label: string;
+  target_profile: string;
+  paired_decode_tok_s: number | null;
+} & (
+  | { kind: 'verified_parent'; candidate_id: string; parent_ref: string }
+  | { kind: 'historical_carryover' }
+);
+
 export interface CdrWavesPayload {
   waves: CdrWaveSummary[];
   carryover_progression: CdrWaveProgressionPoint[];
+  starting_points?: CdrStartingPoint[];
   active_profile: {
     target_profile: string;
     model: string;

@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,9 +27,9 @@ from .redact import sanitize
 
 BLUEZONE = 'bluezone-sm89'
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
-WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
+WAVE_PATTERN = r'gui-wave-(?P<campaign>crun-[a-f0-9]{12})-iter(?P<iteration>[1-9][0-9]?)'
 WAVE_ID = re.compile(WAVE_PATTERN)
-MANAGED_WINNER = re.compile(rf'({WAVE_PATTERN})-[1-9][0-9]*')
+MANAGED_WINNER = re.compile(rf'(?P<wave>{WAVE_PATTERN})-[1-9][0-9]*')
 ACTOR_MODEL = 'gpt-6.2-sol'
 CAPSULES = (
     'profiler.cuda_op_timer', 'compute.kernel_variant_evolver', 'compute.mamba_moe_fusion_methods',
@@ -162,10 +163,10 @@ class WaveExecutor:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Another Cockpit worker owns the wave lab') from None
+            parent = self._parent(campaign, spec)
             directory.mkdir(mode=0o700)
             request = directory / 'wave-request.json'
             outcome = directory / 'wave-result.json'
-            parent = self._parent(campaign, spec)
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
             env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
             env.pop('COCKPIT_OPERATOR_TOKEN', None)
@@ -202,23 +203,52 @@ class WaveExecutor:
             return verified_completion(directory, campaign['campaign_id'], iteration, spec['target_profile'])
 
     def _parent(self, campaign, spec):
-        candidate = spec.get('resolved_parent_winner')
-        if not candidate:
+        requested = spec.get('parent_winner')
+        choice = spec.get('resolved_parent_winner', requested)
+        if requested not in (None, '', 'latest', choice):
+            raise ValueError('Requested and resolved starting points disagree')
+        if choice in (None, '') and requested != 'latest':
             return None
-        if candidate == 'latest':
+        if choice in (None, '', 'latest'):
             raise ValueError('No certified parent is available for latest')
-        prior = next((run['wave_id'] for run in reversed(campaign['iterations'][:spec['iteration'] - 1])
-                      if run.get('best_candidate_id') == candidate and WAVE_ID.fullmatch(run.get('wave_id') or '')), None)
-        if prior is None and (matched := MANAGED_WINNER.fullmatch(candidate)):
-            prior = matched[1]
-        if prior is not None:
-            result = read_object(self.root / prior / 'wave-result.json')
-            winner = result.get('winner')
-            if (result.get('status') == 'completed' and result.get('wave_id') == prior
-                    and isinstance(winner, dict) and winner.get('id') == candidate):
-                return dict(winner, wave_id=prior)
-            raise ValueError('Requested parent is missing matching winner evidence')
-        return {'id': candidate}
+        if not isinstance(choice, str):
+            raise ValueError('Starting point must identify a managed wave winner')
+        named_wave, separator, candidate = choice.partition(':')
+        candidate = candidate if separator else named_wave
+        identity = MANAGED_WINNER.fullmatch(candidate)
+        if identity is None:
+            raise ValueError('Starting point must identify a managed wave winner')
+        prior = identity['wave']
+        if separator and named_wave != prior:
+            raise ValueError('Starting point candidate belongs to a different wave')
+        source_iteration = int(identity['iteration'])
+        same_campaign = identity['campaign'] == campaign.get('campaign_id')
+        if same_campaign and source_iteration >= spec['iteration']:
+            raise ValueError('Starting point must come from an earlier iteration')
+        if requested == 'latest':
+            previous = campaign['iterations'][spec['iteration'] - 2:spec['iteration'] - 1]
+            if (not same_campaign or source_iteration != spec['iteration'] - 1 or not previous
+                    or previous[0].get('wave_id') != prior or previous[0].get('best_candidate_id') != candidate):
+                raise ValueError('Carryover must use the winner of the previous iteration')
+        return verified_parent(self.root / prior, spec['target_profile'], candidate)
+
+
+def verified_parent(directory, target, candidate=None):
+    """Resolve a winning source for another wave on the same target profile."""
+    from .store import FactoryError
+
+    identity = WAVE_ID.fullmatch(directory.name)
+    if identity is None or directory.is_symlink():
+        raise ValueError('Starting point must identify a managed wave directory')
+    try:
+        outcome = verified_completion(directory, identity['campaign'], int(identity['iteration']), target)
+    except (FactoryError, OSError, sqlite3.Error, AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f'Cannot verify parent completion: {exc}') from None
+    if candidate is not None and outcome['best_candidate_id'] != candidate:
+        raise ValueError('Starting point does not match the verified wave winner')
+    parent = dict(outcome['winner'], wave_id=directory.name, decode_tok_s=outcome['best_decode_tok_s'])
+    _retained_parent_mirror(directory, parent)
+    return parent
 
 
 def _wave_file(directory, relative):
@@ -436,25 +466,38 @@ def _delivery_sources(store, task_id, directory, *, node_id=None):
     return deliveries
 
 
+def _retained_parent_mirror(directory, parent):
+    from . import lab_build
+
+    expected = [parent.get(key) for key in ('commit', 'head_tree', 'base_commit')]
+    if not all(isinstance(value, str) and lab_build.COMMIT.fullmatch(value) for value in expected):
+        raise ValueError('Requested parent has no certified source commit, tree and base')
+    mirror = directory / 'winner-source'
+    git_dir = mirror / '.git'
+    if not git_dir.is_dir() or git_dir.resolve() != git_dir:
+        raise ValueError('Winner source checkout is missing or escaped its managed wave')
+    try:
+        identity = lab_build._git(mirror, 'rev-parse', '--show-toplevel', 'HEAD', 'HEAD^{tree}', 'HEAD^')
+    except lab_build.BuildError as exc:
+        raise ValueError('Winner source differs from the certified commit and tree') from exc
+    if identity.splitlines() != [str(mirror), *expected]:
+        raise ValueError('Winner source differs from the certified commit and tree')
+    return mirror
+
+
 def _source_revision(spec, directory):
     from . import lab_build
 
     parent = spec.get('parent') or {}
-    if parent and not parent.get('commit'):
+    if not parent and (spec.get('parent_winner') or spec.get('resolved_parent_winner')):
         raise ValueError('Requested parent has no certified source commit')
-    if parent.get('commit'):
+    if parent:
         prior_wave = parent.get('wave_id') or ''
         if not WAVE_ID.fullmatch(prior_wave):
             raise ValueError('Winner source has no valid wave identity')
-        mirror = directory.parent / prior_wave / 'winner-source'
-        if mirror.resolve(strict=True) != mirror:
-            raise ValueError('Winner source escaped its managed wave')
-        revision = lab_build._git(mirror, 'rev-parse', 'HEAD')
-        tree = lab_build._git(mirror, 'rev-parse', 'HEAD^{tree}')
-        if revision != parent['commit'] or tree != parent['head_tree']:
-            raise ValueError('Winner source differs from the certified commit and tree')
+        mirror = _retained_parent_mirror(directory.parent / prior_wave, parent)
         os.environ['FACTORY_SOURCE_MIRROR_DIR'] = str(mirror)
-        return revision
+        return parent['commit']
     revision = os.environ.get('FACTORY_BLUEZONE_ENGINE_REVISION')
     mirror = _configured_path('FACTORY_SOURCE_MIRROR_DIR',
                               directory.parent.parent / 'run4-granite-production/llama-base')

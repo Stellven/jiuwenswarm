@@ -78,6 +78,7 @@ class FactoryCockpitService:
             scheduler_service=scheduler_service,
             factory_service=factory_service,
             extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
+            managed_wave_root=wave_executor.root if wave_executor is not None else None,
         )
         self.lab_adapter = lab_adapter or LabBridgeAdapter()
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()

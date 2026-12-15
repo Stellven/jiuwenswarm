@@ -241,6 +241,8 @@ def test_campaign_accepts_only_joined_worker_receipts(tmp_path, monkeypatch, def
     monkeypatch.setattr(waves.subprocess, 'Popen', Process)
     monkeypatch.setattr(waves.WaveExecutor, '_terminate', staticmethod(lambda _process: None))
     monkeypatch.setattr(waves.WaveExecutor, 'command_for', lambda *_: ['fixture-worker'])
+    # The synthetic worker emits the joined receipts without materializing a Git checkout.
+    monkeypatch.setattr(waves, '_retained_parent_mirror', lambda directory, _: directory / 'winner-source')
     service = FactoryCockpitService(wave_executor=waves.WaveExecutor(tmp_path))
     started = service.start_continuous_run({'prompt': PROMPT, 'iterations_k': 1 if defect else 2})
     try:
