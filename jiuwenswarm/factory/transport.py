@@ -175,6 +175,8 @@ async def retry_model_call(call, *, allow_unverified_status_retries=False, requi
             if isinstance(outcome, _BridgeCompletionError):
                 raise outcome from None
             if outcome == MODEL_DELIVERY_UNKNOWN:
+                if require_pre_submission_proof:
+                    raise ModelDeliveryUnknown('Scheduler model delivery could not be confirmed') from None
                 raise ModelDeliveryUnknown(str(exc)) from exc
             if outcome != TRANSIENT_TRANSPORT:
                 raise

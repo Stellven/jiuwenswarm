@@ -42,12 +42,13 @@ async def test_gateway_rewrite_of_committed_model_reply(offline_bridge, tmp_path
     bridge.scenario(([PROPOSAL] if prior_tool else []) + [FINAL, PROPOSAL, FINAL])
     home = tmp_path / 'factory'
     midpoint = 2 if prior_tool else 1
+    private_gateway_body = 'fixture-gateway-private-response'
 
     async def rewrite(request, transport, ordinal):
         response = await transport.handle_async_request(request)
         if ordinal == midpoint:
             assert response.status_code == 200
-            return httpx.Response(status, json={'error': {'message': 'Synthetic gateway rewrite'}})
+            return httpx.Response(status, json={'error': {'message': private_gateway_body}})
         return response
 
     sent = intercept_sdk(monkeypatch, rewrite)
@@ -71,6 +72,11 @@ async def test_gateway_rewrite_of_committed_model_reply(offline_bridge, tmp_path
     assert attempts[-1]['outcome'] == 'stop'
     [(attempt, code, token)] = calls
     assert (attempt, code) == (1, 76)
+    session = (home / 'sessions' / f'{TASK}.scheduler.jsonl').read_text()
+    assert private_gateway_body not in session
+    [detail] = [event['detail'] for line in session.splitlines() if
+                (event := json.loads(line)).get('event_type') == 'chat.error']
+    assert 'model delivery could not be confirmed' in detail
 
     tool_receipts = {p.stem: p.read_bytes() for p in (bridge.root / 'receipts').rglob('*.json')}
     if prior_tool:
