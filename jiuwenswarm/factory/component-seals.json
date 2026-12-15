@@ -1,6 +1,6 @@
 {
   "schema": "factory.component-seals/1",
-  "updated_at": "2026-12-15T17:24:42+00:00",
+  "updated_at": "2026-12-15T17:35:26+00:00",
   "components": {
     "browser_intake": {
       "stage_order": 1,
@@ -293,14 +293,11 @@
         "jiuwenswarm/factory/cockpit_adapters.py",
         "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/LiveBenchmarkingPage.tsx"
       ],
-      "status": "sealed",
-      "sealed_digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
-      "sealed_at": "2026-12-15T17:24:42+00:00",
-      "sealed_file_digests": {
-        "jiuwenswarm/channels/web/frontend/src/features/factoryRuns/cockpit/LiveBenchmarkingPage.tsx": "42b334157f0910745d2a80d37485851b22fde790031be50c221a93abb6ae931e",
-        "jiuwenswarm/factory/cockpit_adapters.py": "a4456567926467ffaf118db5d5592584b8e3092e842695c4f3e183da2c5825e4"
-      },
-      "consecutive_passes": 3,
+      "status": "unsealed",
+      "sealed_digest": null,
+      "sealed_at": null,
+      "sealed_file_digests": {},
+      "consecutive_passes": 1,
       "receipts": [
         {
           "receipt_id": "pr287-8of8-visual-audit",
@@ -325,6 +322,14 @@
           "digest": "cc8f75407aeceb19c030ad34f5d26f84fa08a1860636ab565e687aff2b8e738c",
           "evidence": "Live Cockpit API truthful status readback without masking",
           "recorded_at": "2026-12-15T17:24:42+00:00"
+        },
+        {
+          "receipt_id": "local-329-cockpit-11a9e0b3ed4593fb",
+          "passed": true,
+          "run_kind": "offline",
+          "digest": "cb9a46f6f2f5d827369133b26740e36d109ea64527211abca757ca9bb57e5764",
+          "evidence": "M2 d3f545aa9 with #329. Local Cockpit API and Chromium replay against the built SPA. Four tests passed in test_cockpit_wave_history_ui.py and test_cockpit_evidence_rejection.py using synthetic receipts.",
+          "recorded_at": "2026-12-15T17:35:26+00:00"
         }
       ]
     }

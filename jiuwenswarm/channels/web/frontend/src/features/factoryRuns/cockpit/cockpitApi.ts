@@ -479,6 +479,30 @@ export interface ContinuousRunIteration {
   note: string;
 }
 
+const attemptStatuses = [
+  'running', 'awaiting_lifecycle', 'completed', 'failed', 'abandoned', 'superseded', 'incomplete',
+] as const;
+const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker'] as const;
+
+const stageStatuses = ['running', 'succeeded', 'failed', 'rejected'] as const;
+
+export interface WaveAttempt {
+  attempt_id: string;
+  campaign_id: string;
+  wave_id: string;
+  iteration: number;
+  status: (typeof attemptStatuses)[number];
+  stage: (typeof attemptStages)[number];
+  stage_status?: (typeof stageStatuses)[number];
+  reason?: string;
+  error_id?: string;
+  exit_code?: number;
+  started_at?: number;
+  finished_at?: number;
+  terminal: boolean;
+  source: 'recorded' | 'archive';
+}
+
 export interface ContinuousRunCampaign {
   schema: string;
   campaign_id: string;
@@ -503,6 +527,7 @@ export interface ContinuousRunCampaign {
   updated_at: number;
   updated_at_iso: string | null;
   iterations: ContinuousRunIteration[];
+  wave_attempts?: WaveAttempt[];
 }
 
 export interface ContinuousRunsPayload {
@@ -750,12 +775,29 @@ const benchmark = fields({
   }),
   roofline: fields({ score_pct: number, label: string, dimension_ceilings: isRecord }),
 });
+const waveAttempt = fields({
+  attempt_id: string,
+  campaign_id: string,
+  wave_id: string,
+  iteration: (value) => rowIndex(value) && value !== 0,
+  status: (value) => attemptStatuses.some((status) => value === status),
+  stage: (value) => attemptStages.some((stage) => value === stage),
+  stage_status: optional((value) => stageStatuses.some((state) => value === state)),
+  reason: optional(string),
+  error_id: optional(string),
+  exit_code: optional(number),
+  started_at: optional(number),
+  finished_at: optional(number),
+  terminal: boolean,
+  source: (value) => value === 'recorded' || value === 'archive',
+} satisfies FieldChecks<WaveAttempt>);
 const continuousRuns = fields({
   active_campaign_id: nullable(string),
   campaigns: list(fields({
     campaign_id: string, status: string, prompt: optional(string), target_profile: optional(string),
     iterations_k: number, current_iteration: number, created_at: optional(number), updated_at: number,
     iterations: list(fields({ status: string, iteration: number, note: string, best_decode_tok_s: nullable(number) })),
+    wave_attempts: optional(list(waveAttempt)),
   })),
 });
 const kernelProfile = fields({

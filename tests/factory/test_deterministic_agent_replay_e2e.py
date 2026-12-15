@@ -470,6 +470,11 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             _open_intake(page, origin)
             expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_text(campaign_id)
             expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_text(digest)
+            page.goto(f'{origin}/software-factory/cockpit?loop=factory&sub=intent')
+            page.get_by_test_id('factory-runs-wave-history-toggle').click()
+            history = page.get_by_test_id('factory-runs-wave-history-campaign').filter(has_text=campaign_id)
+            expect(history).to_contain_text(row['wave_attempts'][0]['attempt_id'])
+            expect(history).to_contain_text('Completed')
             return row
 
     row = None
@@ -482,6 +487,10 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
         _assert_report(client, row, root)
 
     wave = root / row['wave_id']
+    attempt, = row['wave_attempts']
+    request = json.loads((wave / 'wave-request.json').read_text())
+    assert attempt['status'] == 'completed' and attempt['terminal']
+    assert attempt['attempt_id'] == request['attempt_id']
     trace = json.loads((wave / 'replay-trajectory.json').read_text())
     assert [tool for node, tool in trace if node == 'integrate_matvec'] == ['scheduler.brief', 'scheduler.propose']
     with Store.open_readonly(wave / 'factory-1') as store:
@@ -501,6 +510,9 @@ def test_exhaustion_surfaces_native_terminal_error(replay_cockpit):
     assert row['status'] == 'failed' and 'iteration_exhausted' in row['error'], (
         row, (root / row['wave_id'] / 'worker.log').read_text(),
     )
+    attempt, = row['wave_attempts']
+    assert attempt['status'] == 'failed' and attempt['terminal']
+    assert attempt['stage'] == 'factory' and attempt['error_id'] == 'iteration_exhausted'
     with Store.open_readonly(root / row['wave_id'] / 'factory-1') as store:
         ended, = scheduler.turn_outcomes(store, campaign_id, 'integrate_matvec')
         assert ended['outcome'] == 'iteration_exhausted'
@@ -530,6 +542,9 @@ def test_historical_waves_cannot_satisfy_a_new_campaign(replay_cockpit):
     assert row['status'] == 'failed'
     assert row['best_tok_s'] is None and row['report_sha256'] is None
     assert row['error'] == 'Lab report does not match the submitted campaign'
+    attempt, = row['wave_attempts']
+    assert attempt['status'] == 'incomplete' and not attempt['terminal']
+    assert attempt['error_id'] == 'report_mismatch'
     assert client.get(f"/api/factory/cockpit/waves/{row['wave_id']}/artifact/lab-report.json").status_code == 404
 
 if __name__ == '__main__':

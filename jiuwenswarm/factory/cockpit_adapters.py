@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
+from . import gui_wave_attempts as attempts
 from .benchmark_evidence import client_stream, observed, receipt_model, receipt_target, sample_records, target_name
 from .cockpit_schema import (
     CapabilityStatus,
@@ -948,8 +949,13 @@ class FactoryLoopAdapter:
 
     @staticmethod
     def _retained_campaign_phase(root: Path, campaign: dict[str, Any]) -> str | None:
-        if isinstance(campaign.get('phase'), str) and campaign['phase']:
-            return campaign['phase']
+        # A retained phase can come from a worker. Never echo its free-form diagnostics.
+        phases = ('grounding', 'model', 'checking', 'verifying', 'verify', 'input_validation', 'doctor', 'running')
+        label = campaign.get('phase')
+        if isinstance(label, str):
+            name, _, detail = label.lower().partition(' · ')
+            if name in attempts.STAGES + ('scheduler',) and (not detail or detail.replace(' ', '_') in phases):
+                return label
         campaign_id = campaign['campaign_id']
         iteration = campaign['current_iteration']
         wave = root / f'gui-wave-{campaign_id}-iter{iteration}'
@@ -966,17 +972,18 @@ class FactoryLoopAdapter:
                     statuses.append(status)
             if statuses:
                 phase = statuses[-1].get('phase')
-                return f'{stage.title()} · {phase.replace("_", " ").title()}' if isinstance(phase, str) else stage.title()
+                return f'{stage.title()} · {phase.replace("_", " ").title()}' if phase in phases else stage.title()
         return None
 
-    def _retained_campaigns(self) -> list[dict[str, Any]]:
+    def _retained_campaigns(self, exclude=()) -> list[dict[str, Any]]:
         campaigns: dict[str, dict[str, Any]] = {}
+        roots = {}
         for root in self._extra_store_roots():
             for pattern in ('.campaigns/crun-*.json', '*/.campaigns/crun-*.json'):
                 for path in root.glob(pattern):
                     if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
                         continue
-                    if not re.fullmatch(r'crun-[a-f0-9]{12}', path.stem):
+                    if path.stem in exclude or not re.fullmatch(r'crun-[a-f0-9]{12}', path.stem):
                         continue
                     campaign = _read_json_file(path)
                     if not isinstance(campaign, dict) or campaign.get('schema') != 'factory.continuous-run/1':
@@ -992,9 +999,17 @@ class FactoryLoopAdapter:
                         continue
                     active = campaign['status'] in {'running', 'stopping_after_current'}
                     phase = self._retained_campaign_phase(path.parent.parent, campaign) if active else None
-                    campaigns[path.stem] = dict(campaign, phase=phase, observed=True,
-                                                iterations=engineering_report._records(campaign.get('iterations')))
-        return sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)[:16]
+                    retained = dict(campaign, phase=phase, observed=True,
+                                    iterations=engineering_report._records(campaign.get('iterations')))
+                    campaigns[path.stem] = retained
+                    roots[path.stem] = path.parent.parent
+        # A long-running campaign can predate a full page of failed launches.
+        ordered = sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)
+        recent = ordered[:16]
+        active = next((row for row in ordered if row['status'] in {'running', 'stopping_after_current'}), None)
+        if active and active not in recent:
+            recent[-1] = active
+        return [attempts.with_history(roots[row['campaign_id']], row) for row in recent]
 
     @staticmethod
     def _result_wave_target(path: Path) -> str | None:
@@ -3309,6 +3324,8 @@ class ContinuousRunController:
         iteration_runner: Callable[[dict[str, Any], int, dict[str, Any]], dict[str, Any]] | None = None,
         wave_executor: Any = None,
     ):
+        if factory_adapter is None and wave_executor is not None:
+            factory_adapter = FactoryLoopAdapter(extra_store_dirs=[wave_executor.root])
         self._factory = factory_adapter
         self._iteration_runner = iteration_runner
         self._wave_executor = wave_executor
@@ -3318,6 +3335,28 @@ class ContinuousRunController:
         self._order: list[str] = []
         self._active_id: str | None = None
         self._threads: dict[str, threading.Thread] = {}
+        self._history: dict[str, attempts.CampaignHistory] = {}
+
+    def _save_campaign(self, campaign, *, stopping=False):
+        history = self._history.get(campaign['campaign_id'])
+        if history is None:
+            return True
+        try:
+            history.save(campaign)
+            return True
+        except (OSError, ValueError):
+            # Do not dispatch or advance if we can no longer record custody of this run.
+            failure = attempts.diagnostic('history_unavailable', 'setup')
+            if stopping:
+                # The worker still owns the current attempt. Its final save will retry the write.
+                return False
+            campaign.update(status='failed', error=failure['reason'])
+            current = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
+            if current['status'] == 'running':
+                current.update(status='failed', finished_at=time.time(), note=failure['reason'])
+                campaign['wave_attempts'][-1].update(failure, status='incomplete', terminal=False,
+                                                     finished_at=current['finished_at'])
+            return False
 
     def _default_run_iteration(self, campaign: dict[str, Any], iter_idx: int, spec: dict[str, Any]) -> dict[str, Any]:
         """Default iteration executor: dispatches via Studio intent_service when wired,
@@ -3485,6 +3524,8 @@ class ContinuousRunController:
                 except BaseException:
                     claim.__exit__(*sys.exc_info())
                     raise
+            elif command:
+                self._history[campaign_id] = attempts.CampaignHistory(self._wave_executor.root, campaign_id)
             self._campaigns[campaign_id] = campaign
             self._order.append(campaign_id)
             if len(self._order) > 16:
@@ -3492,6 +3533,7 @@ class ContinuousRunController:
                 if evict != campaign_id:
                     self._campaigns.pop(evict, None)
                     self._threads.pop(evict, None)
+                    self._history.pop(evict, None)
             self._active_id = campaign_id
             thread = threading.Thread(
                 target=self._run_claimed_campaign,
@@ -3538,10 +3580,12 @@ class ContinuousRunController:
             with self._lock:
                 campaign = self._campaigns[campaign_id]
                 now = time.time()
-                error = sanitize(str(exc))[:240] or type(exc).__name__
                 iteration = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
+                error = (attempts.record_exception(campaign, exc, now) if command
+                         else sanitize(str(exc))[:240] or type(exc).__name__)
                 iteration.update(status='failed', note=error, finished_at=now)
                 campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
+                self._save_campaign(campaign)
         finally:
             if claim is not None:
                 try:
@@ -3566,20 +3610,28 @@ class ContinuousRunController:
                     camp['status'] = 'stopped_gracefully'
                     camp['updated_at'] = time.time()
                     camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                    self._save_campaign(camp)
                     return
 
                 it = camp['iterations'][idx - 1]
+                resuming = it['status'] == 'awaiting_lifecycle'
                 parent_token = camp['initial_parent_winner'] if idx == 1 else ('latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 resolved_parent = camp['initial_parent_winner'] if idx == 1 else (latest_winner or 'latest' if camp['carry_over_best'] else camp['initial_parent_winner'])
                 it['status'] = 'running'
                 it['parent_winner'] = parent_token
                 it['resolved_parent_winner'] = resolved_parent
-                it['started_at'] = time.time()
+                now = time.time()
+                if not resuming:
+                    it['started_at'] = now
+                else:
+                    it['note'] = ''
+                    it.pop('lifecycle_blockers', None)
+                    it.pop('plan_id', None)
                 camp['current_iteration'] = idx
                 if command:
                     from .gui_wave_executor import wave_id
                     camp['wave_id'] = it['wave_id'] = wave_id(campaign_id, idx)
-                camp['updated_at'] = it['started_at']
+                camp['updated_at'] = now
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
                 spec = {
                     'iteration': idx,
@@ -3592,6 +3644,16 @@ class ContinuousRunController:
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
+                if command:
+                    if resuming:
+                        # The retained plan pins the entire request, including the original attempt ID.
+                        attempt = camp['wave_attempts'][-1]
+                        attempt['status'] = 'running'
+                    else:
+                        attempt = attempts.begin(camp, it)
+                    spec['attempt_id'] = attempt['attempt_id']
+                    if not self._save_campaign(camp):
+                        return
                 if camp.get('release_gate'):
                     spec['release_gate'] = camp['release_gate']
                     self.release_campaigns.save(camp)
@@ -3622,7 +3684,10 @@ class ContinuousRunController:
                         it = camp['iterations'][idx - 1]
                         it['status'] = 'failed'
                         it['finished_at'] = time.time()
-                        it['note'] = sanitize(str(exc))[:240]
+                        if command:
+                            it['note'] = attempts.record_exception(camp, exc, it['finished_at'])
+                        else:
+                            it['note'] = sanitize(str(exc))[:240]
                         camp['error'] = it['note']
                         if camp.get('release_gate'):
                             from .release_gate.contract import GateError
@@ -3630,6 +3695,7 @@ class ContinuousRunController:
                         camp['status'] = 'failed'
                         camp['updated_at'] = it['finished_at']
                         camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                        self._save_campaign(camp)
                 return
 
             with self._lock:
@@ -3639,15 +3705,16 @@ class ContinuousRunController:
                 it = camp['iterations'][idx - 1]
                 it['status'] = str(outcome.get('status') or 'completed')
                 if it['status'] == 'awaiting_lifecycle':
-                    it['note'] = str(outcome['note'])[:240]
+                    it['note'] = 'Waiting for an eligible release' if command else str(outcome['note'])[:240]
                     it['lifecycle_blockers'] = outcome['lifecycle_blockers']
                     it['plan_id'] = outcome['plan_id']
                     camp['status'] = 'awaiting_lifecycle'
                     camp['updated_at'] = time.time()
                     camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+                    if command:
+                        attempt.update(status='awaiting_lifecycle', stage='planner')
+                        self._save_campaign(camp)
                     return
-                it.pop('lifecycle_blockers', None)
-                it.pop('plan_id', None)
                 it['intent_id'] = outcome.get('intent_id') or it['intent_id']
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):
@@ -3658,8 +3725,11 @@ class ContinuousRunController:
                     speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
                     if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
                         camp['best_tok_s'] = speed
-                it['note'] = str(outcome.get('note') or it['note'])[:240]
+                if not command:
+                    it['note'] = str(outcome.get('note') or it['note'])[:240]
                 it['finished_at'] = time.time()
+                if command:
+                    attempt.update(status='completed', terminal=True, stage='lab', finished_at=it['finished_at'])
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
@@ -3675,15 +3745,11 @@ class ContinuousRunController:
                             rem['status'] = 'skipped'
                             rem['note'] = 'Halted cleanly via Stop After Current Run'
                     camp['status'] = 'stopped_gracefully'
+                elif idx == camp['iterations_k']:
+                    camp['status'] = ('stopped_gracefully' if camp.get('release_gate') and camp['stop_after_current']
+                                      else 'completed')
+                if not self._save_campaign(camp) or camp['status'] in {'completed', 'stopped_gracefully'}:
                     return
-
-        with self._lock:
-            camp = self._campaigns.get(campaign_id)
-            if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
-                camp['status'] = ('stopped_gracefully' if camp.get('release_gate') and camp['stop_after_current']
-                                  else 'completed')
-                camp['updated_at'] = time.time()
-                camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
     def stop_after_current(self, campaign_id: str) -> dict[str, Any]:
         with self._lock:
@@ -3697,6 +3763,8 @@ class ContinuousRunController:
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
             if camp.get('release_gate'):
                 self.release_campaigns.save(camp)
+            elif camp.get('wave_attempts'):
+                self._save_campaign(camp, stopping=True)
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
@@ -3712,14 +3780,19 @@ class ContinuousRunController:
         return json.loads(json.dumps(camp))
 
     def status(self) -> dict[str, Any]:
-        retained = self._factory._retained_campaigns() if self._factory is not None else []
         with self._lock:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
             managed_ids = set(self._campaigns)
+        if self._wave_executor is not None:
+            campaigns = [attempts.with_history(self._wave_executor.root, row, managed=True)
+                         if row.get('wave_attempts') else row for row in campaigns]
         if self.release_campaigns is not None:
-            campaigns.extend(row for row in self.release_campaigns.recent() if row['campaign_id'] not in managed_ids)
-        retained = [row for row in retained if row['campaign_id'] not in managed_ids]
+            for row in self.release_campaigns.recent():
+                if row['campaign_id'] not in managed_ids:
+                    campaigns.append(attempts.with_history(self.release_campaigns.wave_root, row))
+                    managed_ids.add(row['campaign_id'])
+        retained = self._factory._retained_campaigns(managed_ids) if self._factory is not None else []
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained
                               if row['status'] in {'running', 'stopping_after_current'}), None)

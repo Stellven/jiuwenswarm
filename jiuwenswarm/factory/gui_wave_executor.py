@@ -23,9 +23,10 @@ from xml.etree import ElementTree
 
 import yaml
 
-from . import fresh_bluezone, reviewer_preflight, tla_check
+from . import fresh_bluezone, gui_wave_attempts as attempts, reviewer_preflight, tla_check
 from . import lab_quality
 from .contract import atomic_json
+from .gui_wave_archives import stage_evidence
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
 
@@ -234,8 +235,13 @@ class WaveExecutor:
             fresh = fresh_bluezone.MODE in spec
             outcome = directory / ('worker-result.json' if fresh else 'wave-result.json')
             parent = self._parent(campaign, spec)
-            packet = dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent)
+            identity = dict(wave_id=wave, campaign_id=campaign['campaign_id'], iteration=iteration)
+            if 'attempt_id' in spec:
+                identity['attempt_id'] = spec['attempt_id']
+            packet = dict(spec, **identity, parent=parent)
             if directory.exists():
+                if any(path.is_symlink() for path in (directory, request, outcome)):
+                    raise ValueError('Parked wave files must belong to this wave')
                 previous = read_object(outcome)
                 if (previous.get('status') != 'awaiting_lifecycle' or previous.get('wave_id') != wave
                         or read_object(request) != packet):
@@ -243,7 +249,11 @@ class WaveExecutor:
             else:
                 directory.mkdir(mode=0o700)
                 write_json(request, packet)
-            stack.enter_context(self._publish_fresh_result(directory, fresh))
+            # A separate reader can observe this attempt without taking the lab's dispatch lock.
+            owner = stack.enter_context(request.open('rb'))
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            original = owner.read()
+            stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
             if fresh_bluezone.MODE not in spec:
                 env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
@@ -251,13 +261,13 @@ class WaveExecutor:
             env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
             env.pop('COCKPIT_RELEASE_TOKEN', None)
             release = spec.get('release_gate')
-            launch = {}
+            # A worker in its own session may outlive Cockpit. Keep both the lab and
+            # the specific attempt leased until the last owner exits.
+            launch = {'pass_fds': (lock.fileno(), owner.fileno())}
             if release:
                 from .release_gate.deployment import ROOT
                 env['PYTHONPATH'] = str(ROOT)
-                launch = {'cwd': ROOT, 'pass_fds': (lock.fileno(),)}
-            elif fresh_bluezone.MODE in spec:
-                launch = {'pass_fds': (lock.fileno(),)}
+                launch['cwd'] = ROOT
             env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
             env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
@@ -270,12 +280,13 @@ class WaveExecutor:
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **launch,
                     )
                     self._process = child
+                timed_out = False
                 try:
                     code = child.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     self._terminate(child)
-                    child.wait()
-                    raise RuntimeError(f'Wave exceeded its {timeout}-second execution budget') from None
+                    code = child.wait()
                 finally:
                     self._terminate(child)
                     with self._process_lock:
@@ -285,18 +296,30 @@ class WaveExecutor:
                     (directory / 'worker.log').write_text(
                         sanitize(log.read().decode(errors='replace')), encoding='utf-8',
                     )
-            if fresh and any(path.is_symlink() for path in (outcome, directory / 'wave-handoff.json',
-                                                           directory / f'{wave}-leaderboard.json')):
-                raise ValueError('Fresh Bluezone result files must belong to this wave')
+            if (request.is_symlink() or not os.path.samestat(os.fstat(owner.fileno()), request.stat())
+                    or request.read_bytes() != original):
+                raise attempts.WaveAttemptError(attempts.diagnostic('superseded', 'worker'), 'superseded')
+            if any(path.is_symlink() for path in (outcome, directory / 'wave-handoff.json',
+                                                  directory / f'{wave}-leaderboard.json')):
+                raise attempts.WaveAttemptError(attempts.diagnostic('invalid_result', 'worker'), 'incomplete')
             result = read_object(outcome) if outcome.is_file() else {}
-            if code or result.get('error'):
+            # Legacy custom workers may omit scope in a newly created exclusive directory.
+            if any(key in result and (type(result[key]) is not type(value) or result[key] != value)
+                   for key, value in identity.items()):
+                raise attempts.WaveAttemptError(attempts.diagnostic('invalid_result', 'worker'), 'incomplete')
+            if timed_out and result.get('status') != 'failed':
+                stage = stage_evidence(directory)['stage']
+                raise attempts.WaveAttemptError(attempts.diagnostic('worker_timeout', stage), 'abandoned')
+            if code or not result or result.get('status') == 'failed' or result.get('error'):
+                failure = attempts.worker_failure(result, directory, code)
                 if release and result.get('release_error'):
                     from .release_gate.contract import GateError
-                    raise GateError('failed', result['release_error'])
-                raise RuntimeError(result.get('error') or f'Wave worker exited {code}; see worker.log')
+                    raise GateError('failed', result['release_error']) from failure
+                raise failure
             if result.get('wave_id') == wave and result.get('status') == 'awaiting_lifecycle':
                 return result
-            if result.get('wave_id') != wave or result.get('status') != 'completed':
+            if (result.get('wave_id') != wave or result.get('status') != 'completed'
+                    or result.get('terminal', True) is not True):
                 raise ValueError('Wave worker did not return matching completion evidence')
             handoff = read_object(directory / 'wave-handoff.json')
             board = read_object(directory / f'{wave}-leaderboard.json')
@@ -336,16 +359,20 @@ class WaveExecutor:
 
     @staticmethod
     @contextmanager
-    def _publish_fresh_result(directory, fresh):
+    def _publish_fresh_result(directory, fresh, identity):
         try:
             yield
         except Exception as exc:
             if fresh:
                 from .fresh_bluezone_evidence import recover_custody
 
-                write_json(directory / 'wave-result.json',
-                           {'status': 'failed', 'wave_id': directory.name, 'error': sanitize(str(exc))[:600]})
-                recover_custody(directory)
+                details = attempts.exception_details(exc)
+                if details['status'] != 'superseded':
+                    # Keep the Fresh Bluezone failure contract. Only a worker verdict proves a terminal attempt.
+                    result = dict(identity, **details)
+                    result.update(status='failed', error=result.pop('reason'))
+                    write_json(directory / 'wave-result.json', result)
+                    recover_custody(directory)
             raise
 
     def _parent(self, campaign, spec):
@@ -928,7 +955,7 @@ def scheduler_failure(batch_id, outcome):
     return sanitize(f'Scheduler did not settle {batch_id}: {detail}')[:600]
 
 
-async def execute_wave(spec, directory):
+async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
     from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
@@ -993,7 +1020,9 @@ async def execute_wave(spec, directory):
         if not isinstance(profile, dict):
             raise ValueError('Bluezone CUDA profile must be a JSON object')
         timings(profile)
+        on_stage('source')
         revision = _source_revision(spec, directory)
+        on_stage('setup')
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
     managed = not (release or measured)
@@ -1156,6 +1185,7 @@ async def execute_wave(spec, directory):
                 batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
                 write_json(batch_path, batch)
             if retained is None:
+                on_stage('intent', intent_id)
                 grounding = {
                     'schema': 'intent.task-input/1',
                     'task_id': batch_id,
@@ -1189,6 +1219,7 @@ async def execute_wave(spec, directory):
                 raise ValueError('Compiled intent changed the pinned source revision')
             if requirements.target_info(contract)['profile'] != BLUEZONE:
                 raise ValueError('Compiled intent resolved to a different target')
+            on_stage('planner', plan_dir.name)
             batch['plan_id'] = plan_dir.name
             if measured:
                 batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
@@ -1275,6 +1306,7 @@ async def execute_wave(spec, directory):
             intent_id, delivery_count = batch['intent_id'], batch['requested_size']
             batch_id = batch['batch_id']
 
+        on_stage('factory')
         home = campaign_home if managed else directory / f'factory-{batch_index}'
         admission = {}
         if managed:
@@ -1396,6 +1428,7 @@ async def execute_wave(spec, directory):
     if len(deliveries) > count:
         raise ValueError('Scheduler exceeded the requested wave delivery budget')
 
+    on_stage('lab')
     cuda = inputs['cuda']
     contenders = []
     failures = []
@@ -1574,15 +1607,33 @@ def main():
     from .release_gate.contract import GateError
 
     request, output = map(Path, sys.argv[1:])
+    stage = 'setup'
+    identity = {}
+
+    def on_stage(name, run_id=None):
+        nonlocal stage
+        stage = name
+        if 'attempt_id' in identity:
+            # A later batch can be planning while earlier Factory directories still exist.
+            write_json(output.parent / 'wave-stage.json', dict(identity, stage=stage, run_id=run_id))
+
     try:
-        result = asyncio.run(execute_wave(read_object(request), output.parent))
+        spec = read_object(request)
+        identity = {key: spec[key] for key in ('wave_id', 'campaign_id', 'iteration', 'attempt_id') if key in spec}
+        result = asyncio.run(execute_wave(spec, output.parent, on_stage=on_stage))
     except GateError as exc:
-        write_json(output, {'status': 'failed', 'release_error': exc.reason})
+        write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
-        write_json(output, {'status': 'failed', 'error': sanitize(str(exc))[:600]})
+        failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
+        if stage in ('planner', 'intent') and stage == failure['stage']:
+            evidence = stage_evidence(output.parent)
+            if evidence.get('stage') == stage and 'stage_status' in evidence:
+                failure.update(evidence)
+        failure['error'] = failure.pop('reason')
+        write_json(output, dict(identity, status='failed', finished_at=time.time(), **failure))
         return 1
-    write_json(output, result)
+    write_json(output, dict(result, **identity))
     return 0
 
 
