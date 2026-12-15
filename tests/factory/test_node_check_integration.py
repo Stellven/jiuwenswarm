@@ -13,11 +13,15 @@ from test_cc_node_v2 import capsule, check, run_node
 from test_node_check import git
 
 
-def isolated_node(store, document, original):
+def isolated_node(store, document, original, *, contract_inputs=(), finalize=False):
     """Use the shipped CC policies and node criteria with a CPU fixture supplying the predecessor inputs."""
     node = copy.deepcopy(original)
     for key in ('stage', 'predecessors', 'inputs', 'slots', 'bounds'):
         node.pop(key, None)
+    if contract_inputs:
+        node['inputs'] = list(contract_inputs)
+    if finalize:
+        node['stage'] = 'preliminary'
     node['hands_to'] = 'deliver'
     delivery = dict(node_id='deliver', kind='deliver', objective='Send evidence to the lab', hands_to='lab_manager',
                     outputs=[dict(name='request', kind='lab_request')], predecessors=[node['node_id']],
@@ -31,6 +35,13 @@ def isolated_node(store, document, original):
                                   constraints={'local_commits':True}))
     taskgraph.seed_plan(store, task)
     store.advance_decision('task', 0, {'hypothesis':'check candidate'})
+    if finalize:
+        from jiuwenswarm.factory import scheduler
+        from jiuwenswarm.factory.node_finalize import draft_final
+        proposed = draft_final(node)
+        proposed['outputs'][0].setdefault('criteria', []).append('Cite the authenticated source receipts.')
+        result = scheduler.finalize(store, 'task', node['node_id'], proposed, 'Bind the source checker')
+        assert result['admitted'], result
     return node_check.NodeChecks(store, reviewer=RoleReviewer())
 
 

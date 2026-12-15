@@ -1334,11 +1334,30 @@ ROLE_SCHEMAS = {
                           likely_cause={'type': 'string', 'enum': ['work', 'cc', 'contract', 'input', 'environment']}))))
 }
 
-# The Source Workbench uses the registered checker reply with an additional receipt field.
+SOURCE_FACTS = [
+    dict(kind={'const': 'checkout'}, root=NONEMPTY, head=NONEMPTY, tree=NONEMPTY),
+    dict(kind={'const': 'local_commit'}, commit=NONEMPTY, parent=NONEMPTY, tree=NONEMPTY,
+         paths={'type': 'array', 'items': NONEMPTY}),
+    dict(kind={'const': 'patch'}, output=NONEMPTY, head=NONEMPTY, sha256=NONEMPTY),
+    dict(kind={'const': 'artifact'}, sha256=NONEMPTY),
+]
+SOURCE_FILE = dict(kind={'const': 'file'}, path=NONEMPTY, sha256=NONEMPTY)
+SOURCE_FACTS.extend([
+    SOURCE_FILE,
+    dict(SOURCE_FILE, before_sha256={'type': ['string', 'null']}),
+    dict(SOURCE_FILE, offset={'type': 'integer'}, end_offset={'type': 'integer'}),
+    dict(SOURCE_FILE, excerpt=_object_schema(dict(line={'type': 'integer'}, text={'type': 'string'}))),
+    dict(SOURCE_FILE, span=_object_schema(dict(start={'type': 'integer'}, end={'type': 'integer'}, sha256=NONEMPTY))),
+])
+SOURCE_RULE = _object_schema(dict(rule={'enum': list(source_check_evidence.RULE_DIGESTS)}, status=STATUS,
+    evidence=NONEMPTY, citations={'type': 'array', 'items': NONEMPTY, 'uniqueItems': True}))
+SOURCE_RULE['properties']['judgment'] = _object_schema(dict(
+    scope={'type': 'object', 'additionalProperties': {'enum': ['source_identity', 'verified_change',
+                                                               'local_commit', 'read_only']}},
+    facts={'type': 'object', 'additionalProperties': {'oneOf': [_object_schema(fact) for fact in SOURCE_FACTS]}}))
 SOURCE_CHECKER_SCHEMA = _object_schema({
     **ROLE_SCHEMAS['checker']['properties'],
-    'rules': _rows(dict(rule=NONEMPTY, status=STATUS, evidence=NONEMPTY,
-                        citations={'type': 'array', 'items': NONEMPTY, 'uniqueItems': True}), minimum=1),
+    'rules': {'type': 'array', 'items': SOURCE_RULE, 'minItems': 1},
 })
 
 
@@ -1407,9 +1426,14 @@ def _role_prompt(role, packet):
                         'Account for each incident and decide whether it bears on the submitted candidate. '
                         'A historical error may have been resolved by later verified evidence. '
                         'For a pass, judge every numbered rule in the sealed Rules section exactly once. '
-                        'Use the number alone as the rule ID and explain when a conditional check is out of scope. '
-                        'Cite exact IDs from required_citations in each passing rule’s citations array. '
-                        'A pass must cite every required receipt across the rule judgments. '
+                        'Use the number alone as the rule ID. For each passing rule, use rule_evidence to identify '
+                        'its assigned citations and the scope for each output. In judgment, give those scopes and '
+                        'a fact keyed by each citation, using the exact inline checkout, commit, patch, artifact '
+                        'or file identity. For files include the preimage for mutations, the lowest numbered '
+                        'verified excerpt when supplied, the verified byte span with lowest start and then end '
+                        'when supplied, or the page offsets when supplied. '
+                        'Explain the finding for each rule in evidence. A read_only scope judges a submission '
+                        'without a proposed change; earlier changes in the trace can still inform source identity. '
                         'For a failing or inconclusive rule, use an empty array if no receipt applies.')
     if role == 'checker' and packet.get('lab_delivery') == 'custody':
         instruction += (' Use output_scope to judge the admitted criteria and tool stages. For a source diff '
@@ -1444,10 +1468,13 @@ def _checked_role_reply(raw, role, packet):
             if isinstance(issue, dict):
                 issue.setdefault('output', None)
     schema = _review_schema(role, packet)
-    if schema is SOURCE_CHECKER_SCHEMA and isinstance(reply, dict):
-        for row in reply.get('rules', []) if isinstance(reply.get('rules'), list) else ():
-            if isinstance(row, dict):
-                row.setdefault('citations', [])
+    if schema is SOURCE_CHECKER_SCHEMA and isinstance(reply, dict) and isinstance(reply.get('rules'), list):
+        names = [row.get('rule') for row in reply['rules'] if isinstance(row, dict)]
+        if (len(names) != len(source_check_evidence.RULE_DIGESTS) or
+                any(not isinstance(name, str) for name in names) or
+                set(names) != source_check_evidence.RULE_DIGESTS.keys()):
+            raise source_check_evidence.ReviewerContractError('source_rule_coverage',
+                'The reviewer must judge every numbered rule in the sealed Source Workbench kit exactly once.')
     try:
         jsonschema.validate(reply, schema)
     except jsonschema.ValidationError as exc:
@@ -1475,18 +1502,7 @@ def _checked_role_reply(raw, role, packet):
     if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
         return reply, None
     if schema is SOURCE_CHECKER_SCHEMA:
-        rule_text = packet['materials'][packet['rules']]['text']
-        rules_section = rule_text.partition('**Rules:**')[2].split('\n**', 1)[0]
-        rule_ids = re.findall(r'^\d+(?=\.\s)', rules_section, re.MULTILINE)
-        if not rule_ids or len(rule_ids) != len(rows) or set(names) != set(rule_ids):
-            raise source_check_evidence.CoverageError('source_rule_coverage',
-                'A passing review must judge every numbered rule in the sealed Source Workbench kit exactly once.')
-        required = {ref for refs in packet['traces']['required_citations'].values() for ref in refs}
-        cited = {ref for row in rows for ref in row['citations']}
-        if not required or any(not row['citations'] for row in rows) or cited != required:
-            raise source_check_evidence.CoverageError('source_verdict_unbound',
-                'The reviewer must cite the authenticated inline receipts for every submitted source claim. '
-                'Request a review that cites the receipt IDs in the source audit.')
+        source_check_evidence.check_pass_rules(rows, packet)
     return reply, True
 
 
@@ -1494,10 +1510,10 @@ def _role_decision(reviewer, role, packet, workspace):
     prompt = _role_prompt(role, packet)
     session_id = packet.get('session_id') or uuid.uuid4().hex
     correction = ''
-    inconclusive = False
+    source_review = _review_schema(role, packet) is SOURCE_CHECKER_SCHEMA
     for attempt in range(2):
         request = correction + prompt
-        if _review_schema(role, packet) is SOURCE_CHECKER_SCHEMA and len(request.encode()) > source_check_evidence.MAX_PROMPT_BYTES:
+        if source_review and len(request.encode()) > source_check_evidence.MAX_PROMPT_BYTES:
             raise source_check_evidence.CoverageError('source_prompt_budget',
                 'Complete Source Workbench review exceeds the prompt budget. Narrow the submitted source scope.')
         if len(request.encode()) > MAX_REVIEW_BYTES:
@@ -1511,9 +1527,12 @@ def _role_decision(reviewer, role, packet, workspace):
                 raw = reviewer(request, role=role, workspace=work)
         try:
             reply, passed = _checked_role_reply(raw, role, packet)
-        except source_check_evidence.CoverageError:
+        except source_check_evidence.ReviewerContractError:
             raise
         except ValueError as exc:
+            if source_review:
+                raise source_check_evidence.ReviewerContractError('source_reviewer_schema',
+                    'The Source Workbench reviewer returned a reply outside its verdict schema.') from None
             if attempt:
                 raise ExecutionError(f'{role} returned an invalid verdict after correction: {exc}') from None
             correction = f'Correct the format of your previous reply. {exc}. Judge the same evidence below.\n'
@@ -1567,7 +1586,8 @@ def _decision_state(host, task_id, node):
     if node['state'] != 'done':
         for label, row in list(results.items()):
             if (label == f'cc:{source_check_evidence.CC}' and row['passed'] and
-                    row.get('source_evidence_policy') != source_check_evidence.POLICY):
+                    (row.get('source_evidence_policy') != source_check_evidence.POLICY or
+                     row.get('source_evidence_stamp') != _source_evidence_stamp(host, task_id, node, context))):
                 del results[label]
                 continue
             if any(_subject(host, task_id, item['kind'], item['inputs'])[0] != row['candidates'][name]
@@ -1936,6 +1956,23 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
         step_history.append(check)
     return dict(node_id=node_id, since=since, step_claims=claims, step_history=step_history, turns=sorted(turns), events=events,
                 calls=calls, tool_results=tool_results, jobs=jobs)
+
+def _review_since(host, task_id, node, context):
+    start = (host._get('observations', task_id, context['record_id'])['created']
+             if 'record_id' in context else host._get('tasks', task_id, task_id)['created'])
+    if node.get('checks_after'):
+        start = max(start, host._get('observations', task_id, node['checks_after'])['created'])
+    return start
+
+
+def _source_evidence_stamp(host, task_id, node, context):
+    try:
+        traces = _attempt_traces(host, task_id, node, _review_since(host, task_id, node, context), {},
+                                 cc_id=source_check_evidence.CC, source_audit=True)
+        return _sha(traces)
+    except (KeyError, OSError, TypeError, ValueError):
+        return None  # Packet preparation reports the unreadable trace.
+
 
 def _exec_checker(argv):
     """Apply irreversible filesystem and network restrictions in the command's child process."""
@@ -2340,12 +2377,14 @@ class NodeChecks:
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
         if selector == f'cc:{source_check_evidence.CC}':
             req['source_evidence_policy'] = source_check_evidence.POLICY
-        req['key'] = _sha(req)
         # Serialize reservation and result lookup for this node, including concurrent retries.
         import fcntl
         self._root().mkdir(parents=True, exist_ok=True)
         with (self._root() / (_sha([task_id, node_id]) + '.lock')).open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if selector == f'cc:{source_check_evidence.CC}':
+                req['source_evidence_stamp'] = _source_evidence_stamp(self.store, task_id, node, context)
+            req['key'] = _sha(req)
             last = requests_for(self.store, task_id, node, selector)
             if last and last[-1]['generation'] == req['generation']:
                 current, _ = decisive(self.store, task_id, node, selector)
@@ -2355,7 +2394,8 @@ class NodeChecks:
                 if current is None and not stale and (selector == 'node' or last[-1]['key'] == req['key']):
                     raise CheckError(f'{selector}: request {last[-1]["seq"]} is already in progress')
                 if current and current['key'] == req['key'] and (
-                        current['outcome'] != 'error' or current.get('evidence_diagnostic')):
+                        current['outcome'] != 'error' or current.get('evidence_diagnostic') or
+                        current.get('reviewer_diagnostic')):
                     active_parts, active_verdict, _ = _decision_state(self.store, task_id, node)
                     active = active_verdict if selector == 'node' else active_parts.get(parts[selector]['cc'])
                     if active and active['obs_id'] == current['obs_id'] and not any(
@@ -2568,6 +2608,8 @@ class NodeChecks:
                         values.update(outcome='fail', reason=f'{role} had incomplete artifact coverage')
                     elif inconclusive and values.get('reason') is None:
                         values.update(outcome='error', error_kind='missing_input', reason=inconclusive + detail)
+                        if source_review:
+                            values['reviewer_diagnostic'] = 'source_reviewer_inconclusive'
                     elif not passed and values.get('reason') is None:
                         values.update(outcome='fail', reason=f'{role} failed' + detail)
                     elif passed and values.get('reason') is None:
@@ -2575,11 +2617,19 @@ class NodeChecks:
                         if source_review:
                             values['source_evidence_policy'] = source_check_evidence.POLICY
             require_binding_current(self.store, task_id, node_id, binding)
+            if source_review and req.get('source_evidence_stamp') != _source_evidence_stamp(
+                    self.store, task_id, node, context):
+                raise SupersededDecision('Source evidence changed during review; submit a new check.')
             for name, item in req['subjects'].items():
                 if _subject(self.store, task_id, item['kind'], item['inputs'])[0] != req['candidates'][name]:
                     raise SupersededDecision(f'{name}: candidate changed during review')
         except SupersededDecision as exc:
             values.update(passed=False, outcome='superseded', reason=str(exc))
+        except source_check_evidence.ReviewerContractError as exc:
+            values.update(passed=False, outcome='error', error_kind='stable_defect',
+                          reviewer_diagnostic=exc.code, reason=str(exc))
+            values['findings'].append(dict(severity='blocker', what=str(exc),
+                                           evidence=values['source_checker_audit']['artifact_id']))
         except source_check_evidence.CoverageError as exc:
             values.update(passed=False, outcome='error', error_kind='missing_input',
                           evidence_diagnostic=exc.code, reason=str(exc))
@@ -2591,6 +2641,8 @@ class NodeChecks:
             if source_review and invoked_reviewer:
                 detail = ('Source Workbench reviewer transport failed' if error_kind == 'transient_transport'
                           else 'Source Workbench reviewer did not return a usable decision')
+                if error_kind == 'stable_defect':
+                    values['reviewer_diagnostic'] = 'source_reviewer_failed'
             else:
                 detail = f'{type(exc).__name__}: {exc}'
             values.update(passed=False, outcome='error', error_kind=error_kind, reason=detail, agent_reply=None)
@@ -2680,6 +2732,9 @@ class NodeChecks:
         if any('artifact_id' in record and 'content' not in record for record in records):
             raise policy.CoverageError('source_artifact_unavailable',
                 'A cited artifact cannot be supplied inline to the Source Workbench reviewer')
+        if not policy.sealed_rules(packet['materials'][packet['rules']]['text']):
+            raise policy.CoverageError('source_rules_unsupported',
+                'The sealed Source Workbench rules do not have a matching host judgment schema.')
         return dict(packet, traces=compact)
 
     def _checker_packet(self, task, node, context, binding, req, values, subjects, workspace):
@@ -2779,7 +2834,7 @@ class NodeChecks:
                     'A cited artifact failed its inline size, integrity or format check. Resubmit valid task evidence.') from exc
             raise
         try:
-            traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
+            traces = _attempt_traces(self.store, task['task_id'], node, _review_since(self.store, task['task_id'], node, context),
                                      {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()),
                                      source_audit=source_audit)
         except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -2787,6 +2842,8 @@ class NodeChecks:
                 raise source_check_evidence.CoverageError('source_trace_unavailable',
                     'The host could not decode the scoped Source Workbench trace. Resubmit the affected source evidence.') from exc
             raise
+        if source_audit and req.get('source_evidence_stamp') != _sha(traces):
+            raise SupersededDecision('Source evidence changed before review; submit a new check.')
         kit_files = workspace / 'checker'
         kit_files.mkdir()
         for path in kit['materials'].values():
@@ -2861,11 +2918,16 @@ class NodeChecks:
             ])
             for out in context['check']['outputs'] if out['name'] in outputs
         }
-        return dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
+        packet = dict(role='checker', cc=cc_id, reviewing_release=pin, step_claim=req['step_claim'], rules=kit['rules'],
                     capabilities=kit['capabilities'], materials=content,
                     output_scope=output_scope, lab_delivery=(task.get('constraints') or {}).get('lab_delivery'),
                     tool_rows=values['tool_rows'], outputs=outputs, artifact_sources=artifact_sources,
                     traces=traces)
+        if source_audit and any(item['source'] == 'contract:cuda-op-profile' for item in binding['inputs'].values()):
+            from .contract import load_for_task
+            declared = load_for_task(task, task['contract_id'])['inputs']['cuda-op-profile']
+            packet['locked_source_profile'] = dict(id='cuda-op-profile', **_trace_fields(declared, ('sha256', 'size')))
+        return packet
 
     def _measurement(self, task_id, result):
         row = self.store._get('observations', task_id, result['obs_id'])
@@ -2905,14 +2967,6 @@ class NodeChecks:
                         linked[aid] = self._review_artifact(task_id, _trace_fields(
                             artifact, ('artifact_id', 'sha256', 'size', 'media_type', 'producer_attempt')))
         return linked
-
-    def _review_since(self, task, node, context):
-        task_id = task['task_id']
-        start = (self.store._get('observations', task_id, context['record_id'])['created']
-                 if 'record_id' in context else self.store._get('tasks', task_id, task_id)['created'])
-        if node.get('checks_after'):
-            start = max(start, self.store._get('observations', task_id, node['checks_after'])['created'])
-        return start
 
     def _node_review_signoff(self, part):
         from .redact import sanitize
@@ -3015,7 +3069,7 @@ class NodeChecks:
             values.update(outcome='fail', reason=problems[0])
             return None
         final = context['final']
-        traces = _attempt_traces(self.store, task['task_id'], node, self._review_since(task, node, context),
+        traces = _attempt_traces(self.store, task['task_id'], node, _review_since(self.store, task['task_id'], node, context),
                                  {cc: c['step_claim'] for cc, c in signed.items()})
         return dict(role='node_verifier', objective=task['objective'],
                     contract={k: final[k] for k in ('node_id', 'objective', 'briefing', 'inputs', 'outputs', 'requirement_ids',
@@ -4268,7 +4322,7 @@ def _actor_result(row):
     """Share decisions and repair findings without disclosing checker rules or private packets."""
     keys = ('node_id', 'output', 'obs_id', 'state', 'outcome', 'passed', 'reason', 'cc', 'release',
             'request_seq', 'generation', 'findings', 'issues', 'cached', 'build_evidence_artifacts',
-            'evidence_diagnostic', 'error_kind')
+            'evidence_diagnostic', 'reviewer_diagnostic', 'error_kind')
     return {key: row[key] for key in keys if key in row}
 
 

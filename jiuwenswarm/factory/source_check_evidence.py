@@ -2,21 +2,36 @@
 from collections import defaultdict
 import hashlib
 import json
+import math
 import re
 import sqlite3
 
 CC = 'factory.source_workbench'
 FORMAT = 'factory.source-check-evidence/1'
-POLICY = 3
+POLICY = 4
 MAX_TRACE_BYTES = 64 * 1024
 MAX_PROMPT_BYTES = 192 * 1024
 READS = {'read', 'inspect'}
 CHANGES = {'write', 'edit', 'localcommit', 'apply_input'}
 SOURCE_TOOLS = READS | CHANGES | {'find'}
+# Hashes of the numbered rule bodies in the sealed Source Workbench CHECKER.md.
+# A semantic revision needs its own evidence policy.
+RULE_DIGESTS = {
+    '1': '885ef304d17db5b5ff88856b3fb0f761551bc469cfb1915a4f13e578b106c762',
+    '2': '774708793a66b2636b8f945bd3fe8663251d4205354f533c08414f9c4962a54d',
+}
 
 
 class CoverageError(ValueError):
     """The checker cannot assess the candidate with complete inline evidence."""
+
+    def __init__(self, code, detail):
+        self.code = code
+        super().__init__(detail)
+
+
+class ReviewerContractError(ValueError):
+    """A deterministic defect in the source reviewer's reply."""
 
     def __init__(self, code, detail):
         self.code = code
@@ -83,6 +98,8 @@ def _ranges(row):
 def _claims(packet):
     """Only structured claims in submitted records can require positive receipt coverage."""
     claims, problems = [], defaultdict(list)
+    locked = packet.get('locked_source_profile')
+    recorded = False
     for name, subject in packet['outputs'].items():
         def file(item):
             path = item.get('path')
@@ -121,6 +138,30 @@ def _claims(packet):
                     records.append(json.loads(artifact['content']))
                 except ValueError:
                     pass
+        if locked:
+            artifacts = packet['artifact_sources'] | {row['artifact_id']: row for row in records if 'artifact_id' in row}
+            for record in records:
+                value = record.get('values', {})
+                if not (record.get('kind') == 'operator_input' and record.get('host_run') and isinstance(value, dict)
+                        and value.get('key') == locked['id'] and _sha(locked.get('sha256'))
+                        and value.get('sha256') == locked['sha256'] and value.get('bytes') == locked.get('size')):
+                    continue
+                aid = value.get('artifact_id')
+                artifact = artifacts.get(aid, {})
+                content = artifact.get('content')
+                if (aid not in record.get('source_artifacts', []) or not isinstance(content, str)
+                        or hashlib.sha256(content.encode('utf-8')).hexdigest() != locked['sha256']
+                        or artifact.get('size') != locked['size']):
+                    continue
+                # Retained adoptions that record an original Intent-read receipt must
+                # still carry that receipt alongside the exact document.
+                if read := value.get('intent_read_artifact_id'):
+                    if (read not in record['source_artifacts'] or
+                            artifacts.get(read, {}).get('sha256') != value.get('intent_read_sha256')
+                            or 'content' not in artifacts.get(read, {})):
+                        continue
+                claims.append(dict(output=name, artifact=aid))
+                recorded = True
         for row in _objects(records):
             if isinstance(root := row.get('checkout') or row.get('root'), str):
                 head, tree = row.get('head') or row.get('commit'), row.get('tree')
@@ -128,6 +169,9 @@ def _claims(packet):
                     identity = {k: v for k, v in dict(root=root, head=head, tree=tree).items() if v is not None}
                     # A scoped inspection can itself attest the submitted checkout identity.
                     claims.append(dict(output=name, checkout=identity))
+            if (all(isinstance(row.get(key), str) for key in ('commit', 'parent', 'tree'))
+                    and isinstance(row.get('paths'), list)):
+                claims.append(dict(output=name, commit=_fields(row, 'commit', 'tree', 'parent', 'paths')))
             if 'path' in row and ('sha256' in row or 'complete_file_sha256' in row) and (
                     _refs(row) or 'next_offset' in row):
                 file(row)
@@ -150,6 +194,10 @@ def _claims(packet):
                 else:
                     problems[name].append(f'Submit the exact frozen {frozen.get("name", "input")} artifact '
                                           f'with SHA256 {digest} in this task.')
+    if locked and not recorded:
+        for name in packet['outputs']:
+            problems[name].append(f'Submit the host-recorded {locked["id"]} and exact artifact '
+                                  f'for the active contract SHA256 {locked.get("sha256")}.')
     return claims, problems
 
 
@@ -172,9 +220,9 @@ def _read_lines(pages, file):
         if prefix[offset:offset + shared] != data[:shared]:
             return {}
         prefix.extend(data[shared:])
-    if len(prefix) == file['bytes'] and hashlib.sha256(prefix).hexdigest() != file['sha256']:
-        return {}
     complete = len(prefix) == file['bytes']
+    if complete and hashlib.sha256(prefix).hexdigest() != file['sha256']:
+        return {}
     try:
         text = prefix.decode('utf-8')
     except UnicodeDecodeError:
@@ -191,24 +239,40 @@ def _read_lines(pages, file):
     return rows
 
 
-def _coverage(receipt, raw, numbered, unit, start, end):
+def _page_bytes(receipt, text):
+    if not isinstance(text, str):
+        return None
+    page, file = receipt['page'], receipt['file']
+    data = text.encode('utf-8')
+    if len(data) != page['end_offset'] - page['offset']:
+        return None
+    if page['offset'] == 0 and len(data) == file['bytes']:
+        return data if hashlib.sha256(data).hexdigest() == file['sha256'] else None
+    # Legacy reads replace invalid or partial UTF-8. Only use such a page
+    # when the complete digest can establish a lossless round trip.
+    return data if '\ufffd' not in text else None
+
+
+def _coverage(receipt, numbered, raw_pages, unit, start, end):
     if receipt['capability'] == 'find' and unit == 'lines':
-        lines = _covered_lines(receipt['evidence'])
+        # Old literal lookups omitted the clipping flag. Compare their displayed
+        # text to the exact archived bytes as well as respecting any flag.
+        lines = {n: text for n, text in _covered_lines(receipt['evidence']).items()
+                 if n in numbered and text == numbered[n][2]}
     elif receipt['capability'] == 'read':
         page = receipt['page']
         if unit == 'bytes':
-            return page['offset'] <= start <= end <= page['end_offset']
-        if page['offset']:
-            if end > len(numbered) or numbered[start][0] < page['offset'] or numbered[end][1] > page['end_offset']:
+            data = raw_pages.get(receipt['call'])
+            offset = page['offset']
+            if data is None or not offset <= start <= end <= page['end_offset']:
                 return False
-            lines = {n: numbered[n][2] for n in range(start, end + 1)}
-        elif isinstance(raw, str):
-            rows = raw.splitlines()
-            if page['next_offset'] is not None and rows and not raw.endswith(('\n', '\r')):
-                rows.pop()
-            lines = dict(enumerate(rows, 1))
-        else:
+            receipt.setdefault('verified_bytes', {})[f'{start}:{end}'] = hashlib.sha256(
+                data[start - offset:end - offset]).hexdigest()
+            return True
+        if end not in numbered or start not in numbered or numbered[start][0] < page['offset'] or (
+                numbered[end][1] > page['end_offset']):
             return False
+        lines = {n: numbered[n][2] for n in range(start, end + 1)}
     else:
         return False
     # Check length before iterating over an actor-provided range.
@@ -224,6 +288,8 @@ def _describe(claim):
         return f'checkout {claim["checkout"]["root"]}'
     if 'artifact' in claim:
         return f'artifact {claim["artifact"]}'
+    if 'commit' in claim:
+        return f'local commit {claim["commit"]["commit"]}'
     extent = ', '.join(f'{unit} {start}–{end}' for unit, start, end in claim['ranges'])
     return ' '.join(filter(None, (claim['file']['path'], extent)))
 
@@ -248,7 +314,12 @@ def _source_receipt(native, receipt, pin):
     inputs, capability = receipt['inputs'], receipt['capability']
     if native.get('capability') and _cap(native) not in (capability, 'apply_input'):
         raise ValueError('the recorded capability differs from the receipt')
+    started, finished = receipt['started'], receipt['finished']
+    if (not all(type(t) in (float, int) and math.isfinite(t) for t in (started, finished))
+            or started > finished):
+        raise ValueError('invalid archived call interval')
     out = dict(call=receipt['call_id'], capability=capability, release=receipt['release'],
+               started=started, finished=finished,
                release_matches_review=receipt['release'] == pin,
                **_fields(receipt, 'request_sha256', 'receipt_sha256'))
     if capability == 'inspect':
@@ -274,7 +345,11 @@ def _source_receipt(native, receipt, pin):
         if capability == 'read':
             offset = inputs.get('offset', 0)
             end = result['next_offset'] if result['next_offset'] is not None else result['bytes']
-            out['page'] = dict(offset=offset, limit=inputs.get('limit', 65536),
+            limit = inputs.get('limit', 65536)
+            if (type(offset) is not int or type(limit) is not int or offset < 0 or limit < 1 or
+                    type(end) is not int or end != min(offset + limit, result['bytes'])):
+                raise ValueError('invalid archived byte extent')
+            out['page'] = dict(offset=offset, limit=limit,
                                next_offset=result['next_offset'], end_offset=end)
     return out
 
@@ -343,14 +418,13 @@ def project(packet, traces, archived_call):
     citations = {ref for claim in claims for ref in claim.get('refs', ()) if isinstance(ref, str)}
     alias_to_native = {alias: native for native, ids in aliases.items() for alias in ids}
     selected = {alias_to_native.get(ref, ref) for ref in citations}
-    authenticated, raw_reads, inspections, latest, mutations = {}, {}, {}, {}, {}
+    authenticated, inspections, latest, mutations = {}, {}, {}, {}
     line_files = {(claim['file']['path'], claim['file']['sha256']) for claim in claims
                   if any(unit == 'lines' for unit, _, _ in claim.get('ranges', ()))}
     line_pages = defaultdict(dict)
+    raw_pages = {}
     read_versions, latest_group, latest_inspection = [], {}, {}
-    ordered = sorted(by_native, key=lambda call: (
-        min(row.get('ts', row.get('time', 0)) for row in by_native[call]), call))
-    for call in ordered:
+    for call in by_native:
         rows = by_native[call]
         # A replay may carry an additional error observation. Preserve it independently above.
         good = [row for row in rows if not _negative(row)]
@@ -371,8 +445,19 @@ def project(packet, traces, archived_call):
             receipt = _source_receipt(row, archived, packet['reviewing_release'])
             if receipt['call'] != call:
                 raise ValueError('retained call ID differs from scoped call')
-            if call in selected and cap == 'read':
-                raw_reads[call] = archived['outputs']['result'].get('text')
+            if receipt['capability'] == 'read' and receipt['release_matches_review']:
+                file, page = receipt['file'], receipt['page']
+                file_id = (file['path'], file['sha256'])
+                if call in selected or file_id in line_files:
+                    data = _page_bytes(receipt, archived['outputs']['result'].get('text'))
+                    if data is not None:
+                        if call in selected:
+                            raw_pages[call] = data
+                        if file_id in line_files and data:
+                            pages = line_pages[file_id]
+                            offset = page['offset']
+                            if len(data) > len(pages.get(offset, b'')):
+                                pages[offset] = data
         except (KeyError, OSError, sqlite3.DatabaseError, TypeError, ValueError):
             incidents.append(dict(_incident(row), reason='the scoped source receipt could not be authenticated'))
             problems.append('a relevant source receipt could not be authenticated')
@@ -385,26 +470,25 @@ def project(packet, traces, archived_call):
             receipt['transcript_call_ids'] = sorted(set(aliases[call]))
             for alias in receipt['transcript_call_ids']:
                 observed = results_by_alias[alias]
-                if not _negative(observed) and any(
-                        key in observed and any(receipt.get(key, {}).get(k) != v for k, v in observed[key].items())
-                        for key in ('file', 'checkout', 'commit')):
+                if not _negative(observed) and (
+                        observed.get('release', receipt['release']) != receipt['release']
+                        or observed.get('capability', receipt['capability']) != receipt['capability']
+                        or any(key in observed and any(receipt.get(key, {}).get(k) != v for k, v in observed[key].items())
+                               for key in ('file', 'checkout', 'commit'))):
                     incidents.append(dict(_incident(observed), reason='transcript contradicts the archived source receipt'))
                     problems.append('a source tool result contradicts its archived file or checkout identity')
+    # The retained host execution interval orders changes and observations.
+    # Transcript and telemetry timestamps still identify incidents and aliases.
+    ordered = sorted(authenticated, key=lambda call: (authenticated[call]['finished'], call))
+    checkout_epoch = commit_epoch = float('-inf')
+    latest_commit = {}
+    for call in ordered:
+        receipt = authenticated[call]
+        cap = receipt['capability']
         if cap == 'read':
             file = receipt['file']
             if file['path'] not in relevant and call not in selected:
                 continue
-            file_id = (file['path'], file['sha256'])
-            if receipt['release_matches_review'] and file_id in line_files:
-                page = receipt['page']
-                text = archived['outputs']['result'].get('text')
-                if isinstance(text, str) and '\ufffd' not in text:
-                    data = text.encode('utf-8')
-                    if len(data) == page['end_offset'] - page['offset']:
-                        pages = line_pages[file_id]
-                        prior = pages.get(page['offset'], b'')
-                        if len(data) > len(prior):
-                            pages[page['offset']] = data
             group = latest_group.get(file['path'])
             if not group or group['file'] != file or group['latest']['release'] != receipt['release']:
                 group = dict(file=file, first_observed_at=receipt['observed_at'], observations=0)
@@ -421,18 +505,25 @@ def project(packet, traces, archived_call):
             latest_inspection[receipt['checkout']['root']] = receipt
         else:
             selected.add(call)  # Keep every genuine mutation, including superseded postimages.
+            checkout_epoch = receipt['finished']
             if 'file' in receipt:
-                mutations[receipt['file']['path']] = receipt
+                mutations[receipt['file']['path']] = checkout_epoch
+            if cap == 'localcommit':
+                commit_epoch = checkout_epoch
+                latest_commit = receipt
 
     cited_finds = {}
     for ref in sorted(citations & finds.keys()):
         receipt = finds[ref]
         current = latest.get(receipt['file']['path'], {})
-        if current.get('release_matches_review') and all(
+        epoch = max(commit_epoch, mutations.get(receipt['file']['path'], float('-inf')))
+        if (current.get('release_matches_review') and current['started'] >= epoch
+                and receipt['observed_at'] >= epoch) and all(
                 current['file'][k] == v for k, v in receipt['file'].items()):
-            cited_finds[ref] = dict(receipt, corroborating_read=current['call'])
+            cited_finds[ref] = dict(receipt, corroborating_read=current['call'], started=receipt['observed_at'])
 
     required = defaultdict(set)
+    commits = defaultdict(set)
     source_outputs = set()
     numbered_lines = {}
     for claim in claims:
@@ -442,22 +533,34 @@ def project(packet, traces, archived_call):
             bound.append(claim['artifact'])
             required[output].add(claim['artifact'])
             continue
+        if 'commit' in claim:
+            identity = claim['commit']
+            if (latest_commit.get('release_matches_review') and
+                    all(latest_commit['commit'].get(k) == v for k, v in identity.items())):
+                bound.append(latest_commit['call'])
+                required[output].add(latest_commit['call'])
+                commits[output].add(latest_commit['call'])
+                source_outputs.add(output)
+            else:
+                claim_problems[output].append(f'{_describe(claim)}: cite the current commit with its explicit paths.')
+            continue
         if 'checkout' in claim:
             identity = claim['checkout']
             found = latest_inspection.get(identity['root'], {})
-            if found.get('release_matches_review') and all(found['checkout'].get(k) == v for k, v in identity.items()):
+            if (found.get('release_matches_review') and found['started'] >= checkout_epoch
+                    and all(found['checkout'].get(k) == v for k, v in identity.items())):
                 bound.append(found['call'])
                 required[output].add(found['call'])
                 source_outputs.add(output)
             else:
-                claim_problems[output].append(f'{_describe(claim)}: supply an inspection matching the submitted revision.')
+                claim_problems[output].append(f'{_describe(claim)}: inspect the submitted revision after the last mutation.')
             continue
         path, digest = claim['file']['path'], claim['file']['sha256']
         found = latest.get(path, {})
-        changed = mutations.get(path)
+        epoch = max(commit_epoch, mutations.get(path, float('-inf')))
         if (not found.get('release_matches_review') or found['file']['sha256'] != digest or
-                (changed and changed['observed_at'] >= found['observed_at'])):
-            claim_problems[output].append(f'{_describe(claim)}: read the submitted SHA256 after the last source write.')
+                found['started'] < epoch):
+            claim_problems[output].append(f'{_describe(claim)}: read the submitted SHA256 after the last source mutation.')
         refs = claim['refs']
         if not refs:
             claim_problems[output].append(f'{_describe(claim)}: cite a scoped read or source-find receipt.')
@@ -472,7 +575,7 @@ def project(packet, traces, archived_call):
             if (not receipt or receipt['capability'] not in ('read', 'find') or
                     not receipt.get('release_matches_review', ref in cited_finds) or
                     any(receipt['file'].get(k) != v for k, v in claim['file'].items()) or
-                    (changed and receipt['observed_at'] <= changed['observed_at'])):
+                    receipt['started'] < epoch):
                 claim_problems[output].append(
                     f'{_describe(claim)}: receipt {ref[:128]} does not match the current path, hash and review scope.')
                 continue
@@ -483,14 +586,17 @@ def project(packet, traces, archived_call):
             source_outputs.add(output)
         for extent in claim['ranges']:
             unit, start, end = extent
-            if unit == 'lines' and any(r.get('page', {}).get('offset') for r in matched):
-                if (path, digest) not in numbered_lines:
-                    numbered_lines[path, digest] = _read_lines(line_pages[path, digest], matched[0]['file'])
+            if unit == 'lines' and matched and found and (path, digest) not in numbered_lines:
+                # Epoch checks apply to the cited observation. Archived pages of
+                # the same complete digest can establish its exact line positions.
+                numbered_lines[path, digest] = _read_lines(line_pages[path, digest], found['file'])
             numbered = numbered_lines.get((path, digest), {})
-            if not any(_coverage(r, raw_reads.get(r['call']), numbered, unit, start, end) for r in matched):
+            if not any(_coverage(r, numbered, raw_pages, unit, start, end) for r in matched):
                 claim_problems[output].append(f'{path}: cite a receipt that actually contains {unit} {start}–{end}.')
 
+    rule_evidence = {'1': {}, '2': {}}
     for name, subject in packet['outputs'].items():
+        verified = set()
         if subject['kind'] == 'diff':
             verified = {row['verified_diff']['observation'] for row in packet.get('tool_rows', ())
                         if row.get('tool') == f'{CC}.verify_change' and row.get('output') == name
@@ -504,6 +610,23 @@ def project(packet, traces, archived_call):
                 claim_problems[name].append('Run verify_change against the exact reserved patch and base.')
         elif name not in source_outputs:
             claim_problems[name].append('Submit an authenticated source or checkout claim for this output.')
+        # Match source identity to read/inspection evidence, and include authenticated
+        # preimage and postimage facts for mutations of the submitted paths.
+        paths = {claim['file']['path'] for claim in claims if claim['output'] == name and 'file' in claim}
+        paths.update(subject.get('file_versions', {}))
+        writes = {call for call, receipt in authenticated.items()
+                  if receipt['capability'] in {'write', 'edit'} and receipt['file']['path'] in paths}
+        required[name].update(writes)
+        rule_evidence['1'][name] = dict(scope='source_identity', citations=sorted(required[name]))
+        if verified or commits[name]:
+            rule_evidence['2'][name] = dict(scope='verified_change' if verified else 'local_commit',
+                                            citations=sorted(verified | commits[name]))
+        else:
+            # A source receipt establishes the scope of a read-only submission.
+            # An unrelated tool call or profile alone cannot do so.
+            candidates = [ref for ref in sorted(required[name])
+                          if ref in cited_finds or authenticated.get(ref, {}).get('capability') in READS]
+            rule_evidence['2'][name] = dict(scope='read_only', citations=candidates[:1])
 
     claim_problems = {name: list(dict.fromkeys(rows)) for name, rows in claim_problems.items() if rows}
     problems.extend(f'{name}: {row}' for name, rows in claim_problems.items() for row in rows)
@@ -519,5 +642,63 @@ def project(packet, traces, archived_call):
                 receipts=[authenticated[call] for call in ordered
                           if call in selected and call in authenticated and call not in represented],
                 source_finds=list(cited_finds.values()), required_citations={name: sorted(ids) for name, ids in required.items()},
+                rule_evidence=rule_evidence,
                 claim_problems=claim_problems, claims=claims,
                 local_patches=local_patches, incidents=incidents), list(dict.fromkeys(problems))
+
+
+def sealed_rules(text):
+    section = text.partition('**Rules:**')[2].split('\n**', 1)[0]
+    intro, *parts = re.split(r'^(\d+)\.[ \t]+', section, flags=re.MULTILINE)
+    return not intro.strip() and len(parts) == 2 * len(RULE_DIGESTS) and {
+        number: hashlib.sha256(body.strip().encode()).hexdigest() for number, body in zip(parts[::2], parts[1::2])
+    } == RULE_DIGESTS
+
+
+def review_facts(packet):
+    """Project checkable facts from the authenticated inline evidence, keyed by citation."""
+    trace = packet['traces']
+    facts = {}
+    receipts = trace['receipts'] + trace['source_finds'] + [
+        group['latest'] for group in trace['read_versions'] + trace['inspections']]
+    for receipt in receipts:
+        if 'checkout' in receipt:
+            fact = dict(kind='checkout', **receipt['checkout'])
+        elif 'commit' in receipt:
+            fact = dict(kind='local_commit', **receipt['commit'])
+        else:
+            file = receipt['file']
+            fact = dict(kind='file', **_fields(file, 'path', 'sha256', 'before_sha256'))
+            if lines := receipt.get('verified_lines'):
+                line = min(lines, key=int)
+                fact['excerpt'] = dict(line=int(line), text=lines[line])
+            elif spans := receipt.get('verified_bytes'):
+                span = min(spans, key=lambda item: tuple(map(int, item.split(':'))))
+                start, end = map(int, span.split(':'))
+                fact['span'] = dict(start=start, end=end, sha256=spans[span])
+            elif page := receipt.get('page'):
+                fact.update(_fields(page, 'offset', 'end_offset'))
+        facts[receipt['call']] = fact
+    for row in packet['tool_rows']:
+        if (row.get('tool') == f'{CC}.verify_change' and row.get('status') == 'pass'
+                and (diff := row.get('verified_diff'))):
+            facts[diff['observation']] = dict(kind='patch', output=row['output'], **_fields(diff, 'head', 'sha256'))
+    for record in [*packet['artifact_sources'].values(), *(row for output in packet['outputs'].values()
+                   for row in output.get('records', []) if 'artifact_id' in row)]:
+        facts[record['artifact_id']] = dict(kind='artifact', sha256=record['sha256'])
+    return facts
+
+
+def check_pass_rules(rows, packet):
+    facts = review_facts(packet)
+    for row in rows:
+        scopes = packet['traces']['rule_evidence'][row['rule']]
+        citations = {ref for scope in scopes.values() for ref in scope['citations']}
+        if not citations or set(row['citations']) != citations:
+            raise ReviewerContractError('source_verdict_unbound',
+                f'Rule {row["rule"]} must cite the authenticated IDs assigned to that rule.')
+        judgment = dict(scope={name: scope['scope'] for name, scope in scopes.items()},
+                        facts={ref: facts[ref] for ref in citations})
+        if row.get('judgment') != judgment:
+            raise ReviewerContractError('source_rule_judgment',
+                f'Rule {row["rule"]} must report the scope and exact facts supported by its own citations.')

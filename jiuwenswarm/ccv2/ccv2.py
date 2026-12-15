@@ -618,7 +618,8 @@ class Host:
                     raise ValueError('Retained capsule output differs from the receipt')
         return dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
                     release=receipt['release'], capability=receipt['capability'], request_sha256=request_sha,
-                    receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'])
+                    receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'],
+                    started=provenance.get('started'), finished=provenance.get('finished'))
 
     def bound_executables(self, release, selected):
         declaration, bundle = self.release(release)

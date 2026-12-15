@@ -46,7 +46,7 @@ def _matches(lines, literal, start_line, limit):
             continue
         if len(hits) == limit:
             return dict(matches=hits, next_line=i + 1)
-        context = [dict(line=j + 1, text=lines[j][:350])
+        context = [dict(line=j + 1, text=lines[j][:350], truncated=len(lines[j]) > 350)
                    for j in range(max(0, i - 2), min(len(lines), i + 3))]
         hits.append(dict(line=i + 1, column=pos + 1, context=context))
     return dict(matches=hits, next_line=None)
