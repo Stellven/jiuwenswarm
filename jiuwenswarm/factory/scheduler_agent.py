@@ -165,6 +165,13 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
                     calls[name] = calls.get(name, 0) + 1
                 if kind in {'chat.error', 'error'}:
                     code = payload.get('code')
+                    if code == SCHEDULER_ITERATION_EXHAUSTED and stream is None:
+                        from .scheduler import record_native_exhaustion
+                        from .store import Store
+
+                        with Store(home) as store:
+                            record_native_exhaustion(store, task_id, node_id, attempt, mode,
+                                                     os.environ.get('FACTORY_SCHEDULER_TURN'))
                     if code == TRANSIENT_TRANSPORT:
                         outcome = code
                     elif outcome != SCHEDULER_ITERATION_EXHAUSTED and (
