@@ -778,6 +778,8 @@ def materialize_preset(
                 return run.fail('Preset meta.json must be a JSON object', phase='verify', task_id=preset_id)
             meta = loaded_meta
         meta['ontology'] = str(onto)
+        if (example_dir / 'task.json').is_file():
+            meta['task_dir'] = str(example_dir)
         _write(meta_path, meta)
 
         proc = _run_cli(['verify', '--work-dir', str(run.directory), '--ontology', str(onto)], onto=onto, timeout=90)

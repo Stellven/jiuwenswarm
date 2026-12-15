@@ -394,6 +394,10 @@ def _chunk_document(text, page_spans, end):
     return chunks
 
 
+def _fits_inline(char_count, inline_used):
+    return char_count <= INLINE_DOC_CHAR_LIMIT and inline_used + char_count <= INLINE_TOTAL_DOC_CHARS
+
+
 def _inline_entry(logical, text, page_spans):
     entry = {k: logical[k] for k in ('id', 'role', 'char_count', 'page_count') if k in logical}
     entry.update(
@@ -465,37 +469,95 @@ def write_doc_chunks(work_dir, doc_chunks):
     return written
 
 
+def document_pin(source, entry):
+    """Bind an exact document entry to its request source in host-only metadata."""
+    return hashlib.sha256(json.dumps([source, entry], sort_keys=True).encode('utf-8')).hexdigest()
+
+
 def grounded_documents(work):
-    """Match the document inventory in the grounded packet to the current request's source pins."""
+    """Resolve all document entries against the current request before applying tier rules."""
     request = json.loads((work / 'request.json').read_bytes())
     sources = (request.get('workspace_resources') or {}).get('documents') or []
-    if not sources:
-        return {}
+    meta_path = work / 'meta.json'
+    meta = json.loads(meta_path.read_bytes()) if meta_path.exists() else {}
+    pins = meta.get('document_pins', {})
     try:
         packet = yaml.safe_load((work / 'ground.yaml').read_bytes())
+    except FileNotFoundError as exc:
+        if not sources and not pins:
+            return {}
+        raise PreflightError('Document grounding is missing; run ground with the original sources') from exc
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise PreflightError('Document grounding is missing or unreadable; run ground with the original sources') from exc
     if not isinstance(packet, dict):
         raise PreflightError('Document grounding is invalid; run ground with the original sources')
-    entries = {doc['id']: doc for doc in (packet.get('user_resources') or {}).get('documents') or []}
-    ground_sources = ((packet.get('request') or {}).get('workspace_resources') or {}).get('documents')
-    if ground_sources != sources or entries.keys() != {doc['id'] for doc in sources}:
+    ground_docs = (packet.get('user_resources') or {}).get('documents') or []
+    entries = {doc['id']: doc for doc in ground_docs}
+    ground_sources = ((packet.get('request') or {}).get('workspace_resources') or {}).get('documents') or []
+    if (ground_sources != sources or len(ground_docs) != len(entries) or len(sources) != len(entries)
+            or entries.keys() != {doc['id'] for doc in sources}
+            or ('document_pins' in meta and (not isinstance(pins, dict) or pins.keys() != entries.keys()))):
         raise PreflightError('Grounded documents do not match the request; run ground with the original sources')
-    return {source['id']: (entries[source['id']], source) for source in sources}
+
+    documents = {}
+    inline_used = 0
+    for source in sources:
+        doc_id = source['id']
+        entry = entries[doc_id]
+        source_sha = source.get('sha256')
+        char_count = source.get('char_count')
+        if (not isinstance(source_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', source_sha)
+                or type(char_count) is not int or char_count <= 0):
+            raise PreflightError(f'document "{doc_id}": invalid request source pin; run ground')
+        tier = 'inline' if _fits_inline(char_count, inline_used) else 'chunked'
+        if entry.get('tier') != tier or any(entry.get(key) != source.get(key) for key in ('role', 'char_count', 'page_count')):
+            raise PreflightError(f'document "{doc_id}": grounded entry does not match the request; run ground')
+        if pins:
+            if document_pin(source, entry) != pins[doc_id]:
+                raise PreflightError(f'document "{doc_id}": grounded entry does not match the request; run ground')
+        else:
+            entry = _bind_historical_entry(work, meta, source, entry)
+        if tier == 'inline':
+            inline_used += char_count
+        documents[doc_id] = (entry, source)
+    return documents
 
 
-def _legacy_chunks_sha256(work, source):
-    """Recover the expected extraction for a packet made before ground pinned the chunk file."""
+def _bind_historical_entry(work, meta, source, entry):
+    """Reestablish the source binding for packets written without document pins."""
     doc_id = source['id']
+    inline = entry['tier'] == 'inline'
+    text = entry.get('text')
+    if (inline and source.get('format') in ('md', 'txt') and isinstance(text, str)
+            and hashlib.sha256(text.encode('utf-8')).hexdigest() == source['sha256']
+            and entry == _inline_entry(source, text, None)):
+        return entry
+
+    # PDF extraction and lone carriage-return normalization lose source bytes.
     try:
-        meta = json.loads((work / 'meta.json').read_bytes())
-        original = meta['resource_bindings'][doc_id]
-        logical, text, page_spans, _ = _extract_document(dict(source, path=original), work)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
+        original = (meta.get('resource_bindings') or {}).get(doc_id)
+        base_dir = work
+        if original is None:
+            base_dir = pathlib.Path(meta.get('task_dir', work))
+            task = json.loads((base_dir / 'task.json').read_bytes())
+            resources = task.get('resources')
+            if resources is None:
+                resources = discover_task_dir_resources(base_dir)
+            original = next(doc['path'] for doc in resources.get('documents', []) if doc['id'] == doc_id)
+        logical, text, page_spans, _ = _extract_document(dict(source, path=original), base_dir)
+    except (KeyError, OSError, StopIteration, TypeError, ValueError) as exc:
         raise PreflightError(f'document "{doc_id}": cannot restore the extraction pin; run ground with the original source') from exc
     if logical != source:
         raise PreflightError(f'document "{doc_id}": original source no longer matches its grounded pin; restore it and run ground')
-    return hashlib.sha256(_chunk_bytes(_chunk_payload(logical, text, page_spans))).hexdigest()
+    if inline:
+        if entry != _inline_entry(logical, text, page_spans):
+            raise PreflightError(f'document "{doc_id}": inline text differs from the grounded source; run ground')
+        return entry
+    payload = _chunk_payload(logical, text, page_spans)
+    expected = _chunked_entry(logical, payload, text)
+    if dict(entry, chunks_sha256=entry.get('chunks_sha256', expected['chunks_sha256'])) != expected:
+        raise PreflightError(f'document "{doc_id}": extraction differs from the grounded source; restore it or run ground')
+    return expected
 
 
 def load_doc(work_dir, doc_id, documents=None):
@@ -509,17 +571,13 @@ def load_doc(work_dir, doc_id, documents=None):
         raise PreflightError(f'document "{doc_id}" is not declared in the current ground snapshot')
     doc, source = documents[doc_id]
     if doc.get('tier') == 'chunked':
-        source_sha = source.get('sha256')
-        if not isinstance(source_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', source_sha):
-            raise PreflightError(f'document "{doc_id}": grounded source SHA-256 is invalid; run ground')
         chunk_file = work / 'extracted_docs' / f'{doc_id}.chunks.json'
         try:
             chunk_bytes = chunk_file.read_bytes()
         except OSError as exc:
             raise PreflightError(f'document "{doc_id}": grounded extraction is unavailable; restore it or run ground') from exc
         chunks_sha = hashlib.sha256(chunk_bytes).hexdigest()
-        expected_sha = doc['chunks_sha256'] if 'chunks_sha256' in doc else _legacy_chunks_sha256(work, source)
-        if chunks_sha != expected_sha:
+        if chunks_sha != doc['chunks_sha256']:
             raise PreflightError(f'document "{doc_id}": extraction differs from the grounded source; restore it or run ground')
         try:
             payload = json.loads(chunk_bytes.decode('utf-8'))
@@ -528,7 +586,7 @@ def load_doc(work_dir, doc_id, documents=None):
         chunks = payload.get('chunks') if isinstance(payload, dict) else None
         if not isinstance(chunks, list) or not chunks or payload.get('doc_id') != doc_id:
             raise PreflightError(f'document "{doc_id}": grounded extraction is invalid')
-        return dict(payload, tier='chunked', source_sha256=source_sha, chunks_sha256=chunks_sha)
+        return dict(payload, tier='chunked', source_sha256=source['sha256'], chunks_sha256=chunks_sha)
     if doc.get('tier') != 'inline' or not isinstance(doc.get('text'), str):
         raise PreflightError(f'document "{doc_id}": inline grounding is invalid')
     text = doc['text']
@@ -937,7 +995,7 @@ def preflight_resources(resource_specs, base_dir, target_obj=None, ws=None):
             item_base = item.get('_base_dir', base_dir)
             logical, text, page_spans, abs_path = _extract_document(item, item_base)
             chunk_payload = None
-            if len(text) <= INLINE_DOC_CHAR_LIMIT and inline_used + len(text) <= INLINE_TOTAL_DOC_CHARS:
+            if _fits_inline(len(text), inline_used):
                 gdoc = _inline_entry(logical, text, page_spans)
                 inline_used += len(text)
             else:

@@ -516,6 +516,11 @@ def cmd_ground(args):
     _write_atomic(req_out, json.dumps(norm, indent=2, ensure_ascii=False) + '\n')
     meta_out, meta_obj = work / 'meta.json', {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
     if res_bindings: meta_obj['resource_bindings'] = res_bindings
+    if doc_extracts:
+        meta_obj['document_pins'] = {
+            source['id']: ground.document_pin(source, entry)
+            for source, entry in zip(ws_res['documents'], usr_res['documents'], strict=True)
+        }
     if grounding_payload:
         meta_meta = {k: grounding_payload[k] for k in ('physical_target', 'provenance', 'measurement', 'delivery', 'features') if k in grounding_payload}
         if isinstance(grounding_payload.get('model'), dict):

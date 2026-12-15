@@ -10,7 +10,7 @@ import sys
 import pytest
 import yaml
 
-from jiuwenswarm.factory import ai_planner, requirements
+from jiuwenswarm.factory import ai_planner, intent_compiler, requirements
 
 
 COMPILER = Path(__file__).resolve().parents[2] / 'system-ontology' / 'compiler'
@@ -48,8 +48,8 @@ def _digest(work, digest_path, quote):
     return _cli('check-digest', '--work-dir', str(work), '--digest', str(digest_path))
 
 
-def _verify(work, *, admitted):
-    result = _cli('verify', '--work-dir', str(work))
+def _verify(work, *flags, admitted):
+    result = _cli('verify', '--work-dir', str(work), *flags)
     output = result.stdout + result.stderr
     if admitted:
         assert result.returncode == 0 and 'CONTRACT READY' in output, output
@@ -73,6 +73,66 @@ def _profile_text(size):
     title = '# CUDA profile\n\n'
     tail = '\nFinal observed timing\n'
     return title + 'a' * (size - len(title) - len(tail)) + tail
+
+
+def _remove_document_pins(work):
+    meta_path = work / 'meta.json'
+    meta = json.loads(meta_path.read_bytes())
+    meta.pop('document_pins', None)
+    meta_path.write_text(json.dumps(meta), encoding='utf-8')
+
+
+def test_stale_inline_entry_cannot_bypass_chunked_read(tmp_path):
+    work = tmp_path / 'intent'
+    profile = tmp_path / 'profile.md'
+    ground_path = work / 'ground.yaml'
+    _ground(work, profile, b'# Short profile\n\nSummary.\n')
+    old_entry, = yaml.safe_load(ground_path.read_bytes())['user_resources']['documents']
+    assert old_entry['tier'] == 'inline'
+
+    source = _profile_text(3719).encode()
+    _ground(work, profile, source)
+    original = ground_path.read_bytes()
+    packet = yaml.safe_load(original)
+    assert packet['user_resources']['documents'][0]['tier'] == 'chunked'
+    _verify(work, admitted=False)
+
+    packet['user_resources']['documents'] = [old_entry]
+    ground_path.write_text(yaml.safe_dump(packet), encoding='utf-8')
+    _verify(work, admitted=False)
+    _verify(work, '--allow-undigested-docs', admitted=False)
+    result = _cli('read-doc', '--work-dir', str(work), DOC_ID)
+    assert result.returncode == 1 and 'Short profile' not in result.stdout
+
+    ground_path.write_bytes(original)
+    _read(work, '--chunk', 'C1')
+    _verify(work, admitted=True)
+    _planner_admit(work, source)
+
+
+@pytest.mark.parametrize('change', ['omitted', 'duplicate', 'extra', 'edited'])
+def test_grounded_documents_must_match_current_request(tmp_path, change):
+    work = tmp_path / 'intent'
+    profile = tmp_path / 'profile.md'
+    source = b'# CUDA profile\r\n\r\nSummary.\r\n'
+    _ground(work, profile, source)
+    ground_path = work / 'ground.yaml'
+    packet = yaml.safe_load(ground_path.read_bytes())
+    docs = packet['user_resources']['documents']
+    if change == 'omitted':
+        docs.clear()
+    elif change == 'duplicate':
+        docs.append(dict(docs[0]))
+    elif change == 'extra':
+        request_path = work / 'request.json'
+        request = json.loads(request_path.read_bytes())
+        del request['workspace_resources']
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+    else:
+        docs[0]['text'] = docs[0]['text'].replace('Summary', 'Changed')
+        profile.unlink()
+    ground_path.write_text(yaml.safe_dump(packet), encoding='utf-8')
+    _verify(work, '--allow-undigested-docs', admitted=False)
 
 
 def test_overlapping_page_requires_exact_full_coverage(tmp_path):
@@ -151,6 +211,7 @@ def test_indistinguishable_legacy_receipt_needs_fresh_coverage(tmp_path):
     packet = yaml.safe_load(ground_path.read_bytes())
     packet['user_resources']['documents'][0].pop('chunks_sha256', None)
     ground_path.write_text(yaml.safe_dump(packet), encoding='utf-8')
+    _remove_document_pins(work)
     chunks_path = work / 'extracted_docs' / f'{DOC_ID}.chunks.json'
     path = chunks_path.with_name(f'{DOC_ID}.read.json')
     legacy = {'doc_id': DOC_ID, 'chunks_sha256': hashlib.sha256(chunks_path.read_bytes()).hexdigest(),
@@ -199,6 +260,46 @@ def _pdf(text, rectangle_width=20):
     pdf += b'xref\n0 6\n0000000000 65535 f \n'
     pdf += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
     return pdf + b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % xref
+
+
+@pytest.mark.parametrize('ext', ['md', 'txt', 'pdf'])
+def test_historical_inline_document_can_be_verified(tmp_path, ext):
+    work = tmp_path / 'intent'
+    profile = tmp_path / f'profile.{ext}'
+    if ext == 'pdf':
+        pytest.importorskip('pypdf')
+        source = _pdf('CUDA profile summary')
+    else:
+        newline = '\r\n' if ext == 'md' else '\r'
+        source = f'# CUDA profile{newline}{newline}Résumé.{newline}'.encode()
+    _ground(work, profile, source)
+    profile.unlink()
+    _verify(work, admitted=True)
+    _planner_admit(work, source)
+    contract = (work / 'contract.yaml').read_bytes()
+    (work / 'contract.yaml').unlink()
+
+    _remove_document_pins(work)
+    if ext == 'pdf':
+        # Archived task directories may omit meta.json but keep the source manifest.
+        (work / 'meta.json').unlink()
+        (work / profile.name).write_bytes(source)
+        task = {'resources': {'documents': [{'id': DOC_ID, 'path': profile.name, 'role': 'benchmark_spec'}]}}
+        (work / 'task.json').write_text(json.dumps(task), encoding='utf-8')
+    elif ext == 'txt':
+        profile.write_bytes(source)
+    assert 'inline full text' in _read(work)
+    _verify(work, admitted=True)
+    assert (work / 'contract.yaml').read_bytes() == contract
+
+
+def test_historical_inline_preset_reuses_its_source_manifest(tmp_path):
+    pytest.importorskip('pypdf')
+    preset = 'muse-nvfp4-task-input-demo'
+    work = tmp_path / 'intent'
+    status = intent_compiler.materialize_preset(preset, work, ontology_dir=COMPILER.parent)
+    assert status['state'] == 'succeeded', status
+    assert (work / 'contract.yaml').read_bytes() == (COMPILER / 'examples' / preset / 'contract.yaml').read_bytes()
 
 
 @pytest.mark.parametrize('receipt_kind', ['read', 'receipt'], ids=['read-doc', 'check-digest'])
