@@ -1780,7 +1780,7 @@ def _trace_fields(row, fields):
 
 
 def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=False, source_audit=False,
-                source_find=False):
+                source_find=False, source_inspection=False):
     # The transcript stores either JSON text or a decoded runner result.
     original = result.encode() if isinstance(result, str) else result
     receipt = dict(call_id=call_id, result_sha256=_sha(original))
@@ -1803,6 +1803,9 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
             receipt['found_source'] = _trace_fields(result, ('path', 'sha256', 'next_line', 'lines', 'matches', 'also_found'))
             break
         if result.get('cc') == '2':
+            if source_inspection:
+                from jiuwenswarm.ccv2.ccv2 import encoded
+                receipt['native_receipt_sha256'] = _sha(encoded(result))
             receipt.update(_trace_fields(result, ('call', 'release', 'capability', 'outcome', 'state')))
             if source_audit and result.get('state') not in (None, 'succeeded') and isinstance(result.get('reason'), str):
                 receipt['reason'] = result['reason']
@@ -1831,6 +1834,8 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
             receipt['tool_error'] = result['isError']
         if 'status' in result and 'result' in result:
             result = result['result']
+        elif source_inspection and isinstance(result.get('structuredContent'), dict):
+            result = result['structuredContent']
         else:
             content = result.get('content')
             if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
@@ -1840,7 +1845,8 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
     return receipt
 
 
-def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False, source_audit=False):
+def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False, source_audit=False,
+                    inspector_scope=None):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
     shared_checkout = False
@@ -1857,12 +1863,16 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
             'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
 
     def visible(owner, capability):
+        if inspector_scope is not None:
+            return (owner == source_check_evidence.CC
+                    and source_check_evidence.capability_name(capability) in source_check_evidence.READS)
         return (cc_id is None or owner == cc_id or
                 (cc_id == 'factory.source_workbench' and local_patch_check(owner, capability)) or
                 (share_source_writes and owner == 'factory.source_workbench'
                  and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
     call_ids, seen_turns, scoped_mutation_ids = {}, set(), set()
+    started_turns, ended_turns = {}, {}
     transcript = host.home / 'sessions' / (task_id + '.jsonl')
     if transcript.is_file():
         active = {}
@@ -1874,11 +1884,21 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     query = json.loads(event['query'])
                     seen_turns.add(event['turn'])
                     active[event['turn']] = query.get('node_id') if event['t'] >= since else None
+                    if inspector_scope is not None:
+                        turn_node = query.get('node') or {}
+                        dispatch = inspector_scope['dispatch']
+                        if (query.get('task_id') != task_id or turn_node.get('node_id', node_id) != node_id
+                                or turn_node.get('generation') != inspector_scope['generation']
+                                or query.get('dispatch', dispatch) != dispatch
+                                or turn_node.get('dispatch', dispatch) != dispatch):
+                            active[event['turn']] = None
                     if active[event['turn']] == node_id:
                         turns.add(event['turn'])
+                        started_turns[event['turn']] = event['t']
                         events.append(dict(turn=event['turn'], event=kind, time=event['t']))
                 elif kind == 'turn.end':
                     if active.pop(event['turn'], None) == node_id:
+                        ended_turns[event['turn']] = event['t']
                         events.append(dict(turn=event['turn'], event=kind, time=event['t']))
                 elif kind == 'chat.tool_call':
                     tool = event['tool_call']
@@ -1898,6 +1918,9 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     turn = event.get('turn')
                     if turn is None and len(active) == 1:
                         turn, = active
+                    if inspector_scope is not None and (active.get(turn) != node_id or
+                            tool['name'] not in ('cc.cc_call', 'cc_call')):
+                        continue
                     addressed = args.get('inputs', args)
                     if event['t'] < since:
                         continue
@@ -1907,7 +1930,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if not in_scope and not shared_mutation(owner, capability):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids[call_id] = owner, capability, in_scope
+                    call_ids[call_id] = owner, capability, in_scope, turn
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
                     if not in_scope:
                         binding['shared_checkout_mutation'] = True
@@ -1918,11 +1941,14 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
                     call_id = event['tool_call_id']
-                    owner, capability, in_scope = call_ids[call_id]
+                    owner, capability, in_scope, turn = call_ids[call_id]
+                    if inspector_scope is not None and (active.get(turn) != node_id or
+                            event.get('turn', turn) != turn):
+                        continue
                     result = _tool_trace(
                         call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
                         local_patch_check=local_patch_check(owner, capability), source_audit=source_audit,
-                        source_find=source_audit and capability == 'find')
+                        source_find=source_audit and capability == 'find', source_inspection=inspector_scope is not None)
                     tool_results.append(result)
                     if in_scope and shared_mutation(owner, capability) and result.get('call'):
                         scoped_mutation_ids.add(result['call'])
@@ -1937,6 +1963,11 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     continue
                 turn = event.get('turn')
                 addressed = event.get('inputs', {}).get('node_id')
+                if inspector_scope is not None and (
+                        event.get('replay') or turn not in started_turns
+                        or not started_turns[turn] <= event['ts'] <= ended_turns.get(turn, float('inf'))
+                        or event.get('attempt_task_id') not in (None, task_id)):
+                    continue
                 in_scope = addressed in (None, node_id) and (turn in turns if turn in seen_turns else addressed == node_id)
                 if not in_scope:
                     if not shared_mutation(event.get('capsule'), source_check_evidence._cap(event)):
@@ -1952,6 +1983,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 if source_audit and event.get('capsule') == source_check_evidence.CC:
                     row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
                 calls.append(row)
+    if inspector_scope is not None:
+        return dict(calls=calls, tool_results=tool_results, started_turns=started_turns)
     if cc_id is not None:
         return dict(node_id=node_id, since=since, calls=calls, tool_results=tool_results)
     for record in host._db.execute("SELECT * FROM attempts WHERE task_id=? AND json_extract(request, '$.node_id')=?",
@@ -2802,7 +2835,7 @@ class NodeChecks:
         cc_id = req['output'].removeprefix('cc:')
         cc = next(c for c in context['check']['ccs'] if c['cc'] == cc_id)
         pin = binding['releases'][cc_id]['release']
-        declaration, folder = Host(self.store.home / 'ccstore').release(pin)
+        declaration, folder = Host.verified_release(self.store.home / 'ccstore', pin)
         kit = release_kit(declaration, folder, 'checker')
         from jiuwenswarm.ccv2.roles import read_audience_roles
         roles = read_audience_roles(declaration, folder)['capabilities']
@@ -2893,7 +2926,8 @@ class NodeChecks:
                     'A cited artifact failed its inline size, integrity or format check. Resubmit valid task evidence.') from exc
             raise
         try:
-            traces = _attempt_traces(self.store, task['task_id'], node, _review_since(self.store, task['task_id'], node, context),
+            since = _review_since(self.store, task['task_id'], node, context)
+            traces = _attempt_traces(self.store, task['task_id'], node, since,
                                      {}, cc_id=cc_id, share_source_writes=any(s.get('diff_sha256') for s in outputs.values()),
                                      source_audit=source_audit)
         except (KeyError, OSError, TypeError, ValueError) as exc:
@@ -2903,6 +2937,22 @@ class NodeChecks:
             raise
         if source_audit and req.get('source_evidence_stamp') != _sha(traces):
             raise SupersededDecision('Source evidence changed before review; submit a new check.')
+        if (cc_id == 'factory.engine_inspector' and node['node_id'] == 'inspect_engine'
+                and outputs.get('engine_map', {}).get('kind') == 'evidence'
+                and (source := binding['releases'].get(source_check_evidence.CC))):
+            scope = dict(task_id=task['task_id'], node_id=node['node_id'], dispatch=binding['digest'],
+                         final=context['digest'], generation=generation_of(node, context))
+            claims = list(source_check_evidence.inspector_claims(outputs['engine_map'], scope))
+            archive = self.store.home / 'ccstore'
+            if claims and (archive / 'calls.sqlite').is_file():
+                observed = _attempt_traces(self.store, task['task_id'], node, since, {}, cc_id=source_check_evidence.CC,
+                                           source_audit=True, inspector_scope=scope)
+                with Host.archived_calls(archive) as read:
+                    selected = source_check_evidence.inspector_receipts(claims, observed, read, source['release'])
+                if selected['calls']:
+                    traces['source_scope'] = scope
+                    for kind in ('calls', 'tool_results'):
+                        traces[kind].extend(selected[kind])
         kit_files = workspace / 'checker'
         kit_files.mkdir()
         for path in kit['materials'].values():

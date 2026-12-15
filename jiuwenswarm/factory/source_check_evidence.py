@@ -46,9 +46,12 @@ def _fields(row, *keys):
     return {k: row[k] for k in keys if k in row}
 
 
-def _cap(row):
-    value = row.get('capability')
+def capability_name(value):
     return value.removeprefix('source_workbench.') if isinstance(value, str) else ''
+
+
+def _cap(row):
+    return capability_name(row.get('capability'))
 
 
 def _sha(value):
@@ -352,6 +355,122 @@ def _source_receipt(native, receipt, pin):
             out['page'] = dict(offset=offset, limit=limit,
                                next_offset=result['next_offset'], end_offset=end)
     return out
+
+
+def inspector_claims(subject, scope):
+    """Read receipt citations from the submitted engine map's structured source fields."""
+    def rows(value):
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+    def in_scope(values):
+        return isinstance(values, dict) and all(values.get(key, expected) == expected for key, expected in (
+            ('node_id', scope['node_id']), ('dispatch', scope['dispatch']), ('final_contract', scope['final'])))
+
+    def read_claims(row, groups):
+        digest = row.get('complete_file_sha256') or row.get('sha256')
+        if not isinstance(row.get('path'), str) or not _sha(digest):
+            return
+        identity = dict(path=row['path'], sha256=digest, **_fields(row, 'bytes'))
+        for group in groups:
+            if 'returned_end_exclusive' in group:
+                group = dict(group, end_offset=group['returned_end_exclusive'])
+            try:
+                ranges = _ranges(group)
+            except ValueError:
+                continue
+            refs = _refs(group) + [group.get('call')]
+            yield from ((ref, 'read', identity, ranges) for ref in refs if isinstance(ref, str))
+
+    records = [row for row in subject.get('records', []) if in_scope(row.get('values'))]
+    maps = {row['obs_id'] for row in records if row.get('kind') == 'engine_map'}
+    for record in records:
+        values = record['values']
+        linked_map = values.get('engine_map_observation_id')
+        if (record.get('kind') == 'engine_map_receipt_addendum'
+                and isinstance(linked_map, str) and linked_map in maps):
+            for row in rows(values.get('receipt_mapping')):
+                yield from read_claims(row, rows(row.get('pages')))
+        if record.get('kind') != 'engine_map':
+            continue
+        parent = values.get('parent')
+        for row in (values, parent):
+            if not isinstance(row, dict):
+                continue
+            identity = dict(root=row.get('checkout') or row.get('root'),
+                            head=row.get('commit') or row.get('head'), tree=row.get('tree'))
+            if isinstance(identity['head'], str) and isinstance(identity['tree'], str):
+                identity = {key: value for key, value in identity.items() if isinstance(value, str) and value}
+                refs = row.get('inspection_call_ids', [])
+                if isinstance(refs, list):
+                    yield from ((ref, 'inspect', identity, []) for ref in refs if isinstance(ref, str))
+                for key in ('inspection_call_id', 'inspection_receipt', 'tree_receipt'):
+                    if isinstance(ref := row.get(key), str):
+                        yield ref, 'inspect', identity, []
+        inspect = values.get('source_workbench_inspect')
+        if (isinstance(inspect, dict) and isinstance(inspect.get('call'), str)
+                and isinstance(result := inspect.get('result'), dict)):
+            identity = _fields(result, 'root', 'head', 'tree')
+            if len(identity) == 3 and all(isinstance(v, str) and v for v in identity.values()):
+                yield inspect['call'], 'inspect', identity, []
+        for row in rows(values.get('source_files')) + rows(values.get('read_receipts')):
+            yield from read_claims(row, [row, *rows(row.get('bounded_reads')), *rows(row.get('observed_pages'))])
+
+
+def inspector_receipts(claims, traces, archived_call, pin):
+    """Join scoped observations to verified native calls, then expose only the cited view."""
+    from jiuwenswarm.ccv2.ccv2 import encoded, sha
+
+    native = defaultdict(list)
+    wrappers = {}
+    results = {row['call_id']: row for row in traces['tool_results']}
+    for row in traces['calls']:
+        if 'ts' in row and row.get('outcome') == 'ok':
+            native[row['call_id']].append((row, None))
+        elif 'time' in row and (result := results.get(row['call_id'])) and not _negative(result):
+            if result.get('state') == 'succeeded' and result.get('native_receipt_sha256'):
+                wrappers[row['call_id']] = result['call']
+                native[result['call']].append((row, result))
+    calls, tool_results = {}, {}
+    verified = {}
+    for ref, capability, identity, ranges in claims:
+        call_id = wrappers.get(ref, ref)
+        if call_id not in native or ref in calls:
+            continue
+        try:
+            if call_id not in verified:
+                verified[call_id] = archived_call(call_id)
+            archived = verified[call_id]
+            if (archived['call_id'], archived['release'], archived['capability']) != (call_id, pin, capability):
+                continue
+            for row, wrapper in native[call_id]:
+                if ref != call_id and (wrapper is None or row['call_id'] != ref):
+                    continue
+                if (not traces['started_turns'][row['turn']] <= archived['started'] <= row.get('ts', float('inf'))
+                        or (wrapper and wrapper['native_receipt_sha256'] != archived['receipt_sha256'])):
+                    continue
+                if any(archived['inputs'].get(key) != value for key, value in row.get('source_inputs', {}).items()):
+                    continue
+                receipt = _source_receipt(row, archived, pin)
+                result = archived['outputs']['result']
+                actual = receipt['file' if capability == 'read' else 'checkout']
+                if any(actual.get(k) != v for k, v in identity.items()):
+                    continue
+                if capability == 'read' and ranges:
+                    data = _page_bytes(receipt, result.get('text'))
+                    if data is None:
+                        continue
+                    numbered = _read_lines({receipt['page']['offset']: data}, receipt['file'])
+                    if any(not _coverage(dict(receipt), numbered, {call_id: data}, *extent) for extent in ranges):
+                        continue
+                if capability == 'inspect' and 'next_offset' in result:
+                    receipt['next_offset'] = result['next_offset']
+                calls[ref] = dict(call_id=ref, call=call_id, cc=CC, capability=capability, release=pin,
+                                  **_fields(row, 'turn', 'seq', 'ts', 'time', 'attempt_id', 'telemetry_sha256'))
+                tool_results[ref] = dict(receipt, call_id=ref, result_sha256=sha(encoded(result)))
+                break
+        except (KeyError, OSError, sqlite3.DatabaseError, TypeError, ValueError):
+            continue  # An unresolved citation supplies no authenticated evidence to the Inspector.
+    return dict(calls=list(calls.values()), tool_results=list(tool_results.values()))
 
 
 def project(packet, traces, archived_call):
