@@ -138,16 +138,27 @@ def _completion(endpoint, workload, *, warmup=False):
 KV = {'k': 'f16', 'v': 'f16'}
 
 
-def _server(binary, inputs, gpu, host):
+def _server(binary, inputs, gpu, host, runtime=None):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
                '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(PORT)]
+    if runtime:
+        from .fresh_bluezone import runtime_launch
+
+        args, switches = runtime_launch(runtime)
+        command.extend(args)
+        env.update(switches)
     return command, env
 
 
-def _measure(binary, inputs, gpu, host, tier):
-    command, env = _server(binary, inputs, gpu, host)
+def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None):
+    from .bluezone_runtime import loaded_libraries, verify_libraries
+
+    if libraries is not None:
+        app_libraries = {name: digest for name, digest in libraries.items() if '/' not in name}
+        verify_libraries(binary, app_libraries)
+    command, env = _server(binary, inputs, gpu, host, runtime)
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, PORT))
@@ -165,9 +176,29 @@ def _measure(binary, inputs, gpu, host, tier):
                 time.sleep(0.2)
             else:
                 raise RuntimeError(f'llama-server did not become healthy on {host}:{PORT}')
+            loaded, digests = {}, {}
+
+            def observe_mappings():
+                if libraries is not None:
+                    current = loaded_libraries(engine.pid, binary, inputs['cuda'], libraries, digests=digests)
+                    if any(loaded.get(name, digest) != digest for name, digest in current.items()):
+                        raise ValueError('Bluezone mapped code changed during measurement')
+                    loaded.update(current)
+
+            observe_mappings()
             _completion(endpoint, WORKLOADS[0], warmup=True)
-            return {workload['id']: [_completion(endpoint, workload) for _ in range(tier)]
-                    for workload in WORKLOADS if workload['tier'] <= tier}
+            observe_mappings()
+            samples = {}
+            for workload in WORKLOADS:
+                if workload['tier'] <= tier:
+                    repeats = samples[workload['id']] = []
+                    for _ in range(tier):
+                        repeats.append(_completion(endpoint, workload))
+                        observe_mappings()
+            if libraries is None:
+                return samples
+            verify_libraries(binary, app_libraries)
+            return {'samples': samples, 'loaded_runtime_libraries': loaded}
         finally:
             if engine.poll() is None:
                 engine.terminate()
@@ -193,7 +224,7 @@ def _parity(samples, control):
 
 
 
-def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
+def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None, libraries=None):
     done = Event()
     usage = []
     errors = []
@@ -215,8 +246,11 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
     monitor = Thread(target=sample_memory)
     monitor.start()
     try:
+        args = ('measure', binary, inputs['model'], inputs['cuda'], gpu, tier, json.dumps(runtime or {}))
+        if libraries is not None:
+            args += (json.dumps(libraries),)
         samples = lab_python(
-            'jiuwenswarm.factory.gui_wave_lab', ('measure', binary, inputs['model'], inputs['cuda'], gpu, tier),
+            'jiuwenswarm.factory.gui_wave_lab', args,
             readonly=(binary.parent, inputs['model'], inputs['cuda']),
             devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
         )
@@ -225,9 +259,42 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
         monitor.join()
     if errors or len(usage) < 2 or max(usage) > vram_limit:
         raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
+    if libraries is not None:
+        return samples['samples'], max(usage), samples['loaded_runtime_libraries']
     return samples, max(usage)
 
-def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
+
+def sample_result(gpu, samples, peak, control):
+    observed = [sample for repeats in samples.values() for sample in repeats]
+    return {'gpu': gpu, 'decode_tok_s': _rates(samples), 'vram_peak_mib': peak,
+            'ttft_p95_ms': sorted(s['ttft_ms'] for s in observed)[math.ceil(.95 * len(observed)) - 1],
+            'itl_p95_ms': max(s['itl_p95_ms'] for s in observed), 'parity': _parity(samples, control)}
+
+
+def validate_fresh_samples(samples, tier, peak, budget):
+    required = {workload['id']: workload['n_predict'] for workload in WORKLOADS if workload['tier'] <= tier}
+    if not isinstance(samples, dict) or samples.keys() != required.keys():
+        raise ValueError(f'Bluezone Tier-{tier} device receipt lacks the required workloads')
+    if type(peak) is not int or not 0 < peak <= budget:
+        raise ValueError('Bluezone device receipt has invalid peak VRAM')
+    metrics = ('decode_tok_s', 'server_decode_tok_s', 'client_decode_tok_s', 'ttft_ms', 'itl_p95_ms')
+    for workload, repeats in samples.items():
+        if not isinstance(repeats, list) or len(repeats) != tier:
+            raise ValueError(f'Bluezone Tier-{tier} device receipt lacks the required repeats for {workload}')
+        for sample in repeats:
+            tokens = sample.get('tokens') if isinstance(sample, dict) else None
+            if (not isinstance(tokens, list) or not 0 < len(tokens) <= required[workload]
+                    or any(type(token) is not int or token < 0 for token in tokens)
+                    or not isinstance(sample.get('text'), str)
+                    or not isinstance(sample.get('stop_type'), str) or not sample['stop_type']
+                    or any(type(sample.get(key)) not in (int, float) or not math.isfinite(sample[key])
+                           or sample[key] <= 0 for key in metrics)
+                    or sample['decode_tok_s'] != sample['client_decode_tok_s']):
+                raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
+
+
+def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None):
+    from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
 
@@ -248,53 +315,96 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
         scope = wave_scope(release, campaign_id(release['m2_sha']))
         receipt.update({'kv': KV, 'quant': quant, 'campaign_id': directory.name, 'model_size': inputs['model'].stat().st_size,
                         'scope': scope, 'execution_mode': 'live'})
+    if fresh:
+        from .release_gate.contract import MODEL
+        if pins != {'model': MODEL['sha256'], 'stock': fresh['stock']['executable_sha256']} or KV != MODEL['kv']:
+            raise ValueError('Measured model, stock executable or KV differs from fresh wave pins')
+        verify_libraries(inputs['stock'], fresh['stock']['runtime_libraries'])
+        cuda_libraries = fresh['cuda_runtime_libraries']
+        if cuda_library_manifest(inputs['cuda']) != cuda_libraries:
+            raise ValueError('Bluezone CUDA runtime libraries differ from the admitted manifest')
+        quant = MODEL['quant']
+        receipt.update(quant=quant, kv=KV, fresh_inputs=fresh, model_size=inputs['model'].stat().st_size)
     write_json(evidence / 'inputs.json', receipt)
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
-        if release and sha256_file(binary) != candidate['executable_sha256']:
+        if (release or fresh) and sha256_file(binary) != candidate['executable_sha256']:
             raise ValueError('Lab executable differs from the admitted build')
-        pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit)
+        runtime = candidate.get('runtime', {})
+        if fresh:
+            app_libraries = candidate['runtime_libraries']
+            verify_libraries(binary, app_libraries)
+            libraries = {**app_libraries, **cuda_libraries}
+            args = (runtime, libraries)
+        else:
+            args = ()
+        pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit, *args)
                    for gpu, device in gpus.items()]
-        rows, samples = [], {}
+        rows, samples, loaded = [], {}, {}
         for gpu, future in zip(gpus, pending, strict=True):
             try:
-                samples[gpu], peak = future.result()
-                observed = [sample for repeats in samples[gpu].values() for sample in repeats]
-                rows.append({'gpu': gpu, 'decode_tok_s': _rates(samples[gpu]), 'vram_peak_mib': peak,
-                             'ttft_p95_ms': sorted(s['ttft_ms'] for s in observed)[math.ceil(.95 * len(observed)) - 1],
-                             'itl_p95_ms': max(s['itl_p95_ms'] for s in observed),
-                             'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
+                sample, peak, *trace = future.result()
+                if fresh:
+                    mappings, = trace
+                    validate_fresh_samples(sample, tier, peak, vram_limit)
+                    verify_trace(mappings, libraries, candidate['executable_sha256'])
+                    loaded[gpu] = mappings
+                rows.append(sample_result(gpu, sample, peak, stock[gpu] if stock else sample))
+                samples[gpu] = sample
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
         measured = {'results': rows, 'samples': samples}
         if release:
             measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
                             tier=tier, executable_sha256=candidate['executable_sha256'], input_sha256=pins)
+        if fresh:
+            if sha256_file(binary) != candidate['executable_sha256']:
+                raise ValueError('Lab executable changed during measurement')
+            verify_libraries(binary, app_libraries)
+            measured.update(id=candidate['id'], tier=tier, cell=candidate.get('cell'), runtime=runtime,
+                            executable_sha256=candidate['executable_sha256'], input_sha256=pins,
+                            wave_id=directory.name, delivery=candidate.get('measurement_delivery'),
+                            runtime_libraries=libraries, loaded_runtime_libraries=loaded)
         write_json(evidence / f"{candidate['id']}-tier{tier}.json", measured)
         return rows, samples
 
     stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
-    if release:
+    if release or fresh:
         stock['executable_sha256'] = pins['stock']
+    if fresh:
+        stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
     with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)
         if not all(row['parity'] for row in stock1):
             raise RuntimeError('Tier-1 stock measurements failed on the GPU pair')
+        preliminary_stock = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'stage1_ok': True,
+                             'gpu_results': {'tier1': stock1}}
+        if checkpoint:
+            checkpoint([preliminary_stock])
         results = []
         for candidate in contenders:
             rows, _ = measure_pair(pool, candidate, 1, reference1)
             passed = all(row['parity'] for row in rows)
             results.append({'id': candidate['id'], 'quant': quant, 'stage1_ok': passed,
                             'parity': False, 'gpu_results': {'tier1': rows}})
+            if fresh:
+                results[-1]['cell'] = candidate.get('cell')
+            if checkpoint:
+                checkpoint([*results, preliminary_stock])
         finalists = sorted((row for row in results if row['stage1_ok']),
-                           key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))[:4]
-        if finalists or release:
+                           key=lambda row: -mean(sample['decode_tok_s'] for sample in row['gpu_results']['tier1']))
+        if not fresh:
+            finalists = finalists[:4]
+        if finalists or release or fresh:
             stock2, reference2 = measure_pair(pool, stock, 2)
             if not all(row['parity'] for row in stock2):
                 raise RuntimeError('Tier-2 stock measurements failed on the GPU pair')
             stock_rate = mean(row['decode_tok_s'] for row in stock2)
+            baseline = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
+                        'stage1_ok': True, 'decode_tok_s': stock_rate,
+                        'gpu_results': {'tier1': stock1, 'tier2': stock2}}
             for row in finalists:
                 pair, _ = measure_pair(pool, candidates[row['id']], 2, reference2)
                 row['gpu_results']['tier2'] = pair
@@ -305,15 +415,17 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None):
                     row['itl_ms_p95'] = max(sample['itl_p95_ms'] for sample in pair)
                     row['vram_peak_mib'] = max(sample['vram_peak_mib'] for sample in pair)
                     row['speedup_vs_same_quant'] = row['decode_tok_s'] / stock_rate
-            results.append({'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
-                            'stage1_ok': True, 'decode_tok_s': stock_rate,
-                            'gpu_results': {'tier1': stock1, 'tier2': stock2}})
-    if release and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
+                if checkpoint:
+                    checkpoint([*results, baseline])
+            results.append(baseline)
+    if (release or fresh) and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
         raise ValueError('Wave model or stock executable changed during measurement')
+    if fresh and cuda_library_manifest(inputs['cuda']) != cuda_libraries:
+        raise ValueError('Bluezone CUDA runtime libraries changed during measurement')
     return results
 
 
-def _build(bundle, cache, cuda):
+def _build(bundle, cache, cuda, mode=None):
     from .lab_build import RECIPES, assemble
 
     recipe = RECIPES['llama-server-cpu']
@@ -321,8 +433,23 @@ def _build(bundle, cache, cuda):
         *recipe['flags'], '-DGGML_CUDA=ON', '-DCMAKE_CUDA_ARCHITECTURES=89-real',
         f'-DCMAKE_CUDA_COMPILER={cuda / "bin/nvcc"}',
     ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
-    return assemble(bundle, cache, recipes={'source-only': recipe}, image=False,
-                    build_env=dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64')))
+    record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False,
+                      build_env=dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64')))
+    if mode == 'fresh':
+        from .bluezone_runtime import library_manifest
+        from .fresh_bluezone import RUNTIME_FILE, runtime_launch
+        from .lab_build import _git
+
+        source = cache / 'slots' / record['slot'] / 'src'
+        entry = record['head_tree'] + ':' + RUNTIME_FILE
+        retained = _git(source, 'ls-tree', record['head_tree'], RUNTIME_FILE)
+        if retained:
+            if not retained.startswith('100644 blob ') or int(_git(source, 'cat-file', '-s', entry)) > 4096:
+                raise ValueError('Invalid Bluezone runtime settings file')
+            record['runtime'] = json.loads(_git(source, 'show', entry))
+            runtime_launch(record['runtime'])
+        record['runtime_libraries'] = library_manifest(Path(record['app']) / 'llama-server')
+    return record
 
 
 if __name__ == '__main__':
@@ -331,13 +458,14 @@ if __name__ == '__main__':
         raise OSError(ctypes.get_errno(), 'Unable to protect the isolated lab driver')
     action, *args = sys.argv[1:]
     if action == 'build':
-        result = _build(*map(Path, args))
+        result = _build(*map(Path, args[:3]), *args[3:])
     elif action == 'profile':
         from .gui_kernel_profile import isolated
         result = isolated(*args)
     elif action == 'measure':
-        binary, model, cuda, gpu, tier = args
-        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2', int(tier))
+        binary, model, cuda, gpu, tier, *runtime = args
+        result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2',
+                          int(tier), *(json.loads(value) for value in runtime))
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

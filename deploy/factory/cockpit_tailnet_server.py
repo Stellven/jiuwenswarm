@@ -51,6 +51,7 @@ _HOP_BY_HOP_HEADERS = {
     'transfer-encoding',
     'upgrade',
 }
+_FRESH_BLUEZONE_META = '<meta name="jiuwen-cockpit-fresh-bluezone" content="enabled">'
 _COCKPIT_MODE_META = '<meta name="jiuwen-app-mode" content="tailnet-cockpit">'
 
 
@@ -175,6 +176,7 @@ def create_cockpit_app(
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
                                     headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
+            request.state.cockpit_operator_authenticated = True
             return await call_next(request)
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
@@ -272,7 +274,8 @@ def create_cockpit_app(
                 cache_control = 'public, max-age=31536000, immutable' if rel.startswith('assets/') else 'no-cache'
                 return FileResponse(candidate, media_type=media_type, headers={'Cache-Control': cache_control})
         html = await asyncio.to_thread(index_html.read_text, encoding='utf-8')
-        html = html.replace('<head>', f'<head>{_COCKPIT_MODE_META}', 1)
+        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if expected_auth and not release_gate else '')
+        html = html.replace('<head>', f'<head>{meta}', 1)
         return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
 
     return app

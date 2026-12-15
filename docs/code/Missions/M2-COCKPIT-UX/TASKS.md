@@ -20,6 +20,8 @@
 
 | [UX-286](UX-286/TASK.md) | Roofline readability, measured telemetry and active campaign status | Codex | Yes, Issue #286 | Cockpit snapshot, retained Bluezone receipts and Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-286/` | [tasks.md](UX-286/tasks.md) |
 
+| [UX-333](UX-333/TASK.md) | Authenticated measured Q4 launch with admitted Intent, durable cell custody and complete paired Lab evidence | Codex | Yes, Issue #333 | Reviewed public #309 `93b2a8a` for fixed Q4 pack and Planner evidence | `docs/code/Missions/M2-COCKPIT-UX/UX-333/` | [tasks.md](UX-333/tasks.md) |
+
 ## Source coverage allocation
 
 | Issue #281 clauses | Architecture surface | Owning ACs | Allocation |
@@ -34,9 +36,13 @@
 | 2 through 4 | Measured Bluezone receipts and profiler evidence | UX-286/AC-002 | Allocated |
 | 6 and 7 | Active campaign observation and RSI metric labels | UX-286/AC-003 | Allocated |
 
+| Issue #333 clauses | Architecture surface | Owning ACs | Allocation |
+| --- | --- | --- | --- |
+| Fresh authenticated launch, exact Q4/stock/seed and legal C-lane partition | Cockpit, Intent → Planner → Scheduler → paired Lab | UX-333/AC-001 through AC-003 | Allocated |
+
 ## Interface index
 
-The audit and visual fixes use the existing Cockpit routes. UX-286 extends the Cockpit snapshot with optional telemetry from retained artifacts.
+[UX-333-IF-001](UX-333/TASK.md#ux-333-if-001-r3) owns the fresh launch and cell identity. The audit and visual fixes use the existing Cockpit routes. UX-286 extends the Cockpit snapshot with optional telemetry from retained artifacts.
 
 ## System verification and unresolved inputs
 

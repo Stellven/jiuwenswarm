@@ -22,7 +22,7 @@ def _digest(value):
 MANIFEST = {'format': 'factory.pack-manifest/1', 'files': FILES}
 
 
-def prepare_ontology(source, destination):
+def prepare_ontology(source, destination, *, provenance='M2 Bluezone release gate #299'):
     # The portable hardware ID and shared target contracts stay canonical. The
     # wave's private compiler catalog binds only its release weight stratum.
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
@@ -37,10 +37,10 @@ def prepare_ontology(source, destination):
     target['title'] = 'Granite-4.0-H-Tiny Q4_K_M on Bluezone with F16 KV'
     target['given']['model'] = CHECKPOINT
     target['delivery']['model_checkpoint'] = {
-        'value': CHECKPOINT, 'resolution': 'required', 'source': 'M2 Bluezone release gate #299',
+        'value': CHECKPOINT, 'resolution': 'required', 'source': provenance,
     }
     clauses = {row['id']: row for row in target['contract']['requirements']}
-    clauses['c-quant-lock'].update(status='proposed', source='M2 Bluezone release gate #299',
+    clauses['c-quant-lock'].update(status='proposed', source=provenance,
                                    text='Keep Q4_K_M weights and F16 K/V in every measured arm.')
     clauses['c-quality']['baseline'] = f'stock llama-server on {CHECKPOINT}, temperature 0 (greedy), seed 42.'
     spec.write_text(yaml.safe_dump(target, sort_keys=False), encoding='utf-8')

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { CdrWaveSummary, CdrWavesPayload } from './cockpitApi';
+import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
 import type { HardwareModelProfileSpec } from './cockpitModel';
 
 interface CdrWaveCarryoverPanelProps {
@@ -312,6 +312,11 @@ export function CdrWaveCarryoverPanel({
               <span>
                 Wave Detail: <strong>{activeWave.label}</strong>
               </span>
+              {activeWave.status === 'failed' && (
+                <span className="ck-pill ck-pill-danger" data-testid="factory-runs-wave-status" data-variant="failed">
+                  Failed · retained evidence
+                </span>
+              )}
               <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.6 }}>
                 Shape: {activeWave.dimension_shape}
               </span>
@@ -345,6 +350,24 @@ export function CdrWaveCarryoverPanel({
               )}
             </div>
           </div>
+
+          {activeWave.status && !!activeWave.ir_artifacts?.length && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} data-testid="factory-runs-wave-artifacts">
+              {activeWave.ir_artifacts.map((artifact) => (
+                <a
+                  key={artifact.name}
+                  href={cockpitApi.waveArtifactUrl(activeWave.wave_id, artifact.name)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="ck-pill ck-pill-muted"
+                  data-testid="factory-runs-wave-artifact-link"
+                  data-variant={artifact.name}
+                >
+                  {artifact.label}
+                </a>
+              ))}
+            </div>
+          )}
 
           <div style={{ overflowX: 'auto' }}>
             <table className="ck-table">
@@ -394,7 +417,11 @@ export function CdrWaveCarryoverPanel({
                         <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
-                        {c.decode_tok_s !== null ? `${c.decode_tok_s.toFixed(1)} tok/s` : 'Planned'}
+                        {c.decode_tok_s !== null
+                          ? `${c.decode_tok_s.toFixed(1)} tok/s`
+                          : c.tier1_decode_tok_s !== undefined
+                            ? `${c.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`
+                            : 'Planned'}
                       </td>
                       <td style={{ minWidth: 210 }}>
                         {c.speedup_x !== null ? (

@@ -23,6 +23,8 @@ interface CdrWaveIntakeCardProps {
 
 const PRESET_SHAPES = ['4x2x2', '8x2x4', '1x2x8'] as const;
 const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
+const FRESH_BLUEZONE_PROMPT =
+  'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
 
 const PROMPT_PRESETS: Array<{
   label: string;
@@ -234,7 +236,10 @@ export function CdrWaveIntakeCard({
     }
   };
 
-  const startCockpitRun = async (iterations: number, deliveries: number, carryOver: boolean) => {
+  const freshBluezoneAvailable = targetProfile === 'bluezone-sm89'
+    && Boolean(document.querySelector('meta[name="jiuwen-cockpit-fresh-bluezone"]'));
+
+  const startCockpitRun = async (iterations: number, deliveries: number, carryOver: boolean, freshBluezone = false) => {
     if (!prompt.trim()) {
       setSubmitState({ tone: 'err', message: 'Enter a plain-English optimization prompt first.' });
       return;
@@ -245,16 +250,22 @@ export function CdrWaveIntakeCard({
       message: `Submitting ${iterations} × ${deliveries} deliveries to Cockpit...`,
     });
     try {
-      const res = await cockpitApi.startContinuousRun({
-        prompt: prompt.trim(),
-        target_profile: targetProfile,
-        iterations_k: iterations,
-        deliveries_per_run: deliveries,
-        ...profiling,
-        dimension_shape: intentPayload.dimension_shape,
-        carry_over_best: carryOver,
-        initial_parent_winner: parentWinner || null,
-      });
+      const selectedPrompt = freshBluezone && prompt === PROMPT_PRESETS[0].prompt
+        ? FRESH_BLUEZONE_PROMPT
+        : prompt.trim();
+      const res = await cockpitApi.startContinuousRun(
+        {
+          prompt: selectedPrompt,
+          target_profile: targetProfile,
+          iterations_k: iterations,
+          deliveries_per_run: deliveries,
+          ...(freshBluezone ? { weight_quant: 'Q4_K_M', kv_cache: 'f16' } : profiling),
+          dimension_shape: freshBluezone ? { C: 8, D: 1, R: 8 } : intentPayload.dimension_shape,
+          carry_over_best: carryOver,
+          initial_parent_winner: freshBluezone ? null : parentWinner || null,
+        },
+        freshBluezone,
+      );
       if (res.ok && res.campaign) {
         setLocalCampaign(res.campaign);
         setSubmitState({
@@ -277,7 +288,12 @@ export function CdrWaveIntakeCard({
         setSubmitState({ tone: 'err', message: 'A run is already active. Wait for it to finish, then try again.' });
         return;
       }
-      setSubmitState({ tone: 'err', message: 'The Cockpit could not start your run. Check the run status before trying again.' });
+      setSubmitState({
+        tone: 'err',
+        message: freshBluezone && res.status === 400 && res.detail
+          ? res.detail
+          : 'The Cockpit could not start your run. Check the run status before trying again.',
+      });
     } catch {
       setSubmitState({
         tone: 'err',
@@ -743,6 +759,18 @@ export function CdrWaveIntakeCard({
               >
                 <Play size={11} aria-hidden />
                 <span>Launch C×D×R Wave</span>
+              </button>
+            )}
+            {freshBluezoneAvailable && (
+              <button
+                type="button"
+                className="ck-btn ck-btn-l1"
+                disabled={isRunningCampaign || submitting}
+                onClick={() => void startCockpitRun(1, 64, false, true)}
+                data-testid="factory-runs-fresh-bluezone-submit"
+              >
+                <Play size={11} aria-hidden />
+                <span>Launch Q4_K_M · f16 KV · 8×1×8</span>
               </button>
             )}
             <button

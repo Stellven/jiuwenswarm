@@ -1,0 +1,29 @@
+kind: builder_spec
+base:
+  repo: https://github.com/ggml-org/llama.cpp
+change:
+  kind: cuda_decode_source
+  touches:
+    - ggml/src/ggml-cuda/ggml-cuda.cu
+    - ggml/src/ggml-cuda/mmvq.cu
+    - ggml/src/ggml-cuda/mmvf.cu
+    - ggml/src/ggml-cuda/quantize.cu
+    - ggml/src/ggml-cuda/norm.cu
+    - ggml/src/ggml-cuda/granite-moe-fuse.cu
+    - src/llama-context.cpp
+    - common/speculative.cpp
+configuration:
+  env:
+    LLAMA_BLUEZONE_CUDA_DECODE: '1'
+  source: Author one independent CUDA decode hypothesis in the task-owned checkout using the pinned parent and measured profile.
+engagement_checks:
+  - 'INFO after first eligible activation of the candidate path: bluezone_cuda_decode: active'
+correctness_obligations:
+  - Preserve the stock Q4_K_M checkpoint, f16 key and value caches, greedy sampling and all rejected-token rollback semantics.
+  - Preserve the incumbent dispatch for unsupported shapes, normal prefill, and when the gate is disabled.
+  - Require matched Tier-2 greedy outputs on both devices before declaring correctness or performance.
+rollback:
+  source: Set LLAMA_BLUEZONE_CUDA_DECODE=0 or remove the proposed source delta.
+acceptance:
+  type: performance
+modifies_region: [C_cuda_decode]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -21,6 +22,7 @@ from xml.etree import ElementTree
 
 import yaml
 
+from . import fresh_bluezone
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
@@ -184,18 +186,23 @@ class WaveExecutor:
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / '.gui-wave.lock').open('a') as lock:
+        with (self.root / '.gui-wave.lock').open('a') as lock, ExitStack() as stack:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('Another Cockpit worker owns the wave lab') from None
             directory.mkdir(mode=0o700)
             request = directory / 'wave-request.json'
-            outcome = directory / 'wave-result.json'
+            fresh = fresh_bluezone.MODE in spec
+            outcome = directory / ('worker-result.json' if fresh else 'wave-result.json')
             parent = self._parent(campaign, spec)
             write_json(request, dict(spec, wave_id=wave, campaign_id=campaign['campaign_id'], parent=parent))
-            env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+            stack.enter_context(self._publish_fresh_result(directory, fresh))
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+            if fresh_bluezone.MODE not in spec:
+                env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
             env.pop('COCKPIT_OPERATOR_TOKEN', None)
+            env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
             env.pop('COCKPIT_RELEASE_TOKEN', None)
             release = spec.get('release_gate')
             launch = {}
@@ -203,6 +210,8 @@ class WaveExecutor:
                 from .release_gate.deployment import ROOT
                 env['PYTHONPATH'] = str(ROOT)
                 launch = {'cwd': ROOT, 'pass_fds': (lock.fileno(),)}
+            elif fresh_bluezone.MODE in spec:
+                launch = {'pass_fds': (lock.fileno(),)}
             env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
             env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
@@ -230,6 +239,9 @@ class WaveExecutor:
                     (directory / 'worker.log').write_text(
                         sanitize(log.read().decode(errors='replace')), encoding='utf-8',
                     )
+            if fresh and any(path.is_symlink() for path in (outcome, directory / 'wave-handoff.json',
+                                                           directory / f'{wave}-leaderboard.json')):
+                raise ValueError('Fresh Bluezone result files must belong to this wave')
             result = read_object(outcome) if outcome.is_file() else {}
             if code or result.get('error'):
                 if release and result.get('release_error'):
@@ -247,11 +259,31 @@ class WaveExecutor:
             if release:
                 from .release_gate.evidence import wave_evidence
                 return dict(result, release_evidence=wave_evidence(directory, release, campaign['campaign_id']))
-            winner = _winner(handoff, board)
-            retained = result.get('winner') or {}
-            if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
-                raise ValueError('Worker winner does not match the certified leaderboard')
+            if fresh:
+                from .fresh_bluezone_evidence import certify
+
+                winner = certify(directory, handoff, board, spec[fresh_bluezone.MODE], result)
+                write_json(directory / 'wave-result.json', result)
+            else:
+                winner = _winner(handoff, board)
+                retained = result.get('winner') or {}
+                if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
+                    raise ValueError('Worker winner does not match the certified leaderboard')
             return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
+
+    @staticmethod
+    @contextmanager
+    def _publish_fresh_result(directory, fresh):
+        try:
+            yield
+        except Exception as exc:
+            if fresh:
+                from .fresh_bluezone_evidence import recover_custody
+
+                write_json(directory / 'wave-result.json',
+                           {'status': 'failed', 'wave_id': directory.name, 'error': str(exc)[:600]})
+                recover_custody(directory)
+            raise
 
     def _parent(self, campaign, spec):
         candidate = spec.get('resolved_parent_winner')
@@ -315,12 +347,12 @@ def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _delivery_sources(ctrl, task_id):
+def _delivery_sources(store, task_id, nodes=None):
     from . import lab_build, lab_manager, taskgraph
 
-    store = ctrl.store
     task = store.get_task(task_id)
-    nodes = taskgraph.plan_get(store, task_id)['nodes']
+    if nodes is None:
+        nodes = taskgraph.plan_get(store, task_id)['nodes']
     deliveries = []
     for node in nodes:
         if node.get('kind') != 'deliver' or node.get('state') != 'done':
@@ -359,7 +391,8 @@ def _delivery_sources(ctrl, task_id):
             if not all(lab_build.COMMIT.fullmatch(source[key]) for key in ('base_commit', 'head_tree')):
                 raise ValueError('Lab source bundle must identify exact Git objects')
             deliveries.append(dict(source=source, bundle=path, bundle_sha256=artifact['sha256'],
-                                   package_id=package_id, node_id=node['node_id']))
+                                   package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
+                                   custody_id=custody))
     return deliveries
 
 
@@ -412,6 +445,7 @@ def _retain_winner_source(directory, contender):
 
 async def execute_wave(spec, directory):
     from . import ai_planner, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph, tla_check
+    from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
@@ -434,19 +468,35 @@ async def execute_wave(spec, directory):
             raise ValueError('Release wave differs from its pinned deployment or workload')
         check_window(sha)
         quant = MODEL['quant']
-    if problems := runtime_problems('actor', model=ACTOR_MODEL):
+    fresh_pin = spec.get(fresh_bluezone.MODE)
+    measured = fresh_pin is not None
+    if measured:
+        if release or spec.get('parent') or spec.get('iteration') != 1 or spec.get('wave_id') != directory.name:
+            raise ValueError('Fresh Bluezone wave identity is invalid')
+        fresh_bluezone.request({key: spec[key] for key in fresh_bluezone.PUBLIC_FIELDS if key in spec})
+        fresh = fresh_bluezone.preflight(directory.parent)
+        if fresh.identity != fresh_pin:
+            raise ValueError('Bluezone inputs changed between Cockpit admission and worker launch')
+        quant = fresh.identity['model']['quant']
+    if problems := runtime_problems('actor', model=None if measured else ACTOR_MODEL):
         raise ValueError(', '.join(problems))
-    inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent)
+    if measured:
+        inputs = fresh.files
+    else:
+        inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent)
     gpus = _gpu_ids()
     check_isolation()
     with gpu_locks(gpus):
         pass  # Check availability before invoking any model. The lab takes fresh leases before measuring.
-    profile_bytes = inputs['profile'].read_bytes()
-    profile = json.loads(profile_bytes)
-    if not isinstance(profile, dict):
-        raise ValueError('Bluezone CUDA profile must be a JSON object')
-    timings(profile)
-    revision = _source_revision(spec, directory)
+    if measured:
+        revision = fresh.identity['seed']['commit']
+    else:
+        profile_bytes = inputs['profile'].read_bytes()
+        profile = json.loads(profile_bytes)
+        if not isinstance(profile, dict):
+            raise ValueError('Bluezone CUDA profile must be a JSON object')
+        timings(profile)
+        revision = _source_revision(spec, directory)
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
     # Estimate two shared steps and two steps per lane. Proof concurrency is
@@ -456,11 +506,18 @@ async def execute_wave(spec, directory):
         raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
     batches = deque((range(offset + 1, min(offset + batch_size, count) + 1), None)
                     for offset in range(0, count, batch_size))
-    if release:
+    if measured:
+        batches = deque((cells, None) for cells in fresh_bluezone.batches())
+        write_json(directory / 'requested-cells.json', {'cells': fresh_bluezone.CELLS})
+        write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
+    if release or measured:
         from .release_gate.ontology import prepare_ontology, verify_contract, verify_plan
 
         ontology = directory / 'ontology'
-        target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
+        if measured:
+            target_spec = prepare_ontology(intent_compiler.ontology_root(), ontology, provenance='M2 Cockpit #333')
+        else:
+            target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
     else:
         ontology = intent_compiler.ontology_root()
         target_spec = resolve_target_spec(BLUEZONE, ontology)
@@ -477,11 +534,18 @@ async def execute_wave(spec, directory):
         shutil.copytree(source_ontology, ontology, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.git'))
         shutil.copyfile(target_spec, ontology / 'examples/specs' / target_spec.name)
     profile_doc = directory / 'op-profile-sm89.md'
-    agent_profile = {key: value for key, value in profile.items() if key != 'command'}
-    profile_doc.write_text('# CUDA operation profile\n\n' + json.dumps(agent_profile, indent=2) + '\n',
-                           encoding='utf-8')
+    if measured:
+        agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit)
+        profile_bytes = (json.dumps(agent_profile, indent=2, allow_nan=False) + '\n').encode()
+        profile_doc.write_bytes(b'# Paired Bluezone decode profile\n\n' + profile_bytes)
+        profile_bytes = profile_doc.read_bytes()
+    else:
+        agent_profile = {key: value for key, value in profile.items() if key != 'command'}
+        profile_doc.write_text('# CUDA operation profile\n\n' + json.dumps(agent_profile, indent=2) + '\n',
+                               encoding='utf-8')
     provenance = []
     batch_failures = []
+    unsettled = None
 
     def record_failure(batch, phase, reason):
         batch_failures.append(dict(batch, phase=phase, reason=reason))
@@ -495,7 +559,12 @@ async def execute_wave(spec, directory):
     from . import gui_kernel_profile, kernel_profile
     profiling = kernel_profile.policy(spec.get('profiling', {}))
     feedback = gui_kernel_profile.feedback(directory, parent) if profiling else None
-    if parent:
+    if measured:
+        seed = fresh.identity['seed']
+        parent = {'id': fresh.seed['id'], 'wave_id': directory.name,
+                  'commit': seed['commit'], 'head_tree': seed['tree']}
+        source_basis = 'Build on the qualified seed. Compare all greedy results with paired stock.'
+    elif parent:
         source_basis = (
             'Base candidate source changes on the certified winner pinned in grounding provenance. '
             'Keep stock as the greedy-token parity reference.'
@@ -505,14 +574,18 @@ async def execute_wave(spec, directory):
             'Start from the pinned stock engine. This wave has no certified parent winner. '
             'Use stock for candidate lineage and as the greedy-token parity reference.'
         )
-    profile_context = json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
+    capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured else CAPSULES)
+    timing_context = (
+        'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
+        else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
+    )
     objective = (
         f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
-        f"Inspect CUDA timings per token: {profile_context}. "
-        f"Use these installed methodology capsules as relevant: {', '.join(CAPSULES)}. "
+        f"{timing_context} "
+        f"Use these installed methodology capsules as relevant: {', '.join(capsule_advice)}. "
         f"Requested C/D/R dimensions: {shape}."
     )
     if feedback:
@@ -527,51 +600,84 @@ async def execute_wave(spec, directory):
         batch_id = f'{directory.name}-batch{batch_index}'
         intent_id = intent_compiler.new_intent_id()
         intent_dir = directory / intent_id
+        goal = f'{objective} Candidate batch {batch_index}.'
+        batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id)
+        if retry_of:
+            batch['retry_of'] = retry_of
+        if measured:
+            goal += ' Original requested C/D/R cells in this batch: ' + json.dumps(cells)
+            batch_path = directory / f'batch-{batch_index}.json'
+            batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
+            write_json(batch_path, batch)
         grounding = {
             'schema': 'intent.task-input/1',
             'task_id': batch_id,
-            'intent': {'goal': f'{objective} Candidate batch {batch_index}.', 'kind_hint': 'improve'},
-            'anchors': {'target_spec': BLUEZONE, 'engine': {'repository': 'https://github.com/ggml-org/llama.cpp.git', **({'revision': revision} if revision else {})}},
+            'intent': {'goal': goal, 'kind_hint': 'improve'},
+            'anchors': {'target_spec': BLUEZONE, 'engine': {
+                'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
+            }},
             'execution_constraints': {'dimension_shape': shape},
         }
+        if measured:
+            grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity)
         status = await intent_compiler.compile_intent(
             grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
             docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
             delivery_mode='source_only', delivery_count=delivery_count,
-            parent_run=parent.get('wave_id'), parent_commit=parent.get('commit'),
+            parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
             parent_tree=parent.get('head_tree'),
         )
         _phase_succeeded(status, 'Intent Compiler')
         contract_path = intent_dir / 'contract.yaml'
-        contract = requirements.load(contract_path)
-        if release:
+        if measured:
+            raw_contract = contract_path.read_bytes()
+            contract = requirements.parse_text(raw_contract.decode('utf-8'))
+        else:
+            contract = requirements.load(contract_path)
+        if release or measured:
             verify_contract(contract, delivery_count)
+        if measured:
+            fresh_bluezone.verify_lineage(contract, fresh.identity)
         if revision and requirements.engine_info(contract)['revision'] != revision:
             raise ValueError('Compiled intent changed the pinned source revision')
         if requirements.target_info(contract)['profile'] != BLUEZONE:
             raise ValueError('Compiled intent resolved to a different target')
         plan_dir = directory / ai_planner.new_plan_id()
-        raw_contract = contract_path.read_bytes()
+        batch['plan_id'] = plan_dir.name
+        if measured:
+            batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
+            write_json(batch_path, batch)
+        else:
+            raw_contract = contract_path.read_bytes()
         planned = await ai_planner.synthesize(
             contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
             raw_contract_yaml=raw_contract,
             capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
-                            for item in CAPSULES],
+                            for item in capsule_advice],
         )
-        batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id, plan_id=plan_dir.name)
-        if retry_of:
-            batch['retry_of'] = retry_of
         if planned.get('state') != 'succeeded':
             reason = _planner_batch_failure(planned, plan_dir)
             if reason is None:
                 raise RuntimeError(f'Planner failed to admit {batch_id}; see retained status')
+            if measured:
+                batch['planner_failure'] = reason
+                write_json(batch_path, batch)
             record_failure(dict(batch, round=planned['round']), 'planner', reason)
             if reason == 'tlc_timeout' and delivery_count > 1:
                 # Replace only this unadmitted budget, with distinct attempt identities.
-                half = delivery_count // 2
-                batches.extendleft(((cells[half:], batch_id), (cells[:half], batch_id)))
+                left, right = fresh_bluezone.split(cells)
+                batches.extendleft(((right, batch_id), (left, batch_id)))
             continue
         graph_path = plan_dir / 'graph.json'
+        if measured:
+            graph_bytes = graph_path.read_bytes()
+            graph = json.loads(graph_bytes)
+            fresh_evidence.verify_planned_intent(graph, read_object(plan_dir / 'plan-record.json'),
+                                                 intent_id, batch['contract_sha256'])
+            batch['cells'] = fresh_bluezone.bind_cells(graph, cells)
+            leaves = set(batch['cells'])
+            batch['graph_sha256'] = hashlib.sha256(graph_bytes).hexdigest()
+            write_json(batch_path, batch)
         if release:
             leaves = verify_plan(read_object(graph_path), delivery_count)
             batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
@@ -583,9 +689,14 @@ async def execute_wave(spec, directory):
         home = directory / f'factory-{batch_index}'
         handoff = scheduler_handoff.ingest_graph_for_scheduler(
             graph_path, home, mode='live', source_intent_id=intent_id,
-            prepare_checkout=True,
+            prepare_checkout=True, **({'prepare_login': False} if measured else {}),
         )
         task_id = handoff['task_id']
+        if measured:
+            if handoff['source_contract_digest'] != batch['contract_sha256']:
+                raise ValueError('Bluezone Scheduler admitted a different Intent contract')
+            batch.update(task_id=task_id, run_id=handoff['run_id'], admitted=[], source_custody=[])
+            write_json(batch_path, batch)
         probe = Controller(home)
         try:
             task = probe.store.get_task(task_id)
@@ -595,14 +706,18 @@ async def execute_wave(spec, directory):
             raise ValueError('Scheduler task changed the pinned source revision')
         ctrl = Controller(home, grants=task['allowed_effects'])
         try:
-            if release:
+            if release or measured:
                 nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
-                    raise ValueError('Scheduler changed the bounded release delivery graph')
+                    raise ValueError('Scheduler changed the bounded delivery graph')
+            if measured:
+                ctrl.store.put_artifact(task_id, 'wave-kernel-profile', profile_bytes, 'text/markdown', None)
             ctrl.store.append_observation(task_id, {
+                **({'source_artifacts': ['wave-kernel-profile']} if measured else {}),
                 'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
                 'values': {'profile': sanitize(agent_profile), 'sha256': hashlib.sha256(profile_bytes).hexdigest()},
-                'limitations': 'Operator-supplied decode profile used to guide investigation.',
+                'limitations': ('Paired decode measurements on the configured stock and seed.' if measured
+                                else 'Operator-supplied decode profile used to guide investigation.'),
             })
             if feedback:
                 evidence_id = 'gui:' + kernel_profile.FILE
@@ -612,13 +727,36 @@ async def execute_wave(spec, directory):
                     raise ValueError('Parent profile changed during preparation')
                 ctrl.store.put_artifact(task_id, evidence_id, evidence, 'application/json', None)
                 ctrl.store.append_observation(task_id, dict(sanitize(feedback), source_artifacts=[evidence_id]))
-            scheduled = await ctrl.run(task_id)
+            if measured:
+                last_closed = []
+
+                def checkpoint(task_id):
+                    closed = [node for node in taskgraph.plan_get(ctrl.store, task_id)['nodes']
+                              if node['kind'] == 'deliver' and node['state'] == 'done']
+                    if closed != last_closed:
+                        fresh_evidence.retain_custody(ctrl.store, batch, batch_path, nodes=closed)
+                        last_closed[:] = closed
+
+                ctrl.store.plan_committed = checkpoint
+                try:
+                    scheduled = await ctrl.run(task_id)
+                finally:
+                    ctrl.store.plan_committed = None
+                    batch_deliveries = fresh_evidence.retain_custody(ctrl.store, batch, batch_path)
+            else:
+                scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
             if (outcome not in {'delivered', 'partial'} or scheduled.get('active_jobs')
                     or scheduled.get('pending_attempts')
                     or scheduled.get('paused') or scheduled.get('scheduler_end_record')):
-                raise RuntimeError(f'Scheduler did not settle {batch_id} with idle custody; see retained status')
-            batch_deliveries = _delivery_sources(ctrl, task_id)
+                unsettled = f'Scheduler did not settle {batch_id} with idle custody; see retained status'
+                if not measured or scheduled.get('active_jobs') or scheduled.get('pending_attempts'):
+                    raise RuntimeError(unsettled)
+            if measured:
+                batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
+                write_json(batch_path, batch)
+            else:
+                batch_deliveries = _delivery_sources(ctrl.store, task_id)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
@@ -631,13 +769,16 @@ async def execute_wave(spec, directory):
             if len(admitted) != len(set(admitted)) or not set(admitted) <= leaves:
                 raise ValueError('Factory delivered duplicate or unplanned release cells')
             batch.update(task_id=task_id, admitted=admitted, **release_pins)
-        if outcome == 'partial':
-            record_failure(batch, 'scheduler', 'partial')
+        if unsettled or outcome == 'partial':
+            record_failure(batch, 'scheduler', 'unsettled' if unsettled else 'partial')
         for row in batch_deliveries:
+            if measured:
+                row['measurement_delivery'] = fresh_evidence.measurement_delivery(batch, row)
+                deliveries.append(row)
             if revision and row['source']['base_commit'] != revision:
                 raise ValueError('Lab source bundle changed the pinned source revision')
             tree = row['source']['head_tree']
-            if tree not in head_trees:
+            if not measured and tree not in head_trees:
                 head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 if release:
@@ -648,9 +789,11 @@ async def execute_wave(spec, directory):
             events = telemetry.read_events(home, task_id)
             if any(event.get('tokens') for event in events):
                 observed_tokens.append(telemetry.summary(events)['metrics']['model_turns']['total_tokens'])
-        if release or batch_deliveries:
+        if release or measured or batch_deliveries:
             provenance.append(batch)
-    if not deliveries:
+        if unsettled:
+            break
+    if not deliveries and not measured:
         raise RuntimeError('No usable candidates survived batch admission; see retained batch and stage receipts')
     if len(deliveries) > count:
         raise ValueError('Scheduler exceeded the requested wave delivery budget')
@@ -661,6 +804,15 @@ async def execute_wave(spec, directory):
     builds = directory / 'builds'
     builds.mkdir()
     for row in deliveries:
+        if measured:
+            tree = row['source']['head_tree']
+            if tree in head_trees:
+                failure = {'id': row['id'], 'cell': row['cell'], 'quant': quant,
+                           'status': 'duplicate_source', 'stage1_ok': False, 'parity': False}
+                write_json(builds / f"{row['id']}.json", failure)
+                failures.append(failure)
+                continue
+            head_trees.add(tree)
         if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
             raise ValueError('Lab source bundle changed after batch admission')
         # Only this candidate's scratch directory is writable by its build.
@@ -669,7 +821,8 @@ async def execute_wave(spec, directory):
         try:
             build = await asyncio.to_thread(
                 lab_python, 'jiuwenswarm.factory.gui_wave_lab',
-                ('build', row['bundle'], cache, cuda), readonly=(row['bundle'], cuda),
+                ('build', row['bundle'], cache, cuda, *(['fresh'] if measured else [])),
+                readonly=(row['bundle'], cuda),
                 writable=(cache,), timeout=7200,
             )
             binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
@@ -677,28 +830,38 @@ async def execute_wave(spec, directory):
                 raise ValueError('Isolated build returned an invalid executable path')
             if lab_build.sha256_file(binary) != build['executable_sha256']:
                 raise ValueError('Isolated build executable differs from its receipt')
-            if release and (build.get('status') != 'succeeded' or build.get('image_built') is not False
+            if (release or measured) and (build.get('status') != 'succeeded' or build.get('image_built') is not False
                             or any(build.get(key) != row['source'][key] for key in ('base_commit', 'head_tree'))):
                 raise ValueError('Native build does not match the admitted source')
+            if measured:
+                build.setdefault('runtime', fresh.identity['seed_runtime'])
+                fresh_bluezone.runtime_launch(build['runtime'])
+                build['cell'] = row['cell']
+                build['delivery'] = row['measurement_delivery']
+                bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
+            if measured:
+                failure.update(cell=row['cell'], quant=quant)
             write_json(builds / f"{row['id']}.json",
                        {**failure, 'release_scope': row['release_scope']} if release else failure)
             failures.append(failure)
             continue
         if release:
             build['release_scope'] = row['release_scope']
-        write_json(builds / f"{row['id']}.json", build)
+        build_path = builds / f"{row['id']}.json"
+        write_json(build_path, build)
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
+        if measured:
+            candidate['runtime'] = build['runtime']
+            candidate['runtime_libraries'] = build['runtime_libraries']
+            candidate['measurement_delivery'] = dict(row['measurement_delivery'],
+                                                     build_sha256=lab_build.sha256_file(build_path))
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
-    if not contenders:
+    if not contenders and not measured:
         raise RuntimeError('No admitted candidate built successfully; see build receipts')
-    if release:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
-    else:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
@@ -709,14 +872,30 @@ async def execute_wave(spec, directory):
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'],
-             **({'release_scope': row['release_scope']} if release else {})}
+             **({'release_scope': row['release_scope']} if release else {}),
+             **({'cell': row['cell']} if measured else {})}
             for row in deliveries
         ],
         'pipeline': provenance, 'profile_sha256': hashlib.sha256(profile_bytes).hexdigest(),
     }
     if batch_failures:
         handoff['batch_failures'] = batch_failures
-    board = {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
+    board_path = directory / f'{directory.name}-leaderboard.json'
+
+    def leaderboard(results):
+        return {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
+
+    if measured:
+        handoff.update(requested_cells=fresh_bluezone.CELLS, fresh_inputs=fresh.identity)
+        write_json(directory / 'wave-handoff.json', handoff)
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit,
+                                          fresh=fresh.identity,
+                                          checkpoint=lambda rows: write_json(board_path, leaderboard(rows)))
+    elif release:
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
+    else:
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
+    board = leaderboard(results)
     if release:
         handoff['release_gate'] = release
         handoff['scope'] = board['scope'] = scope
@@ -729,6 +908,13 @@ async def execute_wave(spec, directory):
         write_json(directory / f'{directory.name}-leaderboard.json', board)
         write_json(directory / 'wave-handoff.json', handoff)
         return {'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id']}
+    if measured:
+        write_json(board_path, board)
+        if unsettled:
+            raise RuntimeError(unsettled)
+        fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
+        if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
+            raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
     ranked = _ranked(handoff, board)
     winner = ranked[0]
     if profiling:
@@ -745,6 +931,7 @@ async def execute_wave(spec, directory):
                                        ranked, profiling)
     return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id'],
             'winner': {**({'kernel_profile': refs[winner['id']]} if refs else {}),
+                       **({'cell': winner['cell'], 'quant': quant} if measured else {}),
                        'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
                        'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}
 

@@ -10,6 +10,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -40,6 +41,25 @@ from jiuwenswarm.gateway.channel_manager.web.factory_planner_http import (
 )
 
 PREFIX = '/api/factory/cockpit'
+FRESH_BLUEZONE_ROUTE = PREFIX + '/continuous-runs/fresh-bluezone'
+
+
+def _check_fresh_operator(request: Request):
+    if not getattr(request.state, 'cockpit_operator_authenticated', False):
+        raise HTTPException(403, 'Fresh Bluezone launch requires an authenticated writable operator Cockpit')
+    check_origin(request)
+    origin = request.headers.get('origin')
+    if origin:
+        try:
+            parsed = urlsplit(origin)
+            same = (parsed.scheme == request.url.scheme and parsed.hostname == request.url.hostname
+                    and (parsed.port or (443 if parsed.scheme == 'https' else 80))
+                    == (request.url.port or (443 if request.url.scheme == 'https' else 80))
+                    and not (parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password))
+        except ValueError:
+            same = False
+        if not same:
+            raise HTTPException(403, 'Fresh Bluezone launch requires the Cockpit origin')
 
 
 async def _read_optional_json(request: Request, *, max_bytes: int = MAX_BODY) -> dict[str, Any]:
@@ -197,6 +217,14 @@ class FactoryCockpitService:
                                     {'state': exc.state, 'reason': exc.reason}) from None
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
+    def start_fresh_bluezone(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return public_cockpit_value(self.continuous_controller.start_campaign(payload, fresh=True),
+                                        extra_secrets=self._secrets())
+        except (OSError, ValueError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else 'Fresh Bluezone prerequisites are unavailable'
+            raise HTTPException(400, public_cockpit_value(detail, extra_secrets=self._secrets())) from None
+
     def stop_continuous_run_after_current(self, campaign_id: str) -> dict[str, Any]:
         try:
             res = self.continuous_controller.stop_after_current(campaign_id)
@@ -345,17 +373,26 @@ def attach_cockpit_routes(
         check_origin(request)
         payload = await _read_optional_json(request, max_bytes=16384)
         prepare = getattr(request.state, 'prepare_release', None)
-        if prepare is None:
-            return await call(resolved_service.start_continuous_run, payload)
-        release = await call(prepare, payload)
-        return await call(resolved_service.start_continuous_run, payload, release)
+        if prepare is not None:
+            release = await call(prepare, payload)
+            return await call(resolved_service.start_continuous_run, payload, release)
+        if {'weight_quant', 'kv_cache'} & payload.keys():
+            _check_fresh_operator(request)
+            return await call(resolved_service.start_fresh_bluezone, payload)
+        return await call(resolved_service.start_continuous_run, payload)
+
+    @app.post(FRESH_BLUEZONE_ROUTE)
+    async def cockpit_fresh_bluezone_start(request: Request):
+        _check_fresh_operator(request)
+        payload = await _read_optional_json(request, max_bytes=16384)
+        return await call(resolved_service.start_fresh_bluezone, payload)
 
     @app.post(PREFIX + '/continuous-runs/{campaign_id}/stop-after-current')
     async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):
         check_origin(request)
         return await call(resolved_service.stop_continuous_run_after_current, campaign_id)
 
-    @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename}')
+    @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename:path}')
     async def cockpit_wave_artifact(wave_id: str, filename: str):
         path = await call(resolved_service.wave_artifact_path, wave_id, filename)
         suffix = path.suffix.lower()
