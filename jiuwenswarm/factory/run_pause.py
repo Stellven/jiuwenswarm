@@ -94,11 +94,15 @@ def pause(host, task_id, reason, by='operator', cancel_jobs=False, *, condition=
 
 def resume(host, task_id, reason='', by='operator'):
     """Record the end of the pause in force; None when the run is not paused."""
-    now = current(host, task_id)
-    if not now:
-        return None
-    record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator', by=by,
-                                         at=time.time(), pause=now['obs_id']))
+    from .scheduler import require_reconciled_dispatches
+
+    with host._transaction():
+        now = current(host, task_id)
+        if not now:
+            return None
+        require_reconciled_dispatches(host, task_id)
+        record = _record(host, task_id, dict(action='resume', reason=(reason or '').strip() or 'resumed by operator',
+                                             by=by, at=time.time(), pause=now['obs_id']))
     path = Path(host.home, FILE)
     if path.exists() and path.read_text(encoding='utf-8').startswith(f'# Run paused: {task_id}\n'):
         path.unlink()

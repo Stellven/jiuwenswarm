@@ -119,6 +119,9 @@ async def test_uncertain_dispatch_cannot_reopen_scheduler_turn(offline_bridge, t
         assert scheduler.reconcile_turns(reopened, TASK) == []
         assert run_pause.current(reopened, TASK)['obs_id'] == pause['obs_id']
         assert not controller._run_scheduler_node(TASK, controller._load(TASK), NODE)
+        with pytest.raises(ValueError, match='Reconcile Scheduler turn'):
+            controller.lift_pause(TASK, 'Ordinary resume')
+        assert run_pause.current(reopened, TASK)['obs_id'] == pause['obs_id']
         operator_patch(reopened, TASK, 'hold', NODE, 'Reconcile retained dispatch evidence')
         controller.lift_pause(TASK, 'Dispatch evidence reviewed and node held')
         assert scheduler.reconcile_turns(reopened, TASK) == []

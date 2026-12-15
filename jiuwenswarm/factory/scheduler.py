@@ -1317,6 +1317,33 @@ def seal_admitted_turn(store, task_id, node_id):
     return sealed
 
 
+def require_reconciled_dispatches(host, task_id):
+    """Block a run resume while an unacknowledged Scheduler turn could be replayed."""
+    from .run_pause import KIND
+    from .scheduler_actions import failures
+
+    resumed_at = max((rowid for _, values, rowid in _host_records(host, task_id, KIND)
+                      if values['action'] == 'resume'), default=0)
+    pending = [dict(values, obs_id=obs_id) for obs_id, values, rowid in _host_records(host, task_id, TURN_END_KIND)
+               if rowid > resumed_at and (values.get('client_request_ids') or values.get('tool_call_ids'))]
+    if not pending:
+        return
+    nodes = {node['node_id']: node for node in _graph(host, task_id)['nodes']}
+    # A held node ordinarily cannot run, but an open merge conflict can still offer a revise turn.
+    revise_nodes = {item['node_id'] for item in failures(host, task_id)}
+    for turn in pending:
+        node_id = turn['node_id']
+        node = nodes.get(node_id)
+        if node is None or node['state'] in {'done', 'cancelled', 'superseded'}:
+            continue
+        if node.get('hold') and node_id not in revise_nodes:
+            continue
+        raise ValueError(
+            f'Reconcile Scheduler turn {turn["turn_id"]} for node {node_id} before resuming. '
+            f'Hold the node or resolve it using outcome receipt {turn["obs_id"]}.'
+        )
+
+
 def reconcile_turns(store, task_id, running=()):
     """Close the turns a stopped controller left open (outcome from the records, else interrupted). Turns on the
     nodes in ``running`` are still in flight in this controller (a parallel run) and stay open."""
