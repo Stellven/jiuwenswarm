@@ -1,5 +1,6 @@
 """Host isolation and exclusive device leases for Bluezone lab processes."""
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -13,13 +14,22 @@ import sysconfig
 
 
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+_shared_leases = ContextVar('bluezone_shared_leases', default={})
+
+
+class GpuLeaseBusy(RuntimeError):
+    def __init__(self, gpu):
+        self.gpu = gpu
+        super().__init__(f'Bluezone GPU is already reserved ({gpu})')
 
 
 @contextmanager
-def gpu_locks(gpus):
-    root = os.environ.get('FACTORY_GPU_LOCK_DIR')
+def gpu_locks(gpus, *, lock_dir=None):
+    root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
+    root = Path(root).absolute()
+    leased = _shared_leases.get()
     leases = []
     with ExitStack() as stack:
         try:
@@ -28,6 +38,9 @@ def gpu_locks(gpus):
             for gpu in sorted(set(gpus)):
                 if not GPU_UUID.fullmatch(gpu):
                     raise ValueError('GPU locks require NVIDIA GPU UUIDs')
+                if (root, gpu) in leased:
+                    leases.append(leased[root, gpu])
+                    continue
                 fd = os.open(f'{gpu}.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
                 stack.callback(os.close, fd)
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -35,11 +48,25 @@ def gpu_locks(gpus):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 leases.append(fd)
         except BlockingIOError as exc:
-            raise RuntimeError(f'Bluezone GPU is already reserved ({gpu})') from exc
+            raise GpuLeaseBusy(gpu) from exc
         except OSError as exc:
             raise RuntimeError('Bluezone GPU lock directory or provisioned lock file is unavailable') from exc
         # Inherit the same open file descriptions in supervised native children.
         yield tuple(leases)
+
+
+@contextmanager
+def share_gpu_locks(gpus, *, lock_dir=None):
+    """Allow a synchronous runner to reuse its already-held Bluezone locks."""
+    root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
+    gpus = sorted(set(gpus))
+    with gpu_locks(gpus, lock_dir=root) as leases:
+        root = Path(root).absolute()
+        token = _shared_leases.set({**_shared_leases.get(), **{(root, gpu): fd for gpu, fd in zip(gpus, leases)}})
+        try:
+            yield leases
+        finally:
+            _shared_leases.reset(token)
 
 
 def sandbox(*, readonly=(), writable=(), devices=()):
