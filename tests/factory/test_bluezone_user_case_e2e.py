@@ -137,7 +137,7 @@ def test_uc3_bluezone_target_spec_uses_logical_checkpoint(monkeypatch):
     (3, "Make generation faster from the last winner. Keep granite-4.0-h-tiny-Q2_K.gguf and f16 KV."),
 ], ids=["stock", "winner", "later-winner-with-checkpoint-name"])
 def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
-    iteration, prompt, tmp_path, monkeypatch,
+    iteration, prompt, tmp_path, monkeypatch, wave_java,
 ):
     monkeypatch.delenv("FACTORY_TARGET_SPEC_ROOT", raising=False)
     monkeypatch.delenv("FACTORY_ONTOLOGY_DIR", raising=False)
@@ -146,6 +146,7 @@ def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
     monkeypatch.setenv("FACTORY_BLUEZONE_ENGINE_REVISION", stock_revision)
     profile = tmp_path / "op-profile.json"
     profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [1536, 1, 1, 1], "gpu_us_per_token": 12.0}]}))
+    monkeypatch.setenv("FACTORY_ACTOR_MODEL", gui_wave_executor.ACTOR_MODEL)
     monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
     monkeypatch.setattr(gui_wave_executor, "_inputs", lambda _: {"profile": profile})
     monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: ["gpu-0", "gpu-1"])

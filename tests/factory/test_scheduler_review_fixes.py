@@ -86,7 +86,10 @@ def reject_profile(store):
                 dict(output='profile', status='fail', evidence='Repair the candidate configuration')], issues=[]))
 
     report = store.append_observation('rv', dict(kind='profile_pair', values=pair_v2()))
-    candidates = {'profile': {'refs': {'evidence_ids': [report['obs_id']]}}}
+    # Qualification requires the exact profile pair. The review cites the node's observation of that pair.
+    observed = store.append_observation('rv', dict(kind='profile', values=dict(
+        node_id='integrate', report_id=report['obs_id'], **report['values'])))
+    candidates = {'profile': {'refs': {'evidence_ids': [observed['obs_id']]}}}
     checks = node_check.NodeChecks(store, reviewer=RejectProfile())
     signed = checks.start('rv', 'integrate', f'cc:{PROFILE_CC}', candidates=candidates,
                           step_claim='Inspect the candidate configuration', background=False)

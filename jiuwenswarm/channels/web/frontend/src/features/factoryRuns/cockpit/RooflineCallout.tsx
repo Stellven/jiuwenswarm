@@ -66,7 +66,7 @@ export function RooflineCallout({ x, y, label, markers }: Callout) {
         stroke="#ffffff"
         strokeWidth="2"
         paintOrder="stroke"
-        fontSize="10"
+        fontSize="13"
         fontWeight="800"
         fontFamily="SF Mono,Menlo,monospace"
         data-testid="factory-runs-roofline-callout"

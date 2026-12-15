@@ -8,26 +8,37 @@ import re
 from typing import Any, Literal, get_args
 
 _VENDOR_PREFIXES = frozenset(
-    "meta openai google anthropic nvidia microsoft alibaba xiaomi moonshot zhipu mistralai huggingface ggml".split()
+    "meta openai google anthropic nvidia microsoft alibaba xiaomi moonshot zhipu mistralai huggingface ggml ibm".split()
 )
 GENERIC_ALIAS_STOP = frozenset(
     "model open flash base chat instruct spark dgx next test target on the for and with one nvidia meta local "
     "laptop pc gpu cpu gb tb ram vram gguf mxfp4 nvfp4 bf16 fp16 fp8 int4 iq2 iq3 xxs mopd measured reported "
-    "env hw spec compact generic openai reference full".split()
+    "env hw spec compact generic openai reference full bluezone sm89 rtx 4080 super ada lovelace gddr6x ddr5 ibm".split()
 )
 _NON_VARIANT_SUFFIXES = frozenset(
     "gguf safetensors compact smoke baseline full preload improve deliver build target spec on dgx spark pc "
-    "local laptop model weights pack quant uniform ud hf org ggml run test bench eval config profile harness".split()
+    "local laptop model weights pack quant uniform ud hf org ggml run test bench eval config profile harness "
+    "bluezone sm89 rtx 4080 super".split()
 )
 _NON_MODEL_STOP = frozenset(
-    "arm64 x86-64 linux-arm64 2-bit 4-bit 8-bit 16-bit 4k-context 8k-context pp512 tg32 tg64".split()
+    "arm64 x86-64 linux-arm64 2-bit 4-bit 8-bit 16-bit 4k-context 8k-context pp512 tg32 tg64 bluezone-sm89 "
+    "spark-gb10 jetson-orin".split()
 )
 _ENG_PREFIX_STOP = frozenset(
     "align page hugetlb timeout buf cache stride block chunk ring ttl limit batch ctx mem kv seq tok step iter "
     "run port cpu gpu".split()
 )
 _UNKNOWN_PREFIX_STOP = _ENG_PREFIX_STOP | frozenset(
-    "dgx spark cuda gb10 sm arm64 x86 linux ram vram gb tb mb kb gib mib kib tib hw pc laptop".split()
+    "dgx spark cuda gb10 sm sm89 sm121 sm87 arm64 x86 linux ram vram gb tb mb kb gib mib kib tib hw pc laptop "
+    "bluezone rtx 4080 super jetson orin ddr5 gddr6x".split()
+)
+_TIER_PREFIX_STOP = frozenset(
+    "extra super ultra sub non pre post semi quasi pseudo micro macro mini multi single dual double triple "
+    "auto self re un co de in out off on opt bit low high fast slow cold warm full half fine coarse long short "
+    "wide deep thin thick dense sparse mixed fixed open closed free shared local remote native static dynamic "
+    "linear causal greedy exact lossless quantized default baseline stock custom target source host device "
+    "discrete unified peak decode prefill prompt output input eval test smoke bench held zero one two three "
+    "four eight very too over".split()
 )
 _PROSE_PREFIX_STOP = frozenset(
     "a about above active after all an and approx are around at baseline before below benchmark both build by "
@@ -91,7 +102,13 @@ _VARIANT_QUAL_UNAMBIG_RE = re.compile(
     re.IGNORECASE,
 )
 _VARIANT_QUAL_AMBIG_RE = re.compile(
-    r"(\s+(max|flash|mini|ultra))(?![A-Za-z0-9-])",
+    r"(\s+(max|flash|mini|ultra|tiny|small|medium|large))(?![A-Za-z0-9-])",
+    re.IGNORECASE,
+)
+_SIZE_PROSE_FOLLOW = re.compile(
+    r"\s+(?:batch(?:es|ing)?|prompts?|contexts?|models?|weights?|buffers?|chunks?|blocks?|inputs?|outputs?|"
+    r"tokens?|requests?|sizes?|latenc|memory|vram|ram|overhead|footprint|delta|gain|drop|change|diff|gap|"
+    r"slice|subset|sample|set|file|pack|shard|kv|cache|layer|head|scale|budget|cap|limit|window)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _AMBIG_PROSE_FOLLOW_RE: dict[str, re.Pattern[str]] = {
@@ -104,6 +121,10 @@ _AMBIG_PROSE_FOLLOW_RE: dict[str, re.Pattern[str]] = {
     ),
     "mini": re.compile(r"\s+batch(?:es|ing)?(?![A-Za-z0-9])", re.IGNORECASE),
     "ultra": re.compile(r"\s+(?:low|fast|high|long|short|wide|dense|sparse)(?![A-Za-z0-9])", re.IGNORECASE),
+    "tiny": _SIZE_PROSE_FOLLOW,
+    "small": _SIZE_PROSE_FOLLOW,
+    "medium": _SIZE_PROSE_FOLLOW,
+    "large": _SIZE_PROSE_FOLLOW,
 }
 _MODEL_SIZE_NEXT_RE = re.compile(
     r"\s+(?:(?:\d+x)?\d+(?:\.\d+)?[bm])(?![A-Za-z0-9.-])",
@@ -111,7 +132,7 @@ _MODEL_SIZE_NEXT_RE = re.compile(
 )
 _VARIANT_TAIL_STEP_RE = re.compile(
     r"(\s+(?:"
-    r"(?:(?P<unambig>pro|coder|omni|vl|turbo|nano|lite|mopd)|(?P<ambig>max|flash|mini|ultra))(?![A-Za-z0-9-])"
+    r"(?:(?P<unambig>pro|coder|omni|vl|turbo|nano|lite|mopd)|(?P<ambig>max|flash|mini|ultra|tiny|small|medium|large))(?![A-Za-z0-9-])"
     r"|(?P<ver>v\d+(?:\.\d+)*|(?:\d+x)?\d+(?:\.\d+)?[bm]|\d+\.\d+|\d{1,2})(?![A-Za-z0-9.-])"
     r"))",
     re.IGNORECASE,
@@ -124,16 +145,115 @@ _HYPHEN_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9._-])([a-z][a-z0-9]*(?:[-_.][a-z0-9]+){0,8}[-_](?:\d+x)?\d+(?:\.\d+)?[bm](?:[-_][a-z0-9]+)?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_HYPHEN_VER_TIER_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])([a-z][a-z0-9]*(?:[-_.][a-z0-9]+){0,4}[-_]v?\d+(?:\.\d+)*(?:[-_][a-z0-9]+){0,3}[-_]"
+    r"(?:tiny|micro|nano|mini|small|medium|large|pro|ultra|lite|turbo|omni|flash|coder|instruct|chat|thinking))"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_HYPHEN_TIER_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])([a-z][a-z0-9]{2,}(?:[-_.][a-z0-9]+){0,4}[-_]"
+    r"(?:tiny|micro|nano|mini|small))(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _SPACED_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9._-])([A-Za-z][A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+){0,8}(?:\s+v?\d+(?:\.\d+)?)?\s+(?:\d+x)?\d+(?:\.\d+)?[BM])(?![A-Za-z0-9])",
 )
+_SPACED_TIER_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])([A-Z][A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+){0,4}\s+v?\d+(?:\.\d+)*(?:\s+[A-Z])?\s+"
+    r"(?:Tiny|Micro|Nano|Mini|Small|Medium|Large))(?![A-Za-z0-9])",
+)
 _EXTERNAL_FAMILY_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9])((?:deepseek|kimi|glm|llama|mixtral|mistral|gemma|gpt|claude|gemini|grok|phi|"
-    r"internlm|baichuan|nemotron|olmo|starcoder|codellama|vicuna|zephyr|dbrx|jamba|smollm|minimax|hunyuan|doubao)"
+    r"internlm|baichuan|nemotron|olmo|starcoder|codellama|vicuna|zephyr|dbrx|jamba|smollm|minimax|hunyuan|doubao|granite)"
     r"(?:[-_\s]+(?:v\d+(?:\.\d+)*|[rkmg]\d+(?:\.\d+)*|\d+(?:\.\d+)+[a-z]?|\d+[a-z]?|(?:\d+x)?\d+(?:\.\d+)?[bm]|"
-    r"scout|maverick|large|small|mini|nano|pro|ultra|flash|turbo|omni|coder|distill|sonnet|opus|haiku))"
+    r"scout|maverick|large|medium|small|mini|nano|tiny|micro|pro|ultra|flash|turbo|omni|coder|distill|sonnet|opus|haiku))"
     r"(?:[-_][a-z0-9]+(?:\.[0-9]+)*)*)(?![A-Za-z0-9])",
     re.IGNORECASE,
+)
+
+_HAS_TIER_WORD_RE = re.compile(r"(?:tiny|micro|nano|mini|small|medium|large)", re.IGNORECASE)
+_ANY_HARDWARE_HINT_RE = re.compile(
+    r"(?:bluezone|rtx|4080|sm_?(?:87|89|121)|spark|gb10|jetson|orin|pc|laptop|h100|h200|a100|b100|b200|l40|v100|t4|mi300|mi250)",
+    re.IGNORECASE,
+)
+
+# Canonical hardware platform mention patterns (evaluated on text with recognized model spans masked).
+_HARDWARE_MENTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "bluezone-sm89",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            r"(?P<disp1>bluezone(?:[-_\s]+sm_?89)?"
+            r"|geforce\s+rtx\s+4080(?:\s+super)?"
+            r"|rtx[\s_-]*4080(?:[\s_-]*super)?"
+            r"|4080[\s_-]+super"
+            r"|sm_?89)"
+            r"|\bon\s+(?:(?:\d+\s*[x×]\s*)?(?:an?\s+|one\s+)?)?(?P<disp2>4080)"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "spark-gb10",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?P<disp1>"
+            r"dgx[\s_-]*spark"
+            r"|spark[\s_-]*gb10"
+            r"|tpc-spark-\d+"
+            r"|gb10"
+            r"|sm_?121"
+            r"|(?<!muse[\s_-])spark(?![\s_-]*(?:open|kit|pack))"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "jetson-orin",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?P<disp1>"
+            r"jetson(?:[\s_-]+(?:agx[\s_-]+)?orin(?:[\s_-]+(?:nano|nx|agx))?)?"
+            r"|agx[\s_-]+orin"
+            r"|orin(?:[\s_-]+(?:nano|nx|agx))?"
+            r"|sm_?87"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pc-12g-64g",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            r"(?P<disp1>pc-12g-64g|strata[\s_-]+pc)"
+            r"|\bon\s+(?:(?:a|one|the)\s+)?(?P<disp2>pc)\b"
+            r"|(?P<disp3>pc)(?=\s+(?:gpu|target|machine)\b)"
+            r"|(?:(?<=^)|(?<=[;,]\s))(?P<disp4>pc)(?=\s*$|\s*[;,])"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "local-laptop",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:"
+            r"(?P<disp1>local[\s_-]+laptop)"
+            r"|\bon\s+(?:(?:a|my|the)\s+)?(?P<disp2>laptop)\b"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "external",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?P<disp1>"
+            r"geforce\s+rtx\s+(?:30[6789]0|40[679]0|50[789]0)(?:\s+(?:ti|super))?"
+            r"|rtx[\s_-]*(?:30[6789]0|40[679]0|50[789]0)(?:[\s_-]*(?:ti|super))?"
+            r"|nvidia[\s_-]+(?:h100|h200|a100|b100|b200|l40s?|v100|t4)"
+            r"|h100|h200|a100|b100|b200|l40s|mi300x?|mi250x?"
+            r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 
@@ -251,8 +371,112 @@ def _expand_ident_tokens(text_low: str) -> set[str]:
     return tokens
 
 
+def canonical_hardware_key(hw_id: str, hw_title: str = "") -> str:
+    """Map a hardware ID/title to a canonical hardware platform key for fail-closed comparison."""
+    combined = f"{hw_id or ''} {hw_title or ''}".lower()
+    if any(tok in combined for tok in ("bluezone-sm89", "bluezone", "sm_89", "sm89", "4080")):
+        return "bluezone-sm89"
+    if any(tok in combined for tok in ("dgx-spark", "dgx spark", "spark-gb10", "gb10", "sm_121", "sm121")):
+        return "spark-gb10"
+    if any(tok in combined for tok in ("jetson-orin", "jetson orin", "jetson", "orin", "sm_87", "sm87")):
+        return "jetson-orin"
+    if any(tok in combined for tok in ("pc-12g-64g", "strata-pc", "strata pc")):
+        return "pc-12g-64g"
+    if "local-laptop" in combined or "local laptop" in combined:
+        return "local-laptop"
+    return str(hw_id or "").split("/", 1)[-1].lower()
+
+
+def extract_hardware_aliases(hw_doc_or_id: dict[str, Any] | str, *, title: str = "") -> set[str]:
+    """Extract case-insensitive hardware aliases from a hardware ID, title, and compute-unit properties."""
+    if isinstance(hw_doc_or_id, dict):
+        hw_id = str(hw_doc_or_id.get("id") or "")
+        hw_title = str(hw_doc_or_id.get("title") or title or "")
+        units = hw_doc_or_id.get("compute_units") or []
+    else:
+        hw_id = str(hw_doc_or_id or "")
+        hw_title = str(title or "")
+        units = []
+    aliases = extract_aliases(hw_id, include_hardware_tokens=True)
+    blob_parts = [hw_id, hw_title]
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        props = unit.get("properties") or {}
+        if not isinstance(props, dict):
+            continue
+        for key in ("model", "architecture", "soc", "sm"):
+            val = _raw_val(props.get(key))
+            if isinstance(val, str) and val.strip():
+                blob_parts.append(val.strip())
+    blob = " ".join(blob_parts).lower()
+    for canon_key, pat in _HARDWARE_MENTION_PATTERNS:
+        if canon_key == "external":
+            continue
+        for m in pat.finditer(blob):
+            tok = next((v for v in m.groupdict().values() if v), "").strip()
+            if tok and len(tok) >= 2:
+                aliases.add(tok)
+    key = canonical_hardware_key(hw_id, hw_title)
+    if key == "bluezone-sm89":
+        aliases.update({"bluezone", "bluezone-sm89", "sm89", "sm_89", "rtx", "4080", "rtx 4080", "4080 super", "rtx 4080 super"})
+    elif key == "spark-gb10":
+        aliases.update({"dgx", "spark", "dgx-spark", "dgx spark", "gb10", "spark-gb10", "sm121", "sm_121"})
+    elif key == "jetson-orin":
+        aliases.update({"jetson", "orin", "jetson-orin", "jetson orin", "sm87", "sm_87"})
+    return aliases
+
+
+def _extract_hardware_mentions_cleaned(
+    cleaned: str,
+    model_spans: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+) -> list[tuple[str, str]]:
+    """Extract deduplicated ``(canonical_hw_key, display)`` mentions after masking recognized model spans."""
+    if not cleaned or _ANY_HARDWARE_HINT_RE.search(cleaned) is None:
+        return []
+    if model_spans:
+        chunks: list[str] = []
+        pos = 0
+        n = len(cleaned)
+        for s, e in model_spans:
+            lo, hi = max(pos, s), min(n, e)
+            if lo > pos:
+                seg = cleaned[pos:lo]
+                if seg.strip():
+                    chunks.append(seg)
+            if hi > pos:
+                pos = hi
+        if pos < n:
+            seg = cleaned[pos:]
+            if seg.strip():
+                chunks.append(seg)
+        text = " ".join(chunks)
+        if not text or _ANY_HARDWARE_HINT_RE.search(text) is None:
+            return []
+    else:
+        text = cleaned
+    occupied: list[tuple[int, int]] = []
+    out: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for canon_key, pat in _HARDWARE_MENTION_PATTERNS:
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if any(not (e <= os or s >= oe) for os, oe in occupied):
+                continue
+            disp = next((v for v in m.groupdict().values() if v), m.group(0)).strip()
+            if not disp:
+                continue
+            occupied.append((s, e))
+            eff_key = f"external:{re.sub(r'[^a-z0-9]+', '-', disp.lower()).strip('-')}" if canon_key == "external" else canon_key
+            pair_key = (eff_key, disp.lower())
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                out.append((eff_key, disp))
+    return out
+
+
 def compute_target_identity(target: dict[str, Any]) -> dict[str, Any]:
-    """Compute structured identity tokens and pinned pack formats once for a catalog target."""
+    """Compute structured identity tokens, hardware key, and pinned pack formats once for a catalog target."""
     model_id = str(target.get("model") or "")
     model_stem = model_id.split("/", 1)[-1].lower()
     family = _model_family_from_id(model_id)
@@ -266,12 +490,16 @@ def compute_target_identity(target: dict[str, Any]) -> dict[str, Any]:
     tokens = _expand_ident_tokens(id_blob.lower())
     if family:
         tokens.add(family)
-    return {"family": family, "tokens": tokens, "pack_norms": {n for n, _ in packs}, "pack_displays": [d for _, d in packs]}
+    hw_key = canonical_hardware_key(str(target.get("hardware") or ""), str(target.get("hardware_title") or ""))
+    return {
+        "family": family, "tokens": tokens, "pack_norms": {n for n, _ in packs},
+        "pack_displays": [d for _, d in packs], "hw_key": hw_key,
+    }
 
 
 def _target_identity(target: dict[str, Any]) -> dict[str, Any]:
     ident = target.get("identity")
-    return ident if isinstance(ident, dict) and "family" in ident else compute_target_identity(target)
+    return ident if isinstance(ident, dict) and "family" in ident and "hw_key" in ident else compute_target_identity(target)
 
 
 def build_binding_catalog(ws: Any) -> dict[str, Any]:
@@ -281,7 +509,7 @@ def build_binding_catalog(ws: Any) -> dict[str, Any]:
         h["id"]: {
             "id": h["id"],
             "title": h.get("title") or h["id"],
-            "aliases": extract_aliases(h["id"], include_hardware_tokens=True),
+            "aliases": extract_hardware_aliases(h),
         }
         for h in ws.of_kind("hardware")
     }
@@ -379,7 +607,7 @@ def _consume_variant_tail(cleaned: str, start: int, end: int) -> tuple[str, int]
     return (cleaned[start:end] if cur_end == end else " ".join(cleaned[start:cur_end].split())), cur_end
 
 
-def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     families, target_aliases = _catalog_families_and_aliases(catalog)
     mentions: list[dict[str, Any]] = []
     starts: list[int] = []
@@ -440,7 +668,15 @@ def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> li
                 mentions.append({"family": m.group("fam").lower(), "display": disp, "is_unknown": False})
         flush_pass()
 
-    def push_unknown(s: int, e: int, raw_disp: str, accepted_raw: set[str], *, require_named_prefix: bool = False) -> None:
+    def push_unknown(
+        s: int,
+        e: int,
+        raw_disp: str,
+        accepted_raw: set[str],
+        *,
+        require_named_prefix: bool = False,
+        reject_tier_prefix: bool = False,
+    ) -> None:
         nonlocal pass_last_end
         if overlaps(s, e):
             return
@@ -455,6 +691,8 @@ def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> li
             return
         if parts[0] in _UNKNOWN_PREFIX_STOP:
             return
+        if reject_tier_prefix and (parts[0] in _PROSE_PREFIX_STOP or parts[0] in _TIER_PREFIX_STOP):
+            return
         if require_named_prefix:
             first_raw = disp.split()[0]
             if not any(ch in first_raw for ch in "-_.") and (parts[0] in _PROSE_PREFIX_STOP or not first_raw[0].isupper()):
@@ -468,14 +706,25 @@ def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> li
             seen_keys.add(low)
             mentions.append({"family": "", "display": disp, "is_unknown": True})
 
+    has_tier_word = _HAS_TIER_WORD_RE.search(cleaned) is not None
     acc_h: set[str] = set()
     for m in _HYPHEN_MODEL_RE.finditer(cleaned):
         push_unknown(m.start(1), m.end(1), m.group(1), acc_h)
     flush_pass()
+    if has_tier_word:
+        acc_vt: set[str] = set()
+        for m in _HYPHEN_VER_TIER_MODEL_RE.finditer(cleaned):
+            push_unknown(m.start(1), m.end(1), m.group(1), acc_vt)
+        flush_pass()
     acc_s: set[str] = set()
     for m in _SPACED_MODEL_RE.finditer(cleaned):
         push_unknown(m.start(1), m.end(1), m.group(1), acc_s, require_named_prefix=True)
     flush_pass()
+    if has_tier_word:
+        acc_st: set[str] = set()
+        for m in _SPACED_TIER_MODEL_RE.finditer(cleaned):
+            push_unknown(m.start(1), m.end(1), m.group(1), acc_st, require_named_prefix=True)
+        flush_pass()
     acc_e: set[str] = set()
     for m in _EXTERNAL_FAMILY_MODEL_RE.finditer(cleaned):
         raw_tok = m.group(1)
@@ -483,6 +732,16 @@ def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> li
             continue
         push_unknown(m.start(1), m.end(1), raw_tok, acc_e)
     flush_pass()
+    if has_tier_word:
+        acc_t: set[str] = set()
+        for m in _HYPHEN_TIER_MODEL_RE.finditer(cleaned):
+            push_unknown(m.start(1), m.end(1), m.group(1), acc_t, reject_tier_prefix=True)
+        flush_pass()
+    return mentions, list(zip(starts, ends))
+
+
+def _extract_model_mentions_cleaned(cleaned: str, catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    mentions, _ = _extract_model_mentions_with_spans(cleaned, catalog)
     return mentions
 
 
@@ -493,10 +752,16 @@ class _WrittenIntent:
     pack_pairs: tuple[tuple[str, str], ...]
     pack_norms: frozenset[str]
     unknown_models: tuple[str, ...]
+    hw_pairs: tuple[tuple[str, str], ...] = ()
+    hw_keys: frozenset[str] = frozenset()
 
     @property
     def pack_displays(self) -> list[str]:
         return [d for _, d in self.pack_pairs]
+
+    @property
+    def hw_displays(self) -> list[str]:
+        return [d for _, d in self.hw_pairs]
 
     @property
     def requested_models(self) -> list[str]:
@@ -505,14 +770,18 @@ class _WrittenIntent:
 
 def _parse_written_intent(raw_text: str, catalog: dict[str, Any]) -> _WrittenIntent:
     cleaned = _mask_non_model_filenames(raw_text)
-    mentions = tuple(_extract_model_mentions_cleaned(cleaned, catalog))
+    mentions_list, model_spans = _extract_model_mentions_with_spans(cleaned, catalog)
+    mentions = tuple(mentions_list)
     pack_pairs = tuple(_extract_pack_mentions_cleaned(cleaned))
+    hw_pairs = tuple(_extract_hardware_mentions_cleaned(cleaned, model_spans))
     return _WrittenIntent(
         cleaned=cleaned,
         mentions=mentions,
         pack_pairs=pack_pairs,
         pack_norms=frozenset(n for n, _ in pack_pairs),
         unknown_models=tuple(m["display"] for m in mentions if m["is_unknown"]),
+        hw_pairs=hw_pairs,
+        hw_keys=frozenset(k for k, _ in hw_pairs),
     )
 
 
@@ -535,13 +804,21 @@ def _mention_matches_target(mention: dict[str, Any], target_info: dict[str, Any]
     return True
 
 
-def _check_intent_against_target(intent: _WrittenIntent, target: dict[str, Any]) -> tuple[bool, bool]:
-    if not intent.mentions and not intent.pack_pairs:
-        return False, False
+def _hardware_matches_target(intent: _WrittenIntent, target: dict[str, Any]) -> bool:
+    if not intent.hw_keys:
+        return True
+    t_hw_key = _target_identity(target)["hw_key"]
+    return all(hk == t_hw_key for hk in intent.hw_keys)
+
+
+def _check_intent_against_target(intent: _WrittenIntent, target: dict[str, Any]) -> tuple[bool, bool, bool]:
+    if not intent.mentions and not intent.pack_pairs and not intent.hw_keys:
+        return False, False, False
     t_info = _target_identity(target)
     model_bad = any(not _mention_matches_target(m, t_info) for m in intent.mentions)
     pack_bad = not _packs_match_target(intent.pack_norms, t_info["pack_norms"])
-    return model_bad, pack_bad
+    hw_bad = not _hardware_matches_target(intent, target)
+    return model_bad, pack_bad, hw_bad
 
 
 def _build_mismatch_report(
@@ -551,39 +828,56 @@ def _build_mismatch_report(
     *,
     model_bad: bool,
     pack_bad: bool,
+    hw_bad: bool = False,
     base_intent: _WrittenIntent | None = None,
     uncaptured_hint: tuple[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     t_info = _target_identity(target)
     req_models = intent.requested_models
     req_pack_displays = intent.pack_displays
-    kind = "model_mismatch" if model_bad else "pack_mismatch"
-    ambiguous_fields = ["target", *(["subject.model"] if model_bad else []), *(["subject.model.pack"] if pack_bad else [])]
+    req_hw_displays = intent.hw_displays
+    kind = "model_mismatch" if model_bad else ("pack_mismatch" if pack_bad else "hardware_mismatch")
+    ambiguous_fields = [
+        "target",
+        *(["subject.model"] if model_bad else []),
+        *(["subject.model.pack"] if pack_bad else []),
+        *(["subject.machine.hardware"] if hw_bad else []),
+    ]
     cand_base = base_intent if base_intent is not None else intent
-    ranked: list[tuple[bool, bool, dict[str, Any]]] = []
+    ranked: list[tuple[bool, bool, bool, dict[str, Any]]] = []
     for cand in catalog.get("targets") or []:
         c_info = _target_identity(cand)
         c_intent = _intent_with_hint_check(cand_base, cand, uncaptured_hint)
         c_model_ok = bool(c_intent.mentions) and not c_intent.unknown_models and all(_mention_matches_target(m, c_info) for m in c_intent.mentions)
         c_pack_ok = _packs_match_target(c_intent.pack_norms, c_info["pack_norms"])
-        exact = bool(c_model_ok and c_pack_ok)
-        ranked.append((not exact, not c_model_ok, _binding_entry(cand, exact_match=exact)))
-    ranked.sort(key=lambda r: (r[0], r[1], r[2]["target_id"]))
+        c_hw_ok = _hardware_matches_target(c_intent, cand)
+        exact = bool(c_model_ok and c_pack_ok and c_hw_ok)
+        ranked.append((not exact, not (c_model_ok and c_hw_ok), not c_model_ok, _binding_entry(cand, exact_match=exact)))
+    ranked.sort(key=lambda r: (r[0], r[1], r[2], r[3]["target_id"]))
 
     t_pack_label = ", ".join(t_info["pack_displays"]) or "unspecified"
+    t_hw_label = str(target.get("hardware_title") or target.get("hardware") or "unspecified")
     if model_bad and pack_bad:
         detail = f"Written intent requests model {', '.join(req_models)} with pack {', '.join(req_pack_displays)}, which mismatches target '{target['id']}' ({target['model_title']}, pinned pack: {t_pack_label})."
     elif model_bad:
         detail = f"Written intent requests model {', '.join(req_models)}, which mismatches target '{target['id']}' ({target['model_title']})."
-    else:
+    elif pack_bad:
         detail = f"Written intent requests pack {', '.join(req_pack_displays)}, which mismatches target '{target['id']}' (pinned pack: {t_pack_label})."
+    else:
+        detail = f"Written intent requests hardware {', '.join(req_hw_displays)}, which mismatches target '{target['id']}' ({t_hw_label})."
+    if hw_bad and (model_bad or pack_bad):
+        detail += f" Requested hardware {', '.join(req_hw_displays)} also disagrees with target hardware ({t_hw_label})."
+    suffix = "Exact hardware/target binding or clarification is required before locking." if (hw_bad and not model_bad and not pack_bad) else "Exact model/pack binding or clarification is required before locking."
     return {
         "kind": kind, "ambiguous_fields": ambiguous_fields,
         "requested_models": req_models, "requested_packs": req_pack_displays,
+        "requested_hardware": req_hw_displays,
         "target_id": target["id"], "target_model": target["model"],
         "target_model_title": target["model_title"], "target_packs": list(t_info["pack_displays"]),
-        "possible_bindings": [r[2] for r in ranked],
-        "detail": f"{detail} Exact model/pack binding or clarification is required before locking.",
+        "target_hardware": target.get("hardware"),
+        "target_hardware_title": t_hw_label,
+        "possible_bindings": [r[3] for r in ranked],
+        "detail": f"{detail} {suffix}",
     }
 
 
@@ -619,7 +913,7 @@ class TargetResolution:
             return None
         if self.status == "mismatch" and self.mismatch is not None:
             mm = self.mismatch
-            return {
+            out: dict[str, Any] = {
                 "disposition": "clarification", "kind": mm["kind"],
                 "ambiguous_fields": list(mm["ambiguous_fields"]),
                 "requested_models": list(mm["requested_models"]), "requested_packs": list(mm["requested_packs"]),
@@ -627,6 +921,11 @@ class TargetResolution:
                 "target_model_title": mm["target_model_title"], "target_packs": list(mm["target_packs"]),
                 "possible_bindings": copy.deepcopy(mm["possible_bindings"]), "detail": mm["detail"],
             }
+            if mm.get("requested_hardware"):
+                out["requested_hardware"] = list(mm["requested_hardware"])
+            if mm.get("target_hardware"):
+                out["target_hardware"] = mm["target_hardware"]
+            return out
         is_ambig = self.status == "ambiguous"
         return {
             "disposition": "clarification", "kind": "ambiguous_target" if is_ambig else "unknown_model",
@@ -700,6 +999,8 @@ def _intent_with_hint_check(
         pack_pairs=intent.pack_pairs,
         pack_norms=intent.pack_norms,
         unknown_models=(*intent.unknown_models, hint_disp),
+        hw_pairs=intent.hw_pairs,
+        hw_keys=intent.hw_keys,
     )
 
 
@@ -711,7 +1012,7 @@ def resolve_target_binding(
     *,
     default_target_id: str | None = None,
 ) -> TargetResolution:
-    """Resolve a request against ``catalog`` and fail closed on any model/pack mismatch, ambiguity, or unknown model."""
+    """Resolve a request against ``catalog`` and fail closed on any model/pack/hardware mismatch, ambiguity, or unknown model."""
     model_hint = hints.get("model")
     hint_str = model_hint.strip() if isinstance(model_hint, str) else ""
     search = f"{hint_str}; {raw_text}".strip("; ").strip() if hint_str else raw_text.strip()
@@ -732,10 +1033,10 @@ def resolve_target_binding(
         if not found:
             return make_unknown([str(explicit_tid)], f"Target '{explicit_tid}' was not found in the local catalog.")
         eff_intent = _intent_with_hint_check(intent, found, uncaptured_hint)
-        model_bad, pack_bad = _check_intent_against_target(eff_intent, found)
-        if model_bad or pack_bad:
+        model_bad, pack_bad, hw_bad = _check_intent_against_target(eff_intent, found)
+        if model_bad or pack_bad or hw_bad:
             mm = _build_mismatch_report(
-                eff_intent, found, catalog, model_bad=model_bad, pack_bad=pack_bad,
+                eff_intent, found, catalog, model_bad=model_bad, pack_bad=pack_bad, hw_bad=hw_bad,
                 base_intent=intent, uncaptured_hint=uncaptured_hint,
             )
             return TargetResolution(status="mismatch", mismatch=mm, requested_packs=req_packs)
@@ -761,26 +1062,39 @@ def resolve_target_binding(
 
     if scored:
         exact_scored: list[tuple[int, dict[str, Any]]] = []
-        mismatches: list[tuple[int, dict[str, Any], _WrittenIntent, bool, bool]] = []
+        mismatches: list[tuple[int, dict[str, Any], _WrittenIntent, bool, bool, bool]] = []
         for sc, t in scored:
             eff_intent = _intent_with_hint_check(intent, t, uncaptured_hint)
-            model_bad, pack_bad = _check_intent_against_target(eff_intent, t)
-            if not model_bad and not pack_bad:
+            model_bad, pack_bad, hw_bad = _check_intent_against_target(eff_intent, t)
+            if not model_bad and not pack_bad and not hw_bad:
                 exact_scored.append((sc, t))
             else:
-                mismatches.append((sc, t, eff_intent, model_bad, pack_bad))
+                mismatches.append((sc, t, eff_intent, model_bad, pack_bad, hw_bad))
         if exact_scored:
             top = exact_scored[0][0]
             group = [t for sc, t in exact_scored if sc == top or (sc >= top * 0.8 and t["model"] != exact_scored[0][1]["model"])]
             if len(group) == 1:
                 return TargetResolution(status="resolved", target=group[0], requested_packs=req_packs)
+            if (
+                len({t.get("hardware") for t in group}) == 1
+                and len({_target_identity(t)["family"] for t in group if _target_identity(t)["family"]}) == 1
+            ):
+                if intent.pack_norms:
+                    pack_matched = [t for t in group if intent.pack_norms.issubset(_target_identity(t)["pack_norms"])]
+                    if len(pack_matched) == 1:
+                        return TargetResolution(status="resolved", target=pack_matched[0], requested_packs=req_packs)
+                else:
+                    pack_open = [t for t in group if not _target_identity(t)["pack_norms"]]
+                    if len(pack_open) == 1:
+                        return TargetResolution(status="resolved", target=pack_open[0], requested_packs=req_packs)
             return TargetResolution(
                 status="ambiguous", candidates=group, requested_packs=req_packs,
                 possible_bindings=[_binding_entry(c, exact_match=True) for c in group],
             )
-        _, best_t, best_intent, best_mb, best_pb = mismatches[0]
+        mismatches.sort(key=lambda x: (x[3], x[4], -x[0]))
+        _, best_t, best_intent, best_mb, best_pb, best_hb = mismatches[0]
         mm = _build_mismatch_report(
-            best_intent, best_t, catalog, model_bad=best_mb, pack_bad=best_pb,
+            best_intent, best_t, catalog, model_bad=best_mb, pack_bad=best_pb, hw_bad=best_hb,
             base_intent=intent, uncaptured_hint=uncaptured_hint,
         )
         return TargetResolution(status="mismatch", mismatch=mm, requested_packs=req_packs)
@@ -792,9 +1106,11 @@ def resolve_target_binding(
         return make_unknown(list(intent.unknown_models))
 
     if default_target_id and (default_entry := (catalog.get("targets_by_id") or {}).get(default_target_id)) is not None:
-        model_bad, pack_bad = _check_intent_against_target(intent, default_entry)
-        if model_bad or pack_bad:
-            mm = _build_mismatch_report(intent, default_entry, catalog, model_bad=model_bad, pack_bad=pack_bad)
+        model_bad, pack_bad, hw_bad = _check_intent_against_target(intent, default_entry)
+        if model_bad or pack_bad or hw_bad:
+            mm = _build_mismatch_report(
+                intent, default_entry, catalog, model_bad=model_bad, pack_bad=pack_bad, hw_bad=hw_bad,
+            )
             return TargetResolution(status="mismatch", mismatch=mm, requested_packs=req_packs)
         return TargetResolution(status="default_ok", target=default_entry, requested_packs=req_packs)
     return make_unknown([])

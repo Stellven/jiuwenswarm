@@ -396,13 +396,14 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     5-Stage Pipeline · <code className="ck-mono">{run.run_id}</code>
                   </span>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {run.commit_sha && (
+                    {run.demo && <span className="ck-pill ck-pill-amber" data-testid="factory-runs-track-b-demo-source">Demo fixture · Example results</span>}
+                    {!run.demo && run.commit_sha && (
                       <span className="ck-pill ck-pill-muted ck-mono">commit {run.commit_sha.slice(0, 8)}</span>
                     )}
-                    {run.release_sha256 && (
+                    {!run.demo && run.release_sha256 && (
                       <span className="ck-pill ck-pill-l1 ck-mono">seal {run.release_sha256.slice(0, 10)}…</span>
                     )}
-                    {run.report_sha256 && (
+                    {!run.demo && run.report_sha256 && (
                       <span className="ck-pill ck-pill-l2 ck-mono">report {run.report_sha256.slice(0, 10)}…</span>
                     )}
                   </div>
@@ -845,7 +846,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                               <td><strong>Output Quality</strong></td>
                               <td className="is-base-cell">Cold reference answer</td>
                               <td className="is-ours-cell">
-                                ✓ {cart?.output_exact_match ? '100% Bit-Exact' : 'Verified'} · Parity{' '}
+                                ✓ {run.demo ? 'Example output' : cart?.output_exact_match ? '100% Bit-Exact' : 'Observed'} · Parity{' '}
                                 {guards?.deterministic_parity ?? 'N/A'}
                               </td>
                             </tr>
@@ -853,7 +854,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                               <td><strong>Audit &amp; Hygiene</strong></td>
                               <td className="is-base-cell">Unsealed ad-hoc run</td>
                               <td className="is-ours-cell">
-                                ✓ {report.bundle_sha256_verified ? 'SHA-256 sealed' : 'Checked'} ·{' '}
+                                ✓ {run.demo ? 'Example receipt' : report.bundle_sha256_verified ? 'SHA-256 sealed' : 'Checked'} ·{' '}
                                 {report.cleanup?.port_closed ? '0 port/PID leaks' : 'Check cleanup'}
                               </td>
                             </tr>
@@ -952,7 +953,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                                   </td>
                                   <td style={{ whiteSpace: 'nowrap' }}>
                                     <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 10 }}>
-                                      Verified ({row.tokens_generated} tok)
+                                      {run.demo ? 'Example' : 'Measured'} ({row.tokens_generated} tok)
                                     </span>
                                   </td>
                                   <td className="ck-tb-output-cell ck-mono">{row.output_preview ?? '—'}</td>

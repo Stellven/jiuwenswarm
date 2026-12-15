@@ -399,8 +399,8 @@ def test_trace_packet_reads_only_the_current_attempt(run_node, store):
     assert traces['step_claims'] == {'test.build_thing': 'source updated'}
 
 
-def test_host_rejects_a_failed_evidence_link_before_node_review(capsule, store, tmp_path):
-    from jiuwenswarm.factory.node_check import NodeChecks
+def test_host_rejects_a_failed_evidence_link_before_any_review(capsule, store, tmp_path):
+    from jiuwenswarm.factory.node_check import CheckError, NodeChecks
     from test_node_check_binding import new_task
     n = contract()
     n['outputs'] = [dict(name='records', kind='evidence', criteria=['From this node'])]
@@ -415,11 +415,12 @@ def test_host_rejects_a_failed_evidence_link_before_node_review(capsule, store, 
     checks = NodeChecks(store, reviewer=judge, ccs_roots=[capsule.parent])
     part = checks.start('links', 'build', 'cc:test.build_thing', candidates=candidate, step_claim='part ready',
                         background=False)
-    assert part['passed'], part['reason']
-    verdict = checks.start('links', 'build', 'node', candidates=candidate, background=False)
-    assert verdict['agent_reply'] is None
-    assert [role for role, _ in judge.calls] == ['checker']
-    assert verdict['outcome'] == 'fail' and 'not linked' in verdict['issues'][0]['what']
+    assert part['outcome'] == 'fail' and 'not linked' in part['findings'][0]['what']
+    assert part['agent_reply'] is None and not judge.calls
+    assert part['evidence_rejection']['unlinked_ids'] == [foreign['obs_id']]
+    with pytest.raises(CheckError, match='needs a passing sign-off'):
+        checks.start('links', 'build', 'node', candidates=candidate, background=False)
+    assert not judge.calls
 
 
 def test_observed_failed_output_blocks_agent_pass(run_node):

@@ -281,9 +281,20 @@ class M2TraceTest(M2Fixture):
         self.assertNotIn('results', request['report'])
         self.assertTrue(request['report']['problems'])
 
+    def test_request_identity_is_bound_to_sealed_run(self):
+        rid = self.send()
+        with closing(sqlite3.connect(self.home / 'factory.sqlite')) as db:
+            db.row_factory = sqlite3.Row
+            row = dict(db.execute('SELECT * FROM observations WHERE obs_id=?', (rid + ':request',)).fetchone())
+            values = json.loads(row['values'])
+            row['values'] = json.dumps({**values, 'run_id': '0' * 24})
+            trace = reader['Trace'](db, self.home, 'factory-run', True)
+            with self.assertRaisesRegex(ValueError, 'sealed run or package'):
+                trace.request(row, None, {})
+
     def test_queue_attempt_and_native_scope(self):
         self.task['tests'] = [dict(id='parity', arms=['C3'], check='gate_unset_parity')]
-        legacy = self.send(release=False)
+        legacy = self.send(release=False, key='without-release')
         rid = self.send()
         self.agent.accept(rid)
         self.agent.admit(rid)

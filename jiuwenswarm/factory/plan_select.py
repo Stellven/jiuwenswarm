@@ -444,11 +444,15 @@ def _rank_open_means_candidates(
     workload_def = str((meas.get('workload') or {}).get('definition') or '').lower()
     prompt_cache_off = 'prompt cache off' in workload_def and 'prefix' not in obj_text
     req_toks = _tokens(obj_text)
+    source_only = req.delivery_info(task_input)['source_only']
 
     ranked: list[tuple[float, dict]] = []
     for cand in candidates:
         cid = cand['capsule']
         if cid.startswith('factory.') or cid.startswith('analysis.'):
+            continue
+        # A launcher or conversion tool cannot author an open-ended source delivery.
+        if source_only and cand['kind'] != 'builder':
             continue
         acc = cand['features'].get('acceptance')
         prof = profiles.get(cid) or {}

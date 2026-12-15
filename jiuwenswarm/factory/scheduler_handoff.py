@@ -477,7 +477,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
                                task_id: str | None = None, source_plan_id: str | None = None,
                                source_intent_id: str | None = None,
                                prepare_checkout: bool | None = None, isolate_task: bool = False,
-                               profile_gap_enrollment: dict | None = None) -> dict[str, Any]:
+                               profile_gap_enrollment: dict | None = None, prepare_login: bool = True) -> dict[str, Any]:
     """Check a planning run's deliverable (the directory of ``graph_json_path``) and initialize a factory task in
     ``factory_home``. ``mode`` is ``rehearse`` (finalize ahead of dependencies to preview the graph) or ``live``."""
     if mode not in {'rehearse', 'live'}:
@@ -579,7 +579,7 @@ def ingest_graph_for_scheduler(graph_json_path: str | Path, factory_home: str | 
         if checkout_info.get('prepared'):
             envelope['source'] = dict(envelope['source'], pre_integration_commit=checkout_info['commit'])
             constraints['local_commits'] = True
-        worker_login_info = prepare_worker_login(home)
+        worker_login_info = prepare_worker_login(home) if prepare_login else {'prepared': False}
     else:
         checkout_info = {'prepared': False, 'mode': 'rehearse'}
         worker_login_info = {'prepared': False, 'mode': 'rehearse'}

@@ -2,7 +2,7 @@ import argparse
 
 ap = argparse.ArgumentParser(prog="python -m ifbench", description="ifbench v0: reference benchmark package + telemetry adapter")
 sub = ap.add_subparsers(dest="cmd", required=True)
-r = sub.add_parser("run", help="probe, then benchmarks of one set (smoke / baseline), or a profile pass (--set profile)")
+r = sub.add_parser("run", help="run a benchmark set (smoke, baseline, profile or cache_retention)")
 r.add_argument("--config", required=True); r.add_argument("--set", required=True)
 r.add_argument("--out", default="runs"); r.add_argument("--no-server", action="store_true",
                help="engine is already running; do not start or stop it")
@@ -53,9 +53,13 @@ elif a.cmd in ('pack', 'verify'):
     if not result['ok']:
         raise SystemExit(1)
 elif a.cmd == "run":
+    import json
+    from pathlib import Path
     from .run import run
-    run(a.config, a.set, a.out, a.no_server, a.min_mem_available_gib,
-        reuse_probe=a.reuse_probe, resume_from=a.resume_from)
+    folder = run(a.config, a.set, a.out, a.no_server, a.min_mem_available_gib,
+                 reuse_probe=a.reuse_probe, resume_from=a.resume_from)
+    if a.set == "cache_retention" and json.loads(Path(folder, "report.json").read_text())["status"] != "completed":
+        raise SystemExit(1)
 elif a.cmd == "calibrate":
     from .run import calibrate
     if a.gpu_only and not (a.babelstream or a.cutlass_profiler):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import hashlib
@@ -19,6 +19,11 @@ from tempfile import NamedTemporaryFile
 
 from . import perf_predictor, tactics_ledger as ledger
 from .redact import sanitize
+from .release import digest_of
+
+
+EXPERT_OFFLOAD = 'expert_offload'
+SCREENING_CONTEXT_FIELDS = ('base_commit', 'pack_manifest_sha256', 'target_profile')
 
 
 @dataclass(frozen=True)
@@ -471,18 +476,73 @@ def _kernel_priority(profile, bindings):
         return max(matches, default=0.)
 
     return key
+def _is_expert_offload(slot_name, option_name):
+    return option_name != 'stock' and EXPERT_OFFLOAD in (slot_name, option_name)
+
+
+def screening_option_sha256(slot, option):
+    """Identify the sealed option and its slot for reuse of a measured rejection."""
+    return digest_of(dict(
+        slot=slot.name, owned_paths=sorted(slot.owned_paths), option=option.name,
+        patch_sha256=hashlib.sha256(option.patch).hexdigest(), env_flags=dict(option.env_flags),
+        launch_flags=dict(option.launch_flags), prediction_inputs=dict(option.prediction_inputs),
+        tactic_ids=option.tactic_ids, cdr_traits=option.cdr_traits, requires_traits=option.requires_traits,
+        conflicts_with_traits=option.conflicts_with_traits, gate_policy=option.gate_policy,
+    ))
+
+
+def _screened_out_choices(screened_out, screening_context):
+    if screened_out is None:
+        return set()
+    if not isinstance(screened_out, (list, tuple)):
+        raise ValueError('screened_out must be a list of screening receipt rows')
+    choices = set()
+    for row in screened_out:
+        if not isinstance(row, Mapping) or any(
+            not isinstance(row.get(key), str) or not row[key].strip() for key in ('slot', 'option', 'reason')
+        ) or row['option'] == 'stock':
+            raise ValueError('screened_out rows require a slot, a non-stock option and a reason')
+        if (isinstance(screening_context, Mapping)
+                and all(isinstance(row.get(key), str) and row[key] and row[key] == screening_context.get(key)
+                        for key in SCREENING_CONTEXT_FIELDS)
+                and isinstance(row.get('option_sha256'), str)):
+            choices.add((row['slot'], row['option'], row['option_sha256']))
+    return choices
+
+
+def _eligible_slots(slots, model_fully_resident, *, dimensional=False, screened_out=None, screening_context=None):
+    if model_fully_resident is not None and type(model_fully_resident) is not bool:
+        raise ValueError('model_fully_resident must be a boolean when supplied')
+    excluded = _screened_out_choices(screened_out, screening_context)
+    if not model_fully_resident and not excluded:
+        return slots
+
+    eligible = []
+    for slot in slots:
+        options = tuple(option for option in slot.options
+                        if not (excluded and (slot.name, option.name, screening_option_sha256(slot, option)) in excluded)
+                        and not (model_fully_resident and _is_expert_offload(slot.name, option.name)))
+        if len(options) != len(slot.options):
+            # An excluded option may have supplied the slot's only dimension trait.
+            dimension = _slot_dimension(slot) if dimensional else slot.dimension
+            slot = replace(slot, options=options, dimension=dimension)
+        eligible.append(slot)
+    return eligible
 
 
 def plan_exploration_batch(
     slots: Sequence[SlotSpec], *, tactics_store=None,
     measured_main_effects: Mapping[tuple[str, str], Mapping] | None = None,
     max_combos: int = 16, phase: str = 'auto', kernel_profile=None, kernel_profile_path=None, profile_bindings=None,
+    model_fully_resident: bool | None = None, screened_out=None,
+    screening_context=None,
 ) -> list[VariantCombo]:
     """Return stock/ablations first, then a bounded, order-stratified interaction batch.
 
     Stage 1 includes every admissible single option. max_combos caps Stage 2.
     Stage 2 expects rows keyed by (slot name, option name) with decode_gain_pct
     and explicit parity_passed, ttft_passed and memory_passed gate results.
+    Supply model_fully_resident only for the declared pack on the execution target.
     """
     from .profile_measurements import load_profile
 
@@ -497,7 +557,9 @@ def plan_exploration_batch(
     if type(max_combos) is not int or max_combos < 0:
         raise ValueError('max_combos must be a nonnegative integer')
     validate_slot_disjointness(slots)
-    slots = sorted(slots, key=lambda slot: slot.name)
+    slots = sorted(_eligible_slots(slots, model_fully_resident, screened_out=screened_out,
+                                  screening_context=screening_context),
+                   key=lambda slot: slot.name)
     effects = measured_main_effects or {}
     stock = {slot.name: next(option for option in slot.options if option.name == 'stock') for slot in slots}
 
@@ -612,6 +674,8 @@ def _slot_dimension(slot):
         if dimension := _DIMENSIONS.get(str(explicit).lower()):
             return dimension
         raise ValueError(f'Invalid dimension for slot {slot.name}: {explicit}')
+    if slot.name == EXPERT_OFFLOAD:
+        return 'D'
     if dimension := prefix(slot.name):
         return dimension
     dimensions = {prefix(trait) for option in slot.options for trait in option.cdr_traits} - {None}
@@ -669,6 +733,7 @@ def plan_dimensional_wave(
     ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
     include_stock_control: bool = True, telemetry_out: dict | None = None, fixed_controls=None,
     kernel_profile=None, kernel_profile_path=None, profile_bindings=None, release_store=None,
+    model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -677,6 +742,7 @@ def plan_dimensional_wave(
     the exploration batch's default limit of 16 unless a limit is supplied.
     The ledger supplies negative rule rows. A predictor can score partial selections
     within a dimension, with larger scores preferred.
+    A fully resident wave requires verified residency of all its packs on the target.
     """
     from .profile_measurements import load_profile
 
@@ -695,7 +761,9 @@ def plan_dimensional_wave(
         shape = parse_dimension_shape(dimension_shape)
 
     validate_slot_disjointness(slots)
-    ordered = sorted(slots, key=lambda slot: slot.name)
+    ordered = sorted(_eligible_slots(slots, model_fully_resident, dimensional=True, screened_out=screened_out,
+                                    screening_context=screening_context),
+                     key=lambda slot: slot.name)
     options = {slot.name: {option.name: option for option in slot.options} for slot in ordered}
     if parent_winner is not None and (not isinstance(parent_winner, Mapping) or any(
         slot not in options or not isinstance(choice, str) or choice not in options[slot]
@@ -912,9 +980,29 @@ def export_screening_handoff(
     tier2_combos: Sequence[VariantCombo] = (),
     compiled_receipts: Mapping[str, Mapping] | None = None,
     parent_winner: Mapping | None = None,
+    model_fully_resident: bool | None = None,
+    target_profile: str | None = None,
 ) -> dict:
-    """Emit a canonical Lab handoff manifest with Tier-1 main effects and Tier-2 combinations."""
+    """Seal Lab deliveries and any known residency of the pinned model pack."""
     validate_slot_disjointness(slots)
+    slots = _eligible_slots(slots, model_fully_resident)
+    if target_profile is not None and (not isinstance(target_profile, str) or not target_profile.strip()):
+        raise ValueError('target_profile must be a nonempty string when supplied')
+    if model_fully_resident:
+        if parent_winner and any(_is_expert_offload(slot, option) for slot, option in parent_winner.items()):
+            raise ValueError('parent_winner uses expert offload with a fully resident model')
+
+        def uses_expert_offload(combo):
+            return any(_is_expert_offload(slot.name, option.name) for slot, option in combo.selections)
+
+        tier1_combos = [combo for combo in tier1_combos if not uses_expert_offload(combo)]
+        tier2_combos = [combo for combo in tier2_combos if not uses_expert_offload(combo)]
+    declared_options = {(slot.name, option.name): screening_option_sha256(slot, option)
+                        for slot in slots for option in slot.options}
+    for combo in (*tier1_combos, *tier2_combos):
+        if any(declared_options.get((slot.name, option.name)) != screening_option_sha256(slot, option)
+               for slot, option in combo.selections):
+            raise ValueError('A screening combo differs from its declared slot options')
     slot_rows = []
     for slot in sorted(slots, key=lambda s: s.name):
         slot_rows.append({
@@ -927,6 +1015,7 @@ def export_screening_handoff(
                     'env_flags': dict(opt.env_flags),
                     'launch_flags': dict(opt.launch_flags),
                     'tactic_ids': list(opt.tactic_ids),
+                    'option_sha256': declared_options[slot.name, opt.name],
                 }
                 for opt in slot.options
             ],
@@ -951,6 +1040,12 @@ def export_screening_handoff(
             'total_candidates': len(tier1_combos) + len(tier2_combos),
         },
     }
+    if model_fully_resident is not None:
+        payload['model_fully_resident'] = model_fully_resident
+    if target_profile is not None:
+        payload['target_profile'] = target_profile
+    if model_fully_resident:
+        payload['matrix_applicability'] = {EXPERT_OFFLOAD: 'inapplicable_fully_resident'}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     payload['manifest_sha256'] = digest
     out = Path(output_path)

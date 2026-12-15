@@ -1,0 +1,94 @@
+kind: model
+id: model/granite-4.0-h-tiny
+title: "IBM Granite-4.0-H-Tiny (7B-A1B Hybrid Mamba2 + MoE)"
+default_status: vendor_stated
+note: "IBM Granite-4.0-H-Tiny is a 7B total, ~1B active Hybrid Mamba2 (SSM) + Attention + Mixture-of-Experts language model supported by llama.cpp granite-hybrid. Exact staged GGUF pack filenames, serialized byte sizes, and SHA-256 digests are intentionally not fabricated in this catalog entry and must be verified from the staged Bluezone model pack manifest at runtime."
+operations:
+  - id: hybrid_mamba2_ssm
+    kind: compute
+    reads: [mamba2_weights]
+    writes: [ssm_recurrent_state]
+    note: "Recurrent Mamba2 SSM and conv1d layers (36 Mamba2 layers in the Granite-4.0-H-Tiny reference architecture)."
+  - id: attention_blocks
+    kind: compute
+    reads: [attention_weights, token_embedding]
+    writes: [attention_kv]
+    note: "Attention layers reading and updating per-sequence KV cache under lossless f16 or quantized KV cache regimes."
+  - id: moe_ffn
+    kind: compute
+    reads: [moe_weights, shared_expert_weights]
+    note: "Hybrid sparse Mixture-of-Experts FFN combining routed experts and an always-on shared expert branch (~1B active parameters per token)."
+  - id: output_projection
+    kind: compute
+    reads: [output_head_weights]
+    note: "Language-model vocabulary output projection."
+data:
+  - id: mamba2_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Mamba2 SSM and conv1d weights; serialized byte size depends on the staged GGUF quantization pack (unverified pending Bluezone pack manifest)."
+  - id: attention_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Attention projection weights; serialized byte size depends on the staged GGUF quantization pack."
+  - id: moe_weights
+    kind: weight
+    partitioned_by: [layer, expert]
+    note: "Routed MoE expert weights; serialized byte size depends on the staged GGUF quantization pack."
+  - id: shared_expert_weights
+    kind: weight
+    partitioned_by: [layer]
+    note: "Shared expert FFN weights."
+  - id: token_embedding
+    kind: weight
+    note: "Input token embedding table."
+  - id: output_head_weights
+    kind: weight
+    note: "Output head projection weights."
+  - id: attention_kv
+    kind: model_state
+    note: "Per-sequence attention KV cache evaluated under both lossless f16 KV cache and quantized KV cache regimes."
+  - id: ssm_recurrent_state
+    kind: model_state
+    note: "Fixed-size per-sequence Mamba2 SSM and conv1d recurrent state."
+statements:
+  - subject: model/granite-4.0-h-tiny
+    property: architecture
+    value: "Hybrid Mamba2 + Attention + MoE (granite-hybrid)"
+    status: vendor_stated
+    source: "ibm-granite-4.0-h-tiny-model-card"
+  - subject: model/granite-4.0-h-tiny
+    property: params_total
+    value: 7e9
+    status: vendor_stated
+    source: "ibm-granite-4.0-h-tiny-model-card"
+  - subject: model/granite-4.0-h-tiny
+    property: params_active_per_token
+    value: 1e9
+    status: vendor_stated
+    source: "ibm-granite-4.0-h-tiny-model-card"
+  - subject: model/granite-4.0-h-tiny
+    property: mamba2_layers
+    value: 36
+    status: reported
+    source: "factory mamba_block_fuser Granite-4.0-H-Tiny reference architecture inventory"
+  - subject: model/granite-4.0-h-tiny
+    property: modality_in
+    value: text
+    status: vendor_stated
+    source: "ibm-granite-4.0-h-tiny-model-card"
+  - subject: model/granite-4.0-h-tiny
+    property: modality_out
+    value: text
+    status: vendor_stated
+    source: "ibm-granite-4.0-h-tiny-model-card"
+  - subject: model/granite-4.0-h-tiny
+    property: checkpoint_format
+    value: GGUF
+    status: reported
+    source: "bluezone-sm89 llama.cpp inference profile (staged GGUF pack SHA-256 unverified pending manifest pin)"
+  - subject: model/granite-4.0-h-tiny
+    property: checkpoint_digest_status
+    value: unverified_pending_staged_pack_manifest
+    status: reported
+    source: "local catalog provenance policy: zero fabricated GGUF filenames or SHA-256 digests"

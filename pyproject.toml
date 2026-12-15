@@ -185,6 +185,7 @@ jiuwenswarm = [
     "factory/scheduler_ccs/**/*",
     "factory/tla/*",
     "factory/requirements/*",
+    "factory/release_gate/*.txt",
     "factory/views/**/*",
     "factory/demo/**/*",
     "ccv2/schemas/*.json",

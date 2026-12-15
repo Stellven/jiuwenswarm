@@ -234,6 +234,90 @@ warmed screening. Output equality is unscored for that policy. The report
 can include screening measurements with model quality pending. Promotion
 requires the held-out evidence defined in issue #228.
 
+### Three-stage Bluezone screening
+
+Run one campaign per model pack. Stage matching Q4_K_M and Q8_0 Granite packs
+from the pinned IBM revision on Bluezone with the Lab service account:
+
+```bash
+deploy/lab_agent/stage-granite-screening-models.sh "$HOME/models/granite-4.0-h-tiny"
+```
+
+The script verifies the full model digests and prints each pack manifest and
+its digest. If the existing model directory contains a different revision,
+choose a separate directory. Reuse the pack manifest for both stock and
+candidate. Pass the exact pack and target when exporting the screening handoff.
+Set `model_fully_resident=True` only after verifying residency for that pack and
+target. The Scheduler and handoff then omit active `expert_offload` choices and
+record `inapplicable_fully_resident`.
+
+1. Prepare a v2 Stage 1 delivery for each single-slot choice in the sealed
+   `factory.lab-handoff-manifest/1`. Embed the manifest and its exact choices
+   in the Stage 1 extension. Use two 16–32-token probes with the required
+   strict prefix relationship and leave the optional warmed prefix run off.
+2. Use the target tokenizer to pin two disjoint performance panels. The panel
+   JSON has keys `stage2a` and `stage2b`. Each value is an ordered list of
+   objects with `prompt` (the exact text) and `tokens` (its rendered input
+   count). Stage 2A uses three or four distinct prompts. Stage 2B uses one
+   prompt at each of 512, 2,048 and 8,192 tokens. Keep the held-out text
+   disjoint from the Stage 1 probes and Stage 2A. Use the same panels for
+   every candidate in a pack. Identify the stock launch in `stock.json`
+   with `id`, `args`, `env` and `executable_sha256`. The stocked executable
+   must be available on each worker at `FACTORY_LAB_STOCK_BINARY`.
+3. Generate the two performance packages for each Stage 1 package. Point
+   `--runner` at the exact adapter version deployed on the workers so the
+   packages pin the correct benchmark digest. Use the new adapter when
+   preparing a new campaign after an upgrade. Retain old adapter bytes for
+   existing request IDs as described under [compiled benchmark pins](#compiled-benchmark-pins).
+
+   ```bash
+   python -m jiuwenswarm.factory.lab_screening_wave stage1.json stock.json panels.json \
+     --runner deploy/lab_agent/spark_command_adapter.py --out screening-packages
+   ```
+
+4. Submit the three v2 packages with the existing `/v1/packages/v2` API, upload
+   their declared blobs and assemble them with `publish` disabled. For each
+   candidate, set the same `target_id` on all three packages. Distribute
+   candidates across the enrolled Bluezone GPUs. The Manager measures the
+   screening interval from campaign start through Stage 2A, after preparation.
+5. Submit the campaign to `POST /v1/screenings` with a Factory bearer token.
+   The body contains `handoff_manifest` (the exact manifest object) and
+   `deliveries` (one object per single-slot choice). Each delivery contains the
+   manifest `choices` object and a `requests` object mapping `stage1`,
+   `stage2a` and `stage2b` to the prepared v2 request IDs. Poll
+   `GET /v1/screenings/<screening_id>` with the same token. Resubmitting the
+   same plan returns the original campaign. The Manager resumes it on restart.
+   If a target is removed, its current delivery keeps its request ID and
+   reports `retry_error`. Re-enroll the same target ID with the original
+   mailbox to resume that delivery. Other targets keep reconciling.
+
+The Manager dispatches Stage 2A after the fast gate passes. Its warmed
+stock and candidate arms run on the same physical GPU with three repeats
+of 128 output tokens per prompt. The Manager prunes non-positive decode
+effects and runs Stage 2B automatically for up to three non-dominated
+candidates. Stage 2B uses five repeats of 256 output tokens and reports a
+paired 95% confidence interval over prompt-level medians. The receipt tracks
+stage report digests, elapsed screening time, and `screened_out` entries for
+verified gate rejections, complete Stage 2A token parity failures, or
+non-positive main effects. Each usable exclusion pins the sealed option,
+source base, verified pack manifest, and target profile. Pass the receipt rows
+and the independently selected next-wave pins to the Scheduler.
+
+```python
+plan_matrix_batch(
+    slots,
+    screened_out=receipt['screened_out'],
+    screening_context=dict(base_commit=base_commit, pack_manifest_sha256=pack_sha256,
+                           target_profile=target_profile),
+)
+```
+
+Exclusions from older receipts without these pins remain visible in campaign
+history and are ignored during option selection.
+A performance pass for a quality-policy delivery leaves its #228 quality gate
+pending. A campaign with a failed or cancelled Lab request reports
+`completed_with_errors` when the other requests finish.
+
 For Bluezone, enroll a `bluezone-sm89` target against an existing worker
 mailbox. Configure the worker with `FACTORY_LAB_EXECUTION_MODE=native_x86_64`,
 `FACTORY_LAB_NATIVE_GPU_DEVICE` set to one physical GPU UUID, and
@@ -351,7 +435,37 @@ Assembly retains the image and release digests. Before fresh dispatch, the Manag
 
 For an object-form contract, pin the canonical JSON SHA-256 or register the exact source snapshot on the Manager so its file SHA-256 can be verified. A sender that carries the exact UTF-8 snapshot can continue to pin its file bytes. A pack manifest may list tokenizers and sidecars alongside the model shards. The Manager and Agent verify their roles and byte identities from the same manifest.
 
+#### Compiled benchmark pins
+
 Each compiled Spark test runs independently. The `llama-server` benchmark pin is the SHA-256 of the deployed `spark_command_adapter.py`, and a workload pin identifies the exact UTF-8 input used by a request in the sealed contract. Spark runs the declared repeats and records samples for each request. Unavailable benchmark pins, inputs, and profilers produce a `not_run` reason for that test.
+
+Before replacing the worker adapter, inventory the pins in queued and prepared
+compiled deliveries, including unfinished screening and Tier 3 work. Let
+in-flight work finish on the running worker. For any remaining package with a
+single historical `llama-server` pin, retain the exact trusted adapter source
+under that digest in a worker-owned directory. For instance, on the worker
+before upgrade, set `adapter` to the adapter currently used to serve that pin.
+
+```bash
+retained="$HOME/.local/share/lab-loop/benchmark-adapters"
+install -d -m 0700 "$retained"
+digest=$(sha256sum < "$adapter")
+digest=${digest%% *}
+install -m 0600 "$adapter" "$retained/$digest.py"
+sha256sum "$retained/$digest.py"
+```
+
+Check the printed digest against the outstanding package pins. The worker
+operator can also recover the exact bytes from the trusted build revision.
+Set `FACTORY_LAB_BENCHMARK_ADAPTERS` to the absolute directory in the worker's
+`worker.env`. Provisioning uses `spark_benchmark_router.py` for both preflight
+and execution. For a manually configured command Agent, substitute that file
+in both command templates. The router checks the installed copy's digest
+before starting it, and the selected adapter enforces the sealed per-test
+digest. A package carrying several different benchmark version pins keeps the
+current adapter's per-test behavior. Drain such work with its existing worker
+before upgrade if it depends on the old adapter. Retain each file until there
+are no outstanding packages or campaigns pinned to it.
 
 ### Measurement index, shared vocabulary, and N-Spark deployment
 
@@ -493,6 +607,19 @@ for each worker with its `target_id`, `team_id`, `profile: bluezone-sm89`,
 directory. Choose a mailbox address reachable from the Manager. Named workers
 use their own HTTP mailbox by default and can also use their own `mailbox/`
 state directory via `FACTORY_LAB_WORKER_MAILBOX`.
+
+For each verified staged pack, set `capabilities.models.<model-id>` on the
+target or advertise it in `/v1/health`. A live model inventory replaces the
+configured inventory. Include `ready`, `readable`, and `pack_manifest_sha256`
+using the lowercase SHA-256 of the exact manifest file. A shard checksum or
+the member-list hash from the verification receipt identifies different bytes.
+Keep the inventory in sync when replacing or removing local weights.
+
+The Manager checks the requested profile and team policy before preferring
+an available worker with that pack. For a staged source delivery, a missing
+or unreadable pack returns HTTP 412 with `model_not_staged` or `model_not_ready`.
+Compiled v2 deliveries can upload weights after selecting a worker. The Manager
+checks the release blobs and the original worker again before publication.
 
 Named workers under the same Linux account share that account's filesystem
 permissions. Use this setup for trusted engine deliveries. For workloads that

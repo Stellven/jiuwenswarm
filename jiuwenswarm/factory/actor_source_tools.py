@@ -1,10 +1,67 @@
 """Use a bound Source Workbench to find edit anchors and compute exact patch digests."""
 import hashlib
 import json
+import re
 from functools import lru_cache, partial
 
 from jiuwenswarm.ccv2.ccv2 import CCError
-from .source_workbench import MAX_FILE_BYTES, replacement_text
+from . import source_claim
+from .source_workbench import MAX_FILE_BYTES, Workbench, replacement_text
+from .store import Store
+
+
+def _native_result(host, release, capability, inputs):
+    call = host.call(release, capability, inputs)
+    if call['state'] != 'succeeded' or call['completeness'] != 'complete':
+        raise ValueError(f"Bound source {capability} failed: {call['reason']} {call.get('diagnostics', [])}")
+    return call['call'], call['outputs']['result']
+
+
+def _recheck_ranges(host, release, dispatch, expected_head, ranges, *, workbench=None):
+    if not isinstance(expected_head, str) or not re.fullmatch(r'[a-f0-9]{40}', expected_head):
+        raise ValueError('Use the full expected source commit')
+    source_claim.range_inputs(ranges)
+    if workbench is not None:
+        consumer = host.consumer_scope(release)
+        if not consumer or consumer['binding'] != dispatch:
+            raise ValueError('Source claim requires the current bound consumer')
+        if host.resources.get('workspace') != source_claim.workspace_resource(workbench):
+            raise ValueError('Source claim requires the assigned Workbench workspace resource')
+        identity, stamps = source_claim.snapshot(workbench, (row['path'] for row in ranges))
+
+    def checkout():
+        receipt, result = _native_result(host, release, 'inspect', {'limit': 1})
+        if result['head'] != expected_head or result['status']:
+            raise ValueError('The current binding does not identify the expected clean checkout')
+        return receipt, {key: result[key] for key in ('root', 'head', 'tree')}
+
+    prior, native_checkout = checkout()
+    verified = []
+    for row in ranges:
+        limit = row['end_offset'] - row['offset']
+        receipt, result = _native_result(host, release, 'read',
+                                         dict(path=row['path'], offset=row['offset'], limit=limit))
+        endpoint = result['bytes'] if result['next_offset'] is None else result['next_offset']
+        text = result['text'].encode('utf-8')
+        if (result['path'] != row['path'] or result['sha256'] != row['sha256']
+                or result['bytes'] < row['end_offset'] or endpoint != row['end_offset']
+                or len(text) != limit):
+            raise ValueError(f"Bound source bytes differ for {row['path']}")
+        if workbench is not None:
+            data, _ = workbench.bytes(row['path'])
+            if text != data[row['offset']:row['end_offset']]:
+                raise ValueError(f"Bound source bytes differ for {row['path']}")
+        verified.append(dict(row, bounded_read_call_ids=[receipt]))
+    final, final_identity = checkout()
+    if final_identity != native_checkout:
+        raise ValueError('The source checkout changed during bounded reads')
+    result = dict(dispatch=dispatch, checkout=native_checkout, inspection_call_ids=[prior, final], ranges=verified)
+    if workbench is not None:
+        if (source_claim.snapshot(workbench, stamps) != (identity, stamps)
+                or any(identity[key] != value for key, value in native_checkout.items())):
+            raise ValueError('The worktree or certified files changed during bounded reads')
+        result['workbench'] = source_claim.seal(workbench.store.home, consumer, release, identity, stamps, result)
+    return result
 
 
 def _page(host, release, path, offset, limit):
@@ -46,7 +103,7 @@ def _matches(lines, literal, start_line, limit):
             continue
         if len(hits) == limit:
             return dict(matches=hits, next_line=i + 1)
-        context = [dict(line=j + 1, text=lines[j][:350])
+        context = [dict(line=j + 1, text=lines[j][:350], truncated=len(lines[j]) > 350)
                    for j in range(max(0, i - 2), min(len(lines), i + 3))]
         hits.append(dict(line=i + 1, column=pos + 1, context=context))
     return dict(matches=hits, next_line=None)
@@ -63,6 +120,20 @@ def register(server, catalog):
     if 'read' not in caps:
         return
     load = lru_cache(maxsize=4)(partial(_text, catalog.host, release))
+    if 'inspect' in caps:
+        @server.tool()
+        def cc_source_recheck_ranges(expected_head: str, ranges: list[dict]) -> dict:
+            """Register fresh native reads under this dispatch for exact already-identified file ranges.
+            Supply path, offset, end_offset and full-file sha256 for up to 32 ranges under a clean HEAD.
+            Publish the returned workbench object verbatim in the observation's values.workbench, with
+            values.node_id set to this node. Submit its observation ID in candidates[output].refs.evidence_ids."""
+            if context := getattr(catalog, 'source_claim_context', None):
+                home, task_id, node_id, workspace = context
+                with Store(home) as store:
+                    workbench = Workbench(store, task_id, bound_node=node_id, actor_workspace=workspace)
+                    return _recheck_ranges(catalog.host, release, catalog.dispatch_digest, expected_head, ranges,
+                                           workbench=workbench)
+            return _recheck_ranges(catalog.host, release, catalog.dispatch_digest, expected_head, ranges)
 
     def current(path):
         # The bound reader hashes the whole file even for a one-byte read. Keep

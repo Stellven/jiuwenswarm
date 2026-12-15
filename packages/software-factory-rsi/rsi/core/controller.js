@@ -175,7 +175,7 @@ export class Controller {
     ensure(payload.improver_share>=0 && payload.improver_share<=1,'INVALID_BUDGET','Invalid improver share');
     for(const k of ['per_session','lifetime']) ensure(Number.isInteger(payload.hidden_loop_queries?.[k]) && payload.hidden_loop_queries[k]>=0,'INVALID_BUDGET','Hidden query limits required');
     if(payload.model_budget_mode!==undefined) {
-      ensure(payload.model_budget_mode==='post_call_usage'&&payload.model_calls_unit==='codex_cli_invocations','INVALID_BUDGET','Post-call mode requires explicit Codex invocation units');
+      ensure(payload.model_budget_mode==='post_call_usage'&&['codex_cli_invocations','agent_invocations'].includes(payload.model_calls_unit),'INVALID_BUDGET','Post-call mode requires explicit invocation units');
       for(const key of ['max_invocation_seconds','max_context_bytes','max_output_bytes'])ensure(Number.isSafeInteger(payload.post_call?.[key])&&payload.post_call[key]>0,'INVALID_BUDGET',`Positive post_call.${key} required`);
       ensure(Number.isSafeInteger(payload.tokens)&&Number.isSafeInteger(payload.model_calls),'INVALID_BUDGET','Post-call token and invocation allowances must be safe integers');
     }
@@ -208,7 +208,7 @@ export class Controller {
     ensure(typeof key==='string'&&key.length&&!['__proto__','prototype','constructor'].includes(key),'INVALID_INPUT','Model invocation key required');
     ensure(!Object.hasOwn(this.state.modelInvocations??{},key),'MODEL_REPLAY_REQUIRED','Invocation already committed; reconcile its recorded outcome, never relaunch');
     const b=this._budget();
-    ensure(b.model_budget_mode==='post_call_usage'&&b.model_calls_unit==='codex_cli_invocations','MODEL_BUDGET_MODE_REQUIRED','Explicit human post-call usage budget required');
+    ensure(b.model_budget_mode==='post_call_usage'&&['codex_cli_invocations','agent_invocations'].includes(b.model_calls_unit),'MODEL_BUDGET_MODE_REQUIRED','Explicit human post-call usage budget required');
     ensure(!this._pendingModelInvocation(),'MODEL_OUTCOME_UNKNOWN','Resolve outstanding model invocation before new work');
     ensure(typeof model==='string'&&model.trim().length&&['factory','improver'].includes(scope),'INVALID_INPUT','Model and budget scope required');
     ensure(['orchestrator','proposer','critic'].includes(role),'MODEL_CONTEXT_FORBIDDEN','Only development model roles are supported');

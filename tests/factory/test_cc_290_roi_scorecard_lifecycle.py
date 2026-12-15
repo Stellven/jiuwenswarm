@@ -265,12 +265,20 @@ def test_cold_offers_progress_without_dispatches(tmp_path):
     assert seen == set(pins)
 
 
-def test_lane_budget_caps_alternatives_in_one_slot():
+@pytest.mark.parametrize('screened', [False, True])
+def test_lane_budget_caps_alternatives_in_one_slot(screened):
+    from jiuwenswarm.factory.variant_matrix import screening_option_sha256
+
     slots = [SlotSpec('slot', (), tuple(SlotOption(o) for o in ('stock', 'one', 'two', 'three')),
                       dimension='C', cc_id='test.a')]
-    combos = scheduler.plan_matrix_batch(slots, dimension_shape='8x1x1', max_combos=8, active_lane_cap=1)
-    assert len(combos) == 2
-    assert combos[0].choices == {'slot': 'stock'}
+    context = dict(base_commit='a' * 40, pack_manifest_sha256='b' * 64, target_profile=TARGET)
+    rejection = dict(context, slot='slot', option='one', reason='stage1_gate_failed',
+                     option_sha256=screening_option_sha256(slots[0], slots[0].options[1]))
+    combos = scheduler.plan_matrix_batch(
+        slots, dimension_shape='8x1x1', max_combos=8, active_lane_cap=1,
+        screening_context=context, screened_out=[rejection] if screened else [],
+    )
+    assert [combo.choices for combo in combos] == [{'slot': 'stock'}, {'slot': 'two' if screened else 'one'}]
 
 
 @pytest.mark.parametrize('ranking_mode', ['per_dimension', 'post_cartesian'])
@@ -380,6 +388,9 @@ def test_managed_campaign_resumes_same_exhausted_iteration():
 
         def command_for(self, target):
             return ['managed-worker']
+
+        def reviewer_blocker(self):
+            return None
 
         def run(self, campaign, iteration, spec, command):
             self.calls.append((campaign['campaign_id'], iteration))

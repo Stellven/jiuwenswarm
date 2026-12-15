@@ -162,9 +162,12 @@ turn deadline. Re-read the brief on a fresh turn if the plan or deciding failure
 ## Decision inputs and operator seams
 
 The revise capability takes node_id, final, rationale, and an optional worker_brief.
-A worker brief has what_failed, what_to_change, evidence_ids, and optional cc_sections
-with the capsule ID and its actor material path or section. Each repair stays within
-the planner's slot ranges, task criteria, prior output coverage and checker floors.
+A worker brief has what_failed, what_to_change, evidence_ids, and optional cc_sections.
+For each cc_sections entry, use the bound capsule ID and the exact material path
+declared for its actor role. For example, cite `METHOD.md` when
+`factory.source_workbench` is bound. Keep `CHECKER.md` in checker review and leave
+cc_sections out if no declared actor material applies. Each repair stays within the
+planner's slot ranges, task criteria, prior output coverage and checker floors.
 
 The cc_request capability takes node_id, kind, target, evidence_ids and why. Supply
 a capability description for a new capsule. During finalization or revision the

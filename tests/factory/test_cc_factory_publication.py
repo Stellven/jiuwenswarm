@@ -34,6 +34,7 @@ def scheduler_call(store, task_id, node, action, **inputs):
 
 
 @pytest.mark.parametrize('installed_kind', ['absent', 'same', 'two_copies', 'unrelated_duplicate', 'competing'])
+@pytest.mark.usefixtures('wave_reviewer')
 def test_campaign_planner_and_scheduler_preserve_qualified_pin(tmp_path, monkeypatch, planned, intake, installed_kind):
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.factory import (

@@ -290,7 +290,8 @@ mailbox = [python, "-u", "-m", "jiuwenswarm.factory.lab_http", "--host", bind, "
 for role, token in roles.items():
     mailbox.extend((f"--{role}-token-file", token))
 
-adapter_argv = [python, str(adapter)]
+router = adapter.with_name("spark_benchmark_router.py")
+adapter_argv = [python, str(router if router.is_file() else adapter)]
 agent = [python, "-u", "-m", "jiuwenswarm.factory.lab_agent", "--mailbox", worker_mailbox,
          "--lab", target, "--profile", profile, "--state", str(state / "agent"), "serve",
          "--adapter", "command", "--interval", "3",

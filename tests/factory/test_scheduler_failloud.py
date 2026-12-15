@@ -185,7 +185,7 @@ def test_retried_verifier_uses_the_same_evidence_and_inputs(store, tmp_path, ccs
     pack = tmp_path / 'pack'
     pack.write_bytes(b'candidate pack')
     inputs = {'pack': str(pack)}
-    record = store.append_observation('ev', dict(kind='measurement', values=inputs))
+    record = store.append_observation('ev', dict(kind='measurement', values=dict(inputs, node_id='integrate')))
     script = tmp_path / 'check.py'
     script.write_text(
         'import json, sys\n'

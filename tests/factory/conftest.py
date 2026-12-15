@@ -91,3 +91,50 @@ def builder_disk(request, tmp_path, monkeypatch):
     (site / 'sitecustomize.py').write_text(
         'import shutil\nshutil.disk_usage = lambda path: shutil._ntuple_diskusage(34359738368, 0, 34359738368)\n')
     monkeypatch.setenv('PYTHONPATH', str(site) + os.pathsep + str(Path.cwd()))
+
+
+@pytest.fixture
+def wave_reviewer(monkeypatch):
+    """Configure the offline managed-wave fixtures for reviewer admission."""
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
+    monkeypatch.delenv('FACTORY_REVIEW_CMD', raising=False)
+
+
+@pytest.fixture
+def wave_java(tmp_path, monkeypatch, wave_reviewer):
+    """An explicit worker toolchain fixture. No system Java, JAR or model endpoint needed."""
+    java = tmp_path / 'java'
+    jar = tmp_path / 'tla2tools.jar'
+    jar.touch()
+    java.write_text('#!' + sys.executable + r'''
+import os, sys, time
+from pathlib import Path
+
+assert 'COCKPIT_OPERATOR_TOKEN' not in os.environ
+assert 'COCKPIT_OPERATOR_TOKEN_FILE' not in os.environ
+assert os.environ['FACTORY_ACTOR_MODEL']
+mode = os.environ.get('TEST_JAVA_MODE')
+if '-version' in sys.argv:
+    print('    java.specification.version = ' + ('1.8' if mode == 'old' else '17'), file=sys.stderr)
+else:
+    assert sys.argv[sys.argv.index('-cp') + 1] == os.environ['FACTORY_TLA2TOOLS']
+    assert 'tlc2.TLC' in sys.argv and Path(sys.argv[-1]).is_file()
+    assert Path(sys.argv[sys.argv.index('-config') + 1]).is_file()
+    print('private JVM diagnostics', file=sys.stderr)
+    if mode == 'stall':
+        time.sleep(30)
+    if mode != 'silent':
+        print('Model checking completed. No error has been found.')
+    if mode == 'failed':
+        sys.exit(1)
+''')
+    java.chmod(0o755)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN', raising=False)
+    monkeypatch.delenv('COCKPIT_OPERATOR_TOKEN_FILE', raising=False)
+    monkeypatch.delenv('TEST_JAVA_MODE', raising=False)
+    monkeypatch.setenv('FACTORY_JAVA', str(java))
+    monkeypatch.setenv('FACTORY_TLA2TOOLS', str(jar))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', 'builtin')
+    monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
+    return java

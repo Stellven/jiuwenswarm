@@ -7,7 +7,25 @@ from pathlib import Path
 import pytest
 import yaml
 
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_parked_wave_keeps_its_batch_size(tmp_path, legacy):
+    from jiuwenswarm.factory import gui_wave_executor as wave
+    from jiuwenswarm.factory.store import Store
+
+    campaign = 'crun-111111111111'
+    spec = {'campaign_id': campaign}
+    directory = tmp_path / wave.wave_id(campaign, 1)
+    with Store(tmp_path / 'factory') as store:
+        if legacy:
+            wave._campaign_record(store, spec, 'cc_wave_plan', f'cc-wave-plan:{directory.name}:1', {})
+        width = wave._campaign_batch_size(store, spec, directory, current=4, legacy=6)
+        assert width == (6 if legacy else 4)
+        assert wave._campaign_batch_size(store, spec, directory, current=2, legacy=6) == width
+
+
 @pytest.mark.parametrize('state', ['archive', 'rsi_repair'])
+@pytest.mark.usefixtures('wave_reviewer')
 def test_managed_exhaustion_resumes_the_original_plan(tmp_path, monkeypatch, state):
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.factory import agent_runtime, ai_planner, cc_scorecard, gui_wave_executor as wave

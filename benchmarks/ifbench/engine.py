@@ -205,7 +205,8 @@ def tokenize(base_url, text):
     except Exception:
         return None
 
-def stream_completion(base_url, model, prompt, max_tokens, gen, cache_prompt=None, read_timeout_s=600):
+def stream_completion(base_url, model, prompt, max_tokens, gen, cache_prompt=None, read_timeout_s=600,
+                      *, strict_stream=False):
     """One streamed /v1/completions request. Returns timing and token counts measured at the client."""
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "stream": True,
             "stream_options": {"include_usage": True}, **gen}
@@ -225,6 +226,8 @@ def stream_completion(base_url, model, prompt, max_tokens, gen, cache_prompt=Non
                     done = True
                     break
                 obj = json.loads(data)
+                if strict_stream and obj.get("error") is not None:
+                    raise ValueError("Engine returned an error event")
                 usage = obj.get("usage") or usage
                 timings = obj.get("timings") or timings
                 ch = (obj.get("choices") or [{}])[0]
@@ -238,8 +241,20 @@ def stream_completion(base_url, model, prompt, max_tokens, gen, cache_prompt=Non
                     t_last = now
                     n_chunks += 1
                     text.append(piece)
+        if strict_stream:
+            if not done or finish_reason not in ("stop", "length"):
+                raise ValueError("Incomplete completion stream")
+            if any(x is not None and not isinstance(x, dict) for x in (usage, timings)):
+                raise ValueError("Invalid stream telemetry")
+            _, output, _ = counts(usage, timings)
+            if type(output) is not int or not 0 < output <= max_tokens:
+                raise ValueError("Missing or invalid generated token count")
     except Exception as e:
-        return {"ok": False, "error": repr(e)}
+        if not strict_stream:
+            return {"ok": False, "error": repr(e)}
+        return {"ok": False, "error": repr(e),
+                "ttft_ms": (first_mono - mono0) * 1000 if first_mono is not None else None,
+                "total_ms": (time.monotonic() - mono0) * 1000}
     elapsed = time.monotonic() - mono0
     ni, no, source = counts(usage, timings)
     return {"ok": t_first is not None and (done or finish_reason is not None),

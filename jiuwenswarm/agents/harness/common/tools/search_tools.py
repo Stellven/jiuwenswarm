@@ -12,6 +12,7 @@ import asyncio
 import base64
 import os
 import re
+from functools import partial
 from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
@@ -193,9 +194,9 @@ def _is_ddg_challenge_page(status_code: int, html: str) -> bool:
     return any(marker in text for marker in markers)
 
 
-def _search_duckduckgo_sync(query: str, max_results: int, timeout_seconds: int) -> list[dict[str, str]]:
-    url = _duckduckgo_search_url(query)
-    response = _http_request("GET", url, headers=_REQUEST_HEADERS, timeout=timeout_seconds)
+def _search_duckduckgo_sync(query: str, max_results: int, timeout_seconds: int, *, transport=None) -> list[dict[str, str]]:
+    url = ("https://html.duckduckgo.com/html/?q=" + quote_plus(query)) if transport else _duckduckgo_search_url(query)
+    response = (transport or _http_request)("GET", url, headers=_REQUEST_HEADERS, timeout=timeout_seconds)
     if _is_ddg_challenge_page(response.status_code, response.text):
         raise RuntimeError("DuckDuckGo anti-bot challenge page returned")
     if response.status_code != 200:
@@ -230,15 +231,22 @@ def _search_duckduckgo_sync(query: str, max_results: int, timeout_seconds: int) 
 
 
 def _search_duckduckgo_via_jina_sync(
-    query: str, max_results: int, timeout_seconds: int
+    query: str, max_results: int, timeout_seconds: int, *, transport=None
 ) -> list[dict[str, str]]:
-    url = f"https://r.jina.ai/http://duckduckgo.com/html/?q={quote_plus(query)}"
-    response = _http_request("GET", url, headers=_REQUEST_HEADERS, timeout=timeout_seconds)
+    upstream = "https://duckduckgo.com/html/" if transport else "http://duckduckgo.com/html/"
+    url = f"https://r.jina.ai/{upstream}?q={quote_plus(query)}"
+    response = (transport or _http_request)("GET", url, headers=_REQUEST_HEADERS, timeout=timeout_seconds)
     response.raise_for_status()
     text = response.text or ""
 
     # Parse markdown links rendered by r.jina.ai.
     matches = re.findall(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)", text, flags=re.IGNORECASE)
+    # A rendered result has a heading, an icon/display URL line, then a
+    # standalone descriptive link to the same target. Preserve its excerpt.
+    descriptions = {}
+    for label, href in re.findall(r"^\[([^\[\]\n]+)\]\((https?://[^\s)]+)\)\s*$", text, re.MULTILINE):
+        if " " in label.strip():
+            descriptions[_decode_ddg_redirect(href)] = _strip_tags(label.replace("**", ""))
 
     rows: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -256,7 +264,7 @@ def _search_duckduckgo_via_jina_sync(
         if decoded in seen:
             continue
         seen.add(decoded)
-        rows.append({"title": title, "url": decoded, "snippet": ""})
+        rows.append({"title": title, "url": decoded, "snippet": descriptions.get(decoded, "")})
         if len(rows) >= max_results:
             break
     return rows
@@ -300,19 +308,19 @@ def _search_bing_sync(query: str, max_results: int, timeout_seconds: int) -> lis
 
 
 def run_free_search_structured(
-    query: str, max_results: int, timeout_seconds: int
+    query: str, max_results: int, timeout_seconds: int, *, ddg_only_transport=None
 ) -> tuple[str, list[dict[str, str]]]:
     """Return free-search results without tool or permission integration."""
 
     max_results = normalize_search_max_results(max_results)
     errors: list[str] = []
     engines = []
-    if _env_flag(_FREE_SEARCH_DDG_ENABLED_ENV, default=False):
+    if ddg_only_transport is not None or _env_flag(_FREE_SEARCH_DDG_ENABLED_ENV, default=False):
         engines.extend([
-            ("duckduckgo", _search_duckduckgo_sync),
-            ("duckduckgo-jina", _search_duckduckgo_via_jina_sync),
+            ("duckduckgo", partial(_search_duckduckgo_sync, transport=ddg_only_transport) if ddg_only_transport else _search_duckduckgo_sync),
+            ("duckduckgo-jina", partial(_search_duckduckgo_via_jina_sync, transport=ddg_only_transport) if ddg_only_transport else _search_duckduckgo_via_jina_sync),
         ])
-    if _env_flag(_FREE_SEARCH_BING_ENABLED_ENV, default=False):
+    if ddg_only_transport is None and _env_flag(_FREE_SEARCH_BING_ENABLED_ENV, default=False):
         engines.append(("bing", _search_bing_sync))
     if not engines:
         raise RuntimeError("all free search engines are disabled")

@@ -139,6 +139,34 @@ def recipe_definition(recipe_name: str) -> dict:
     return {"name": recipe_name, "sha256": digest, "spec": dict(spec)}
 
 
+def match_staged_model(models: dict, model: dict) -> tuple[str | None, dict | None]:
+    """Match a pack by manifest, falling back to a logical ID only for unpinned requests.
+
+    Prefer a readable copy when a worker has several entries for the same pack.
+    Return an unready match only to explain why a staged-only request is blocked.
+    """
+    digest = model.get("pack_manifest_sha256")
+    size = model.get("pack_manifest_size")
+    name = str(model.get("model_id") or "").strip().lower()
+    match = (None, None)
+    for mid, entry in models.items():
+        if not isinstance(entry, dict):
+            continue
+        if digest:
+            if entry.get("pack_manifest_sha256") != digest:
+                continue
+            if size is not None and entry.get("pack_manifest_size", size) != size:
+                continue
+        else:
+            aliases = [str(alias).lower() for alias in entry.get("aliases") or []]
+            if not name or (mid.lower() != name and name not in aliases):
+                continue
+        match = (mid, entry)
+        if entry.get("ready") is True and entry.get("readable", True) is True:
+            break
+    return match
+
+
 def build_model_pack_descriptor(
     *,
     model_id: str,
@@ -153,31 +181,27 @@ def build_model_pack_descriptor(
     total_bytes = 0
     local_paths: dict[str, str] = {}
 
+    if pack_manifest_sha256 is not None:
+        _check_sha256(pack_manifest_sha256, "model.pack_manifest_sha256")
     if pack_manifest_path:
         mpath = Path(pack_manifest_path).expanduser().resolve()
-        manifest_doc = json.loads(mpath.read_text(encoding="utf-8"))
-        msha, msize = hash_file(mpath)
-        pack_manifest_sha256 = pack_manifest_sha256 or msha
+        raw = mpath.read_bytes()
+        msha = hashlib.sha256(raw).hexdigest()
+        if pack_manifest_sha256 and pack_manifest_sha256 != msha:
+            raise StageError("model_readiness", "model_pack_mismatch",
+                             "Model pack manifest differs from the requested SHA-256")
+        pack_manifest_sha256 = msha
         local_paths[msha] = str(mpath)
-        root = mpath.parent
-        for entry in manifest_doc.get("files") or manifest_doc.get("members") or []:
-            rel = str(entry.get("name") or entry.get("path") or "")
-            if not rel:
-                continue
-            fpath = (root / rel).resolve()
+        members = release_mod.pack_manifest_members(json.loads(raw))
+        for member in members:
+            fpath = mpath.parent / member["name"]
             if fpath.is_file():
-                fsha, fsize = hash_file(fpath)
-                local_paths[fsha] = str(fpath)
-            else:
-                fsha = str(entry.get("sha256") or "")
-                fsize = int(entry.get("size") or 0)
-            members.append({
-                "name": rel,
-                "sha256": fsha,
-                "size": fsize,
-                "role": entry.get("role") or "shard",
-            })
-            total_bytes += fsize
+                fpath = release_mod.payload_path(fpath, mpath.parent)
+                if hash_file(fpath) != (member["sha256"], member["size"]):
+                    raise StageError("model_readiness", "model_pack_mismatch",
+                                     f"Local model file differs from its manifest: {member['name']}")
+                local_paths[member["sha256"]] = str(fpath)
+            total_bytes += member["size"]
     elif pack_files:
         for raw in pack_files:
             fpath = Path(raw).expanduser().resolve()
@@ -197,12 +221,15 @@ def build_model_pack_descriptor(
                 "role": "shard",
             })
             total_bytes += fsize
-        if not pack_manifest_sha256:
-            pack_manifest_sha256 = _sha256_canonical({
-                "format": "factory.pack-manifest/1",
-                "model_id": model_id,
-                "members": members,
-            })
+        generated_sha = _sha256_canonical({
+            "format": "factory.pack-manifest/1",
+            "model_id": model_id,
+            "members": members,
+        })
+        if pack_manifest_sha256 and pack_manifest_sha256 != generated_sha:
+            raise StageError("model_readiness", "model_pack_mismatch",
+                             "Model files differ from the requested pack. Supply the pinned manifest for an external pack.")
+        pack_manifest_sha256 = generated_sha
 
     delivery_mode = "transfer_blobs" if local_paths else "staged"
     return {
@@ -647,7 +674,9 @@ class SourceDeliveryPipeline:
                 "role": handoff.get("role") or "candidate",
                 "delivery_key": delivery_key,
                 "target_profile": target_profile,
-                "target_id": handoff.get("target_id"),
+                "team_id": handoff.get("team_id"),
+                "requested_target_id": handoff.get("target_id"),
+                "target_id": None,
                 "candidate_revision": candidate_revision,
                 "model": dict(model),
                 "contract": dict(contract),
@@ -671,6 +700,22 @@ class SourceDeliveryPipeline:
                 "custody_receipt": dict(custody_receipt),
                 "delivery": json.loads(json.dumps(record)),
             }
+
+    def bind_source_target(self, request_id: str, target_id: str) -> str:
+        """Give concurrent retries the first eligible worker bound to the source delivery."""
+        with self._lock:
+            bound = self._deliveries[request_id].get("target_id")
+            if bound:
+                return bound
+            self.set_target_binding(request_id, target_id)
+            return target_id
+
+    def record_model_blocked(self, request_id: str, code: str, reason: str) -> None:
+        """Keep a failed preflight visible in the source delivery readback."""
+        with self._lock:
+            stage = self._deliveries[request_id]["stages"]["model_readiness"]
+            if stage["status"] in ("pending", "blocked"):
+                self._mark_stage(request_id, "model_readiness", "blocked", error_code=code, error=reason)
 
     def run_compilation_and_assembly(
         self,
@@ -820,29 +865,19 @@ class SourceDeliveryPipeline:
         })
         models_map = target_capabilities.get("models") if isinstance(target_capabilities, dict) else None
         wanted_sha = model_pack.get("pack_manifest_sha256")
-        wanted_id = str(model_pack.get("model_id") or "").strip().lower()
-
         if isinstance(models_map, dict):
-            for mid, entry in models_map.items():
-                if not isinstance(entry, dict):
-                    continue
-                if not (entry.get("ready") and entry.get("readable", True)):
-                    continue
-                entry_sha = entry.get("pack_manifest_sha256") or entry.get("sha256")
-                aliases = [str(a).lower() for a in (entry.get("aliases") or [])]
-                sha_match = bool(wanted_sha and entry_sha and entry_sha == wanted_sha)
-                name_match = bool(not wanted_sha and wanted_id and (mid.lower() == wanted_id or wanted_id in aliases))
-                if sha_match or name_match:
-                    result = {
-                        "ready": True,
-                        "mode": "staged",
-                        "matched_model_id": mid,
-                        "pack_manifest_sha256": entry_sha or wanted_sha,
-                        "transferred_bytes": 0,
-                        "uploaded_shards": 0,
-                    }
-                    self._mark_stage(request_id, "model_readiness", "completed", details=result)
-                    return result
+            mid, entry = match_staged_model(models_map, model_pack)
+            if entry and entry.get("ready") is True and entry.get("readable", True) is True:
+                result = {
+                    "ready": True,
+                    "mode": "staged",
+                    "matched_model_id": mid,
+                    "pack_manifest_sha256": entry.get("pack_manifest_sha256"),
+                    "transferred_bytes": 0,
+                    "uploaded_shards": 0,
+                }
+                self._mark_stage(request_id, "model_readiness", "completed", details=result)
+                return result
 
         # Not staged on target -> attempt general-purpose missing-only weight transfer if local files exist.
         local_paths = model_pack.get("_local_paths") or {}
@@ -1231,9 +1266,11 @@ class SourceDeliveryPipeline:
                 expected_sha256=recipe_sha,
                 authorized_recipe_doc=authorized_recipe_doc,
             )
-            if recipe_ref == BLUEZONE_NATIVE_RECIPE and _native_paired_fixture(rec) is None:
-                raise StageError("image_assembly", "native_recipe_requires_stage1",
-                                 "The Bluezone native transport recipe requires a Stage 1 contract")
+            if recipe_ref == BLUEZONE_NATIVE_RECIPE:
+                comparison = _wave_comparison(rec) or {}
+                if not comparison.get("screening_stage") and _native_paired_fixture(rec) is None:
+                    raise StageError("image_assembly", "native_recipe_requires_stage1",
+                                     "The Bluezone native transport recipe requires a screening contract")
             try:
                 validate_compiled_runtime(verified_archive, builder_receipt_doc, resolved_recipe,
                                           rec["target_profile"], archive_path)
@@ -1713,6 +1750,12 @@ def _wave_comparison(rec):
             or any(not isinstance(k, str) or not isinstance(v, str) for k, v in stock["env"].items())
             or ("executable_sha256" in stock and not SHA256_RE.fullmatch(str(stock["executable_sha256"])))):
         raise ValueError("A Bluezone wave comparison requires one pinned baseline launch, candidate, and gate policy")
+    if "screening_stage" in comparison:
+        from .lab_screening import performance_panel
+
+        if "executable_sha256" not in stock:
+            raise ValueError("Screening requires a separately pinned stock executable")
+        performance_panel(contract, rec["tests"], comparison["screening_stage"])
     return comparison
 
 

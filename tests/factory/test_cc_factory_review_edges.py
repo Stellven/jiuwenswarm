@@ -32,6 +32,7 @@ def test_equivalent_number_representations_share_queue_attempt(tmp_path, monkeyp
     assert second.get('reused') and second['request_id'] == first['request_id'], (first, second)
 
 
+@pytest.mark.usefixtures('wave_reviewer')
 def test_managed_rollback_keeps_release_specific_archive(tmp_path, monkeypatch):
     from jiuwenswarm.ccv2.ccv2 import Host
     from jiuwenswarm.factory import agent_runtime, ai_planner, cc_scorecard, gui_wave_executor as wave

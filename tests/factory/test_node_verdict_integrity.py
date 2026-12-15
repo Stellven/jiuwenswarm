@@ -222,7 +222,7 @@ def test_real_retry_task_context(store, tmp_path, ccs, checkout, monkeypatch):
     monkeypatch.setattr(scheduler_brief, 'ccs_root', lambda: CCS)
     proposal = scheduler.finalize(store, task, 'integrate', final, 'verify source')
     assert proposal['admitted'], proposal
-    obs = store.append_observation(task, dict(kind='source', values=dict(commit=commit)))
+    obs = store.append_observation(task, dict(kind='source', values=dict(node_id='integrate', commit=commit)))
     reviewer = 'import json; print(json.dumps(dict(verdict="pass", rules=[dict(rule="source", status="pass", evidence="checkout")], findings=[])))'
     monkeypatch.setenv('FACTORY_REVIEW_CMD', shlex.join([sys.executable, '-c', reviewer]))
     checks = node_check.NodeChecks(store, ccs_roots=[CCS, ccs])

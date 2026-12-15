@@ -186,6 +186,13 @@ class Store:
             if isinstance(exc, sqlite3.IntegrityError):
                 raise ValueError('Duplicate or invalid record') from exc
             raise
+        # An in-process observer can checkpoint custody after a graph revision
+        # commits. It cannot alter or roll back the admitted revision.
+        observer = getattr(self, 'plan_committed', None)
+        if observer is not None:
+            for table, value in self._telemetry_pending:
+                if table == 'plan_patches':
+                    observer(value['task_id'])
 
     def _decode(self, table, row):
         result = dict(row)

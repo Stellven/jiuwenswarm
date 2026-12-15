@@ -65,7 +65,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
     wave = tmp_path / 'wave-browser-fixture'
     wave.mkdir()
     (wave / 'wave-handoff.json').write_text(json.dumps({
-        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'deliveries': [{}],
+        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'model': 'Granite-4.0-H-Tiny', 'deliveries': [{}],
     }))
     (wave / 'fixture-leaderboard.json').write_text(json.dumps({
         'results': [{
@@ -218,6 +218,8 @@ def _start_mock_lab_gateway():
                             'id': 'm2',
                             'unified_metric': 'ttft',
                             'original_metric': 'ttft_ms',
+                            'timing_source': 'client_stream_first_token',
+                            'boundary': 'client_request_to_first_token',
                             'value': 136.0,
                             'unit': 'ms',
                             'measurement_status': 'measured',
@@ -434,7 +436,7 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
 
 
 def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
-    """Issue #250: read-only scan of C x D x R wave artifacts exposes target_profile, model, X speedup, CI95, Pareto, and pruned ledger."""
+    """Scan the legacy wave and keep observations when stock GPU identity is missing."""
     runs_root = tmp_path / 'studio-runs'
     wave_dir = runs_root / 'run5-intent-bigjump-64'
     wave_dir.mkdir(parents=True)
@@ -517,12 +519,14 @@ def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_p
     assert wave['model'] == 'Granite-4.0-H-Tiny'
     assert wave['best_candidate_id'] == 'bigjump_q2k_winner'
     assert wave['best_decode_tok_s'] == 492.8
-    assert wave['best_speedup_x'] == 1.6504
+    assert wave['best_speedup_x'] is None
     assert wave['best_vram_mib'] == 6120.0
     assert wave['pruned_count'] >= 1
-    assert any(c['id'] == 'bigjump_q2k_winner' and c['is_pareto'] for c in wave['candidates'])
+    winner = next(c for c in wave['candidates'] if c['id'] == 'bigjump_q2k_winner')
+    assert winner['is_pareto']
+    assert winner['stock_comparison'] is winner['ci95'] is None
     assert len(cdr['carryover_progression']) == 1
-    assert cdr['carryover_progression'][0]['best_speedup_x'] == 1.6504
+    assert cdr['carryover_progression'][0]['best_speedup_x'] is None
 
 
 def test_continuous_run_controller_sequential_carryover_and_graceful_stop_after_current():
@@ -683,6 +687,8 @@ output.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'intent_id
 """, encoding='utf-8')
     monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_EXECUTOR', f'{sys.executable} {script}')
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'gpt-6.2-sol')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
     monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(wave_root))
     monkeypatch.delenv('FACTORY_CONTINUOUS_RUN_MOCK', raising=False)
     prefix = '/api/factory/cockpit'
@@ -739,7 +745,81 @@ def test_bluezone_target_override_and_cli_ground(tmp_path, monkeypatch):
     assert (tmp_path / 'ground/ground.yaml').is_file()
 
 
-def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch):
+@pytest.mark.parametrize('case, code, setting', [
+    ('missing', 'planner_java_unavailable', 'FACTORY_JAVA'),
+    ('old', 'planner_java_unavailable', 'FACTORY_JAVA'),
+    ('no_jar', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('failed', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('silent', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+    ('stall', 'planner_tlc_unavailable', 'FACTORY_TLA2TOOLS'),
+])
+def test_builtin_launch_checks_planner_before_admission(tmp_path, monkeypatch, wave_java, case, code, setting):
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+
+    root = tmp_path / 'runs'
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(root))
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('TEST_JAVA_MODE', case)
+    if case == 'stall':
+        monkeypatch.setattr('jiuwenswarm.factory.tla_check._PROBE_TIMEOUT_S', 0.5)
+    elif case == 'missing':
+        wave_java.unlink()
+    elif case == 'no_jar':
+        monkeypatch.setenv('FACTORY_TLA2TOOLS', str(tmp_path / 'missing.jar'))
+    dispatched = []
+    monkeypatch.setattr(WaveExecutor, 'run', lambda *args: dispatched.append(True))
+
+    url = '/api/factory/cockpit/continuous-runs'
+    with TestClient(create_cockpit_app(read_only=False, lab_url='', rsi_url='')) as client:
+        client.auth = ('operator', 'fixture-token')
+        response = client.post(url, json={'prompt': 'Optimize Granite'})
+        assert response.status_code == 400, response.text
+        detail = response.json()['detail']
+        assert detail['code'] == code and setting in detail['message']
+        assert 'private JVM' not in response.text and str(tmp_path) not in response.text
+        assert not client.get(url).json()['campaigns']
+    assert not dispatched and not root.exists()
+
+
+def test_builtin_worker_rechecks_runtime_after_admission(tmp_path, monkeypatch, wave_java):
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
+
+    monkeypatch.setenv('COCKPIT_OPERATOR_TOKEN', 'fixture-token')
+    monkeypatch.setenv('FACTORY_AGENT_OPENAI_BASE_URL', 'http://127.0.0.1:5175/v1')
+    monkeypatch.delenv('FACTORY_JAVA')
+    monkeypatch.setenv('PATH', str(wave_java.parent))
+    executor = WaveExecutor(tmp_path)
+    command = executor.command_for(BLUEZONE)
+    monkeypatch.setenv('TEST_JAVA_MODE', 'failed')
+    with pytest.raises(RuntimeError, match='FACTORY_TLA2TOOLS'):
+        executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'target_profile': BLUEZONE}, command)
+    wave = tmp_path / 'gui-wave-crun-0123456789ab-iter1'
+    assert not list(wave.glob('intent-*')) and not list(wave.glob('plan-*'))
+    assert 'private JVM' not in (wave / 'wave-result.json').read_text()
+
+
+def test_planner_preflight_handles_unwritable_scratch(monkeypatch):
+    from jiuwenswarm.factory import tla_check
+
+    def unavailable(**kwargs):
+        raise PermissionError('/private/scratch')
+
+    monkeypatch.setattr(tla_check.tempfile, 'TemporaryDirectory', unavailable)
+    with pytest.raises(tla_check.PlannerRuntimeError) as caught:
+        tla_check.preflight({})
+    assert caught.value.code == 'planner_tlc_unavailable'
+    assert '/private/' not in str(caught.value)
+
+
+def test_mock_executor_does_not_require_planner_tools(tmp_path, monkeypatch):
+    from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
+
+    monkeypatch.setenv('FACTORY_JAVA', str(tmp_path / 'no-java'))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_MOCK', '1')
+    assert WaveExecutor(tmp_path).command_for(BLUEZONE) is None
+
+
+def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch, wave_java):
     import pytest
 
     from jiuwenswarm.factory.gui_wave_executor import BLUEZONE, WaveExecutor
@@ -807,8 +887,10 @@ def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch)
     ]}))
     (wave / 'seed-runtime-results.json').write_text(json.dumps([
         {'id': 'seed', 'quant': 'Q4_K_M', 'decode_tok_s': 552, 'parity': True, 'stage1_ok': True,
-         'gpu_results': {'tier2': [{'peak_vram_mb': 5100, 'ttft_p95_ms': 110},
-                                   {'vram_mib': 5200, 'ttft_p95_ms': 147}]}},
+         'gpu_results': {'tier2': [
+             {'peak_vram_mb': 5100, 'ttft_p95_ms': 110, 'timing_source': 'client_stream_first_token'},
+             {'vram_mib': 5200, 'ttft_p95_ms': 147, 'timing_source': 'client_stream_first_token'},
+         ]}},
     ]))
     measured = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']['waves'][0]
     assert measured['best_vram_mib'] == 5200

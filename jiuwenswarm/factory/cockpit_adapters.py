@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tarfile
 import threading
 import time
@@ -27,6 +28,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
+from .benchmark_evidence import client_stream, observed, receipt_model, receipt_target, sample_records, target_name
 from .cockpit_schema import (
     CapabilityStatus,
     build_cockpit_snapshot,
@@ -49,7 +51,7 @@ SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|ht
 ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
 
 _HOST_PATH_PATTERNS = (
-    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/folders|tmp)/[^\s"\'`,;)}\]]+'),
+    re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp)/[^\s"\'`,;)}\]]+'),
     re.compile(r'(?<![A-Za-z0-9])[A-Za-z]:\\(?:Users|Windows|Temp)\\[^\s"\'`,;)}\]]+'),
 )
 
@@ -213,10 +215,35 @@ def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _benchmark_observation(row, receipt, pointer=None):
+    keys = (
+        'id', 'original_metric', 'metric', 'unit', 'value', 'boundary', 'timing_source',
+        'measurement_status', 'arm', 'role', 'test_id', 'workload', 'request', 'statistic', 'aggregation',
+        'report_sha256', 'report_pointer', 'recorded_at', 'candidate_id', 'request_id', 'factory_run_id',
+        'target_profile', 'target_id', 'model', 'memory_pool', 'stream',
+    )
+    observation = {key: row[key] for key in keys if isinstance(row.get(key), (str, int, float))}
+    samples = list(sample_records(row.get('samples')))
+    has_status = observed(row, *samples)
+    observation['measurement_status'] = 'measured' if has_status else 'unavailable'
+    if any(not client_stream(sample) for sample in samples):
+        observation['stream'] = False
+    if samples and any(sample.get('unit') not in (None, row.get('unit')) for sample in samples):
+        observation['measurement_status'] = 'unavailable'
+    if model := receipt_model(row):
+        observation['model'] = model
+    if receipt == 'lab_report' and not row.get('metric'):
+        observation['metric'] = row.get('name') or row.get('id')
+    return {**observation, 'receipt': receipt, 'report_pointer': observation.get('report_pointer') or pointer}
+
+
 def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     if not isinstance(report_body, dict):
         return metrics
+    setup = engineering_report._object(report_body.get('setup'))
+    if not observed(report_body, setup):
+        return {'measurement_status': 'unavailable'}
 
     raw_map = report_body.get('metrics')
     if isinstance(raw_map, dict):
@@ -246,14 +273,17 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
                 elif item.get('value') is not None:
                     metrics[str(cname)] = item['value']
 
+    legacy_metrics = dict(metrics)
     candidate_arms = {'candidate', 'changed', 'patched', 'new', 'experiment', 'target'}
     safe_unified_terms = {
         'decode_rate', 'prefill_rate', 'ttft', 'peak_memory', 'server_prompt_eval_time',
         'p99_tail_latency', 'bit_exact_parity',
     }
-    for row in report_body.get('results') or []:
+    observations = []
+    for index, row in enumerate(report_body.get('results') or []):
         if not isinstance(row, dict):
             continue
+        observations.append(_benchmark_observation(row, 'lab_report', f'/body/results/{index}'))
         m_status = row.get('measurement_status')
         if m_status is not None and str(m_status).strip().lower() != 'measured':
             # Honesty boundary: simulated / missing / not_run rows must never emit 0 or fabricated values
@@ -273,6 +303,17 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         unified = str(row.get('unified_metric') or '').strip()
         if unified in safe_unified_terms and (arm_l in candidate_arms or not arm_l or unified not in metrics):
             metrics[unified] = val
+    if observations:
+        metrics['benchmark_observations'] = observations
+        metrics['benchmark_legacy_metrics'] = legacy_metrics
+    for receipt in (setup, report_body):
+        for key in ('measurement_status', 'stream', 'timing_source', 'boundary', 'unit', 'decode_unit', 'memory_unit'):
+            if key in receipt:
+                metrics[key] = receipt[key] if metrics.get(key, receipt[key]) == receipt[key] else 'conflicting metadata'
+    if target := receipt_target(report_body):
+        metrics['target_profile'] = target
+    if model := receipt_model(report_body):
+        metrics['model'] = model
     return metrics
 
 
@@ -313,6 +354,42 @@ class BridgeHttpError(RuntimeError):
 # ---------------------------------------------------------------------------
 # Loop 1: Software Factory Adapter
 # ---------------------------------------------------------------------------
+
+def _last_evidence_rejection(store: Store, task_id: str) -> dict[str, Any] | None:
+    """Project a historical host check without exposing reviewer text or changing run state."""
+    row = store._db.execute(
+        """SELECT obs_id, created, "values" FROM observations
+           WHERE task_id=? AND kind='node_check' AND obs_id GLOB 'node-check:*'
+             AND json_valid("values") AND json_type("values", '$.evidence_rejection')='object'
+             AND json_extract("values", '$.state')='finished' AND json_extract("values", '$.outcome')='fail'
+             AND json_type("values", '$.passed')='false' AND json_extract("values", '$.decided_by')='host'
+           ORDER BY rowid DESC LIMIT 1""", (task_id,),
+    ).fetchone()
+    if not row:
+        return None
+    values = json.loads(row['values'])
+    rejection = values['evidence_rejection']
+    node, output = values.get('node_id'), rejection.get('output')
+    selector = values.get('output')
+    unlinked, stale = rejection.get('unlinked_ids'), rejection.get('stale_ids')
+    parents = rejection.get('parent_observations')
+    observed_at = iso_utc(row['created'])
+
+    def safe_id(value):
+        return isinstance(value, str) and SAFE_REF_ID.fullmatch(value) and sanitize(value) == value
+
+    if (not observed_at or not safe_id(node) or not safe_id(output) or not safe_id(selector)
+            or not selector.startswith('cc:') or not row['obs_id'].startswith(f'node-check:{node}:{selector}:')
+            or not isinstance(unlinked, list) or not isinstance(stale, list)
+            or not (unlinked or stale) or not isinstance(parents, dict)):
+        return None
+    # Keep exact identifiers, never a clipped prefix that could refer to a different record.
+    visible = [ref for ref in unlinked[:12] if safe_id(ref)]
+    expired = [ref for ref in stale[:12] if safe_id(ref)]
+    return dict(observed_at=observed_at, node_id=node, output=output, unlinked_ids=visible, stale_ids=expired,
+                parent_observations={ref: parents[ref] for ref in visible if safe_id(parents.get(ref))},
+                omitted_count=len(unlinked) + len(stale) - len(visible) - len(expired))
+
 
 class FactoryLoopAdapter:
     """Aggregates Stage 1 Intent, Stage 2 Planner, Stage 3 Scheduler, and Factory Store runs."""
@@ -428,7 +505,7 @@ class FactoryLoopAdapter:
                 'store_name': folder.name,
                 'source': 'external_factory_store',
             })
-            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {})
+            run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {}, scheduler_run=runs[-1])
             deliveries.extend(run_dels)
             stored_lab.extend(run_lab)
         return runs, active_count, deliveries, stored_lab
@@ -447,6 +524,8 @@ class FactoryLoopAdapter:
         folder: Path,
         task_id: str,
         meta: dict[str, Any],
+        *,
+        scheduler_run: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Read deliveries and stored lab requests/reports directly from a run's SQLite store."""
         deliveries: list[dict[str, Any]] = []
@@ -456,6 +535,8 @@ class FactoryLoopAdapter:
 
         store = Store(folder)
         try:
+            if scheduler_run is not None and (rejection := _last_evidence_rejection(store, task_id)):
+                scheduler_run['last_evidence_rejection'] = rejection
             # 1. Read graph nodes via taskgraph.plan_get (supports single deliver and multi-delivery deliver_1..k)
             deliver_nodes: list[dict[str, Any]] = []
             try:
@@ -595,7 +676,8 @@ class FactoryLoopAdapter:
                     'accepted_by': str(rp_target) if rp_target else None,
                     'target_id': str(rp_target) if rp_target else None,
                     'hardware': rp_hw_label,
-                    'accepted_profile': rp_profile,
+                    'accepted_profile': receipt_target(merged_rp_doc) or rp_profile,
+                    'model': receipt_model(merged_rp_doc),
                     'admission_ok': _admission_is_ok(merged_rp_doc.get('admission')),
                     'manager_verified': True if (rp or package_id) else None,
                     'diagnosis_count': 0,
@@ -709,17 +791,20 @@ class FactoryLoopAdapter:
         if self.scheduler_service is not None:
             try:
                 res = self.scheduler_service.listing()
-                scheduler_runs = list(res.get('runs') or [])
+                scheduler_runs = [dict(run) for run in res.get('runs') or []]
                 active_schedulers = len(res.get('active_controllers') or [])
             except Exception:  # noqa: BLE001
                 scheduler_runs = []
 
+            by_run = {(run.get('run_id'), run.get('task_id')): run for run in scheduler_runs}
             for run_id, folder, task_id, meta in self._iter_scheduler_homes():
                 try:
                     seen_folders.add(folder.resolve())
                 except OSError:
                     pass
-                run_deliveries, run_lab = self._inspect_store_run(run_id, folder, task_id, meta)
+                run_deliveries, run_lab = self._inspect_store_run(
+                    run_id, folder, task_id, meta, scheduler_run=by_run.get((run_id, task_id)),
+                )
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
 
@@ -939,6 +1024,8 @@ class FactoryLoopAdapter:
             if not path.is_dir():
                 return False
             if path.name.startswith('gui-wave-'):
+                if self._is_fresh_wave(path):
+                    return True
                 result = path / 'wave-result.json'
                 status = _read_json_file(result) if not result.is_symlink() else None
                 return (isinstance(status, dict) and status.get('status') == 'completed'
@@ -1003,15 +1090,19 @@ class FactoryLoopAdapter:
         seen_cc_by_role: dict[str, tuple[str, str]] = {}
         seen_cc_names: dict[str, str] = {}
         cumulative_deliveries = 0
-        prev_best_decode: float | None = None
-        prev_best_speedup: float | None = None
-        prev_best_vram: float | None = None
+        previous_by_scope = {}
 
         for folder in candidate_dirs[-32:]:
+            fresh = self._is_fresh_wave(folder)
+            if fresh:
+                wave_index[folder.name] = folder
             try:
-                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'):
+                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'
+                       and (not fresh or path.name in engineering_report.ARTIFACTS
+                            or path.name == f'{folder.name}-leaderboard.json')):
                     continue
-                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=True)
+                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=not fresh,
+                                                     managed_board=f'{folder.name}-leaderboard.json' if fresh else None)
                 seen_labels.add(wave.label)
             except Exception:
                 continue
@@ -1041,50 +1132,41 @@ class FactoryLoopAdapter:
                     except (OSError, ValueError):
                         pass
 
-            raw_target = (
-                wave.target
-                or str(handoff_doc.get('target_profile') or '')
-                or str(intent_doc.get('target_profile') or '')
-                or str(lab_rep_doc.get('target_profile') or '')
-                or str(dag_ir_doc.get('target_profile') or '')
-                or str((lab_rep_doc.get('hardware') or {}).get('profile') or '')
-                or self._result_wave_target(folder)
-                or ''
-            ).strip()
-            raw_model = (
-                str(handoff_doc.get('model') or '')
-                or str(intent_doc.get('model') or '')
-                or str((intent_doc.get('subject') or {}).get('model', {}).get('name') or '')
-                if isinstance(intent_doc.get('subject'), dict) and isinstance(intent_doc.get('subject', {}).get('model'), dict)
-                else ''
-            ) or str(handoff_doc.get('model_name') or intent_doc.get('model_name') or lab_rep_doc.get('model') or '')
-            if isinstance(raw_model, dict):
-                raw_model = str(raw_model.get('name') or raw_model.get('id') or '')
+            lab_hardware = engineering_report._object(lab_rep_doc.get('hardware'))
+            raw = engineering_report._object(engineering_report._read_optional_results(folder / 'results.json'))
+            subject = engineering_report._object(intent_doc.get('subject'))
+            targets = (
+                target_name(wave.target), receipt_target(handoff_doc), receipt_target(raw), receipt_target(lab_rep_doc),
+                target_name(lab_hardware.get('profile')),
+            )
+            target_profile = engineering_report._scoped_value(*targets) or 'unknown'
+            if not any(targets):
+                target_profile = target_name(self._result_wave_target(folder)) or 'unknown'
+            declared_models = (
+                receipt_model(handoff_doc), receipt_model(intent_doc), receipt_model(lab_rep_doc),
+                receipt_model(raw), receipt_model(subject),
+            )
+            # Use the model loaded by the retained driver when its board has no model field.
+            measured_model = engineering_report._legacy_wave_model(folder, raw)
+            candidate_models = {receipt_model(c.data) for c in wave.candidates if c.evaluated} - {None, 'unknown'}
+            model_claims = (*declared_models, measured_model)
+            model_name = engineering_report._scoped_value(
+                *(model_claims if any(model_claims) else candidate_models),
+            ) or 'unknown'
 
-            blob = ' '.join([
-                folder.name,
-                wave.label,
-                wave.objective,
-                raw_target,
-                str(raw_model),
-                ' '.join(c.id for c in wave.candidates[:6]),
-            ]).lower()
+            def candidate_scope(cand):
+                target = 'unknown' if cand.data.get('_target_profile_conflict') else receipt_target(cand.data) or target_profile
+                model = 'unknown' if cand.data.get('_model_conflict') else receipt_model(cand.data) or model_name
+                return target, model
 
-            if any(tok in blob for tok in ('sm89', 'sm_89', 'bluezone-sm89', '4080', 'granite', 'bigjump', 'run4-', 'run5-', 'run6-')):
-                target_profile = 'bluezone-sm89'
-                model_name = 'Granite-4.0-H-Tiny' if ('granite' in blob or not raw_model) else str(raw_model)
-            elif any(tok in blob for tok in ('spark', 'gb10', 'sm121', 'mimo')):
-                target_profile = 'spark-gb10'
-                model_name = 'MiMo' if ('mimo' in blob or not raw_model) else str(raw_model)
-            else:
-                target_profile = raw_target or 'bluezone-sm89'
-                model_name = str(raw_model) or 'Granite-4.0-H-Tiny'
+            def in_wave_scope(cand):
+                return candidate_scope(cand) == (target_profile, model_name)
 
-            eligible = engineering_report._gate_eligible(wave.candidates)
+            eligible = engineering_report._gate_eligible([cand for cand in wave.candidates if in_wave_scope(cand)])
             vram_eligible = [c for c in eligible if c.vram is not None]
             frontier_keys = engineering_report._frontier(vram_eligible)
 
-            controls = [c for c in wave.candidates if c.control and c.decode is not None and c.decode > 0]
+            controls = [c for c in wave.candidates if in_wave_scope(c) and c.control and c.decode is not None and c.decode > 0]
             stock_baseline = (
                 min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
                 or (controls[0].decode if controls else None)
@@ -1098,37 +1180,74 @@ class FactoryLoopAdapter:
             references = {}
             outcome = folder / 'wave-result.json'
             certified_id = None
+            status = None
             if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
                 from .gui_wave_executor import _winner
                 try:
                     result = json.loads(outcome.read_text(encoding='utf-8'))
+                    status = result.get('status')
                     board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
                     # Stock can beat every delivery but cannot be the source for the next wave.
-                    if (result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
+                    if (status == 'completed'
+                            and result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
                             and result['winner']['id'] == _winner(handoff_doc, board)['id']):
                         certified_id = result['winner']['id']
                         if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
                             references = result['kernel_profiles']
                 except (ValueError, AttributeError, OSError, KeyError, TypeError):
                     pass
+            partial = fresh and certified_id is None
             cand_rows: list[dict[str, Any]] = []
+            scoped_rows = {(c.source, c.source_row) for c in wave.candidates if in_wave_scope(c)}
             for cand in wave.candidates:
                 dec = cand.decode
-                ratio = None
+                timing = cand.ttft_observation
+                if timing is None and certified_id and dec is not None and cand.allows_client_timing and cand.source == f'{folder.name}-leaderboard.json':
+                    # The GUI Lab producer certifies this board and uses a streamed,
+                    # per-card p95. Require an observation on every pinned card.
+                    paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
+                    cards = handoff_doc.get('gpu_ids') or []
+                    if len(cards) == len(paired) == 2 and {str(row.get('gpu')) for row in paired} == set(map(str, cards)):
+                        observations = [engineering_report._number(row.get('ttft_p95_ms')) for row in paired]
+                        if all(value is not None and value > 0 and client_stream(row) for value, row in zip(observations, paired)):
+                            timing = {
+                                'value': max(observations), 'unit': 'ms',
+                                'timing_source': 'client_stream_first_token',
+                                'boundary': 'client_request_to_first_token',
+                                'statistic': 'max across cards (p95)',
+                            }
+                provenance = {
+                    'kind': 'historical_measured' if dec is not None else 'unavailable',
+                    'receipt': cand.source,
+                    'row': cand.source_row,
+                    'recorded_at': (timing or {}).get('recorded_at'),
+                }
+                ttft = timing.get('value') if timing else None
+                ttft_provenance = (
+                    {**provenance, **{key: value for key, value in timing.items() if key != 'value'},
+                     'kind': 'historical_measured'} if timing else
+                    {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
+                )
+                stock = cand.baseline if in_wave_scope(cand) and dec is not None and 'unknown' not in (target_profile, model_name) else None
+                if stock is not None and (cand.source, stock['row']) not in scoped_rows:
+                    stock = None
+                ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
+                comp_base = 'same-GPU stock' if stock else None
+                partial_metrics = {}
+                if partial and dec is None:
+                    tiers = engineering_report._object(cand.data.get('gpu_results'))
+                    pair = engineering_report._records(tiers.get('tier1'))
+                    rates = [engineering_report._number(sample.get('decode_tok_s')) for sample in pair]
+                    if len(rates) == 2 and len({sample.get('gpu') for sample in pair}) == 2 and all(rates):
+                        partial_metrics['tier1_decode_tok_s'] = round(sum(rates) / 2, 2)
                 ci95 = None
-                comp_base = None
-                for ratio_key, ci_key, base_label in engineering_report.COMPARISONS:
-                    r_val = engineering_report._number(cand.data.get(ratio_key))
-                    iv = engineering_report._interval(cand.data.get(ci_key))
-                    if r_val is not None:
-                        ratio = round(r_val, 4)
-                        ci95 = [round(iv[0], 4), round(iv[1], 4)] if iv else None
-                        comp_base = base_label
+                for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
+                    reported = engineering_report._number(cand.data.get(ratio_key))
+                    limits = engineering_report._interval(cand.data.get(ci_key))
+                    if ratio is not None and reported is not None and abs(ratio - reported) < 0.0005 and limits:
+                        ci95 = [round(v, 4) for v in limits]
                         break
-                if ratio is None and dec is not None and stock_baseline and stock_baseline > 0:
-                    ratio = round(dec / stock_baseline, 4)
-                    comp_base = 'wave stock'
-
+                cand_target, cand_model = candidate_scope(cand)
                 c_stack, d_stack, r_stack = cand.stack()
                 is_pareto = bool(
                     cand.eligible
@@ -1138,6 +1257,7 @@ class FactoryLoopAdapter:
                 )
                 diagnostic = evidence(folder, cand.id, references.get(cand.id))
                 cand_rows.append({
+                    **partial_metrics,
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'id': cand.id,
                     'gpu': cand.data.get('gpu', cand.data.get('gpu_id')),
@@ -1145,16 +1265,21 @@ class FactoryLoopAdapter:
                     'control': cand.control,
                     'evaluated': cand.evaluated,
                     'decode_tok_s': round(dec, 2) if dec is not None else None,
-                    'ttft_ms': round(cand.ttft, 2) if cand.ttft is not None else None,
+                    'ttft_ms': round(ttft, 2) if ttft is not None else None,
+                    'benchmark_provenance': provenance,
+                    'ttft_provenance': ttft_provenance,
+                    'stock_comparison': stock,
+                    'target_profile': cand_target,
+                    'model': cand_model,
                     'vram_peak_mib': cand.vram,
                     'speedup_x': ratio,
                     'ci95': ci95,
                     'comparison_baseline': comp_base,
-                    'comparison_text': cand.comparison,
+                    'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
-                    'eligible': cand.eligible,
-                    'is_pareto': is_pareto,
+                    'eligible': cand.eligible and not partial,
+                    'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
                     'source': cand.source,
                 })
@@ -1166,6 +1291,7 @@ class FactoryLoopAdapter:
                 )
             )
             best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
+                             and r['target_profile'] == target_profile and r['model'] == model_name
                              and (certified_id is None or r['id'] == certified_id)), None)
             mtime = _dir_mtime(folder)
             pruned_list = [
@@ -1272,15 +1398,26 @@ class FactoryLoopAdapter:
                 ('comparison-plan.json', 'Comparison Plan'),
                 ('intent.json', 'Intent'),
             ):
-                if (folder / fname).is_file():
+                if (folder / fname).is_file() and (not fresh or self._fresh_artifact_name(folder.name, fname)):
                     ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+            if fresh:
+                from .fresh_bluezone_evidence import BATCH_FILE
+
+                for fname, label in ((f'{folder.name}-leaderboard.json', 'Paired measurements'),
+                                     ('op-profile-sm89.md', 'Stock and seed qualification')):
+                    if (folder / fname).is_file() and not (folder / fname).is_symlink():
+                        ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+                for path in sorted(folder.glob('batch-*.json'), key=lambda path: (len(path.name), path.name)):
+                    if (match := BATCH_FILE.fullmatch(path.name)) and path.is_file() and not path.is_symlink():
+                        ir_artifacts.append({'name': path.name, 'kind': 'ir', 'label': f'Batch {match[1]} custody'})
 
             report_artifacts: list[dict[str, str]] = []
             seen_reports: set[str] = set()
-            for search_dir, scope in ((folder, 'wave'), (folder.parent, 'campaign')):
+            report_dirs = ((folder, 'wave'),) if fresh else ((folder, 'wave'), (folder.parent, 'campaign'))
+            for search_dir, scope in report_dirs:
                 try:
                     for fp in sorted(search_dir.iterdir(), key=lambda x: x.name):
-                        if not fp.is_file():
+                        if not fp.is_file() or (fresh and not self._fresh_artifact_name(folder.name, fp.name)):
                             continue
                         low = fp.name.lower()
                         if ('report' in low) and fp.suffix.lower() in {'.html', '.md'}:
@@ -1300,6 +1437,8 @@ class FactoryLoopAdapter:
             best_dec = best_row['decode_tok_s'] if best_row else None
             best_spd = best_row['speedup_x'] if best_row else None
             best_vram = best_row['vram_peak_mib'] if best_row else None
+            scope = (target_profile, model_name)
+            prev_best_decode, prev_best_speedup, prev_best_vram = previous_by_scope.get(scope, (None, None, None))
             delta_decode = (
                 round(best_dec - prev_best_decode, 2)
                 if best_dec is not None and prev_best_decode is not None else None
@@ -1309,16 +1448,14 @@ class FactoryLoopAdapter:
                 if best_spd is not None and prev_best_speedup is not None else None
             )
             pareto_vram_gain_mib = (
-                round(stock_vram - best_vram, 1)
-                if stock_vram is not None and best_vram is not None
-                else (round(prev_best_vram - best_vram, 1) if prev_best_vram is not None and best_vram is not None else None)
+                round(prev_best_vram - best_vram, 1)
+                if best_vram is not None and prev_best_vram is not None else None
             )
-            if best_dec is not None:
-                prev_best_decode = best_dec
-            if best_spd is not None:
-                prev_best_speedup = best_spd
-            if best_vram is not None:
-                prev_best_vram = best_vram
+            if 'unknown' not in scope and best_row:
+                previous_by_scope[scope] = tuple(
+                    current if current is not None else previous for current, previous in
+                    zip((best_dec, best_spd, best_vram), (prev_best_decode, prev_best_speedup, prev_best_vram))
+                )
 
             parent_winner_val = wave.parent or handoff_doc.get('parent_winner')
             if isinstance(parent_winner_val, dict):
@@ -1328,8 +1465,20 @@ class FactoryLoopAdapter:
 
             campaign_group = folder.parent.name if folder.parent.name not in {'studio-runs', 'factory-home', ''} else None
 
+            visible_rows = cand_rows[:64]
+            comparison_rows = {
+                (row['source'], row['stock_comparison']['row'])
+                for row in visible_rows if row['stock_comparison'] is not None
+            }
+            # The display cap ranks by decode rate. Keep referenced stock rows
+            # even when that ordering puts them outside the first page.
+            visible_rows.extend(
+                row for row in cand_rows[64:]
+                if (row['source'], row['benchmark_provenance']['row']) in comparison_rows
+            )
             wave_obj = {
                 'wave_id': folder.name,
+                **({'status': status or 'running'} if fresh else {}),
                 'label': wave.label,
                 'campaign_group': campaign_group,
                 'objective': wave.objective,
@@ -1360,7 +1509,7 @@ class FactoryLoopAdapter:
                 'cc_actions': cc_actions[:12],
                 'ir_artifacts': ir_artifacts,
                 'report_artifacts': report_artifacts[:6],
-                'candidates': cand_rows[:64],
+                'candidates': visible_rows,
                 'pruned_decisions': pruned_list,
             }
             waves_out.append(wave_obj)
@@ -1377,6 +1526,7 @@ class FactoryLoopAdapter:
                     'best_quant': best_row['quant'],
                     'best_decode_tok_s': best_row['decode_tok_s'],
                     'best_speedup_x': best_row['speedup_x'],
+                    'stock_comparison': best_row['stock_comparison'],
                     'delta_decode_tok_s': delta_decode,
                     'delta_speedup_x': delta_speedup,
                     'pareto_vram_gain_mib': pareto_vram_gain_mib,
@@ -1391,11 +1541,12 @@ class FactoryLoopAdapter:
                     'report_artifacts': report_artifacts[:4],
                     'updated_at_iso': wave_obj['updated_at_iso'],
                 })
-            active_profile = {
-                'target_profile': target_profile,
-                'model': model_name,
-                'source': f'wave:{folder.name}',
-            }
+            if target_profile != 'unknown':
+                active_profile = {
+                    'target_profile': target_profile,
+                    'model': model_name,
+                    'source': f'wave:{folder.name}',
+                }
 
         self._wave_dir_index = wave_index
         return {
@@ -1404,11 +1555,44 @@ class FactoryLoopAdapter:
             'active_profile': active_profile,
         }
 
+    @staticmethod
+    def _is_fresh_wave(directory: Path) -> bool:
+        from .fresh_bluezone import MODE
+        from .gui_wave_executor import WAVE_ID, wave_id
+
+        request = directory / 'wave-request.json'
+        if not WAVE_ID.fullmatch(directory.name) or request.is_symlink() or directory.is_symlink():
+            return False
+        row = _read_json_file(request)
+        if not isinstance(row, dict) or not isinstance(row.get(MODE), dict):
+            return False
+        try:
+            return row.get('wave_id') == directory.name == wave_id(row['campaign_id'], row['iteration'])
+        except (KeyError, ValueError):
+            return False
+
+    @staticmethod
+    def _fresh_artifact_name(wave_id: str, filename: str) -> bool:
+        from .fresh_bluezone_evidence import BATCH_FILE
+
+        candidate = re.escape(wave_id) + r'-[1-9][0-9]*'
+        return (filename in {'wave-handoff.json', 'wave-result.json', 'lab-report.json', 'intent.json', 'op-profile-sm89.md',
+                             'requested-cells.json', 'batch-failures.json', f'{wave_id}-leaderboard.json',
+                             'lab/inputs.json', 'qualification/lab/inputs.json'}
+                or BATCH_FILE.fullmatch(filename) is not None
+                or re.fullmatch(r'intent-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}/contract\.yaml', filename) is not None
+                or re.fullmatch(r'plan-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}/selection\.json', filename) is not None
+                or re.fullmatch(rf'builds/{candidate}\.json', filename) is not None
+                or re.fullmatch(rf'lab/(?:stock-q4-k-m|{candidate})-tier[12]\.json', filename) is not None
+                or re.fullmatch(r'qualification/lab/(?:stock-q4-k-m|bluezone-seed-[a-f0-9]{12})-tier[12]\.json',
+                                filename) is not None)
+
     def resolve_wave_artifact(self, wave_id: str, filename: str) -> Path:
         """Safely resolve a read-only IR or Engineering Report artifact for a scanned wave."""
         if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
             raise ValueError('Invalid wave_id')
-        if not SAFE_WAVE_ARTIFACT.fullmatch(filename or ''):
+        if not filename or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,160}', part)
+                               for part in filename.split('/')):
             raise ValueError('Invalid artifact filename')
         if wave_id not in self._wave_dir_index:
             self._scan_cdr_waves()
@@ -1416,6 +1600,25 @@ class FactoryLoopAdapter:
         if wave_dir is None or wave_dir.is_symlink() or not wave_dir.is_dir():
             raise FileNotFoundError(f'Unknown wave: {wave_id}')
         resolved_wave = wave_dir.resolve()
+        if filename == 'lab-report.json':
+            from .gui_wave_executor import WAVE_ID, campaign_report
+
+            if WAVE_ID.fullmatch(wave_id):
+                request = _read_json_file(resolved_wave / 'wave-request.json') or {}
+                result = _read_json_file(resolved_wave / 'wave-result.json') or {}
+                try:
+                    if result.get('status') == 'completed' and result.get('wave_id') == wave_id:
+                        return campaign_report(resolved_wave, request['campaign_id'], result['report_sha256'])
+                except (ValueError, OSError, KeyError):
+                    pass
+                raise FileNotFoundError(f'No certified Lab report for wave {wave_id}')
+        if self._is_fresh_wave(resolved_wave):
+            path = resolved_wave / filename
+            if self._fresh_artifact_name(wave_id, filename) and path.resolve() == path and path.is_file():
+                return path
+            raise FileNotFoundError(f'Artifact not found for wave {wave_id}: {filename}')
+        if not SAFE_WAVE_ARTIFACT.fullmatch(filename):
+            raise ValueError('Invalid artifact filename')
         candidate = (resolved_wave / filename).resolve()
         if candidate == resolved_wave / filename and candidate.is_file():
             return candidate
@@ -1559,7 +1762,8 @@ class LabBridgeAdapter:
             or (report_body.get('host') if isinstance(report_body, dict) else None)
         )
         accepted_profile = (
-            accepted_lab.get('profile')
+            receipt_target(report_body or {})
+            or accepted_lab.get('profile')
             or report_hw.get('profile')
             or ((report_body.get('setup') or {}).get('profile') if isinstance(report_body, dict) and isinstance(report_body.get('setup'), dict) else None)
             or (((pkg.get('contract') or {}).get('document') or {}).get('target') or {}).get('profile')
@@ -1635,6 +1839,11 @@ class LabBridgeAdapter:
             'target_id': str(target_id) if target_id else None,
             'hardware': str(hardware_label) if hardware_label else None,
             'accepted_profile': str(accepted_profile) if accepted_profile else None,
+            'model': receipt_model(report_body or {}) or receipt_model(
+                engineering_report._object(engineering_report._object(
+                    engineering_report._object(pkg.get('contract')).get('document')
+                ).get('subject'))
+            ),
             'admission_ok': admission_ok,
             'manager_verified': manager_verified,
             'diagnosis_count': len(diag_messages),
@@ -1648,6 +1857,7 @@ class LabBridgeAdapter:
             'report_valid': raw_report_valid,
             'checks_summary': _summarize_report_checks(report_body),
             'report_sha256': report_sha256,
+            'reported_at_iso': iso_utc(parse_timestamp(report_msg.get('at'))) if report_msg else None,
             'metrics': _extract_metrics_from_report(report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
@@ -1882,7 +2092,9 @@ class LabBridgeAdapter:
                 'accepted_by': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
                 'target_id': str(mrun.get('target_id') or first_row.get('target_id')) if (mrun.get('target_id') or first_row.get('target_id')) else None,
                 'hardware': str(first_row.get('hardware')) if first_row.get('hardware') else None,
-                'accepted_profile': str(first_row.get('target_profile')) if first_row.get('target_profile') else None,
+                'accepted_profile': receipt_target(mrun),
+                'model': receipt_model(mrun),
+                'measurement_status': mrun.get('measurement_status', 'measured'),
                 'admission_ok': True if (mrows or raw_state == 'reported') else None,
                 'manager_verified': True if report_valid is True else None,
                 'diagnosis_count': diag_count,
@@ -1916,6 +2128,12 @@ class LabBridgeAdapter:
                 if not item.get('target_id') and mrun.get('target_id'):
                     item['target_id'] = str(mrun['target_id'])
                     item['accepted_by'] = item.get('accepted_by') or str(mrun['target_id'])
+                if not item.get('accepted_profile'):
+                    item['accepted_profile'] = receipt_target(mrun)
+                if not item.get('model'):
+                    item['model'] = receipt_model(mrun)
+                if not observed(mrun):
+                    item['measurement_status'] = 'unavailable'
                 if not item.get('outcome') and mrun.get('outcome'):
                     item['outcome'] = str(mrun['outcome'])
                 if item.get('report_valid') is None and isinstance(mrun.get('report_valid'), bool):
@@ -1923,13 +2141,15 @@ class LabBridgeAdapter:
                 if not item.get('report_sha256') and mrun.get('report_sha256'):
                     item['report_sha256'] = str(mrun['report_sha256'])
             for row in meas_by_req.get(rid, []):
+                m_dict = item.setdefault('metrics', {})
+                m_dict.setdefault('benchmark_observations', []).append(
+                    _benchmark_observation(row, 'lab_measurement_index')
+                )
                 if not item.get('target_id') and row.get('target_id'):
                     item['target_id'] = str(row['target_id'])
                     item['accepted_by'] = item.get('accepted_by') or str(row['target_id'])
                 if not item.get('hardware') and row.get('hardware'):
                     item['hardware'] = str(row['hardware'])
-                if not item.get('accepted_profile') and row.get('target_profile'):
-                    item['accepted_profile'] = str(row['target_profile'])
                 if not item.get('outcome') and row.get('outcome'):
                     item['outcome'] = str(row['outcome'])
                 if not item.get('release_digest') and (row.get('release_digest') or row.get('admitted_release_digest')):
@@ -1941,7 +2161,6 @@ class LabBridgeAdapter:
                 arm = str(row.get('arm') or '').strip()
                 arm_l = arm.lower()
                 val = float(row['value'])
-                m_dict = item.setdefault('metrics', {})
                 if orig_m:
                     if arm:
                         m_dict.setdefault(f'{arm}:{orig_m}', val)
@@ -2050,6 +2269,13 @@ class LabBridgeAdapter:
                         existing[key] = item[key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
                     merged_metrics = {**(existing.get('metrics') or {}), **(item.get('metrics') or {})}
+                    if existing.get('report_sha256') == item.get('report_sha256'):
+                        merged_metrics['benchmark_observations'] = [
+                            *((existing.get('metrics') or {}).get('benchmark_observations') or []),
+                            *((item.get('metrics') or {}).get('benchmark_observations') or []),
+                        ]
+                    elif 'benchmark_observations' not in (item.get('metrics') or {}):
+                        merged_metrics.pop('benchmark_observations', None)
                     for key in ('state', 'verdict', 'valid', 'report_sha256', 'custody_available'):
                         existing[key] = item.get(key)
                     existing['metrics'] = merged_metrics
@@ -3086,6 +3312,7 @@ class ContinuousRunController:
         self._factory = factory_adapter
         self._iteration_runner = iteration_runner
         self._wave_executor = wave_executor
+        self.release_campaigns = None
         self._lock = threading.RLock()
         self._campaigns: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -3123,9 +3350,15 @@ class ContinuousRunController:
             ),
         }
 
-    def start_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def start_campaign(self, payload: dict[str, Any], *, release_gate=None, fresh=False) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError('Continuous run payload must be a JSON object')
+        if fresh:
+            from . import fresh_bluezone
+
+            if release_gate or self._wave_executor is None or self._iteration_runner is not None:
+                raise ValueError('The managed Fresh Bluezone executor is unavailable')
+            payload = fresh_bluezone.request(payload)
         if resume_id := payload.get('resume_campaign_id'):
             return self._resume_campaign(resume_id)
         prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
@@ -3138,12 +3371,15 @@ class ContinuousRunController:
         if iterations_k < 1 or iterations_k > 20:
             raise ValueError('iterations_k must be between 1 and 20')
 
+        raw_deliveries = payload.get('deliveries_per_run', 32)
+        if isinstance(raw_deliveries, bool) or isinstance(raw_deliveries, float):
+            raise ValueError('deliveries_per_run must be an integer between 1 and 4096')
         try:
-            deliveries_per_run = int(payload.get('deliveries_per_run', 32))
+            deliveries_per_run = int(raw_deliveries)
         except (TypeError, ValueError):
-            raise ValueError('deliveries_per_run must be an integer between 1 and 256') from None
-        if deliveries_per_run < 1 or deliveries_per_run > 256:
-            raise ValueError('deliveries_per_run must be between 1 and 256')
+            raise ValueError('deliveries_per_run must be an integer between 1 and 4096') from None
+        if deliveries_per_run < 1 or deliveries_per_run > 4096:
+            raise ValueError('deliveries_per_run must be between 1 and 4096')
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
@@ -3159,6 +3395,13 @@ class ContinuousRunController:
 
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
+        if release_gate:
+            from .release_gate.contract import SHAPE, GateError, campaign_id as release_id, validate_submission
+            validate_submission(payload)
+            dimension_shape = dict(SHAPE)
+            if self.release_campaigns is None:
+                raise GateError('pending', 'release_cockpit_unconfigured')
+            campaign_id = release_id(release_gate['m2_sha'])
         iterations: list[dict[str, Any]] = []
         for idx in range(1, iterations_k + 1):
             pw = initial_parent if idx == 1 else ('latest' if carry_over_best else initial_parent)
@@ -3193,6 +3436,7 @@ class ContinuousRunController:
             'current_iteration': 1,
             'wave_id': None,
             'best_tok_s': None,
+            'report_sha256': None,
             'error': None,
             'completed_iterations': 0,
             'stop_after_current': False,
@@ -3205,12 +3449,42 @@ class ContinuousRunController:
 
         command = (self._wave_executor.command_for(target_profile)
                    if self._wave_executor is not None and self._iteration_runner is None else None)
+        if fresh:
+            if command != [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                raise ValueError('Fresh Bluezone needs the built-in managed executor')
+            campaign.update(weight_quant=payload['weight_quant'], kv_cache=payload['kv_cache'])
+        if release_gate:
+            if command != [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                raise GateError('pending', 'managed_executor_unavailable')
+            campaign['release_gate'] = release_gate
+            if previous := self.release_campaigns.read(release_gate['m2_sha']):
+                return previous
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:
                 active = self._campaigns[self._active_id]
                 if active.get('status') in {'running', 'stopping_after_current'}:
                     raise ValueError(f"Continuous run {self._active_id} is already running; stop it before starting another.")
+            if fresh:
+                campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
+            claim = self.release_campaigns.claim() if release_gate else None
+            if claim is not None:
+                claim.__enter__()
+                try:
+                    path = self.release_campaigns.path(release_gate['m2_sha'])
+                    if path.is_file():
+                        from .release_gate.contract import read_object
+                        previous = read_object(path)
+                        claim.__exit__(None, None, None)
+                        return previous
+                    from .release_gate.campaigns import lease
+                    with lease(self.release_campaigns.wave_root / '.gui-wave.lock'):
+                        if (self.release_campaigns.wave_root / f'gui-wave-{campaign_id}-iter1').exists():
+                            raise GateError('failed', 'campaign_identity_collision')
+                    self.release_campaigns.save(campaign)
+                except BaseException:
+                    claim.__exit__(*sys.exc_info())
+                    raise
             self._campaigns[campaign_id] = campaign
             self._order.append(campaign_id)
             if len(self._order) > 16:
@@ -3220,13 +3494,18 @@ class ContinuousRunController:
                     self._threads.pop(evict, None)
             self._active_id = campaign_id
             thread = threading.Thread(
-                target=self._execute_campaign,
-                args=(campaign_id, command),
+                target=self._run_claimed_campaign,
+                args=(campaign_id, command, claim),
                 name=f'cockpit-{campaign_id}',
                 daemon=True,
             )
             self._threads[campaign_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                if claim is not None:
+                    claim.__exit__(*sys.exc_info())
+                raise
             return self._snapshot_campaign(campaign)
 
     def _resume_campaign(self, campaign_id):
@@ -3245,11 +3524,31 @@ class ContinuousRunController:
                            if item.get('best_candidate_id')), None)
             campaign['status'] = 'running'
             self._active_id = campaign_id
-            thread = threading.Thread(target=self._execute_campaign, args=(campaign_id, command, index, latest),
+            thread = threading.Thread(target=self._run_claimed_campaign, args=(campaign_id, command, None, index, latest),
                                       name=f'cockpit-{campaign_id}', daemon=True)
             self._threads[campaign_id] = thread
             thread.start()
             return self._snapshot_campaign(campaign)
+
+    def _run_claimed_campaign(self, campaign_id, command, claim, start=1, latest_winner=None):
+        try:
+            self._execute_campaign(campaign_id, command, start, latest_winner)
+        except Exception as exc:  # noqa: BLE001
+            # Setup and receipt processing can fail outside the worker call.
+            with self._lock:
+                campaign = self._campaigns[campaign_id]
+                now = time.time()
+                error = sanitize(str(exc))[:240] or type(exc).__name__
+                iteration = campaign['iterations'][max(1, campaign['current_iteration']) - 1]
+                iteration.update(status='failed', note=error, finished_at=now)
+                campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
+        finally:
+            if claim is not None:
+                try:
+                    with self._lock:
+                        self.release_campaigns.save(self._campaigns[campaign_id])
+                finally:
+                    claim.__exit__(None, None, None)
 
     def _execute_campaign(self, campaign_id: str, command: list[str] | None = None,
                           start: int = 1, latest_winner: str | None = None) -> None:
@@ -3293,6 +3592,12 @@ class ContinuousRunController:
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
+                if camp.get('release_gate'):
+                    spec['release_gate'] = camp['release_gate']
+                    self.release_campaigns.save(camp)
+                from .fresh_bluezone import MODE
+                if MODE in camp:
+                    spec.update({MODE: camp[MODE], 'weight_quant': camp['weight_quant'], 'kv_cache': camp['kv_cache']})
                 camp_copy = self._snapshot_campaign(camp)
 
             try:
@@ -3300,6 +3605,16 @@ class ContinuousRunController:
                            if command else runner(camp_copy, idx, spec)) or {}
                 if outcome.get('status') == 'failed':
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
+                if camp_copy.get('release_gate'):
+                    from .release_gate.contract import GateError
+                    from .release_gate.evidence import release_receipt
+
+                    identity = camp_copy['release_gate']
+                    evidence = outcome.get('release_evidence') or {}
+                    if (outcome.get('status') != 'completed' or outcome.get('wave_id') != camp_copy['wave_id']
+                            or evidence.get('identity') != identity):
+                        raise GateError('failed', 'live_campaign_completion_missing')
+                    release_receipt(evidence, identity['m2_sha'])
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)
@@ -3309,6 +3624,9 @@ class ContinuousRunController:
                         it['finished_at'] = time.time()
                         it['note'] = sanitize(str(exc))[:240]
                         camp['error'] = it['note']
+                        if camp.get('release_gate'):
+                            from .release_gate.contract import GateError
+                            camp['release_error'] = exc.reason if isinstance(exc, GateError) else 'wave_failed'
                         camp['status'] = 'failed'
                         camp['updated_at'] = it['finished_at']
                         camp['updated_at_iso'] = iso_utc(camp['updated_at'])
@@ -3334,6 +3652,8 @@ class ContinuousRunController:
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):
                     camp['wave_id'] = it['wave_id'] = outcome['wave_id']
+                if outcome.get('report_sha256'):
+                    camp['report_sha256'] = it['report_sha256'] = outcome['report_sha256']
                 if outcome.get('best_decode_tok_s') is not None:
                     speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
                     if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
@@ -3343,6 +3663,8 @@ class ContinuousRunController:
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
+                if camp.get('release_gate'):
+                    camp['release_evidence'] = outcome.get('release_evidence')
                 camp['updated_at'] = it['finished_at']
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3358,7 +3680,8 @@ class ContinuousRunController:
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
-                camp['status'] = 'completed'
+                camp['status'] = ('stopped_gracefully' if camp.get('release_gate') and camp['stop_after_current']
+                                  else 'completed')
                 camp['updated_at'] = time.time()
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3372,6 +3695,8 @@ class ContinuousRunController:
                 camp['status'] = 'stopping_after_current'
             camp['updated_at'] = time.time()
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+            if camp.get('release_gate'):
+                self.release_campaigns.save(camp)
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
@@ -3392,13 +3717,16 @@ class ContinuousRunController:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
             managed_ids = set(self._campaigns)
+        if self.release_campaigns is not None:
+            campaigns.extend(row for row in self.release_campaigns.recent() if row['campaign_id'] not in managed_ids)
         retained = [row for row in retained if row['campaign_id'] not in managed_ids]
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained
                               if row['status'] in {'running', 'stopping_after_current'}), None)
         campaigns.extend(retained)
         campaigns.sort(key=lambda row: (row['campaign_id'] == active_id, row.get('updated_at') or 0), reverse=True)
-        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16]}
+        blocker = self._wave_executor.reviewer_blocker() if self._wave_executor is not None else None
+        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16], **({'blocker': blocker} if blocker else {})}
 
 
 # ---------------------------------------------------------------------------

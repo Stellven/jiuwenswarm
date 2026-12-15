@@ -71,3 +71,54 @@ def _check_launch(delivery, launch):
                 occurrences.append(None if expected is None and not equals else observed)
         if occurrences != [expected]:
             raise ValueError(f'Stage 1 candidate launch setting differs from its handoff: {flag}')
+
+
+PERFORMANCE_STAGES = {'stage2a': (128, 3), 'stage2b': (256, 5)}
+HELD_OUT_LENGTHS = (512, 2048, 8192)
+PERFORMANCE_METRICS = {'decode_tokens_per_second': 'tokens/s', 'client_ttft_ms': 'ms', 'peak_memory': 'bytes'}
+
+
+def performance_panel(contract, tests, stage):
+    """Validate a sealed performance workload served by one launch per arm."""
+    from .release import digest_of
+
+    if stage not in PERFORMANCE_STAGES or len(tests) != 1:
+        raise ValueError('Screening performance requires one pinned test per panel')
+    generated, repeats = PERFORMANCE_STAGES[stage]
+    test, = tests
+    pin = test['workload']
+    workload = contract.get('workload') or {}
+    requests = workload.get('requests') or []
+    expected_count = (3, 4) if stage == 'stage2a' else (3,)
+    if (workload.get('tool') != 'llama-server' or test.get('profiled') is not False
+            or test.get('repeats') != repeats or len(requests) not in expected_count
+            or any(req.get('input') != pin['ref'] for req in requests)
+            or len({req.get('id') for req in requests}) != len(requests)
+            or not all(isinstance(req.get('id'), str) and req['id'] for req in requests)):
+        raise ValueError(f'{stage} requires a panel of {expected_count} distinct requests with {repeats} repeats')
+    metrics = contract.get('measurement', {}).get('metrics', {})
+    if any((metrics.get(metric) or {}).get('unit') != unit for metric, unit in PERFORMANCE_METRICS.items()):
+        raise ValueError(f'{stage} must request client TTFT, decode throughput and per-process peak VRAM')
+    prompts = []
+    lengths = []
+    for req in requests:
+        params = req.get('params') or {}
+        tokens = (req.get('expect') or {}).get('rendered_prompt_tokens')
+        prompt = params.get('prompt')
+        generation = params.get('n_predict', params.get('max_tokens'))
+        if (not isinstance(prompt, str) or not prompt.strip() or type(tokens) is not int or tokens <= 0
+                or type(generation) is not int or generation != generated
+                or params.get('max_tokens', generated) != generated or params.get('n_predict', generated) != generated
+                or params.get('temperature') != 0 or type(params.get('temperature')) not in (int, float)
+                or params.get('stream') is not True or params.get('cache_prompt') is not False
+                or params.get('ignore_eos') is not True or params.get('stop') not in (None, [])):
+            raise ValueError(f'{stage} requires pinned fresh greedy streaming requests of {generated} output tokens')
+        prompts.append(prompt)
+        lengths.append(tokens)
+    if len(set(prompts)) != len(prompts) or (stage == 'stage2b' and tuple(sorted(lengths)) != HELD_OUT_LENGTHS):
+        raise ValueError(f'{stage} requires distinct prompts at the specified token lengths')
+    digest = digest_of(prompts)
+    if (pin.get('sha256') != digest
+            or (contract.get('inputs') or {}).get(pin['ref'], {}).get('sha256') != digest):
+        raise ValueError(f'{stage} workload digest differs from the sealed inline prompt panel')
+    return requests

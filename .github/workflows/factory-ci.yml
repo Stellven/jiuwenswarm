@@ -20,7 +20,7 @@ jobs:
           python-version: '3.12'
       - name: Install test dependencies
         # Scheduler imports the existing Capsule canonicalizer and model transport.
-        run: python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml loguru fastapi requests pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
+        run: python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml loguru fastapi==0.141.1 starlette==0.52.1 requests pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0
       - name: Run Factory tests
         run: |
           PYTHONPATH=. pytest -o addopts="" -q \
@@ -33,6 +33,37 @@ jobs:
             tests/factory/test_spark_command_adapter.py \
             tests/factory/test_engineering_report.py \
             tests/factory/test_bigjump_ccs.py \
-          tests/factory/test_cc_roster_bluezone.py \
-          tests/factory/test_post_cartesian_predictor.py \
-          tests/factory/test_scheduler_ccs_and_ir_recorder.py
+            tests/factory/test_cc_roster_bluezone.py \
+            tests/factory/test_post_cartesian_predictor.py \
+            tests/factory/test_scheduler_ccs_and_ir_recorder.py
+
+  deterministic-agent-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BLUEZONE_LIVE_E2E: '0'
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: jiuwenswarm/channels/web/frontend/package-lock.json
+      - name: Build Cockpit SPA
+        working-directory: jiuwenswarm/channels/web/frontend
+        run: |
+          npm ci
+          ./node_modules/.bin/vite build
+      - name: Install replay and browser dependencies
+        run: |
+          python -m pip install pytest pyyaml jsonschema websockets ruamel.yaml loguru fastapi==0.141.1 starlette==0.52.1 requests pydantic aiohttp rfc8785==0.1.4 httpx==0.28.1 openai==2.32.0 mcp==1.30.0 uvicorn==0.55.0 playwright==1.65.3
+          python -m playwright install --with-deps chromium
+      - name: Replay Factory agents and check the live gate stays opt-in
+        run: |
+          timeout 90s pytest -o addopts="" -q --durations=5 \
+            tests/factory/test_deterministic_agent_replay_e2e.py \
+            tests/factory/test_unattended_frontend_e2e_gate.py

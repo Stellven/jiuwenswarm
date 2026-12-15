@@ -39,7 +39,7 @@ import time
 FILE_CHARS = 60000           # one capsule file in the brief, and one read of factory.scheduler.capsule
 RECORD_CHARS = 8000          # one evidence record or check detail in the brief
 BRIEF_CHARS = 400000         # the whole brief, in bytes of UTF-8 JSON
-MODEL_BRIEF_BYTES = 64000
+MODEL_BRIEF_BYTES = 15 * 1024
 READ_CHARS = 200000          # one read of factory.scheduler.evidence
 LIST_LIMIT = 500             # files listed per capsule
 VERIFICATION_SCOPE_LIMIT = 600  # one capsule selection preview
@@ -780,6 +780,24 @@ def _capsules(known, eligible, used, file_chars, node=None, summaries=None, *, a
     return out
 
 
+def _model_capsules(known, eligible, node, advisory, detail):
+    result = {}
+    for cc_id, row in known.items():
+        if eligible and cc_id not in eligible and not advisory:
+            continue
+        summary = {'purpose': row.get('purpose', '')[:72]}
+        if cc_id in detail:
+            try:
+                view = capsule_view(cc_id, row, 0, node=node, summary=True)
+            except (OSError, ValueError, KeyError):
+                view = row
+            for key in ('capabilities', 'checker_tools_by_output', 'checker_binding_unavailable'):
+                if key in view:
+                    summary[key] = view[key]
+        result[cc_id] = summary
+    return result
+
+
 def _node_traces(host, task_id, node):
     from .node_check import _attempt_traces, checks_for
 
@@ -906,18 +924,19 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     detail = None
     budget = BRIEF_CHARS
     levels = LEVELS
+    model_capsules = None
     if model_packet:
-        budget = MODEL_BRIEF_BYTES
+        budget = min(MODEL_BRIEF_BYTES, 7_800) if planner_advice else MODEL_BRIEF_BYTES
         work = prelim.get('work') or {}
         primary = [row['cc'] for row in prelim.get('ccs', [])]
-        detail = {*primary, *used, *(work.get('helpful_ccs') or []), *(eligible or [])}
-        levels = LEVELS[3:]
+        detail = {*primary, *used, *(work.get('helpful_ccs') or [])}
+        levels = ((0, 600, 200),)
     capsules, verdicts = _decision_history(host, task_id, graph)
     fixed = dict(schema='factory.finalize-brief/2', task_id=task_id, node_id=node_id, state=node['state'],
                  task=_task_view(task, contract, contracts), plan=plan, neighbours=neighbours,
                  briefing=prelim.get('briefing'), preliminary=prelim, draft_final=draft_final(prelim),
                  inputs=_resolve(host, task, prelim, graph['nodes'], node),
-                 budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
+                 latest_operator_note=None, budget_left=_run_budget(host, task), capsule_history=capsules, node_verdict_history=verdicts,
                  **({'planner_binding_advice': True} if planner_advice else {}))
     if model_packet:
         notes = _operator_notes(host, task_id, 1200)
@@ -957,12 +976,15 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     direct = set(node.get('depends_on', []))
     checker_node = fixed.get('current_final', prelim)
     capsule_summaries = {}
+    roster = _roster_known(known, eligible, used, planner_advice)
+    if model_packet:
+        model_capsules = _model_capsules(roster, eligible, checker_node, planner_advice, detail)
     for level, (file_chars, record_chars, other_chars) in enumerate(levels):
         history = _history(host, task_id, graph, node, record_chars)
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=_capsules(_roster_known(known, eligible, used, planner_advice), eligible, used, file_chars,
+            capsules=model_capsules if model_packet else _capsules(roster, eligible, used, file_chars,
                                node=checker_node, advisory=planner_advice, detail=detail,
                                summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,
@@ -993,7 +1015,7 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
         if _size(brief) <= budget:
             break
     if _size(brief) > budget:
-        brief = _fit(brief, budget)
+        brief = _fit(brief, budget, keep_capsules=model_packet)
     return brief
 
 
@@ -1053,7 +1075,7 @@ def _neighbour_ids(neighbours):
 REDUCERS = (
     ('upstream', _upstream_ids),
     ('capsules', lambda v: {k: {f: c[f] for f in (
-        'version', 'folder', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope',
+        'version', 'folder', 'purpose', 'capabilities', 'capability_roles', 'role_evidence_gap', 'qualification_scope',
         'performance_scope', 'release', 'registration', 'used_in_this_run', 'checker_tools_by_output',
         'checker_binding_unavailable') if f in c}
                             for k, c in v.items()}),
@@ -1075,7 +1097,7 @@ REDUCERS = (
 )
 
 
-def _fit(brief, budget):
+def _fit(brief, budget, *, keep_capsules=False):
     """Page the brief down to ``budget`` bytes: history lists oldest first, then upstream, capsule, task and plan
     detail, keeping record ids and how to read them. The core (CORE) is never dropped."""
     import copy
@@ -1111,6 +1133,13 @@ def _fit(brief, budget):
             paged.append(dict(at=key, reduced_to='ids'))
             if fits():
                 return brief
+    if keep_capsules:
+        brief['capsules'] = {cc_id: {'purpose': row.get('purpose', '')[:48]}
+                             for cc_id, row in brief['capsules'].items()}
+        paged.append(dict(at='capsules', reduced_to='purpose'))
+        protected += ('capsules',)
+        if fits():
+            return brief
     for key in [k for k in brief if k not in protected]:
         brief.pop(key)
         paged.append(dict(at=key, dropped=True))

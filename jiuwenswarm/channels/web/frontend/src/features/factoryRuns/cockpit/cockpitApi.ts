@@ -13,6 +13,26 @@ export type CapabilityStatus =
 
 export type BenchmarkDimensionKey = 'decode' | 'ttft' | 'mem' | 'quality' | 'p99';
 
+export interface BenchmarkProvenance {
+  kind: 'live_measured' | 'historical_measured' | 'modeled' | 'unavailable';
+  receipt?: string;
+  row?: number | null;
+  recorded_at?: string | null;
+  timing_source?: string;
+  boundary?: string;
+  unit?: string;
+  statistic?: string;
+  aggregation?: string;
+  workload?: string;
+  request?: string;
+  report_pointer?: string;
+  report_sha256?: string;
+  reason?: string;
+  target_profile?: string | null;
+  model?: string | null;
+  target_id?: string | null;
+}
+
 export interface BenchmarkDimensionCeiling {
   label: string;
   unit: string;
@@ -27,6 +47,7 @@ export interface BenchmarkDimensionScore {
   delta: string | null;
   measured: boolean;
   guard_failed: boolean;
+  provenance?: BenchmarkProvenance;
 }
 
 export interface LiveBenchmarkPoint {
@@ -41,6 +62,10 @@ export interface LiveBenchmarkPoint {
   intent_run_id: string | null;
   release_digest: string | null;
   lab_request_id: string | null;
+  target_profile?: string | null;
+  model?: string | null;
+  target_id?: string | null;
+  lab_state?: string | null;
   report_sha256: string | null;
   timestamp: number | null;
   timestamp_iso: string | null;
@@ -50,7 +75,7 @@ export interface LiveBenchmarkPoint {
   direction: 'up' | 'down' | 'flat';
   guard_passed: boolean;
   measured: boolean;
-  status: 'baseline' | 'live_peak' | 'certified' | 'regression_dip' | 'guard_blocked' | 'running';
+  status: 'baseline' | 'live_peak' | 'certified' | 'regression_dip' | 'guard_blocked' | 'completed' | 'running';
   dimensions: Record<BenchmarkDimensionKey, BenchmarkDimensionScore>;
   driver: { loop: 'factory' | 'lab' | 'rsi'; label: string };
   rsi_driver: { diagnosis_key: string; summary: string } | null;
@@ -308,14 +333,25 @@ export interface KernelProfileSummary {
   top_kernels: Array<{ name: string; pct_of_decode: number }>;
 }
 
+interface WaveStockComparison {
+  candidate_id: string;
+  gpu: string | number | null;
+  decode_tok_s: number;
+  row: number;
+  quant?: string;
+}
+
 export interface CdrWaveCandidate {
   kernel_profile?: KernelProfileSummary;
   id: string;
   gpu?: number | string | null;
+  target_profile?: string;
+  model?: string;
   quant: string;
   control: boolean;
   evaluated: boolean;
   decode_tok_s: number | null;
+  tier1_decode_tok_s?: number;
   ttft_ms: number | null;
   vram_peak_mib: number | null;
   speedup_x: number | null;
@@ -328,6 +364,9 @@ export interface CdrWaveCandidate {
   is_pareto: boolean;
   stack: { C: string; D: string; R: string };
   source: string;
+  benchmark_provenance?: BenchmarkProvenance;
+  ttft_provenance?: BenchmarkProvenance;
+  stock_comparison?: WaveStockComparison | null;
 }
 
 export interface CdrWavePrunedDecision {
@@ -353,6 +392,7 @@ export interface CdrWaveArtifactRef {
 
 export interface CdrWaveSummary {
   wave_id: string;
+  status?: 'running' | 'completed' | 'failed';
   label: string;
   campaign_group?: string | null;
   objective: string;
@@ -399,6 +439,7 @@ export interface CdrWaveProgressionPoint {
   best_quant: string;
   best_decode_tok_s: number;
   best_speedup_x: number | null;
+  stock_comparison?: WaveStockComparison | null;
   delta_decode_tok_s?: number | null;
   delta_speedup_x?: number | null;
   pareto_vram_gain_mib?: number | null;
@@ -454,6 +495,8 @@ export interface ContinuousRunCampaign {
   observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
+  report_sha256?: string | null;
+  error?: string | null;
   stop_after_current: boolean;
   created_at: number;
   created_at_iso: string | null;
@@ -464,6 +507,7 @@ export interface ContinuousRunCampaign {
 
 export interface ContinuousRunsPayload {
   active_campaign_id: string | null;
+  blocker?: { code: string; message: string };
   campaigns: ContinuousRunCampaign[];
 }
 
@@ -473,9 +517,21 @@ export interface KernelProfile {
   bottleneck_class: string;
   top_kernels: { name: string; op_type: string; pct_of_decode: number }[];
   recommended_cc_targets: { cc_id: string; slot: string }[];
-  provenance?: { target_profile?: string; dram_source?: string };
-  source?: string;
-  recorded_at?: string;
+  provenance?: { target_profile?: string | null; dram_source?: string };
+  source?: string | null;
+  recorded_at?: string | null;
+}
+
+interface CockpitSchedulerRun extends Record<string, unknown> {
+  last_evidence_rejection?: {
+    observed_at: string;
+    node_id: string;
+    output: string;
+    unlinked_ids: string[];
+    stale_ids: string[];
+    parent_observations: Record<string, string>;
+    omitted_count: number;
+  };
 }
 
 export interface CockpitSnapshot {
@@ -530,7 +586,7 @@ export interface CockpitSnapshot {
       summary: Record<string, unknown>;
       intents: Record<string, unknown>[];
       plans: Record<string, unknown>[];
-      scheduler_runs: Record<string, unknown>[];
+      scheduler_runs: CockpitSchedulerRun[];
     };
     lab: {
       status: CapabilityStatus;
@@ -571,6 +627,174 @@ export interface CockpitSnapshot {
 function apiUrl(path: string): string {
   const base = getApiBase();
   return `${base}${path}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasRecords(value: unknown, keys: string[]): value is Record<string, Record<string, unknown>> {
+  return isRecord(value) && keys.every((key) => isRecord(value[key]));
+}
+
+function recordList(value: unknown): value is Array<Record<string, unknown>> {
+  return Array.isArray(value) && value.every(isRecord);
+}
+
+type Check = (value: unknown) => boolean;
+// Optional properties of these payloads still need a check before they can reach JSX.
+type FieldChecks<T> = Record<keyof T, Check>;
+
+const string: Check = (value) => typeof value === 'string';
+const number: Check = (value) => typeof value === 'number' && Number.isFinite(value);
+const boolean: Check = (value) => typeof value === 'boolean';
+const rowIndex: Check = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const positive: Check = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const scalar: Check = (value) => string(value) || number(value) || boolean(value);
+const gpu: Check = (value) => number(value) || string(value);
+const nullable = (check: Check): Check => (value) => value === null || check(value);
+const optional = (check: Check): Check => (value) => value === undefined || check(value);
+const list = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
+const fields = (checks: Record<string, Check>): Check => (value) =>
+  isRecord(value) && Object.entries(checks).every(([key, check]) => check(value[key]));
+const optionalText = optional(nullable(string));
+const dateText: Check = (value) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+
+const provenance = fields({
+  kind: (value) => ['live_measured', 'historical_measured', 'modeled', 'unavailable'].some((kind) => kind === value),
+  row: optional(nullable(rowIndex)),
+  receipt: optional(string),
+  recorded_at: optional(nullable(string)),
+  timing_source: optional(nullable(string)),
+  boundary: optional(nullable(string)),
+  unit: optional(string),
+  statistic: optional(nullable(string)),
+  aggregation: optional(nullable(string)),
+  workload: optional(nullable(string)),
+  request: optional(nullable(string)),
+  report_pointer: optional(nullable(string)),
+  report_sha256: optional(nullable(string)),
+  reason: optional(string),
+  target_profile: optional(nullable(string)),
+  model: optional(nullable(string)),
+  target_id: optional(nullable(string)),
+});
+const dimension = fields({
+  measured: boolean, raw_display: string, raw_value: nullable(scalar),
+  pct: nullable(number), delta: nullable(string), guard_failed: boolean,
+  provenance: optional(provenance),
+} satisfies FieldChecks<BenchmarkDimensionScore>);
+const dimensions = fields({ decode: dimension, ttft: dimension, mem: dimension, quality: dimension, p99: dimension });
+const kernelTiming = {
+  name: string,
+  pct_of_decode: number,
+} satisfies FieldChecks<KernelProfileSummary['top_kernels'][number]>;
+const kernelSummary = fields({
+  status: string, counters: string,
+  context: fields({ candidate_id: string, target_profile: string, gpu_uuid: string, parent_sha256: string }),
+  measured_ai_ratio: nullable(number), achieved_bw_gb_s: nullable(number), launches_per_tok: nullable(number),
+  top_kernels: list(fields(kernelTiming)),
+} satisfies FieldChecks<KernelProfileSummary>);
+const benchmarkPoint = fields({
+  cycle: positive, dimensions, generation_label: string, tag: string, status: string, measured: boolean,
+  delivery_id: optionalText, task_id: optionalText, run_id: optionalText, plan_id: optionalText,
+  intent_run_id: optionalText, release_digest: optionalText, lab_request_id: optionalText, report_sha256: optionalText,
+  composite_pct: nullable(number), headroom_pct: nullable(number), delta_pct: nullable(number),
+  target_profile: optionalText, model: optionalText, target_id: optionalText, lab_state: optionalText,
+  timestamp: optional(nullable(number)), direction: optional(string), guard_passed: optional(boolean),
+  timestamp_iso: nullable(string), driver: fields({ loop: string, label: string }),
+  rsi_driver: nullable(fields({ diagnosis_key: string, summary: string })),
+  kernel_profile: optional(kernelSummary),
+} satisfies FieldChecks<LiveBenchmarkPoint>);
+const stockComparison = fields({ row: rowIndex, candidate_id: string, gpu: nullable(gpu), decode_tok_s: positive, quant: optional(string) });
+const candidate = fields({
+  id: string, quant: string, source: string, gpu: optional(nullable(gpu)),
+  target_profile: optional(string), model: optional(string),
+  stack: fields({ C: string, D: string, R: string }),
+  decode_tok_s: nullable(number), ttft_ms: nullable(number), vram_peak_mib: nullable(number), speedup_x: nullable(number),
+  ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
+  comparison_baseline: nullable(string), comparison_text: string,
+  control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),
+  eligible: boolean, is_pareto: boolean,
+  benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
+  stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),
+} satisfies FieldChecks<CdrWaveCandidate>);
+const artifact = fields({ name: string, kind: string, label: string, scope: optional(string) });
+const waveDisplay = {
+  wave_id: string, label: string, dimension_shape: string, target_profile: string, model: string,
+  campaign_group: optionalText,
+  parent_winner: nullable(string), best_candidate_id: nullable(string), best_quant: nullable(string),
+  best_decode_tok_s: nullable(number), best_speedup_x: nullable(number), best_vram_mib: nullable(number),
+  stock_baseline_decode: nullable(number), stock_baseline_vram_mib: optional(nullable(number)),
+  delta_decode_tok_s: optional(nullable(number)), delta_speedup_x: optional(nullable(number)),
+  pareto_vram_gain_mib: optional(nullable(number)), updated_at_iso: nullable(string),
+  planned_deliveries: optional(number), cumulative_deliveries: optional(number), evaluated_count: number, pruned_count: number,
+  cc_actions: optional(list(fields({ cc: string, version: string, role: string, action: string, detail: optional(string) }))),
+  ir_artifacts: optional(list(artifact)), report_artifacts: optional(list(artifact)),
+};
+const cdrWaves = fields({
+  active_profile: nullable(fields({ target_profile: string, model: string, source: string })),
+  waves: list(fields({
+    ...waveDisplay, files: list(string), total_candidates: number, candidates: list(candidate),
+    pruned_decisions: list(fields({ kind: string, candidate_id: string, reason: string })),
+  })),
+  carryover_progression: list(fields({
+    ...waveDisplay, best_decode_tok_s: positive, stock_comparison: optional(nullable(stockComparison)),
+  })),
+});
+const benchmark = fields({
+  series: list(benchmarkPoint),
+  latest_scorecard: fields({
+    dimensions, composite_pct: nullable(number), headroom_pct: nullable(number), delta_pct: nullable(number),
+  }),
+  roofline: fields({ score_pct: number, label: string, dimension_ceilings: isRecord }),
+});
+const continuousRuns = fields({
+  active_campaign_id: nullable(string),
+  campaigns: list(fields({
+    campaign_id: string, status: string, prompt: optional(string), target_profile: optional(string),
+    iterations_k: number, current_iteration: number, created_at: optional(number), updated_at: number,
+    iterations: list(fields({ status: string, iteration: number, note: string, best_decode_tok_s: nullable(number) })),
+  })),
+});
+const kernelProfile = fields({
+  achieved_gbps: nullable(number), bottleneck_class: string, profiler_tier: string,
+  source: optionalText, recorded_at: optional(nullable(dateText)),
+  top_kernels: list(fields({
+    ...kernelTiming, op_type: string,
+  } satisfies FieldChecks<KernelProfile['top_kernels'][number]>)),
+  recommended_cc_targets: list(fields({
+    cc_id: string, slot: string,
+  } satisfies FieldChecks<KernelProfile['recommended_cc_targets'][number]>)),
+  provenance: optional(fields({
+    target_profile: optionalText, dram_source: optional(string),
+  } satisfies FieldChecks<NonNullable<KernelProfile['provenance']>>)),
+} satisfies FieldChecks<KernelProfile>);
+
+function validateSnapshot(value: unknown): CockpitSnapshot {
+  if (!isRecord(value) || value.schema !== 'factory.cockpit-snapshot/1'
+    || !number(value.generated_at) || !nullable(string)(value.generated_at_iso)
+    || !hasRecords(value.kpi, ['factory', 'lab', 'rsi', 'ie_per_hour'])
+    || !fields({
+      window_1h: fields({ ie_per_hour: number }), window_24h: fields({ ie_per_hour: number }), total: isRecord,
+    })(value.kpi.ie_per_hour)
+    || !hasRecords(value.loops, ['factory', 'lab', 'rsi'])
+    || !fields({
+      requests: list(fields({ request_id: string, state: string })),
+      targets: optional(list(fields({ target_id: string, profile: optional(nullable(string)), issues: list(string) }))),
+      queue: optional(fields({ deliveries: optional(recordList), unavailable_targets: optional(list(string)) })),
+    })(value.loops.lab)
+    || !fields({ intents: recordList, plans: recordList, scheduler_runs: recordList })(value.loops.factory)
+    || !fields({ report_handoffs: recordList, diagnoses: recordList })(value.loops.rsi)
+    || !['deliveries', 'lineages', 'slots', 'connections'].every((key) => recordList(value[key]))
+    || !optional(recordList)(value.backend_seams)
+    || !benchmark(value.live_benchmark)
+    || !optional(cdrWaves)(value.cdr_waves)
+    || !optional(continuousRuns)(value.continuous_runs)
+    || !optional(kernelProfile)(value.kernel_profile)) {
+    throw new Error('Invalid Cockpit telemetry snapshot');
+  }
+  return value as unknown as CockpitSnapshot;
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -722,7 +946,7 @@ export interface CcFactoryCatalogPayload {
 
 export const cockpitApi = {
   getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
-    return fetchJson<CockpitSnapshot>('/api/factory/cockpit/snapshot', { signal });
+    return fetchJson<unknown>('/api/factory/cockpit/snapshot', { signal }).then(validateSnapshot);
   },
 
   getLineage(refId: string, signal?: AbortSignal): Promise<CockpitLineage> {
@@ -804,8 +1028,11 @@ export const cockpitApi = {
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
     finalists?: 1 | 3;
-  }): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string }> {
-    const resp = await fetch(apiUrl('/api/factory/cockpit/continuous-runs'), {
+    weight_quant?: 'Q4_K_M';
+    kv_cache?: 'f16';
+  }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
+    const path = '/api/factory/cockpit/continuous-runs';
+    const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -813,14 +1040,21 @@ export const cockpitApi = {
       },
       body: JSON.stringify(payload),
     });
-    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & { detail?: string; error?: string };
+    const body = (await resp.json().catch(() => ({}))) as ContinuousRunCampaign & {
+      detail?: string | { code?: string; message?: string };
+      error?: string;
+    };
     if (resp.ok) {
       return { ok: true, status: resp.status, campaign: body };
     }
+    // The launcher maps known rejection codes to guidance without showing server diagnostics.
+    const detail = typeof body.detail === 'string' ? body.detail : body.detail?.code;
+    const message = typeof body.detail === 'object' ? body.detail?.message : undefined;
     return {
       ok: false,
       status: resp.status,
-      detail: body.detail || body.error || `HTTP ${resp.status}`,
+      detail: detail || body.error || `HTTP ${resp.status}`,
+      message,
     };
   },
 
@@ -845,8 +1079,9 @@ export const cockpitApi = {
     };
   },
 
-  waveArtifactUrl(waveId: string, filename: string): string {
-    return apiUrl(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/artifact/${encodeURIComponent(filename)}`);
+  waveArtifactUrl(waveId: string, filename: string, row?: number | null): string {
+    const query = row == null ? '' : `?row=${row}`;
+    return apiUrl(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/artifact/${encodeURIComponent(filename)}${query}`);
   },
 
   async fetchWaveArtifactText(waveId: string, filename: string): Promise<string> {

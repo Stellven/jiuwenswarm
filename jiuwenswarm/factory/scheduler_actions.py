@@ -56,6 +56,7 @@ REPLAN_KIND, REPLAN_DONE_KIND = 'replan_request', 'replan_result'
 MERGE_REOPEN_KIND = 'merge_reopen'
 END_KIND = 'scheduler_end_run'
 FIX_TURN_KIND = 'capsule_fix_turn'
+PREFLIGHT_REPAIR_KIND = 'actor_preflight_repair'
 DEFAULT_FIX_TURNS = 8
 DEFAULT_MAX_ATTEMPTS = 3
 ERROR_RETRIES = 2
@@ -106,26 +107,329 @@ def attempts_used(host, task_id, node_id, *, revising=False):
 
 def fix_progress(host, task_id, node, final):
     from .node_check import part_failures
-
-    from .scheduler import attempt_generation
-    generation = attempt_generation(host, task_id, node)
     from .run_pause import unworked_turns
+    from .scheduler import attempt_generation
+
+    generation = attempt_generation(host, task_id, node)
     unworked = unworked_turns(host, task_id, node['node_id'])
     used = sum(v['turn'] not in unworked and v['node_id'] == node['node_id'] and v['generation'] == generation
                and v['final_digest'] == node.get('final_contract')
                for _, v, _ in _records(host, task_id, FIX_TURN_KIND))
     limit = final.get('node_limits', {}).get('fix_turns', DEFAULT_FIX_TURNS)
-    return dict(used=used, limit=limit, findings=part_failures(host, task_id, node))
+    preflight = current_source_preflight(host, task_id, node)
+    repair = _source_repair_finding(host, task_id, node, preflight)
+    if repair and used < limit:
+        return dict(used=used, limit=limit, findings=[repair],
+                    **{repair.get('authorization_type', 'scheduler_exhaustion'): True})
+    return dict(used=used, limit=limit, findings=[] if preflight else part_failures(host, task_id, node))
 
 
-def record_fix_turn(host, task_id, item, turn):
+def _preflight_repairs(host, task_id, node_id):
+    return [dict(v, obs_id=o) for o, v, _ in _records(host, task_id, PREFLIGHT_REPAIR_KIND)
+            if v['node_id'] == node_id]
+
+
+def _source_repair_finding(host, task_id, node, source):
+    from .scheduler import turn_outcomes
+
+    if not _is_source_preflight(source):
+        return None
+    repairs = [row.get('actor_repair') for row in (*_preflight_repairs(host, task_id, node['node_id']),
+                                                  *turn_outcomes(host, task_id, node['node_id']))]
+    for repair in reversed(repairs):
+        if (repair and repair['obs_id'] == source['obs_id'] and repair['binding'] == source['binding']
+                and repair['final_digest'] == node.get('final_contract')):
+            if not any(v['node_id'] == node['node_id']
+                       and source['obs_id'] in v['signoffs'] for _, v, _ in _records(host, task_id, FIX_TURN_KIND)):
+                return repair
+            return None
+    return None
+
+
+def _is_source_preflight(source):
+    from .source_check_evidence import CC, POLICY
+
+    return bool(source and source.get('output') == 'cc:' + CC and source.get('decided_by') == 'host'
+                and source['outcome'] == 'error' and source.get('error_kind') == 'missing_input'
+                and source.get('evidence_diagnostic') == 'source_evidence_unresolved'
+                and source.get('source_evidence_policy') == POLICY and source.get('agent_reply') is None
+                and not source.get('source_checker_prompt'))
+
+
+def _source_repair_proof(host, task_id, node, source):
+    from . import final_binding, source_check_evidence as policy
+    from .node_check import _subject
+    from .scheduler import attempt_generation
+    from .store import FactoryError
+
+    key = node['node_id']
+    binding = final_binding.frozen_binding(host, task_id, key)
+    if (not binding or source['binding'] != binding['digest']
+            or source['generation'] != attempt_generation(host, task_id, node)):
+        raise ValueError('the check is outside the current frozen dispatch')
+    final_binding.require_binding_current(host, task_id, key, binding)
+    final = final_binding.require_final(host, task_id, key, purpose='Actor evidence repair')['final']
+    for name, subject in source['subjects'].items():
+        inputs = subject['inputs']
+        if subject['kind'] == 'evidence' and ('source_claims' in inputs or 'source_claims' in (inputs.get('refs') or {})):
+            continue  # Archived rejections can contain this now-disallowed placement. Never reuse the candidate.
+        if _subject(host, task_id, subject['kind'], inputs)[0] != source['candidates'][name]:
+            raise ValueError('the rejected candidate changed after reservation')
+    audit = source.get('source_checker_audit') or {}
+    aid = audit.get('artifact_id')
+    if not aid or aid not in source.get('source_artifacts', ()):
+        raise ValueError('the check has no linked Source Workbench audit')
+    try:
+        data = host.artifact_bytes(task_id, aid)
+    except FactoryError as exc:
+        raise ValueError('the linked Source Workbench audit is unavailable or damaged') from exc
+    from hashlib import sha256
+    if audit.get('sha256') != sha256(data).hexdigest() or audit.get('size') != len(data):
+        raise ValueError('the linked Source Workbench audit differs from the check')
+    document = json.loads(data)
+    reservation = {field: source[field] for field in ('key', 'request_seq', 'binding', 'candidates')}
+    reservation.update(task_id=task_id, node_id=key)
+    if (not isinstance(document, dict) or document.get('format') != policy.FORMAT or document.get('reservation') != reservation
+            or document.get('reviewing_release') != binding['releases'][policy.CC]['release']
+            or not document.get('problems')):
+        raise ValueError('the linked Source Workbench audit does not prove this coverage miss')
+    reason = ('The host could not authenticate the submitted source evidence. Use the check and audit to locate '
+              'the gaps, then submit corrected evidence with native receipts under the current final.')
+    repair = dict(obs_id=source['obs_id'], binding=binding['digest'], final_digest=node['final_contract'],
+                  output=source['output'], error_kind=source['error_kind'],
+                  evidence_diagnostic=source['evidence_diagnostic'], evidence_ids=[source['obs_id'], aid],
+                  reason=reason, findings=[dict(severity='blocker', what=reason, evidence=aid)])
+    return repair, binding, final
+
+
+def _ready_for_source_repair(host, task_id, graph, node, check_id):
+    from .taskgraph import _apply_patch
+
+    if node['state'] == 'failed':
+        _apply_patch(host, task_id, {'repair': [dict(node_id=node['node_id'], evidence_ids=[check_id])]},
+                     graph['rev'], 0, scheduler=True)
+
+
+def current_source_preflight(host, task_id, node):
+    """Read the latest reservation and host result without re-admitting its rejected candidate input."""
+    from .node_check import decisive, requests_for
+    from .scheduler import attempt_generation
+    from .source_check_evidence import CC
+
+    label = 'cc:' + CC
+    if not any(cc['cc'] == CC for cc in (node.get('check') or {}).get('ccs', ())):
+        return None
+    requests = requests_for(host, task_id, node, label)
+    if not requests:
+        return None
+    request = requests[-1]
+    if request['generation'] != attempt_generation(host, task_id, node):
+        return None
+    source, _ = decisive(host, task_id, node, label)
+    if (_is_source_preflight(source) and source.get('task_id') == task_id
+            and all(source.get(key) == request.get(key)
+                    for key in ('generation', 'binding', 'candidates', 'subjects'))):
+        return source
+    return None
+
+
+def _require_unreviewed_preflight(host, task_id, node, source):
+    from .node_check import current_checks, decisive, requests_for
+
+    for old in current_checks(host, task_id, node, source['output']):
+        if (old['obs_id'] != source['obs_id'] and old.get('state') == 'finished'
+                and old.get('generation') == source['generation'] and old.get('binding') == source['binding']
+                and old.get('candidates') == source['candidates'] and old['outcome'] in {'error', 'fail'}
+                and (old.get('agent_reply') is not None or old.get('decided_by') == 'reviewer'
+                     or old.get('source_checker_prompt'))):
+            raise ValueError('the same candidate already has a submitted review failure')
+    labels = ['cc:' + cc['cc'] for cc in node['check']['ccs']] + ['node']
+    for label in labels:
+        if label == source['output']:
+            continue
+        requests = requests_for(host, task_id, node, label)
+        if not requests or requests[-1]['generation'] != source['generation']:
+            continue
+        result, _ = decisive(host, task_id, node, label)
+        if not result or result['outcome'] not in ('pass', 'superseded'):
+            raise ValueError('a separate review is pending or needs its existing disposition')
+        if set(source['candidates']) & set(requests[-1].get('candidates', {})) and any(
+                digest != source['candidates'][name] for name, digest in requests[-1]['candidates'].items()
+                if name in source['candidates']):
+            from .node_check import REQUEST_KIND
+
+            for obs_id, request, _ in reversed(_records(host, task_id, REQUEST_KIND)):
+                if (request['node_id'] == node['node_id'] and request['output'] == source['output']
+                        and request['seq'] == source['request_seq']):
+                    break
+                if obs_id == requests[-1]['obs_id']:
+                    raise ValueError('a newer reservation replaced this candidate')
+            else:
+                raise ValueError('the Source Workbench reservation is unavailable')
+
+
+def prepare_iteration_repair(host, task_id, issued, blocked_reason):
+    """Authorize one Actor evidence repair on the current final and dispatch after a real Scheduler turn."""
+    from .parallel import node_attempts_active
+    from .scheduler import _graph, _owner_problems, brief_view, turn_outcomes
+    from .store import FactoryError
+    from .taskgraph import _check_dispatch_nodes
+
+    check_id = issued.get('check_id')
+    key = issued['node_id']
+    if not check_id or run_end(host, task_id):
+        return None
+    graph = _graph(host, task_id)
+    nodes = {n['node_id']: n for n in graph['nodes']}
+    node = nodes.get(key)
+    if (not node or node['state'] not in {'failed', 'ready', 'proposed'} or not node.get('final_contract')
+            or brief_view(graph, key) != issued.get('brief_sha256')
+            or node_attempts_active(host, task_id, key, {'queued', 'running', 'cancel_requested', 'unknown'})):
+        return None
+    try:
+        if _owner_problems(host, host.get_task(task_id), task_id, node):
+            return None
+        _check_dispatch_nodes(host, task_id, key, {**nodes, key: dict(node, state='ready')})
+        failure = latest_failure(host, task_id, node)
+        source = current_source_preflight(host, task_id, node)
+        if not _is_source_preflight(source) or not failure or failure['obs_id'] != check_id or source['obs_id'] != check_id:
+            return None
+        _require_unreviewed_preflight(host, task_id, node, source)
+        repair, binding, final = _source_repair_proof(host, task_id, node, source)
+        if blocked_reason(node, binding, final):
+            return None
+    except (FactoryError, ValueError):
+        return None
+    if any((row.get('actor_repair') or {}).get('binding') == binding['digest']
+           for row in (*turn_outcomes(host, task_id, key), *_preflight_repairs(host, task_id, key))):
+        return None
+    progress = fix_progress(host, task_id, node, final)
+    if progress['used'] >= progress['limit']:
+        return None
+    _ready_for_source_repair(host, task_id, graph, node, check_id)
+    return repair
+
+
+def recover_source_preflights(host, task_id, blocked_reason, *, busy=()):
+    """Admit a current unreviewed source candidate for one Actor correction, or hold for an operator."""
+    from . import run_pause
+    from .parallel import node_attempts_active
+    from .scheduler import _graph, _owner_problems, _record_iteration_hold, _turns, exhausted_turn, turn_outcomes
+    from .source_check_evidence import CC
+    from .store import FactoryError
+    from .taskgraph import _check_dispatch_nodes
+
+    paused = None
+    with host._transaction():
+        if run_pause.current(host, task_id) or run_end(host, task_id):
+            return
+        task = host.get_task(task_id)
+        graph = _graph(host, task_id)
+        nodes = {node['node_id']: node for node in graph['nodes']}
+        turns = _turns(host, task_id).values()
+        for key, node in nodes.items():
+            if (key in busy or node.get('hold') or not node.get('final_contract')
+                    or node['state'] not in {'proposed', 'ready', 'running', 'failed'}
+                    or not any(cc['cc'] == CC for cc in (node.get('check') or {}).get('ccs', ()))
+                    or node_attempts_active(host, task_id, key, {'queued', 'running', 'cancel_requested', 'unknown'})):
+                continue
+            source = current_source_preflight(host, task_id, node)
+            if not source:
+                continue
+            check_id = source['obs_id']
+            related = [(issued, ended) for issued, _, ended in turns
+                       if issued['node_id'] == key and issued.get('check_id') == check_id]
+            if any(ended is None for _, ended in related):
+                continue
+            exhausted = exhausted_turn(host, task_id, key, check_id)
+            if exhausted and not exhausted.get('actor_repair'):
+                paused = _record_iteration_hold(host, task_id, exhausted)
+                break
+            records = [row for row in _preflight_repairs(host, task_id, key)
+                       if row['actor_repair']['binding'] == source['binding']]
+            try:
+                _require_unreviewed_preflight(host, task_id, node, source)
+                if any(ended['outcome'] in {'owner_decision_needed', 'host_error'}
+                       for _, ended in related):
+                    raise ValueError('the existing Scheduler outcome requires operator action')
+                if problems := _owner_problems(host, task, task_id, node):
+                    raise ValueError('; '.join(problems))
+                _check_dispatch_nodes(host, task_id, key, {**nodes, key: dict(node, state='ready')})
+                repair, binding, final = _source_repair_proof(host, task_id, node, source)
+                progress = fix_progress(host, task_id, node, final)
+                if not exhausted and any((row.get('actor_repair') or {}).get('binding') == binding['digest']
+                                         for row in turn_outcomes(host, task_id, key)):
+                    raise ValueError('a previous Scheduler outcome already authorized a correction for this dispatch')
+                if (records or exhausted) and not _source_repair_finding(host, task_id, node, source):
+                    raise ValueError('the one Actor correction for this dispatch was already authorized and is spent or superseded')
+                if progress['used'] >= progress['limit']:
+                    raise ValueError(f"the Actor fix-turn budget is exhausted ({progress['used']}/{progress['limit']})")
+                if reason := blocked_reason(node, binding, final):
+                    raise ValueError(reason)
+            except (FactoryError, ValueError) as exc:
+                if exhausted:
+                    paused = _record_iteration_hold(host, task_id, exhausted)
+                else:
+                    paused = run_pause._record(host, task_id, dict(
+                        action='pause', by='controller', at=time.time(), cancel_jobs=False,
+                        failure_classification='source_preflight_blocked', check_id=check_id,
+                        reason=f'Source evidence preflight on {key} ({check_id}): {exc}. '
+                               'Inspect the linked audit and resolve the blocker before resuming.'))
+                break
+            if records or exhausted or node['state'] == 'running':
+                continue
+            _ready_for_source_repair(host, task_id, graph, node, check_id)
+            repair['authorization_type'] = 'host_preflight'
+            host_record(host, task_id, PREFLIGHT_REPAIR_KIND, dict(
+                node_id=key, check_id=check_id, generation=source['generation'], actor_repair=repair),
+                by='controller', module=MODULE, source_artifacts=[repair['evidence_ids'][1]],
+                limitations='One Actor evidence correction on the current frozen dispatch before reviewer submission.')
+            graph = _graph(host, task_id)
+            nodes.update((row['node_id'], row) for row in graph['nodes'])
+    if paused:
+        run_pause._write(host, task_id, paused)
+
+
+def record_fix_turn(host, task_id, item, turn, *, preflight_blocked=None):
     repair = item.get('capsule_repairs')
     if not repair:
         return
     node_id = item['node_id']
     from .scheduler import _graph, attempt_generation
     with host._transaction():
-        node = next(n for n in _graph(host, task_id)['nodes'] if n['node_id'] == node_id)
+        nodes = {n['node_id']: n for n in _graph(host, task_id)['nodes']}
+        node = nodes[node_id]
+        authority = {}
+        if repair.get('host_preflight') or repair.get('scheduler_exhaustion'):
+            from .parallel import node_attempts_active
+            from .run_pause import current
+            from .scheduler import _owner_problems, turn_outcomes
+            from .store import FactoryError
+            from .taskgraph import _check_dispatch_nodes
+
+            if (preflight_blocked is None or current(host, task_id) or run_end(host, task_id)
+                    or _owner_problems(host, host.get_task(task_id), task_id, node)
+                    or node_attempts_active(host, task_id, node_id, {'queued', 'running', 'cancel_requested', 'unknown'})):
+                return False
+            try:
+                _check_dispatch_nodes(host, task_id, node_id, nodes)
+                source = current_source_preflight(host, task_id, node)
+                current_finding = _source_repair_finding(host, task_id, node, source)
+                if not current_finding or repair['findings'] != [current_finding]:
+                    return False
+                _require_unreviewed_preflight(host, task_id, node, source)
+                _, binding, final = _source_repair_proof(host, task_id, node, source)
+                if preflight_blocked(node, binding, final):
+                    return False
+                progress = fix_progress(host, task_id, node, final)
+                if progress != repair or progress['used'] >= progress['limit']:
+                    return False
+                authorizations = (_preflight_repairs(host, task_id, node_id) if repair.get('host_preflight')
+                                  else turn_outcomes(host, task_id, node_id))
+                authorization = next(row for row in authorizations if row.get('actor_repair') == current_finding)
+                authority = dict(preflight_authorization=authorization['obs_id'], binding=binding['digest'])
+            except (FactoryError, ValueError):
+                return False
         if attempt_generation(host, task_id, node) != item['generation']:
             raise ValueError(f'Node {node_id} changed before the capsule fix turn could start')
         if any(v['turn'] == turn and v['node_id'] == node_id for _, v, _ in _records(host, task_id, FIX_TURN_KIND)):
@@ -133,8 +437,9 @@ def record_fix_turn(host, task_id, item, turn):
         host_record(host, task_id, FIX_TURN_KIND, dict(node_id=node_id, turn=turn,
                     generation=item['generation'], final_digest=item['final_contract'],
                     signoffs=[f['obs_id'] for f in repair['findings']], used=repair['used'] + 1,
-                    limit=repair['limit']), by='controller', module=MODULE,
+                    limit=repair['limit'], **authority), by='controller', module=MODULE,
                     limitations='A bounded actor repair turn was dispatched for these capsule findings.')
+        return True
 
 
 def latest_failure(host, task_id, node):
@@ -144,6 +449,10 @@ def latest_failure(host, task_id, node):
 
     if not node.get('final_contract'):
         return None
+    if source := current_source_preflight(host, task_id, node):
+        if _source_repair_finding(host, task_id, node, source):
+            return None
+        return dict(source, reason='Source evidence preflight failed: ' + source['reason'])
     task = host.get_task(task_id)
     final, _ = effective_contract(host, task_id, node, _contracts(host, task), task)
     verdict = None
@@ -285,6 +594,8 @@ def complete_verified_node(host, task_id, *, busy=(), stepped=()):
             if receipt:
                 evidence_ids = [receipt]
             else:
+                if current_source_preflight(host, task_id, node):
+                    continue
                 parts, verdict, running = _decision_state(host, task_id, node)
                 if running or not verdict or not verdict['passed']:
                     continue
@@ -468,6 +779,8 @@ def _error_retries(host, task_id, node, graph, *, recover=True):
             continue
         latest = requests[-1]
         result = finished.get(latest['seq'])
+        if _is_source_preflight(result):
+            continue  # The Controller handles a rejected candidate at the Actor action boundary.
         if (result and result.get('outcome') == 'superseded') or node_request_superseded(host, task_id, node, latest):
             continue
         prior_errors = []

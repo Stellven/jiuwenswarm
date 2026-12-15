@@ -29,6 +29,7 @@ REFS_DIR = SKILL_ROOT / 'references'
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 DEFAULT_TARGET = 'spec/muse-spark-open-on-dgx-spark/target'
+MAX_DELIVERIES = 4096
 READ_DOC_DEFAULT_LIMIT = 4000
 READ_DOC_MAX_LIMIT = 12000
 LOCK_STALE_SECONDS = 10
@@ -175,6 +176,50 @@ def _parse_cli_json_or_str(raw_val, *, as_policy=False, cli_json=True):
     return {'mode': s} if as_policy else s
 
 
+def _validate_delivery_int(val, name, ground):
+    if type(val) is not int or not (1 <= val <= MAX_DELIVERIES):
+        raise ground.PreflightError(f'{name} must be an integer in 1..{MAX_DELIVERIES}, got {val!r}')
+    return val
+
+
+def _parse_dimension_shape(raw_val, ground, *, from_cli=False):
+    if raw_val is None:
+        return None
+    from grounding_checks import dimension_shape_error
+    val = raw_val
+    if from_cli:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ground.PreflightError('--dimension-shape must be a non-empty CxDxR string or JSON object')
+        s = raw_val.strip()
+        if s.startswith(('{', '[')):
+            try:
+                val = json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise ground.PreflightError(f'invalid JSON for --dimension-shape: {exc.msg}') from exc
+        else:
+            val = s
+    if err := dimension_shape_error(val):
+        raise ground.PreflightError(err)
+    return dict(val) if isinstance(val, dict) else val
+
+
+def _parse_parent_winner(raw_val, ground, *, from_cli=False):
+    if raw_val is None:
+        return None
+    from grounding_checks import parent_winner_error
+    val = raw_val
+    if from_cli:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ground.PreflightError('--parent-winner must be a JSON object')
+        try:
+            val = json.loads(raw_val.strip())
+        except json.JSONDecodeError as exc:
+            raise ground.PreflightError(f'invalid JSON for --parent-winner: {exc.msg}') from exc
+    if err := parent_winner_error(val):
+        raise ground.PreflightError(err)
+    return dict(val)
+
+
 def _prepare_pack_grounding(args, raw, so_packs, catalog, ground):
     d = raw if isinstance(raw, dict) else {}
     subj_m = (d.get('subject') or {}).get('model') if isinstance((d.get('subject') or {}).get('model'), dict) else {}
@@ -200,20 +245,60 @@ def _prepare_pack_grounding(args, raw, so_packs, catalog, ground):
                           'requested_packs': [sh.strip()], 'available_packs': [p['pack_id'] for p in so_packs.list_packs(catalog)],
                           'detail': f'Requested pack {sh!r} is not in the verified Spark pack catalog.'}
 
+    from grounding_checks import delivery_problems
     deliv_in = dict(d.get('delivery')) if isinstance(d.get('delivery'), dict) else {}
     d_mode = args.delivery_mode or d.get('delivery_mode') or deliv_in.get('mode')
-    d_count = args.delivery_count if args.delivery_count is not None else d.get('delivery_count')
+    cli_count = args.delivery_count
+    cli_min = args.min_deliveries
+    cli_max = args.max_deliveries
+    if cli_count is not None:
+        _validate_delivery_int(cli_count, '--delivery-count', ground)
+        if cli_min is not None:
+            _validate_delivery_int(cli_min, '--min-deliveries', ground)
+            if cli_min != cli_count:
+                raise ground.PreflightError(f'--delivery-count ({cli_count}) conflicts with --min-deliveries ({cli_min})')
+        if cli_max is not None:
+            _validate_delivery_int(cli_max, '--max-deliveries', ground)
+            if cli_max != cli_count:
+                raise ground.PreflightError(f'--delivery-count ({cli_count}) conflicts with --max-deliveries ({cli_max})')
+    d_count = cli_count if cli_count is not None else (None if (cli_min is not None or cli_max is not None) else d.get('delivery_count'))
+    d_min = cli_min if cli_min is not None else d.get('min_deliveries')
+    d_max = cli_max if cli_max is not None else d.get('max_deliveries')
     if d_count is not None:
-        if type(d_count) is not int or not (1 <= d_count <= 16):
-            raise ground.PreflightError(f'--delivery-count must be an integer in 1..16, got {d_count!r}')
+        _validate_delivery_int(d_count, '--delivery-count', ground)
+        if d_min is not None:
+            _validate_delivery_int(d_min, '--min-deliveries', ground)
+            if d_min != d_count:
+                raise ground.PreflightError(f'delivery_count ({d_count}) conflicts with min_deliveries ({d_min})')
+        if d_max is not None:
+            _validate_delivery_int(d_max, '--max-deliveries', ground)
+            if d_max != d_count:
+                raise ground.PreflightError(f'delivery_count ({d_count}) conflicts with max_deliveries ({d_max})')
         deliv_in.update({'min_deliveries': d_count, 'max_deliveries': d_count})
         deliv_in.setdefault('distinct', True)
+    else:
+        if d_min is not None:
+            deliv_in['min_deliveries'] = _validate_delivery_int(d_min, '--min-deliveries', ground)
+        if d_max is not None:
+            deliv_in['max_deliveries'] = _validate_delivery_int(d_max, '--max-deliveries', ground)
     if d_mode:
         deliv_in['mode'] = d_mode
-    if route_res and d_count is not None and d_count != len(route_res['packs']):
-        return None, {'disposition': 'clarification', 'kind': 'delivery_pack_count_mismatch', 'ambiguous_fields': ['delivery', 'subject.model.packs'],
-                      'requested_packs': [p['pack_id'] for p in route_res['packs']], 'delivery_count': d_count,
-                      'detail': f'Requested delivery count {d_count} disagrees with {len(route_res["packs"])} resolved pack route(s).'}
+    if deliv_in:
+        if d_errs := delivery_problems(deliv_in):
+            raise ground.PreflightError(f'{d_errs[0][0]}: {d_errs[0][1]}')
+    if route_res:
+        n_packs = len(route_res['packs'])
+        if d_count is not None and d_count != n_packs:
+            return None, {'disposition': 'clarification', 'kind': 'delivery_pack_count_mismatch', 'ambiguous_fields': ['delivery', 'subject.model.packs'],
+                          'requested_packs': [p['pack_id'] for p in route_res['packs']], 'delivery_count': d_count,
+                          'detail': f'Requested delivery count {d_count} disagrees with {n_packs} resolved pack route(s).'}
+        if deliv_in and (
+            (deliv_in.get('min_deliveries') is not None and n_packs < deliv_in['min_deliveries'])
+            or (deliv_in.get('max_deliveries') is not None and n_packs > deliv_in['max_deliveries'])
+        ):
+            return None, {'disposition': 'clarification', 'kind': 'delivery_pack_count_mismatch', 'ambiguous_fields': ['delivery', 'subject.model.packs'],
+                          'requested_packs': [p['pack_id'] for p in route_res['packs']], 'delivery': dict(deliv_in),
+                          'detail': f'Resolved pack route count {n_packs} falls outside requested delivery range {deliv_in.get("min_deliveries", 1)}..{deliv_in.get("max_deliveries", n_packs)}.'}
     return {'route_res': route_res, 'single_pack_rec': single_pack_rec, 'delivery': deliv_in or None}, None
 
 
@@ -408,6 +493,34 @@ def _build_grounding_payload(args, raw, target_id, target_obj, pack_ctx, so_pack
         payload['features'] = list(raw_feats)
     if (pack_ctx or {}).get('delivery'):
         payload['delivery'] = dict(pack_ctx['delivery'])
+    raw_ec = d.get('execution_constraints') if isinstance(d.get('execution_constraints'), dict) else {}
+    raw_c = d.get('constraints') if isinstance(d.get('constraints'), dict) else {}
+    raw_gec = (d.get('grounding') or {}).get('execution_constraints') if isinstance(d.get('grounding'), dict) and isinstance((d.get('grounding') or {}).get('execution_constraints'), dict) else {}
+    dim_raw = (
+        args.dimension_shape if args.dimension_shape is not None else (
+            d['dimension_shape'] if 'dimension_shape' in d else (
+                raw_ec['dimension_shape'] if 'dimension_shape' in raw_ec else (
+                    raw_c['dimension_shape'] if 'dimension_shape' in raw_c else raw_gec.get('dimension_shape')
+                )
+            )
+        )
+    )
+    pw_raw = (
+        args.parent_winner if args.parent_winner is not None else (
+            d['parent_winner'] if 'parent_winner' in d else (
+                raw_ec['parent_winner'] if 'parent_winner' in raw_ec else (
+                    raw_c['parent_winner'] if 'parent_winner' in raw_c else raw_gec.get('parent_winner')
+                )
+            )
+        )
+    )
+    exec_c_out = {}
+    if dim_raw is not None:
+        exec_c_out['dimension_shape'] = _parse_dimension_shape(dim_raw, ground, from_cli=args.dimension_shape is not None)
+    if pw_raw is not None:
+        exec_c_out['parent_winner'] = _parse_parent_winner(pw_raw, ground, from_cli=args.parent_winner is not None)
+    if exec_c_out:
+        payload['execution_constraints'] = exec_c_out
     if payload:
         security = _load_sibling_tool('so_security.py', _SO_SECURITY_CACHE, 'Missing grounding path validator')
         if security.contains_host_path(payload):
@@ -505,7 +618,9 @@ def cmd_ground(args):
                 suffix = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
                 req_id = target_id.removeprefix('spec/').removesuffix('/target') + '-' + suffix
             norm['grounding'] = grounding_payload
-            if grounding_payload.get('delivery') and 'delivery' not in norm: norm['delivery'] = dict(grounding_payload['delivery'])
+            if grounding_payload.get('delivery'): norm['delivery'] = dict(grounding_payload['delivery'])
+            if grounding_payload.get('execution_constraints'):
+                norm.setdefault('constraints', {}).update(grounding_payload['execution_constraints'])
     except (ground.PreflightError, json.JSONDecodeError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)
         return 1
@@ -517,7 +632,7 @@ def cmd_ground(args):
     meta_out, meta_obj = work / 'meta.json', {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
     if res_bindings: meta_obj['resource_bindings'] = res_bindings
     if grounding_payload:
-        meta_meta = {k: grounding_payload[k] for k in ('physical_target', 'provenance', 'measurement', 'delivery', 'features') if k in grounding_payload}
+        meta_meta = {k: grounding_payload[k] for k in ('physical_target', 'provenance', 'measurement', 'delivery', 'features', 'execution_constraints') if k in grounding_payload}
         if isinstance(grounding_payload.get('model'), dict):
             meta_meta.update({mk: grounding_payload['model'][mk] for mk in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256', 'files', 'packs', 'reference_pack') if mk in grounding_payload['model']})
         meta_obj['grounding'] = meta_meta
@@ -935,7 +1050,11 @@ def main():
     p_grd.add_argument('--shared-stock-policy', default=None, help='Shared stock reuse policy mode string or JSON object')
     p_grd.add_argument('--physical-target', default=None, help='Physical machine/target identifier (e.g. tpc-spark-001)')
     p_grd.add_argument('--delivery-mode', choices=['source_only', 'built'], default=None, help='Explicit handoff delivery mode')
-    p_grd.add_argument('--delivery-count', type=int, default=None, help='Explicit delivery count (sets min/max_deliveries)')
+    p_grd.add_argument('--delivery-count', type=int, default=None, help=f'Explicit fixed delivery count 1..{MAX_DELIVERIES} (sets min=max=N)')
+    p_grd.add_argument('--min-deliveries', type=int, default=None, help=f'Minimum deliveries 1..{MAX_DELIVERIES} (decoupled from max)')
+    p_grd.add_argument('--max-deliveries', type=int, default=None, help=f'Maximum deliveries 1..{MAX_DELIVERIES} (decoupled from min)')
+    p_grd.add_argument('--dimension-shape', default=None, help='CDR matrix shape (e.g. 4x4x4 or JSON object {"C":4,"D":4,"R":4})')
+    p_grd.add_argument('--parent-winner', default=None, help='Pinned parent winner mapping as JSON object (e.g. {"C_kernel":"enabled"})')
     p_grd.set_defaults(func=cmd_ground)
 
     p_typ = sub.add_parser('type', help='Inspect exact node-type definitions (forms, takes, gives, owns_state, rules).')

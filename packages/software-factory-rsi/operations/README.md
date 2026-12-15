@@ -265,3 +265,72 @@ Compute the input digest with Python's `hashlib.sha256(jiuwenswarm.ccv2.ccv2.enc
 For a performance claim, enroll `kind: "lab"` with the sealed `contract_sha256`, `test_id`, `workload` (or null), `metric`, `unit`, `baseline_arm`, `candidate_arm` and nonnegative `minimum_gain` in that unit. For named indirect proposals, the case records the parent release from Scheduler's admitted request. The Factory queue can attest paired `decode_ms_per_token` cells for image-backed CCv2 operations. Enroll each subject's immutable image and exact capsule command as described in the [Lab Manager guide](../../../jiuwenswarm/factory/ccs/lab_manager/LAB-MANAGER.md#measuring-an-image-backed-capsule-repair). Each arm must trace to its own native worker result and Manager evaluation under the requesting node. A benchmark without those links leaves the case waiting for Lab. A regression, no improvement, or insufficient gain returns the comparison to diagnosis.
 
 With the operations directory and enrollment configured, run `node operations/orchestrator.mjs repair-cases` to see the durable state. `repair-poll` processes outstanding receipts once. The daemon does this during its normal tick even after the token allowance runs out. To stop a case, pass `{"case_id":"…","reason":"…"}` on stdin to `repair-stop`. For a diagnosis awaiting more evidence, pass `{"case_id":"…","ref":{"id":"…","sha256":"…"},"reason":"…"}` to `repair-evidence`. Diagnosis consumes the new evidence under the existing allowance and approval controls.
+
+
+### Diagnosis case context
+
+Diagnosis receives a short case summary assembled by the orchestrator from journaled receipts. It
+labels comparison attachments, QA receipts, underlying Lab documents and model packs by their
+distinct roles. For earlier terminal failures, the orchestrator can verify the requested mode
+against the enrolled run and workload contract. An unavailable contract leaves the mode unknown.
+The summary shows the four most recent QA assignments. The Diagnosis tool `ask_orchestrator`
+accepts a case question, searches earlier case receipts, and returns the matching facts and
+source handles. The investigation chat records the question and reply. A question without
+matching evidence receives an explicit unresolved response.
+
+### DeepAgent Diagnosis and Factory QA
+
+Set `RSI_DIAGNOSIS_RUNTIME=deepagent` for the orchestrator and its allowance issuer.
+Configure `FACTORY_AGENT_OPENAI_BASE_URL`, the corresponding Factory model credentials,
+and `RSI_DIAGNOSIS_MODEL` or `FACTORY_ACTOR_MODEL`. The Python selected by
+`RSI_DEEPAGENT_PYTHON` must have the Factory openJiuwen SDK installed. Grant an
+agent-invocation allowance through the existing Start or allowance control. Existing
+Codex grants retain their recorded invocation unit. The default runner is Codex.
+
+Diagnosis receives the case, capabilities, skills, available corpus leads and prior
+attempts. It can request more corpus entries, target-specific RSI memory and
+case-linked evidence. For a run with an enrolled CC route, Diagnosis can ask a
+separate read-only Factory QA agent to inspect the route's capsule inventory.
+QA cites the verified inventory digest. The cockpit links these reads and reports
+to their case. Both agents share the diagnosis token reservation and deadline.
+The existing change admission and receipt checks govern subsequent work.
+
+Set `RSI_DIAGNOSIS_WEB_SEARCH=1` to allow the public technical-keyword search tool.
+The tool transmits canonical terms from `web-search-policy.json` through the
+configured DuckDuckGo providers. It records accepted, rejected and unavailable
+searches. A public source can guide an investigation. Performance closure still
+requires a matched local Lab comparison.
+
+### Resume a Lab diagnosis with report QA
+
+On a DeepAgent Lab turn, Diagnosis can call `request_lab_qa` with a question about the
+measurement. Its provisional answer and the outstanding question are journaled together.
+An operator can also ask about a completed Lab turn with `orchestrator.mjs case-qa-request`
+using JSON on stdin with `case_id`, the original dispatch `key`, and `question`.
+The cockpit displays the wait while unrelated requests continue.
+
+Set `RSI_LAB_ARTIFACTS_DIR` to the Lab Manager's read-only content-addressed artifacts directory.
+When Report QA is waiting, the orchestrator reads the pinned report there and follows its
+declared `summary.json` digest. Missing evidence stays pending across restarts.
+For a paired run, enroll `lab_pair` on the current `case-qa-request` and set
+`RSI_LAB_CONTROL_URL` to the Lab Manager. Each role pins its run, task, executable,
+image manifest and launch digest. Both share the target, pack and workload digest.
+The orchestrator verifies both worker reports, contract documents and summaries before
+queuing QA. A terminal Lab failure contributes its run identity and error as evidence;
+it supplies no metric values. Re-reading the same results with `case-lab-receipt` and the original
+`case_id` and `key` returns the existing attachment receipt. The submission caller owns Lab scheduling. The orchestrator only reads results.
+
+An operator can also deliver the original envelope and its declared summary through
+`case-qa-attach` using the same `case_id` and `key`, plus local `report_path` and
+`attachment_path`. This operator input verifies both byte digests before queuing a
+read-only QA invocation under the active agent allowance. The daemon retains the reply
+and evidence and queues Diagnosis on the same case, subject to the normal approval mode.
+For redelivery, `case-qa-receipt` accepts `case_id`, `key`, and the QA result `ref`.
+Only the result of the recorded QA invocation can resume that turn. Report QA currently
+reads metric semantics from the enrolled summary. Factory catalog QA remains available
+during an active non-Lab turn. For Lab investigations, a Factory QA question ends the
+current Diagnosis turn. The orchestrator checks the enrolled route pin and runs Factory
+QA with its own metered deadline, supplying a verified first inventory page. Factory QA
+can query further pages and must cite inventory it received. Diagnosis resumes with the
+reply under the same case ID. An interrupted or unconfirmed QA invocation remains
+subject to the existing receipt reconciliation rules.
