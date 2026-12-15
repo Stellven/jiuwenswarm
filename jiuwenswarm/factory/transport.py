@@ -33,7 +33,8 @@ def _transport_outcome(exc, *, allow_unverified_status_retries):
         if isinstance(exc, (openai.APIStatusError, httpx.HTTPStatusError)):
             status = exc.response.status_code
             code = getattr(exc, 'code', None)
-            if status == 424 and code == MODEL_DELIVERY_UNKNOWN:
+            # The bridge can withhold a completed reply if its receipt write fails.
+            if status == 424 and code in (MODEL_DELIVERY_UNKNOWN, 'bridge_provenance_unavailable'):
                 return MODEL_DELIVERY_UNKNOWN
             retry_vetoed = exc.response.headers.get('x-should-retry') == 'false'
             if status == 503 and code == 'model_unavailable_before_submission':

@@ -28,11 +28,13 @@ def bridge(monkeypatch):
     monkeypatch.delenv('FACTORY_TRANSPORT_MAX_RETRIES', raising=False)
     monkeypatch.setenv('FACTORY_TRANSPORT_RETRY_BASE_SEC', '0')
 
-    def respond(request):
+    async def respond(request):
         assert request.url.host == 'factory-model.invalid'
         body = json.loads(request.content)
         requests.append(body)
         step = script.pop(0)
+        if callable(step):
+            return await step(request)
         if isinstance(step, Exception):
             raise step
         if isinstance(step, httpx.Response):
@@ -47,6 +49,29 @@ def bridge(monkeypatch):
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx.AsyncClient, '_transport_for_url', lambda *_: transport)
     return script, requests
+
+
+async def timing_write_failure(request):
+    from jiuwenswarm.server.runtime.codex_subscription.factory_api import create_app
+
+    dispatches = []
+
+    async def invoke(_texts, **options):
+        dispatches.append(options['model'])
+        return {'identity': {'effective': 'actor-fixture'}, 'text': '{"content":"Acknowledged."}'}
+
+    def observe(row):
+        assert row['outcome'] == 'stop' and row['response_sha256']
+        raise OSError('Fixture timing sink unavailable')
+
+    app = create_app(invoke, model='actor-fixture', token='fixture-key', observe=observe)
+    response = await httpx.ASGITransport(app=app).handle_async_request(request)
+    await response.aread()
+    assert response.status_code == 424
+    assert response.json()['error']['code'] == 'bridge_provenance_unavailable'
+    assert response.headers['x-should-retry'] == 'false'
+    assert dispatches == ['actor-fixture']
+    return response
 
 
 @pytest.fixture
@@ -123,7 +148,8 @@ def test_scheduler_exhaustion_releases_the_same_logical_attempt(store, failed_re
 
 
 @pytest.mark.parametrize('parallel', [1, 2], ids=['serial', 'parallel'])
-@pytest.mark.parametrize('failure', ['pre_submit', 'lost_response', 'bridge_uncertain', 'gateway_uncertain'])
+@pytest.mark.parametrize('failure', ['pre_submit', 'lost_response', 'bridge_uncertain', 'gateway_uncertain',
+                                     'audit_failure'])
 def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path, bridge, monkeypatch, parallel, failure):
     task, node = 'retained', 'inspect'
     write_task(store, tmp_path, task, [node], parallel=parallel)
@@ -171,14 +197,19 @@ def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path,
             'bridge_uncertain': unknown_delivery,
             'gateway_uncertain': httpx.Response(502, headers={'x-should-retry': 'false'},
                                                 json={'error': {'message': 'Fixture gateway failure'}}),
+            'audit_failure': timing_write_failure,
         }[failure]]
         expected_code = 'model_delivery_unknown'
-    script.extend([tool_message('signoff', 'factory.node_check', 'start', {'output': f'cc:{CC}'}), *failures])
+    script.extend([
+        tool_message('signoff', 'factory.node_check', 'start', {'output': f'cc:{CC}'}), *failures,
+        tool_message('verify', 'factory.node_check', 'start', {'output': 'node'}),
+        dict(role='assistant', content='Handoff complete.'),
+    ])
     ctrl = Controller(store=store, grants=['process.exec'],
                       facade=lambda req: agent_runtime.runtime_stream(req, None, role='actor'))
     status = asyncio.run(ctrl.run(task))
     assert status['outcome'] == 'paused' and status['budget_used']['turns'] == 0
-    assert len(requests) == 1 + len(failures) and not script
+    assert len(requests) == 1 + len(failures) and len(script) == 2
     assert requests[1:] == [requests[1]] * len(failures)
     assert scheduler_actions.failures(store, task) == []
     signal, = [o['values'] for o in store.dump(task)['observations'] if o['kind'] == run_pause.ACTOR_UNAVAILABLE]
@@ -186,8 +217,6 @@ def test_actor_exhaustion_preserves_handoff_and_passing_signoff(store, tmp_path,
     signoff, = receipts
     assert checks.status(task, node)['node_verification']['signoff_ids'] == {CC: signoff}
 
-    script.extend([tool_message('verify', 'factory.node_check', 'start', {'output': 'node'}),
-                   dict(role='assistant', content='Handoff complete.')])
     assert asyncio.run(ctrl.resume(task))['outcome'] == 'paused'
     assert len(requests) == 1 + len(failures)
     pause = ctrl.lift_pause(task, 'Reconciled the retained sign-off and confirmed the pending handoff')
