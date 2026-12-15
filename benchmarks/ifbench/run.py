@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
 from .telemetry import Recorder, Sampler, machine_static, summarize_window, proc_io_read_bytes, meminfo_gib, now, CATALOG, NSYS_IDS
-from .engine import Server, healthy, find_pid, speed_probe, token_probs, stream_completion, filler_prompt
+from .engine import (
+    LLAMACPP_RUNTIME_ENV_PREFIXES, Server, healthy, find_pid, speed_probe,
+    token_probs, stream_completion, filler_prompt,
+)
 from . import profile as nsys_profile
 from .gguf_info import expert_summary
 from .benchmarks import estimate_minutes, run_one
@@ -262,7 +265,15 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         manifest['engine']['executable_sha256'] = digest(Path(executable))
     release_path = os.environ.get('FACTORY_LAB_RELEASE')
     if release_path:
-        manifest['release_digest'] = json.loads(Path(release_path).read_text())['digest']
+        release = json.loads(Path(release_path).read_text())
+        manifest['release_digest'] = release['digest']
+        arms = ((release.get('document') or {}).get('launch') or {}).get('arms') or {}
+        if arms and not no_server:
+            controlled = {key for arm in arms.values() for key in arm.get('env', {})}
+            actual = {key: value for key, value in os.environ.items()
+                      if key in controlled or key.startswith(LLAMACPP_RUNTIME_ENV_PREFIXES)}
+            launch_json = json.dumps(actual, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            manifest['engine']['sealed_launch_environment_sha256'] = hashlib.sha256(launch_json.encode()).hexdigest()
     asset_files = set()
     if cfg.get('tokenizer') and Path(cfg['tokenizer']).is_dir():
         asset_files.update(p for p in Path(cfg['tokenizer']).rglob('*') if p.is_file() and '.cache' not in p.parts)
@@ -374,8 +385,13 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
             report["status"] = "blocked: --no-server given but engine not healthy"
             return finish(run_dir, report, rec)
         from .proxy import start as start_proxy
+        from .quality_audit import managed_server
+        binding = None
+        if not no_server and not is_profile and release_path:
+            binding = managed_server(manifest, server.pid, cfg['server']['base_url'])
+            report['managed_server'] = binding
         audit_proxy, audit_url = start_proxy(cfg['server']['base_url'], {},
-                                           capture_path=os.path.join(run_dir, 'requests.jsonl'))
+                                           capture_path=os.path.join(run_dir, 'requests.jsonl'), managed_server=binding)
         cfg['server']['base_url'] = audit_url
         log_text = Path(server.log_path).read_text() if os.path.exists(server.log_path) else ""
         plan = startup_plan_from_log(log_text)
@@ -465,7 +481,11 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                 summarize_window(rec, sampler, t0, time.time(), "benchmark token_probs", engine_rates=True)
                 continue
             spec = cfg["benchmarks"][name]
-            r = run_one(name, spec, cfg, os.path.join(run_dir, "bench"), lambda: healthy(cfg["server"]["base_url"]))
+            audit_proxy.benchmark = name
+            try:
+                r = run_one(name, spec, cfg, os.path.join(run_dir, "bench"), lambda: healthy(cfg["server"]["base_url"]))
+            finally:
+                audit_proxy.benchmark = None
             report["benchmarks"].append(r)
             if r.get("t_start"):
                 summarize_window(rec, sampler, r["t_start"], r["t_end"], f"benchmark {name}", engine_rates=True)
@@ -580,6 +600,9 @@ PROFILE_RUN_GAP = "measured by the timed runs (smoke / baseline); this run has a
 def finish(run_dir, report, rec):
     from .requests import summary
     report['request_summary'] = summary(os.path.join(run_dir, 'requests.jsonl'))
+    if report.get('managed_server') and Path(run_dir, 'requests.jsonl').is_file():
+        from .bundle import digest
+        report['requests_sha256'] = digest(Path(run_dir, 'requests.jsonl'))
     observed = report['request_summary']
     rec.add('L1.failed_requests', observed['failed'] if observed['requests'] else None,
             source='captured requests.jsonl',

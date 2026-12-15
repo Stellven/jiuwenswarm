@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import jsonschema
+import pytest
 import yaml
 
 from jiuwenswarm.factory import cc_roster
@@ -135,3 +136,92 @@ def test_codex_p1_fixes_roles_envelope_dispatch_and_carryover(tmp_path):
     with patch("jiuwenswarm.factory.tactics_ledger.list_tactics", return_value=fake_records):
         best = resolve_previous_best(_FakeStore(), target_profile="bluezone-sm89")
         assert best == {"C": "bj12"}
+
+
+def test_previous_best_requires_quality_for_measured_candidate(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import lab_quality_report, scheduler, tactics_ledger
+    from jiuwenswarm.factory.rsi_predictor_bridge import resolve_previous_best
+    from jiuwenswarm.factory.store import Store
+    from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec
+
+    control = {'C': 'fused'}
+    candidate = {'D': 'new_precision'}
+    another = {'D': 'history_reduction'}
+    identity = {'candidate_id': 'candidate', 'engine_sha256': 'a' * 64,
+                'model_sha256': 'b' * 64, 'launch_sha256': 'c' * 64}
+    other_identity = {**identity, 'engine_sha256': 'd' * 64}
+    retained = {
+        'measured-candidate': {'identity': identity, 'choices': candidate, 'cdr_traits': ['D:D1.precision'],
+                               'gate_policy': 'bit_exact'},
+        'measured-other': {'identity': other_identity, 'choices': another, 'cdr_traits': [],
+                           'gate_policy': 'quality_non_inferiority'},
+    }
+    monkeypatch.setattr(lab_quality_report, 'retained_candidate', lambda store, task, req: retained[req])
+
+    with Store(tmp_path / 'factory') as store:
+        def winner(name, score, choices, **values):
+            task = f'task-{name}'
+            store.create_task({'task_id': task, 'objective': 'Fixture tactic'})
+            return tactics_ledger.record_tactic(store, task, dict(
+                tactic_id=name, target_profile='bluezone-sm89', model_id='granite', outcome='winner',
+                measured_decode_tok_s=score, matrix_options=choices, **values,
+            ))
+
+        winner('ordinary', 90, control)
+        winner('declared', 110, candidate, gate_policy='quality_non_inferiority')
+        winner('trait', 120, candidate, cdr_traits=['D:D5.kv'], quality_evidence_id='inline-pass')
+        winner('hidden-policy', 125, candidate, candidate_request_id='measured-candidate')
+
+        def resolve(**lookup):
+            return resolve_previous_best(store, target_profile='bluezone-sm89', model_id='granite', **lookup)
+
+        assert resolve() == control
+        slots = [SlotSpec('D', (), (SlotOption('stock'), SlotOption('new_precision', cdr_traits=('D:D1.precision',))),
+                          dimension='D')]
+        winner('undeclared', 115, candidate)
+        assert resolve(slots=slots) == control
+        assert resolve(slots=slots, choices=candidate) is None
+        winner('replayed', 130, another, candidate_request_id='measured-other', quality_evidence_id='passing-proof')
+        winner('verified', 100, candidate, candidate_request_id='measured-candidate', quality_evidence_id='passing-proof')
+
+        def passes(_store, task, evidence_id, *, candidate_id, choices, candidate_identity):
+            return (evidence_id == 'passing-proof' and candidate_id == 'candidate'
+                    and candidate_identity == identity and choices == candidate and task == 'task-verified')
+
+        monkeypatch.setattr(lab_quality_report, 'retained_quality_passes', passes)
+        assert resolve(slots=slots) == control
+        assert resolve(slots=slots, choices=candidate) is None
+        assert resolve(slots=slots, expected_quality_identity=identity) == candidate
+        assert resolve(slots=slots, choices=candidate, expected_quality_identity=identity) == candidate
+        assert resolve(slots=slots, choices=candidate,
+                       expected_quality_identity={**identity, 'model_sha256': 'e' * 64}) is None
+
+        # A lane cap can freeze a parent as a control. It still needs the matching quality receipt.
+        batch = dict(slots=slots, dimension_shape='1x2x1', tactics_store=store, target_profile='bluezone-sm89',
+                     include_stock_control=True, active_lane_cap=1)
+        with pytest.raises(ValueError, match='passing retained'):
+            scheduler.plan_matrix_batch(**batch, parent_winner=candidate, quality_parent_identity=other_identity)
+        selected = scheduler.plan_matrix_batch(**batch, parent_winner='latest', quality_parent_identity=identity)
+        choices = [combo.choices for combo in selected]
+        assert len(choices) == 2 and candidate in choices and {'D': 'stock'} in choices
+
+
+@pytest.mark.parametrize("policy", [
+    {"cdr_traits": ["D:D1.quant"]}, {"cdr_traits": ["D5"]}, {"cdr_traits": ["D8.history"]},
+    {"gate_policy": "quality_non_inferiority"},
+])
+def test_direct_tools_reject_uncertified_parent_but_allow_exploration(tmp_path, monkeypatch, policy):
+    monkeypatch.delenv("FACTORY_QUALITY_PARENT", raising=False)
+    selector = _load_mod(CCS / "cdr_wave_selector" / "run.py", "selector_quality")
+    dispatch = _load_mod(CCS / "cdr_matrix_dispatch" / "run.py", "dispatch_quality")
+    parent = {"D_pack": "variant"}
+    slots = [dict(name="D_pack", dimension="D", options=[dict(name="stock"), dict(name="variant", **policy)])]
+    inputs = dict(slots=slots, target_profile="bluezone-sm89", max_combos=2)
+    assert dict(choices=parent) in selector.select_wave(inputs)["selected"]
+    forged = dict(inputs, parent_winner=parent, quality_receipt={"verdict": "pass"}, quality_passed=True)
+    with pytest.raises(ValueError, match="passing retained"):
+        selector.select_wave(forged)
+    with pytest.raises(ValueError, match="passing retained"):
+        dispatch.prepare_dispatch(dict(forged, output_dir=str(tmp_path), campaign_id="carry",
+                                       selected_choices=[{"choices": parent}]))
+    assert not (tmp_path / "wave-handoff.json").exists()

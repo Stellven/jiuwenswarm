@@ -314,8 +314,11 @@ plan_matrix_batch(
 
 Exclusions from older receipts without these pins remain visible in campaign
 history and are ignored during option selection.
-A performance pass for a quality-policy delivery leaves its #228 quality gate
-pending. A campaign with a failed or cancelled Lab request reports
+After a quality-policy delivery passes Stage 2B, the Manager runs the
+[paired held-out quality gate](held-out-quality.md) using the profile pinned
+at registration. The Stage 2B performance result remains available even if
+quality fails or is inconclusive. Missing profiles block promotion.
+A campaign with a failed or cancelled Lab request reports
 `completed_with_errors` when the other requests finish.
 
 For Bluezone, enroll a `bluezone-sm89` target against an existing worker

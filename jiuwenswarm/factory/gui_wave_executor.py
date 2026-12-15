@@ -24,6 +24,7 @@ from xml.etree import ElementTree
 import yaml
 
 from . import fresh_bluezone, reviewer_preflight, tla_check
+from . import lab_quality
 from .contract import atomic_json
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
@@ -358,24 +359,34 @@ class WaveExecutor:
         if prior is None and (matched := MANAGED_WINNER.fullmatch(candidate)):
             prior = matched[1]
         if prior is not None:
-            result = read_object(self.root / prior / 'wave-result.json')
+            directory = self.root / prior
+            result = read_object(directory / 'wave-result.json')
             winner = result.get('winner')
             if (result.get('status') == 'completed' and result.get('wave_id') == prior
                     and isinstance(winner, dict) and winner.get('id') == candidate):
+                handoff = directory / 'wave-handoff.json'
+                if handoff.is_file() and candidate in _quality_deliveries(read_object(handoff)):
+                    raise ValueError('Requested parent requires separate Lab quality certification')
                 return dict(winner, wave_id=prior)
             raise ValueError('Requested parent is missing matching winner evidence')
         return {'id': candidate}
 
 
+def _quality_deliveries(handoff):
+    return {row['combo_id'] for row in handoff['deliveries']
+            if lab_quality.requires_quality(row.get('cdr_traits', ()), row.get('gate_policy'))}
+
+
 def _ranked(handoff, board, *, allow_empty=False):
     deliveries = {row['combo_id'] for row in handoff['deliveries']}
+    quality = _quality_deliveries(handoff)
     expected_gpus = set(handoff.get('gpu_ids', []))
     vram_limit = handoff.get('vram_limit_mib')
     if expected_gpus and (len(expected_gpus) != 2 or not _speed(vram_limit)):
         raise ValueError('Wave must identify its two GPU leases and VRAM budget')
     eligible = []
     for row in board['results']:
-        if row.get('id') not in deliveries or row.get('role') == 'baseline':
+        if row.get('id') not in deliveries or row.get('id') in quality or row.get('role') == 'baseline':
             continue
         if row.get('parity') is not True or row.get('stage1_ok') is not True:
             continue
@@ -397,6 +408,8 @@ def _ranked(handoff, board, *, allow_empty=False):
             if math.isclose(paired_rate, row['decode_tok_s'], rel_tol=1e-6):
                 eligible.append(row)
     if not eligible and not allow_empty:
+        if quality:
+            raise ValueError('Wave has no eligible carryover winner. Flagged deliveries need separate Lab quality certification')
         raise ValueError('Wave has no parity-qualified Tier-1 and Tier-2 measurement on both GPUs')
     return sorted(eligible, key=lambda row: -row['decode_tok_s'])
 
@@ -407,6 +420,19 @@ def _winner(handoff, board):
 
 def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _source_quality_required(package):
+    from .lab_manager import PAIRED_VERIFICATION_EXTENSION
+    from .lab_packaging import WAVE_COMPARISON_EXTENSION
+    from .lab_screening import gate_policy
+
+    comparison = (package['lab_task'].get('extensions') or {}).get(WAVE_COMPARISON_EXTENSION) or {}
+    if lab_quality.requires_quality(comparison.get('cdr_traits', ()), comparison.get('gate_policy')):
+        return True
+    contract = package['contract']['document']
+    fixture = (contract.get('extensions') or {}).get(PAIRED_VERIFICATION_EXTENSION)
+    return fixture is not None and lab_quality.requires_quality(fixture.get('cdr_traits', ()), gate_policy(fixture))
 
 
 def _scorecard_owner(store, task, nodes, delivery):
@@ -838,6 +864,7 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
                 source=source, bundle=path, bundle_sha256=artifact['sha256'],
                 package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
                 custody_id=custody,
+                gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
             )
             if scorecard:
                 row.update(arm=arm, task_id=task_id,
@@ -1440,7 +1467,7 @@ async def execute_wave(spec, directory):
             {'combo_id': row['id'], 'quant': quant, 'source': row['source'],
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
-             'node_id': row['node_id'],
+             'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
             for row in deliveries
@@ -1484,7 +1511,9 @@ async def execute_wave(spec, directory):
         fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
         if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
             raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
-    board = {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
+    if _quality_deliveries(handoff):
+        write_json(board_path, board)
+        write_json(directory / 'wave-handoff.json', handoff)
     try:
         ranked = _ranked(handoff, board)
     except ValueError:

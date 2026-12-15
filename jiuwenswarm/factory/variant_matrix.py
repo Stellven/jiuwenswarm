@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
@@ -131,7 +132,8 @@ def effective_gate_policy(combo: VariantCombo) -> str:
     if any(option.name != 'stock' and option.gate_policy == 'quality_non_inferiority'
            for _, option in combo.selections):
         return 'quality_non_inferiority'
-    if any(trait.startswith(('D:D1', 'D:D5', 'D:D8')) for trait in _active_traits(combo)):
+    from .lab_quality import requires_quality
+    if requires_quality(_active_traits(combo)):
         return 'quality_non_inferiority'
     return 'bit_exact'
 
@@ -726,6 +728,49 @@ def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predict
     return pool
 
 
+def _check_quality_parent(slots, choices, target_profile, authority=None):
+    """A native selector and a direct export must enforce the same rule as the Scheduler.
+
+    The host owns the read-only Store and expected identity. No paths,
+    credentials, inline pass flags or receipts come from the CC payload.
+    """
+    if not choices:
+        return
+    from .rsi_predictor_bridge import parent_requires_quality, resolve_previous_best
+    from .store import Store
+
+    # A Scheduler call can carry the model and identity without an open Store.
+    # In that case consult the same host records as a direct selection.
+    model_id = authority[2] if authority and len(authority) > 2 else None
+    store, identity = authority[:2] if authority else (None, None)
+
+    if store is None and (pin := os.environ.get('FACTORY_QUALITY_PARENT')):
+        from .lab_quality_report import retained_quality_passes
+        host = json.loads(Path(pin).read_bytes())
+        expected = host['identity']
+        if (target_profile and host['target_profile'] == target_profile
+                and (identity is None or identity == expected)):
+            with Store.open_readonly(Path(host['store'])) as store:
+                if retained_quality_passes(store, host['task_id'], host['evidence_id'],
+                                           candidate_id=expected['candidate_id'], choices=dict(choices),
+                                           candidate_identity=expected):
+                    obs = store.read(host['task_id'], host['evidence_id'])['values']
+                    receipt = json.loads(store.artifact_bytes(host['task_id'], obs['artifact_id']))
+                    return receipt['plan']
+    else:
+        with ExitStack() as stack:
+            if store is None:
+                home = Path(os.environ.get('FACTORY_HOME', '~/.jiuwenswarm-factory')).expanduser()
+                if (home / 'factory.sqlite').is_file():
+                    store = stack.enter_context(Store.open_readonly(home))
+            if not parent_requires_quality(store, slots, choices, target_profile, model_id):
+                return
+            if resolve_previous_best(store, choices=choices, slots=slots, target_profile=target_profile,
+                                     model_id=model_id, expected_quality_identity=identity) is not None:
+                return identity
+    raise ValueError('The selected parent requires a passing retained Lab quality receipt for its exact identity')
+
+
 def plan_dimensional_wave(
     slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
     parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
@@ -734,6 +779,7 @@ def plan_dimensional_wave(
     include_stock_control: bool = True, telemetry_out: dict | None = None, fixed_controls=None,
     kernel_profile=None, kernel_profile_path=None, profile_bindings=None, release_store=None,
     model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
+    target_profile: str | None = None, quality_authority=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -773,6 +819,7 @@ def plan_dimensional_wave(
     if max_combos == 0:
         return []
     parent = parent_winner or {}
+    _check_quality_parent(ordered, parent, target_profile, quality_authority)
     keep_stock = fixed_controls is not None and include_stock_control and parent
     fixed_controls = fixed_controls or set()
     baseline = {name: by_name[parent.get(name, 'stock')] for name, by_name in options.items()}
@@ -986,6 +1033,7 @@ def export_screening_handoff(
     """Seal Lab deliveries and any known residency of the pinned model pack."""
     validate_slot_disjointness(slots)
     slots = _eligible_slots(slots, model_fully_resident)
+    _check_quality_parent(slots, parent_winner, target_profile)
     if target_profile is not None and (not isinstance(target_profile, str) or not target_profile.strip()):
         raise ValueError('target_profile must be a nonempty string when supplied')
     if model_fully_resident:
@@ -1056,6 +1104,68 @@ def export_screening_handoff(
     return payload
 
 
+def _check_control(row, plan):
+    """Rebuild identity from the fully assembled delivery, never from its quality_identity label."""
+    from .release import digest_of
+
+    def check_files(sources, expected):
+        hashes = []
+        for source, fields, paths in sources:
+            hashes.extend(source[field] for field in fields if field in source)
+            for field in paths:
+                if field in source:
+                    path = Path(source[field])
+                    if not path.is_file():
+                        raise ValueError('Missing control execution file')
+                    with path.open('rb') as stream:
+                        hashes.append(hashlib.file_digest(stream, 'sha256').hexdigest())
+        if not hashes or any(sha != expected for sha in hashes):
+            raise ValueError('Control bytes missing or different from the retained quality receipt')
+
+    expected = plan['candidate']
+    try:
+        build, pack = row['compiled_receipt'], row['model_pack']
+        executable = build.get('executable', {})
+        member, = pack.get('members', [{}])
+        check_files([
+            (build, ('binary_sha256', 'engine_sha256', 'executable_sha256'), ('binary_path', 'executable_path')),
+            (executable, ('sha256',), ('path',)),
+        ], expected['engine_sha256'])
+        check_files([
+            (pack, ('sha256', 'gguf_sha256', 'model_sha256'), ('path', 'gguf_path', 'model_path')),
+            (member, ('sha256',), ('path',)),
+        ], expected['model_sha256'])
+
+        # The serialized flags are a sorted map. Preserve the sealed argv order, but
+        # consume every flag and value exactly once before accepting that launch.
+        flags = dict(row['launch_flags'])
+        argv = [part for flag, value in flags.items() for part in ([flag] if value is None else [flag, value])]
+        launch = build.get('launch', dict(argv=argv, env=row['env_flags']))
+        if 'mounts' in build:
+            if 'mounts' in launch and launch['mounts'] != build['mounts']:
+                raise ValueError('Control mounts differ from the retained quality receipt')
+            launch = dict(launch, mounts=build['mounts'])
+        args = iter(launch['argv'])
+        for flag in args:
+            value = flags.pop(flag)
+            if value is not None and next(args, None) != value:
+                raise ValueError('Changed control launch flag')
+        if (flags or launch['env'] != row['env_flags'] or digest_of(launch) != expected['launch_sha256']
+                or build.get('quality_identity', expected) != expected
+                or build.get('launch_sha256', expected['launch_sha256']) != expected['launch_sha256']
+                or build.get('candidate_id', expected['candidate_id']) != expected['candidate_id']):
+            raise ValueError('Control launch differs from the retained quality receipt')
+        libraries = plan['protocol']['candidate'].get('libraries')
+        if libraries is not None:
+            app = {name: sha for name, sha in libraries.items() if not name.startswith('cuda/')}
+            if build.get('libraries_sha256') != digest_of(app):
+                raise ValueError('Control runtime differs from the retained quality receipt')
+        row['launch'] = launch
+        build['quality_identity'] = expected
+    except (KeyError, TypeError, OSError, AttributeError) as exc:
+        raise ValueError('Missing or invalid control execution evidence') from exc
+
+
 def export_sealed_wave_bundle(
     out_dir: Path | str,
     *,
@@ -1086,6 +1196,8 @@ def export_sealed_wave_bundle(
     shape = parse_dimension_shape(dimension_shape)
     profile(target_profile)
     parent = dict(parent_winner or {})
+    quality_plan = _check_quality_parent([slot for combo in combos for slot, _ in combo.selections],
+                                         parent, target_profile)
     selections = [(combo, _serialize_combo_entry(combo, None)) for combo in combos]
     labels = Counter(row["label"] for _, row in selections)
     deliveries = {}
@@ -1118,6 +1230,8 @@ def export_sealed_wave_bundle(
                 receipt = compiled_receipts.get(label)
             if receipt is not None:
                 row["compiled_receipt"] = dict(receipt)
+        if control and quality_plan:
+            _check_control(row, quality_plan)
         row["combo_id"] = combo_id
         row["sha256"] = digest(row)
         deliveries[combo_id] = row

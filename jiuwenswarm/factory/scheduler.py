@@ -75,7 +75,7 @@ def matrix_wave_options(constraints):
     return options
 
 
-def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None,
+def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=None, quality_parent_identity=None,
                       max_combos=None, tactics_store=None, measured_main_effects=None,
                       phase='auto', predictor=None, rsi_predictor=None,
                       ranking_mode='per_dimension', include_stock_control=None,
@@ -116,8 +116,12 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         bindings = catalog_bindings(ccs_root())
     if screening_context is not None and resolved_target is not None:
         screening_context = {**screening_context, 'target_profile': resolved_target}
+    model_id = constraints.get('model_id') if isinstance(constraints, Mapping) else None
+    quality_lookup = dict(target_profile=resolved_target, model_id=model_id, slots=slots,
+                          expected_quality_identity=quality_parent_identity)
+    resolved = None
     if parent_winner in ('latest', 'previous_best', 'auto'):
-        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, target_profile=resolved_target)
+        resolved = rsi_predictor_bridge.resolve_previous_best(tactics_store, **quality_lookup)
         if resolved:
             wave['parent_winner'] = resolved
     elif parent_winner is not None:
@@ -193,7 +197,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             ranking_mode=ranking_mode, include_stock_control=inc_stock, fixed_controls=fixed_controls,
             telemetry_out=telem, kernel_profile=kernel_profile, profile_bindings=bindings, release_store=tactics_store,
             model_fully_resident=model_fully_resident, screened_out=screened_out,
-            screening_context=screening_context,
+            screening_context=screening_context, target_profile=resolved_target,
+            quality_authority=(tactics_store, quality_parent_identity, model_id),
         )
         if ir_recorder is not None:
             ir_recorder.record_step(

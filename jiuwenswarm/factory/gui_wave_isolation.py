@@ -20,6 +20,7 @@ def gpu_locks(gpus):
     root = os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')
+    leases = []
     with ExitStack() as stack:
         try:
             directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -32,11 +33,13 @@ def gpu_locks(gpus):
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError('GPU lock must be a regular file')
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                leases.append(fd)
         except BlockingIOError as exc:
             raise RuntimeError(f'Bluezone GPU is already reserved ({gpu})') from exc
         except OSError as exc:
             raise RuntimeError('Bluezone GPU lock directory or provisioned lock file is unavailable') from exc
-        yield
+        # Inherit the same open file descriptions in supervised native children.
+        yield tuple(leases)
 
 
 def sandbox(*, readonly=(), writable=(), devices=()):

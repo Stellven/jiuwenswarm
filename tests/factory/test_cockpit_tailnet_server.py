@@ -833,6 +833,41 @@ def test_builtin_worker_reports_missing_model_endpoint(tmp_path, monkeypatch, wa
         executor.run({'campaign_id': 'crun-0123456789ab'}, 1, {'target_profile': BLUEZONE}, command)
 
 
+def test_managed_wave_does_not_carry_quality_winner_from_performance(tmp_path):
+    import pytest
+
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor, _winner
+
+    wave = 'gui-wave-crun-0123456789ab-iter1'
+    ordinary = f'{wave}-1'
+    semantic = f'{wave}-2'
+    explicit = f'{wave}-3'
+    handoff = {'deliveries': [
+        {'combo_id': ordinary},
+        {'combo_id': semantic, 'cdr_traits': ['D:D8.history']},
+        {'combo_id': explicit, 'gate_policy': 'quality_non_inferiority'},
+    ]}
+
+    def measured(candidate, speed):
+        samples = [{'gpu': gpu, 'decode_tok_s': speed, 'parity': True} for gpu in ('gpu0', 'gpu1')]
+        return {'id': candidate, 'decode_tok_s': speed, 'parity': True, 'stage1_ok': True,
+                'gpu_results': {'tier1': samples, 'tier2': samples}, 'quality_receipt': {'verdict': 'pass'}}
+
+    board = {'results': [measured(ordinary, 80), measured(semantic, 110), measured(explicit, 100)]}
+    assert _winner(handoff, board)['id'] == ordinary
+    directory = tmp_path / wave
+    directory.mkdir()
+    (directory / 'wave-handoff.json').write_text(json.dumps(handoff))
+    outcome = directory / 'wave-result.json'
+    executor = WaveExecutor(tmp_path)
+    for candidate in (semantic, explicit):
+        outcome.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'winner': {'id': candidate}}))
+        with pytest.raises(ValueError, match='separate Lab quality certification'):
+            executor._parent({'iterations': []}, {'resolved_parent_winner': candidate, 'iteration': 2})
+    outcome.write_text(json.dumps({'status': 'completed', 'wave_id': wave, 'winner': {'id': ordinary}}))
+    assert executor._parent({'iterations': []}, {'resolved_parent_winner': ordinary, 'iteration': 2})['id'] == ordinary
+
+
 def test_gpu_locks_fail_closed_and_release_the_pair(tmp_path, monkeypatch):
     import pytest
 
