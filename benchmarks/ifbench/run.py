@@ -200,6 +200,14 @@ def matching_probe(cfg, manifest, out_root):
 def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=None, *,
         reuse_probe=False, resume_from=None):
     cfg = load(config_path)
+    settings = cfg["sets"][set_name]
+    retention = None
+    if set_name == "cache_retention" or "cache_retention" in settings["benchmarks"]:
+        from . import cache_retention
+        if (set_name != "cache_retention" or settings["benchmarks"] != ["cache_retention"] or settings.get("profile")
+                or settings.get("probe_only") or reuse_probe or resume_from):
+            raise ValueError("Use a dedicated fresh --set cache_retention run")
+        retention = cache_retention.settings(cfg)
     input_assets = _input_assets(cfg)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{set_name}"
     run_dir = os.path.join(out_root, run_id); os.makedirs(run_dir)
@@ -219,7 +227,6 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         cfg["_experts"] = expert_summary(gguf) if gguf else {"error": "no GGUF files"}
     except Exception as e:  # header layout we do not understand: the estimate is skipped, nothing else
         cfg["_experts"] = {"error": repr(e)}
-    settings = cfg["sets"][set_name]
     is_profile = bool(settings.get("profile"))
     manifest = {
         "run_id": run_id, "set": set_name, "created": now(), "ifbench_version": __version__,
@@ -242,6 +249,11 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         "experts": {k: v for k, v in cfg["_experts"].items()},
         "input_assets": input_assets,
     }
+    if retention:
+        manifest["cache_retention"] = dict(retention, server_managed=not no_server,
+                                           identity="declared external" if no_server else "local launch",
+                                           sample_interval_s=cfg.get("sample_interval_s", 1.0))
+        manifest["prompt_cache"]["benchmarks"]["cache_retention"] = "controlled"
     command = cfg['server']['command']
     argv = shlex.split(command) if isinstance(command, str) else command
     executable = shutil.which(argv[0]) if argv else None
@@ -277,8 +289,8 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
                             if row["outcome"] == "ok" and (row.get("scores") or row["benchmark"] == "token_probs")}
     Path(run_dir, 'manifest.json').write_text(json.dumps(manifest, indent=2))
     rec = Recorder(run_dir, run_id, manifest["engine"]["version"] or cfg["server"].get("engine_name"), ck_id)
-    if is_profile:
-        rec.comparable = False  # a profiler is attached: never use this run's speed numbers
+    if is_profile or (retention and no_server):
+        rec.comparable = False  # profiled or externally declared retention measurements
     rec.add("L0.run_environment", {"manifest": "manifest.json"}, source="ifbench")
     rec.add("L0.checkpoint_storage", {"size_gb": manifest["checkpoint"]["size_gb"], "files": len(files),
                                       "id": ck_id}, source="statvfs + sha256")
@@ -300,12 +312,19 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         Path(run_dir, 'manifest.json').write_text(json.dumps(manifest, indent=2))
     server = Server(cfg, run_dir, prefix=prefix,
                     finalize_timeout_s=cfg.get("profile", {}).get("finalize_timeout_s", 1800))
-    pid_fn = (lambda: server.pid) if not no_server else (lambda: find_pid(cfg["server"].get("pid_match", "llama-server")))
+    def pid_fn():
+        if not no_server:
+            return server.pid
+        # A process name cannot establish ownership of an external retention endpoint.
+        if not retention:
+            return find_pid(cfg["server"].get("pid_match", "llama-server"))
+        return None
+
     external_pid = pid_fn() if no_server else None
     others = machine_static(rec, os.path.dirname(files[0]) if files else "/",
                             own_pids=(external_pid,) if external_pid else ())
     report = {"run_id": run_id, "other_workloads": others, "benchmarks": [], "status": "started"}
-    if not is_profile and (reuse_probe or (cfg.get("reuse_probe_for_budget") and settings.get("time_budget_min") is not None)):
+    if not retention and not is_profile and (reuse_probe or (cfg.get("reuse_probe_for_budget") and settings.get("time_budget_min") is not None)):
         previous = matching_probe(cfg, manifest, out_root)
         estimate = budget_estimate(cfg, set_name, previous.get("probe")) if previous else None
         if estimate and (reuse_probe or over_budget(estimate)):
@@ -326,6 +345,10 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
             raise MemoryFloorExceeded(available)
 
     try:
+        if retention and not no_server and healthy(cfg["server"]["base_url"]):
+            report["status"] = "blocked: existing cache endpoint, use a dedicated server or --no-server"
+            rec.comparable = False
+            return finish(run_dir, report, rec)
         sampler.start()
         if min_mem_available_gib is not None:
             previous_handler = signal.signal(signal.SIGALRM, check_memory)
@@ -364,6 +387,15 @@ def run(config_path, set_name, out_root, no_server=False, min_mem_available_gib=
         rec.add("M.gpu_working_set", gpu, source="engine startup log, CUDA buffers",
                 note="to verify on Spark against the drop in free CUDA memory")
 
+        if retention:
+            t0 = time.time()
+            result = cache_retention.run(cfg, retention, run_dir, sampler)
+            report["benchmarks"].append(result)
+            if result["outcome"] != "ok":
+                rec.comparable = False
+            report["status"] = "completed" if result["outcome"] == "ok" else "incomplete: " + result["reason"]
+            summarize_window(rec, sampler, t0, time.time(), "cache retention")
+            return finish(run_dir, report, rec)
         if is_profile:
             t_ready = time.time()
             report["profile"] = profile_requests(cfg, rec)
@@ -609,6 +641,10 @@ def finish(run_dir, report, rec):
             sc = "; ".join(f"{k}: {json.dumps(v) if isinstance(v, dict) else v}" for k, v in sc.items()) if isinstance(sc, dict) else (b.get("reason") or "")
             lines.append(f"| {b['benchmark']} | {b['outcome']} | {_fmt(b.get('minutes'))} | {b.get('prompt_cache', 'off')} | {sc} |")
         lines.append("")
+        for b in report["benchmarks"]:
+            if b["benchmark"] == "cache_retention":
+                from .cache_retention import markdown
+                lines.extend(markdown(b))
     # one row per telemetry ID; windows listed inside the row (full records in telemetry.jsonl)
     lines += ["## Telemetry (one row per ID; all records in telemetry.jsonl)", "", "| ID | unit | value by window |", "|---|---|---|"]
     by_id = {}
