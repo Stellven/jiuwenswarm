@@ -494,6 +494,11 @@ async def _run(request, mcp_path, role, events, settings):
         async with ClientSession(reader, writer, read_timeout_seconds=session_timeout) as client:
             await client.initialize()
             page = await client.list_tools()
+            if role in {'actor', 'scheduler'}:
+                instructions += (' Batch independent read-only tool calls (cc_source_find, cc_describe, '
+                                 'source_workbench.read, scheduler.capsule, evidence.read) in parallel within a single turn. '
+                                 'Stop exploratory searches as soon as the pinned profile and target edit sites are confirmed, '
+                                 'and commit your diff or decision promptly.')
             if role == 'actor' and any(tool.name == 'cc_source_recheck_ranges' for tool in page.tools):
                 instructions += (' For Workbench source evidence, call cc_source_recheck_ranges with the exact byte '
                                  'ranges. Publish an observation through factory.evidence.publish with this node in '
