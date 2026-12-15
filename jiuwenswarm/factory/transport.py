@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 
 import httpx
 import openai
 
 TRANSIENT_TRANSPORT = 'transient_transport'
 MODEL_DELIVERY_UNKNOWN = 'model_delivery_unknown'
+INVALID_MODEL_REPLY = 'invalid_model_reply'
 
 
 class TransientTransportError(RuntimeError):
@@ -18,6 +20,15 @@ class TransientTransportError(RuntimeError):
 
 class ModelDeliveryUnknown(RuntimeError):
     """A submitted completion may have run without returning a usable response."""
+
+
+class ModelReplyRejected(RuntimeError):
+    """The bridge permanently rejected the upstream reply."""
+
+    def __init__(self, request_id):
+        self.request_id = request_id if request_id and re.fullmatch(r'chatcmpl-[a-f0-9]{32}', request_id) else None
+        detail = f' (bridge request {self.request_id})' if self.request_id else ''
+        super().__init__(INVALID_MODEL_REPLY + detail)
 
 
 class ModelRefusal(RuntimeError):
@@ -33,6 +44,8 @@ def _transport_outcome(exc, *, allow_unverified_status_retries):
         if isinstance(exc, (openai.APIStatusError, httpx.HTTPStatusError)):
             status = exc.response.status_code
             code = getattr(exc, 'code', None)
+            if status == 422 and code == INVALID_MODEL_REPLY:
+                return ModelReplyRejected(exc.response.headers.get('x-request-id'))
             # The bridge can withhold a completed reply if its receipt write fails.
             if status == 424 and code in (MODEL_DELIVERY_UNKNOWN, 'bridge_provenance_unavailable'):
                 return MODEL_DELIVERY_UNKNOWN
@@ -72,6 +85,8 @@ async def retry_model_call(call, *, allow_unverified_status_retries=False):
             return await call()
         except Exception as exc:
             outcome = _transport_outcome(exc, allow_unverified_status_retries=allow_unverified_status_retries)
+            if isinstance(outcome, ModelReplyRejected):
+                raise outcome from None
             if outcome == MODEL_DELIVERY_UNKNOWN:
                 raise ModelDeliveryUnknown(str(exc)) from exc
             if outcome != TRANSIENT_TRANSPORT:

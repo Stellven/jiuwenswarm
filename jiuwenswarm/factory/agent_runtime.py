@@ -508,7 +508,10 @@ async def _run(request, mcp_path, role, events, settings):
 
 async def runtime_stream(request, mcp_path, *, role):
     """Adapt native Jiuwen execution events to the Factory's existing turn recorder."""
-    from .transport import MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT, ModelDeliveryUnknown, TransientTransportError
+    from .transport import (
+        INVALID_MODEL_REPLY, MODEL_DELIVERY_UNKNOWN, TRANSIENT_TRANSPORT,
+        ModelDeliveryUnknown, ModelReplyRejected, TransientTransportError,
+    )
 
     try:
         settings = model_api_settings(role, request.params.get('model_name'))
@@ -529,6 +532,10 @@ async def runtime_stream(request, mcp_path, *, role):
                 cause = cause.exceptions[0]
             if isinstance(cause, TransientTransportError):
                 code = TRANSIENT_TRANSPORT
+            elif role == 'actor' and isinstance(cause, ModelReplyRejected):
+                events.put_nowait(dict(event_type='chat.error', code=INVALID_MODEL_REPLY,
+                                       detail=str(cause), request_id=cause.request_id))
+                return
             elif role == 'actor' and isinstance(cause, ModelDeliveryUnknown):
                 code = MODEL_DELIVERY_UNKNOWN
             else:

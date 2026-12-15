@@ -371,6 +371,7 @@ class SubscriptionService:
         run = {"request_id": key[1], "queue": queue, "turn": None,
                "thread": None, "cancel": False, "done": asyncio.Event()}
         completed = False
+        terminal_status = None
         submission_started = False
         effective_model = None
         runtime_version = None
@@ -405,6 +406,7 @@ class SubscriptionService:
             observed_usage['unavailable_reasons']=[f'{field}: not reported by packaged Codex'
                 for field in ('input_tokens','output_tokens','cost_amount','currency') if usage[field] is None]
             return {'thread_id': run['thread'], 'turn_id': run['turn'], 'runtime_version': runtime_version,
+                'native_turn_status': terminal_status,
                 'reasoning_effort': effective_effort, 'identity':{'requested':model or 'codex-default','effective':effective_model,
                     'basis':'packaged app-server thread/start resolved model' if effective_model else 'effective model not reported'},
                 'usage':observed_usage,'provider_request_id':None,'observed_runtime':True}
@@ -491,7 +493,8 @@ class SubscriptionService:
                     elif method == "turn/completed":
                         turn = params["turn"]
                         completed = True
-                        if turn.get("status") != "completed":
+                        terminal_status = turn.get("status")
+                        if terminal_status != "completed":
                             detail = (turn.get('error') or {}).get('codexErrorInfo')
                             if detail == 'contextWindowExceeded':
                                 raise CodexError('CONTEXT_WINDOW_EXCEEDED')
@@ -509,11 +512,14 @@ class SubscriptionService:
                                     if item.get("type") == "agentMessage" and isinstance(item.get("text"), str)]
                         text = "\n".join(messages) if messages else "".join(parts.values())
                         if not text:
-                            raise CodexError("INVALID_OUTPUT")
+                            error = CodexError("INVALID_OUTPUT")
+                            error.completed_blank_reply = True
+                            raise error
                         usage["unavailable_reasons"] = [f"{field}: not reported by packaged Codex"
                                                          for field in ("input_tokens", "output_tokens", "cost_amount", "currency")
                                                          if usage[field] is None]
                         return {"text": text, "thread_id": run["thread"], "turn_id": run["turn"],
+                                "native_turn_status": terminal_status,
                                 "provider_request_id": None, "usage": usage, "runtime_version": runtime_version,
                                 "reasoning_effort": effective_effort,
                                 "identity": {"requested": model or "codex-default",

@@ -42,6 +42,16 @@ class UnsupportedOption(ValueError):
     pass
 
 
+class ReplyRejected(ValueError):
+    """The completed reply failed at a fixed parser or validation stage."""
+
+
+BLANK_REPLY = 'blank_reply'
+MALFORMED_JSON = 'malformed_json'
+WRONG_ENVELOPE_OR_ACTION = 'wrong_envelope_or_action'
+INVALID_ARGUMENTS = 'invalid_arguments'
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
@@ -251,6 +261,8 @@ def _prepare_completion(body, model):
 
 def _message(text, schemas, selected, required):
     candidate = text.strip()
+    if not candidate:
+        raise ReplyRejected(BLANK_REPLY)
     if candidate.startswith('```json\n') and candidate.endswith('```'):
         candidate = candidate[8:-3]
     row = None
@@ -259,26 +271,44 @@ def _message(text, schemas, selected, required):
             row = json.loads(candidate, parse_constant=_invalid_constant)
         except ValueError:
             if schemas:
-                raise
+                raise ReplyRejected(MALFORMED_JSON) from None
+        except RecursionError:
+            raise ReplyRejected(MALFORMED_JSON) from None
     if (isinstance(row, dict) and set(row) == {'refusal'}
             and isinstance(row['refusal'], str) and row['refusal'].strip()):
+        _reply_utf8(row['refusal'])
         return {'role': 'assistant', 'content': None, 'refusal': row['refusal']}, 'content_filter'
     if not schemas:
         return {'role': 'assistant', 'content': text}, 'stop'
     if not isinstance(row, dict):
-        raise ValueError('Expected one reply object')
+        raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
     if not required and set(row) == {'content'} and isinstance(row['content'], str) and row['content'].strip():
+        _reply_utf8(row['content'])
         return {'role': 'assistant', 'content': row['content']}, 'stop'
     if set(row) != {'name', 'arguments'}:
-        raise ValueError('Expected one function proposal')
+        raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
     name, arguments = row['name'], row['arguments']
-    if not isinstance(name, str) or name not in schemas or (selected and name != selected) or not isinstance(arguments, dict):
-        raise ValueError('Function proposal is outside the request')
-    Draft202012Validator(schemas[name], registry=LOCAL_SCHEMAS).validate(arguments)
+    if not isinstance(name, str) or name not in schemas or (selected and name != selected):
+        raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
+    if not isinstance(arguments, dict):
+        raise ReplyRejected(INVALID_ARGUMENTS)
+    try:
+        Draft202012Validator(schemas[name], registry=LOCAL_SCHEMAS).validate(arguments)
+        serialized = _json(arguments)
+        serialized.encode('utf-8')
+    except (ValueError, ValidationError, Unresolvable, RecursionError):
+        raise ReplyRejected(INVALID_ARGUMENTS) from None
     return {'role': 'assistant', 'content': None, 'tool_calls': [
         {'id': f'call_{uuid.uuid4().hex}', 'type': 'function',
-         'function': {'name': name, 'arguments': json.dumps(arguments)}}
+         'function': {'name': name, 'arguments': serialized}}
     ]}, 'tool_calls'
+
+
+def _reply_utf8(text):
+    try:
+        return text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION) from None
 
 
 def _provider_error(exc):
@@ -321,6 +351,7 @@ def _safe_identifier(value):
 def _provenance(reply):
     identity = reply.get('identity') or {}
     trace = reply.get('native_trace_ref')
+    terminal = reply.get('native_turn_status')
     # Native packet retention belongs to the protected governed trace writer.
     # The Studio launcher supplies only a hash/timing sink and no governed scope.
     trace_ref = None
@@ -338,7 +369,17 @@ def _provenance(reply):
         'provider_request_id': _safe_identifier(reply.get('provider_request_id')),
         'native_trace_ref': trace_ref,
         'native_trace_status': 'recorded' if trace_ref else 'unverified',
+        'native_turn_status': terminal if terminal in ('completed', 'failed', 'interrupted') else None,
     }
+
+
+def _token_counts(reply):
+    usage = reply.get('usage')
+    if not isinstance(usage, dict):
+        return {}
+    return {target: usage[source] for target, source in
+            (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens'))
+            if type(usage.get(source)) is int and usage[source] >= 0}
 
 
 def create_app(invoke, *, model, token, observe=lambda _: None):
@@ -385,8 +426,7 @@ def create_app(invoke, *, model, token, observe=lambda _: None):
         started = None
         tokens = {}
         provenance = _provenance({})
-        response_sha256 = None
-        response_id = None
+        result = reply_bytes = reply_sha256 = rejection = None
         outcome = 'model_delivery_unknown'
         # Codex counts Unicode scalars across turn/start text items. Native
         # developerInstructions are separate from this specific protocol cap.
@@ -403,23 +443,22 @@ def create_app(invoke, *, model, token, observe=lambda _: None):
                         reply = await invoke(prepared.texts, model=model, system=prepared.instructions,
                                              timeout_s=240, deny_native_tools=True)
                 provenance = _provenance(reply)
+                tokens = _token_counts(reply)
                 if (reply.get('identity') or {}).get('effective') != model:
                     raise CodexError('MODEL_IDENTITY_MISMATCH')
                 text = reply.get('text')
-                if not isinstance(text, str) or not text.strip():
-                    raise ValueError('Empty model reply')
+                if isinstance(text, str):
+                    encoded = _reply_utf8(text)
+                    reply_bytes = len(encoded)
+                    reply_sha256 = hashlib.sha256(encoded).hexdigest()
+                if not isinstance(text, str):
+                    raise ReplyRejected(WRONG_ENVELOPE_OR_ACTION)
                 message, outcome = _message(text, prepared.schemas, prepared.selected, prepared.required)
-                usage = reply.get('usage') or {}
-                tokens = {target: usage[source] for target, source in
-                          (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens'))
-                          if type(usage.get(source)) is int and usage[source] >= 0}
                 payload = {'id': request_id, 'object': 'chat.completion', 'created': int(time.time()), 'model': model,
                            'choices': [{'index': 0, 'message': message, 'finish_reason': outcome}]}
                 if len(tokens) == 2:
                     payload['usage'] = dict(tokens, total_tokens=sum(tokens.values()))
                 result = JSONResponse(content=payload, headers={'x-request-id': request_id})
-                response_id = request_id
-                response_sha256 = hashlib.sha256(result.body).hexdigest()
         except TimeoutError:
             status, outcome = (503, 'model_unavailable_before_submission') if started is None else (
                 424, 'model_delivery_unknown')
@@ -429,11 +468,18 @@ def create_app(invoke, *, model, token, observe=lambda _: None):
             trace = getattr(exc, 'native_trace_ref', None)
             if observed or trace:
                 provenance = _provenance(dict(observed or {}, native_trace_ref=trace))
+                tokens = _token_counts(observed or {})
             status, outcome = _provider_error(exc)
-            result = error(status, outcome, request_id=request_id)
-        except (ValueError, ValidationError, Unresolvable, RecursionError):
+            if getattr(exc, 'completed_blank_reply', False):
+                rejection = BLANK_REPLY
+                reply_bytes = 0
+                reply_sha256 = hashlib.sha256(b'').hexdigest()
+            details = {'subtype': rejection} if rejection is not None else {}
+            result = error(status, outcome, request_id=request_id, **details)
+        except ReplyRejected as exc:
             outcome = 'invalid_model_reply'
-            result = error(422, outcome, request_id=request_id)
+            rejection = str(exc)
+            result = error(422, outcome, request_id=request_id, subtype=rejection)
         except asyncio.CancelledError:
             # Preserve evidence of a disconnected HTTP caller even though it
             # will not receive a response. Cancellation never authorizes replay.
@@ -448,12 +494,15 @@ def create_app(invoke, *, model, token, observe=lambda _: None):
             ended = time.monotonic()
             try:
                 observe({
-                    'request_id': request_id, 'response_id': response_id, 'response_sha256': response_sha256,
+                    'request_id': request_id,
+                    'response_id': request_id if result is not None else None,
+                    'response_sha256': hashlib.sha256(result.body).hexdigest() if result is not None else None,
                     'input_sha256': hashlib.sha256(raw).hexdigest(),
                     'native_input_sha256': hashlib.sha256(native).hexdigest(),
                     'native_input_chars': characters, 'request_bytes': len(raw),
                     'native_instruction_chars': len(prepared.instructions),
                     'model': model, **provenance, 'outcome': outcome, 'tokens': tokens,
+                    'reply_bytes': reply_bytes, 'reply_sha256': reply_sha256, 'reply_rejection': rejection,
                     'queue_ms': round(((started if started is not None else ended) - queued) * 1000),
                     'model_ms': round((ended - started) * 1000) if started is not None else None,
                     'elapsed_ms': round((ended - queued) * 1000),

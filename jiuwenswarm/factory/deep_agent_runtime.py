@@ -10,10 +10,13 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import json
 from typing import Any
 import uuid
 
+from openjiuwen.core.common.logging import llm_logger, logger, prompt_builder_logger, prompt_logger, tool_logger
 from openjiuwen.core.foundation.llm import Model, ModelClientConfig, ModelRequestConfig
 from openjiuwen.core.single_agent import AgentCard
 from openjiuwen.harness import create_deep_agent
@@ -27,6 +30,28 @@ SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 40
 ACTOR_HARD_BUDGET = 48
+_private_role_logs = ContextVar('factory_private_role_logs', default=False)
+
+
+@contextmanager
+def _protect_payload_logs(enabled):
+    if not enabled:
+        yield
+        return
+
+    def allow_log(_record):
+        return not _private_role_logs.get()
+
+    # Jiuwen's model error logger includes the full request. Its model success
+    # and tool logs can also include payloads. The bridge and Factory supply
+    # custody records for these roles. Scope filtering to this async invocation.
+    with ExitStack() as cleanup:
+        for target in (llm_logger, logger, tool_logger, prompt_logger, prompt_builder_logger):
+            target.add_filter(allow_log)
+            cleanup.callback(target.remove_filter, allow_log)
+        token = _private_role_logs.set(True)
+        cleanup.callback(_private_role_logs.reset, token)
+        yield
 
 
 def _json(value: Any) -> str:
@@ -340,22 +365,23 @@ async def invoke_factory_deep_agent(
     agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Build, invoke, and cleanly dispose a `DeepAgent` for a single Factory turn."""
-    agent, _rails = build_factory_deep_agent(
-        role=role,
-        api_key=api_key,
-        base_url=base_url,
-        model_name=model_name,
-        system_prompt=system_prompt,
-        tools=tools,
-        max_iterations=max_iterations,
-        soft_budget=soft_budget,
-        temperature=temperature,
-        timeout=timeout,
-        max_retries=max_retries,
-        use_shared_http_client=use_shared_http_client,
-        retry_transport=retry_transport,
-        max_tool_output_bytes=max_tool_output_bytes,
-        agent_id=agent_id,
-    )
-    bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384)) if role == 'scheduler' else query
-    return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
+    with _protect_payload_logs(role in {'actor', 'checker', 'node_verifier'}):
+        agent, _rails = build_factory_deep_agent(
+            role=role,
+            api_key=api_key,
+            base_url=base_url,
+            model_name=model_name,
+            system_prompt=system_prompt,
+            tools=tools,
+            max_iterations=max_iterations,
+            soft_budget=soft_budget,
+            temperature=temperature,
+            timeout=timeout,
+            max_retries=max_retries,
+            use_shared_http_client=use_shared_http_client,
+            retry_transport=retry_transport,
+            max_tool_output_bytes=max_tool_output_bytes,
+            agent_id=agent_id,
+        )
+        bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384)) if role == 'scheduler' else query
+        return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
