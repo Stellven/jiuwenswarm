@@ -116,7 +116,7 @@ export function attachSubmission(c,route,ref,result,resolution) {
     lookup_ref:resolution??null,message:stopped?state.message:'Awaiting Scheduler admission'},['submitted',result.proposal_id]);
 }
 
-export function repairHistory(c,cc) {
+export function repairHistory(c,cc,limit=4) {
   if (!cc) return [];
   const attempts=new Map();
   for (const item of journal(c,'cc',cc)) {
@@ -125,7 +125,7 @@ export function repairHistory(c,cc) {
     attempts.set(item.proposal_id,Object.fromEntries(['case_id','hypothesis','parent_release','patch_sha256',
       'proposal_id','proposal_ref','release','version','qualification','next','message','evidence_ref'].filter(k=>k in item).map(k=>[k,item[k]])));
   }
-  return [...attempts.values()].slice(-4);
+  return [...attempts.values()].slice(-limit);
 }
 
 function receive(c,state,row,next,message) {

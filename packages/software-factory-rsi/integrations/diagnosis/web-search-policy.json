@@ -1,0 +1,20 @@
+{
+  "public_terms": [
+    "llama.cpp", "llama-bench", "llama-server", "ggml", "gguf", "nvidia", "cuda", "gb10",
+    "dgx", "spark", "blackwell", "mxfp4", "iq2_xs", "int4", "fp16", "bf16", "cpu", "gpu",
+    "llm", "inference", "model", "moe", "quantization", "benchmark", "benchmarking", "decode",
+    "generation", "prefill", "prompt", "token", "throughput", "latency", "ttft", "ttlt",
+    "warmup", "warm-up", "cold", "warm", "first", "second", "startup", "load", "loading",
+    "measurement", "timing", "timings", "predicted_per_second", "prompt_ms", "batch",
+    "ubatch", "microbatch", "batching", "size", "repetitions", "repeat", "iterations",
+    "order", "interleaved", "sequential", "randomization", "variance", "noise", "median",
+    "cache", "caching", "kv", "prefix", "reuse", "slot", "slots", "residency", "mmap",
+    "mlock", "weights", "memory", "bandwidth", "unified", "offload", "ngl", "layers",
+    "clocks", "frequency", "power", "thermal", "throttling", "utilization", "telemetry",
+    "profiling", "kernels", "graph", "graphs", "capture", "jit", "streaming", "server",
+    "client", "context", "length", "tokens", "output", "input", "speculative", "decoding",
+    "attention", "flash", "blas", "threads", "parallel", "numa", "documentation", "upstream",
+    "github", "flags", "options", "parameters", "performance", "optimization", "baseline",
+    "control", "protocol", "workload", "short", "samples", "metrics", "correctness"
+  ]
+}

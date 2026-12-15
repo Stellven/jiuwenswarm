@@ -581,9 +581,6 @@ class Trace:
         pid, rid = values['package_id'], values['request_id']
         idem_key = values['idem_key']
         require(isinstance(idem_key, str), 'Invalid native request idempotency key')
-        expected = digest(f'{self.task}\0{pid}\0{idem_key}'.encode())[:24]
-        require(rid == 'labreq-' + expected and request_row['obs_id'] == rid + ':request',
-                'Request identity mismatch')
         package_id = 'lab-package:' + pid
         require(package_id in json.loads(request_row['source_artifacts']), 'Missing package reference')
         package_ref, package = self.artifact(package_id, document=True)
@@ -592,6 +589,17 @@ class Trace:
                 and package['package_id'] == pid == 'labpkg-' + document_digest(unsigned)[:32],
                 'Sealed package identity mismatch')
         lab_task, contract = package['lab_task'], package['contract']
+        # New senders enroll the sealed Factory run and retain the package digest.
+        identity = pid
+        if values.get('run_id') is not None:
+            origin = (lab_task.get('extensions') or {}).get('factory.delivery-origin') or {}
+            identity = origin.get('run_id')
+            require(isinstance(identity, str) and identity and identity == values['run_id']
+                    and values.get('package_sha256') == document_digest(package),
+                    'Request differs from sealed run or package')
+        expected = digest(f'{self.task}\0{identity}\0{idem_key}'.encode())[:24]
+        require(rid == 'labreq-' + expected and request_row['obs_id'] == rid + ':request',
+                'Request identity mismatch')
         require(lab_task['lab_task_id'] == values['lab_task_id'] and contract['id'] == values['contract'],
                 'Request differs from sealed task or contract')
         release = package.get('release')
