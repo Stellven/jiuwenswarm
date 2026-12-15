@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tarfile
 import threading
 import time
@@ -980,6 +981,8 @@ class FactoryLoopAdapter:
             if not path.is_dir():
                 return False
             if path.name.startswith('gui-wave-'):
+                if self._is_fresh_wave(path):
+                    return True
                 result = path / 'wave-result.json'
                 status = _read_json_file(result) if not result.is_symlink() else None
                 return (isinstance(status, dict) and status.get('status') == 'completed'
@@ -1047,10 +1050,16 @@ class FactoryLoopAdapter:
         previous_by_scope = {}
 
         for folder in candidate_dirs[-32:]:
+            fresh = self._is_fresh_wave(folder)
+            if fresh:
+                wave_index[folder.name] = folder
             try:
-                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'):
+                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'
+                       and (not fresh or path.name in engineering_report.ARTIFACTS
+                            or path.name == f'{folder.name}-leaderboard.json')):
                     continue
-                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=True)
+                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=not fresh,
+                                                     managed_board=f'{folder.name}-leaderboard.json' if fresh else None)
                 seen_labels.add(wave.label)
             except Exception:
                 continue
@@ -1128,19 +1137,23 @@ class FactoryLoopAdapter:
             references = {}
             outcome = folder / 'wave-result.json'
             certified_id = None
+            status = None
             if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
                 from .gui_wave_executor import _winner
                 try:
                     result = json.loads(outcome.read_text(encoding='utf-8'))
+                    status = result.get('status')
                     board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
                     # Stock can beat every delivery but cannot be the source for the next wave.
-                    if (result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
+                    if (status == 'completed'
+                            and result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
                             and result['winner']['id'] == _winner(handoff_doc, board)['id']):
                         certified_id = result['winner']['id']
                         if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
                             references = result['kernel_profiles']
                 except (ValueError, AttributeError, OSError, KeyError, TypeError):
                     pass
+            partial = fresh and certified_id is None
             cand_rows: list[dict[str, Any]] = []
             scoped_rows = {(c.source, c.source_row) for c in wave.candidates if in_wave_scope(c)}
             for cand in wave.candidates:
@@ -1177,6 +1190,13 @@ class FactoryLoopAdapter:
                     stock = None
                 ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
                 comp_base = 'same-GPU stock' if stock else None
+                partial_metrics = {}
+                if partial and dec is None:
+                    tiers = engineering_report._object(cand.data.get('gpu_results'))
+                    pair = engineering_report._records(tiers.get('tier1'))
+                    rates = [engineering_report._number(sample.get('decode_tok_s')) for sample in pair]
+                    if len(rates) == 2 and len({sample.get('gpu') for sample in pair}) == 2 and all(rates):
+                        partial_metrics['tier1_decode_tok_s'] = round(sum(rates) / 2, 2)
                 ci95 = None
                 for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
                     reported = engineering_report._number(cand.data.get(ratio_key))
@@ -1194,6 +1214,7 @@ class FactoryLoopAdapter:
                 )
                 diagnostic = evidence(folder, cand.id, references.get(cand.id))
                 cand_rows.append({
+                    **partial_metrics,
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'id': cand.id,
                     'gpu': cand.data.get('gpu', cand.data.get('gpu_id')),
@@ -1214,8 +1235,8 @@ class FactoryLoopAdapter:
                     'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
-                    'eligible': cand.eligible,
-                    'is_pareto': is_pareto,
+                    'eligible': cand.eligible and not partial,
+                    'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
                     'source': cand.source,
                 })
@@ -1334,15 +1355,26 @@ class FactoryLoopAdapter:
                 ('comparison-plan.json', 'Comparison Plan'),
                 ('intent.json', 'Intent'),
             ):
-                if (folder / fname).is_file():
+                if (folder / fname).is_file() and (not fresh or self._fresh_artifact_name(folder.name, fname)):
                     ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+            if fresh:
+                from .fresh_bluezone_evidence import BATCH_FILE
+
+                for fname, label in ((f'{folder.name}-leaderboard.json', 'Paired measurements'),
+                                     ('op-profile-sm89.md', 'Stock and seed qualification')):
+                    if (folder / fname).is_file() and not (folder / fname).is_symlink():
+                        ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+                for path in sorted(folder.glob('batch-*.json'), key=lambda path: (len(path.name), path.name)):
+                    if (match := BATCH_FILE.fullmatch(path.name)) and path.is_file() and not path.is_symlink():
+                        ir_artifacts.append({'name': path.name, 'kind': 'ir', 'label': f'Batch {match[1]} custody'})
 
             report_artifacts: list[dict[str, str]] = []
             seen_reports: set[str] = set()
-            for search_dir, scope in ((folder, 'wave'), (folder.parent, 'campaign')):
+            report_dirs = ((folder, 'wave'),) if fresh else ((folder, 'wave'), (folder.parent, 'campaign'))
+            for search_dir, scope in report_dirs:
                 try:
                     for fp in sorted(search_dir.iterdir(), key=lambda x: x.name):
-                        if not fp.is_file():
+                        if not fp.is_file() or (fresh and not self._fresh_artifact_name(folder.name, fp.name)):
                             continue
                         low = fp.name.lower()
                         if ('report' in low) and fp.suffix.lower() in {'.html', '.md'}:
@@ -1403,6 +1435,7 @@ class FactoryLoopAdapter:
             )
             wave_obj = {
                 'wave_id': folder.name,
+                **({'status': status or 'running'} if fresh else {}),
                 'label': wave.label,
                 'campaign_group': campaign_group,
                 'objective': wave.objective,
@@ -1479,11 +1512,44 @@ class FactoryLoopAdapter:
             'active_profile': active_profile,
         }
 
+    @staticmethod
+    def _is_fresh_wave(directory: Path) -> bool:
+        from .fresh_bluezone import MODE
+        from .gui_wave_executor import WAVE_ID, wave_id
+
+        request = directory / 'wave-request.json'
+        if not WAVE_ID.fullmatch(directory.name) or request.is_symlink() or directory.is_symlink():
+            return False
+        row = _read_json_file(request)
+        if not isinstance(row, dict) or not isinstance(row.get(MODE), dict):
+            return False
+        try:
+            return row.get('wave_id') == directory.name == wave_id(row['campaign_id'], row['iteration'])
+        except (KeyError, ValueError):
+            return False
+
+    @staticmethod
+    def _fresh_artifact_name(wave_id: str, filename: str) -> bool:
+        from .fresh_bluezone_evidence import BATCH_FILE
+
+        candidate = re.escape(wave_id) + r'-[1-9][0-9]*'
+        return (filename in {'wave-handoff.json', 'wave-result.json', 'lab-report.json', 'intent.json', 'op-profile-sm89.md',
+                             'requested-cells.json', 'batch-failures.json', f'{wave_id}-leaderboard.json',
+                             'lab/inputs.json', 'qualification/lab/inputs.json'}
+                or BATCH_FILE.fullmatch(filename) is not None
+                or re.fullmatch(r'intent-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}/contract\.yaml', filename) is not None
+                or re.fullmatch(r'plan-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}/selection\.json', filename) is not None
+                or re.fullmatch(rf'builds/{candidate}\.json', filename) is not None
+                or re.fullmatch(rf'lab/(?:stock-q4-k-m|{candidate})-tier[12]\.json', filename) is not None
+                or re.fullmatch(r'qualification/lab/(?:stock-q4-k-m|bluezone-seed-[a-f0-9]{12})-tier[12]\.json',
+                                filename) is not None)
+
     def resolve_wave_artifact(self, wave_id: str, filename: str) -> Path:
         """Safely resolve a read-only IR or Engineering Report artifact for a scanned wave."""
         if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
             raise ValueError('Invalid wave_id')
-        if not SAFE_WAVE_ARTIFACT.fullmatch(filename or ''):
+        if not filename or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,160}', part)
+                               for part in filename.split('/')):
             raise ValueError('Invalid artifact filename')
         if wave_id not in self._wave_dir_index:
             self._scan_cdr_waves()
@@ -1491,6 +1557,25 @@ class FactoryLoopAdapter:
         if wave_dir is None or wave_dir.is_symlink() or not wave_dir.is_dir():
             raise FileNotFoundError(f'Unknown wave: {wave_id}')
         resolved_wave = wave_dir.resolve()
+        if filename == 'lab-report.json':
+            from .gui_wave_executor import WAVE_ID, campaign_report
+
+            if WAVE_ID.fullmatch(wave_id):
+                request = _read_json_file(resolved_wave / 'wave-request.json') or {}
+                result = _read_json_file(resolved_wave / 'wave-result.json') or {}
+                try:
+                    if result.get('status') == 'completed' and result.get('wave_id') == wave_id:
+                        return campaign_report(resolved_wave, request['campaign_id'], result['report_sha256'])
+                except (ValueError, OSError, KeyError):
+                    pass
+                raise FileNotFoundError(f'No certified Lab report for wave {wave_id}')
+        if self._is_fresh_wave(resolved_wave):
+            path = resolved_wave / filename
+            if self._fresh_artifact_name(wave_id, filename) and path.resolve() == path and path.is_file():
+                return path
+            raise FileNotFoundError(f'Artifact not found for wave {wave_id}: {filename}')
+        if not SAFE_WAVE_ARTIFACT.fullmatch(filename):
+            raise ValueError('Invalid artifact filename')
         candidate = (resolved_wave / filename).resolve()
         if candidate == resolved_wave / filename and candidate.is_file():
             return candidate
@@ -3184,6 +3269,7 @@ class ContinuousRunController:
         self._factory = factory_adapter
         self._iteration_runner = iteration_runner
         self._wave_executor = wave_executor
+        self.release_campaigns = None
         self._lock = threading.RLock()
         self._campaigns: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -3221,9 +3307,15 @@ class ContinuousRunController:
             ),
         }
 
-    def start_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def start_campaign(self, payload: dict[str, Any], *, release_gate=None, fresh=False) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError('Continuous run payload must be a JSON object')
+        if fresh:
+            from . import fresh_bluezone
+
+            if release_gate or self._wave_executor is None or self._iteration_runner is not None:
+                raise ValueError('The managed Fresh Bluezone executor is unavailable')
+            payload = fresh_bluezone.request(payload)
         prompt = str(payload.get('prompt') or payload.get('requirement') or '').strip()
         if not prompt:
             raise ValueError('A plain-English optimization prompt is required')
@@ -3257,6 +3349,13 @@ class ContinuousRunController:
 
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
+        if release_gate:
+            from .release_gate.contract import SHAPE, GateError, campaign_id as release_id, validate_submission
+            validate_submission(payload)
+            dimension_shape = dict(SHAPE)
+            if self.release_campaigns is None:
+                raise GateError('pending', 'release_cockpit_unconfigured')
+            campaign_id = release_id(release_gate['m2_sha'])
         iterations: list[dict[str, Any]] = []
         for idx in range(1, iterations_k + 1):
             pw = initial_parent if idx == 1 else ('latest' if carry_over_best else initial_parent)
@@ -3291,6 +3390,7 @@ class ContinuousRunController:
             'current_iteration': 1,
             'wave_id': None,
             'best_tok_s': None,
+            'report_sha256': None,
             'error': None,
             'completed_iterations': 0,
             'stop_after_current': False,
@@ -3303,12 +3403,42 @@ class ContinuousRunController:
 
         command = (self._wave_executor.command_for(target_profile)
                    if self._wave_executor is not None and self._iteration_runner is None else None)
+        if fresh:
+            if command != [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                raise ValueError('Fresh Bluezone needs the built-in managed executor')
+            campaign.update(weight_quant=payload['weight_quant'], kv_cache=payload['kv_cache'])
+        if release_gate:
+            if command != [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']:
+                raise GateError('pending', 'managed_executor_unavailable')
+            campaign['release_gate'] = release_gate
+            if previous := self.release_campaigns.read(release_gate['m2_sha']):
+                return previous
         campaign['execution_mode'] = 'live' if command else 'declarative'
         with self._lock:
             if self._active_id and self._active_id in self._campaigns:
                 active = self._campaigns[self._active_id]
                 if active.get('status') in {'running', 'stopping_after_current'}:
                     raise ValueError(f"Continuous run {self._active_id} is already running; stop it before starting another.")
+            if fresh:
+                campaign[fresh_bluezone.MODE] = fresh_bluezone.preflight(self._wave_executor.root).identity
+            claim = self.release_campaigns.claim() if release_gate else None
+            if claim is not None:
+                claim.__enter__()
+                try:
+                    path = self.release_campaigns.path(release_gate['m2_sha'])
+                    if path.is_file():
+                        from .release_gate.contract import read_object
+                        previous = read_object(path)
+                        claim.__exit__(None, None, None)
+                        return previous
+                    from .release_gate.campaigns import lease
+                    with lease(self.release_campaigns.wave_root / '.gui-wave.lock'):
+                        if (self.release_campaigns.wave_root / f'gui-wave-{campaign_id}-iter1').exists():
+                            raise GateError('failed', 'campaign_identity_collision')
+                    self.release_campaigns.save(campaign)
+                except BaseException:
+                    claim.__exit__(*sys.exc_info())
+                    raise
             self._campaigns[campaign_id] = campaign
             self._order.append(campaign_id)
             if len(self._order) > 16:
@@ -3318,14 +3448,39 @@ class ContinuousRunController:
                     self._threads.pop(evict, None)
             self._active_id = campaign_id
             thread = threading.Thread(
-                target=self._execute_campaign,
-                args=(campaign_id, command),
+                target=self._run_claimed_campaign,
+                args=(campaign_id, command, claim),
                 name=f'cockpit-{campaign_id}',
                 daemon=True,
             )
             self._threads[campaign_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                if claim is not None:
+                    claim.__exit__(*sys.exc_info())
+                raise
             return self._snapshot_campaign(campaign)
+
+    def _run_claimed_campaign(self, campaign_id, command, claim):
+        try:
+            self._execute_campaign(campaign_id, command)
+        except Exception as exc:  # noqa: BLE001
+            # Setup and receipt processing can fail outside the worker call.
+            with self._lock:
+                campaign = self._campaigns[campaign_id]
+                now = time.time()
+                error = sanitize(str(exc))[:240] or type(exc).__name__
+                iteration = campaign['iterations'][campaign['current_iteration'] - 1]
+                iteration.update(status='failed', note=error, finished_at=now)
+                campaign.update(status='failed', error=error, updated_at=now, updated_at_iso=iso_utc(now))
+        finally:
+            if claim is not None:
+                try:
+                    with self._lock:
+                        self.release_campaigns.save(self._campaigns[campaign_id])
+                finally:
+                    claim.__exit__(None, None, None)
 
     def _execute_campaign(self, campaign_id: str, command: list[str] | None = None) -> None:
         runner = self._iteration_runner or self._default_run_iteration
@@ -3369,6 +3524,12 @@ class ContinuousRunController:
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }
+                if camp.get('release_gate'):
+                    spec['release_gate'] = camp['release_gate']
+                    self.release_campaigns.save(camp)
+                from .fresh_bluezone import MODE
+                if MODE in camp:
+                    spec.update({MODE: camp[MODE], 'weight_quant': camp['weight_quant'], 'kv_cache': camp['kv_cache']})
                 camp_copy = self._snapshot_campaign(camp)
 
             try:
@@ -3376,6 +3537,16 @@ class ContinuousRunController:
                            if command else runner(camp_copy, idx, spec)) or {}
                 if outcome.get('status') == 'failed':
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
+                if camp_copy.get('release_gate'):
+                    from .release_gate.contract import GateError
+                    from .release_gate.evidence import release_receipt
+
+                    identity = camp_copy['release_gate']
+                    evidence = outcome.get('release_evidence') or {}
+                    if (outcome.get('status') != 'completed' or outcome.get('wave_id') != camp_copy['wave_id']
+                            or evidence.get('identity') != identity):
+                        raise GateError('failed', 'live_campaign_completion_missing')
+                    release_receipt(evidence, identity['m2_sha'])
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     camp = self._campaigns.get(campaign_id)
@@ -3385,6 +3556,9 @@ class ContinuousRunController:
                         it['finished_at'] = time.time()
                         it['note'] = sanitize(str(exc))[:240]
                         camp['error'] = it['note']
+                        if camp.get('release_gate'):
+                            from .release_gate.contract import GateError
+                            camp['release_error'] = exc.reason if isinstance(exc, GateError) else 'wave_failed'
                         camp['status'] = 'failed'
                         camp['updated_at'] = it['finished_at']
                         camp['updated_at_iso'] = iso_utc(camp['updated_at'])
@@ -3400,6 +3574,8 @@ class ContinuousRunController:
                 it['best_candidate_id'] = outcome.get('best_candidate_id') or it['best_candidate_id']
                 if outcome.get('wave_id'):
                     camp['wave_id'] = it['wave_id'] = outcome['wave_id']
+                if outcome.get('report_sha256'):
+                    camp['report_sha256'] = it['report_sha256'] = outcome['report_sha256']
                 if outcome.get('best_decode_tok_s') is not None:
                     speed = it['best_decode_tok_s'] = outcome['best_decode_tok_s']
                     if camp['best_tok_s'] is None or speed > camp['best_tok_s']:
@@ -3409,6 +3585,8 @@ class ContinuousRunController:
                 if it['best_candidate_id']:
                     latest_winner = str(it['best_candidate_id'])
                 camp['completed_iterations'] = idx
+                if camp.get('release_gate'):
+                    camp['release_evidence'] = outcome.get('release_evidence')
                 camp['updated_at'] = it['finished_at']
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3424,7 +3602,8 @@ class ContinuousRunController:
         with self._lock:
             camp = self._campaigns.get(campaign_id)
             if camp is not None and camp['status'] in {'running', 'stopping_after_current'}:
-                camp['status'] = 'completed'
+                camp['status'] = ('stopped_gracefully' if camp.get('release_gate') and camp['stop_after_current']
+                                  else 'completed')
                 camp['updated_at'] = time.time()
                 camp['updated_at_iso'] = iso_utc(camp['updated_at'])
 
@@ -3438,6 +3617,8 @@ class ContinuousRunController:
                 camp['status'] = 'stopping_after_current'
             camp['updated_at'] = time.time()
             camp['updated_at_iso'] = iso_utc(camp['updated_at'])
+            if camp.get('release_gate'):
+                self.release_campaigns.save(camp)
             return self._snapshot_campaign(camp)
 
     def wait_for_campaign(self, campaign_id: str, timeout: float = 5.0) -> dict[str, Any] | None:
@@ -3458,13 +3639,16 @@ class ContinuousRunController:
             campaigns = [self._snapshot_campaign(self._campaigns[cid]) for cid in reversed(self._order) if cid in self._campaigns]
             active_id = self._active_id
             managed_ids = set(self._campaigns)
+        if self.release_campaigns is not None:
+            campaigns.extend(row for row in self.release_campaigns.recent() if row['campaign_id'] not in managed_ids)
         retained = [row for row in retained if row['campaign_id'] not in managed_ids]
         if active_id is None:
             active_id = next((row['campaign_id'] for row in retained
                               if row['status'] in {'running', 'stopping_after_current'}), None)
         campaigns.extend(retained)
         campaigns.sort(key=lambda row: (row['campaign_id'] == active_id, row.get('updated_at') or 0), reverse=True)
-        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16]}
+        blocker = self._wave_executor.reviewer_blocker() if self._wave_executor is not None else None
+        return {'active_campaign_id': active_id, 'campaigns': campaigns[:16], **({'blocker': blocker} if blocker else {})}
 
 
 # ---------------------------------------------------------------------------

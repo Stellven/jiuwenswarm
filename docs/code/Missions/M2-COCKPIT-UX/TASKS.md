@@ -5,7 +5,7 @@
 | Field | Value |
 | --- | --- |
 | Program and objective | M2-COCKPIT-UX, browser verification for the existing Software Factory Cockpit |
-| Register revision and date | 1, 2026-12-14 |
+| Register revision and date | 2, 2026-12-15 |
 | Coordinator | Codex |
 | Product scope | [Issue #281](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/281), four-layer methodology and acceptance criteria, with the user's restriction to read-only live journeys |
 | PRD and architecture | No PRD change. The [test-runner design](../../../architecture/design-package/development-tools/sidecar/README.md) defines bounded client verification. No sidecar packaging change is in scope. |
@@ -19,6 +19,7 @@
 | [UX-281](UX-281/TASK.md) | Reusable offline and read-only live browser audit | Codex | Yes, Issue #281 | Cockpit SPA, mock API or live read surface, Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-281/` | [tasks.md](UX-281/tasks.md) |
 | [UX-286](UX-286/TASK.md) | Roofline readability, measured telemetry and active campaign status | Codex | Yes, Issue #286 | Cockpit snapshot, retained Bluezone receipts and Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-286/` | [tasks.md](UX-286/tasks.md) |
 | [UX-328](UX-328/TASK.md) | Check the Planner runtime before a managed wave starts | Codex | Yes, [#328](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/328) | Built-in worker, Java and TLC | `UX-328/` | [tasks.md](UX-328/tasks.md) |
+| [UX-333](UX-333/TASK.md) | Fresh Bluezone browser launch and deterministic replay | Codex | Yes, consolidated M2 request | UX-328, native Factory, Bluezone Lab | `UX-333/` | [tasks.md](UX-333/tasks.md) |
 
 ## Source coverage allocation
 

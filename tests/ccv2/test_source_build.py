@@ -30,6 +30,11 @@ class SourceTests(unittest.TestCase):
         call = self.host.call(built['release'], 'inspect', {})
         self.assertEqual(call['state'], 'succeeded')
         self.assertEqual(call['provenance']['build_record'], built['build_record'])
+        with Host.archived_calls(self.host.store, include_resources=True) as read:
+            self.assertEqual(read(call['call'])['build_record_sha256'], built['build_record']['sha256'])
+            self.host.artifact_path(built['build_record']).write_bytes(b'changed build archive')
+            with self.assertRaisesRegex(ValueError, 'build record differs'):
+                read(call['call'])
 
     def test_build_authority_not_implicit(self):
         with self.assertRaises(CCError) as error: self.build()

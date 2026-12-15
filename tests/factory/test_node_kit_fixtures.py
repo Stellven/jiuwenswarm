@@ -64,8 +64,10 @@ class RoleReviewer:
         packet = json.loads(prompt.split('\n')[-1])
         self.packets.append(packet)
         if role == 'checker':
-            return json.dumps(dict(verdict='pass', rules=[dict(rule=packet['rules'], status='pass',
-                                                               evidence=packet['step_claim'])], findings=[]))
+            rules = [dict(rule=packet['rules'], status='pass', evidence=packet['step_claim'])]
+            if packet.get('traces', {}).get('rule_evidence'):
+                rules = source_rule_replies(packet)
+            return json.dumps(dict(verdict='pass', rules=rules, findings=[]))
         return json.dumps(dict(verdict='pass', outputs=[dict(output=k, status='pass', evidence=k)
                                                         for k in packet['artifacts']], issues=[]))
 
@@ -131,3 +133,23 @@ def check_diff(checks, task, checkout, *, node='integrate', cc='test.build_thing
 
 def complete_diff(checks, task, checkout, node='integrate'):
     return judge_candidate(checks, task, node, {'change': {'checkout': str(checkout)}})
+
+
+def source_rule_replies(packet):
+    if 'rule_evidence' not in packet['traces']:
+        # The original protocol needs to answer so the same fixture can expose
+        # the old host behavior before the stronger judgment schema is installed.
+        citations = sorted({ref for refs in packet['traces']['required_citations'].values() for ref in refs})
+        return [dict(rule=number, status='pass', evidence='Reviewed the source scope', citations=citations)
+                for number in ('1', '2')]
+    from jiuwenswarm.factory.source_check_evidence import review_facts
+
+    facts = review_facts(packet)
+    replies = []
+    for number, scopes in packet['traces']['rule_evidence'].items():
+        citations = sorted({ref for item in scopes.values() for ref in item['citations']})
+        replies.append(dict(rule=number, status='pass', evidence='Reviewed the submitted source scope',
+                            citations=citations, judgment=dict(
+                                scope={name: item['scope'] for name, item in scopes.items()},
+                                facts={ref: facts[ref] for ref in citations})))
+    return replies

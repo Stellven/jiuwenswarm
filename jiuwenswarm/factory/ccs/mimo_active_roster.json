@@ -109,6 +109,7 @@
         "backend.build_between_kernel_fuser",
         "backend.build_cpu_weight_repack",
         "backend.build_cuda_graph_pipeline",
+        "backend.build_cuda_decode_optimizer",
         "backend.build_mamba_block_fuser",
         "backend.build_moe_block_fuser",
         "backend.build_quantized_matmul_kernel",

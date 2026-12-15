@@ -801,11 +801,12 @@ def _read_optional_results(path):
         return None
 
 
-def _read_wave(directory, labels, *, supplemental_results=False):
+def _read_wave(directory, labels, *, supplemental_results=False, managed_board=None):
     if not directory.is_dir():
         raise ValueError(f"{directory}: expected a run directory")
     files = {name: _load(directory / name) for name in ARTIFACTS if (directory / name).is_file()}
-    boards = {path.name: _load(path) for path in sorted(directory.glob("*-leaderboard.json"))}
+    board_paths = [directory / managed_board] if managed_board else sorted(directory.glob("*-leaderboard.json"))
+    boards = {path.name: _load(path) for path in board_paths if path.is_file()}
     boards = {name: {"results": value} if isinstance(value, list) else _object(value)
               for name, value in boards.items()}
     observations = _supplement_result_boards(directory, boards) if supplemental_results else {}

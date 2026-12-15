@@ -571,7 +571,22 @@ class Host:
     @classmethod
     def archived_call(cls, store, call_id):
         """Verify the retained request, selected release and exact output without opening a writer."""
+        with cls.archived_calls(store) as read:
+            return read(call_id)
+
+    @classmethod
+    @contextmanager
+    def archived_calls(cls, store, *, include_resources=False):
+        """Verify a set of archived calls using one read-only ledger and release validation per digest."""
         store = Path(store).resolve(strict=True)
+        declarations = {}
+        uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            yield lambda call_id: cls._archived_call(store, db, declarations, call_id,
+                                                     include_resources=include_resources)
+
+    @classmethod
+    def _archived_call(cls, store, db, declarations, call_id, *, include_resources=False):
         if not isinstance(call_id, str) or str(uuid.UUID(call_id)) != call_id:
             raise ValueError('Invalid capsule call ID')
         folder = store / 'attempts' / call_id
@@ -585,16 +600,16 @@ class Host:
 
         request, request_sha = read('request.json')
         receipt, receipt_sha = read('receipt.json')
-        uri = (store / 'calls.sqlite').as_uri() + '?mode=ro'
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
+        row = db.execute('SELECT fingerprint,receipt FROM calls WHERE key=?', (receipt['key'],)).fetchone()
         provenance = receipt['provenance']
         if (not row or row[0] != request_sha or json.loads(row[1]) != receipt
                 or receipt['call'] != call_id or receipt['state'] != 'succeeded'
                 or request['release'] != receipt['release'] or request['release'] != provenance['source_release']
                 or request['capability'] != receipt['capability'] or request['inputs'] != provenance['inputs']):
             raise ValueError('Capsule call differs from the persisted host request or receipt')
-        declaration, _ = cls.verified_release(store, receipt['release'])
+        if receipt['release'] not in declarations:
+            declarations[receipt['release']] = cls.verified_release(store, receipt['release'])
+        declaration, bundle = declarations[receipt['release']]
         capability = declaration['capabilities'][receipt['capability']]
         for name, value in receipt['outputs'].items():
             spec = port(capability['gives'][name], declaration['defs'])
@@ -602,9 +617,23 @@ class Host:
                 digest = value['sha256']
                 if not re.fullmatch('[0-9a-f]{64}', digest) or file_sha(store / 'artifacts' / digest) != digest:
                     raise ValueError('Retained capsule output differs from the receipt')
-        return dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
+        call = dict(call_id=call_id, key=receipt['key'], producer=declaration['id'], version=declaration['version'],
                     release=receipt['release'], capability=receipt['capability'], request_sha256=request_sha,
-                    receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'])
+                    receipt_sha256=receipt_sha, inputs=request['inputs'], outputs=receipt['outputs'],
+                    started=provenance.get('started'), finished=provenance.get('finished'))
+        if include_resources:
+            if request.get('consumer_scope') != receipt.get('consumer_scope'):
+                raise ValueError('Archived capsule consumer scope differs from the request')
+            call.update(resources=request['resources'], completeness=receipt['completeness'],
+                        consumer_scope=request.get('consumer_scope'))
+            if 'provenance' in declaration:
+                build = provenance['build_record']
+                digest = file_sha(contained(bundle, declaration['provenance']))
+                artifact = store / 'artifacts' / digest
+                if build != {'sha256': digest, 'uri': artifact.as_uri()} or file_sha(artifact) != digest:
+                    raise ValueError('Archived capsule build record differs from its sealed release')
+                call['build_record_sha256'] = digest
+        return call
 
     def bound_executables(self, release, selected):
         declaration, bundle = self.release(release)

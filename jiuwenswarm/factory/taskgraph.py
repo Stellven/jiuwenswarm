@@ -28,7 +28,7 @@ OPERATOR_OPS = ('hold', 'release', 'reopen', 'retire', 'revise')  # host-recorde
 # {node_id, reason, action} with action cancel, add (+ node) or update (+ depends_on, optional fresh contract
 # fields, unfinalize, state, was: the values before, kept for the history only).
 REVISE_UPDATE_FIELDS = {'depends_on', 'title', 'kind', 'capability', 'check', 'resources', 'state', 'unfinalize', 'was'}
-SCHEDULER_OPS = ('finalize', 'complete')  # host-recorded scheduler actions
+SCHEDULER_OPS = ('finalize', 'complete', 'repair')  # host-recorded scheduler actions
 
 
 def initialize(db):
@@ -276,8 +276,16 @@ def _apply_revise(nodes, changes):
 
 
 def _apply_scheduler(nodes, patch):
-    """Record the scheduler's admitted final or verified completion."""
+    """Record a final, verified completion or same-contract repair."""
     _object(patch, set(SCHEDULER_OPS))
+    if set(patch) == {'repair'}:
+        change, = patch['repair']
+        _object(change, {'node_id', 'evidence_ids'}, {'node_id', 'evidence_ids'})
+        node = nodes.get(change['node_id'])
+        if not node or not node.get('final_contract') or node['state'] != 'failed':
+            raise ValueError('Same-contract repair requires a failed finalized node')
+        _apply_decision(nodes, {'update': [dict(change, state='ready', reason='Actor evidence repair')]}, 0)
+        return
     if set(patch) == {'complete'}:
         change, = patch['complete']
         _object(change, {'node_id', 'evidence_ids'}, {'node_id', 'evidence_ids'})
@@ -438,6 +446,10 @@ def dispatch_precondition(store, task_id, node_id):
     if not isinstance(node_id, str) or not node_id.strip():
         raise ValueError('Dispatch node_id must be nonempty text')
     nodes = {n['node_id']: n for n in plan_get(store, task_id)['nodes']}
+    _check_dispatch_nodes(_host(store, task_id), task_id, node_id, nodes)
+
+
+def _check_dispatch_nodes(host, task_id, node_id, nodes):
     if node_id not in nodes:
         raise ValueError('Dispatch node does not exist: ' + node_id)
     node = nodes[node_id]
@@ -451,7 +463,6 @@ def dispatch_precondition(store, task_id, node_id):
     if 'check' in node:
         from .node_check import validate_node_check
         validate_node_check(node.get('node_contract') or node_id, node['check'])
-    host = _host(store, task_id)
     constraints = host.get_task(task_id).get('constraints') or {}
     checkpoint = constraints.get('dispatch_checkpoint')
     if checkpoint and node_id in checkpoint['protected_nodes']:

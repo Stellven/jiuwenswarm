@@ -24,6 +24,7 @@ from base64 import b64encode
 from contextlib import asynccontextmanager
 import http.client
 import hmac
+import logging
 import mimetypes
 import os
 import socket
@@ -33,6 +34,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from jiuwenswarm.factory.agent_runtime import read_api_key
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
 from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
@@ -51,6 +53,7 @@ _HOP_BY_HOP_HEADERS = {
     'transfer-encoding',
     'upgrade',
 }
+_FRESH_BLUEZONE_META = '<meta name="jiuwen-cockpit-fresh-bluezone" content="enabled">'
 _COCKPIT_MODE_META = '<meta name="jiuwen-app-mode" content="tailnet-cockpit">'
 
 
@@ -133,18 +136,25 @@ def create_cockpit_app(
     rsi_ops_dir: Path | None = None,
     extra_stores: list[Path] | None = None,
     read_only: bool = True,
+    release_gate: bool = False,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
     index_html = resolved_dist / 'index.html'
     resolved_socket = studio_socket.expanduser() if studio_socket else None
+    if release_gate and (read_only or not os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT')):
+        raise ValueError('Release Cockpit needs --allow-writes and an explicit campaign root')
 
-    operator_token = os.environ.get('COCKPIT_OPERATOR_TOKEN', '').strip() if not read_only else ''
+    operator_token = ''
+    if not read_only and (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')):
+        operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
     wave_executor = None if read_only else WaveExecutor()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if wave_executor is not None and (blocker := wave_executor.reviewer_blocker()):
+            logging.getLogger(__name__).error("Factory launch blocked: %s", blocker['message'])
         try:
             yield
         finally:
@@ -163,7 +173,7 @@ def create_cockpit_app(
                 )
             return await call_next(request)
 
-    elif expected_auth is not None:
+    elif expected_auth is not None and not release_gate:
         @app.middleware('http')
         async def _authenticate_operator(request: Request, call_next: Any) -> Response:
             if request.url.path == '/healthz':
@@ -172,6 +182,7 @@ def create_cockpit_app(
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
                                     headers={'WWW-Authenticate': 'Basic realm="Cockpit"'})
+            request.state.cockpit_operator_authenticated = True
             return await call_next(request)
 
     extra_roots = _collect_extra_store_dirs(extra_stores, rsi_ops_dir)
@@ -196,7 +207,7 @@ def create_cockpit_app(
         operator_token='' if read_only else None,
     )
 
-    attach_cockpit_routes(
+    cockpit_service = attach_cockpit_routes(
         app,
         intent_service=intent_service,
         planner_service=planner_service,
@@ -206,6 +217,14 @@ def create_cockpit_app(
         rsi_adapter=rsi_adapter,
         wave_executor=wave_executor,
     )
+    if release_gate:
+        from jiuwenswarm.factory.release_gate.http import attach_release
+
+        attach_release(
+            app, controller=cockpit_service.continuous_controller, wave_root=wave_executor.root,
+            dist=resolved_dist, token=os.environ.get('COCKPIT_RELEASE_TOKEN', '').encode(),
+            rsi_ops_dir=rsi_ops_dir,
+        )
 
     @app.get('/healthz')
     async def healthz() -> dict[str, Any]:
@@ -261,7 +280,8 @@ def create_cockpit_app(
                 cache_control = 'public, max-age=31536000, immutable' if rel.startswith('assets/') else 'no-cache'
                 return FileResponse(candidate, media_type=media_type, headers={'Cache-Control': cache_control})
         html = await asyncio.to_thread(index_html.read_text, encoding='utf-8')
-        html = html.replace('<head>', f'<head>{_COCKPIT_MODE_META}', 1)
+        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if expected_auth and not release_gate else '')
+        html = html.replace('<head>', f'<head>{meta}', 1)
         return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
 
     return app
@@ -304,6 +324,7 @@ def _parse_args() -> argparse.Namespace:
         action='store_true',
         help='Disable the default read-only guard and allow POST/PUT/DELETE requests to /api/*.',
     )
+    parser.add_argument('--release-gate', action='store_true', help='Scope this listener to Bluezone release campaigns.')
     return parser.parse_args()
 
 
@@ -311,6 +332,11 @@ def main() -> None:
     import uvicorn
 
     args = _parse_args()
+    if args.release_gate:
+        from jiuwenswarm.factory.release_gate.contract import RELEASE_PORT
+
+        if (args.host, args.port) != ('127.0.0.1', RELEASE_PORT):
+            raise SystemExit(f'Release Cockpit requires loopback 127.0.0.1:{RELEASE_PORT}')
     extra_store_list = [Path(p) for p in args.extra_stores.split(os.pathsep) if p.strip()] if args.extra_stores else []
     app = create_cockpit_app(
         dist_dir=Path(args.dist) if args.dist else None,
@@ -320,6 +346,7 @@ def main() -> None:
         rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,
         extra_stores=extra_store_list,
         read_only=not args.allow_writes,
+        release_gate=args.release_gate,
     )
     uvicorn.run(app, host=args.host, port=args.port, access_log=True)
 

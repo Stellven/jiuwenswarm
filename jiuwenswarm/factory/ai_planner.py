@@ -1645,9 +1645,18 @@ def _accept(run, task_input, ir, compiled, warnings, record, verification, *, se
         name: _sha((run.directory / name).read_bytes())
         for name in ('contract.json', 'plan.json', 'graph.json', 'verification.json', 'task.json')
     }
+    _write(run.directory / 'selection.json', {
+        'schema': 'factory.planner-selection/1',
+        'intent_run_id': effective_intent_id,
+        'plan_id': run.directory.name,
+        'contract_sha256': contract_dig,
+        'graph_sha256': outputs['graph.json'],
+        'cc_bindings': cc_bindings,
+        'delivery_routes': delivery_routes,
+    })
     aux_outputs = {
         name: _sha((run.directory / name).read_bytes())
-        for name in ('derivation.json', 'ir.json', 'cc_resolution.json', 'catalog.json')
+        for name in ('derivation.json', 'ir.json', 'cc_resolution.json', 'catalog.json', 'selection.json')
         if (run.directory / name).is_file()
     }
     handoff_report = {

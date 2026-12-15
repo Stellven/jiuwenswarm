@@ -25,6 +25,7 @@ import json
 import os
 import time
 
+from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 from .transport import TRANSIENT_TRANSPORT
 from .variant_matrix import parse_dimension_shape
 
@@ -47,7 +48,7 @@ MISSING_FINAL_REASON = 'scheduler finished successfully without recording a fina
 # One bounded outcome per scheduler turn (scheduler_turn_outcome.values.outcome).
 TURN_OUTCOMES = ('admitted', 'revised', 'cc_requested', 'replan_requested', 'ended', 'refused', 'malformed',
                  'owner_decision_needed', 'stale', 'no_proposal', 'timeout', 'transport_error', 'interrupted',
-                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT)
+                 'unavailable', 'host_error', 'missing_final', TRANSIENT_TRANSPORT, SCHEDULER_ITERATION_EXHAUSTED)
 TURN_MODES = ('finalize', 'revise')  # finalize: the first final; revise: after a failed check (scheduler_actions)
 DECISION_STARTS = {'capsule_check.start', 'node_verifier.start', 'node_check.start'}
 
@@ -175,10 +176,11 @@ def _host_records(host, task_id, kind):
     return out
 
 
-def host_record(host, task_id, kind, values, *, by, module, limitations):
+def host_record(host, task_id, kind, values, *, by, module, limitations, source_artifacts=()):
     """Append a host record (non-empty host_run), also from inside an open store transaction."""
     import uuid
-    record = dict(obs_id=uuid.uuid4().hex, task_id=task_id, source_artifacts=[], kind=kind, values=values, error={},
+    record = dict(obs_id=uuid.uuid4().hex, task_id=task_id, source_artifacts=list(source_artifacts),
+                  kind=kind, values=values, error={},
                   host_run=dict(by=by, module=module), confidence=None, limitations=limitations, created=time.time())
     if host._db.in_transaction:
         host._insert('observations', record)
@@ -292,8 +294,20 @@ def _accepted(host, task_id, producer, output):
         check = accepted_output(host, task_id, producer, output)
     except ValueError as exc:
         return None, str(exc)[:300]
-    return dict(node_id=producer['node_id'], check=check['obs_id'], artifacts=check.get('source_artifacts', []),
-                **{k: check[k] for k in ('found', 'diff_sha256', 'head', 'node_verdict', 'cc_signoffs') if check.get(k)}), None
+    value = dict(node_id=producer['node_id'], check=check['obs_id'], artifacts=check.get('source_artifacts', []),
+                 **{k: check[k] for k in ('found', 'diff_sha256', 'head', 'node_verdict', 'cc_signoffs') if check.get(k)})
+    if output == 'engine_map':
+        from .scheduler_brief import _bounded, _evidence_how
+
+        hypotheses = []
+        for ref in (check.get('found') or {}).get('evidence_ids', [])[:8]:
+            record = host.read(task_id, ref)
+            proposed = (record.get('values') or {}).get('hypotheses')
+            if record.get('kind') == 'engine_map' and isinstance(proposed, list) and proposed:
+                hypotheses.append({'record': ref, 'hypotheses': _bounded(proposed, 768, _evidence_how(ref))})
+        if hypotheses:
+            value['engine_map_hypotheses'] = hypotheses
+    return value, None
 
 
 def _contract_input(task, name):
@@ -603,7 +617,7 @@ def bind_dispatch(host, task_id, graph_node):
 def next_work(host, task_id):
     """The nodes that can run now and why the others cannot. Pure read."""
     from .node_check import _decision_state, effective_spec, node_verification_progress, outputs_of, pending
-    from .scheduler_actions import fix_progress, latest_failure, run_end
+    from .scheduler_actions import current_source_preflight, fix_progress, latest_failure, run_end
     task = host.get_task(task_id)
     graph = _graph(host, task_id)
     nodes = {n['node_id']: n for n in graph['nodes']}
@@ -679,10 +693,11 @@ def next_work(host, task_id):
                 waiting[key] = 'final contract not dispatchable: ' + str(exc)[:500]
                 continue
         spec = effective_spec(task, node)
+        preflight = current_source_preflight(host, task_id, node) if finalized else None
         item = dict(node_id=key, kind=node['kind'], state=node['state'], title=node['title'],
                     objective=(contract_node or {}).get('objective', node['title']),
                     outputs=outputs_of(spec) if spec else [],
-                    done_blocked_by=pending(host, task, node))
+                    done_blocked_by=preflight['reason'] if preflight else pending(host, task, node))
         if contract_node:
             item.update(node_contract=contract_node['node_id'],
                         requirement_ids=contract_node.get('requirement_ids', []),
@@ -702,7 +717,7 @@ def next_work(host, task_id):
                     waiting[key] = 'awaiting scheduler repair: ' + failure['reason']
                     continue
                 progress = (node_verification_progress(node, spec, frozen, _decision_state(host, task_id, node))
-                            if frozen and spec and 'ccs' in spec else None)
+                            if not preflight and frozen and spec and 'ccs' in spec else None)
                 if progress:
                     item['node_verification'] = progress
                 else:
@@ -954,9 +969,9 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     if ended and ended[-1].get('error'):
         last = ended[-1]
         brief['previous_turn'] = dict(record=last['obs_id'], outcome=last['outcome'], error=last['error'][:2000])
-        budget = scheduler_brief.MODEL_BRIEF_BYTES if model_packet else scheduler_brief.BRIEF_CHARS
+        budget = brief['bounds']['brief_chars']
         if scheduler_brief._size(brief) > budget:
-            brief = scheduler_brief._fit(brief, budget)
+            brief = scheduler_brief._fit(brief, budget, keep_capsules=model_packet)
     return brief
 
 
@@ -1186,24 +1201,81 @@ def hmac_equal(a, b):
     return hmac.compare_digest(str(a), str(b))
 
 
+NATIVE_EXHAUSTION_KIND = 'scheduler_native_iteration_exhaustion'
+
+
+def record_native_exhaustion(store, task_id, node_id, attempt, mode, token):
+    host = getattr(store, '_store', store)
+    with host._transaction():
+        entry = _authenticated_turn(host, task_id, token)
+        if not entry:
+            return
+        issued, rowid, ended = entry
+        if (ended or issued['node_id'] != node_id or issued['attempt'] != attempt or issued['mode'] != mode
+                or _native_exhaustion(host, task_id, issued, rowid)):
+            return
+        host_record(host, task_id, NATIVE_EXHAUSTION_KIND, _native_identity(issued),
+                    by='scheduler-agent', module=__name__,
+                    limitations='The authenticated native Scheduler reached its iteration limit.')
+
+
+def _native_identity(issued):
+    return {name: issued[name] for name in ('turn_id', 'node_id', 'attempt', 'mode', 'brief_sha256',
+                                            'preliminary_digest')}
+
+
+def _native_exhaustion(host, task_id, issued, rowid):
+    rows = host._db.execute(
+        'SELECT "values", host_run FROM observations WHERE task_id=? AND kind=? AND rowid>?',
+        (task_id, NATIVE_EXHAUSTION_KIND, rowid))
+    identity = _native_identity(issued)
+    return any(json.loads(author) == {'by': 'scheduler-agent', 'module': __name__}
+               and json.loads(values) == identity for values, author in rows)
+
+
 def _turn_outcome(host, task_id, issued, rowid, returncode):
     """(outcome, detail) of a turn from the records made after it opened, then the runner's return code."""
-    from .scheduler_agent import TRANSPORT_EXHAUSTED
+    from .scheduler_agent import ITERATION_EXHAUSTED, TRANSPORT_EXHAUSTED
     from .scheduler_actions import CC_REQUEST_KIND, END_KIND, MERGE_REOPEN_KIND, REPLAN_KIND, REVISION_KIND
     node_id = issued['node_id']
     kinds = (FINAL_KIND, REFUSAL_KIND, REVISION_KIND, CC_REQUEST_KIND, REPLAN_KIND, MERGE_REOPEN_KIND, END_KIND)
-    rows = host._db.execute('SELECT kind, "values" FROM observations WHERE task_id=? AND rowid>? AND kind IN '
-                            f'({", ".join("?" * len(kinds))}) ORDER BY rowid', (task_id, rowid, *kinds)).fetchall()
-    mine = [(kind, json.loads(values)) for kind, values in rows if json.loads(values).get('node_id') == node_id]
-    refusals = [v for kind, v in mine if kind == REFUSAL_KIND]
+    rows = host._db.execute('SELECT obs_id, kind, "values", host_run FROM observations '
+                            'WHERE task_id=? AND rowid>? AND kind IN '
+                            f'({", ".join("?" * len(kinds))}) ORDER BY rowid', (task_id, rowid, *kinds))
+    graph = _graph(host, task_id)
+    graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
+    mine = []
+    for obs_id, kind, raw, author in rows:
+        values = json.loads(raw)
+        if values.get('node_id') != node_id:
+            continue
+        module = json.loads(author).get('module')
+        if kind == FINAL_KIND:
+            # Historical final records have no author field. The scheduler-owned
+            # graph records the actual admission, independent of observations.
+            allowed = (values.get('digest') == graph_node.get('final_contract')
+                       and bool(graph_node.get('final_contract'))
+                       and obs_id.startswith(f'{task_id}:final:{node_id}:'))
+        else:
+            if values.get('turn_id') not in (None, issued['turn_id']):
+                continue
+            if kind == REFUSAL_KIND:
+                # Only the host writes this legacy refusal namespace.
+                prefix = f'{task_id}:final-refused:{node_id}:'
+                allowed = module == __name__ or (obs_id.startswith(prefix) and obs_id[len(prefix):].isdigit())
+            else:
+                allowed = module == 'jiuwenswarm.factory.scheduler_actions'
+        if allowed:
+            mine.append((obs_id, kind, values))
+    refusals = [(obs_id, values) for obs_id, kind, values in mine if kind == REFUSAL_KIND]
     detail = dict(proposals=len(mine), refusals=len(refusals))
     if returncode == TRANSPORT_EXHAUSTED:
         detail['failure_classification'] = TRANSIENT_TRANSPORT
-    for refusal in refusals:
+    for _, refusal in refusals:
         if refusal.get('outcome') == 'host_error' and refusal.get('turn_id') in (None, issued['turn_id']):
             return 'host_error', dict(detail, proposal_digest=refusal.get('proposal_digest'), problems=refusal['problems'])
     revise = issued.get('mode') == 'revise'
-    for kind, v in mine:  # an action admitted in this turn decides it (a revise turn's final is its revision)
+    for _, kind, v in mine:  # an action admitted in this turn decides it (a revise turn's final is its revision)
         if kind == REVISION_KIND:
             return 'revised', dict(detail, proposal_digest=v.get('digest'), revision=v.get('revision'))
         if kind == MERGE_REOPEN_KIND:  # a join's merge conflict: a predecessor reopened with a brief
@@ -1216,14 +1288,24 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
             return 'replan_requested', detail
         if kind == END_KIND:
             return 'ended', dict(detail, reason=v['reason'])
-    graph = _graph(host, task_id)
-    graph_node = next((n for n in graph['nodes'] if n['node_id'] == node_id), {})
     if not revise and graph_node.get('final_contract'):  # admitted by an earlier turn: reconciled, nothing to retry
         return 'admitted', dict(detail, proposal_digest=graph_node['final_contract'], reconciled=True)
     if returncode == TRANSPORT_EXHAUSTED:
         return TRANSIENT_TRANSPORT, detail
+    if returncode == ITERATION_EXHAUSTED:
+        from .redact import sanitize
+
+        current = [(obs_id, v) for obs_id, v in refusals if v.get('turn_id') in (None, issued['turn_id'])]
+        if current:
+            # A later malformed proposal cannot clear an earlier owner blocker.
+            obs_id, refusal = next((row for row in reversed(current) if row[1].get('outcome') == 'owner_decision_needed'),
+                                   current[-1])
+            problems = [sanitize(' '.join(str(p).split()), encoding_errors='backslashreplace')[:300]
+                        for p in (refusal.get('problems') or [])[:5]]
+            detail.update(refusal_id=obs_id, refusal_outcome=refusal.get('outcome'), problems=problems)
+        return SCHEDULER_ITERATION_EXHAUSTED, dict(detail, failure_classification=SCHEDULER_ITERATION_EXHAUSTED)
     if refusals:
-        last = refusals[-1]
+        _, last = refusals[-1]
         outcome = last.get('outcome') if last.get('outcome') in TURN_OUTCOMES else 'refused'
         return outcome, dict(detail, proposal_digest=last.get('proposal_digest'),
                              problems=[str(p)[:300] for p in (last.get('problems') or [])[:5]])
@@ -1238,31 +1320,97 @@ def _turn_outcome(host, task_id, issued, rowid, returncode):
     return 'no_proposal', detail
 
 
-def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None, error=None):
+def close_turn(store, task_id, turn_id, returncode=None, *, outcome=None, error=None, preflight_blocked=None):
     """Host: record the one bounded outcome of a scheduler turn. Idempotent: a closed turn returns its record."""
+    from . import run_pause
+
     host = getattr(store, '_store', store)
-    entry = _turns(host, task_id).get(turn_id)
-    if entry is None:
-        raise ValueError(f'No scheduler turn {turn_id} in task {task_id}')
-    issued, rowid, ended = entry
-    if ended is not None:
-        return ended
-    found, detail = _turn_outcome(host, task_id, issued, rowid, returncode)
-    if error is not None:
-        detail['error'] = error
-        if found == 'no_proposal':
-            found = 'transport_error'
-    if outcome is not None and found == 'no_proposal':
-        found = outcome
-    row = host.append_observation(task_id, dict(
-        kind=TURN_END_KIND, values=dict(turn_id=turn_id, node_id=issued['node_id'], attempt=issued['attempt'],
-                                        outcome=found, returncode=returncode, at=time.time(), **detail),
-        host_run=dict(by='controller', module='jiuwenswarm.factory.scheduler'),
-        limitations='The outcome of one scheduler turn; the proposal records hold the detail.'))
+    paused = None
+    with host._transaction():
+        entry = _turns(host, task_id).get(turn_id)
+        if entry is None:
+            raise ValueError(f'No scheduler turn {turn_id} in task {task_id}')
+        issued, rowid, ended = entry
+        if ended is not None:
+            return ended
+        process_returncode = returncode
+        if _native_exhaustion(host, task_id, issued, rowid):
+            from .scheduler_agent import ITERATION_EXHAUSTED
+            returncode = ITERATION_EXHAUSTED
+        found, detail = _turn_outcome(host, task_id, issued, rowid, returncode)
+        if process_returncode is not None and process_returncode != returncode:
+            detail['process_returncode'] = process_returncode
+        if error is not None:
+            detail['error'] = error
+            if found == 'no_proposal':
+                found = 'transport_error'
+        if outcome is not None and found == 'no_proposal':
+            found = outcome
+        node_id = issued['node_id']
+        needs_hold = False
+        if detail.get('failure_classification') == SCHEDULER_ITERATION_EXHAUSTED:
+            from .scheduler_actions import prepare_iteration_repair
+
+            detail.update(mode=issued['mode'], check_id=issued.get('check_id'), brief_sha256=issued.get('brief_sha256'))
+            repair = (prepare_iteration_repair(host, task_id, issued, preflight_blocked)
+                      if preflight_blocked and detail.get('refusal_outcome') != 'owner_decision_needed'
+                      and not run_pause.current(host, task_id) else None)
+            needs_hold = repair is None
+            if repair:
+                detail.update(actor_repair=repair, reason=repair['reason'])
+            else:
+                detail['reason'] = iteration_hold_reason(dict(node_id=node_id, **detail))
+        row = host_record(host, task_id, TURN_END_KIND,
+                          dict(turn_id=turn_id, node_id=node_id, attempt=issued['attempt'],
+                               outcome=found, returncode=returncode, at=time.time(), **detail),
+                          by='controller', module=__name__,
+                          limitations='The outcome of one scheduler turn; the proposal records hold the detail.')
+        if needs_hold:
+            paused = _record_iteration_hold(host, task_id, row)
+    if paused:
+        run_pause._write(host, task_id, paused)
     if found == 'host_error':
-        from .run_pause import pause
-        pause(host, task_id, _host_error_reason(row['values']), by='scheduler')
-    return dict(row['values'], obs_id=row['obs_id'])
+        run_pause.pause(host, task_id, _host_error_reason(row), by='scheduler')
+    return row
+
+
+def iteration_hold_reason(ended):
+    check = ended.get('check_id')
+    target = f' on check {check}' if check else ''
+    recovery = ('The authorized Actor repair did not resolve the check. ' if ended.get('actor_repair') else '')
+    action = ('Review the cited check and resolve the blocker before resuming.' if check else
+              'Review the node contract and its inputs before resuming.')
+    if ended.get('refusal_outcome') == 'owner_decision_needed':
+        action = 'Obtain an owner decision before resuming.'
+    problems = ended.get('problems') or []
+    refusal = f' Proposal refused: {problems[0]}' if problems else ''
+    return f'Scheduler iteration limit reached for node {ended["node_id"]}{target}. {recovery}{action}{refusal}'
+
+
+def exhausted_turn(store, task_id, node_id, check_id=None):
+    """An exhausted input remains closed across Controller restarts."""
+    brief = brief_view(_graph(store, task_id), node_id) if check_id is None else None
+    return next((row for row in reversed(turn_outcomes(store, task_id, node_id))
+                 if row.get('failure_classification') == SCHEDULER_ITERATION_EXHAUSTED
+                 and row.get('check_id') == check_id
+                 and (check_id is not None or row.get('brief_sha256') == brief)), None)
+
+
+def _record_iteration_hold(host, task_id, ended):
+    from . import run_pause
+    if run_pause.current(host, task_id):
+        return None
+    return run_pause._record(host, task_id, dict(
+        action='pause', reason=iteration_hold_reason(ended), by='scheduler', at=time.time(), cancel_jobs=False,
+        failure_classification=SCHEDULER_ITERATION_EXHAUSTED, scheduler_turn=ended['turn_id']))
+
+
+def hold_exhausted_turn(host, task_id, ended):
+    from . import run_pause
+    with host._transaction():
+        paused = _record_iteration_hold(host, task_id, ended)
+    if paused:
+        run_pause._write(host, task_id, paused)
 
 
 def _host_error_reason(outcome):
@@ -1281,7 +1429,7 @@ def seal_admitted_turn(store, task_id, node_id):
     if not node or not node.get('final_contract'):
         return None
     sealed = None
-    for turn_id, (issued, ended, _rowid) in _turns(host, task_id).items():
+    for turn_id, (issued, _rowid, ended) in _turns(host, task_id).items():
         if ended is not None or issued.get('node_id') != node_id or issued.get('mode', 'finalize') != 'finalize':
             continue
         sealed = close_turn(host, task_id, turn_id, None)
@@ -1348,7 +1496,7 @@ def _refuse(host, task_id, node, values, now):
     host._insert('observations', dict(
         obs_id=f'{task_id}:final-refused:{node["node_id"]}:{refusals + 1}', task_id=task_id, source_artifacts=[],
         kind=REFUSAL_KIND, values=dict(values, node_id=node['node_id'], node_contract=node.get('node_contract') or node['node_id'], created=now),
-        error={}, host_run={}, confidence=None,
+        error={}, host_run={'by': 'scheduler-agent', 'module': __name__}, confidence=None,
         limitations='A refused final node contract proposal; nothing ran.', created=now))
 
 

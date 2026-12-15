@@ -20,9 +20,8 @@ from openjiuwen.harness import create_deep_agent
 from openjiuwen.harness.deep_agent import DeepAgent
 from openjiuwen.harness.rails.base import AgentCallbackContext, DeepAgentRail
 
+from .agent_runtime import MAX_TOOL_OUTPUT_BYTES as DEFAULT_MAX_TOOL_OUTPUT_BYTES
 from .transport import retry_model_call
-
-DEFAULT_MAX_TOOL_OUTPUT_BYTES = 8192
 SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 40
@@ -42,7 +41,7 @@ def tool_payload_text(payload: Any) -> str:
 
 
 _PRIORITY_FIELDS = (
-    '_compacted', '_original_bytes', '_receipt_ref',
+    '_compacted', '_original_bytes', '_receipt_ref', 'workbench',
     'receipt_path', 'receipt_id', 'artifact_id', 'evidence_id', 'evidence_ids',
     'ok', 'state', 'status', 'verdict', 'passed', 'admitted', 'node_id', 'task_id',
     'request_id', 'package_id', 'attempt_id', 'call', 'key', 'release', 'capability',

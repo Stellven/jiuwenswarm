@@ -93,6 +93,71 @@ def test_workbench_inspection_trace_keeps_checkout_identity_without_file_listing
     assert 'private.cpp' not in json.dumps(summary)
 
 
+def test_inspector_projects_only_authenticated_cited_source_pages(store):
+    from jiuwenswarm.ccv2.ccv2 import encoded, sha
+    from jiuwenswarm.factory import source_check_evidence as evidence
+
+    node = dict(node_id='inspect_engine')
+    scope = dict(node_id='inspect_engine', final='final', dispatch='dispatch', generation={'final_generation': 8})
+    session = store.home / 'sessions' / 't.jsonl'
+    session.parent.mkdir()
+    def start(turn, **changes):
+        query = dict(task_id='t', node_id=node['node_id'], node={'generation': scope['generation']}) | changes
+        return dict(event='turn.start', turn=turn, t=11, query=json.dumps(query))
+
+    path, digest, release = 'file.cpp', 'a' * 64, 'sealed-source'
+    result = dict(path=path, sha256=digest, bytes=18, next_offset=15, text='private source!')
+    response = dict(cc='2', call='aliased-native', state='succeeded', capability='read', release=release,
+                    outputs=dict(result=result))
+    inputs = dict(path=path, limit=15)
+    transcript = [start(1), start(2, node_id='other'), start(3, dispatch='other'), start(4, task_id='other')]
+    for alias, tool, returned in (
+            ('wrapper', 'cc.cc_call', response),
+            ('edited-wrapper', 'cc.cc_call', dict(response, outputs={'fake': 'copied result'})),
+            ('breadcrumb', 'cc.cc_read_receipt', response)):
+        transcript.extend([
+            dict(event='chat.tool_call', turn=1, t=12, tool_call=dict(
+                name=tool, tool_call_id=alias, arguments=dict(cc=evidence.CC, capability='read', inputs=inputs))),
+            dict(event='chat.tool_result', turn=1, t=14, tool_call_id=alias,
+                 result=dict(status='success', result=dict(isError=False, structuredContent=returned))),
+        ])
+    session.write_text(''.join(json.dumps(row) + '\n' for row in transcript))
+    telemetry = store.home / 'telemetry' / 'events.jsonl'
+    telemetry.parent.mkdir(exist_ok=True)
+    seen = [('native', 1, 'read'), ('uncited', 1, 'read'), ('old', 1, 'read'),
+            ('other-node', 2, 'read'), ('other-dispatch', 3, 'read'), ('other-task', 4, 'read'), ('edit', 1, 'edit')]
+    telemetry.write_text(''.join(json.dumps(dict(event='cc.call', task_id='t', ts=15, turn=turn, capsule=evidence.CC,
+        call_id=call, outcome='ok', capability=f'source_workbench.{capability}', inputs=inputs)) + '\n'
+        for call, turn, capability in seen))
+    values = dict(source_files=[dict(path=path, sha256=digest, bounded_reads=[dict(offset=0, end_offset=15,
+        bounded_read_call_ids=['wrapper', 'edited-wrapper', 'breadcrumb', 'unknown', 'native', 'old',
+                               'other-node', 'other-dispatch', 'other-task', 'edit'])])], notes='uncited')
+    subject = dict(records=[dict(obs_id='map', kind='engine_map', values=values)])
+    claims = list(evidence.inspector_claims(subject, scope))
+    trace = node_check._attempt_traces(store, 't', node, 10, {}, cc_id=evidence.CC,
+                                      source_audit=True, inspector_scope=scope)
+    def archived(call):
+        return dict(call_id=call, started=9 if call == 'old' else 13, finished=14, producer=evidence.CC, release=release,
+                    capability='read', inputs=inputs, outputs=dict(result=result), receipt_sha256=sha(encoded(response)))
+
+    shown = evidence.inspector_receipts(claims, trace, archived, release)
+    assert [(row['call_id'], row['call']) for row in shown['calls']] == [('wrapper', 'aliased-native'), ('native', 'native')]
+    assert all(row['result_sha256'] == sha(encoded(result)) for row in shown['tool_results'])
+    assert 'private source!' not in json.dumps(shown)
+    assert not evidence.inspector_receipts(claims, trace, archived, 'another-release')['calls']
+    groups = values['source_files'][0]['bounded_reads']
+    groups[0] = dict(end_offset=16, bounded_read_call_ids=['native'])
+    assert not list(evidence.inspector_claims(subject, scope))
+    groups[0] = dict(offset=0, end_offset=16, covered_lines='1', bounded_read_call_ids=['native'])
+    claims = list(evidence.inspector_claims(subject, scope))
+    assert claims[0][-1] == [('lines', 1, 1), ('bytes', 0, 16)]
+    assert not evidence.inspector_receipts(claims, trace, archived, release)['calls']
+    groups[0] = dict(offset=0, end_offset=15, returned_end_exclusive=16, bounded_read_call_ids=['native'])
+    claims = list(evidence.inspector_claims(subject, scope))
+    assert not evidence.inspector_receipts(claims, trace, archived, release)['calls']
+    assert not node_check._attempt_traces(store, 't', node, 10, {}, cc_id='factory.engine_inspector')['calls']
+
+
 def test_local_patch_trace_retains_exact_diagnostic_identity(store):
     patch = dict(passed=True, base_commit='stock', head='prefix', head_tree='tree',
                  paths=['src/fill.cpp', 'tools/server.cpp'], diff_sha256='whole-diff')
