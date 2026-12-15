@@ -566,7 +566,7 @@ async def execute_wave(spec, directory):
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
         'dimension_shape': shape, 'parent_winner': parent.get('id'),
-        'gpu_ids': list(gpus), 'vram_limit_mib': vram_limit,
+        'model': inputs['model'].name, 'gpu_ids': list(gpus), 'vram_limit_mib': vram_limit,
         'deliveries': [
             {'combo_id': row['id'], 'quant': 'Q2_K', 'source': row['source'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],

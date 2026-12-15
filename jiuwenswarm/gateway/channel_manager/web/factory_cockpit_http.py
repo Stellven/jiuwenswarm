@@ -209,6 +209,21 @@ class FactoryCockpitService:
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
 
+    def wave_benchmark_row(self, wave_id: str, filename: str, row: int):
+        # Return the same public projection used by the charts. Raw results files
+        # can contain runner environment and request content.
+        waves = self.factory_adapter._scan_cdr_waves()['waves']
+        for wave in waves:
+            if wave['wave_id'] != wave_id:
+                continue
+            for candidate in wave['candidates']:
+                provenance = candidate['benchmark_provenance']
+                if provenance['receipt'] == filename and provenance['row'] == row:
+                    return public_cockpit_value({
+                        'wave_id': wave_id, 'receipt': filename, 'row': row, 'result': candidate,
+                    }, extra_secrets=self._secrets())
+        raise HTTPException(404, 'Benchmark receipt row is unavailable')
+
     def _cc_factory_store_home(self) -> Path:
         roots = self.factory_adapter._extra_store_roots()
         if roots:
@@ -349,7 +364,9 @@ def attach_cockpit_routes(
         return await call(resolved_service.stop_continuous_run_after_current, campaign_id)
 
     @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename}')
-    async def cockpit_wave_artifact(wave_id: str, filename: str):
+    async def cockpit_wave_artifact(wave_id: str, filename: str, row: int | None = None):
+        if row is not None:
+            return await call(resolved_service.wave_benchmark_row, wave_id, filename, row)
         path = await call(resolved_service.wave_artifact_path, wave_id, filename)
         suffix = path.suffix.lower()
         media = (

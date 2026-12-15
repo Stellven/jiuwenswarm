@@ -17,9 +17,10 @@ export function KernelProfileCard({ profile, peakBandwidth }: { profile: KernelP
       </div>
       <div className="ck-kernel-profile-grid">
         <div>
-          <div className="ck-kernel-bandwidth">{achieved === null ? '—' : achieved.toFixed(1)} GB/s</div>
+          <div className="ck-kernel-bandwidth">{achieved === null ? 'Unavailable' : `${achieved.toFixed(1)} GB/s`}</div>
           <div className="ck-kernel-meta">
-            {peakBandwidth} GB/s peak · {achieved === null ? 'Bandwidth unavailable' : hasCounters ? 'DRAM counters' : 'Estimated bytes × measured decode'}
+            {peakBandwidth} GB/s reference peak
+            {achieved !== null && (hasCounters ? ' · Historical measured DRAM counters' : ' · Modeled bytes × measured decode')}
           </div>
           <div className="ck-kernel-meta">Bottleneck · <strong>{profile.bottleneck_class.replaceAll('_', ' ')}</strong></div>
           {profile.recorded_at && (

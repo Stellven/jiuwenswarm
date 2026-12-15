@@ -65,7 +65,7 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
     wave = tmp_path / 'wave-browser-fixture'
     wave.mkdir()
     (wave / 'wave-handoff.json').write_text(json.dumps({
-        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'deliveries': [{}],
+        'campaign_id': wave.name, 'target_profile': 'bluezone-sm89', 'model': 'Granite-4.0-H-Tiny', 'deliveries': [{}],
     }))
     (wave / 'fixture-leaderboard.json').write_text(json.dumps({
         'results': [{
@@ -218,6 +218,8 @@ def _start_mock_lab_gateway():
                             'id': 'm2',
                             'unified_metric': 'ttft',
                             'original_metric': 'ttft_ms',
+                            'timing_source': 'client_stream_first_token',
+                            'boundary': 'client_request_to_first_token',
                             'value': 136.0,
                             'unit': 'ms',
                             'measurement_status': 'measured',
@@ -434,7 +436,7 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
 
 
 def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
-    """Issue #250: read-only scan of C x D x R wave artifacts exposes target_profile, model, X speedup, CI95, Pareto, and pruned ledger."""
+    """Scan the legacy wave and keep observations when stock GPU identity is missing."""
     runs_root = tmp_path / 'studio-runs'
     wave_dir = runs_root / 'run5-intent-bigjump-64'
     wave_dir.mkdir(parents=True)
@@ -517,12 +519,14 @@ def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_p
     assert wave['model'] == 'Granite-4.0-H-Tiny'
     assert wave['best_candidate_id'] == 'bigjump_q2k_winner'
     assert wave['best_decode_tok_s'] == 492.8
-    assert wave['best_speedup_x'] == 1.6504
+    assert wave['best_speedup_x'] is None
     assert wave['best_vram_mib'] == 6120.0
     assert wave['pruned_count'] >= 1
-    assert any(c['id'] == 'bigjump_q2k_winner' and c['is_pareto'] for c in wave['candidates'])
+    winner = next(c for c in wave['candidates'] if c['id'] == 'bigjump_q2k_winner')
+    assert winner['is_pareto']
+    assert winner['stock_comparison'] is winner['ci95'] is None
     assert len(cdr['carryover_progression']) == 1
-    assert cdr['carryover_progression'][0]['best_speedup_x'] == 1.6504
+    assert cdr['carryover_progression'][0]['best_speedup_x'] is None
 
 
 def test_continuous_run_controller_sequential_carryover_and_graceful_stop_after_current():
@@ -881,8 +885,10 @@ def test_cockpit_climb_reads_named_results_and_worst_card(tmp_path, monkeypatch)
     ]}))
     (wave / 'seed-runtime-results.json').write_text(json.dumps([
         {'id': 'seed', 'quant': 'Q4_K_M', 'decode_tok_s': 552, 'parity': True, 'stage1_ok': True,
-         'gpu_results': {'tier2': [{'peak_vram_mb': 5100, 'ttft_p95_ms': 110},
-                                   {'vram_mib': 5200, 'ttft_p95_ms': 147}]}},
+         'gpu_results': {'tier2': [
+             {'peak_vram_mb': 5100, 'ttft_p95_ms': 110, 'timing_source': 'client_stream_first_token'},
+             {'vram_mib': 5200, 'ttft_p95_ms': 147, 'timing_source': 'client_stream_first_token'},
+         ]}},
     ]))
     measured = FactoryLoopAdapter(extra_store_dirs=[tmp_path]).collect()['cdr_waves']['waves'][0]
     assert measured['best_vram_mib'] == 5200

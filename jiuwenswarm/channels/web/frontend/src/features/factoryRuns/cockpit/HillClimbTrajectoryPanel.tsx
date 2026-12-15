@@ -84,11 +84,11 @@ export function HillClimbTrajectoryPanel({
   const svgW = 980;
   const svgH = 248;
   const pLeft = 64;
-  const pRight = 918;
+  const pRight = 906;
   const pTop = 28;
   const pBottom = 194;
 
-  const plotPoints = measuredPoints.length > 0 ? measuredPoints : allPoints;
+  const plotPoints = allPoints;
   const decValues = plotPoints
     .map((p) => p.bestDecodeTokS)
     .filter((v): v is number => typeof v === 'number' && v > 0);
@@ -97,6 +97,8 @@ export function HillClimbTrajectoryPanel({
   const safeMaxDec = Math.max(maxDec, minDec + 40);
 
   const capMib = activeProfile.memoryCapUnit === 'MiB' ? activeProfile.memoryCapValue : activeProfile.memoryCapValue * 1024;
+  const memoryMaximum = Math.max(capMib, ...plotPoints.map((point) => point.bestVramMib ?? 0));
+  const hasMemory = plotPoints.some((point) => point.bestVramMib !== null);
   const maxCumulDeliv = Math.max(1, ...plotPoints.map((p) => p.cumulativeDeliveries));
   const minCumulDeliv = Math.min(...plotPoints.map((p) => p.cumulativeDeliveries));
 
@@ -116,7 +118,7 @@ export function HillClimbTrajectoryPanel({
 
   const yVramAt = (vramMib: number) => {
     // Right Y-axis maps 0..capMib (lower VRAM = better Pareto memory headroom)
-    const frac = Math.max(0, Math.min(1, vramMib / Math.max(1, capMib)));
+    const frac = Math.max(0, Math.min(1, vramMib / Math.max(1, memoryMaximum)));
     return Number((pBottom - frac * (pBottom - pTop)).toFixed(1));
   };
 
@@ -132,10 +134,11 @@ export function HillClimbTrajectoryPanel({
     }));
 
   const decLinePts = measuredWithCoords.filter((x) => x.cyDec !== null);
-  const vramPath = measuredWithCoords.map((point, index) => {
-    if (point.cyVram === null) return '';
-    return `${index > 0 && measuredWithCoords[index - 1].cyVram !== null ? 'L' : 'M'} ${point.cx} ${point.cyVram}`;
+  const metricPath = (axis: 'cyDec' | 'cyVram') => measuredWithCoords.map((point, index) => {
+    if (point[axis] === null) return '';
+    return `${index > 0 && measuredWithCoords[index - 1][axis] !== null ? 'L' : 'M'} ${point.cx} ${point[axis]}`;
   }).join(' ');
+  const vramPath = metricPath('cyVram');
 
   const tickIndices = new Set<number>();
   const tickPositions: number[] = [];
@@ -147,7 +150,7 @@ export function HillClimbTrajectoryPanel({
   ];
   for (const index of tickPriority) {
     const x = decLinePts[index]?.cx;
-    if (x !== undefined && tickPositions.every((otherX) => Math.abs(otherX - x) >= 75)) {
+    if (x !== undefined && tickPositions.every((otherX) => Math.abs(otherX - x) >= 102)) {
       tickIndices.add(index);
       tickPositions.push(x);
     }
@@ -172,7 +175,7 @@ export function HillClimbTrajectoryPanel({
     for (const i of candidates) {
       const cx = decLinePts[i]?.cx;
       if (typeof cx !== 'number') continue;
-      if (labeledX.every((lx) => Math.abs(lx - cx) >= 96)) {
+      if (labeledX.every((lx) => Math.abs(lx - cx) >= 145)) {
         labelIndices.add(i);
         labeledX.push(cx);
       }
@@ -236,21 +239,19 @@ export function HillClimbTrajectoryPanel({
         </div>
       </div>
 
-      {/* Dual-Axis Hill-Climb SVG */}
-      <svg
+      <p className="ck-roofline-summary" id="hill-climb-series-summary" data-testid="factory-runs-hillclimb-summary">
+        {measuredPoints.length ? `${measuredPoints.length} historical measured decode results` : 'Decode unavailable'}
+        {' · '}{hasMemory ? 'Dashed line and purple dots show recorded peak memory. Gaps indicate unavailable values.'
+          : 'Peak memory unavailable for this selection.'}
+      </p>
+      {(measuredPoints.length > 0 || hasMemory) && <svg
         viewBox={`0 0 ${svgW} ${svgH}`}
         width="100%"
-        style={{ maxHeight: 248 }}
+        style={{ display: 'block' }}
+        role="group" aria-label="Hill-climb decode and peak memory" aria-describedby="hill-climb-series-summary"
         xmlns="http://www.w3.org/2000/svg"
         data-testid="hill-climb-svg"
       >
-        <defs>
-          <linearGradient id="ck-hc-area" x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#059669" stopOpacity="0.20" />
-            <stop offset="100%" stopColor="#059669" stopOpacity="0.01" />
-          </linearGradient>
-        </defs>
-
         {/* Horizontal Grid + Left Y-axis (Best Certified Decode tok/s) */}
         {yTicks.map((tick) => {
           const y = yDecAt(tick);
@@ -262,7 +263,7 @@ export function HillClimbTrajectoryPanel({
                 y={y + 3.5}
                 textAnchor="end"
                 fill="#047857"
-                fontSize="9.8"
+                fontSize="12.5"
                 fontWeight="700"
                 fontFamily="SF Mono,Menlo,monospace"
               >
@@ -273,8 +274,8 @@ export function HillClimbTrajectoryPanel({
         })}
 
         {/* Right Y-axis ticks (Memory-Constraint VRAM MiB / Cap) */}
-        {[0, 0.5, 1].map((frac) => {
-          const val = Math.round(frac * capMib);
+        {hasMemory && [0, 0.5, 1].map((frac) => {
+          const val = Math.round(frac * memoryMaximum);
           const y = yVramAt(val);
           return (
             <text
@@ -283,73 +284,61 @@ export function HillClimbTrajectoryPanel({
               y={y + 3.5}
               textAnchor="start"
               fill="#7c3aed"
-              fontSize="9.2"
+              fontSize="12.5"
               fontWeight="650"
               fontFamily="SF Mono,Menlo,monospace"
             >
-              {activeProfile.memoryCapUnit === 'MiB' ? `${(val / 1024).toFixed(0)}G` : `${Math.round(val / 1024)}G`}
+              {val.toLocaleString()}
             </text>
           );
         })}
 
         {/* Axis Titles */}
-        <text x={pLeft} y={14} fill="#047857" fontSize="9.8" fontWeight="800">
-          Best Certified Decode (tok/s · higher ↑)
+        <text x={pLeft} y={14} fill="#047857" fontSize="12.5" fontWeight="800">
+          Best recorded decode (tok/s)
         </text>
-        <text x={pRight} y={14} textAnchor="end" fill="#7c3aed" fontSize="9.5" fontWeight="750">
-          Peak Memory Envelope (dashed purple · lower ↓ vs {activeProfile.memoryCapValue.toLocaleString()} {activeProfile.memoryCapUnit} cap)
-        </text>
+        {hasMemory && <text x={pRight} y={14} textAnchor="end" fill="#7c3aed" fontSize="12.5" fontWeight="750">
+          Peak memory (MiB) · {capMib.toLocaleString()} MiB cap
+        </text>}
 
-        {/* Area & Polyline for Best Certified Decode */}
-        {decLinePts.length >= 2 && (
-          <>
-            <path
-              d={`M ${decLinePts.map((p) => `${p.cx} ${p.cyDec}`).join(' L ')} L ${decLinePts[decLinePts.length - 1].cx} ${pBottom} L ${decLinePts[0].cx} ${pBottom} Z`}
-              fill="url(#ck-hc-area)"
-            />
-            <path
-              d={`M ${decLinePts.map((p) => `${p.cx} ${p.cyDec}`).join(' L ')}`}
-              fill="none"
-              stroke="#059669"
-              strokeWidth="3"
-              strokeLinejoin="round"
-            />
-          </>
+        {decLinePts.length > 0 && <path d={metricPath('cyDec')} fill="none" stroke="#059669" strokeWidth="3" />}
+        {hasMemory && (
+          <path d={vramPath} data-testid="factory-runs-hillclimb-memory-envelope"
+            fill="none" stroke="#7c3aed" strokeWidth="2" strokeDasharray="5,4" />
         )}
-
-        {/* Secondary Memory-Constraint Pareto Curve (dashed purple) */}
-        {vramPath.includes('L') && (
-          <path
-            d={vramPath}
-            data-testid="factory-runs-hillclimb-memory-envelope"
-            fill="none"
-            stroke="#7c3aed"
-            strokeWidth="1.8"
-            strokeDasharray="5,4"
-            opacity="0.8"
-          />
-        )}
+        {measuredWithCoords.filter((item) => item.cyVram !== null).map((item) => (
+          <circle key={item.pt.waveId} cx={item.cx} cy={item.cyVram!} r="3.8" fill="#7c3aed" stroke="#ffffff">
+            <title>{`${item.pt.label} · ${item.pt.bestVramMib?.toLocaleString()} MiB historical peak memory`}</title>
+          </circle>
+        ))}
 
         {/* Data Nodes */}
         {decLinePts.map((item, i) => {
           const isSelected = selectedPoint?.waveId === item.pt.waveId;
-          const isPeak = i === decLinePts.length - 1;
+          const isPeak = item.pt.bestDecodeTokS === trajectory.peakDecodeTokS;
           const anchor = i === 0 ? 'start' : i === decLinePts.length - 1 ? 'end' : 'middle';
           const labelX = i === 0 ? Math.max(pLeft, item.cx - 4) : i === decLinePts.length - 1 ? Math.min(pRight, item.cx + 4) : item.cx;
           return (
             <g
               key={item.pt.waveId}
               style={{ cursor: 'pointer' }}
+              role="button"
+              tabIndex={0}
+              aria-pressed={isSelected}
+              aria-label={`${item.pt.label} · ${item.pt.bestDecodeTokS?.toFixed(2)} tok/s historical decode`}
               onClick={() => setSelectedWaveId(item.pt.waveId)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  setSelectedWaveId(item.pt.waveId);
+                }
+              }}
             >
               <title>
                 {`${item.pt.label} · ${item.pt.bestDecodeTokS?.toFixed(1) ?? '—'} tok/s (${
                   item.pt.deltaDecodeTokS !== null ? `${item.pt.deltaDecodeTokS >= 0 ? '+' : ''}${item.pt.deltaDecodeTokS.toFixed(1)} tok/s` : 'start'
-                }) · Cumul. ${item.pt.cumulativeDeliveries} deliveries · VRAM ${item.pt.bestVramMib ?? '—'} MiB`}
+                }) · Cumul. ${item.pt.cumulativeDeliveries} deliveries · Peak memory ${item.pt.bestVramMib === null ? 'unavailable' : `${item.pt.bestVramMib.toLocaleString()} MiB`}`}
               </title>
-              {item.cyVram !== null && (
-                <circle cx={item.cx} cy={item.cyVram} r="3.4" fill="#7c3aed" stroke="#ffffff" strokeWidth="1.2" />
-              )}
               {isSelected && <circle cx={item.cx} cy={item.cyDec!} r="11" fill="rgba(5,150,105,0.18)" />}
               <circle
                 cx={item.cx}
@@ -365,7 +354,7 @@ export function HillClimbTrajectoryPanel({
                   y={item.cyDec! - 11}
                   textAnchor={anchor}
                   fill="#065f46"
-                  fontSize="10"
+                  fontSize="12.5"
                   fontWeight="800"
                   fontFamily="SF Mono,Menlo,monospace"
                 >
@@ -380,7 +369,7 @@ export function HillClimbTrajectoryPanel({
                     y={pBottom + 17}
                     textAnchor={anchor}
                     fill={isSelected ? '#047857' : '#0f172a'}
-                    fontSize="9.5"
+                    fontSize="12.5"
                     fontWeight={isSelected ? 800 : 700}
                   >
                     {xAxisMode === 'deliveries' ? `${item.pt.cumulativeDeliveries} deliv` : item.pt.shortTag}
@@ -390,7 +379,7 @@ export function HillClimbTrajectoryPanel({
                     y={pBottom + 30}
                     textAnchor={anchor}
                     fill="#64748b"
-                    fontSize="8.6"
+                    fontSize="12.5"
                     fontFamily="SF Mono,Menlo,monospace"
                   >
                     {xAxisMode === 'deliveries' ? item.pt.shortTag : `${item.pt.cumulativeDeliveries} cum.`}
@@ -400,7 +389,7 @@ export function HillClimbTrajectoryPanel({
             </g>
           );
         })}
-      </svg>
+      </svg>}
 
       {/* Cross-Run CC Selection (create / replace / upgrade), Delta & Clickable IR / Engineering Report Table */}
       <div style={{ marginTop: 10, overflowX: 'auto' }}>

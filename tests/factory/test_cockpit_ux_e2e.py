@@ -50,12 +50,12 @@ def cockpit_client(tmp_path, monkeypatch):
     wave = tmp_path / "fixture-wave"
     wave.mkdir()
     (wave / "wave-handoff.json").write_text(json.dumps({
-        "campaign_id": wave.name, "target_profile": "bluezone-sm89", "deliveries": [{}],
+        "campaign_id": wave.name, "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "deliveries": [{}],
     }))
     (wave / "fixture-leaderboard.json").write_text(json.dumps({
         "results": [{
             "id": "fixture-candidate", "quant": "Q2_K", "fresh_decode_mean": 314.1,
-            "stage1_ok": True, "parity_vs_quant_stock": True, "ttft_ms": 93.0,
+            "stage1_ok": True, "parity_vs_quant_stock": True, "client_ttft_ms": 93.0,
         }],
     }))
     for key in tuple(os.environ):
@@ -346,7 +346,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         "schema": "factory.kernel-profile/1", "profiler_tier": "tier3a_nsys", "achieved_gbps": 412,
         "bottleneck_class": "memory_bw", "provenance": {"target_profile": "bluezone-sm89"},
         "top_kernels": [{"name": "mul_mat", "op_type": "MUL_MAT", "pct_of_decode": 60}],
-        "recommended_cc_targets": [{"cc_id": "backend.build_quantized_matmul_kernel"}],
+        "recommended_cc_targets": [{"cc_id": "backend.build_quantized_matmul_kernel", "slot": "C_compute"}],
     }
 
     def serve(route):
@@ -373,7 +373,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         expect(page.get_by_role("button", name="Running iter 3/5", exact=True)).to_have_count(2)
         gate = page.get_by_test_id("factory-runs-latency-memory-gate")
         expect(gate).to_contain_text("PASS ✓")
-        expect(gate).to_contain_text("99.9 ms")
+        expect(gate).to_contain_text("99.90 ms")
         expect(gate).to_contain_text("5,158")
         profile = page.get_by_test_id("factory-runs-kernel-profile")
         for value in ("tier3a_nsys", "412", "736", "MUL_MAT", "60.0%", "backend.build_quantized_matmul_kernel"):
@@ -408,7 +408,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
         expect(page.get_by_test_id("factory-runs-hillclimb-memory-envelope")).to_have_attribute("d", re.compile(r"M .+ L "))
         page.get_by_role("button", name="Q4_K_M", exact=True).click()
         expect(page.get_by_test_id("throughput-roofline-pane").get_by_test_id("factory-runs-roofline-callout")).to_have_text(
-            "450.0 tok/s (Q4_K_M)"
+            "450.00 tok/s (Q4_K_M)"
         )
         page.get_by_role("button", name=re.compile(r"SPARK GB10")).click()
         expect(page.get_by_role("button", name="IQ2_XS (2-bit)", exact=True).first).to_be_visible()
