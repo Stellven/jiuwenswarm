@@ -1266,9 +1266,26 @@ export function LiveBenchmarkingPage({
               <text x={dualLogX(0.08)} y={plotTop + 16} fill="#1e40af" fontSize="12.7" fontWeight="750">
                 Memory-transfer bound
               </text>
-              <text x={dualLogX(3.2)} y={plotBottom - 7} textAnchor="middle" fill="#1e40af" fontSize="13" fontWeight="800">
-                Modeled floor · {activeProfile.ttftFloorMs} ms
-              </text>
+              <g data-testid="ttft-floor-label">
+                <line
+                  x1={plotLeft + 8}
+                  y1={plotBottom - 11}
+                  x2={plotLeft + 24}
+                  y2={plotBottom - 11}
+                  stroke="#1d4ed8"
+                  strokeWidth="2.5"
+                />
+                <text
+                  x={plotLeft + 30}
+                  y={plotBottom - 7}
+                  textAnchor="start"
+                  fill="#1e40af"
+                  fontSize="12.5"
+                  fontWeight="800"
+                >
+                  Modeled floor · {activeProfile.ttftFloorMs} ms
+                </text>
+              </g>
               <text x={dualLogX(3.2)} y={dualLogYTtft(14)} textAnchor="middle" fill="#64748b" fontSize="12.7" fontWeight="650">
                 Feasible results
               </text>

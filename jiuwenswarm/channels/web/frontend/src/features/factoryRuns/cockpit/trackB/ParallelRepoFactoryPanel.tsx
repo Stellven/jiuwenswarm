@@ -113,7 +113,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
       model_filename: modelFilename,
       use_cached_repo: useCachedRepo,
     });
-    onNotify(`Launched Track B run ${created.run_id}`);
+    onNotify(`Previewing simulated Track B demo run ${created.run_id} (offline fixture — no remote SSH run)`);
   };
 
   const handleOpenTrackBArtifact = async (runId: string, filename: string) => {

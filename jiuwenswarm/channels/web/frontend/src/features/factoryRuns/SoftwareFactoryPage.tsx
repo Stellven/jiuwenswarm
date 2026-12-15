@@ -1165,6 +1165,7 @@ function IntentCompilerStage({
                   list="sf-intent-targets-list"
                   className="sf-meta-input"
                   value={requestFields.target}
+                  title={requestFields.target}
                   placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
                   onChange={(e) => editField('target', e.target.value)}
                   data-testid="sf-intent-target-input"
@@ -1180,6 +1181,7 @@ function IntentCompilerStage({
                 type="text"
                 className="sf-meta-input"
                 value={requestFields.repo}
+                title={requestFields.repo}
                 placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
                 onChange={(e) => editField('repo', e.target.value)}
                 data-testid="sf-intent-repo-input"
@@ -1191,6 +1193,7 @@ function IntentCompilerStage({
                 type="text"
                 className="sf-meta-input"
                 value={requestFields.revision}
+                title={requestFields.revision}
                 placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : undefined}
                 onChange={(e) => editField('revision', e.target.value)}
                 data-testid="sf-intent-revision-input"
