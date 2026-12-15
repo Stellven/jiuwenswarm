@@ -11,6 +11,7 @@ Architectural Rules (enforced by CI in `tests/factory/test_openjiuwen_deep_agent
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 import uuid
 
@@ -26,6 +27,14 @@ SCHEDULER_SOFT_BUDGET = 12
 SCHEDULER_HARD_BUDGET = 24
 ACTOR_SOFT_BUDGET = 54
 ACTOR_HARD_BUDGET = 64
+DEFAULT_MODEL_TIMEOUT_S = 180.0
+
+
+def _env_bool(name: str, *, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {'0', 'false', 'no', 'off'}
 
 
 def _json(value: Any) -> str:
@@ -226,6 +235,8 @@ def build_openai_model(
     )
     if timeout is not None:
         client_kwargs['timeout'] = float(timeout)
+    else:
+        client_kwargs['timeout'] = DEFAULT_MODEL_TIMEOUT_S
     if retry_transport:
         # The Factory owns this retry budget, including connection and timeout failures.
         client_kwargs['max_retries'] = 0
@@ -260,6 +271,7 @@ def build_factory_deep_agent(
     agent_id: str | None = None,
     enable_task_planning: bool | None = None,
     progressive_tool_enabled: bool = False,
+    parallel_tool_calls: bool | None = None,
 ) -> tuple[DeepAgent, list[DeepAgentRail]]:
     """Construct a configured `openjiuwen.harness.deep_agent.DeepAgent` for any Factory role."""
     model = build_openai_model(
@@ -295,6 +307,7 @@ def build_factory_deep_agent(
 
     card = AgentCard(id=agent_id or f'factory-{role}-{uuid.uuid4().hex[:12]}', name=role)
     planning_on = bool(enable_task_planning) if enable_task_planning is not None else False
+    use_parallel = _env_bool('FACTORY_PARALLEL_TOOL_CALLS', default=True) if parallel_tool_calls is None else bool(parallel_tool_calls)
     agent = create_deep_agent(
         model,
         card=card,
@@ -304,13 +317,13 @@ def build_factory_deep_agent(
         max_iterations=int(max_iterations),
         enable_task_planning=planning_on,
         enable_read_image_multimodal=False,
-        parallel_tool_calls=False,
+        parallel_tool_calls=use_parallel,
         enable_security_rail=False,
         enable_model_anomaly_detection_rail=True,
         enable_tool_resilience_rail=True,
         # Factory roles get their tool authority from the host-issued CC catalog.
         enable_sys_operation=False,
-        progressive_tool_enabled=bool(progressive_tool_enabled and tools and len(tools) > 6),
+        progressive_tool_enabled=bool(progressive_tool_enabled and tools and len(tools) > 10),
         auto_create_workspace=False,
     )
     return agent, rails
@@ -335,6 +348,7 @@ async def invoke_factory_deep_agent(
     retry_transport: bool = False,
     max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
     agent_id: str | None = None,
+    parallel_tool_calls: bool | None = None,
 ) -> dict[str, Any]:
     """Build, invoke, and cleanly dispose a `DeepAgent` for a single Factory turn."""
     agent, _rails = build_factory_deep_agent(
@@ -353,6 +367,7 @@ async def invoke_factory_deep_agent(
         retry_transport=retry_transport,
         max_tool_output_bytes=max_tool_output_bytes,
         agent_id=agent_id,
+        parallel_tool_calls=parallel_tool_calls,
     )
     bounded_query = compact_text_payload(query, max_bytes=max(max_tool_output_bytes * 2, 16384)) if role == 'scheduler' else query
     return await agent.invoke({'query': bounded_query, 'conversation_id': session_id})
