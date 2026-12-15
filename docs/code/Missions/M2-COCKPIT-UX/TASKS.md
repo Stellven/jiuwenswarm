@@ -20,6 +20,8 @@
 
 | [UX-286](UX-286/TASK.md) | Roofline readability, measured telemetry and active campaign status | Codex | Yes, Issue #286 | Cockpit snapshot, retained Bluezone receipts and Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-286/` | [tasks.md](UX-286/tasks.md) |
 
+| [UX-331](UX-331/TASK.md) | Joined completion receipts and verified starting points | Codex | Yes, Issue #331 | Factory custody and paired Lab | docs/code/Missions/M2-COCKPIT-UX/UX-331/ | [tasks.md](UX-331/tasks.md) |
+
 ## Source coverage allocation
 
 | Issue #281 clauses | Architecture surface | Owning ACs | Allocation |
@@ -33,6 +35,10 @@
 | 1 and 5 | Hardware selection and Roofline plots | UX-286/AC-001 | Allocated |
 | 2 through 4 | Measured Bluezone receipts and profiler evidence | UX-286/AC-002 | Allocated |
 | 6 and 7 | Active campaign observation and RSI metric labels | UX-286/AC-003 | Allocated |
+
+| Issue #331 clauses | Architecture surface | Owning ACs | Allocation |
+| --- | --- | --- | --- |
+| Dispatch, native completion and historical evidence | Cockpit, Factory and Lab | UX-331/AC-001–003 | Allocated |
 
 ## Interface index
 
