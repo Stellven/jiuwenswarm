@@ -404,24 +404,34 @@ def native_source_review(store, monkeypatch, request):
     session = store.home / 'sessions' / 'task.jsonl'
     session.parent.mkdir(exist_ok=True)
 
-    def log(event_type, **values):
+    def log(event_type, *, turn=1, **values):
         with session.open('a') as stream:
-            stream.write(json.dumps(dict(event_type=event_type, turn=1, t=time.time(), **values)) + '\n')
+            stream.write(json.dumps(dict(event_type=event_type, turn=turn, t=time.time(), **values)) + '\n')
 
     log('turn.start', query=json.dumps({'node_id': node}))
 
-    def call(capability, *, key=None, legacy_find=False, **inputs):
+    def call(capability, *, key=None, legacy_find=False, on_node=None, log_call=True, **inputs):
         alias = f'{capability}-{time.time_ns()}'
+        turn = time.time_ns() if on_node else 1
         helper = capability == 'find'
         arguments = inputs if helper else dict(cc=evidence.CC, capability=capability, inputs=inputs)
-        log('chat.tool_call', tool_call=dict(name='cc.cc_source_find' if helper else 'cc.cc_call',
-                                           tool_call_id=alias, arguments=arguments))
-        result = tools['cc_source_find'](**inputs) if helper else host.call(release, capability, inputs, key=key)
+        with monkeypatch.context() as env:
+            if on_node:
+                env.setenv('FACTORY_NODE_ID', on_node)
+                env.setenv('FACTORY_TURN', str(turn))
+                log('turn.start', turn=turn, query=json.dumps({'node_id': on_node}))
+            if log_call:
+                log('chat.tool_call', turn=turn, tool_call=dict(name='cc.cc_source_find' if helper else 'cc.cc_call',
+                                                               tool_call_id=alias, arguments=arguments))
+            result = tools['cc_source_find'](**inputs) if helper else host.call(release, capability, inputs, key=key)
         if helper and legacy_find:
             for hit in result.get('matches', []):
                 for line in hit['context']:
                     line.pop('truncated', None)
-        log('chat.tool_result', tool_call_id=alias, result=result)
+        if log_call:
+            log('chat.tool_result', turn=turn, tool_call_id=alias, result=result)
+        if on_node:
+            log('turn.end', turn=turn)
         if helper:
             return alias, result
         assert result['state'] == 'succeeded', result
@@ -431,13 +441,15 @@ def native_source_review(store, monkeypatch, request):
         identity = 'fixture:source-contract'
         mode = 'valid'
         calls = 0
+        raw_reply = None
 
         def __call__(self, prompt, *, role, workspace):
             self.calls += 1
             if self.mode == 'transport':
                 raise node_check.TransientTransportError('fixture disconnect')
             if self.mode == 'malformed':
-                return 'private raw reply'
+                self.raw_reply = '  private raw reply é\r\n'
+                return self.raw_reply
             packet = json.loads(prompt.splitlines()[-1])
             from test_node_kit_fixtures import source_rule_replies
             rows = source_rule_replies(packet)
@@ -450,7 +462,8 @@ def native_source_review(store, monkeypatch, request):
                 rows[0]['status'] = 'cant_tell'
             elif self.mode == 'wrong-scope':
                 rows[1]['judgment']['scope']['map'] = 'verified_change'
-            return json.dumps(dict(verdict='pass', rules=rows, findings=[]))
+            self.raw_reply = json.dumps(dict(verdict='pass', rules=rows, findings=[]), indent=2) + '\n'
+            return self.raw_reply
 
     reviewer = checker._reviewer = Reviewer()
     monkeypatch.setattr(node_check, 'default_reviewer', lambda: reviewer)
@@ -460,6 +473,7 @@ def native_source_review(store, monkeypatch, request):
         # protocol and the worker's reservation checks.
         assert argv[-2] == 'decision'
         reservation = json.loads((Path(argv[-1]) / 'request.json').read_text())
+        checker._reviewer = node_check.default_reviewer()
         checker._decide(reservation)
 
     monkeypatch.setattr(node_check, '_spawn', run_reserved_worker)
@@ -513,6 +527,42 @@ def test_registered_source_checker_rejects_prior_checkout_epoch(native_source_re
     assert result.get('evidence_diagnostic') == 'source_evidence_unresolved' and reviewer.calls == 0
 
 
+def test_registered_source_checker_expires_shared_checkout_across_nodes(native_source_review, store):
+    from jiuwenswarm.factory.api import dispatch
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    _, initial = call('inspect')
+    ref, read = call('read', path=PATH)
+    file_only = candidate(ref, read)
+    original = candidate(ref, read, checkout=initial['root'], head=initial['head'], tree=initial['tree'])
+    assert submit(original)['passed']
+    call('read', on_node='deliver', path=PATH)
+    assert submit(original)['cached']
+
+    call('write', on_node='deliver', path=PATH, expected_sha256=read['sha256'], text='changed\nsecond\n')
+    status = dispatch(store.scoped('task'), 'task', 'node_check.status', {'inputs': {'node_id': 'sources'}})
+    assert evidence.CC not in status['signoffs']
+    replaced = submit(original)
+    assert not replaced.get('cached') and replaced.get('evidence_diagnostic') == 'source_evidence_unresolved'
+    assert submit(file_only).get('evidence_diagnostic') == 'source_evidence_unresolved'
+
+    ref, read = call('read', path=PATH)
+    _, commit = call('localcommit', on_node='deliver', log_call=False, expected_head=initial['head'], paths=[PATH],
+                     message='Advance the task checkout')
+    assert submit(candidate(ref, read)).get('evidence_diagnostic') == 'source_evidence_unresolved'
+    ref, read = call('read', path=PATH)
+    stale = candidate(ref, read, checkout=initial['root'], head=initial['head'], tree=initial['tree'])
+    assert submit(stale).get('evidence_diagnostic') == 'source_evidence_unresolved'
+    foreign_commit = candidate(ref, read, **{key: commit[key] for key in ('commit', 'parent', 'tree', 'paths')})
+    assert submit(foreign_commit).get('evidence_diagnostic') == 'source_evidence_unresolved'
+    assert reviewer.calls == 1
+
+    _, current = call('inspect')
+    assert current['head'] == commit['commit']
+    assert submit(candidate(ref, read, checkout=current['root'], head=current['head'], tree=current['tree']))['passed']
+    assert reviewer.calls == 2
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 def test_registered_source_lookup_cannot_claim_a_clipped_line(native_source_review, legacy):
     call, candidate, submit, reviewer, _ = native_source_review
@@ -544,19 +594,90 @@ def test_registered_source_checker_requires_recorded_profile_only_for_bound_node
 
 
 @pytest.mark.parametrize(('mode', 'outcome', 'error_kind', 'calls'), [
+    ('valid', 'pass', None, 1),
     ('counts', 'error', 'stable_defect', 1), ('duplicate', 'error', 'stable_defect', 1),
     ('malformed', 'error', 'stable_defect', 1), ('wrong-scope', 'error', 'stable_defect', 1),
     ('inconclusive', 'error', 'missing_input', 1), ('transport', 'error', 'transient_transport', 2),
 ])
-def test_registered_source_reviewer_retry_contract(native_source_review, mode, outcome, error_kind, calls):
+def test_registered_source_reviewer_retry_contract(native_source_review, store, mode, outcome, error_kind, calls):
+    from jiuwenswarm.factory.api import dispatch
+
     call, candidate, submit, reviewer, _ = native_source_review
     reviewer.mode = mode
-    args = candidate(*call('read', path=PATH))
+    ref, read = call('read', path=PATH)
+    args = candidate(ref, read)
     result = submit(args)
     assert (result['outcome'], result.get('error_kind'), reviewer.calls) == (outcome, error_kind, 1)
     again = submit(args)
     assert again.get('cached', False) == (mode != 'transport')
     assert reviewer.calls == calls
+    first_record = store.read('task', result['obs_id'])
+    if mode == 'transport':
+        assert 'source_checker_reply' not in first_record['values']
+
+    reviewer.mode = 'valid'
+    intervening = submit(candidate(ref, read, extent={'start_line': 1}))
+    assert intervening['passed'] and store.read('task', intervening['obs_id'])['values']['key'] != first_record['values']['key']
+    reviewer.mode = mode
+    back = submit(args)
+    back_record = store.read('task', back['obs_id'])
+    for field in ('key', 'source_evidence_stamp'):
+        assert back_record['values'][field] == first_record['values'][field]
+    assert (back['outcome'], back.get('error_kind')) == (outcome, error_kind)
+    assert back['request_seq'] > intervening['request_seq']
+    assert back.get('cached', False) == (mode != 'transport')
+    assert reviewer.calls == calls + 1 + (mode == 'transport')
+    if mode != 'transport':
+        assert back_record['values']['reused_from'] == result['obs_id']
+        assert back_record['values']['source_checker_reply'] == first_record['values']['source_checker_reply']
+        assert back_record['source_artifacts'] == first_record['source_artifacts']
+    status = dispatch(store.scoped('task'), 'task', 'node_check.status', {'inputs': {'node_id': 'sources'}})
+    assert status['signoffs'][evidence.CC]['obs_id'] == back['obs_id']
+
+
+@pytest.mark.parametrize(('mode', 'diagnostic'), [
+    ('malformed', 'source_reviewer_schema'), ('duplicate', 'source_rule_coverage'),
+    ('command', 'source_reviewer_schema'),
+])
+def test_registered_source_reviewer_retains_invalid_reply_privately(native_source_review, store, monkeypatch,
+                                                                    mode, diagnostic):
+    import sys
+
+    from jiuwenswarm.factory import node_check
+    from jiuwenswarm.factory.api import dispatch
+    from jiuwenswarm.factory.store import NotFound
+
+    call, candidate, submit, reviewer, _ = native_source_review
+    reviewer.mode = mode
+    if mode == 'command':
+        reply = b' private reply \xff\r\n'
+        command = node_check.CommandReviewer([sys.executable, '-c',
+                                              f'import sys; sys.stdout.buffer.write({reply!r})'])
+        monkeypatch.setattr(node_check, 'default_reviewer', lambda: command)
+    result = submit(candidate(*call('read', path=PATH)))
+    assert result['error_kind'] == 'stable_defect' and result['reviewer_diagnostic'] == diagnostic
+    scoped = store.scoped('task')
+    record = dispatch(scoped, 'task', 'evidence.read', {'inputs': {'id': result['obs_id']}})
+    assert record['values']['agent_reply'] is None
+    if mode != 'command':
+        reply = reviewer.raw_reply.encode()
+    audit = record['values']['source_checker_audit']['artifact_id']
+    assert dispatch(scoped, 'task', 'evidence.read', {'inputs': {'id': audit}})['artifact_id'] == audit
+    assert reply not in scoped.artifact_bytes('task', audit)
+    assert reply not in json.dumps(record).encode()
+    for field in ('source_checker_prompt', 'source_checker_reply'):
+        assert field not in result
+        receipt = record['values'][field]
+        assert set(receipt) == {'location', 'sha256', 'size'}
+        path = store.home / receipt['location']
+        assert path.stat().st_mode & 0o777 == 0o600
+        data = path.read_bytes()
+        assert (len(data), hashlib.sha256(data).hexdigest()) == (receipt['size'], receipt['sha256'])
+        if field == 'source_checker_reply':
+            assert data == reply
+        for key in ('sha256', 'location'):
+            with pytest.raises(NotFound):
+                dispatch(scoped, 'task', 'evidence.read', {'inputs': {'id': receipt[key]}})
 
 
 def test_registered_source_checker_uses_archive_time_for_reissued_native_calls(native_source_review):

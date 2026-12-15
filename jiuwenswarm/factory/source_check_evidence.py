@@ -8,7 +8,7 @@ import sqlite3
 
 CC = 'factory.source_workbench'
 FORMAT = 'factory.source-check-evidence/1'
-POLICY = 4
+POLICY = 5
 MAX_TRACE_BYTES = 64 * 1024
 MAX_PROMPT_BYTES = 192 * 1024
 READS = {'read', 'inspect'}
@@ -361,11 +361,13 @@ def project(packet, traces, archived_call):
     by_native = defaultdict(list)
     aliases = defaultdict(list)
     problems, incidents, local_patches = [], [], []
-    seen_results, finds = set(), {}
+    seen_results, shared_mutations, finds = set(), set(), {}
     results_by_alias = {}
     for row in calls:
         if 'ts' in row and row.get('call_id'):
             by_native[row['call_id']].append(row)
+            if row.get('shared_checkout_mutation'):
+                shared_mutations.add(row['call_id'])
         if _negative(row):
             incidents.append(_incident(row))
             if 'outcome' in row and row['outcome'] not in ('ok', 'error'):
@@ -396,6 +398,8 @@ def project(packet, traces, archived_call):
         elif row.get('state') in ('succeeded', 'failed', 'blocked', 'skipped') and row.get('call'):
             native_id = row['call']
             aliases[native_id].append(alias)
+            if submitted.get('shared_checkout_mutation'):
+                shared_mutations.add(native_id)
             if native_id not in by_native:
                 by_native[native_id].append(dict(row, call_id=native_id, time=submitted['time'],
                                                 capability=row.get('capability') or submitted['capability'],
@@ -506,11 +510,14 @@ def project(packet, traces, archived_call):
         else:
             selected.add(call)  # Keep every genuine mutation, including superseded postimages.
             checkout_epoch = receipt['finished']
+            if call in shared_mutations:
+                # Another node's mutation advances the epoch without signing this node's work.
+                receipt['shared_checkout_mutation'] = True
             if 'file' in receipt:
                 mutations[receipt['file']['path']] = checkout_epoch
             if cap == 'localcommit':
                 commit_epoch = checkout_epoch
-                latest_commit = receipt
+                latest_commit = {} if call in shared_mutations else receipt
 
     cited_finds = {}
     for ref in sorted(citations & finds.keys()):
@@ -615,7 +622,8 @@ def project(packet, traces, archived_call):
         paths = {claim['file']['path'] for claim in claims if claim['output'] == name and 'file' in claim}
         paths.update(subject.get('file_versions', {}))
         writes = {call for call, receipt in authenticated.items()
-                  if receipt['capability'] in {'write', 'edit'} and receipt['file']['path'] in paths}
+                  if call not in shared_mutations and receipt['capability'] in {'write', 'edit'}
+                  and receipt['file']['path'] in paths}
         required[name].update(writes)
         rule_evidence['1'][name] = dict(scope='source_identity', citations=sorted(required[name]))
         if verified or commits[name]:

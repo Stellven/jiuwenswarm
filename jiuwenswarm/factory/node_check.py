@@ -1506,7 +1506,7 @@ def _checked_role_reply(raw, role, packet):
     return reply, True
 
 
-def _role_decision(reviewer, role, packet, workspace):
+def _role_decision(reviewer, role, packet, workspace, *, retain_reply=None):
     prompt = _role_prompt(role, packet)
     session_id = packet.get('session_id') or uuid.uuid4().hex
     correction = ''
@@ -1524,8 +1524,16 @@ def _role_decision(reviewer, role, packet, workspace):
             with tempfile.TemporaryDirectory(prefix='factory-review-session-') as private:
                 work = Path(private) / 'work'
                 shutil.copytree(workspace, work, symlinks=True)
-                raw = reviewer(request, role=role, workspace=work)
+                options = {'raw_reply': True} if source_review and isinstance(reviewer, CommandReviewer) else {}
+                raw = reviewer(request, role=role, workspace=work, **options)
+        if retain_reply is not None:
+            if isinstance(raw, str):
+                retain_reply(raw.encode('utf-8', errors='surrogatepass'))
+            elif isinstance(raw, (bytes, bytearray)):
+                retain_reply(bytes(raw))
         try:
+            if source_review and isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode('utf-8')
             reply, passed = _checked_role_reply(raw, role, packet)
         except source_check_evidence.ReviewerContractError:
             raise
@@ -1835,6 +1843,15 @@ def _tool_trace(call_id, result, *, source_workbench=False, local_patch_check=Fa
 def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_source_writes=False, source_audit=False):
     """Link current-attempt trace receipts to their original transcript and store records."""
     node_id = node['node_id']
+    shared_checkout = False
+    if source_audit:
+        from .parallel import settings
+        max_nodes, _, worktrees = settings(host.get_task(task_id))
+        shared_checkout = max_nodes == 1 or not worktrees
+
+    def shared_mutation(owner, capability):
+        return shared_checkout and owner == source_check_evidence.CC and capability in source_check_evidence.CHANGES
+
     def local_patch_check(owner, capability):
         return capability == 'local_patch_check' and owner in {
             'engine.build_expert_fill', 'backend.build_quantized_matmul_kernel'}
@@ -1845,7 +1862,7 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 (share_source_writes and owner == 'factory.source_workbench'
                  and capability in ('write', 'edit', 'localcommit', 'apply_input')))
     turns, events, calls, tool_results, jobs = set(), [], [], [], []
-    call_ids, seen_turns = {}, set()
+    call_ids, seen_turns, scoped_mutation_ids = {}, set(), set()
     transcript = host.home / 'sessions' / (task_id + '.jsonl')
     if transcript.is_file():
         active = {}
@@ -1882,13 +1899,18 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if turn is None and len(active) == 1:
                         turn, = active
                     addressed = args.get('inputs', args)
-                    if event['t'] < since or addressed.get('node_id', node_id) != node_id:
+                    if event['t'] < since:
                         continue
-                    if turn not in turns and (turn in seen_turns or addressed.get('node_id') != node_id):
+                    target = addressed.get('node_id')
+                    in_scope = addressed.get('node_id', node_id) == node_id and (
+                        turn in turns if turn in seen_turns else target == node_id)
+                    if not in_scope and not shared_mutation(owner, capability):
                         continue
                     call_id = tool['tool_call_id']
-                    call_ids[call_id] = owner, capability
+                    call_ids[call_id] = owner, capability, in_scope
                     binding = dict(cc=owner, capability=capability) if owner and capability else {}
+                    if not in_scope:
+                        binding['shared_checkout_mutation'] = True
                     if source_audit and owner == source_check_evidence.CC:
                         binding['source_inputs'] = _trace_fields(addressed, ('path', 'prefix', 'offset', 'limit', 'start_line', 'receipt_id'))
                     calls.append(dict(turn=turn, call_id=call_id, name=tool['name'], time=event['t'],
@@ -1896,11 +1918,14 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                                       **_trace_fields(addressed, ('id', 'attempt_id'))))
                 elif kind == 'chat.tool_result' and event.get('tool_call_id') in call_ids:
                     call_id = event['tool_call_id']
-                    owner, capability = call_ids[call_id]
-                    tool_results.append(_tool_trace(
+                    owner, capability, in_scope = call_ids[call_id]
+                    result = _tool_trace(
                         call_id, event.get('result'), source_workbench=owner == 'factory.source_workbench',
                         local_patch_check=local_patch_check(owner, capability), source_audit=source_audit,
-                        source_find=source_audit and capability == 'find'))
+                        source_find=source_audit and capability == 'find')
+                    tool_results.append(result)
+                    if in_scope and shared_mutation(owner, capability) and result.get('call'):
+                        scoped_mutation_ids.add(result['call'])
     telemetry = host.home / 'telemetry' / 'events.jsonl'
     if telemetry.is_file():
         with telemetry.open(encoding='utf-8') as stream:
@@ -1912,14 +1937,21 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     continue
                 turn = event.get('turn')
                 addressed = event.get('inputs', {}).get('node_id')
-                in_scope = turn in turns if turn in seen_turns else addressed == node_id
-                if addressed in (None, node_id) and in_scope:
-                    row = dict(_trace_fields(event, ('turn', 'call_id', 'seq', 'ts', 'capsule',
-                        'capability', 'release_sha256', 'attempt_id', 'attempt_task_id', 'outcome', 'error_code')),
-                        telemetry_sha256=_sha(event))
-                    if source_audit and event.get('capsule') == source_check_evidence.CC:
-                        row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
-                    calls.append(row)
+                in_scope = addressed in (None, node_id) and (turn in turns if turn in seen_turns else addressed == node_id)
+                if not in_scope:
+                    if not shared_mutation(event.get('capsule'), source_check_evidence._cap(event)):
+                        continue
+                    # A backend row without routing metadata can duplicate a scoped transcript receipt.
+                    if turn not in seen_turns and addressed is None and event.get('call_id') in scoped_mutation_ids:
+                        continue
+                row = dict(_trace_fields(event, ('turn', 'call_id', 'seq', 'ts', 'capsule',
+                    'capability', 'release_sha256', 'attempt_id', 'attempt_task_id', 'outcome', 'error_code')),
+                    telemetry_sha256=_sha(event))
+                if not in_scope:
+                    row['shared_checkout_mutation'] = True
+                if source_audit and event.get('capsule') == source_check_evidence.CC:
+                    row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
+                calls.append(row)
     if cc_id is not None:
         return dict(node_id=node_id, since=since, calls=calls, tool_results=tool_results)
     for record in host._db.execute("SELECT * FROM attempts WHERE task_id=? AND json_extract(request, '$.node_id')=?",
@@ -2018,17 +2050,19 @@ def _exec_checker(argv):
     os.execv(executable, argv)
 
 
-def _review_process(argv, prompt, timeout, cwd, env):
+def _review_process(argv, prompt, timeout, cwd, env, *, raw_reply=False):
     import signal
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, encoding='utf-8', cwd=cwd, env=env, start_new_session=True) as proc:
+                          encoding=None if raw_reply else 'utf-8', cwd=cwd, env=env, start_new_session=True) as proc:
         try:
-            stdout, stderr = proc.communicate(prompt, timeout=timeout)
+            stdout, stderr = proc.communicate(prompt.encode('utf-8') if raw_reply else prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
             raise
     if proc.returncode:
+        if raw_reply:
+            stderr = stderr.decode('utf-8', errors='replace')
         raise ExecutionError(f'Reviewer command exited {proc.returncode}: {stderr.strip()[-500:]}')
     return stdout
 
@@ -2039,7 +2073,7 @@ class CommandReviewer:
         self.argv = shlex.split(command) if isinstance(command, str) else list(command)
         self.timeout, self.identity = timeout, 'cmd:' + ' '.join(self.argv)
 
-    def __call__(self, prompt, *, role='node_verifier', workspace=None):
+    def __call__(self, prompt, *, role='node_verifier', workspace=None, raw_reply=False):
         with tempfile.TemporaryDirectory(prefix='factory-review-') as empty:
             cwd = str(workspace or empty)
             env = dict(_clean_env(), FACTORY_REVIEW_ROLE=role)
@@ -2049,7 +2083,7 @@ class CommandReviewer:
                            'from jiuwenswarm.factory.node_check import _exec_checker;_exec_checker(sys.argv[2:])')
                 argv = _limited([sys.executable, '-I', '-c', program, str(Path(__file__).resolve().parents[2]), *argv], role)
                 env['TMPDIR'] = cwd
-            return _review_process(argv, prompt, self.timeout, cwd, env)
+            return _review_process(argv, prompt, self.timeout, cwd, env, raw_reply=raw_reply)
 
 
 
@@ -2375,14 +2409,15 @@ class NodeChecks:
                    reviewer=reviewer_id, step_claim=claim, signoffs=signed,
                    runtime_probe_ids=[row['obs_id'] for row in runtime],
                    catalog_roots=[str(Path(root).resolve()) for root in self.ccs_roots] if self.ccs_roots is not None else None)
-        if selector == f'cc:{source_check_evidence.CC}':
+        source_review = selector == f'cc:{source_check_evidence.CC}'
+        if source_review:
             req['source_evidence_policy'] = source_check_evidence.POLICY
         # Serialize reservation and result lookup for this node, including concurrent retries.
         import fcntl
         self._root().mkdir(parents=True, exist_ok=True)
         with (self._root() / (_sha([task_id, node_id]) + '.lock')).open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if selector == f'cc:{source_check_evidence.CC}':
+            if source_review:
                 req['source_evidence_stamp'] = _source_evidence_stamp(self.store, task_id, node, context)
             req['key'] = _sha(req)
             last = requests_for(self.store, task_id, node, selector)
@@ -2406,8 +2441,29 @@ class NodeChecks:
                         return dict(current, cached=True)
                 if selector == 'node' and not stale and current and _has_agent_judgment(current) and current['outcome'] != 'error':
                     raise CheckError('This attempt already has a node verdict; the scheduler must revise the final')
+            cached = None
+            if source_review:
+                for row in reversed(current_checks(self.store, task_id, node, selector)):
+                    if row['key'] != req['key'] or row['state'] != 'finished' or row['outcome'] == 'superseded':
+                        continue
+                    if row['outcome'] == 'error' and (row.get('error_kind') == 'transient_transport' or not (
+                            row.get('evidence_diagnostic') or row.get('reviewer_diagnostic'))):
+                        continue
+                    if row['passed'] and not _has_agent_judgment(row):
+                        continue
+                    if any(m.get('fresh_verdict') or _candidate_problem(self.store, task_id, node, m)
+                           for m in row['measurements']):
+                        break
+                    cached = row
+                    break
             req['request_seq'] = self._request(task_id, node_id, selector, req,
                                                expected_seq=last[-1]['seq'] if last else 0)
+            if cached:
+                # Reuse the evidence and judgment under a new reservation so this candidate decides status.
+                values = {k: v for k, v in cached.items() if k not in ('obs_id', 'source_artifacts')}
+                row = self._record(task_id, node_id, dict(values, request_seq=req['request_seq'],
+                                   reused_from=cached['obs_id']), cached['source_artifacts'])
+                return dict(row, cached=True)
         if not background:
             return self._decide(req)
         work = self._root() / f'{req["key"]}-{req["request_seq"]}'
@@ -2566,13 +2622,16 @@ class NodeChecks:
                     else:
                         values['packet_sha256'] = _sha(packet)
                     inconclusive = None
+                    def retain_reply(data):
+                        values['source_checker_reply'] = self._retain_source_review(data)
+
                     try:
                         invoked_reviewer = True
-                        reply, passed = _role_decision(reviewer, role, packet, workspace)
+                        reply, passed = _role_decision(reviewer, role, packet, workspace,
+                                                       retain_reply=retain_reply if source_review else None)
                     except InconclusiveDecision as exc:
                         reply, passed, inconclusive = exc.reply, False, str(exc)
                     if source_review:
-                        values['source_checker_reply'] = self._retain_source_review(source_check_evidence.encode(reply))
                         values['agent_reply'] = dict(verdict=reply['verdict'],
                             rules=[dict(status=row['status']) for row in reply['rules']])
                         if not passed:
