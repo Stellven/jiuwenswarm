@@ -7,6 +7,8 @@ import subprocess
 
 import pytest
 
+from jiuwenswarm.factory import scheduler_direct
+from jiuwenswarm.factory.lab_screening import gate_policy
 from jiuwenswarm.factory.variant_matrix import (
     DEFAULT_GRANITE_HYBRID_SLOTS,
     SlotOption,
@@ -137,3 +139,67 @@ def test_rebase_rejects_locked_slot_name_or_path_overlap():
     overlapping = (SlotSpec('other_slot', ('ggml/src/ggml-cpu/ops.cpp',), (SlotOption('stock'),)),)
     with pytest.raises(ValueError, match='overlap'):
         rebase_matrix_on_winner('abc123', {}, overlapping, locked_slots=locked)
+
+
+def test_fully_resident_pack_excludes_expert_offload_from_scheduler_and_handoff(tmp_path):
+    slots = (
+        SlotSpec('expert_offload', (), (SlotOption('stock'), SlotOption('host_experts'))),
+        SlotSpec('D_residency', (), (SlotOption('stock'), SlotOption('expert_offload'), SlotOption('prefault'))),
+    )
+    shape = {'C': 1, 'D': 9, 'R': 1}
+    ordinary_wave = scheduler_direct.plan_matrix_batch(slots, dimension_shape=shape)
+    settings = {'model_fully_resident': True}
+    for task_settings in (settings, {**settings, 'dimension_shape': shape}):
+        resident_wave = scheduler_direct.plan_matrix_batch(slots, task={'execution_constraints': task_settings})
+        assert [combo.choices for combo in resident_wave] == [
+            {'D_residency': 'stock', 'expert_offload': 'stock'},
+            {'D_residency': 'prefault', 'expert_offload': 'stock'},
+        ]
+
+    common = dict(campaign_id='resident', model_id='pack-q4', model_sha256='0' * 64,
+                  base_commit='pinned', slots=slots, tier1_combos=ordinary_wave, tier2_combos=ordinary_wave)
+    ordinary = export_screening_handoff(tmp_path / 'ordinary.json', **common)
+    assert len(ordinary_wave) == ordinary['summary']['tier1_count'] == 6
+    assert 'matrix_applicability' not in ordinary
+    assert 'model_fully_resident' not in ordinary
+
+    resident = export_screening_handoff(tmp_path / 'resident.json', **common, model_fully_resident=True,
+                                        target_profile='bluezone-sm89')
+    assert resident['model_fully_resident'] is True
+    assert resident['target_profile'] == 'bluezone-sm89'
+    assert resident['matrix_applicability'] == {'expert_offload': 'inapplicable_fully_resident'}
+    assert resident['summary']['total_candidates'] == 4
+    for tier in ('tier1_main_effects', 'tier2_combinations'):
+        assert [row['choices'] for row in resident['screening_plan'][tier]] == [combo.choices for combo in resident_wave]
+    assert gate_policy({'handoff_manifest': resident, 'handoff_choices': resident_wave[0].choices}) == 'bit_exact'
+    with pytest.raises(ValueError, match='unavailable in the handoff'):
+        gate_policy({'handoff_manifest': resident, 'handoff_choices': {'D_residency': 'stock',
+                    'expert_offload': 'host_experts'}})
+
+
+def test_scheduler_prunes_only_the_screened_out_choices_before_composition():
+    slots = (
+        SlotSpec('C_kernel', (), tuple(SlotOption(name) for name in ('stock', 'suspect', 'fast'))),
+        SlotSpec('D_memory', (), tuple(SlotOption(name) for name in ('stock', 'suspect', 'legacy'))),
+    )
+    screened_out = [dict(slot='C_kernel', option='suspect', reason='stage1_gate_failed'),
+                    dict(slot='D_memory', option='legacy', reason='no_positive_main_effect')]
+    effects = {(slot.name, option.name): dict(decode_gain_pct=5, parity_passed=True, ttft_passed=True,
+                                              memory_passed=True)
+               for slot in slots for option in slot.options if option.name != 'stock'}
+    expected = {'C_kernel': 'fast', 'D_memory': 'suspect'}
+    interaction = scheduler_direct.plan_matrix_batch(slots, phase='interactions', measured_main_effects=effects,
+                                                      screened_out=screened_out)
+    assert [combo.choices for combo in interaction] == [expected]
+    for ranking in ('per_dimension', 'post_cartesian'):
+        wave = scheduler_direct.plan_matrix_batch(slots, dimension_shape='3x3x1', ranking_mode=ranking,
+                                                  screened_out=screened_out)
+        assert len(wave) == 4
+        assert all(combo.choices['C_kernel'] in {'stock', 'fast'} for combo in wave)
+        assert all(combo.choices['D_memory'] in {'stock', 'suspect'} for combo in wave)
+        assert expected in [combo.choices for combo in wave]
+
+    untrusted = scheduler_direct.plan_matrix_batch(slots, task={'constraints': {'screened_out': screened_out}})
+    assert any(combo.choices['C_kernel'] == 'suspect' for combo in untrusted)
+    with pytest.raises(ValueError, match='non-stock option'):
+        scheduler_direct.plan_matrix_batch(slots, screened_out=[dict(slot='C_kernel', option='stock', reason='invalid')])

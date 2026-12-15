@@ -569,6 +569,106 @@ def test_pinned_benchmark_calls_every_request_and_repeat(monkeypatch):
     assert "client_ttft_ms" not in live["requests"]["short"]
 
 
+@pytest.mark.parametrize("failure", [None, "short_output", "truncated", "cache", "token_timing", "model"])
+def test_bluezone_screening_benchmarks_and_retains_a_complete_panel(
+    compiled_oci_requests, tmp_path, monkeypatch, failure,
+):
+    from jiuwenswarm.factory.lab_screening import PERFORMANCE_METRICS
+
+    (package, path), _ = compiled_oci_requests
+    contract = package["contract"]["document"]
+    contract["measurement"]["metrics"] = {metric: {"unit": unit} for metric, unit in PERFORMANCE_METRICS.items()}
+    contract["target"]["profile"] = "bluezone-sm89"
+    plan = package["lab_task"]
+    prompts = ["First held-out prompt", "Second held-out prompt", "Third held-out prompt"]
+    lengths = dict(zip(prompts, (512, 2048, 8192), strict=True))
+    pin = {"ref": "held-out", "sha256": release.digest_of(prompts)}
+    contract["inputs"] = {"held-out": {"sha256": pin["sha256"]}}
+    requests = contract["workload"]["requests"] = [
+        {"id": f"prompt-{n}", "input": pin["ref"], "expect": {"rendered_prompt_tokens": size},
+         "params": {"prompt": prompt, "n_predict": 256, "temperature": 0, "stream": True,
+                    "cache_prompt": False, "ignore_eos": True}}
+        for n, (prompt, size) in enumerate(lengths.items(), 1)
+    ]
+    plan["tests"] = [{
+        "id": "held-out", "arms": ["stock", "candidate"], "compare": {"base": "stock", "candidate": "candidate"},
+        "measure": list(PERFORMANCE_METRICS), "requests": [request["id"] for request in requests], "repeats": 5,
+    }]
+    test = plan["extensions"]["factory.lab-package-v2"]["tests"][0]
+    test.update(id="held-out", workload=pin, repeats=5)
+    plan["extensions"]["factory.lab-package-v2"]["tests"] = [test]
+    plan["extensions"]["factory.wave-comparison"] = {
+        "gate_policy": "bit_exact", "baseline": {"id": "stock"}, "screening_stage": "stage2b",
+    }
+    release_path = tmp_path / "release.json"
+    wrapper = json.loads(release_path.read_text())
+    wrapper["document"]["engine"]["requires"] = {"native_cuda_series": "13.2"}
+    wrapper["document"]["launch"] = {"arms": {"stock": {}, "candidate": {}}}
+    wrapper["digest"] = release.digest_of(wrapper["document"])
+    release_path.write_text(json.dumps(wrapper))
+    package["release"] = wrapper
+    launches = []
+    completions = []
+    device = "GPU-fixture"
+
+    def complete(_port, payload):
+        assert payload["stream"] is True and payload["cache_prompt"] is False
+        completions.append(payload)
+        size, output = lengths[payload["prompt"]], payload["n_predict"]
+        measured = output > 1
+        return {
+            "content": "answer",
+            "tokens_evaluated": size,
+            "tokens_predicted": output - int(measured and failure == "short_output"),
+            "token_ids": [1] * output,
+            "truncated": measured and failure == "truncated",
+            "stop_type": "limit",
+            "first_token_id_ms": 10,
+            "last_token_id_ms": 10 if measured and failure == "token_timing" else 510,
+            "timings": {"prompt_n": size, "cache_n": int(measured and failure == "cache"),
+                        "predicted_per_second": 999},
+        }, 10, 520
+
+    def launch(*_args, pinned_requests, arm_name, screening_stage, screening_context, **_kwargs):
+        launches.append(arm_name)
+        assert screening_stage == "stage2b" and screening_context == 8192 + 256 + 32
+        live = adapter._benchmark_pinned_server(8179, pinned_requests, lambda: None, adapter.time.monotonic(),
+                                                screening_stage=screening_stage)
+        live.update(peak_memory=[4_000_000_000], peak_memory_boundary="nvidia_smi_sampled_process_vram")
+        return live, {
+            "model_member": "different.gguf" if failure == "model" and arm_name == "candidate" else "verified.gguf",
+            "native_gpu": {"device_uuid": device, "offloaded_layers": 40},
+            "peak_memory_bytes": 4_000_000_000, "peak_memory_boundary": live["peak_memory_boundary"],
+        }
+
+    monkeypatch.setattr(adapter, "_wait_for_server", lambda *_: None)
+    monkeypatch.setattr(adapter, "_pinned_completion", complete)
+    monkeypatch.setattr(adapter, "_native_candidate", lambda *_args, **_kwargs: (None, None))
+    monkeypatch.setattr(adapter, "run_native_x86_engine", launch)
+    monkeypatch.setattr(adapter, "gpu_telemetry", lambda: {})
+    output = tmp_path / "out"
+    assert adapter._run_package(package, path, output, None, "bluezone-sm89", gpu={"device_uuid": device}) == 0
+    report = json.loads((output / "report.json").read_text())
+    if failure is not None:
+        assert report["outcome"] == "failed"
+        assert report["results"] == []
+        assert report["not_run"][0]["reason"].startswith("compiled_test_execution_failed")
+        return
+    assert report["outcome"] == "completed"
+    assert launches == ["stock", "candidate"]
+    assert len(completions) == 2 * (1 + 3 * 5)
+    raw = json.loads((output / "files/summary.json").read_text())
+    arms = raw["live"]["compiled_tests"]["held-out"]["arms"]
+    for arm in arms.values():
+        assert arm["peak_memory"] == [4_000_000_000]
+        longest = arm["requests"]["prompt-3"]["completions"]
+        assert [sample["repeat"] for sample in longest] == [1, 2, 3, 4, 5]
+        assert all(sample["tokens_evaluated"] == 8192 and sample["tokens_predicted"] == 256
+                   and sample["client_ttft_ms"] == 10 and sample["decode_tokens_per_second"] == 510
+                   for sample in longest)
+    assert {row["value"] for row in report["results"] if row["metric"] == "decode_tokens_per_second"} == {510}
+
+
 def test_compiled_oci_does_not_report_an_incomplete_sample_set(compiled_oci_requests, tmp_path, monkeypatch):
     package, _ = compiled_oci_requests
     launch = Mock(side_effect=[

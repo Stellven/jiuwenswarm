@@ -67,11 +67,13 @@ from jiuwenswarm.factory.lab_packaging import (
     DeliveryConflictError,
     SourceDeliveryPipeline,
     StageError,
+    WAVE_COMPARISON_EXTENSION,
     build_model_pack_descriptor,
     inspect_custody_transition,
     match_staged_model,
     validate_lab_package_v2,
 )
+from jiuwenswarm.factory.lab_screening_wave import LabScreenings
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
 
@@ -1082,6 +1084,7 @@ class NSparkLabManager:
         self._load_state()
         self.baselines = BaselineReuseRegistry(self.factory_home.parent / "baseline-reuse.json")
         self.deliveries = SourceDeliveryPipeline(self.factory_home.parent / "source-deliveries.json")
+        self.screenings = LabScreenings(self, self.factory_home / "lab-screenings")
         self.index = MeasurementIndex(self.index_db_path, self.factory_home)
         self.index.rebuild_from_store()
 
@@ -2264,6 +2267,14 @@ class NSparkLabManager:
             self._collect_profiles()
             self._stop.wait(1.0)
 
+    def _work_screenings(self):
+        while not self._stop.is_set():
+            try:
+                self.screenings.tick()
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"Lab screening reconciliation failed: {exc}", file=sys.stderr)
+            self._stop.wait(1.0)
+
     def start(self):
         for record in list(self.runs.values()):
             if record.get("request_id") and record.get("_notification_authorized"):
@@ -2281,6 +2292,7 @@ class NSparkLabManager:
         for publish in (True, False):
             threading.Thread(target=self._work_experiments, args=(publish,), daemon=True).start()
         threading.Thread(target=self._work_forwarded_reports, daemon=True).start()
+        threading.Thread(target=self._work_screenings, daemon=True).start()
 
     def close(self):
         self._stop.set()
@@ -2816,11 +2828,15 @@ class NSparkLabManager:
             transfer_fn=transfer_missing,
         )
 
-    def dispatch_v2_delivery(self, request_id: str) -> dict:
+    def dispatch_v2_delivery(self, request_id: str, *, screening_id: str | None = None) -> dict:
         """Publish the assembled v2 execution package to the bound Lab Agent mailbox."""
         rec = self.deliveries.get(request_id)
         if rec is None:
             raise ValueError(f"Unknown v2 delivery request {request_id!r}")
+        owner = self.screenings.owner(request_id)
+        comparison = (rec.get("extensions") or {}).get(WAVE_COMPARISON_EXTENSION) or {}
+        if (owner is not None or "screening_stage" in comparison) and (owner is None or owner != screening_id):
+            raise ValueError("A screening delivery can only be dispatched by its Lab screening campaign")
         asm = rec.get("assembly_receipt")
         agent_req_id = rec.get("agent_request_id") or (asm or {}).get("agent_request_id")
         target_id = rec.get("target_id")
@@ -3038,6 +3054,29 @@ class NSparkLabManager:
             "discord_notification": discord_receipt,
             "delivery": self.deliveries.get(request_id),
         }
+
+    def screening_report(self, request_id: str, stage: str) -> dict:
+        result = self.collect_v2_delivery(request_id)
+        if not result.get("reported") or not result.get("valid"):
+            return result
+        name = "activation-parity-prefix.json" if stage == "stage1" else "summary.json"
+        report_id = result["agent_request_id"]
+        task_id = result["delivery"]["task_id"]
+        with Store(self.factory_home) as store:
+            raw = store.artifact_bytes(task_id, f"{report_id}:report.json")
+            if hashlib.sha256(raw).hexdigest() != result["report_sha256"]:
+                return dict(result, valid=False)
+            envelope = json.loads(raw)
+            refs = [ref for ref in envelope.get("files", []) if ref["name"] == name]
+            if len(refs) != 1 or refs[0]["size"] > 8 * 1024 * 1024:
+                return dict(result, valid=False)
+            ref, = refs
+            evidence = store.artifact_bytes(task_id, f"{report_id}:file:{ref['sha256'][:16]}:{name}")
+        try:
+            evidence = json.loads(evidence)
+        except (TypeError, ValueError):
+            return dict(result, valid=False)
+        return dict(result, evidence=evidence, body=envelope["body"])
 
     def compare_task_reports(self, params: dict[str, str]) -> dict:
         """Compare candidate vs baseline reports sharing a task_id or explicit reference (#143 & v2 IR)."""
@@ -3563,6 +3602,15 @@ def make_handler(manager: NSparkLabManager):
                     self._send_json(200, manager.list_delivery_queue(target_id))
                     return
 
+                if path.startswith("/v1/screenings/") and method == "GET":
+                    role = manager.auth_role(self.headers.get("Authorization", ""))
+                    if role != "factory":
+                        self._send_json(401 if role is None else 403, {"error": "A Factory bearer token is required"})
+                        return
+                    record = manager.screenings.get(path.rsplit("/", 1)[-1])
+                    self._send_json(200 if record else 404, record or {"error": "Screening not found"})
+                    return
+
                 cm = CUSTODY_ROUTE.fullmatch(path)
                 if cm and method == "GET":
                     self._send_json(200, manager.inspect_request_custody(cm.group("id")))
@@ -3634,7 +3682,10 @@ def make_handler(manager: NSparkLabManager):
                         return
 
                 if method == "POST":
-                    if path in ("/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments", "/v1/kernel-profiles") or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
+                    if path in (
+                        "/v1/deliveries/source", "/v1/packages/v2", "/v1/experiments",
+                        "/v1/screenings", "/v1/kernel-profiles",
+                    ) or PACKAGE_V2_ACTION_ROUTE.fullmatch(path):
                         role = manager.auth_role(self.headers.get("Authorization", ""))
                         if role != "factory":
                             self._send_json(
@@ -3667,6 +3718,9 @@ def make_handler(manager: NSparkLabManager):
                         return
                     if path == "/v1/packages/v2":
                         self._send_json(200, manager.submit_v2_package(body))
+                        return
+                    if path == "/v1/screenings":
+                        self._send_json(202, manager.screenings.register(body))
                         return
                     v2m = PACKAGE_V2_ACTION_ROUTE.fullmatch(path)
                     if v2m:
