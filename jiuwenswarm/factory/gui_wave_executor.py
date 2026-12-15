@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -260,10 +262,163 @@ def _wave_file(directory, relative):
     return path
 
 
+BATCH_PIN = 'gui_wave_batch'
+MEASUREMENT_PIN = 'gui_wave_measurement'
+PIN_HOST = {'by': 'gui_wave_executor', 'module': 'jiuwenswarm.factory.gui_wave_executor'}
+DELIVERY_FIELDS = ('factory_batch', 'node_id', 'package_id', 'bundle_sha256', 'source')
+
+
+def _batch_sizes(count):
+    if type(count) is not int or not 1 <= count <= 256:
+        raise ValueError('Wave request has an invalid delivery budget')
+    return [min(16, count - offset) for offset in range(0, count, 16)]
+
+
+def _wave_binding(directory, request):
+    return dict(campaign_id=request['campaign_id'], iteration=request['iteration'], wave_id=request['wave_id'],
+                target=request['target_profile'],
+                request_sha256=hashlib.sha256(_wave_file(directory, 'wave-request.json').read_bytes()).hexdigest())
+
+
+def _native_times(*values):
+    # These phases are persisted by the same wave host. Remote model/Lab clocks are not compared.
+    present = [value for value in values if value is not None]
+    if any(not _speed(value) for value in present) or present != sorted(present):
+        raise ValueError('Native wave phase timestamps are out of order')
+
+
+def _host_pin(store, task_id, kind, values=None):
+    from . import scheduler
+
+    rows = scheduler._host_records(store, task_id, kind)
+    if values is not None and not rows:
+        record = scheduler.host_record(store, task_id, kind, values, **PIN_HOST,
+                                       limitations='Cockpit wave host provenance.')
+        return record['obs_id'], values
+    if len(rows) != 1:
+        raise ValueError(f'Expected one native Factory {kind} pin')
+    obs_id, pinned, _ = rows[0]
+    if store.read(task_id, obs_id)['host_run'] != PIN_HOST or (values is not None and values != pinned):
+        raise ValueError(f'Native Factory {kind} pin differs from the wave evidence')
+    return obs_id, pinned
+
+
+def _join_batch(directory, wave, batch, budget, ref, previous, store, *, seal=False):
+    from . import lab_build, run_record, scheduler_handoff
+    from .controller import custody_complete
+
+    home = directory / f'factory-{batch}'
+    task_id, intent_id, plan_id = ref['task_id'], ref['intent_id'], ref['plan_id']
+    if (not scheduler_handoff.SAFE_TASK_ID.fullmatch(task_id)
+            or not re.fullmatch(r'intent-[a-zA-Z0-9_-]+', intent_id)
+            or not re.fullmatch(r'plan-[a-zA-Z0-9_-]+', plan_id)):
+        raise ValueError('Wave has an invalid Factory task, Intent or Planner ID')
+    run_id = scheduler_handoff.compute_run_id(home, task_id)
+    phases = {}
+
+    def phase(root, relative):
+        data = _wave_file(root, relative).read_bytes()
+        document = json.loads(data)
+        if not isinstance(document, dict):
+            raise ValueError(f'Invalid native phase receipt: {relative}')
+        phases[relative] = hashlib.sha256(data).hexdigest()
+        return document
+
+    meta = phase(home, 'planner_handoff/metadata.json')
+    if (meta.get('schema') != scheduler_handoff.HANDOFF or meta.get('task_id') != task_id
+            or meta.get('run_id') != run_id or ref.get('run_id') != run_id or meta.get('mode') != 'live'
+            or meta.get('source_intent_id') != intent_id or meta.get('source_plan_id') != plan_id):
+        raise ValueError('Factory task does not match the wave Planner handoff')
+    intent = phase(directory, f'{intent_id}/status.json')
+    plan = phase(directory, f'{plan_id}/status.json')
+    state = phase(home, f'sessions/{task_id}.state.json')
+    digest = intent.get('contract_sha256')
+    if (intent.get('state') != 'succeeded' or intent.get('delivery_mode') != 'source_only'
+            or intent.get('delivery_count') != budget or plan.get('state') != 'succeeded'
+            or plan.get('intent_run_id') != intent_id or not digest
+            or plan.get('contract_digest') != digest or meta.get('source_contract_digest') != digest
+            or lab_build.sha256_file(_wave_file(directory, f'{intent_id}/contract.yaml')) != digest):
+        raise ValueError('Wave Intent budget and verified Planner handoff do not agree')
+    _native_times(previous[1], intent.get('started'), intent.get('finished'), plan.get('started'),
+                  plan.get('finished'), meta.get('created_at'), state.get('started'), state.get('finished'))
+    labels = {'scheduler_mode': 'live', 'source_plan_id': plan_id, 'source_intent_id': intent_id,
+              'source_contract_digest': digest}
+    task = store.get_task(task_id)
+    accepted = run_record.planner_handoff_receipt(store, task_id) or {}
+    if (not accepted.get('receipt') or accepted['receipt'] != meta.get('planner_handoff_receipt')
+            or accepted.get('source_plan_id') != plan_id or accepted.get('source_intent_id') != intent_id
+            or accepted.get('run_id') != run_id or accepted.get('contract_sha256') != meta.get('contract_sha256')
+            or accepted.get('plan_record_sha256') != lab_build.sha256_file(
+                _wave_file(directory, f'{plan_id}/plan-record.json'))):
+        raise ValueError('Exact Factory task has no matching accepted Planner receipt')
+    if (any((task.get('operator_labels') or {}).get(key) != value for key, value in labels.items())
+            or task.get('target') != wave['target'] or state.get('outcome') != 'delivered'
+            or not custody_complete(store, task)):
+        raise ValueError('Exact native Factory task has no current delivery closure')
+    sources = _delivery_sources(store, task_id, directory)
+    values = dict(wave=wave, batch=batch, budget=budget, previous_batch=previous[0],
+                  task_id=task_id, run_id=run_id, intent_id=intent_id, plan_id=plan_id,
+                  planner_receipt=accepted['receipt'], phase_sha256=phases,
+                  sources=[_source_pin(row) for row in sources])
+    if seal:
+        obs_id, _ = _host_pin(store, task_id, BATCH_PIN, values)
+    else:
+        obs_id, pinned = _host_pin(store, task_id, BATCH_PIN)
+        if obs_id != ref.get('batch_receipt') or values != pinned:
+            raise ValueError('Native Factory batch pin differs from the current wave evidence')
+    return sources, (obs_id, state.get('finished'))
+
+
+def _source_pin(source):
+    pin = {key: source[key] for key in ('node_id', 'package_id', 'package_sha256', 'custody_receipt', 'dispatch',
+                                       'final_digest', 'arm', 'artifact_id', 'bundle_sha256')}
+    return dict(pin, base_commit=source['source']['base_commit'], head_tree=source['source']['head_tree'])
+
+
+def _add_deliveries(directory, deliveries, sources, trees, batch, budget):
+    offset = len(deliveries)
+    for row in sources:
+        tree = row['source']['head_tree']
+        if tree not in trees:
+            trees.add(tree)
+            deliveries.append(dict(row, id=f'{directory.name}-{len(deliveries) + 1}', factory_batch=batch))
+    if len(deliveries) - offset > budget:
+        raise ValueError('Factory batch exceeded its delivery budget after head-tree deduplication')
+
+
+def _measurement_files(directory, candidate):
+    from .build_cache import KEY
+
+    build_name = f'builds/{candidate}.json'
+    build_key = read_object(_wave_file(directory, build_name))['build_key']
+    if not KEY.fullmatch(build_key):
+        raise ValueError('Lab build has an invalid manifest key')
+    names = ['lab/inputs.json', build_name, f'builds/.{candidate}/receipts/{build_key}.json',
+             'wave-handoff.json', f'{directory.name}-leaderboard.json']
+    names.extend(f'lab/{arm}-tier{tier}.json' for arm in ('stock-q2-k', candidate) for tier in (1, 2))
+    return {name: hashlib.sha256(_wave_file(directory, name).read_bytes()).hexdigest() for name in names}
+
+
+def _measurement_pin(wave, pipeline, source, winner, runtime, files):
+    return dict(wave=wave, batches=[ref['batch_receipt'] for ref in pipeline], candidate=winner['id'],
+                factory_batch=source['factory_batch'], factory_task=pipeline[source['factory_batch'] - 1]['task_id'],
+                source=_source_pin(source), winner=winner, runtime=runtime, files=files)
+
+
+def _retain_measurement(directory, binding, pipeline, contender, retained):
+    from .store import Store
+
+    batch = contender['factory_batch']
+    owner = pipeline[batch - 1]['task_id']
+    files = _measurement_files(directory, retained['id'])
+    pin = _measurement_pin(binding, pipeline, contender, retained, contender['runtime'], files)
+    with Store(directory / f'factory-{batch}') as store:
+        _host_pin(store, owner, MEASUREMENT_PIN, pin)
+
+
 def verified_completion(directory, campaign_id, iteration, target):
     """Join managed-wave completion using the owning wave's native receipts."""
-    from . import gui_wave_lab, lab_build, run_record, scheduler_handoff
-    from .controller import custody_complete
+    from . import gui_wave_lab
     from .store import Store
 
     wave = wave_id(campaign_id, iteration)
@@ -283,81 +438,61 @@ def verified_completion(directory, campaign_id, iteration, target):
         raise ValueError('Wave receipts do not match this campaign iteration and target')
     winner = _winner(handoff, board)
     retained = result['winner']
-    if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
-        raise ValueError('Worker winner does not match the certified leaderboard')
     candidate = winner['id']
-    if not re.fullmatch(rf'{re.escape(wave)}-[1-9][0-9]*', candidate):
-        raise ValueError('Winner is missing a candidate identity owned by this wave')
-    delivery, = [row for row in handoff['deliveries'] if row.get('combo_id') == candidate]
-    batch = delivery.get('factory_batch')
+    if retained.get('id') != candidate or retained.get('decode_tok_s') != winner['decode_tok_s']:
+        raise ValueError('Worker winner does not match the certified leaderboard')
+    binding = _wave_binding(directory, request)
     pipeline = handoff.get('pipeline') or []
-    if type(batch) is not int or not 1 <= batch <= len(pipeline):
-        raise ValueError('Winner has no linked native Factory batch')
+    budgets = _batch_sizes(request.get('deliveries_per_run'))
+    if len(pipeline) != len(budgets) or any(
+            len({ref[key] for ref in pipeline}) != len(pipeline)
+            for key in ('intent_id', 'plan_id', 'task_id', 'run_id', 'batch_receipt')):
+        raise ValueError('Wave does not bind every distinct native Factory batch in its delivery budget')
+    deliveries, trees = [], set()
+    previous = (None, None)
+    measurement = None
+    for batch, (budget, ref) in enumerate(zip(budgets, pipeline, strict=True), 1):
+        _wave_file(directory, f'factory-{batch}/factory.sqlite')
+        with Store.open_readonly(directory / f'factory-{batch}') as store:
+            sources, previous = _join_batch(directory, binding, batch, budget, ref, previous, store)
+            offset = len(deliveries)
+            _add_deliveries(directory, deliveries, sources, trees, batch, budget)
+            if any(row['id'] == candidate for row in deliveries[offset:]):
+                measurement = _host_pin(store, ref['task_id'], MEASUREMENT_PIN)
+    claimed = handoff['deliveries']
+    if len(claimed) != len(deliveries) or any(
+            actual['id'] != row.get('combo_id') or any(actual[key] != row.get(key) for key in DELIVERY_FIELDS)
+            for actual, row in zip(deliveries, claimed, strict=True)):
+        raise ValueError('Wave deliveries differ from the ordered native Factory sources')
+    ids = [row.get('id') for row in board['results']]
+    if len(ids) != len(set(ids)) or set(ids) != {'stock-q2-k', *(row['id'] for row in deliveries)}:
+        raise ValueError('Leaderboard does not identify every native candidate and stock exactly once')
+    if measurement is None:
+        raise ValueError('Winner has no measured native Factory candidate')
+    source = next(row for row in deliveries if row['id'] == candidate)
+    delivery = next(row for row in claimed if row['combo_id'] == candidate)
+    batch = source['factory_batch']
     ref = pipeline[batch - 1]
-    task_id = ref.get('task_id') or ''
-    if not scheduler_handoff.SAFE_TASK_ID.fullmatch(task_id):
-        raise ValueError('Winner has no linked native Factory task')
-    home = directory / f'factory-{batch}'
-    _wave_file(directory, f'factory-{batch}/factory.sqlite')
-    meta = read_object(_wave_file(home, 'planner_handoff/metadata.json'))
-    run_id = scheduler_handoff.compute_run_id(home, task_id)
-    intent_id, plan_id = ref['intent_id'], ref['plan_id']
-    if (not re.fullmatch(r'intent-[a-zA-Z0-9_-]+', intent_id) or not re.fullmatch(r'plan-[a-zA-Z0-9_-]+', plan_id)
-            or meta.get('schema') != scheduler_handoff.HANDOFF or meta.get('task_id') != task_id
-            or meta.get('run_id') != run_id or ref.get('run_id') != run_id
-            or meta.get('mode') != 'live' or meta.get('source_intent_id') != intent_id
-            or meta.get('source_plan_id') != plan_id):
-        raise ValueError('Factory task does not match the wave Planner handoff')
-    intent = read_object(_wave_file(directory, f'{intent_id}/status.json'))
-    plan = read_object(_wave_file(directory, f'{plan_id}/status.json'))
-    digest = intent.get('contract_sha256')
-    if (intent.get('state') != 'succeeded' or plan.get('state') != 'succeeded'
-            or plan.get('intent_run_id') != intent_id or not digest
-            or plan.get('contract_digest') != digest or meta.get('source_contract_digest') != digest
-            or lab_build.sha256_file(_wave_file(directory, f'{intent_id}/contract.yaml')) != digest):
-        raise ValueError('Wave Intent and verified Planner handoff do not agree')
-    labels = {'scheduler_mode': 'live', 'source_plan_id': plan_id, 'source_intent_id': intent_id,
-              'source_contract_digest': digest}
-    state = read_object(_wave_file(home, f'sessions/{task_id}.state.json'))
-    with Store.open_readonly(home) as store:
-        task = store.get_task(task_id)
-        accepted = run_record.planner_handoff_receipt(store, task_id) or {}
-        if (not accepted.get('receipt') or accepted['receipt'] != meta.get('planner_handoff_receipt')
-                or accepted.get('source_plan_id') != plan_id or accepted.get('source_intent_id') != intent_id
-                or accepted.get('run_id') != run_id or accepted.get('contract_sha256') != meta.get('contract_sha256')
-                or accepted.get('plan_record_sha256') != lab_build.sha256_file(
-                    _wave_file(directory, f'{plan_id}/plan-record.json'))):
-            raise ValueError('Exact Factory task has no matching accepted Planner receipt')
-        if (any((task.get('operator_labels') or {}).get(key) != value for key, value in labels.items())
-                or task.get('target') != target or state.get('outcome') != 'delivered'
-                or not custody_complete(store, task)):
-            raise ValueError('Exact native Factory task has no current delivery closure')
-        sources = _delivery_sources(store, task_id, directory, node_id=delivery.get('node_id'))
-    source = next((row for row in sources if row['package_id'] == delivery.get('package_id')
-                   and row['node_id'] == delivery.get('node_id') and row['source'] == delivery.get('source')
-                   and row['bundle_sha256'] == delivery.get('bundle_sha256')), None)
-    if source is None or not source['source']['patch']['size']:
-        raise ValueError('Winner has no sealed candidate source change for the closed Factory task')
-
     build = read_object(_wave_file(directory, f'builds/{candidate}.json'))
     executable = delivery.get('executable_sha256')
-    if (build.get('schema') != lab_build.BUILD or build.get('status') != 'succeeded'
-            or build.get('recipe') != 'source-only' or build.get('source_bundle_sha256') != source['bundle_sha256']
+    if (build.get('source_bundle_sha256') != source['bundle_sha256']
             or any(build.get(key) != source['source'][key] or retained.get(key) != source['source'][key]
                    for key in ('base_commit', 'head_tree'))
-            or not re.fullmatch(r'[0-9a-f]{64}', executable or '') or build.get('executable_sha256') != executable):
+            or not executable or build.get('executable_sha256') != executable):
         raise ValueError('Winner build does not match the sealed source delivery')
-    binary = Path(build['app']) / 'llama-server'
-    if (not binary.is_relative_to(directory / 'builds' / f'.{candidate}')
-            or lab_build.sha256_file(_wave_file(directory, binary.relative_to(directory))) != executable):
-        raise ValueError('Winner executable differs from its build receipt')
-    gui_wave_lab.verify_measurements(directory, handoff, board, winner, executable)
-    return dict(result, intent_id=intent_id, best_candidate_id=candidate, best_decode_tok_s=winner['decode_tok_s'], completion={
+    _, runtime = gui_wave_lab.built_runtime(directory / 'builds' / f'.{candidate}', build)
+    gui_wave_lab.verify_measurements(directory, handoff, board, winner, executable, runtime, binding, pipeline, source)
+    receipt, pinned = measurement
+    expected = _measurement_pin(binding, pipeline, source, retained, runtime,
+                                _measurement_files(directory, candidate))
+    if pinned != expected:
+        raise ValueError('Paired Lab receipts differ from the native Factory measurement pin')
+    return dict(result, intent_id=ref['intent_id'], best_candidate_id=candidate,
+                best_decode_tok_s=winner['decode_tok_s'], completion={
         'state': 'verified', 'campaign_id': campaign_id, 'iteration': iteration, 'wave_id': wave,
-        'factory_run_id': run_id, 'factory_task_id': task_id, 'package_id': source['package_id'],
-        'executable_sha256': executable, 'rsi': 'not_evaluated',
+        'factory_run_id': ref['run_id'], 'factory_task_id': ref['task_id'], 'package_id': source['package_id'],
+        'executable_sha256': executable, 'measurement_receipt': receipt, 'rsi': 'not_evaluated',
     })
-
 
 def _ranked(handoff, board):
     deliveries = {row['combo_id'] for row in handoff['deliveries']}
@@ -401,6 +536,23 @@ def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
+def _file_stamp(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('Wave artifacts must be regular files')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode
+
+
+# A source bundle can include a large pinned Git base. Rehash when its file identity changes.
+@lru_cache(maxsize=1024)
+def _verify_source_blob(path, sha256, size, stamp):
+    from .store import Store
+
+    Store._verify_blob(path, sha256, size)
+    if _file_stamp(path) != stamp:
+        raise ValueError('Factory source artifact changed during verification')
+
+
 def _delivery_sources(store, task_id, directory, *, node_id=None):
     from . import lab_build, lab_manager, taskgraph
     from .scheduler_handoff import compute_run_id
@@ -440,15 +592,19 @@ def _delivery_sources(store, task_id, directory, *, node_id=None):
             artifact_id = identity.get('artifact_id')
             if not artifact_id or subject.get('kind') != 'source':
                 continue
-            artifact = store.read_artifact(task_id, artifact_id)
+            artifact = store._get('artifacts', task_id, artifact_id)
             payload = subject.get('payload') or {}
             if (payload.get('format') != 'source-bundle' or payload.get('artifact_id') != artifact_id
                     or payload.get('sha256') != artifact['sha256']):
                 raise ValueError('Candidate source artifact differs from the sealed package payload')
-            path = (store.home / artifact['location']).resolve(strict=True)
-            if not path.is_relative_to(store.home.resolve()) or not path.is_file():
+            path = store.home / artifact['location']
+            if path.resolve(strict=True) != path or not path.is_relative_to(store.home):
                 raise ValueError('Lab source bundle escapes the Factory store')
+            stamp = _file_stamp(path)
+            _verify_source_blob(path, artifact['sha256'], artifact['size'], stamp)
             document = lab_build.read_bundle(path)
+            if _file_stamp(path) != stamp:
+                raise ValueError('Factory source artifact changed during verification')
             if document['recipe'] != 'source-only' or document.get('extra_flags') or document.get('deps'):
                 raise ValueError('Bluezone lab expects a source-only bundle with the operator build recipe')
             source = document['source']
@@ -460,7 +616,11 @@ def _delivery_sources(store, task_id, directory, *, node_id=None):
                 continue
             deliveries.append({'id': f'{directory.name}-{len(deliveries) + 1}', 'source': source,
                                'bundle': path, 'bundle_sha256': artifact['sha256'],
-                               'package_id': package_id, 'node_id': node['node_id']})
+                               'package_id': package_id, 'node_id': node['node_id'],
+                               'package_sha256': custody_row['values']['package_sha256'], 'custody_receipt': custody,
+                               'dispatch': custody_row['values']['delivery']['dispatch'],
+                               'final_digest': custody_row['values']['delivery']['final_digest'],
+                               'arm': arm, 'artifact_id': artifact_id})
     if not deliveries:
         raise ValueError('Scheduler produced no completed source deliveries with current Lab custody')
     return deliveries
@@ -527,11 +687,11 @@ def _retain_winner_source(directory, contender):
 
 
 async def execute_wave(spec, directory):
-    from . import ai_planner, intent_compiler, lab_build, plan_catalog, requirements, scheduler_handoff
+    from . import ai_planner, intent_compiler, plan_catalog, requirements, scheduler_handoff
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
-    from .gui_wave_lab import benchmark
+    from .gui_wave_lab import benchmark, built_runtime
     from .variant_matrix import parse_dimension_shape
 
     if spec['target_profile'] != BLUEZONE:
@@ -550,9 +710,7 @@ async def execute_wave(spec, directory):
     timings(profile)
     revision = _source_revision(spec, directory)
     shape = parse_dimension_shape(spec['dimension_shape'])
-    count = spec['deliveries_per_run']
-    # Each verified Planner graph can currently carry at most 16 deliveries.
-    batches = [min(16, count - offset) for offset in range(0, count, 16)]
+    batches = _batch_sizes(spec['deliveries_per_run'])
     ontology = intent_compiler.ontology_root()
     target_spec = resolve_target_spec(BLUEZONE, ontology)
     target_document = yaml.safe_load(target_spec.read_text(encoding='utf-8'))
@@ -574,6 +732,7 @@ async def execute_wave(spec, directory):
     provenance = []
     deliveries = []
     head_trees = set()
+    previous = (None, None)
     parent = spec.get('parent') or {}
     from . import gui_kernel_profile, kernel_profile
     profiling = kernel_profile.policy(spec.get('profiling', {}))
@@ -663,20 +822,14 @@ async def execute_wave(spec, directory):
             closed = await ctrl.run(task_id)
             if closed.get('outcome') != 'delivered':
                 raise ValueError(f"Factory task did not close: {closed.get('stop_reason') or closed.get('outcome')}")
-            batch_deliveries = _delivery_sources(ctrl.store, task_id, directory)
-            for row in batch_deliveries:
-                tree = row['source']['head_tree']
-                if tree in head_trees:
-                    continue
-                head_trees.add(tree)
-                row['id'] = f"{directory.name}-{len(deliveries) + 1}"
-                deliveries.append(dict(row, factory_batch=batch_index))
+            binding = _wave_binding(directory, spec)
+            ref = dict(intent_id=intent_id, plan_id=plan_dir.name, run_id=handoff['run_id'], task_id=task_id)
+            sources, previous = _join_batch(directory, binding, batch_index, delivery_count, ref, previous,
+                                            ctrl.store, seal=True)
+            _add_deliveries(directory, deliveries, sources, head_trees, batch_index, delivery_count)
+            provenance.append(dict(ref, batch_receipt=previous[0]))
         finally:
             ctrl.store.close()
-        provenance.append({'intent_id': intent_id, 'plan_id': plan_dir.name, 'run_id': handoff['run_id'],
-                           'task_id': task_id})
-    if len(deliveries) > count:
-        raise ValueError('Scheduler exceeded the requested wave delivery budget')
 
     cuda = inputs['cuda']
     contenders = []
@@ -693,11 +846,7 @@ async def execute_wave(spec, directory):
                 ('build', row['bundle'], cache, cuda), readonly=(row['bundle'], cuda),
                 writable=(cache,), timeout=7200,
             )
-            binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
-            if not binary.is_relative_to(cache) or not binary.is_file():
-                raise ValueError('Isolated build returned an invalid executable path')
-            if lab_build.sha256_file(binary) != build['executable_sha256']:
-                raise ValueError('Isolated build executable differs from its receipt')
+            binary, runtime = built_runtime(cache, build)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
                        'error': str(exc)[:600]}
@@ -705,12 +854,12 @@ async def execute_wave(spec, directory):
             failures.append(failure)
             continue
         write_json(builds / f"{row['id']}.json", dict(build, source_bundle_sha256=row['bundle_sha256']))
-        candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
+        candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'], runtime=runtime)
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
     if not contenders:
         raise RuntimeError('No admitted candidate built successfully; see build receipts')
-    results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
+    results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, binding, provenance)
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
@@ -740,10 +889,12 @@ async def execute_wave(spec, directory):
     if profiling:
         refs = await asyncio.to_thread(gui_kernel_profile.finalists, directory, inputs, gpus, contenders,
                                        ranked, profiling)
-    return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id'],
-            'winner': {**({'kernel_profile': refs[winner['id']]} if refs else {}),
-                       'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
-                       'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}
+    retained = {**({'kernel_profile': refs[winner['id']]} if refs else {}),
+                'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
+                'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}
+    _retain_measurement(directory, binding, provenance, contender, retained)
+    return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name,
+            'intent_id': provenance[0]['intent_id'], 'winner': retained}
 
 
 def main():

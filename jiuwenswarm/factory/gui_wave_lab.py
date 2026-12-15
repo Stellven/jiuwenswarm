@@ -1,10 +1,12 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+from functools import lru_cache
 import json
 import math
 import os
 import socket
+import struct
 from statistics import mean, median
 import subprocess
 import sys
@@ -190,14 +192,96 @@ def _parity(samples, control):
                for workload, repeats in samples.items() for sample in repeats)
 
 
-def verify_measurements(directory, handoff, board, winner, executable):
+@lru_cache(maxsize=1024)
+def _runtime_file_sha256(path, stamp):
+    from .gui_wave_executor import _file_stamp
+    from .lab_build import sha256_file
+
+    digest = sha256_file(path)
+    if _file_stamp(path) != stamp:
+        raise ValueError('Lab runtime changed while it was being measured')
+    return digest
+
+
+def _runtime(binary, *, staged=None):
+    """Identify the x86-64 launcher and the libraries available beside it."""
+    from .gui_wave_executor import _file_stamp
+
+    libraries = sorted(path for path in binary.parent.iterdir() if '.so' in path.suffixes)
+    if staged is not None and (binary.name not in staged or any(path.name not in staged for path in libraries)):
+        raise ValueError('Lab runtime has unrecorded staged files')
+    files = {}
+    for path in (binary, *libraries):
+        stamp = _file_stamp(path)
+        with path.open('rb') as stream:
+            header = stream.read(64)
+        if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+                or struct.unpack_from('<H', header, 18)[0] != 62
+                or struct.unpack_from('<H', header, 16)[0] not in ({2, 3} if path == binary else {3})
+                or (path == binary and not stamp[-1] & 0o111)):
+            raise ValueError(f'Lab runtime file {path.name} has an invalid x86-64 ELF ABI')
+        files[path.name] = _runtime_file_sha256(path, stamp)
+    executable = files.pop(binary.name)
+    return dict(abi='linux-x86_64-elf', executable_sha256=executable, libraries=files)
+
+
+def built_runtime(cache, build):
+    """Join the staged app to the isolated builder's content-addressed manifest."""
+    from . import build_cache, lab_build
+    from .gui_wave_executor import _file_stamp, _wave_file, read_object
+
+    key = build.get('build_key')
+    if (build.get('schema') != lab_build.BUILD or build.get('status') != 'succeeded'
+            or build.get('recipe') != 'source-only' or not isinstance(key, str) or not build_cache.KEY.fullmatch(key)):
+        raise ValueError('Winner lacks a successful source-only build manifest')
+    manifest = read_object(_wave_file(cache, f'receipts/{key}.json'))
+    app = Path(build['app'])
+    if (manifest.get('format') != build_cache.FORMAT or manifest.get('key') != key
+            or manifest.get('receipt') != {k: v for k, v in build.items() if k != 'source_bundle_sha256'}
+            or app != cache / 'apps' / key[:32]):
+        raise ValueError('Lab build differs from the isolated build manifest')
+    artifacts = manifest['artifacts']
+    if (app.resolve(strict=True) != app or set(artifacts) != set(build['files'])
+            or {path.name for path in app.iterdir()} != set(artifacts)):
+        raise ValueError('Lab staged runtime does not match the build file inventory')
+    paths = {name: _wave_file(cache, app.relative_to(cache) / name) for name in artifacts}
+    binary = app / 'llama-server'
+    runtime = _runtime(binary, staged=artifacts)
+    if build.get('executable_sha256') != runtime['executable_sha256']:
+        raise ValueError('Winner executable differs from its build receipt')
+    observed = dict(runtime['libraries'], **{binary.name: runtime['executable_sha256']})
+    for name, artifact in artifacts.items():
+        path = paths[name]
+        stamp = _file_stamp(path)
+        if (artifact['path'] != str(path) or artifact['size'] != stamp[2]
+                or artifact['sha256'] != (observed.get(name) or _runtime_file_sha256(path, stamp))):
+            raise ValueError('Lab staged runtime differs from the isolated build manifest')
+    return binary, runtime
+
+
+def _measurement_context(wave, pipeline, candidate=None):
+    from .gui_wave_executor import _source_pin
+
+    context = dict(wave=wave, batches=[ref['batch_receipt'] for ref in pipeline])
+    if candidate is not None:
+        batch = candidate['factory_batch']
+        ref = pipeline[batch - 1]
+        context.update(factory_batch=batch, task_id=ref['task_id'], run_id=ref['run_id'],
+                       source=_source_pin(candidate))
+    return context
+
+
+def verify_measurements(directory, handoff, board, winner, executable, runtime, wave, pipeline, source):
     from .gui_wave_executor import _speed, _wave_file, read_object
 
     gpus = handoff.get('gpu_ids') or []
     inputs = read_object(_wave_file(directory, 'lab/inputs.json'))
     pins = inputs['sha256']
+    context = _measurement_context(wave, pipeline)
+    stock_runtime = inputs['stock_runtime']
     if (len(gpus) != 2 or len(set(gpus)) != 2 or inputs.get('gpu_ids') != gpus
-            or pins.get('stock') == executable or any(
+            or inputs.get('provenance') != context or stock_runtime == runtime
+            or stock_runtime.get('executable_sha256') != pins.get('stock') or any(
                 not isinstance(pins.get(key), str) or len(pins[key]) != 64
                 or any(char not in '0123456789abcdef' for char in pins[key]) for key in ('model', 'stock'))):
         raise ValueError('Lab inputs do not identify an independent stock and model on the paired devices')
@@ -207,7 +291,9 @@ def verify_measurements(directory, handoff, board, winner, executable):
         expected = {workload['id']: workload['n_predict'] for workload in WORKLOADS if workload['tier'] <= tier}
         tier_key = f'tier{tier}'
         reference = None
-        for row, digest in ((stock, pins['stock']), (winner, executable)):
+        for row, digest, expected_runtime, provenance in (
+                (stock, pins['stock'], stock_runtime, context),
+                (winner, executable, runtime, _measurement_context(wave, pipeline, source))):
             receipt = read_object(_wave_file(directory, f"lab/{row['id']}-{tier_key}.json"))
             rows = receipt['results']
             samples = receipt['samples']
@@ -215,6 +301,10 @@ def verify_measurements(directory, handoff, board, winner, executable):
                     or rows != row['gpu_results'][tier_key] or len(rows) != len(gpus)
                     or {sample.get('gpu') for sample in rows} != set(gpus) or set(samples) != set(gpus)):
                 raise ValueError('Lab receipt differs from the linked executable, model or leaderboard')
+            if (receipt.get('schema') != 'factory.gui-wave-measurement/1' or receipt.get('provenance') != provenance
+                    or receipt.get('candidate_id') != row['id'] or receipt.get('tier') != tier
+                    or receipt.get('runtime') != expected_runtime):
+                raise ValueError('Lab receipt differs from the owning wave, candidate, tier or staged runtime')
             for sample in rows:
                 gpu = sample['gpu']
                 workloads = samples[gpu]
@@ -271,19 +361,25 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit):
         raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
     return samples, max(usage)
 
-def benchmark(directory, inputs, gpus, contenders, vram_limit):
-    from .gui_wave_executor import write_json
-    from .lab_build import sha256_file
+def benchmark(directory, inputs, gpus, contenders, vram_limit, wave, pipeline):
+    from .gui_wave_executor import _file_stamp, write_json
 
     if len(set(gpus)) != 2:
         raise ValueError('The paired lab requires two distinct GPUs')
     evidence = directory / 'lab'
     evidence.mkdir()
-    pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
-    write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': list(gpus)})
+    stock_runtime = _runtime(inputs['stock'])
+    model_stamp = _file_stamp(inputs['model'])
+    pins = dict(stock=stock_runtime['executable_sha256'], model=_runtime_file_sha256(inputs['model'], model_stamp))
+    context = _measurement_context(wave, pipeline)
+    write_json(evidence / 'inputs.json', {'sha256': pins, 'gpu_ids': list(gpus),
+                                         'provenance': context, 'stock_runtime': stock_runtime})
 
     def measure_pair(pool, candidate, tier, stock=None):
         binary = candidate['binary']
+        runtime = candidate['runtime']
+        if _runtime(binary) != runtime:
+            raise ValueError('Lab runtime changed before paired measurement')
         pending = [pool.submit(_measure_on_gpu, binary, inputs, gpu, device, tier, vram_limit)
                    for gpu, device in gpus.items()]
         rows, samples = [], {}
@@ -297,13 +393,18 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
                              'parity': _parity(samples[gpu], stock[gpu] if stock else samples[gpu])})
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
-        write_json(evidence / f"{candidate['id']}-tier{tier}.json", {
+        if _runtime(binary) != runtime:
+            raise ValueError('Lab runtime changed during paired measurement')
+        candidate_id = candidate['id']
+        write_json(evidence / f"{candidate_id}-tier{tier}.json", {
+            'schema': 'factory.gui-wave-measurement/1', 'candidate_id': candidate_id, 'tier': tier,
             'results': rows, 'samples': samples, 'model_sha256': pins['model'],
-            'executable_sha256': candidate['executable_sha256'],
+            'executable_sha256': runtime['executable_sha256'], 'runtime': runtime,
+            'provenance': context if stock is None else _measurement_context(wave, pipeline, candidate),
         })
         return rows, samples
 
-    stock = {'id': 'stock-q2-k', 'binary': inputs['stock'], 'executable_sha256': pins['stock']}
+    stock = {'id': 'stock-q2-k', 'binary': inputs['stock'], 'runtime': stock_runtime}
     candidates = {row['id']: row for row in contenders}
     with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
         stock1, reference1 = measure_pair(pool, stock, 1)
@@ -335,6 +436,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit):
             results.append({'id': stock['id'], 'role': 'baseline', 'quant': 'Q2_K', 'parity': True,
                             'stage1_ok': True, 'decode_tok_s': stock_rate,
                             'gpu_results': {'tier1': stock1, 'tier2': stock2}})
+    if _file_stamp(inputs['model']) != model_stamp:
+        raise ValueError('Lab model changed during paired measurement')
     return results
 
 
