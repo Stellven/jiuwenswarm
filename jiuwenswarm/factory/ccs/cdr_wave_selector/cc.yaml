@@ -1,6 +1,6 @@
 cc: '2'
 id: scheduler.select_cdr_wave
-version: 1.1.0
+version: 1.2.0
 materials:
   skill:
     path: SKILL.md
@@ -34,6 +34,26 @@ capabilities:
       tactics_rules:
         kind: json
         optional: true
+      tactic_history:
+        kind: json
+        optional: true
+        description: Newest-first tactic outcomes for exact-combination history.
+        schema: {type: array, items: {type: object}}
+      dimension_shape:
+        kind: json
+        optional: true
+        description: C/D/R widths as an object or shape string such as 4x1x4.
+      kernel_profile:
+        kind: json
+        optional: true
+        schema: {type: object}
+      model_id:
+        kind: text
+        optional: true
+      model_fully_resident:
+        kind: json
+        optional: true
+        schema: {type: boolean}
       ranking_mode:
         kind: text
         optional: true
@@ -47,8 +67,7 @@ capabilities:
     changes:
     - process.exec
   verify:
-    does: 'Verify wave selection invariants: budget compliance, anchor presence, and
-      zero blocked combos.'
+    does: Verify the wave budget, unique choice maps, and any required anchor.
     takes:
       selected:
         kind: json

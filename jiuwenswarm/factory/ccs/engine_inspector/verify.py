@@ -12,11 +12,21 @@ def verify(inputs):
     home = Path(os.environ['FACTORY_HOME'])
     task = os.environ['FACTORY_TASK_ID']
     with Store(home) as store:
-        subpath = store.scoped(task).get_task(task)['source']['subpath']
-    source = Inspector(home).inspect(dict(source='owned', subpath=subpath), dict(resources={
+        owned = store.scoped(task).get_task(task)['source']
+    task_pin = owned.get('pre_integration_commit')
+    checker_pin = inputs.get('expected_commit')
+    expected = task_pin or checker_pin
+    if not expected:
+        raise ValueError('Source verification requires expected_commit or a task source pre_integration_commit')
+    if checker_pin and checker_pin != expected:
+        raise ValueError('expected_commit differs from the task source pre_integration_commit')
+    source = Inspector(home).inspect(dict(source='owned', subpath=owned['subpath']), dict(resources={
         'owned': dict(kind='workspace', path=str(home / 'agent-workspace'))}))['source']
-    if source['commit'] != inputs['expected_commit'] or source['commit'] != inputs['commit'] or source['dirty']:
-        raise ValueError(f'Expected a clean checkout at the cited and pinned commit, found {source}')
+    if source['commit'] != expected or source['dirty']:
+        raise ValueError(f'Expected clean HEAD at {expected}, found HEAD {source["commit"]} (dirty={source["dirty"]})')
+    for port in ('commit', 'observed_commit'):
+        if port in inputs and inputs[port] != source['commit']:
+            raise ValueError(f'{port} differs from freshly inspected HEAD {source["commit"]}')
     return f'Clean owned checkout at {source["commit"]}'
 
 

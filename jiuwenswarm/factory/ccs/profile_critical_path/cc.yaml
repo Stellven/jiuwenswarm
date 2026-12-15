@@ -1,6 +1,6 @@
 cc: '2'
 id: eval.profile_critical_path
-version: 1.0.0
+version: 1.0.1
 materials:
   method:
     path: METHOD.md
@@ -31,6 +31,14 @@ capabilities:
       dominant_class:
         kind: json
         schema: {type: string}
+      bw_utilization_pct:
+        kind: json
+        optional: true
+        schema: {type: [number, 'null']}
+      cuda_graph_captured:
+        kind: json
+        optional: true
+        schema: {type: [boolean, 'null']}
       top_ops:
         kind: json
         schema: {type: array}

@@ -178,9 +178,16 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         max_combos = cap + controls if max_combos is None else min(max_combos, cap + controls)
 
     if wave or rsi_predictor is not None or ranking_mode == 'post_cartesian':
+        tactic_history = None
+        if ranking_mode == 'post_cartesian':
+            tactic_history = tactics_ledger.list_tactics(tactics_store, limit=None)
         if predictor is None and rsi_predictor is not None:
             prof = resolved_target or 'bluezone-sm89'
-            history = tactics_ledger.list_tactics(tactics_store) if tactics_store is not None else ()
+            if tactic_history is not None:
+                history = [row for row in tactic_history
+                           if row.get('target_profile') in (None, prof) and row.get('model_id') in (None, model_id)][:20]
+            else:
+                history = tactics_ledger.list_tactics(tactics_store) if tactics_store is not None else ()
             predictor = lambda combo: rsi_predictor.score(combo, target_profile=prof, history=history).predicted_tok_s
         elif predictor is None and measured_main_effects:
             def measured_rank(combo):
@@ -193,12 +200,14 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         telem = telemetry_out if telemetry_out is not None else {}
         selected = variant_matrix.plan_dimensional_wave(
             slots, **wave, max_combos=max_combos, predictor=predictor,
-            tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store),
+            tactics_ledger=tactics_ledger.matrix_negative_rules(tactics_store) if tactic_history is None else (),
+            tactic_history=tactic_history,
             ranking_mode=ranking_mode, include_stock_control=inc_stock, fixed_controls=fixed_controls,
             telemetry_out=telem, kernel_profile=kernel_profile, profile_bindings=bindings, release_store=tactics_store,
             model_fully_resident=model_fully_resident, screened_out=screened_out,
             screening_context=screening_context, target_profile=resolved_target,
             quality_authority=(tactics_store, quality_parent_identity, model_id),
+            base_commit=(task.get('source') or {}).get('pre_integration_commit'),
         )
         if ir_recorder is not None:
             ir_recorder.record_step(

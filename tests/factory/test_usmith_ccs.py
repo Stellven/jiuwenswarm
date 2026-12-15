@@ -143,7 +143,11 @@ def test_between_kernel_fuser_cc_negative_result_guards(tmp_path):
     assert any(c['name'] == 'anti_megakernel_guard' and c['status'] == 'fail' for c in bad['checks'])
 
 
-def test_speculative_verify_and_profile_critical_path_ccs(tmp_path):
+def test_speculative_verify_and_profile_critical_path_ccs(tmp_path, monkeypatch):
+    monkeypatch.setenv('PYTHONPATH', str(CCS_ROOT.parents[2]))
+    host = Host(tmp_path / 'ccstore')
+    speculative = host.seal(CCS_ROOT / 'speculative_verify')
+    profile = host.seal(CCS_ROOT / 'profile_critical_path')
     repo = tmp_path / 'llama'
     (repo / 'common').mkdir(parents=True)
     _git(repo, 'init', '-q')
@@ -159,11 +163,16 @@ def test_speculative_verify_and_profile_critical_path_ccs(tmp_path):
         '}\n',
         encoding='utf-8',
     )
-    ok = _invoke('speculative_verify', 'verify', dict(checkout=str(repo), base_commit=base))
+    grants = ['workspace.read', 'process.exec']
+    locate = host.call(speculative, 'locate_hooks', dict(checkout=str(repo)), grants=['workspace.read'])
+    assert locate['state'] == 'succeeded' and locate['outputs']['matches'], locate
+    patch = host.call(speculative, 'local_patch_check', dict(checkout=str(repo), base_commit=base), grants=grants)
+    assert patch['state'] == 'succeeded' and patch['outputs']['passed'], patch
+    ok = host.call(speculative, 'verify', dict(checkout=str(repo), base_commit=base), grants=grants)
     assert ok['state'] == 'succeeded' and ok['outputs']['done'] is True, ok
 
     # eval.profile_critical_path analyze_profile + check_parity_gate
-    prof_res = _invoke('profile_critical_path', 'analyze_profile', dict(profile=dict(
+    prof_res = host.call(profile, 'analyze_profile', dict(profile=dict(
         step_ms=25.0,
         cuda_graph_captured=True,
         achieved_bw_gbs=120.0,
@@ -172,14 +181,15 @@ def test_speculative_verify_and_profile_critical_path_ccs(tmp_path):
     assert prof_res['state'] == 'succeeded'
     assert prof_res['outputs']['dominant_class'] == 'between_kernel'
 
-    gate_fail = _invoke('profile_critical_path', 'check_parity_gate', dict(
+    gate_fail = host.call(profile, 'check_parity_gate', dict(
         report=dict(metrics=dict(ttft_s=1.2), engine_markers=[], parity_probe=dict(passed=False)),
         baseline_ttft_s=0.662,
         max_ttft_regression_pct=10.0,
     ))
-    assert gate_fail['state'] == 'failed' and len(gate_fail['outputs']['reasons']) == 3
+    assert gate_fail['state'] == 'succeeded' and gate_fail['outputs']['passed'] is False
+    assert len(gate_fail['outputs']['reasons']) == 3
 
-    gate_ok = _invoke('profile_critical_path', 'check_parity_gate', dict(
+    gate_ok = host.call(profile, 'check_parity_gate', dict(
         report=dict(metrics=dict(ttft_s=0.05), engine_markers=['speculative_verify: active'], parity_probe=dict(passed=True)),
         baseline_ttft_s=0.662,
         max_ttft_regression_pct=10.0,

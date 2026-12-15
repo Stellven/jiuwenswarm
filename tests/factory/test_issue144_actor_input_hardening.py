@@ -112,7 +112,7 @@ def test_observation_publish_rejects_unknown_fields_with_schema_hint(store, monk
 @pytest.mark.parametrize(
     ('capability', 'inputs', 'missing', 'required'),
     [
-        ('verify_source', {'expected_commit': 'a' * 40}, ['commit'], ['commit', 'expected_commit']),
+        ('verify_executable', {'node_id': 'source'}, ['measurement_id'], ['measurement_id', 'node_id']),
         ('inspect', {'subpath': '.'}, ['source'], ['source']),
     ],
 )
@@ -130,3 +130,27 @@ def test_missing_input_diagnostic_lists_required_and_provided_ports(
         f'Missing input ports: {missing}. Required input ports: {required}. '
         f'Provided input keys: {sorted(inputs)}.'
     )
+
+
+def test_verify_source_accepts_a_single_pin_or_citation_and_checks_fresh_head(store, monkeypatch):
+    checkout = store.home / 'agent-workspace' / 'src'
+    commit = init_repo(checkout)
+    store.create_task(dict(task_id='pinned', objective='inspect',
+                           source=dict(subpath='src', pre_integration_commit=commit)))
+    store.create_task(dict(task_id='legacy', objective='inspect', source=dict(subpath='src')))
+    monkeypatch.setenv('FACTORY_HOME', str(store.home))
+    host = Host(store.home / 'ccstore')
+    release = host.seal(ccs_root() / 'engine_inspector')
+
+    def verify(task, **inputs):
+        monkeypatch.setenv('FACTORY_TASK_ID', task)
+        receipt = host.call(release, 'verify_source', inputs, grants=['workspace.read', 'process.exec'])
+        return receipt['outputs']
+
+    assert verify('legacy', expected_commit=commit)['done']
+    assert verify('pinned', observed_commit=commit)['done']
+    assert not verify('legacy', observed_commit=commit)['done']
+    assert not verify('pinned', expected_commit=commit, observed_commit='a' * 40)['done']
+    assert not verify('pinned', expected_commit='a' * 40)['done']
+    (checkout / 'untracked').write_text('dirty', encoding='utf-8')
+    assert not verify('pinned', commit=commit)['done']

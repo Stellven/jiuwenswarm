@@ -71,6 +71,20 @@ def _declaration(content):
     return yaml.safe_load(content)
 
 
+def candidate_input_aliases(spec, defs):
+    """Read optional synonymous candidate ports explicitly declared by a checker."""
+    from jiuwenswarm.ccv2.ccv2 import port
+
+    prefix = 'candidate_input_alias:'
+    aliases = tuple(g.removeprefix(prefix) for g in spec.get('guarantees', ()) if g.startswith(prefix))
+    takes = spec.get('takes', {})
+    if any(key not in takes or not port(takes[key], defs)['optional'] for key in aliases):
+        raise ValueError('candidate_input_alias must name an optional input port')
+    if aliases and any(g.startswith('candidate_input:') for g in spec['guarantees']):
+        raise ValueError('candidate_input_alias cannot be combined with candidate_input')
+    return aliases
+
+
 def candidate_input_problem(kind, entry, declaration):
     from jiuwenswarm.ccv2.ccv2 import port
     name = entry['verifier']
@@ -81,9 +95,15 @@ def candidate_input_problem(kind, entry, declaration):
     takes = spec.get('takes', {})
     if kind == 'diff' and {'checkout', 'diff_path'}.intersection(takes):
         return None
-    if kind == 'evidence' and any((entry.get('seal') or k not in (entry.get('inputs') or {}))
-                                  and not port(v, declaration.get('defs', {}))['optional'] for k, v in takes.items()):
-        return None
+    if kind == 'evidence':
+        defs = declaration.get('defs', {})
+        pinned = entry.get('inputs') or {}
+        aliases = candidate_input_aliases(spec, defs)
+        if any(key not in pinned for key in aliases) or any(
+            (entry.get('seal') or key not in pinned) and not port(value, defs)['optional']
+            for key, value in takes.items()
+        ):
+            return None
     return f'{name} has no candidate-bound input for a {kind} output'
 
 

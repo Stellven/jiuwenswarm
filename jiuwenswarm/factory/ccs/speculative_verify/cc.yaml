@@ -1,6 +1,6 @@
 cc: '2'
 id: engine.build_speculative_verify
-version: 1.0.0
+version: 1.0.1
 materials:
   method:
     path: METHOD.md
@@ -35,6 +35,9 @@ capabilities:
         optional: true
         schema: {type: integer, minimum: 1, maximum: 500}
     gives:
+      checkout: text
+      pattern_count: {kind: json, schema: {type: integer}}
+      files_hit: {kind: json, schema: {type: array}}
       matches:
         kind: json
         schema: {type: array}
@@ -54,6 +57,10 @@ capabilities:
         kind: text
         optional: true
     gives:
+      base_commit: text
+      head: text
+      head_tree: text
+      diff_sha256: text
       passed:
         kind: json
         schema: {type: boolean}
@@ -69,7 +76,7 @@ capabilities:
     needs: [python]
     changes: [workspace.read, process.exec]
   verify:
-    does: Verify draftless speculative decode + batch=2..8 mmq-few MUL_MAT_ID verification patch.
+    does: Check the source diff and required opt-in gate and activation marker for speculative verification.
     takes:
       checkout: text
       base_commit:

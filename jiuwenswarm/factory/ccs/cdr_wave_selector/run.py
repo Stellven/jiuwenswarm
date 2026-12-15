@@ -15,6 +15,9 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
         opts = tuple(
             SlotOption(
                 name=str(o["name"]),
+                env_flags=dict(o.get("env_flags") or {}),
+                launch_flags=dict(o.get("launch_flags") or {}),
+                tactic_ids=tuple(o.get("tactic_ids") or ()),
                 cdr_traits=tuple(o.get("cdr_traits") or ()),
                 gate_policy=o.get("gate_policy", "bit_exact"),
                 requires_traits=tuple(o.get("requires_traits") or ()),
@@ -28,6 +31,8 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
             owned_paths=tuple(s.get("owned_paths") or ()),
             options=opts,
             dimension=s.get("dimension"),
+            cc_id=s.get("cc_id"),
+            cc_release=s.get("cc_release"),
         ))
     return out
 
@@ -35,7 +40,7 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
 def select_wave(payload: dict) -> dict:
     slots = _parse_slots(payload.get("slots") or [])
     target_profile = str(payload.get("target_profile") or "bluezone-sm89")
-    max_combos = int(payload.get("max_combos") or 32)
+    max_combos = 32 if payload.get("max_combos") is None else int(payload["max_combos"])
     parent_winner = payload.get("parent_winner")
     tactics_rules = payload.get("tactics_rules") or ()
     ranking_mode = str(payload.get("ranking_mode") or "post_cartesian")
@@ -44,9 +49,14 @@ def select_wave(payload: dict) -> dict:
     combos = plan_dimensional_wave(
         slots,
         parent_winner=parent_winner,
+        dimension_shape=payload.get("dimension_shape"),
         target_profile=target_profile,
         max_combos=max_combos,
         tactics_ledger=tactics_rules,
+        tactic_history=payload.get("tactic_history"),
+        kernel_profile=payload.get("kernel_profile"),
+        model_fully_resident=payload.get("model_fully_resident"),
+        quality_authority=(None, None, payload.get("model_id")),
         predictor=lambda c: pred.score(c, target_profile=target_profile).predicted_tok_s,
         ranking_mode=ranking_mode,
         include_stock_control=(parent_winner is None),
@@ -60,8 +70,14 @@ def select_wave(payload: dict) -> dict:
 
 def verify(payload: dict) -> dict:
     selected = payload.get("selected") or []
-    max_combos = int(payload.get("max_combos") or 32)
+    max_combos = 32 if payload.get("max_combos") is None else int(payload["max_combos"])
     expected_anchor = payload.get("expected_anchor")
+    choices = [row.get("choices") for row in selected if isinstance(row, dict)]
+    valid_choices = len(choices) == len(selected) and all(
+        isinstance(choice, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in choice.items())
+        for choice in choices
+    )
+    unique = valid_choices and len({tuple(sorted(choice.items())) for choice in choices}) == len(selected)
     checks = [
         {
             "name": "budget_bound",
@@ -70,8 +86,13 @@ def verify(payload: dict) -> dict:
         },
         {
             "name": "non_empty",
-            "status": "pass" if len(selected) >= 1 else "fail",
+            "status": "pass" if selected or max_combos == 0 else "fail",
             "detail": f"{len(selected)} deliveries selected",
+        },
+        {
+            "name": "unique_choices",
+            "status": "pass" if unique else "fail",
+            "detail": "Each delivery must supply a distinct slot-to-option map.",
         },
     ]
     if expected_anchor:

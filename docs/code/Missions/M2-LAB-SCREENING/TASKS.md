@@ -5,5 +5,8 @@ This program implements the screening funnel in [issue #226](https://github.com/
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
 | [SCREENING-226](SCREENING-226/TASK.md) | Lab Manager | Stage 1 and 2A screening, held-out Stage 2B, verified pack staging, and pinned Scheduler exclusions (`SCREENING-IF-001@r2`) | [Work and verification](SCREENING-226/tasks.md) |
+| [WAVE-FILTER](WAVE-FILTER/TASK.md) | Factory / Codex | Post-Cartesian ranking, history filtering, and capsule verification repairs requested for `feat/improve-filtering-and-ccs` | [Work and verification](WAVE-FILTER/tasks.md) |
 
 AC-001 covers issue scope 1 and both acceptance criteria. AC-002 covers issue scope 2. AC-003 covers issue scope 3 and the Scheduler consumer for screened-out options. The integrated journey covers the prepared delivery, Manager, Agent, report and Scheduler handoff.
+
+The December 15 mission allocates filtering and prediction to WAVE-FILTER/AC-001 and the capsule audit and repairs to WAVE-FILTER/AC-002. The [wave and verifier interfaces](WAVE-FILTER/TASK.md#4-embedded-cross-module-agreements) are local Factory boundaries. Live Lab measurement remains in SCREENING-226.
