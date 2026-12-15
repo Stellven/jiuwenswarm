@@ -90,6 +90,11 @@ def journey(attempt, install, before_post):
     if mode in {'failed', 'uncertain'}:
         return dict(result, state='failed', reason='wave_failed')
     identity = {**workload(), **pin, 'm2_sha': attempt.sha}
+    if mode == 'partial':
+        return dict(result, state='failed', reason='candidate_admission_incomplete', identity=identity,
+                    counts={'planned': 64, 'admitted': 63, 'distinct': 1},
+                    coverage={'planned': list(range(1, 65)), 'admitted': list(range(1, 64)),
+                              'distinct': [1], 'paired': [1]})
     if mode == 'flat':
         return dict(result, state='pending', reason='rsi_decision_missing',
                     identity=identity, rsi_handoff_sha256='f' * 64)
@@ -129,6 +134,7 @@ def run_fixture(tmp_path, mode, monkeypatch):
     [
         ("passed", "passed", "improved", True),
         ("failed", "failed", "wave_failed", True),
+        ("partial", "failed", "candidate_admission_incomplete", True),
         ("flat", "missing_evidence", "rsi_decision_missing", True),
         ("no_window", "missing_evidence", "gpu_clearance_required", False),
         ("superseded", "cancelled", "superseded_before_submission", False),
@@ -153,6 +159,9 @@ def test_terminal_handoff(tmp_path, mode, status, reason, posts, monkeypatch):
         assert body["cockpit_campaign_id"] == f"crun-{SHA[:12]}"
         assert body["deployment"] == PIN
         assert (receipt.parent / "post-count").read_text() == "POST\n"
+    if mode == "partial":
+        assert body["counts"] == {"planned": 64, "admitted": 63, "distinct": 1}
+        assert body["coverage"]["paired"] == [1]
     if mode == "flat":
         assert body["rsi_handoff_sha256"] == "f" * 64
     disk = b"".join(path.read_bytes() for path in receipt.parent.iterdir() if path.is_file())

@@ -15,7 +15,8 @@ from jiuwenswarm.factory.release_gate.evidence import release_receipt
 
 REASONS = {
     'awaiting_submission', 'campaign_busy', 'campaign_identity_collision', 'campaign_interrupted',
-    'candidate_cap_invalid', 'candidate_measurement_missing', 'compiled_delivery_policy_mismatch',
+    'candidate_admission_incomplete', 'candidate_cap_invalid', 'candidate_measurement_missing',
+    'compiled_delivery_policy_mismatch',
     'compiled_model_pin_mismatch', 'planned_model_pin_mismatch',
     'deployment_changed_during_admission', 'deployment_sha_mismatch', 'deployment_unverified',
     'gpu_clearance_required', 'invalid_release_evidence', 'live_campaign_completion_missing',
