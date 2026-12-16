@@ -1,7 +1,7 @@
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { FileText } from 'lucide-react';
 import { cockpitApi, type BenchmarkDimensionKey, type BenchmarkProvenance,
-  type CockpitSnapshot, type LiveBenchmarkPoint } from './cockpitApi';
+  type CockpitModelCatalogPayload, type CockpitSnapshot, type LiveBenchmarkPoint } from './cockpitApi';
 import {
   benchmarkSourceLabel,
   benchmarkWaveLabel,
@@ -220,8 +220,29 @@ export function LiveBenchmarkingPage({
     repo_factory: false,
   });
   const [highlight, setHighlight] = useState<DualTooltipState | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
 
   const activeProfile = resolvedHw.profile;
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    cockpitApi
+      .getModels(ctrl.signal)
+      .then((data) => {
+        if (!ctrl.signal.aborted) setModelCatalog(data);
+      })
+      .catch(() => {
+        // Offline environments without /models retain static hardware profile labels
+      });
+    return () => ctrl.abort();
+  }, []);
+
+  const activeCatalogModels = useMemo(() => {
+    if (!modelCatalog?.models?.length) return [];
+    return modelCatalog.models.filter(
+      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(activeProfile.id),
+    );
+  }, [modelCatalog, activeProfile.id]);
   const isBluezoneSm89 = activeProfile.id === 'bluezone-sm89';
   const campaign = activeContinuousCampaign(snapshot);
   const continuousRunLabel = campaign
@@ -418,6 +439,17 @@ export function LiveBenchmarkingPage({
               </button>
             );
           })}
+          {activeCatalogModels.length > 0 && (
+            <span
+              className="ck-pill ck-pill-l2 ck-mono"
+              style={{ fontSize: 10 }}
+              data-testid="hardware-profile-catalog-models"
+              title={activeCatalogModels.map((m) => `${m.label} (${m.architecture})`).join(', ')}
+            >
+              Catalog ({activeCatalogModels.length}): {activeCatalogModels.slice(0, 3).map((m) => m.label).join(' · ')}
+              {activeCatalogModels.length > 3 ? ` +${activeCatalogModels.length - 3}` : ''}
+            </span>
+          )}
           {profileWave && profileReceipt ? (
             <a className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-hardware-profile-source"
               href={cockpitApi.waveArtifactUrl(profileWave.wave_id, profileReceipt)} target="_blank" rel="noreferrer">

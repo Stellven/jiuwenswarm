@@ -21,6 +21,11 @@ from jiuwenswarm.factory.cc_catalog import (
     build_cc_factory_catalog,
     ingest_external_repo_recipe,
 )
+from jiuwenswarm.factory.model_catalog import (
+    build_model_catalog,
+    default_registry_path,
+    register_model_entry,
+)
 from jiuwenswarm.factory.cockpit_adapters import (
     BridgeHttpError,
     CockpitAggregator,
@@ -300,6 +305,26 @@ class FactoryCockpitService:
         except ValueError as exc:
             raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
 
+    def _model_registry_path(self) -> Path:
+        roots = self.factory_adapter._extra_store_roots()
+        return default_registry_path(roots)
+
+    def models_catalog(self) -> dict[str, Any]:
+        payload = build_model_catalog(registry_path=self._model_registry_path())
+        return public_cockpit_value(payload, extra_secrets=self._secrets())
+
+    def register_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            entry = register_model_entry(payload, registry_path=self._model_registry_path())
+            catalog = build_model_catalog(registry_path=self._model_registry_path())
+            return public_cockpit_value({
+                'ok': True,
+                'entry': entry,
+                'catalog': catalog,
+            }, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, public_cockpit_value(str(exc), extra_secrets=self._secrets())) from None
+
 
 def attach_cockpit_routes(
     app: FastAPI,
@@ -455,6 +480,16 @@ def attach_cockpit_routes(
         check_origin(request)
         payload = await _read_optional_json(request, max_bytes=65536)
         return await call(resolved_service.cc_factory_ingest, payload)
+
+    @app.get(PREFIX + '/models')
+    async def cockpit_models_catalog():
+        return await call(resolved_service.models_catalog)
+
+    @app.post(PREFIX + '/models/register')
+    async def cockpit_models_register(request: Request):
+        check_origin(request)
+        payload = await _read_optional_json(request, max_bytes=32768)
+        return await call(resolved_service.register_model, payload)
 
     app.state.factory_cockpit_service = resolved_service
     return resolved_service
