@@ -505,7 +505,7 @@ def assemble(bundle, cache, recipes=None, jobs=None, tag=None, image=True, log=N
                 flags = [*flags, f'-D{dep["cmake_var"]}={slot / "deps" / dep["name"]}']
             build = slot / 'build'
             record['warm'] = (build / 'CMakeCache.txt').is_file()
-            jobs = int(jobs or os.environ.get('FACTORY_LAB_BUILD_JOBS') or min(os.cpu_count() or 4, 12))
+            jobs = int(jobs or os.environ.get('FACTORY_LAB_BUILD_JOBS') or min(os.cpu_count() or 4, 24))
             record['jobs'] = jobs
             nice = ['nice', '-n', '10'] if shutil.which('nice') else []
 

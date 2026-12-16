@@ -1398,6 +1398,8 @@ async def execute_wave(spec, directory):
     failures = []
     builds = directory / 'builds'
     builds.mkdir()
+    warm_cache = builds / '.warm-cache'
+    warm_cache.mkdir(mode=0o700)
     for row in deliveries:
         if measured:
             tree = row['source']['head_tree']
@@ -1410,17 +1412,25 @@ async def execute_wave(spec, directory):
             head_trees.add(tree)
         if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
             raise ValueError('Lab source bundle changed after batch admission')
-        # Only this candidate's scratch directory is writable by its build.
+        # Reuse a wave-scoped warm CMake/NVCC cache so unchanged object files are not
+        # recompiled from scratch per candidate, then stage each candidate's immutable
+        # app bundle into its own per-candidate directory for evidence custody.
         cache = builds / f".{row['id']}"
         cache.mkdir(mode=0o700)
         try:
             build = await asyncio.to_thread(
                 lab_python, 'jiuwenswarm.factory.gui_wave_lab',
-                ('build', row['bundle'], cache, cuda, *(['fresh'] if measured else [])),
+                ('build', row['bundle'], warm_cache, cuda, *(['fresh'] if measured else [])),
                 readonly=(row['bundle'], cuda),
-                writable=(cache,), timeout=7200,
+                writable=(warm_cache,), timeout=7200,
             )
-            binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
+            built_app = Path(build['app']).resolve(strict=True)
+            if not built_app.is_relative_to(warm_cache.resolve()):
+                raise ValueError('Isolated build returned an invalid app directory')
+            staged_app = cache / 'app'
+            shutil.copytree(built_app, staged_app)
+            build['app'] = str(staged_app)
+            binary = (staged_app / 'llama-server').resolve(strict=True)
             if not binary.is_relative_to(cache) or not binary.is_file():
                 raise ValueError('Isolated build returned an invalid executable path')
             if lab_build.sha256_file(binary) != build['executable_sha256']:
