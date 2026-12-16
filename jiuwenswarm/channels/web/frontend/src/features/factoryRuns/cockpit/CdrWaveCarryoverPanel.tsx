@@ -264,6 +264,13 @@ export function CdrWaveCarryoverPanel({
               <span>
                 Wave Detail: <strong>{activeWave.label}</strong>
               </span>
+              <span
+                className={`ck-pill ${activeWave.status === 'running' ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
+                style={{ fontSize: 9.8, fontWeight: 700 }}
+                data-testid="wave-freshness-badge"
+              >
+                {activeWave.status === 'running' ? '● LIVE RUN' : 'HISTORICAL'}
+              </span>
               {activeWave.status === 'failed' && (
                 <span className="ck-pill ck-pill-danger" data-testid="factory-runs-wave-status" data-variant="failed">
                   Failed · retained evidence

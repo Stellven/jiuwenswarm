@@ -841,7 +841,7 @@ export function CdrWaveIntakeCard({
             </label>
 
             <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              Dimension Shape (C × D × R)
+              Shape Override <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
               <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
                 {PRESET_SHAPES.map((s) => (
                   <button
@@ -1207,41 +1207,77 @@ export function CdrWaveIntakeCard({
                 </label>
 
                 <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
-                  Deliveries per run (N)
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    aria-label="Deliveries per run (N)"
-                    value={deliveriesDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (!/^\d*$/.test(raw)) return;
-                      setDeliveriesDraft(raw);
-                      if (raw !== '') {
-                        const parsed = Number(raw);
-                        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4096) {
-                          setDeliveriesPerRun(parsed);
+                  Delivery Size per run (N)
+                  <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Deliveries per run (N)"
+                      value={deliveriesDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!/^\d*$/.test(raw)) return;
+                        setDeliveriesDraft(raw);
+                        if (raw !== '') {
+                          const parsed = Number(raw);
+                          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4096) {
+                            setDeliveriesPerRun(parsed);
+                          }
                         }
-                      }
-                    }}
-                    onBlur={() => {
-                      const clamped = Math.max(1, Math.min(4096, Number(deliveriesDraft) || 32));
-                      setDeliveriesPerRun(clamped);
-                      setDeliveriesDraft(String(clamped));
-                    }}
-                    style={{
-                      width: '100%',
-                      marginTop: 4,
-                      padding: '4px 8px',
-                      borderRadius: 6,
-                      border: '1px solid #86efac',
-                      fontSize: 11.2,
-                      fontWeight: 700,
-                      fontFamily: 'SF Mono,Menlo,monospace',
-                    }}
-                    data-testid="continuous-run-deliveries-n"
-                  />
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(1, Math.min(4096, Number(deliveriesDraft) || 32));
+                        setDeliveriesPerRun(clamped);
+                        setDeliveriesDraft(String(clamped));
+                      }}
+                      style={{
+                        width: 60,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        border: '1px solid #86efac',
+                        fontSize: 11.2,
+                        fontWeight: 700,
+                        fontFamily: 'SF Mono,Menlo,monospace',
+                      }}
+                      data-testid="continuous-run-deliveries-n"
+                    />
+                    {[8, 16, 32, 64].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`ck-sub-btn ${deliveriesPerRun === n ? 'on-l2' : ''}`}
+                        style={{ padding: '3px 7px', fontSize: 10 }}
+                        onClick={() => {
+                          setDeliveriesPerRun(n);
+                          setDeliveriesDraft(String(n));
+                        }}
+                      >
+                        N={n}
+                      </button>
+                    ))}
+                  </div>
                 </label>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 10.6,
+                  lineHeight: 1.45,
+                  color: '#1e3a8a',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 7,
+                  padding: '7px 10px',
+                }}
+                data-testid="cdr-delivery-size-explainer"
+              >
+                <strong>How Delivery Size (N={deliveriesPerRun}) works:</strong> CC actors author{' '}
+                <strong># Patches</strong> across disjoint <code>C × D × R</code> slots, expanding into{' '}
+                <strong># Combinations</strong>. Before compiling or using GPU time, the scheduler runs{' '}
+                <strong>3 filters</strong> — <strong>1st Filter (Traits)</strong>,{' '}
+                <strong>2nd Filter (Ledger &amp; VRAM)</strong>, and <strong>3rd Filter (Roofline + RSI)</strong> — and
+                sends only the top <strong>{deliveriesPerRun}</strong> combinations to Lab for real GPU{' '}
+                <strong>Predicted vs Actual</strong> measurement. Pick smaller N for faster iteration or larger N for wider search.
               </div>
 
               <label

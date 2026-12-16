@@ -1248,7 +1248,14 @@ class FactoryLoopAdapter:
                 children = sorted(root.iterdir(), key=lambda p: p.name)
             except OSError:
                 return
-            managed = [child for child in children[80:] if child.name.startswith('gui-wave-')]
+            managed = [
+                child for child in children[80:]
+                if child.name.startswith(('gui-wave-', 'wave-', 'cdr-'))
+                or (child.is_dir() and any(
+                    (child / marker).is_file()
+                    for marker in ('cdr-filter-report.json', 'wave-handoff.json', 'predicted-heatmap.json', 'lab-report.json')
+                ))
+            ]
             for child in [*children[:80], *managed]:
                 if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
                     continue
@@ -1893,6 +1900,18 @@ class FactoryLoopAdapter:
                                 hydrated['heatmap'] = payload['heatmap']
                             hydrated['source'] = 'cdr_report'
                             payload = hydrated
+                if 'funnel' in payload and isinstance(payload['funnel'], dict) and payload['funnel'].get('patch_count') is None:
+                    slots_list = payload.get('slots') if isinstance(payload.get('slots'), list) else []
+                    inferred_patches = 0
+                    for sl in slots_list:
+                        if not isinstance(sl, dict):
+                            continue
+                        opts = sl.get('options') if isinstance(sl.get('options'), list) else []
+                        for opt in opts:
+                            name = opt if isinstance(opt, str) else (opt.get('name') if isinstance(opt, dict) else '')
+                            if str(name).strip().lower() not in {'', 'stock', 'base', 'default'}:
+                                inferred_patches += 1
+                    payload['funnel']['patch_count'] = inferred_patches or int(payload['funnel'].get('unique_source_builds') or 0)
                 return payload
 
         # Fallback for historical waves recorded prior to cdr-filter-report.json
@@ -1952,6 +1971,13 @@ class FactoryLoopAdapter:
                 {'dimension': 'runtime', 'slot_id': 'R_runtime', 'option_count': len(r_opts), 'options': r_opts},
             ],
             'funnel': {
+                'patch_count': max(
+                    len(c_opts),
+                    sum(
+                        sum(1 for opt in opts if str(opt).strip().lower() not in {'', 'stock', 'base', 'default'})
+                        for opts in (c_opts, d_opts, r_opts)
+                    ),
+                ),
                 'raw_total': raw_total,
                 'rejected_traits': None,
                 'after_traits': None,
