@@ -976,6 +976,176 @@ class FactoryLoopAdapter:
                 return f'{stage.title()} · {phase.replace("_", " ").title()}' if phase in phases else stage.title()
         return None
 
+    @staticmethod
+    def _retained_campaign_batch_progress(root: Path, campaign: dict[str, Any]) -> dict[str, Any] | None:
+        if isinstance(campaign.get('batch_progress'), dict) and campaign['batch_progress']:
+            return campaign['batch_progress']
+        campaign_id = campaign.get('campaign_id')
+        iteration = campaign.get('current_iteration') or 1
+        wave_name = campaign.get('wave_id') or (f'gui-wave-{campaign_id}-iter{iteration}' if campaign_id else None)
+        if not wave_name:
+            return None
+        wave = root / str(wave_name)
+        if wave.is_symlink() or not wave.is_dir():
+            return None
+
+        # Explicit wave-progress.json receipt if written by executor
+        explicit = _read_json_file(wave / 'wave-progress.json')
+        if isinstance(explicit, dict) and any(
+            k in explicit for k in ('planning_batch_current', 'active_parallel_builders', 'tier1_completed')
+        ):
+            return explicit
+
+        deliveries_target = int(campaign.get('deliveries_per_run') or 0)
+        batch_files = sorted(p for p in wave.glob('batch-*.json') if not p.is_symlink() and p.is_file())
+        intent_dirs = sorted(p for p in wave.glob('intent-*') if not p.is_symlink() and p.is_dir())
+        planner_dirs = sorted(p for p in wave.glob('planner-*') if not p.is_symlink() and p.is_dir())
+        sched_dirs = sorted(p for p in wave.glob('scheduler-*') if not p.is_symlink() and p.is_dir())
+
+        planning_total = max(len(batch_files), len(planner_dirs), len(intent_dirs))
+        planning_current = 0
+        warm_cache_hits = 0
+        active_builders = 0
+        build_completed = 0
+        build_total = 0
+
+        for bf in batch_files:
+            doc = _read_json_file(bf)
+            if not isinstance(doc, dict):
+                continue
+            if doc.get('admitted') or doc.get('status') in {'completed', 'succeeded', 'admitted', 'running'}:
+                planning_current += 1
+            if doc.get('cache_hit') or doc.get('warm_build_cache_hit'):
+                warm_cache_hits += 1
+            for item in (doc.get('deliveries') or doc.get('builds') or []):
+                if not isinstance(item, dict):
+                    continue
+                build_total += 1
+                if item.get('cache_hit') or item.get('reused_binary') or item.get('warm_cache'):
+                    warm_cache_hits += 1
+                st = str(item.get('status') or item.get('state') or '').lower()
+                if st in {'running', 'building'}:
+                    active_builders += 1
+                elif st in {'completed', 'succeeded', 'built', 'sealed'}:
+                    build_completed += 1
+
+        if planning_current == 0 and planner_dirs:
+            for pd in planner_dirs:
+                st = _read_json_file(pd / 'status.json')
+                if isinstance(st, dict) and st.get('state') in {'running', 'succeeded', 'completed'}:
+                    planning_current += 1
+
+        for sd in sched_dirs:
+            st = _read_json_file(sd / 'status.json')
+            if isinstance(st, dict):
+                state = str(st.get('state') or '').lower()
+                if state == 'running':
+                    active_builders += 1
+                elif state in {'succeeded', 'completed'}:
+                    build_completed += 1
+                build_total = max(build_total, build_completed + active_builders)
+                if isinstance(st.get('warm_build_cache_hits'), int):
+                    warm_cache_hits = max(warm_cache_hits, st['warm_build_cache_hits'])
+
+        lab_dir = wave / 'lab'
+        tier1_done = 0
+        tier2_done = 0
+        if lab_dir.is_dir() and not lab_dir.is_symlink():
+            tier1_done = sum(1 for p in lab_dir.glob('*-tier1.json') if not p.is_symlink() and p.is_file())
+            tier2_done = sum(1 for p in lab_dir.glob('*-tier2.json') if not p.is_symlink() and p.is_file())
+
+        if planning_total == 0 and active_builders == 0 and build_completed == 0 and tier1_done == 0 and tier2_done == 0:
+            return None
+
+        tier_total = max(deliveries_target, build_total, tier1_done, tier2_done)
+        parts: list[str] = []
+        if planning_total > 0:
+            parts.append(f'Planning batch {max(1, planning_current)}/{planning_total}')
+        if active_builders > 0 or build_completed > 0:
+            parts.append(f'{active_builders} active builders ({build_completed}/{max(build_total, build_completed)} built)')
+        if warm_cache_hits > 0:
+            parts.append(f'{warm_cache_hits} warm cache hits')
+        if tier1_done > 0 or tier2_done > 0:
+            parts.append(f'Lab T1 {tier1_done}/{tier_total} · T2 {tier2_done}/{tier_total}')
+
+        return {
+            'planning_batch_current': max(1, planning_current) if planning_total > 0 else 0,
+            'planning_batch_total': planning_total,
+            'active_parallel_builders': active_builders,
+            'build_completed': build_completed,
+            'build_total': max(build_total, build_completed, deliveries_target),
+            'warm_build_cache_hits': warm_cache_hits,
+            'tier1_completed': tier1_done,
+            'tier1_total': tier_total,
+            'tier2_completed': tier2_done,
+            'tier2_total': tier_total,
+            'stage_label': ' · '.join(parts) if parts else 'Preparing wave batches',
+        }
+
+    @staticmethod
+    def _detect_bridge_diagnostic(root: Path | None, campaign: dict[str, Any]) -> dict[str, Any] | None:
+        if isinstance(campaign.get('bridge_diagnostic'), dict) and campaign['bridge_diagnostic']:
+            return campaign['bridge_diagnostic']
+
+        signals: list[str] = []
+        if isinstance(campaign.get('error'), str) and campaign['error'].strip():
+            signals.append(campaign['error'].strip())
+        for it in (campaign.get('iterations') or []):
+            if isinstance(it, dict) and isinstance(it.get('note'), str) and it['note'].strip():
+                signals.append(it['note'].strip())
+        for att in (campaign.get('wave_attempts') or []):
+            if isinstance(att, dict):
+                for key in ('reason', 'error', 'detail', 'message'):
+                    val = att.get(key)
+                    if isinstance(val, str) and val.strip():
+                        signals.append(val.strip())
+
+        if root is not None:
+            campaign_id = campaign.get('campaign_id')
+            iteration = campaign.get('current_iteration') or 1
+            wave_name = campaign.get('wave_id') or (f'gui-wave-{campaign_id}-iter{iteration}' if campaign_id else None)
+            if wave_name:
+                wave = root / str(wave_name)
+                if wave.is_dir() and not wave.is_symlink():
+                    for stage in ('intent', 'planner', 'scheduler'):
+                        for folder in wave.glob(f'{stage}-*'):
+                            st = _read_json_file(folder / 'status.json') if not folder.is_symlink() else None
+                            if isinstance(st, dict):
+                                for key in ('error', 'detail', 'reason', 'message'):
+                                    val = st.get(key)
+                                    if isinstance(val, str) and val.strip():
+                                        signals.append(val.strip())
+
+        bridge_re = re.compile(
+            r'provider_error\s*:\s*TURN_FAILED|TURN_FAILED|18768|workspace credit|credit[s]?\s+(deplet|exhaust)|insufficient[_\s]+quota|quota\s+(exceed|deplet|exhaust)',
+            re.IGNORECASE,
+        )
+        matched = [s for s in signals if bridge_re.search(s)]
+        if not matched:
+            return None
+
+        quota_re = re.compile(r'credit|quota|402|billing|deplet|exhaust', re.IGNORECASE)
+        is_quota = any(quota_re.search(s) for s in matched)
+        return {
+            'code': 'model_bridge_quota_depleted' if is_quota else 'model_bridge_turn_failed',
+            'severity': 'error',
+            'endpoint': 'http://127.0.0.1:18768',
+            'failure_count': len(matched),
+            'summary': (
+                'Local model bridge (:18768) reported workspace credit/quota depletion (provider_error:TURN_FAILED).'
+                if is_quota
+                else 'Local model bridge (:18768) returned repeated provider_error:TURN_FAILED responses.'
+            ),
+            'guidance': (
+                'Replenish workspace credits or switch the active model route on :18768 (studio-route.env), '
+                'then resume or restart the continuous run — retries will keep failing until quota is restored.'
+                if is_quota
+                else 'Inspect the local :18768 model bridge health/logs and upstream provider quota, '
+                'then pause/resume the wave once provider turns succeed.'
+            ),
+            'raw_error': matched[-1][:180],
+        }
+
     def _retained_campaigns(self, exclude=()) -> list[dict[str, Any]]:
         campaigns: dict[str, dict[str, Any]] = {}
         roots = {}
@@ -999,11 +1169,20 @@ class FactoryLoopAdapter:
                     if previous is not None and previous['updated_at'] >= updated:
                         continue
                     active = campaign['status'] in {'running', 'stopping_after_current'}
-                    phase = self._retained_campaign_phase(path.parent.parent, campaign) if active else None
-                    retained = dict(campaign, phase=phase, observed=True,
-                                    iterations=engineering_report._records(campaign.get('iterations')))
+                    wave_root = path.parent.parent
+                    phase = self._retained_campaign_phase(wave_root, campaign) if active else None
+                    batch_progress = self._retained_campaign_batch_progress(wave_root, campaign)
+                    bridge_diag = self._detect_bridge_diagnostic(wave_root, campaign)
+                    retained = dict(
+                        campaign,
+                        phase=phase,
+                        observed=True,
+                        **({'batch_progress': batch_progress} if batch_progress else {}),
+                        **({'bridge_diagnostic': bridge_diag} if bridge_diag else {}),
+                        iterations=engineering_report._records(campaign.get('iterations')),
+                    )
                     campaigns[path.stem] = retained
-                    roots[path.stem] = path.parent.parent
+                    roots[path.stem] = wave_root
         # A long-running campaign can predate a full page of failed launches.
         ordered = sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)
         recent = ordered[:16]
@@ -3614,6 +3793,20 @@ class ContinuousRunController:
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
 
+        raw_wq = payload.get('weight_quant')
+        weight_quant: str | None = None
+        if raw_wq is not None and str(raw_wq).strip() and str(raw_wq).strip().lower() != 'auto':
+            weight_quant = str(raw_wq).strip()
+            if weight_quant not in {'Q4_K_M', 'Q2_K', 'IQ2_XS', 'MXFP4'}:
+                raise ValueError(f'Unsupported weight_quant: {weight_quant}')
+
+        raw_kv = payload.get('kv_cache')
+        kv_cache: str | None = None
+        if raw_kv is not None and str(raw_kv).strip() and str(raw_kv).strip().lower() != 'auto':
+            kv_cache = str(raw_kv).strip()
+            if kv_cache not in {'f16', 'q8_0', 'q4_0'}:
+                raise ValueError(f'Unsupported kv_cache: {kv_cache}')
+
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         if release_gate:
@@ -3650,6 +3843,8 @@ class ContinuousRunController:
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
             'total_deliveries_budget': iterations_k * deliveries_per_run,
+            **({'weight_quant': weight_quant} if weight_quant else {}),
+            **({'kv_cache': kv_cache} if kv_cache else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
@@ -3822,6 +4017,8 @@ class ContinuousRunController:
                     'target_profile': camp['target_profile'],
                     'dimension_shape': camp['dimension_shape'],
                     'deliveries_per_run': camp['deliveries_per_run'],
+                    **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
+                    **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
@@ -3969,6 +4166,16 @@ class ContinuousRunController:
         if self._wave_executor is not None:
             campaigns = [attempts.with_history(self._wave_executor.root, row, managed=True)
                          if row.get('wave_attempts') else row for row in campaigns]
+        wave_root_for_managed = self._wave_executor.root if self._wave_executor is not None else None
+        for row in campaigns:
+            if wave_root_for_managed is not None and not row.get('batch_progress'):
+                bp = FactoryLoopAdapter._retained_campaign_batch_progress(wave_root_for_managed, row)
+                if bp:
+                    row['batch_progress'] = bp
+            if not row.get('bridge_diagnostic'):
+                bd = FactoryLoopAdapter._detect_bridge_diagnostic(wave_root_for_managed, row)
+                if bd:
+                    row['bridge_diagnostic'] = bd
         if self.release_campaigns is not None:
             for row in self.release_campaigns.recent():
                 if row['campaign_id'] not in managed_ids:
