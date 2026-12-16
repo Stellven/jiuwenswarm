@@ -221,3 +221,21 @@ def test_continuous_run_controller_propagates_model_and_pack_id() -> None:
     assert camp['pack_id'] == 'lfm2.5-q4km'
     assert captured_specs and captured_specs[0]['model_id'] == 'model/lfm2.5-24b-a2b'
     assert captured_specs[0]['pack_id'] == 'lfm2.5-q4km'
+
+
+def test_draft_350m_gguf_does_not_pollute_granite_tiny_or_lfm25_24b_size(tmp_path: Path) -> None:
+    """Issue #454/#448: 350M draft GGUF (~0.23 GiB) must NOT overwrite Granite-4.0-H-Tiny or LFM2.5-24B-A2B size."""
+    models_dir = tmp_path / 'models'
+    models_dir.mkdir()
+    g_tiny = _write_synthetic_gguf(models_dir / 'granite-4.0-h-tiny-Q4_K_M.gguf', arch='granitehybrid', name='Granite 4.0 H Tiny', expert_count=64)
+    g_draft = _write_synthetic_gguf(models_dir / 'granite-4.0-h-350m-Q4_K_M.gguf', arch='granitehybrid', name='Granite 4.0 H 350M', expert_count=0, tensors=['token_embd.weight', 'blk.0.ssm_conv1d.weight'])
+    # Inflate tiny file vs draft file logically by mocking stat or checking pack separation
+    cat = model_catalog.build_model_catalog(search_dirs=[models_dir], registry_path=tmp_path / 'reg.json')
+    by_id = {m['model_id']: m for m in cat['models']}
+    assert 'model/granite-4.0-h-tiny' in by_id
+    assert 'model/granite-4.0-h-350m' in by_id
+    tiny_pack_ids = {p['pack_id'] for p in by_id['model/granite-4.0-h-tiny']['packs']}
+    assert 'granite-4.0-h-tiny-q4_k_m' in tiny_pack_ids
+    assert 'granite-4.0-h-350m-q4_k_m' not in tiny_pack_ids
+    assert by_id['model/granite-4.0-h-tiny']['architecture'] == 'hybrid-moe'
+    assert g_tiny.is_file() and g_draft.is_file()

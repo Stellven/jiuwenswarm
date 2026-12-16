@@ -163,6 +163,7 @@ def test_cockpit_new_wave_validation(cockpit):
     feedback = form.get_by_test_id("factory-runs-wave-intake-feedback")
 
     form.get_by_test_id("intake-mode-single").click()
+    form.get_by_test_id("cdr-advanced-overrides-toggle").click()
     shape = form.get_by_role("textbox", name="Custom C x D x R shape")
     single_submit = form.get_by_test_id("factory-runs-wave-intake-submit")
     prompt.fill("Improve verified decode throughput.")

@@ -457,6 +457,7 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             _open_intake(page, origin)
             page.get_by_test_id('wave-intake-profile').select_option('bluezone-sm89')
             page.get_by_test_id('factory-runs-wave-intake-prompt').fill(PROMPT)
+            page.get_by_test_id('cdr-advanced-overrides-toggle').click()
             page.get_by_test_id('wave-shape-input').fill('2x1x1')
             page.get_by_test_id('intake-mode-single').click()
             with page.expect_response(lambda result: result.request.method == 'POST' and result.url.endswith(RUNS)) as post:
