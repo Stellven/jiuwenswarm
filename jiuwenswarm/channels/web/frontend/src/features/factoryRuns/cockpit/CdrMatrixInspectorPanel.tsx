@@ -20,10 +20,13 @@ export function CdrMatrixInspectorPanel({
   waves,
   activeProfile,
 }: CdrMatrixInspectorPanelProps) {
-  const scopedWaves = useMemo(
-    () => (waves ?? []).filter((w) => matchesBenchmarkScope(w, activeProfile)),
-    [waves, activeProfile],
-  );
+  const scopedWaves = useMemo(() => {
+    const all = waves ?? [];
+    const matching = all.filter((w) => matchesBenchmarkScope(w, activeProfile));
+    const others = all.filter((w) => !matchesBenchmarkScope(w, activeProfile));
+    // Include all waves (other models on the same or different targets remain inspectable)
+    return [...matching, ...others];
+  }, [waves, activeProfile]);
   const [selectedWaveId, setSelectedWaveId] = useState<string>('');
   const [report, setReport] = useState<WaveCdrReportPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
