@@ -1931,11 +1931,71 @@ def _resolve_footage_target(target: str | Path) -> Path:
 REPLANNER_INVOKE = None  # injectable async invoke(prompt, system) hook for deterministic replanning tests
 
 
-async def _jiuwen_replan_invoke(prompt, system):
-    """Invoke the configured model for one tool-free, bounded scheduler replan round."""
+_TRANSIENT_API_STATUSES = frozenset({502, 503, 504})
+_TRANSIENT_API_ERROR_NAMES = frozenset({
+    'TimeoutException', 'ReadTimeout', 'ConnectTimeout', 'WriteTimeout', 'PoolTimeout',
+    'ConnectError', 'RemoteProtocolError', 'APITimeoutError', 'APIConnectionError', 'ServiceUnavailableError',
+})
+_NON_RETRYABLE_API_ERROR_NAMES = frozenset({
+    'ModelReplyError', 'ValueError', 'TypeError', 'KeyError', 'AttributeError', 'PermissionError',
+})
+_HTTP_FAILURE = re.compile(
+    r'\b(?:http(?:/[0-9.]+)?|status(?:[_\s]?code)?|error\s+code)\s*[:=]?\s*([45][0-9]{2})\b', re.I,
+)
+_TRANSIENT_MESSAGE = re.compile(
+    r'\b(?:bad\s+gateway|service\s+unavailable|gateway\s+timeout|TimeoutError|ReadTimeout|ConnectTimeout|'
+    r'APITimeoutError|ConnectionError|ConnectionResetError|ConnectionRefusedError|APIConnectionError|'
+    r'RemoteProtocolError|ServiceUnavailableError|RUNTIME_TIMEOUT|RUNTIME_DISCONNECTED)\b', re.I,
+)
+
+
+def _classify_api_error(exc: BaseException) -> tuple[str, int | None, bool]:
+    """Keep only error type, HTTP status and retryability across the sanitized model boundary."""
+    source_type = type(exc).__name__
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    transient = False
+    while cur is not None and id(cur) not in seen and len(seen) < 8:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__
+        source = getattr(cur, 'source_exception_type', None)
+        if (isinstance(cur, (ValueError, TypeError, KeyError, AttributeError, PermissionError))
+                or cls_name in _NON_RETRYABLE_API_ERROR_NAMES
+                or isinstance(source, str) and source in _NON_RETRYABLE_API_ERROR_NAMES):
+            return source_type, None, False
+        status = getattr(cur, 'status_code', None)
+        if status is None:
+            status = getattr(getattr(cur, 'response', None), 'status_code', None)
+        if isinstance(status, str) and re.fullmatch(r'[45][0-9]{2}', status):
+            status = int(status)
+        flag = getattr(cur, 'retryable', None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return source_type, status, flag is not False and status in _TRANSIENT_API_STATUSES
+        if flag is False:
+            return source_type, None, False
+        if type(cur) is RuntimeError:
+            message = str(cur)
+            if re.search(r'\b(?:ModelReplyError|ValueError|TypeError|KeyError|AttributeError|PermissionError)\s*:', message):
+                return source_type, None, False
+            if match := _HTTP_FAILURE.search(message):
+                status = int(match[1])
+                return source_type, status, status in _TRANSIENT_API_STATUSES
+            if re.search(r'\b4[0-9]{2}\b', message):
+                return source_type, None, False
+            transient |= bool(_TRANSIENT_MESSAGE.search(message))
+        if cls_name == 'CodexError':
+            transient |= str(getattr(cur, 'code', None) or cur).strip() in {'RUNTIME_TIMEOUT', 'RUNTIME_DISCONNECTED'}
+        transient |= flag is True or isinstance(cur, (TimeoutError, ConnectionError)) or cls_name in _TRANSIENT_API_ERROR_NAMES
+        cur = cur.__cause__
+    return source_type, None, transient
+
+
+async def _jiuwen_replan_invoke(prompt, system, *, caller_label: str = 'Scheduler'):
+    """Invoke the configured model for one tool-free, bounded planning or compilation round."""
     from .agent_runtime import model_api_settings
     from .redact import sanitize
 
+    label = (caller_label or 'Scheduler').strip() or 'Scheduler'
     api_key, base_url, model_name = model_api_settings('planner')
     from openjiuwen.core.foundation.llm import init_model
 
@@ -1946,12 +2006,23 @@ async def _jiuwen_replan_invoke(prompt, system):
             response = await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
     except Exception as exc:
         detail = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=secrets)
-        raise RuntimeError(f'Scheduler model API failed: {detail}') from None
+        source_type, status_code, retryable = _classify_api_error(exc)
+        err = RuntimeError(f'{label} model API failed: {detail}')
+        err.source_exception_type = source_type  # type: ignore[attr-defined]
+        if status_code is not None:
+            err.status_code = status_code  # type: ignore[attr-defined]
+        err.retryable = retryable  # type: ignore[attr-defined]
+        raise err from None
     if response.tool_calls:
-        raise ValueError('The scheduler replanner requires a text response')
+        if label == 'Scheduler':
+            raise ValueError('The scheduler replanner requires a text response')
+        raise ValueError(f'{label} requires a text response')
     identity = dict(requested=model_name, effective=response.response_model, basis='configured Factory model API')
     usage = response.usage_metadata.model_dump(mode='json') if response.usage_metadata else None
-    return dict(text=sanitize(response.content, extra_secrets=secrets), identity=identity, usage=usage)
+    return sanitize(
+        dict(text=response.content, identity=identity, usage=usage),
+        extra_secrets=secrets,
+    )
 
 
 def _resolve_task_handoff(task, contract, home=None):

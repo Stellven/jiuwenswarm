@@ -15,9 +15,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable
 import contextlib
+import contextvars
+import functools
 import hashlib
 import importlib.util
+import inspect
 import json
+import math
 import os
 from pathlib import Path, PurePath
 import re
@@ -38,12 +42,16 @@ ROUNDS = 3
 MAX_DELIVERIES = 4096
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
+INSPECT_TYPES_BATCH_SIZE = 64
+DEFAULT_TRANSIENT_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_S = 0.5
 RESOURCE_ID = re.compile(r'[a-z0-9][a-z0-9-]*')
 RESOURCE_ROLES = {
     'doc': ('reference', 'design_spec', 'paper', 'policy_note', 'benchmark_spec'),
     'dataset': ('validation_other', 'speed_prompts', 'quality_eval', 'calibration_ranking'),
     'code-dir': ('local_project', 'patched_engine', 'reference_impl'),
 }
+_STDLIB_TO_THREAD = asyncio.to_thread
 INTENT_ID = re.compile(r'^intent-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$')
 DEFAULT_TARGET = 'spec/muse-spark-open-on-dgx-spark/target'
 
@@ -121,10 +129,77 @@ class ModelReplyError(RuntimeError):
     """The injected model adapter returned something other than ``{"text": str}``."""
 
 
+class RunCancelledError(RuntimeError):
+    """Raised inside synchronous worker threads when cooperative cancellation is requested."""
+
+
+TERMINAL_STATES = frozenset({'succeeded', 'failed', 'rejected', 'clarification_required', 'cancelled'})
+_NON_CANCELLED_TERMINAL_STATES = frozenset({'succeeded', 'failed', 'rejected', 'clarification_required'})
+
+
 _REPLACE_ATTEMPTS = 150
 _RUN_FILE_LOCK = threading.RLock()
 _SCRIPT_IMPORT_LOCK = threading.Lock()
 _SCRIPT_CACHE: dict[Path, Any] = {}
+_DOCTOR_CACHE_LOCK = threading.Lock()
+_DOCTOR_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_SYSTEM_PROMPT_CACHE_LOCK = threading.Lock()
+_SYSTEM_PROMPT_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+_FINGERPRINT_SKIP_DIRS = frozenset({'.git', '__pycache__', 'validation', '.pytest_cache'})
+_FINGERPRINT_SUFFIXES = frozenset({'.yaml', '.yml', '.json', '.py', '.md'})
+
+
+def clear_doctor_cache() -> None:
+    """Clear the in-process ``doctor()`` readiness cache."""
+    with _DOCTOR_CACHE_LOCK:
+        _DOCTOR_CACHE.clear()
+
+
+def clear_system_prompt_cache() -> None:
+    """Clear the in-process ``build_system_prompt()`` cache."""
+    with _SYSTEM_PROMPT_CACHE_LOCK:
+        _SYSTEM_PROMPT_CACHE.clear()
+
+
+def _files_content_fingerprint(paths: Iterable[Path]) -> tuple[tuple[str, str], ...]:
+    """Content SHA-256 fingerprint of static prompt reference files (immune to same-mtime equal-size overwrites)."""
+    items: list[tuple[str, str]] = []
+    for path in paths:
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            items.append((path.name, digest))
+        except OSError:
+            items.append((path.name, 'missing'))
+    return tuple(items)
+
+
+def _ontology_fingerprint(onto: Path) -> str:
+    """Content SHA-256 fingerprint of ontology rules, schemas, targets, and scripts affecting ``doctor()``."""
+    if not onto.is_dir():
+        return 'missing'
+    entries: list[tuple[str, str]] = []
+    compiler_dir = onto / 'compiler'
+    for dirpath, dirnames, filenames in os.walk(onto):
+        current = Path(dirpath)
+        skip_examples = current == compiler_dir
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _FINGERPRINT_SKIP_DIRS and not (skip_examples and d == 'examples')
+        )
+        for fname in sorted(filenames):
+            fpath = current / fname
+            if fpath.suffix.lower() not in _FINGERPRINT_SUFFIXES:
+                continue
+            try:
+                digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            rel = fpath.relative_to(onto).as_posix()
+            entries.append((rel, digest))
+    hasher = hashlib.sha256()
+    for rel, digest in entries:
+        hasher.update(f'{rel}\0{digest}\n'.encode('utf-8'))
+    return hasher.hexdigest()
 
 
 def _repo_policy(ontology_dir: str | Path | None = None):
@@ -218,7 +293,13 @@ def read_run_text(path: Path) -> str | None:
     return None
 
 
-def _run_cli(args: list[str], *, onto: Path | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    *,
+    onto: Path | None = None,
+    timeout: int = 120,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
     base = ontology_root(onto)
     cli_path = compiler_cli(base)
     env = {
@@ -227,43 +308,123 @@ def _run_cli(args: list[str], *, onto: Path | None = None, timeout: int = 120) -
         'PYTHONIOENCODING': 'utf-8',
         'PYTHONUTF8': '1',
     }
-    return subprocess.run(
-        [sys.executable, '-B', str(cli_path), *args],
+    cmd = [sys.executable, '-B', str(cli_path), *args]
+    if cancel_event is None:
+        return subprocess.run(
+            cmd,
+            cwd=str(base.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=timeout,
+            check=False,
+        )
+    if cancel_event.is_set():
+        raise RunCancelledError('Intent compilation cancelled')
+    proc = subprocess.Popen(
+        cmd,
         cwd=str(base.parent),
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding='utf-8',
-        timeout=timeout,
-        check=False,
     )
+    deadline = time.monotonic() + float(timeout) if timeout is not None else None
+    try:
+        while True:
+            if cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                raise RunCancelledError('Intent compilation cancelled')
+            step = 0.05
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+                step = min(step, rem)
+            try:
+                out, err = proc.communicate(timeout=step)
+                return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.communicate(timeout=2.0)
+        raise
 
 
-def doctor(*, ontology_dir: str | Path | None = None, target: str = DEFAULT_TARGET) -> dict[str, Any]:
-    """Run ``intent_compile.py doctor`` and return structured readiness."""
+def _call_run_cli(
+    args: list[str],
+    *,
+    onto: Path | None = None,
+    timeout: int = 120,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Invoke ``_run_cli`` passing ``cancel_event`` when supported (preserving monkeypatched test stubs)."""
+    if cancel_event is not None:
+        if cancel_event.is_set():
+            raise RunCancelledError('Intent compilation cancelled')
+        params = inspect.signature(_run_cli).parameters
+        if 'cancel_event' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return _run_cli(args, onto=onto, timeout=timeout, cancel_event=cancel_event)
+    return _run_cli(args, onto=onto, timeout=timeout)
+
+
+def doctor(
+    *,
+    ontology_dir: str | Path | None = None,
+    target: str = DEFAULT_TARGET,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Run ``intent_compile.py doctor`` and return structured readiness (cached by ontology fingerprint)."""
     onto = ontology_root(ontology_dir)
+    cache_key: tuple[str, str, str] | None = None
+    if use_cache:
+        cache_key = (str(onto), target, _ontology_fingerprint(onto))
+        with _DOCTOR_CACHE_LOCK:
+            cached = _DOCTOR_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
     cli_path = compiler_cli(onto)
     if not cli_path.is_file():
-        return {
+        result = {
             'ready': False,
             'ontology_dir': str(onto),
             'target': target,
             'error': f'intent_compile.py not found at {cli_path}',
             'output': '',
         }
-    proc = _run_cli(['doctor', '--ontology', str(onto), '--target', target], onto=onto, timeout=60)
-    out = (proc.stdout or '').strip()
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-    ready = proc.returncode == 0 and bool(lines) and lines[-1] == 'READY'
-    return {
-        'ready': ready,
-        'returncode': proc.returncode,
-        'ontology_dir': str(onto),
-        'target': target,
-        'output': out,
-        'stderr': (proc.stderr or '').strip(),
-        'summary': lines[-1] if lines else ('READY' if ready else 'NOT READY'),
-    }
+    else:
+        proc = _run_cli(['doctor', '--ontology', str(onto), '--target', target], onto=onto, timeout=60)
+        out = (proc.stdout or '').strip()
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        ready = proc.returncode == 0 and bool(lines) and lines[-1] == 'READY'
+        result = {
+            'ready': ready,
+            'returncode': proc.returncode,
+            'ontology_dir': str(onto),
+            'target': target,
+            'output': out,
+            'stderr': (proc.stderr or '').strip(),
+            'summary': lines[-1] if lines else ('READY' if ready else 'NOT READY'),
+        }
+    if use_cache and cache_key is not None:
+        with _DOCTOR_CACHE_LOCK:
+            if len(_DOCTOR_CACHE) >= 256:
+                _DOCTOR_CACHE.clear()
+            _DOCTOR_CACHE[cache_key] = dict(result)
+    return result
 
 
 OFFICIAL_TASK_ORDER = (
@@ -420,17 +581,106 @@ def select_candidate_types(ground_doc: dict[str, Any], *, limit: int = 12) -> li
     return chosen
 
 
-def inspect_node_types(type_ids: list[str], *, onto: Path | None = None) -> str:
-    """Run ``intent_compile.py type <ids...>`` in chunks of 6 to retrieve verbatim definitions."""
-    clean_ids = [tid for tid in dict.fromkeys(type_ids) if tid]
+def _inspect_type_batch(
+    batch: list[str],
+    *,
+    onto_str: str,
+    onto: Path | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], list[str]]:
+    """Run ``intent_compile.py type`` on ``batch``, bisecting on CLI error so valid IDs survive."""
+    if not batch:
+        return [], []
+    proc = _call_run_cli(['type', *batch, '--ontology', onto_str], onto=onto, timeout=60, cancel_event=cancel_event)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return [proc.stdout.strip()], []
+    if len(batch) == 1:
+        return [], [batch[0]]
+    mid = len(batch) // 2
+    left_chunks, left_failed = _inspect_type_batch(batch[:mid], onto_str=onto_str, onto=onto, cancel_event=cancel_event)
+    right_chunks, right_failed = _inspect_type_batch(batch[mid:], onto_str=onto_str, onto=onto, cancel_event=cancel_event)
+    return [*left_chunks, *right_chunks], [*left_failed, *right_failed]
+
+
+def inspect_node_types(
+    type_ids: list[str],
+    *,
+    onto: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """Run ``intent_compile.py type <ids...>`` in safe batched calls (up to 64 IDs per call).
+
+    Pre-validates IDs (rejecting option-like ``-...`` or malformed entries before invoking CLI),
+    bisects any failing batch so valid IDs survive, and merges real ``inspect_types`` responses
+    into a single canonical YAML document preserving ``missing`` reporting and document parity.
+    """
+    clean_ids = [tid for tid in dict.fromkeys(type_ids) if isinstance(tid, str) and tid.strip()]
     if not clean_ids:
         return ''
+    valid_ids: list[str] = []
+    invalid_ids: list[str] = []
+    for tid in clean_ids:
+        if RESOURCE_ID.fullmatch(tid):
+            valid_ids.append(tid)
+        else:
+            invalid_ids.append(tid)
+
     chunks: list[str] = []
-    for idx in range(0, len(clean_ids), 6):
-        batch = clean_ids[idx:idx + 6]
-        proc = _run_cli(['type', *batch, '--ontology', str(ontology_root(onto))], onto=onto, timeout=60)
-        if proc.returncode == 0 and proc.stdout.strip():
-            chunks.append(proc.stdout.strip())
+    failed_ids: list[str] = []
+    onto_str = str(ontology_root(onto))
+    for idx in range(0, len(valid_ids), INSPECT_TYPES_BATCH_SIZE):
+        batch = valid_ids[idx:idx + INSPECT_TYPES_BATCH_SIZE]
+        batch_chunks, batch_failed = _inspect_type_batch(batch, onto_str=onto_str, onto=onto, cancel_event=cancel_event)
+        chunks.extend(batch_chunks)
+        failed_ids.extend(batch_failed)
+
+    extra_missing = sorted(dict.fromkeys([*invalid_ids, *failed_ids]))
+    if not chunks:
+        if extra_missing:
+            return yaml.safe_dump({'missing': extra_missing, 'types': []}, sort_keys=False, allow_unicode=True).strip()
+        return ''
+
+    parsed_docs: list[dict[str, Any]] = []
+    can_merge = True
+    for chunk in chunks:
+        try:
+            loaded = yaml.safe_load(chunk)
+        except yaml.YAMLError:
+            can_merge = False
+            break
+        if isinstance(loaded, dict) and isinstance(loaded.get('types'), list):
+            parsed_docs.append(loaded)
+        else:
+            can_merge = False
+            break
+
+    if can_merge and parsed_docs:
+        if len(parsed_docs) == 1 and not extra_missing:
+            return chunks[0]
+        merged_types: list[Any] = []
+        seen_type_ids: set[str] = set()
+        merged_missing: set[str] = set(extra_missing)
+        effect_levels: Any = None
+        for doc in parsed_docs:
+            if effect_levels is None and 'effect_levels' in doc:
+                effect_levels = doc['effect_levels']
+            for miss in doc.get('missing') or []:
+                if isinstance(miss, str) and miss:
+                    merged_missing.add(miss)
+            for item in doc.get('types') or []:
+                tid = item.get('id') if isinstance(item, dict) else None
+                if isinstance(tid, str):
+                    if tid in seen_type_ids:
+                        continue
+                    seen_type_ids.add(tid)
+                merged_types.append(item)
+        merged: dict[str, Any] = {}
+        if effect_levels is not None:
+            merged['effect_levels'] = effect_levels
+        merged['missing'] = sorted(merged_missing)
+        merged['types'] = merged_types
+        return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).strip()
+
     return '\n---\n'.join(chunks)
 
 
@@ -656,6 +906,39 @@ def build_past_run_context(
     return public_value('\n'.join(lines)) if len(lines) > 1 else ''
 
 
+def build_system_prompt(onto: Path | str | None = None, *, use_cache: bool = True) -> str:
+    """Build the cacheable KV-prefix system prompt containing ``SYSTEM``, ``SKILL.md``,
+    ``references/checks.yaml``, and ``references/decision.schema.json``."""
+    base = ontology_root(onto)
+    ref_files = (
+        base / 'compiler' / 'SKILL.md',
+        base / 'compiler' / 'references' / 'checks.yaml',
+        base / 'compiler' / 'references' / 'decision.schema.json',
+    )
+    cache_key: tuple[str, tuple[tuple[str, str], ...]] | None = None
+    if use_cache:
+        cache_key = (str(base), _files_content_fingerprint(ref_files))
+        with _SYSTEM_PROMPT_CACHE_LOCK:
+            cached = _SYSTEM_PROMPT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+    skill_text = ref_files[0].read_text(encoding='utf-8')
+    checks_text = ref_files[1].read_text(encoding='utf-8')
+    dec_schema = ref_files[2].read_text(encoding='utf-8')
+    rendered = '\n\n'.join([
+        SYSTEM.strip(),
+        skill_text.strip(),
+        '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
+        '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
+    ])
+    if use_cache and cache_key is not None:
+        with _SYSTEM_PROMPT_CACHE_LOCK:
+            if len(_SYSTEM_PROMPT_CACHE) >= 64:
+                _SYSTEM_PROMPT_CACHE.clear()
+            _SYSTEM_PROMPT_CACHE[cache_key] = rendered
+    return rendered
+
+
 def build_prompt(
     ground_yaml_text: str,
     inspected_types_yaml: str,
@@ -665,20 +948,26 @@ def build_prompt(
     tool_context: list[str] | None = None,
     chunked_docs: bool = False,
     past_context: str | None = None,
+    include_static_refs: bool = True,
 ) -> str:
-    base = ontology_root(onto)
-    skill_text = (base / 'compiler' / 'SKILL.md').read_text(encoding='utf-8')
-    checks_text = (base / 'compiler' / 'references' / 'checks.yaml').read_text(encoding='utf-8')
-    dec_schema = (base / 'compiler' / 'references' / 'decision.schema.json').read_text(encoding='utf-8')
-    parts = [
-        skill_text.strip(),
-        '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
-        '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
+    parts: list[str] = []
+    if include_static_refs:
+        base = ontology_root(onto)
+        skill_text = (base / 'compiler' / 'SKILL.md').read_text(encoding='utf-8')
+        checks_text = (base / 'compiler' / 'references' / 'checks.yaml').read_text(encoding='utf-8')
+        dec_schema = (base / 'compiler' / 'references' / 'decision.schema.json').read_text(encoding='utf-8')
+        parts.extend([
+            skill_text.strip(),
+            '## Closed Vocabularies & Rules (references/checks.yaml)\n```yaml\n' + checks_text.strip() + '\n```',
+            '## Decision Schema (references/decision.schema.json)\n```json\n' + dec_schema.strip() + '\n```',
+        ])
+    parts.extend([
         '## Grounding Packet (ground.yaml)\n```yaml\n' + ground_yaml_text.strip() + '\n```',
         '## Verbatim Candidate Node Type Definitions (`intent_compile.py type`)\n```yaml\n'
         + inspected_types_yaml.strip() + '\n```',
-    ]
+    ])
     if chunked_docs:
+        base = ontology_root(onto)
         schema = base / 'compiler' / 'references' / 'resource-digest.schema.json'
         parts.append('## Resource Digest Schema (references/resource-digest.schema.json)\n' + schema.read_text('utf-8'))
     if past_context and past_context.strip():
@@ -745,10 +1034,12 @@ class IntentRun:
         *,
         roots: Iterable[str | Path | None] = (),
         ontology_dir: str | Path | None = None,
+        cancel_event: threading.Event | None = None,
     ):
         raw_dir = Path(directory).expanduser()
         self.directory = raw_dir.resolve()
         self.intent_id = self.directory.name
+        self._cancel_event = cancel_event
         self._scrub = make_scrubber((self.directory, raw_dir, *roots), ontology_dir=ontology_dir)
         self.status: dict[str, Any] = {
             'state': 'pending',
@@ -763,33 +1054,162 @@ class IntentRun:
                 previous = json.loads(queued)
             except ValueError:
                 previous = None
-            if isinstance(previous, dict) and previous.get('state') in {'pending', 'running'}:
+            if isinstance(previous, dict) and previous.get('state') in {'pending', 'running', 'cancelled'}:
                 self.status.update(previous)
+
+    def _disk_status(self) -> dict[str, Any] | None:
+        text = read_run_text(self.directory / 'status.json')
+        if not text:
+            return None
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _is_cancelled_locked(self, disk: dict[str, Any] | None = None) -> bool:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return True
+        cur = disk if disk is not None else self._disk_status()
+        return isinstance(cur, dict) and cur.get('state') == 'cancelled'
 
     def scrub(self, value: Any) -> Any:
         return self._scrub(value)
 
     def update(self, **changes: Any) -> dict[str, Any]:
-        self.status.update(self.scrub(changes), updated=time.time())
-        _write(self.directory / 'status.json', self.status)
-        return self.status
+        with _RUN_FILE_LOCK:
+            disk = self._disk_status()
+            disk_state = disk.get('state') if isinstance(disk, dict) else None
+            target_state = changes.get('state')
+            # Monotonic terminal-state guard: once cancelled on disk (or cooperatively cancelled),
+            # late workers must never overwrite status.json to running/failed/succeeded; and cancelling
+            # must never overwrite an already-finished non-cancelled run.
+            if disk_state == 'cancelled' and target_state != 'cancelled':
+                self.status = dict(disk)
+                return self.status
+            if target_state == 'cancelled' and disk_state in _NON_CANCELLED_TERMINAL_STATES:
+                self.status = dict(disk)
+                return self.status
+            if self._cancel_event is not None and self._cancel_event.is_set() and target_state != 'cancelled':
+                if isinstance(disk, dict):
+                    self.status = dict(disk)
+                return self.status
+            self.status.update(self.scrub(changes), updated=time.time())
+            _write(self.directory / 'status.json', self.status)
+            return self.status
 
     def emit(self, event: str, **fields: Any) -> None:
-        footage.append_event(
-            self.directory,
-            'intent',
-            event,
-            **self.scrub({'intent_run_id': self.intent_id, **fields}),
-        )
+        with _RUN_FILE_LOCK:
+            if event != 'intent.cancelled' and self._is_cancelled_locked():
+                return
+            footage.append_event(
+                self.directory,
+                'intent',
+                event,
+                **self.scrub({'intent_run_id': self.intent_id, **fields}),
+            )
 
     def save_record(self, record: dict[str, Any]) -> None:
-        _write(self.directory / 'intent-record.json', self.scrub(record))
+        with _RUN_FILE_LOCK:
+            if record.get('outcome') != 'cancelled' and self._is_cancelled_locked():
+                return
+            _write(self.directory / 'intent-record.json', self.scrub(record))
 
     def save_round_result(self, number: int, result: dict[str, Any]) -> None:
-        _write(self.round_dir(number) / 'result.json', self.scrub(result))
+        with _RUN_FILE_LOCK:
+            if self._is_cancelled_locked():
+                return
+            _write(self.round_dir(number) / 'result.json', self.scrub(result))
 
     def write_text(self, rel_path: str | Path, text: str) -> None:
         _write(self.directory / rel_path, self.scrub(text))
+
+    def mark_cancelled(
+        self,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        round_num: int | None = None,
+        telemetry: dict[str, Any] | None = None,
+        record: dict[str, Any] | None = None,
+        error: str = 'Intent compilation cancelled',
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically persist terminal ``cancelled`` state and emit ``intent.cancelled`` at most once."""
+        with _RUN_FILE_LOCK:
+            disk = self._disk_status()
+            disk_state = disk.get('state') if isinstance(disk, dict) else None
+            if disk_state in _NON_CANCELLED_TERMINAL_STATES:
+                self.status = dict(disk)
+                return self.status, False
+            if disk_state == 'cancelled':
+                merged = dict(disk)
+                changed = False
+                if telemetry is not None:
+                    clean_tel = self.scrub(telemetry)
+                    prev_tel = merged.get('telemetry')
+                    if not isinstance(prev_tel, dict) or not prev_tel:
+                        merged['telemetry'] = clean_tel
+                        changed = True
+                    else:
+                        prev_calls = int(prev_tel.get('model_calls') or 0)
+                        new_calls = int(clean_tel.get('model_calls') or 0)
+                        prev_dur = float(prev_tel.get('total_duration_s') or 0.0)
+                        new_dur = float(clean_tel.get('total_duration_s') or 0.0)
+                        if (
+                            new_calls > prev_calls
+                            or (new_calls == prev_calls and new_dur > prev_dur)
+                            or (clean_tel.get('usage') and not prev_tel.get('usage'))
+                            or (clean_tel.get('model') and not prev_tel.get('model'))
+                        ):
+                            merged['telemetry'] = clean_tel
+                            changed = True
+                if changed:
+                    merged['updated'] = time.time()
+                    _write(self.directory / 'status.json', merged)
+                if record is not None:
+                    rec_path = self.directory / 'intent-record.json'
+                    clean_rec = self.scrub(dict(record, outcome='cancelled'))
+                    write_rec = True
+                    if rec_path.is_file():
+                        try:
+                            prev_rec = json.loads(rec_path.read_text(encoding='utf-8'))
+                        except (OSError, ValueError):
+                            prev_rec = None
+                        if isinstance(prev_rec, dict) and prev_rec.get('outcome') == 'cancelled':
+                            prev_rec_calls = int(((prev_rec.get('telemetry') or {}).get('model_calls')) or 0)
+                            new_rec_calls = int(((clean_rec.get('telemetry') or {}).get('model_calls')) or 0)
+                            if prev_rec_calls > new_rec_calls:
+                                write_rec = False
+                    if write_rec:
+                        _write(rec_path, clean_rec)
+                self.status = merged
+                return self.status, False
+            eff_phase = phase if phase is not None else (disk.get('phase') if isinstance(disk, dict) else self.status.get('phase'))
+            eff_round = round_num if round_num is not None else (disk.get('round') if isinstance(disk, dict) else self.status.get('round'))
+            event_fields: dict[str, Any] = {'task_id': task_id, 'phase': eff_phase, 'round_num': eff_round}
+            if telemetry is not None:
+                event_fields['telemetry'] = telemetry
+            footage.append_event(
+                self.directory,
+                'intent',
+                'intent.cancelled',
+                **self.scrub({'intent_run_id': self.intent_id, **event_fields}),
+            )
+            if isinstance(disk, dict):
+                self.status = dict(disk)
+            updates: dict[str, Any] = {
+                'state': 'cancelled',
+                'phase': None,
+                'error': error,
+                'finished': time.time(),
+            }
+            if telemetry is not None:
+                updates['telemetry'] = telemetry
+            self.status.update(self.scrub(updates), updated=time.time())
+            _write(self.directory / 'status.json', self.status)
+            if record is not None:
+                _write(self.directory / 'intent-record.json', self.scrub(record))
+            return self.status, True
 
     def fail(
         self,
@@ -800,6 +1220,7 @@ class IntentRun:
         task_id: str | None = None,
         round_num: int | None = None,
         outcome: str | None = None,
+        telemetry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         event_fields: dict[str, Any] = {'task_id': task_id, 'error': error}
         if phase is not None:
@@ -808,8 +1229,13 @@ class IntentRun:
             event_fields['round_num'] = round_num
         if outcome is not None:
             event_fields['outcome'] = outcome
+        if telemetry is not None:
+            event_fields['telemetry'] = telemetry
         self.emit('intent.failed', **event_fields)
-        return self.update(state=state, phase=None, error=error, finished=time.time())
+        updates: dict[str, Any] = {'state': state, 'phase': None, 'error': error, 'finished': time.time()}
+        if telemetry is not None:
+            updates['telemetry'] = telemetry
+        return self.update(**updates)
 
     def round_dir(self, number: int) -> Path:
         return self.directory / 'rounds' / str(number)
@@ -829,13 +1255,21 @@ def materialize_preset(
     *,
     ontology_dir: str | Path | None = None,
     roots: Iterable[str | Path | None] = (),
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Materialize a verified compiler example or shipped contract into an IntentRun directory."""
     onto = ontology_root(ontology_dir)
-    run = IntentRun(directory, roots=(onto, ontology_dir, *roots), ontology_dir=onto)
+    run = IntentRun(directory, roots=(onto, ontology_dir, *roots), ontology_dir=onto, cancel_event=cancel_event)
     run.directory.mkdir(parents=True, exist_ok=True)
     intent_id = run.intent_id
     example_dir = onto / 'compiler' / 'examples' / preset_id
+
+    def _finish_cancelled() -> dict[str, Any]:
+        status, _ = run.mark_cancelled(task_id=preset_id, phase=run.status.get('phase'))
+        return status
+
+    if cancel_event is not None and cancel_event.is_set():
+        return _finish_cancelled()
 
     if example_dir.is_dir() and (example_dir / 'decision.yaml').is_file():
         run.update(state='running', phase='verify', request_id=preset_id, preset_id=preset_id, started=time.time())
@@ -866,7 +1300,17 @@ def materialize_preset(
         meta['ontology'] = str(onto)
         _write(meta_path, meta)
 
-        proc = _run_cli(['verify', '--work-dir', str(run.directory), '--ontology', str(onto)], onto=onto, timeout=90)
+        try:
+            proc = _call_run_cli(
+                ['verify', '--work-dir', str(run.directory), '--ontology', str(onto)],
+                onto=onto,
+                timeout=90,
+                cancel_event=cancel_event,
+            )
+        except RunCancelledError:
+            return _finish_cancelled()
+        if cancel_event is not None and cancel_event.is_set():
+            return _finish_cancelled()
         chk_p = run.directory / 'check.txt'
         if chk_p.is_file():
             run.write_text('check.txt', chk_p.read_text(encoding='utf-8'))
@@ -1046,6 +1490,257 @@ def default_model_invoke():
         return ai_planner.codex_invoke
 
 
+async def _invoke_model_once(model_fn, user_prompt: str, system_prompt: str) -> Any:
+    """Invoke ``model_fn`` passing ``caller_label='Intent Compiler'`` when targeting ``ai_planner._jiuwen_replan_invoke``."""
+    if model_fn is ai_planner._jiuwen_replan_invoke:
+        params = inspect.signature(model_fn).parameters
+        if 'caller_label' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return await model_fn(user_prompt, system_prompt, caller_label='Intent Compiler')
+    return await model_fn(user_prompt, system_prompt)
+
+
+def _is_transient_invoke_error(exc: BaseException) -> bool:
+    if isinstance(exc, (asyncio.CancelledError, RunCancelledError, KeyboardInterrupt, SystemExit, ModelReplyError)):
+        return False
+    return ai_planner._classify_api_error(exc)[2]
+
+
+def _nonneg_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _nonneg_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        if math.isfinite(fval) and fval >= 0.0:
+            return fval
+    return None
+
+
+def _configured_file_secrets() -> tuple[str, ...]:
+    """Redact only the file-backed keys used by Factory model adapters."""
+    secrets: list[str] = []
+    for key in ('FACTORY_AGENT_API_KEY_FILE', 'FACTORY_REVIEW_API_KEY_FILE'):
+        path = os.environ.get(key)
+        if not path:
+            continue
+        try:
+            file = Path(path)
+            if file.is_file() and file.stat().st_size <= 16384:
+                value = file.read_text(encoding='utf-8').strip()
+                if value and value != 'not-required' and value not in secrets:
+                    secrets.append(value)
+        except (OSError, UnicodeError, ValueError):
+            continue
+    return tuple(secrets)
+
+
+def _clean_model_label(value: Any, *, max_len: int = 200) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = ' '.join(value.split()).strip()
+    if not cleaned:
+        return None
+    redacted = sanitize(cleaned, extra_secrets=_configured_file_secrets())
+    if not isinstance(redacted, str):
+        return None
+    return redacted[:max_len]
+
+
+def _extract_model_metadata(reply: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    raw_ident = reply.get('identity')
+    if raw_ident is None and isinstance(reply.get('model'), dict):
+        raw_ident = reply.get('model')
+    identity: dict[str, Any] | None = None
+    if isinstance(raw_ident, dict):
+        cleaned_ident: dict[str, str] = {}
+        for key, lim in (('requested', 200), ('effective', 200), ('basis', 240)):
+            val = _clean_model_label(raw_ident.get(key), max_len=lim)
+            if val:
+                cleaned_ident[key] = val
+        if cleaned_ident:
+            identity = cleaned_ident
+    model_name: str | None = None
+    for cand in (
+        reply.get('effective_model'),
+        identity.get('effective') if identity else None,
+        reply.get('model') if isinstance(reply.get('model'), str) else None,
+        identity.get('requested') if identity else None,
+    ):
+        cleaned = _clean_model_label(cand, max_len=200)
+        if cleaned:
+            model_name = cleaned
+            break
+    return model_name, identity
+
+
+def _extract_usage_metadata(reply: dict[str, Any]) -> dict[str, int | float]:
+    usage_src = reply.get('usage') if isinstance(reply.get('usage'), dict) else {}
+    tokens_src = reply.get('tokens') if isinstance(reply.get('tokens'), dict) else {}
+    out: dict[str, int | float] = {}
+
+    def _first_int(*vals: Any) -> int | None:
+        for val in vals:
+            parsed = _nonneg_int(val)
+            if parsed is not None:
+                return parsed
+        return None
+
+    in_tok = _first_int(
+        usage_src.get('input_tokens'),
+        usage_src.get('prompt_tokens'),
+        tokens_src.get('input_tokens'),
+        tokens_src.get('prompt_tokens'),
+    )
+    out_tok = _first_int(
+        usage_src.get('output_tokens'),
+        usage_src.get('completion_tokens'),
+        tokens_src.get('output_tokens'),
+        tokens_src.get('completion_tokens'),
+    )
+    tot_tok = _first_int(
+        usage_src.get('total_tokens'),
+        tokens_src.get('total_tokens'),
+    )
+    if tot_tok is None and in_tok is not None and out_tok is not None:
+        tot_tok = in_tok + out_tok
+
+    in_details = (
+        usage_src.get('prompt_tokens_details')
+        or usage_src.get('input_tokens_details')
+        or usage_src.get('input_token_details')
+        or tokens_src.get('prompt_tokens_details')
+        or {}
+    )
+    out_details = (
+        usage_src.get('completion_tokens_details')
+        or usage_src.get('output_tokens_details')
+        or usage_src.get('output_token_details')
+        or tokens_src.get('completion_tokens_details')
+        or {}
+    )
+    cached_tok = _first_int(
+        usage_src.get('cached_tokens'),
+        usage_src.get('cache_read_input_tokens'),
+        tokens_src.get('cached_tokens'),
+        tokens_src.get('cache_read_input_tokens'),
+        in_details.get('cached_tokens') if isinstance(in_details, dict) else None,
+    )
+    reasoning_tok = _first_int(
+        usage_src.get('reasoning_tokens'),
+        tokens_src.get('reasoning_tokens'),
+        out_details.get('reasoning_tokens') if isinstance(out_details, dict) else None,
+    )
+
+    if in_tok is not None:
+        out['input_tokens'] = in_tok
+    if out_tok is not None:
+        out['output_tokens'] = out_tok
+    if tot_tok is not None:
+        out['total_tokens'] = tot_tok
+    if cached_tok is not None:
+        out['cached_tokens'] = cached_tok
+    if reasoning_tok is not None:
+        out['reasoning_tokens'] = reasoning_tok
+
+    cost = _nonneg_float(reply.get('cost_usd'))
+    if cost is None:
+        cost = _nonneg_float(usage_src.get('cost_usd'))
+    if cost is None:
+        currency = usage_src.get('currency')
+        if currency is None or (isinstance(currency, str) and currency.strip().lower() == 'usd'):
+            cost = _nonneg_float(usage_src.get('cost_amount'))
+    if cost is not None:
+        out['cost_usd'] = round(cost, 6)
+    return out
+
+
+def _merge_usage(target: dict[str, int | float], delta: dict[str, int | float]) -> None:
+    for key, val in delta.items():
+        if key == 'cost_usd':
+            target[key] = round(float(target.get(key, 0.0)) + float(val), 6)
+        else:
+            target[key] = int(target.get(key, 0)) + int(val)
+
+
+class _TelemetryAccumulator:
+    """Tracks per-round and cumulative latency, model calls, retries, usage, and model identity."""
+
+    def __init__(self) -> None:
+        self.started_mono = time.monotonic()
+        self.total_model_calls = 0
+        self.total_retries = 0
+        self.total_model_duration_s = 0.0
+        self.total_usage: dict[str, int | float] = {}
+        self.latest_model: str | None = None
+        self.latest_model_identity: dict[str, Any] | None = None
+
+    def new_round(self) -> dict[str, Any]:
+        return {
+            'started_mono': time.monotonic(),
+            'model_calls': 0,
+            'retries': 0,
+            'model_duration_s': 0.0,
+            'usage': {},
+            'model': None,
+        }
+
+    def record_call(
+        self,
+        round_state: dict[str, Any],
+        reply: dict[str, Any] | None,
+        *,
+        duration_s: float,
+    ) -> None:
+        elapsed = max(0.0, float(duration_s))
+        self.total_model_calls += 1
+        self.total_model_duration_s += elapsed
+        round_state['model_calls'] += 1
+        round_state['model_duration_s'] += elapsed
+        if isinstance(reply, dict):
+            model_name, identity = _extract_model_metadata(reply)
+            if model_name:
+                self.latest_model = model_name
+                round_state['model'] = model_name
+            if identity:
+                self.latest_model_identity = identity
+            usage = _extract_usage_metadata(reply)
+            if usage:
+                _merge_usage(self.total_usage, usage)
+                _merge_usage(round_state['usage'], usage)
+
+    def record_retry(self, round_state: dict[str, Any]) -> None:
+        self.total_retries += 1
+        round_state['retries'] += 1
+
+    def round_fields(self, round_state: dict[str, Any]) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            'duration_s': round(max(0.0, time.monotonic() - round_state['started_mono']), 4),
+            'model_calls': round_state['model_calls'],
+            'model_duration_s': round(round_state['model_duration_s'], 4),
+        }
+        if round_state['retries']:
+            fields['retries'] = round_state['retries']
+        if round_state['model'] is not None:
+            fields['model'] = round_state['model']
+        if round_state['usage']:
+            fields['usage'] = dict(round_state['usage'])
+        return fields
+
+    def summary(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            'total_duration_s': round(max(0.0, time.monotonic() - self.started_mono), 4),
+            'model_duration_s': round(self.total_model_duration_s, 4),
+            'model_calls': self.total_model_calls,
+            'retries': self.total_retries,
+            'usage': dict(self.total_usage),
+            'model': self.latest_model,
+        }
+        if self.latest_model_identity is not None:
+            out['model_identity'] = dict(self.latest_model_identity)
+        return out
+
+
 # CLI diagnostics, document excerpts and legacy records may embed absolute paths.
 _HOST_PATH = re.compile(
     r"""(?<![\w./+-])(?:file:///?)?(?:~[/\\]|/(?:home|Users|root|mnt|usr|tmp|var|opt|private/(?:tmp|var))[/\\]|"""
@@ -1118,7 +1813,7 @@ def _scrub_with_patterns(value: Any, patterns: tuple[re.Pattern[str], ...], *, p
             return _scrub_host_paths(text, policy)
         return item
 
-    return sanitize(strip_paths(value))
+    return sanitize(strip_paths(value), extra_secrets=_configured_file_secrets())
 
 
 def make_scrubber(
@@ -1394,6 +2089,93 @@ def _append_ground_run_flags(
             ground_args.extend([flag, str(raw_val).strip()])
 
 
+async def run_tracked_in_thread(
+    fn: Callable[..., Any],
+    *args: Any,
+    on_worker_future: Callable[[asyncio.Future[Any]], None] | None = None,
+    on_worker_done: Callable[[asyncio.Future[Any]], None] | None = None,
+    to_thread_fn: Callable[..., Any] | None = None,
+    on_loop_closed_cleanup: Callable[[], None] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Run ``fn`` in a worker thread while accurately tracking both queued and running states.
+
+    - If submission fails or a queued executor future is cancelled before ``fn`` starts, the tracked
+      ``worker_done`` future resolves immediately so callers never leak an active slot.
+    - If ``fn`` has already started on a worker thread when cancelled, ``worker_done`` remains
+      pending until the worker thread actually exits its ``finally`` block.
+    """
+    loop = asyncio.get_running_loop()
+    worker_done: asyncio.Future[None] = loop.create_future()
+    if on_worker_future is not None:
+        on_worker_future(worker_done)
+
+    state_lock = threading.Lock()
+    started = False
+    cancelled_before_start = False
+
+    def _finish_worker_done() -> None:
+        if not worker_done.done():
+            worker_done.set_result(None)
+            if on_worker_done is not None:
+                on_worker_done(worker_done)
+
+    def _wrapped() -> Any:
+        nonlocal started
+        with state_lock:
+            if cancelled_before_start:
+                return None
+            started = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            try:
+                loop.call_soon_threadsafe(_finish_worker_done)
+            except RuntimeError:
+                if on_loop_closed_cleanup is not None:
+                    on_loop_closed_cleanup()
+
+    eff_to_thread = to_thread_fn if to_thread_fn is not None else asyncio.to_thread
+    if eff_to_thread is _STDLIB_TO_THREAD:
+        ctx = contextvars.copy_context()
+        func_call = functools.partial(ctx.run, _wrapped)
+        try:
+            exec_fut = loop.run_in_executor(None, func_call)
+        except BaseException:
+            _finish_worker_done()
+            raise
+
+        def _on_exec_done(fut: asyncio.Future[Any]) -> None:
+            nonlocal cancelled_before_start
+            if not fut.cancelled():
+                _finish_worker_done()
+                return
+            with state_lock:
+                if not started:
+                    cancelled_before_start = True
+                    finish_now = True
+                else:
+                    finish_now = False
+            if finish_now:
+                _finish_worker_done()
+
+        exec_fut.add_done_callback(_on_exec_done)
+        return await exec_fut
+
+    try:
+        return await eff_to_thread(_wrapped)
+    except BaseException:
+        with state_lock:
+            if not started:
+                cancelled_before_start = True
+                finish_now = True
+            else:
+                finish_now = False
+        if finish_now:
+            _finish_worker_done()
+        raise
+
+
 async def compile_intent(
     text_or_input: str | dict[str, Any] | None = None,
     directory: str | Path | None = None,
@@ -1430,11 +2212,33 @@ async def compile_intent(
     max_deliveries: int | None = None,
     dimension_shape: str | dict[str, int] | None = None,
     parent_winner: dict[str, str] | None = None,
+    compile_timeout_s: float | None = None,
+    max_transient_retries: int = DEFAULT_TRANSIENT_RETRIES,
+    retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
+    cancel_event: threading.Event | None = None,
+    _on_worker_future: Callable[[asyncio.Future[Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
-    onto = ontology_root(ontology_dir)
     if directory is None:
         raise TypeError('compile_intent requires directory')
+    onto = ontology_root(ontology_dir)
+    if compile_timeout_s is not None:
+        if (
+            isinstance(compile_timeout_s, bool)
+            or not isinstance(compile_timeout_s, (int, float))
+            or not math.isfinite(compile_timeout_s)
+            or compile_timeout_s <= 0
+        ):
+            raise ValueError('compile_timeout_s must be a positive finite number')
+    if isinstance(max_transient_retries, bool) or not isinstance(max_transient_retries, int) or max_transient_retries < 0:
+        raise ValueError('max_transient_retries must be a non-negative integer')
+    if (
+        isinstance(retry_backoff_s, bool)
+        or not isinstance(retry_backoff_s, (int, float))
+        or not math.isfinite(retry_backoff_s)
+        or retry_backoff_s < 0
+    ):
+        raise ValueError('retry_backoff_s must be a non-negative finite number')
     if packs is not None:
         packs = [packs] if isinstance(packs, (str, dict)) else list(packs)
     options = compile_options({k: v for k, v in {
@@ -1458,509 +2262,733 @@ async def compile_intent(
             *roots,
         ),
         ontology_dir=onto,
+        cancel_event=cancel_event,
     )
     run.directory.mkdir(parents=True, exist_ok=True)
-    run.update(state='running', phase='grounding', rounds=rounds, started=time.time(), **options)
+    tracker = _TelemetryAccumulator()
+    record: dict[str, Any] | None = None
+    current_task_id: str | None = slug
 
-    try:
-        validate_repositories(
-            text_or_input if isinstance(text_or_input, dict) else None,
-            repo=repo,
-            ontology_dir=onto,
-        )
-    except ValueError as exc:
-        return run.fail(f'Grounding failed: {exc}', phase='grounding', task_id=slug)
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
 
-    run.emit(
-        'intent.request',
-        task_id=slug,
-        mode='compile',
-        run_mode=mode,
-        raw_request=text_or_input,
-        slug=slug,
-        target=target,
-        repo=repo,
-        revision=revision,
-        physical_target=physical_target,
-        parent_run=parent_run,
-        parent_revision=parent_commit or parent_revision,
-        delivery_mode=delivery_mode,
-        delivery_count=delivery_count,
-        min_deliveries=min_deliveries,
-        max_deliveries=max_deliveries,
-        dimension_shape=dimension_shape,
-        parent_winner=parent_winner,
-        ontology_dir=onto.name,
-        max_rounds=rounds,
-    )
+    async def _run_in_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        _check_cancelled()
+        try:
+            result = await run_tracked_in_thread(
+                fn,
+                *args,
+                on_worker_future=_on_worker_future,
+                to_thread_fn=asyncio.to_thread,
+                **kwargs,
+            )
+        except RunCancelledError:
+            raise asyncio.CancelledError() from None
+        _check_cancelled()
+        return result
 
-    doc_check = await asyncio.to_thread(doctor, ontology_dir=onto, target=target or DEFAULT_TARGET)
-    if not doc_check['ready']:
-        return run.fail(
-            'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or ''),
-            phase='doctor',
-            task_id=slug,
-        )
+    async def _invoke_with_retry(
+        model_fn,
+        user_prompt: str,
+        system_prompt: str,
+        round_state: dict[str, Any],
+        round_number: int,
+    ) -> dict[str, Any]:
+        for attempt in range(max_transient_retries + 1):
+            _check_cancelled()
+            call_t0 = time.monotonic()
+            call_recorded = False
+            invoked_ok = False
+            try:
+                reply = await _invoke_model_once(model_fn, user_prompt, system_prompt)
+                invoked_ok = True
+            except Exception as exc:
+                tracker.record_call(round_state, None, duration_s=time.monotonic() - call_t0)
+                call_recorded = True
+                if attempt < max_transient_retries and _is_transient_invoke_error(exc):
+                    tracker.record_retry(round_state)
+                    delay = float(retry_backoff_s) * (2 ** attempt)
+                    run.emit(
+                        'intent.model_retry',
+                        task_id=current_task_id,
+                        round_num=round_number,
+                        attempt=attempt + 1,
+                        max_retries=max_transient_retries,
+                        backoff_s=round(delay, 4),
+                        error=run.scrub(str(exc) or type(exc).__name__)[:400],
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                raise
+            finally:
+                if not invoked_ok and not call_recorded:
+                    tracker.record_call(round_state, None, duration_s=time.monotonic() - call_t0)
+                    call_recorded = True
+            elapsed = time.monotonic() - call_t0
+            if not isinstance(reply, dict) or not isinstance(reply.get('text'), str):
+                tracker.record_call(round_state, None, duration_s=elapsed)
+                raise ModelReplyError(
+                    f'Model adapter returned {type(reply).__name__}; '
+                    'expected a dict with a string "text" field'
+                )
+            tracker.record_call(round_state, reply, duration_s=elapsed)
+            return reply
+        raise RuntimeError('Transient retry loop exhausted unexpectedly')
 
-    ground_args = ['ground', '--out-dir', str(run.directory), '--ontology', str(onto)]
-    if target:
-        ground_args.extend(['--target', target])
-    if task_dir is not None:
-        ground_args.extend(['--task-dir', str(Path(task_dir).resolve())])
-    elif isinstance(text_or_input, dict):
-        raw_in_path = run.directory / 'raw_input.json'
-        _write(raw_in_path, text_or_input)
-        ground_args.extend(['--input', str(raw_in_path)])
-    elif isinstance(text_or_input, str) and text_or_input.strip():
-        ground_args.extend(['--text', text_or_input.strip()])
-    else:
-        return run.fail(
-            'Intent request text must be non-empty',
-            state='rejected',
-            phase='input_validation',
-            task_id=slug,
-            outcome='rejected',
-        )
+    async def _compile_body() -> dict[str, Any]:
+        nonlocal record, current_task_id, target, invoke
 
-    if slug:
-        ground_args.extend(['--id', slug])
-    if repo:
-        ground_args.extend(['--repo', repo])
-    if revision:
-        ground_args.extend(['--revision', revision])
-    _append_ground_run_flags(
-        ground_args,
-        packs=packs,
-        reference_pack=reference_pack,
-        parent_run=parent_run,
-        parent_revision=parent_revision,
-        parent_commit=parent_commit,
-        parent_tree=parent_tree,
-        parent_engine_identity=parent_engine_identity,
-        parent_report_ref=parent_report_ref,
-        stock_report_ref=stock_report_ref,
-        reference_report=reference_report,
-        shared_stock_policy=shared_stock_policy,
-        physical_target=physical_target,
-        delivery_mode=delivery_mode,
-        delivery_count=delivery_count,
-        min_deliveries=min_deliveries,
-        max_deliveries=max_deliveries,
-        dimension_shape=dimension_shape,
-        parent_winner=parent_winner,
-        mode=mode,
-    )
+        _check_cancelled()
+        run.update(state='running', phase='grounding', rounds=rounds, started=time.time(), **options)
 
-    notes = {}
-    try:
-        for kind, items in [('doc', docs or []), ('dataset', datasets or []), ('code-dir', [code_dir] if code_dir else [])]:
-            for index, item in enumerate(items):
-                ground_args.extend([f'--{kind}', _resource_spec(kind, item)])
-                if isinstance(item, dict) and item.get('note'):
-                    note = item['note']
-                    if not isinstance(note, str):
-                        raise ValueError(f'{kind} note must be text')
-                    hit = _HOST_PATH.search(note)
-                    if hit:
-                        field = 'code_dir' if kind == 'code-dir' else f'{kind}s[{index}]'
-                        raise ValueError(f'{field}.note contains host path "{hit.group()}". Use its logical resource ID.')
-                    notes[_resource_id(kind, item)] = run.scrub(note)
-    except ValueError as exc:
-        return run.fail(str(exc), phase='grounding', task_id=slug)
-
-    ground_proc = await asyncio.to_thread(_run_cli, ground_args, onto=onto, timeout=90)
-    ground_path = run.directory / 'ground.yaml'
-    meta_path = run.directory / 'meta.json'
-    if ground_proc.returncode == 2:
-        raw_clar = _parse_ground_clarification(ground_proc.stderr or '')
-        if raw_clar is not None:
-            clar_payload, ambiguous_fields, possible_bindings, questions = _normalize_clarification(raw_clar, run.scrub)
-            _write(run.directory / 'clarification.json', clar_payload)
-            run.emit(
-                'intent.clarification_required',
+        try:
+            validate_repositories(
+                text_or_input if isinstance(text_or_input, dict) else None,
+                repo=repo,
+                ontology_dir=onto,
+            )
+        except ValueError as exc:
+            return run.fail(
+                f'Grounding failed: {exc}',
+                phase='grounding',
                 task_id=slug,
-                disposition='clarification_required',
-                kind=clar_payload.get('kind'),
-                ambiguous_fields=ambiguous_fields,
-                possible_bindings=possible_bindings,
-                questions=questions,
-                clarification=clar_payload,
+                telemetry=tracker.summary(),
             )
-            return run.update(
-                state='clarification_required',
-                phase=None,
-                disposition='clarification_required',
-                clarification=clar_payload,
-                ambiguous_fields=ambiguous_fields,
-                possible_bindings=possible_bindings,
-                questions=questions,
-                planner_compatible=False,
-                contract_path=None,
-                contract_sha256=None,
-                canonical_contract_sha256=None,
-                error=str(clar_payload.get('detail') or 'Clarification required'),
-                finished=time.time(),
-            )
-    if ground_proc.returncode != 0 or not ground_path.is_file():
-        raw_err = ((ground_proc.stderr or '') + '\n' + (ground_proc.stdout or '')).strip()
-        run.write_text('ground-error.txt', raw_err + '\n')
-        err = failure_excerpt(run.scrub(raw_err))
-        return run.fail(f'Grounding failed: {err}', phase='grounding', task_id=slug)
 
-    eff_past_context = (
-        run.scrub(past_context.strip())
-        if isinstance(past_context, str) and past_context.strip()
-        else run.scrub(build_past_run_context(
-            parent_run=parent_run,
-            parent_revision=parent_revision,
-            parent_commit=parent_commit,
-            parent_tree=parent_tree,
-            parent_engine_identity=parent_engine_identity,
-            parent_report_ref=parent_report_ref,
-            mode=mode,
-            reference_report=reference_report,
-            stock_report_ref=stock_report_ref,
-            shared_stock_policy=shared_stock_policy,
+        run.emit(
+            'intent.request',
+            task_id=slug,
+            mode='compile',
+            run_mode=mode,
+            raw_request=text_or_input,
+            slug=slug,
+            target=target,
+            repo=repo,
+            revision=revision,
             physical_target=physical_target,
-            packs=packs,
-            reference_pack=reference_pack,
+            parent_run=parent_run,
+            parent_revision=parent_commit or parent_revision,
             delivery_mode=delivery_mode,
             delivery_count=delivery_count,
             min_deliveries=min_deliveries,
             max_deliveries=max_deliveries,
             dimension_shape=dimension_shape,
             parent_winner=parent_winner,
-        ))
-    )
+            ontology_dir=onto.name,
+            max_rounds=rounds,
+        )
 
-    meta: dict[str, Any] = {}
-    if meta_path.is_file():
+        doc_check = await _run_in_thread(doctor, ontology_dir=onto, target=target or DEFAULT_TARGET)
+        if not doc_check['ready']:
+            return run.fail(
+                'Intent Compiler ontology not ready: ' + (doc_check.get('error') or doc_check.get('output') or ''),
+                phase='doctor',
+                task_id=slug,
+                telemetry=tracker.summary(),
+            )
+
+        ground_args = ['ground', '--out-dir', str(run.directory), '--ontology', str(onto)]
+        if target:
+            ground_args.extend(['--target', target])
+        if task_dir is not None:
+            ground_args.extend(['--task-dir', str(Path(task_dir).resolve())])
+        elif isinstance(text_or_input, dict):
+            raw_in_path = run.directory / 'raw_input.json'
+            _write(raw_in_path, text_or_input)
+            ground_args.extend(['--input', str(raw_in_path)])
+        elif isinstance(text_or_input, str) and text_or_input.strip():
+            ground_args.extend(['--text', text_or_input.strip()])
+        else:
+            return run.fail(
+                'Intent request text must be non-empty',
+                state='rejected',
+                phase='input_validation',
+                task_id=slug,
+                outcome='rejected',
+                telemetry=tracker.summary(),
+            )
+
+        if slug:
+            ground_args.extend(['--id', slug])
+        if repo:
+            ground_args.extend(['--repo', repo])
+        if revision:
+            ground_args.extend(['--revision', revision])
+        _append_ground_run_flags(
+            ground_args,
+            packs=packs,
+            reference_pack=reference_pack,
+            parent_run=parent_run,
+            parent_revision=parent_revision,
+            parent_commit=parent_commit,
+            parent_tree=parent_tree,
+            parent_engine_identity=parent_engine_identity,
+            parent_report_ref=parent_report_ref,
+            stock_report_ref=stock_report_ref,
+            reference_report=reference_report,
+            shared_stock_policy=shared_stock_policy,
+            physical_target=physical_target,
+            delivery_mode=delivery_mode,
+            delivery_count=delivery_count,
+            min_deliveries=min_deliveries,
+            max_deliveries=max_deliveries,
+            dimension_shape=dimension_shape,
+            parent_winner=parent_winner,
+            mode=mode,
+        )
+
+        notes = {}
         try:
-            loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        except (ValueError, OSError) as exc:
-            return run.fail(f'Grounding produced invalid meta.json: {run.scrub(str(exc))}', phase='grounding', task_id=slug)
-        if not isinstance(loaded_meta, dict):
-            return run.fail('Grounding produced non-object meta.json', phase='grounding', task_id=slug)
-        meta = loaded_meta
-    target = meta.get('target') or target or DEFAULT_TARGET
-    request_id = str(meta.get('request_id') or slug or 'intent-request')
-    try:
-        ground_text = ground_path.read_text(encoding='utf-8')
-        raw_ground = yaml.safe_load(ground_text)
-    except (yaml.YAMLError, ValueError, OSError) as exc:
-        return run.fail(f'Grounding produced invalid ground.yaml: {run.scrub(str(exc))}', phase='grounding', task_id=request_id)
-    if raw_ground is not None and not isinstance(raw_ground, dict):
-        return run.fail('Grounding produced non-mapping ground.yaml', phase='grounding', task_id=request_id)
-    ground_doc = raw_ground or {}
-    ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
-    run.emit(
-        'intent.grounded',
-        task_id=request_id,
-        request_id=request_id,
-        ground_sha256=_sha(ground_text),
-        undecided=ground_open.get('undecided') or ground_doc.get('undecided') or [],
-        needs=ground_open.get('needs') or ground_doc.get('needs') or [],
-        target_defects=ground_open.get('target_defects') or ground_doc.get('target_defects') or [],
-        node_types_menu=ground_doc.get('node_types_menu') or [],
-    )
+            for kind, items in [('doc', docs or []), ('dataset', datasets or []), ('code-dir', [code_dir] if code_dir else [])]:
+                for index, item in enumerate(items):
+                    ground_args.extend([f'--{kind}', _resource_spec(kind, item)])
+                    if isinstance(item, dict) and item.get('note'):
+                        note = item['note']
+                        if not isinstance(note, str):
+                            raise ValueError(f'{kind} note must be text')
+                        hit = _HOST_PATH.search(note)
+                        if hit:
+                            field = 'code_dir' if kind == 'code-dir' else f'{kind}s[{index}]'
+                            raise ValueError(f'{field}.note contains host path "{hit.group()}". Use its logical resource ID.')
+                        notes[_resource_id(kind, item)] = run.scrub(note)
+        except ValueError as exc:
+            return run.fail(str(exc), phase='grounding', task_id=slug, telemetry=tracker.summary())
 
-    candidate_types = select_candidate_types(ground_doc)
-    inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
-    _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-    run.emit(
-        'intent.types_inspected',
-        task_id=request_id,
-        reason='initial_selection',
-        inspected_types=list(candidate_types),
-        inspected_yaml_sha256=_sha(inspected_yaml),
-    )
-
-    record: dict[str, Any] = {
-        'format': 'factory.intent-record/1',
-        'request_id': request_id,
-        'target': target,
-        'ontology_dir': onto.name,
-        **({'compile_options': options} if options else {}),
-        'inspected_types': list(candidate_types),
-        'rounds': [],
-        'tool_calls': [],
-    }
-    run.save_record(record)
-    run.update(request_id=request_id)
-
-    feedback: dict[str, Any] | None = None
-    tool_context = []
-    if notes:
-        record['resource_notes'] = notes
-        _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True))
-    chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
-    menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
-    events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
-    invoke = invoke or default_model_invoke()
-    for number in range(1, rounds + 1):
-        folder = run.round_dir(number)
-        folder.mkdir(parents=True, exist_ok=True)
-        run.update(round=number, phase='model')
-        round_calls = []
-        prompt = ''
-        try:
-            for turn in range(MAX_TOOL_TURNS_PER_ROUND + 1):
-                prompt = build_prompt(
-                    ground_text,
-                    inspected_yaml,
-                    onto=onto,
-                    feedback=feedback,
-                    tool_context=tool_context,
-                    chunked_docs=chunked_docs,
-                    past_context=eff_past_context or None,
+        ground_proc = await _run_in_thread(_call_run_cli, ground_args, onto=onto, timeout=90, cancel_event=cancel_event)
+        ground_path = run.directory / 'ground.yaml'
+        meta_path = run.directory / 'meta.json'
+        if ground_proc.returncode == 2:
+            raw_clar = _parse_ground_clarification(ground_proc.stderr or '')
+            if raw_clar is not None:
+                clar_payload, ambiguous_fields, possible_bindings, questions = _normalize_clarification(raw_clar, run.scrub)
+                _write(run.directory / 'clarification.json', clar_payload)
+                telemetry = tracker.summary()
+                run.emit(
+                    'intent.clarification_required',
+                    task_id=slug,
+                    disposition='clarification_required',
+                    kind=clar_payload.get('kind'),
+                    ambiguous_fields=ambiguous_fields,
+                    possible_bindings=possible_bindings,
+                    questions=questions,
+                    clarification=clar_payload,
+                    telemetry=telemetry,
                 )
-                _write(folder / ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt'), prompt)
-                reply = await invoke(prompt, SYSTEM)
-                if not isinstance(reply, dict) or not isinstance(reply.get('text'), str):
-                    raise ModelReplyError(
-                        f'Model adapter returned {type(reply).__name__}; '
-                        'expected a dict with a string "text" field'
-                    )
-                reply_text = reply['text']
-                _write(folder / 'reply.txt', reply_text)
-                action = _tool_action(reply_text)
-                if not action:
-                    dec_yaml, dec_doc, _, parse_err = parse_decision_reply(reply_text)
-                    break
-                if turn == MAX_TOOL_TURNS_PER_ROUND:
-                    dec_yaml, dec_doc, parse_err = None, None, 'Tool turn limit reached. Return a decision.'
-                    break
-                try:
-                    results = await asyncio.to_thread(
-                        _run_tool, action, run.directory, folder, onto, menu, turn, candidate_types, scrub=run.scrub,
-                    )
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    results = [_tool_result(action[0], action[0], False, str(exc), scrub=run.scrub)]
-                for call, output in results:
-                    call['round'] = number
-                    round_calls.append(call)
-                    record['tool_calls'].append(call)
-                    if call['kind'] == 'inspect_types' and call['ok'] and output.strip():
-                        inspected_yaml += '\n---\n' + output.strip()
-                        _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-                    else:
-                        note_body = output.strip() or str(call.get('output_preview') or '')
-                        _append_tool_context(tool_context, f"## Tool result — {call['kind']} ({call['args_summary']})\n{note_body}")
-                    run.emit(events[call['kind']], task_id=request_id, round_num=number, **call)
-                if action[0] == 'inspect_types' and results[0][0]['ok']:
-                    ids = action[1] if isinstance(action[1], list) else [action[1]]
-                    candidate_types = list(dict.fromkeys([*candidate_types, *ids]))
-                    record['inspected_types'] = candidate_types
-                run.save_record(record)
-        except Exception as exc:
-            err = run.scrub(str(exc) or type(exc).__name__)
-            run.save_round_result(number, {
-                'round': number, 'phase': 'model', 'passed': False, 'error': err, 'tool_calls': round_calls,
-            })
-            record['rounds'].append({'round': number, 'phase': 'model', 'error': err})
-            run.save_record(record)
-            run.emit(
-                'intent.round_evaluated',
-                task_id=request_id,
-                round_num=number,
-                prompt_sha256=_sha(prompt),
-                layer='model',
-                passed=False,
-                error=err,
-            )
-            return run.fail(err, task_id=request_id, round_num=number, outcome='failed')
+                return run.update(
+                    state='clarification_required',
+                    phase=None,
+                    disposition='clarification_required',
+                    clarification=clar_payload,
+                    ambiguous_fields=ambiguous_fields,
+                    possible_bindings=possible_bindings,
+                    questions=questions,
+                    planner_compatible=False,
+                    contract_path=None,
+                    contract_sha256=None,
+                    canonical_contract_sha256=None,
+                    telemetry=telemetry,
+                    error=str(clar_payload.get('detail') or 'Clarification required'),
+                    finished=time.time(),
+                )
+        if ground_proc.returncode != 0 or not ground_path.is_file():
+            raw_err = ((ground_proc.stderr or '') + '\n' + (ground_proc.stdout or '')).strip()
+            run.write_text('ground-error.txt', raw_err + '\n')
+            err = failure_excerpt(run.scrub(raw_err))
+            return run.fail(f'Grounding failed: {err}', phase='grounding', task_id=slug, telemetry=tracker.summary())
 
-        if parse_err or not dec_yaml or not dec_doc:
-            msg = run.scrub(parse_err or 'failed to parse decision.yaml')
-            run.save_round_result(number, {
-                'round': number, 'layer': 'parse', 'passed': False, 'errors': msg, 'tool_calls': round_calls,
-            })
-            record['rounds'].append({'round': number, 'layer': 'parse', 'passed': False, 'errors': msg})
-            run.save_record(record)
-            run.emit(
-                'intent.round_evaluated',
-                task_id=request_id,
-                round_num=number,
-                prompt_sha256=_sha(prompt),
-                reply_sha256=_sha(reply_text),
-                layer='parse',
-                passed=False,
-                raw_reply=run.scrub(reply_text)[:8000],
-                findings=msg,
-            )
-            feedback = {'errors': msg, 'previous_yaml': reply_text}
-            run.update(last_error=msg)
-            continue
-
-        # Ensure request_id in decision matches meta.json request_id
-        if dec_doc.get('request_id') != request_id:
-            dec_yaml = re.sub(
-                r'^request_id:\s*.*$',
-                f'request_id: {request_id}',
-                dec_yaml,
-                count=1,
-                flags=re.M,
-            )
-
-        _write(folder / 'decision.yaml', dec_yaml)
-        _write(run.directory / 'decision.yaml', dec_yaml)
-        run.update(phase='verifying')
-
-        # Auto-inspect any node_type named in decision.yaml that wasn't inspected yet (for next round if needed)
-        used_parts = [
-            str(p.get('node_type'))
-            for p in ((dec_doc.get('scope') or {}).get('parts') or [])
-            if isinstance(p, dict) and p.get('node_type')
-        ]
-        unseen = [nt for nt in used_parts if nt not in candidate_types]
-        if unseen:
-            candidate_types = list(dict.fromkeys([*candidate_types, *unseen]))
-            inspected_yaml = await asyncio.to_thread(inspect_node_types, candidate_types, onto=onto)
-            _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
-            record['inspected_types'] = list(candidate_types)
-            run.emit(
-                'intent.types_inspected',
-                task_id=request_id,
-                round_num=number,
-                reason='auto_scope_parts',
-                newly_added=unseen,
-                inspected_types=list(candidate_types),
-                inspected_yaml_sha256=_sha(inspected_yaml),
-            )
-
-        chk_p = run.directory / 'check.txt'
-        con_p = run.directory / 'contract.yaml'
-        sht_p = run.directory / 'sheet.txt'
-        for artifact in (chk_p, con_p, sht_p):
-            artifact.unlink(missing_ok=True)
-        ver_proc = await asyncio.to_thread(
-            _run_cli,
-            ['verify', '--work-dir', str(run.directory), '--ontology', str(onto), '--target', target],
-            onto=onto,
-            timeout=90,
+        eff_past_context = (
+            run.scrub(past_context.strip())
+            if isinstance(past_context, str) and past_context.strip()
+            else run.scrub(build_past_run_context(
+                parent_run=parent_run,
+                parent_revision=parent_revision,
+                parent_commit=parent_commit,
+                parent_tree=parent_tree,
+                parent_engine_identity=parent_engine_identity,
+                parent_report_ref=parent_report_ref,
+                mode=mode,
+                reference_report=reference_report,
+                stock_report_ref=stock_report_ref,
+                shared_stock_policy=shared_stock_policy,
+                physical_target=physical_target,
+                packs=packs,
+                reference_pack=reference_pack,
+                delivery_mode=delivery_mode,
+                delivery_count=delivery_count,
+                min_deliveries=min_deliveries,
+                max_deliveries=max_deliveries,
+                dimension_shape=dimension_shape,
+                parent_winner=parent_winner,
+            ))
         )
-        chk_text = chk_p.read_text(encoding='utf-8') if chk_p.is_file() else ''
-        if chk_text:
-            run.write_text('check.txt', chk_text)
-            run.write_text(f'rounds/{number}/check.txt', chk_text)
 
-        stdout = (ver_proc.stdout or '').strip()
-        outputs = [stdout, (ver_proc.stderr or '').strip()]
-        if chk_text.strip() and chk_text.strip() not in stdout:
-            outputs.append(chk_text.strip())
-        combined_out = '\n'.join(filter(None, outputs))
-        clean_out = run.scrub(combined_out)
-        if ver_proc.returncode != 0 or not con_p.is_file():
-            con_p.unlink(missing_ok=True)
-            sht_p.unlink(missing_ok=True)
-            run.save_round_result(number, {
-                'round': number,
-                'tool_calls': round_calls,
-                'layer': 'verify_16_checks',
-                'passed': False,
-                'returncode': ver_proc.returncode,
-                'errors': clean_out[:8000],
-            })
-            record['rounds'].append({
-                'round': number,
-                'layer': 'verify_16_checks',
-                'passed': False,
-                'returncode': ver_proc.returncode,
-            })
-            run.save_record(record)
-            run.emit(
-                'intent.round_evaluated',
-                task_id=request_id,
-                round_num=number,
-                prompt_sha256=_sha(prompt),
-                reply_sha256=_sha(reply_text),
-                layer='verify_16_checks',
-                passed=False,
-                decision_yaml=dec_yaml,
-                decision_doc=dec_doc,
-                returncode=ver_proc.returncode,
-                findings=clean_out[:8000],
-            )
-            feedback = {'errors': clean_out, 'previous_yaml': dec_yaml}
-            run.update(last_error=failure_excerpt(clean_out))
-            continue
-
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except (ValueError, OSError) as exc:
+                return run.fail(
+                    f'Grounding produced invalid meta.json: {run.scrub(str(exc))}',
+                    phase='grounding',
+                    task_id=slug,
+                    telemetry=tracker.summary(),
+                )
+            if not isinstance(loaded_meta, dict):
+                return run.fail(
+                    'Grounding produced non-object meta.json',
+                    phase='grounding',
+                    task_id=slug,
+                    telemetry=tracker.summary(),
+                )
+            meta = loaded_meta
+        target = meta.get('target') or target or DEFAULT_TARGET
+        request_id = str(meta.get('request_id') or slug or 'intent-request')
+        current_task_id = request_id
         try:
-            raw_contract_bytes = con_p.read_bytes()
-            raw_contract = yaml.safe_load(raw_contract_bytes.decode('utf-8'))
+            ground_text = ground_path.read_text(encoding='utf-8')
+            raw_ground = yaml.safe_load(ground_text)
         except (yaml.YAMLError, ValueError, OSError) as exc:
-            return run.fail(f'Verified contract.yaml is unreadable: {run.scrub(str(exc))}', phase='verify', task_id=request_id)
-        if raw_contract is not None and not isinstance(raw_contract, dict):
-            return run.fail('Verified contract.yaml must be a YAML mapping', phase='verify', task_id=request_id)
-        contract_doc = raw_contract or {}
-        digests = req.contract_digest(contract_doc, raw_yaml=raw_contract_bytes)
-        contract_sha256 = digests['raw_sha256'] or _sha(raw_contract_bytes)
-        canonical_contract_sha256 = digests['canonical_sha256']
-        contract_schema = str(contract_doc.get('schema') or req.FORMAT)
-        disposition = str((contract_doc.get('contract') or {}).get('disposition') or 'resolved')
-        planner_probs = list(req.problems(contract_doc))
-        grounding_probs = list(req.grounding_problems(
-            contract_doc,
-            expected_digest=contract_sha256,
-            raw_yaml=raw_contract_bytes,
-        ))
-        planner_ok = (not planner_probs) and (not grounding_probs)
-        record['planner_intake'] = {
-            'round': number,
-            'accepted': planner_ok,
-            'problems': planner_probs,
-            'grounding_problems': grounding_probs,
-        }
-        outcome = 'accepted' if planner_ok else 'failed'
-        error = None if planner_ok else 'Planner admission failed: ' + '; '.join(
-            str(problem) for problem in (*planner_probs, *grounding_probs)
+            return run.fail(
+                f'Grounding produced invalid ground.yaml: {run.scrub(str(exc))}',
+                phase='grounding',
+                task_id=request_id,
+                telemetry=tracker.summary(),
+            )
+        if raw_ground is not None and not isinstance(raw_ground, dict):
+            return run.fail(
+                'Grounding produced non-mapping ground.yaml',
+                phase='grounding',
+                task_id=request_id,
+                telemetry=tracker.summary(),
+            )
+        ground_doc = raw_ground or {}
+        ground_open = ground_doc.get('open') if isinstance(ground_doc.get('open'), dict) else {}
+        run.emit(
+            'intent.grounded',
+            task_id=request_id,
+            request_id=request_id,
+            ground_sha256=_sha(ground_text),
+            undecided=ground_open.get('undecided') or ground_doc.get('undecided') or [],
+            needs=ground_open.get('needs') or ground_doc.get('needs') or [],
+            target_defects=ground_open.get('target_defects') or ground_doc.get('target_defects') or [],
+            node_types_menu=ground_doc.get('node_types_menu') or [],
         )
-        intake = dict(
-            outcome=outcome, schema=contract_schema, disposition=disposition,
-            contract_sha256=contract_sha256, canonical_contract_sha256=canonical_contract_sha256,
-            planner_compatible=planner_ok, planner_problems=planner_probs,
-            grounding_problems=grounding_probs, error=error,
+
+        candidate_types = select_candidate_types(ground_doc)
+        inspected_yaml = await _run_in_thread(
+            inspect_node_types,
+            candidate_types,
+            onto=onto,
+            **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
         )
-        record.update(intake)
-        layer = 'passed' if planner_ok else 'planner_intake'
-        result = dict(round=number, layer=layer, passed=planner_ok)
-        run.save_round_result(number, {
-            **result, **intake, 'returncode': ver_proc.returncode, 'tool_calls': round_calls,
-            'sheet_lines': len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0,
-        })
-        record['rounds'].append(result)
-        record['outputs'] = {
-            name: _sha((run.directory / name).read_bytes())
-            for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
-            if (run.directory / name).is_file()
+        _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+        run.emit(
+            'intent.types_inspected',
+            task_id=request_id,
+            reason='initial_selection',
+            inspected_types=list(candidate_types),
+            inspected_yaml_sha256=_sha(inspected_yaml),
+        )
+
+        record = {
+            'format': 'factory.intent-record/1',
+            'request_id': request_id,
+            'target': target,
+            'ontology_dir': onto.name,
+            **({'compile_options': options} if options else {}),
+            'inspected_types': list(candidate_types),
+            'rounds': [],
+            'tool_calls': [],
+            'telemetry': tracker.summary(),
         }
         run.save_record(record)
-        cid = req.input_id(contract_doc)
-        run.emit(
-            'intent.round_evaluated', task_id=cid, round_num=number,
-            prompt_sha256=_sha(prompt), reply_sha256=_sha(reply_text),
-            layer=layer, passed=planner_ok, decision_yaml=dec_yaml, decision_doc=dec_doc,
-            findings=error or chk_text, contract_sha256=contract_sha256,
-            canonical_contract_sha256=canonical_contract_sha256,
-        )
-        handoff = dict(contract_id=cid, obligations_count=len(req.obligations_list(contract_doc)), **intake)
-        run.emit('intent.completed' if planner_ok else 'intent.failed', task_id=cid,
-                 round_num=number, outputs=record['outputs'], **handoff)
-        return run.update(
-            state='succeeded' if planner_ok else 'failed', phase=None,
-            contract_path='contract.yaml' if planner_ok else None,
-            findings=len(planner_probs) + len(grounding_probs), last_error=error,
-            finished=time.time(), **handoff,
+        run.update(request_id=request_id)
+
+        feedback: dict[str, Any] | None = None
+        tool_context = []
+        if notes:
+            record['resource_notes'] = notes
+            _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True))
+        chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
+        menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
+        events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
+        system_prompt = build_system_prompt(onto=onto) if rounds > 0 else ''
+        if rounds > 0:
+            invoke = invoke or default_model_invoke()
+
+        for number in range(1, rounds + 1):
+            folder = run.round_dir(number)
+            folder.mkdir(parents=True, exist_ok=True)
+            run.update(round=number, phase='model')
+            round_state = tracker.new_round()
+            round_calls = []
+            prompt = ''
+            reply_text = ''
+            dec_yaml: str | None = None
+            dec_doc: dict[str, Any] | None = None
+            parse_err: str | None = None
+            try:
+                for turn in range(MAX_TOOL_TURNS_PER_ROUND + 1):
+                    prompt = build_prompt(
+                        ground_text,
+                        inspected_yaml,
+                        onto=onto,
+                        feedback=feedback,
+                        tool_context=tool_context,
+                        chunked_docs=chunked_docs,
+                        past_context=eff_past_context or None,
+                        include_static_refs=False,
+                    )
+                    _write(folder / ('prompt.txt' if turn == 0 else f'prompt-{turn}.txt'), prompt)
+                    reply = await _invoke_with_retry(invoke, prompt, system_prompt, round_state, number)
+                    reply_text = reply['text']
+                    _write(folder / 'reply.txt', reply_text)
+                    action = _tool_action(reply_text)
+                    if not action:
+                        dec_yaml, dec_doc, _, parse_err = parse_decision_reply(reply_text)
+                        break
+                    if turn == MAX_TOOL_TURNS_PER_ROUND:
+                        dec_yaml, dec_doc, parse_err = None, None, 'Tool turn limit reached. Return a decision.'
+                        break
+                    try:
+                        results = await _run_in_thread(
+                            _run_tool, action, run.directory, folder, onto, menu, turn, candidate_types, scrub=run.scrub,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        results = [_tool_result(action[0], action[0], False, str(exc), scrub=run.scrub)]
+                    for call, output in results:
+                        call['round'] = number
+                        round_calls.append(call)
+                        record['tool_calls'].append(call)
+                        if call['kind'] == 'inspect_types' and call['ok'] and output.strip():
+                            inspected_yaml += '\n---\n' + output.strip()
+                            _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                        else:
+                            note_body = output.strip() or str(call.get('output_preview') or '')
+                            _append_tool_context(tool_context, f"## Tool result — {call['kind']} ({call['args_summary']})\n{note_body}")
+                        run.emit(events[call['kind']], task_id=request_id, round_num=number, **call)
+                    if action[0] == 'inspect_types' and results[0][0]['ok']:
+                        ids = action[1] if isinstance(action[1], list) else [action[1]]
+                        candidate_types = list(dict.fromkeys([*candidate_types, *ids]))
+                        record['inspected_types'] = candidate_types
+                    record['telemetry'] = tracker.summary()
+                    run.save_record(record)
+            except Exception as exc:
+                err = run.scrub(str(exc) or type(exc).__name__)
+                r_metrics = tracker.round_fields(round_state)
+                telemetry = tracker.summary()
+                run.save_round_result(number, {
+                    'round': number, 'phase': 'model', 'passed': False, 'error': err, 'tool_calls': round_calls,
+                    **r_metrics,
+                })
+                record['rounds'].append({'round': number, 'phase': 'model', 'error': err, **r_metrics})
+                record['outcome'] = 'failed'
+                record['telemetry'] = telemetry
+                run.save_record(record)
+                run.emit(
+                    'intent.round_evaluated',
+                    task_id=request_id,
+                    round_num=number,
+                    prompt_sha256=_sha(prompt),
+                    layer='model',
+                    passed=False,
+                    error=err,
+                    **r_metrics,
+                )
+                return run.fail(err, task_id=request_id, round_num=number, outcome='failed', telemetry=telemetry)
+
+            if parse_err or not dec_yaml or not dec_doc:
+                msg = run.scrub(parse_err or 'failed to parse decision.yaml')
+                r_metrics = tracker.round_fields(round_state)
+                telemetry = tracker.summary()
+                run.save_round_result(number, {
+                    'round': number, 'layer': 'parse', 'passed': False, 'errors': msg, 'tool_calls': round_calls,
+                    **r_metrics,
+                })
+                record['rounds'].append({'round': number, 'layer': 'parse', 'passed': False, 'errors': msg, **r_metrics})
+                record['telemetry'] = telemetry
+                run.save_record(record)
+                run.emit(
+                    'intent.round_evaluated',
+                    task_id=request_id,
+                    round_num=number,
+                    prompt_sha256=_sha(prompt),
+                    reply_sha256=_sha(reply_text),
+                    layer='parse',
+                    passed=False,
+                    raw_reply=run.scrub(reply_text)[:8000],
+                    findings=msg,
+                    **r_metrics,
+                )
+                feedback = {'errors': msg, 'previous_yaml': reply_text}
+                run.update(last_error=msg, telemetry=telemetry)
+                continue
+
+            # Ensure request_id in decision matches meta.json request_id
+            if dec_doc.get('request_id') != request_id:
+                dec_yaml = re.sub(
+                    r'^request_id:\s*.*$',
+                    f'request_id: {request_id}',
+                    dec_yaml,
+                    count=1,
+                    flags=re.M,
+                )
+
+            _write(folder / 'decision.yaml', dec_yaml)
+            _write(run.directory / 'decision.yaml', dec_yaml)
+            run.update(phase='verifying')
+
+            # Auto-inspect any node_type named in decision.yaml that wasn't inspected yet (for next round if needed)
+            used_parts = [
+                str(p.get('node_type'))
+                for p in ((dec_doc.get('scope') or {}).get('parts') or [])
+                if isinstance(p, dict) and p.get('node_type')
+            ]
+            unseen = [nt for nt in used_parts if nt not in candidate_types]
+            if unseen:
+                candidate_types = list(dict.fromkeys([*candidate_types, *unseen]))
+                inspected_yaml = await _run_in_thread(
+                    inspect_node_types,
+                    candidate_types,
+                    onto=onto,
+                    **({'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(inspect_node_types).parameters else {}),
+                )
+                _write(run.directory / 'inspected_types.yaml', inspected_yaml + '\n')
+                record['inspected_types'] = list(candidate_types)
+                run.emit(
+                    'intent.types_inspected',
+                    task_id=request_id,
+                    round_num=number,
+                    reason='auto_scope_parts',
+                    newly_added=unseen,
+                    inspected_types=list(candidate_types),
+                    inspected_yaml_sha256=_sha(inspected_yaml),
+                )
+
+            chk_p = run.directory / 'check.txt'
+            con_p = run.directory / 'contract.yaml'
+            sht_p = run.directory / 'sheet.txt'
+            for artifact in (chk_p, con_p, sht_p):
+                artifact.unlink(missing_ok=True)
+            ver_proc = await _run_in_thread(
+                _call_run_cli,
+                ['verify', '--work-dir', str(run.directory), '--ontology', str(onto), '--target', target],
+                onto=onto,
+                timeout=90,
+                cancel_event=cancel_event,
+            )
+            chk_text = chk_p.read_text(encoding='utf-8') if chk_p.is_file() else ''
+            if chk_text:
+                run.write_text('check.txt', chk_text)
+                run.write_text(f'rounds/{number}/check.txt', chk_text)
+
+            stdout = (ver_proc.stdout or '').strip()
+            outputs = [stdout, (ver_proc.stderr or '').strip()]
+            if chk_text.strip() and chk_text.strip() not in stdout:
+                outputs.append(chk_text.strip())
+            combined_out = '\n'.join(filter(None, outputs))
+            clean_out = run.scrub(combined_out)
+            if ver_proc.returncode != 0 or not con_p.is_file():
+                con_p.unlink(missing_ok=True)
+                sht_p.unlink(missing_ok=True)
+                r_metrics = tracker.round_fields(round_state)
+                telemetry = tracker.summary()
+                run.save_round_result(number, {
+                    'round': number,
+                    'tool_calls': round_calls,
+                    'layer': 'verify_16_checks',
+                    'passed': False,
+                    'returncode': ver_proc.returncode,
+                    'errors': clean_out[:8000],
+                    **r_metrics,
+                })
+                record['rounds'].append({
+                    'round': number,
+                    'layer': 'verify_16_checks',
+                    'passed': False,
+                    'returncode': ver_proc.returncode,
+                    **r_metrics,
+                })
+                record['telemetry'] = telemetry
+                run.save_record(record)
+                run.emit(
+                    'intent.round_evaluated',
+                    task_id=request_id,
+                    round_num=number,
+                    prompt_sha256=_sha(prompt),
+                    reply_sha256=_sha(reply_text),
+                    layer='verify_16_checks',
+                    passed=False,
+                    decision_yaml=dec_yaml,
+                    decision_doc=dec_doc,
+                    returncode=ver_proc.returncode,
+                    findings=clean_out[:8000],
+                    **r_metrics,
+                )
+                feedback = {'errors': clean_out, 'previous_yaml': dec_yaml}
+                run.update(last_error=failure_excerpt(clean_out), telemetry=telemetry)
+                continue
+
+            try:
+                raw_contract_bytes = con_p.read_bytes()
+                raw_contract = yaml.safe_load(raw_contract_bytes.decode('utf-8'))
+            except (yaml.YAMLError, ValueError, OSError) as exc:
+                telemetry = tracker.summary()
+                record['outcome'] = 'failed'
+                record['telemetry'] = telemetry
+                run.save_record(record)
+                return run.fail(
+                    f'Verified contract.yaml is unreadable: {run.scrub(str(exc))}',
+                    phase='verify',
+                    task_id=request_id,
+                    telemetry=telemetry,
+                )
+            if raw_contract is not None and not isinstance(raw_contract, dict):
+                telemetry = tracker.summary()
+                record['outcome'] = 'failed'
+                record['telemetry'] = telemetry
+                run.save_record(record)
+                return run.fail(
+                    'Verified contract.yaml must be a YAML mapping',
+                    phase='verify',
+                    task_id=request_id,
+                    telemetry=telemetry,
+                )
+            contract_doc = raw_contract or {}
+            digests = req.contract_digest(contract_doc, raw_yaml=raw_contract_bytes)
+            contract_sha256 = digests['raw_sha256'] or _sha(raw_contract_bytes)
+            canonical_contract_sha256 = digests['canonical_sha256']
+            contract_schema = str(contract_doc.get('schema') or req.FORMAT)
+            disposition = str((contract_doc.get('contract') or {}).get('disposition') or 'resolved')
+            planner_probs = list(req.problems(contract_doc))
+            grounding_probs = list(req.grounding_problems(
+                contract_doc,
+                expected_digest=contract_sha256,
+                raw_yaml=raw_contract_bytes,
+            ))
+            planner_ok = (not planner_probs) and (not grounding_probs)
+            record['planner_intake'] = {
+                'round': number,
+                'accepted': planner_ok,
+                'problems': planner_probs,
+                'grounding_problems': grounding_probs,
+            }
+            outcome = 'accepted' if planner_ok else 'failed'
+            error = None if planner_ok else 'Planner admission failed: ' + '; '.join(
+                str(problem) for problem in (*planner_probs, *grounding_probs)
+            )
+            intake = dict(
+                outcome=outcome, schema=contract_schema, disposition=disposition,
+                contract_sha256=contract_sha256, canonical_contract_sha256=canonical_contract_sha256,
+                planner_compatible=planner_ok, planner_problems=planner_probs,
+                grounding_problems=grounding_probs, error=error,
+            )
+            record.update(intake)
+            layer = 'passed' if planner_ok else 'planner_intake'
+            r_metrics = tracker.round_fields(round_state)
+            telemetry = tracker.summary()
+            result = dict(round=number, layer=layer, passed=planner_ok, **r_metrics)
+            run.save_round_result(number, {
+                **result, **intake, 'returncode': ver_proc.returncode, 'tool_calls': round_calls,
+                'sheet_lines': len(sht_p.read_text(encoding='utf-8').splitlines()) if sht_p.is_file() else 0,
+            })
+            record['rounds'].append(result)
+            record['telemetry'] = telemetry
+            record['outputs'] = {
+                name: _sha((run.directory / name).read_bytes())
+                for name in ('contract.yaml', 'decision.yaml', 'ground.yaml', 'check.txt', 'sheet.txt')
+                if (run.directory / name).is_file()
+            }
+            run.save_record(record)
+            cid = req.input_id(contract_doc)
+            run.emit(
+                'intent.round_evaluated', task_id=cid, round_num=number,
+                prompt_sha256=_sha(prompt), reply_sha256=_sha(reply_text),
+                layer=layer, passed=planner_ok, decision_yaml=dec_yaml, decision_doc=dec_doc,
+                findings=error or chk_text, contract_sha256=contract_sha256,
+                canonical_contract_sha256=canonical_contract_sha256,
+                **r_metrics,
+            )
+            handoff = dict(contract_id=cid, obligations_count=len(req.obligations_list(contract_doc)), **intake)
+            run.emit('intent.completed' if planner_ok else 'intent.failed', task_id=cid,
+                     round_num=number, outputs=record['outputs'], telemetry=telemetry, **handoff)
+            return run.update(
+                state='succeeded' if planner_ok else 'failed', phase=None,
+                contract_path='contract.yaml' if planner_ok else None,
+                findings=len(planner_probs) + len(grounding_probs), last_error=error,
+                telemetry=telemetry,
+                finished=time.time(), **handoff,
+            )
+
+        telemetry = tracker.summary()
+        record['outcome'] = 'failed'
+        record['telemetry'] = telemetry
+        run.save_record(record)
+        return run.fail(
+            f'Intent compilation did not pass all 16 checks in {rounds} rounds',
+            task_id=request_id,
+            round_num=rounds,
+            outcome='failed',
+            telemetry=telemetry,
         )
 
-    record['outcome'] = 'failed'
-    run.save_record(record)
-    return run.fail(
-        f'Intent compilation did not pass all 16 checks in {rounds} rounds',
-        task_id=request_id,
-        round_num=rounds,
-        outcome='failed',
-    )
+    try:
+        if compile_timeout_s is not None:
+            deadline_cm = asyncio.timeout(float(compile_timeout_s))
+            try:
+                async with deadline_cm:
+                    return await _compile_body()
+            except TimeoutError:
+                if not deadline_cm.expired():
+                    raise
+                telemetry = tracker.summary()
+                err = f'Intent compilation timed out after {compile_timeout_s:g}s'
+                if record is not None:
+                    record['outcome'] = 'failed'
+                    record['telemetry'] = telemetry
+                    run.save_record(record)
+                return run.fail(
+                    err,
+                    phase=run.status.get('phase') or 'timeout',
+                    task_id=current_task_id,
+                    round_num=run.status.get('round') or None,
+                    outcome='failed',
+                    telemetry=telemetry,
+                )
+        return await _compile_body()
+    except (asyncio.CancelledError, RunCancelledError):
+        telemetry = tracker.summary()
+        cancelled_record: dict[str, Any] | None = None
+        if record is not None:
+            record['outcome'] = 'cancelled'
+            record['telemetry'] = telemetry
+            cancelled_record = record
+        run.mark_cancelled(
+            task_id=current_task_id,
+            phase=run.status.get('phase'),
+            round_num=run.status.get('round'),
+            telemetry=telemetry,
+            record=cancelled_record,
+        )
+        raise asyncio.CancelledError() from None
+    except Exception as exc:
+        telemetry = tracker.summary()
+        err = run.scrub(str(exc) or type(exc).__name__)
+        if record is not None:
+            record['outcome'] = 'failed'
+            record['telemetry'] = telemetry
+            run.save_record(record)
+        run.fail(
+            err,
+            phase=run.status.get('phase'),
+            task_id=current_task_id,
+            round_num=run.status.get('round') or None,
+            outcome='failed',
+            telemetry=telemetry,
+        )
+        raise
 
 
 def runs(root: str | Path | None = None) -> list[dict[str, Any]]:
