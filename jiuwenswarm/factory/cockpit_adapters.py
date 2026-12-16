@@ -1053,7 +1053,10 @@ class FactoryLoopAdapter:
                 children = sorted(root.iterdir(), key=lambda p: p.name)
             except OSError:
                 return
-            managed = [child for child in children[80:] if child.name.startswith('gui-wave-')]
+            managed = [
+                child for child in children[80:]
+                if child.name.startswith(('gui-wave-', 'wave-')) or (child / 'cdr-filter-report.json').is_file()
+            ]
             for child in [*children[:80], *managed]:
                 if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
                     continue
