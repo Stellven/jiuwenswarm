@@ -749,7 +749,8 @@ def resolve_model_pack_path(
         want_quant = (weight_quant or '').strip().lower()
         want_target = (target_profile or '').strip().lower()
 
-        exact_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        literal_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        substring_candidates: list[tuple[int, Path, dict[str, Any]]] = []
         fallback_candidates: list[tuple[int, Path, dict[str, Any]]] = []
         inferred_quant = want_quant
         for model in catalog.get('models') or []:
@@ -772,21 +773,22 @@ def resolve_model_pack_path(
                 if not p.is_file():
                     continue
                 p_id = str(pack.get('pack_id') or '').lower()
-                p_quant = str(pack.get('quant') or '').lower()
-                exact_pid = bool(want_pid and (want_pid == p_id or want_pid in p_id))
+                p_quant = str(pack.get('quant') or _detect_quant_from_name(p.name) or '').strip().lower()
+                literal_pid = bool(want_pid and p_id == want_pid)
+                substr_pid = bool(want_pid and not literal_pid and want_pid in p_id)
                 quant_fallback = bool(
-                    want_pid and not exact_pid and want_mid and model_matches
+                    want_pid and not literal_pid and not substr_pid and want_mid and model_matches
                     and inferred_quant and inferred_quant != 'auto'
-                    and (inferred_quant == p_quant or inferred_quant in p.name.lower())
+                    and p_quant == inferred_quant
                 )
-                if want_pid and not exact_pid and not quant_fallback:
+                if want_pid and not (literal_pid or substr_pid or quant_fallback):
                     continue
                 if want_quant and want_quant != 'auto' and want_quant != p_quant and want_quant not in p.name.lower():
                     continue
                 score = 0
-                if want_pid and p_id == want_pid:
+                if literal_pid:
                     score += 100
-                elif exact_pid:
+                elif substr_pid:
                     score += 80
                 if want_mid and m_id == want_mid:
                     score += 60
@@ -802,12 +804,16 @@ def resolve_model_pack_path(
                     'quant': pack.get('quant') or _detect_quant_from_name(p.name),
                     'source': pack.get('source') or 'catalog',
                 })
-                if quant_fallback:
+                if literal_pid:
+                    literal_candidates.append(entry)
+                elif substr_pid:
+                    substring_candidates.append(entry)
+                elif quant_fallback:
                     fallback_candidates.append(entry)
                 else:
-                    exact_candidates.append(entry)
+                    literal_candidates.append(entry)
 
-        candidates = exact_candidates or fallback_candidates
+        candidates = literal_candidates or substring_candidates or fallback_candidates
 
         if candidates:
             candidates.sort(key=lambda item: item[0], reverse=True)
