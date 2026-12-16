@@ -1854,6 +1854,45 @@ class FactoryLoopAdapter:
                     hm = _read_json_file(heatmap_path)
                     if isinstance(hm, dict):
                         payload['heatmap'] = hm
+                # Hydrate Lab measured results from lab-report.json when cdr-filter-report.json
+                # has not yet merged measured actuals (Issue #430).
+                eff_block = payload.get('effectiveness') if isinstance(payload.get('effectiveness'), dict) else {}
+                if not eff_block.get('measured_count'):
+                    lab_report_path = resolved_wave / 'lab-report.json'
+                    if lab_report_path.is_file():
+                        lab_doc = _read_json_file(lab_report_path)
+                        lab_rows: list[dict[str, Any]] = []
+                        if isinstance(lab_doc, dict):
+                            raw_candidates = (
+                                lab_doc.get('candidates')
+                                or lab_doc.get('results')
+                                or lab_doc.get('deliveries')
+                                or []
+                            )
+                            if isinstance(raw_candidates, list):
+                                for item in raw_candidates:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    cid = item.get('id') or item.get('combo_id') or item.get('candidate_id')
+                                    tok = item.get('decode_tok_s')
+                                    if tok is None and isinstance(item.get('metrics'), dict):
+                                        tok = item['metrics'].get('decode_tok_s')
+                                    if cid is None:
+                                        continue
+                                    lab_rows.append({
+                                        'id': str(cid),
+                                        'role': item.get('role'),
+                                        'decode_tok_s': tok,
+                                        'parity': item.get('parity', item.get('eligible')),
+                                        'status': item.get('status'),
+                                    })
+                        if lab_rows:
+                            from . import cdr_pipeline
+                            hydrated = cdr_pipeline.attach_lab_effectiveness(payload, lab_rows)
+                            if 'heatmap' in payload:
+                                hydrated['heatmap'] = payload['heatmap']
+                            hydrated['source'] = 'cdr_report'
+                            payload = hydrated
                 return payload
 
         # Fallback for historical waves recorded prior to cdr-filter-report.json

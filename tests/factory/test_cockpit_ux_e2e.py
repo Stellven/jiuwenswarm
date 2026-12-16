@@ -697,3 +697,172 @@ def test_issue_425_quant_kv_batch_progress_and_bridge_quota_banner(browser, cock
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_430_cdr_heatmap_reveal_and_filter_funnel(browser, cockpit_client, width, height):
+    """Issue #430: Scene 5 Predicted vs Actual C x (D x R) heatmap reveal & 3-stage filter funnel."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    wave_id = "wave-round-2-scene5"
+    def _cand(cid, c, d, r, tok, sx):
+        return {
+            "id": cid, "quant": d, "source": "lab_report", "gpu": None,
+            "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+            "stack": {"C": c, "D": d, "R": r},
+            "decode_tok_s": tok, "ttft_ms": 62.0, "vram_peak_mib": 3200.0, "speedup_x": sx,
+            "ci95": None, "comparison_baseline": "stock-q4km", "comparison_text": f"{sx:.2f}x vs stock",
+            "control": False, "evaluated": True, "parity": True, "stage1": True,
+            "eligible": True, "is_pareto": cid == "cdr-01",
+        }
+
+    wave_summary = {
+        "wave_id": wave_id,
+        "label": "Round 2 · Granite SM89 CDR",
+        "objective": "Optimize Granite-4.0-H-Tiny decode throughput on bluezone-sm89",
+        "target_profile": "bluezone-sm89",
+        "model": "Granite-4.0-H-Tiny",
+        "dimension_shape": "4 × 4 × 4",
+        "parent_winner": None,
+        "disjoint": True,
+        "tlc_passed": True,
+        "updated_at": 1796900000,
+        "updated_at_iso": "2026-12-16T12:00:00Z",
+        "files": ["cdr-filter-report.json", "predicted-heatmap.json"],
+        "stock_baseline_decode": 298.6,
+        "best_candidate_id": "cdr-01",
+        "best_quant": "Q4_K_M",
+        "best_decode_tok_s": 496.8,
+        "best_speedup_x": 1.664,
+        "best_vram_mib": 3200.0,
+        "evaluated_count": 3,
+        "total_candidates": 3,
+        "pruned_count": 1,
+        "pruned_decisions": [],
+        "candidates": [
+            _cand("cdr-01", "c-gemv-v2", "Q4_K_M", "cuda_graph", 496.8, 1.664),
+            _cand("cdr-02", "c-gemv-v2", "Q2_K", "cuda_graph", 462.1, 1.548),
+            _cand("cdr-03", "stock", "Q4_K_M", "eager", 304.2, 1.019),
+        ],
+    }
+    upstream["cdr_waves"] = {
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "source": "wave_receipt"},
+        "waves": [wave_summary],
+        "carryover_progression": [],
+    }
+
+    cdr_report = {
+        "schema": "cdr_filter_report.v1",
+        "source": "cdr_report",
+        "wave_id": wave_id,
+        "target_profile": "bluezone-sm89",
+        "status": "completed",
+        "deliveries_budget": 32,
+        "dimension_shape": "4 × 4 × 4",
+        "disjoint_globs_verified": True,
+        "slots": [
+            {"dimension": "C", "slot_id": "C_compute", "option_count": 2, "options": ["c-gemv-v2", "stock"]},
+            {"dimension": "D", "slot_id": "D_data", "option_count": 2, "options": ["Q4_K_M", "Q2_K"]},
+            {"dimension": "R", "slot_id": "R_runtime", "option_count": 2, "options": ["cuda_graph", "eager"]},
+        ],
+        "funnel": {
+            "raw_total": 64,
+            "rejected_traits": 16,
+            "after_traits": 48,
+            "rejected_ledger": 8,
+            "rejected_memory": 4,
+            "after_ledger": 36,
+            "rejected_scorer": 4,
+            "selected_top_k": 32,
+            "unique_source_builds": 4,
+            "rejection_samples": [
+                {"combo_id": "cdr-rej-1", "stage": "trait_admissibility", "reason": "sm89_conflict", "choices": {"C_compute": "c-warp-v3", "D_data": "Q4_K_M", "R_runtime": "eager"}},
+            ],
+        },
+        "heatmap": {
+            "schema": "cdr_predicted_heatmap.v1",
+            "wave_id": wave_id,
+            "cells": [
+                {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q4_K_M", "R_runtime": "cuda_graph"}, "predicted_tok_s": 485.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+                {"combo_id": "cdr-02", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q2_K", "R_runtime": "cuda_graph"}, "predicted_tok_s": 470.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+                {"combo_id": "cdr-03", "choices": {"C_compute": "stock", "D_data": "Q4_K_M", "R_runtime": "eager"}, "predicted_tok_s": 310.0, "actual_tok_s": None, "parity": None, "status": "selected"},
+            ],
+        },
+        "matrix": [
+            {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q4_K_M", "R_runtime": "cuda_graph"}, "predicted_tok_s": 485.0, "actual_tok_s": 496.8, "speedup_x": 1.664, "parity": True, "status": "measured"},
+            {"combo_id": "cdr-02", "choices": {"C_compute": "c-gemv-v2", "D_data": "Q2_K", "R_runtime": "cuda_graph"}, "predicted_tok_s": 470.0, "actual_tok_s": 462.1, "speedup_x": 1.548, "parity": True, "status": "measured"},
+            {"combo_id": "cdr-03", "choices": {"C_compute": "stock", "D_data": "Q4_K_M", "R_runtime": "eager"}, "predicted_tok_s": 310.0, "actual_tok_s": 304.2, "speedup_x": 1.019, "parity": True, "status": "measured"},
+        ],
+        "effectiveness": {
+            "measured_count": 3,
+            "spearman_rho": 0.985,
+            "mae_tok_s": 8.5,
+            "top_3_hit": True,
+            "unique_builds": 4,
+            "delivered_combos": 32,
+            "compile_dedup_ratio": 8.0,
+            "filtered_out_combos": 32,
+            "winner_combo_id": "cdr-01",
+            "winner_actual_tok_s": 496.8,
+        },
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == f"/api/factory/cockpit/waves/{wave_id}/cdr":
+            route.fulfill(json=cdr_report)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=benchmark", wait_until="domcontentloaded")
+        # 1) 3-stage pre-compile filter funnel counts
+        expect(page.get_by_test_id("cdr-funnel-raw-count")).to_have_text("64")
+        expect(page.get_by_test_id("cdr-funnel-traits-count")).to_have_text("48")
+        expect(page.get_by_test_id("cdr-funnel-ledger-count")).to_have_text("36")
+        expect(page.get_by_test_id("cdr-funnel-topk-count")).to_contain_text("32 / 32")
+
+        # 2) Predicted vs Actual 2D heatmap grid & #1 verified winner highlight
+        grid = page.get_by_test_id("cdr-heatmap-grid")
+        expect(grid).to_be_visible()
+        expect(grid).to_contain_text("C: c-gemv-v2")
+        expect(grid).to_contain_text("D: Q4_K_M")
+        winner_cell = page.get_by_test_id("cdr-heatmap-winner-cell")
+        expect(winner_cell).to_be_visible()
+        expect(winner_cell).to_contain_text("#1 WINNER")
+        expect(winner_cell).to_contain_text("496.8")
+        expect(winner_cell).to_contain_text("Pred: 485.0")
+
+        # 3) Round N+1 baseline promotion indicator
+        promo = page.get_by_test_id("cdr-round-promotion-badge")
+        expect(promo).to_be_visible()
+        expect(promo).to_contain_text("#1 VERIFIED WINNER")
+        expect(promo).to_contain_text("cdr-01")
+        expect(promo).to_contain_text("Promoted to Round 3 Baseline")
+
+        # 4) Mode toggle works cleanly (Predicted -> Actual -> Split)
+        page.get_by_test_id("cdr-heatmap-mode-predicted").click()
+        expect(winner_cell).to_contain_text("485.0")
+        page.get_by_test_id("cdr-heatmap-mode-actual").click()
+        expect(winner_cell).to_contain_text("496.8")
+        page.get_by_test_id("cdr-heatmap-mode-split").click()
+
+        assert not page_errors, page_errors
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()

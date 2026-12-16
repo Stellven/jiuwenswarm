@@ -5,6 +5,7 @@ import {
   type WaveCdrReportPayload,
 } from './cockpitApi';
 import { matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
+import { CdrHeatmapReveal } from './CdrHeatmapReveal';
 
 interface CdrMatrixInspectorPanelProps {
   waves?: CdrWaveSummary[] | null;
@@ -37,6 +38,12 @@ export function CdrMatrixInspectorPanel({
     }
     return scopedWaves[scopedWaves.length - 1].wave_id;
   }, [scopedWaves, selectedWaveId]);
+
+  const activeWaveIndex = useMemo(
+    () => scopedWaves.findIndex((w) => w.wave_id === effectiveWaveId),
+    [scopedWaves, effectiveWaveId],
+  );
+  const activeWave = activeWaveIndex >= 0 ? scopedWaves[activeWaveIndex] : null;
 
   useEffect(() => {
     if (!effectiveWaveId) {
@@ -76,6 +83,10 @@ export function CdrMatrixInspectorPanel({
     funnel && (funnel.rejected_ledger != null || funnel.rejected_memory != null)
       ? (funnel.rejected_ledger ?? 0) + (funnel.rejected_memory ?? 0)
       : null;
+  const funnelBarPct = (count: number | null | undefined): number => {
+    if (!funnel || !funnel.raw_total || count == null) return 0;
+    return Math.max(8, Math.min(100, Math.round((count / funnel.raw_total) * 100)));
+  };
 
   return (
     <div
@@ -167,8 +178,11 @@ export function CdrMatrixInspectorPanel({
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                 Raw Cartesian Pool
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-raw-count">
                 {funnel.raw_total}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: '100%', height: '100%', borderRadius: 999, background: '#64748b' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
                 Shape: {report.dimension_shape || 'C × D × R'}
@@ -177,10 +191,13 @@ export function CdrMatrixInspectorPanel({
 
             <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 1 · Trait Rules
+                Stage 1 · Trait Admissibility
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-traits-count">
                 {funnel.after_traits ?? '—'}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.after_traits)}%`, height: '100%', borderRadius: 999, background: '#d97706' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: funnel.rejected_traits ? '#b45309' : '#64748b' }}>
                 {funnel.rejected_traits != null ? `-${funnel.rejected_traits} incompatible` : 'Pre-CDR wave'}
@@ -189,10 +206,13 @@ export function CdrMatrixInspectorPanel({
 
             <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 2 · Ledger &amp; Mem
+                Stage 2 · Tactics Ledger
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }} data-testid="cdr-funnel-ledger-count">
                 {funnel.after_ledger ?? '—'}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#e2e8f0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.after_ledger)}%`, height: '100%', borderRadius: 999, background: '#ea580c' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: ledgerAndMemRejected ? '#b45309' : '#64748b' }}>
                 {ledgerAndMemRejected != null ? `-${ledgerAndMemRejected} pruned` : 'Pre-CDR wave'}
@@ -201,10 +221,13 @@ export function CdrMatrixInspectorPanel({
 
             <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '8px 10px' }}>
               <div style={{ fontSize: 10, color: '#6d28d9', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 3 · Top-K Budget
+                Stage 3 · Roofline + RSI Top-K
               </div>
-              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#5b21b6' }}>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#5b21b6' }} data-testid="cdr-funnel-topk-count">
                 {funnel.selected_top_k} / {report.deliveries_budget}
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#ddd6fe', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.selected_top_k)}%`, height: '100%', borderRadius: 999, background: '#7c3aed' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#6d28d9' }}>
                 {eff.filtered_out_combos} filtered before Lab
@@ -217,6 +240,9 @@ export function CdrMatrixInspectorPanel({
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#065f46' }}>
                 {funnel.unique_source_builds} builds
+              </div>
+              <div style={{ height: 4, borderRadius: 999, background: '#a7f3d0', margin: '4px 0' }}>
+                <div style={{ width: `${funnelBarPct(funnel.unique_source_builds)}%`, height: '100%', borderRadius: 999, background: '#059669' }} />
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#047857' }}>
                 {fmtNum(eff.compile_dedup_ratio, 2, '×')} combos per build
@@ -341,6 +367,13 @@ export function CdrMatrixInspectorPanel({
               })}
             </div>
           )}
+
+          {/* 3.5. Scene 5: Predicted vs Actual C x (D x R) 2D Heatmap Reveal & Round N+1 Promotion */}
+          <CdrHeatmapReveal
+            report={report}
+            activeWave={activeWave}
+            roundIndex={activeWaveIndex >= 0 ? activeWaveIndex + 1 : 1}
+          />
 
           {/* 4. Predicted vs. Actual Matrix Table */}
           {report.matrix.length > 0 && (
