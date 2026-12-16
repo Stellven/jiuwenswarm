@@ -32,6 +32,7 @@ import {
   type TrackBRun,
 } from './trackB/trackBApi';
 import { CdrWaveCarryoverPanel } from './CdrWaveCarryoverPanel';
+import { CdrMatrixInspectorPanel } from './CdrMatrixInspectorPanel';
 import { HillClimbTrajectoryPanel } from './HillClimbTrajectoryPanel';
 import { KernelProfileCard } from './KernelProfileCard';
 import { RooflineCallout } from './RooflineCallout';
@@ -1481,6 +1482,12 @@ export function LiveBenchmarkingPage({
         cdrWaves={cdrWaves}
         activeProfile={activeProfile}
         onJumpToIntake={onOpenWaveIntake ? () => onOpenWaveIntake() : undefined}
+      />
+
+      {/* CDR Pre-Compile Filter Funnel & Predicted-vs-Actual Reveal (Issue #430) */}
+      <CdrMatrixInspectorPanel
+        waves={cdrWaves?.waves}
+        activeProfile={activeProfile}
       />
 
       {series.length > 0 && (

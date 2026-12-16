@@ -18,13 +18,13 @@ CDR_REPORT_SCHEMA = 'factory.cdr-filter-report/1'
 CDR_HEATMAP_SCHEMA = 'factory.cdr-heatmap/1'
 
 
-def _source_signature(combo: variant_matrix.VariantCombo) -> tuple[tuple[str, tuple[str, ...]], ...]:
+def _source_signature(combo: variant_matrix.VariantCombo) -> tuple[tuple[str, str], ...]:
     """Canonical key of only the source patches applied by ``combo`` (ignoring pure runtime/data flags)."""
     items = []
     for slot, option in sorted(combo.selections, key=lambda pair: pair[0].name):
-        patches = tuple(str(p) for p in (option.patches or ()))
-        if patches:
-            items.append((slot.name, patches))
+        if option.patch:
+            digest = option.patch_sha256 or hashlib.sha256(option.patch).hexdigest()
+            items.append((slot.name, digest))
     return tuple(items)
 
 
@@ -148,15 +148,17 @@ def run_cdr_selection(
     slot_summary = [
         {
             'name': s.name,
+            'slot_id': s.name,
             'dimension': variant_matrix._slot_dimension(s),
-            'allowed_globs': list(s.allowed_globs),
+            'allowed_globs': list(s.owned_paths),
+            'option_count': len(s.options),
             'options': [
                 {
                     'name': o.name,
-                    'patch_count': len(o.patches or ()),
+                    'patch_count': 1 if o.patch else 0,
                     'traits': sorted(o.cdr_traits),
                     'requires_traits': sorted(o.requires_traits),
-                    'forbids_traits': sorted(o.forbids_traits),
+                    'conflicts_with_traits': sorted(o.conflicts_with_traits),
                 }
                 for o in s.options
             ],

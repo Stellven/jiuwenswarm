@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -35,43 +36,59 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
     repo, base, patches = _init_repo_with_patches(tmp_path)
     p_mmvq_v1, p_mmvq_v2, p_norm_v1 = patches
 
+    def _sealed(name: str, patch_path: Path) -> SlotOption:
+        raw = patch_path.read_bytes()
+        return SlotOption(name=name, patch=raw, patch_sha256=hashlib.sha256(raw).hexdigest())
+
     # 3 Compute_mmvq x 2 Compute_norm x 2 Data x 4 Runtime = 48 raw combos (arbitrary ratio -> shrink to K=8)
     slots = [
         SlotSpec(
             name='compute_mmvq',
             dimension='C',
-            allowed_globs=('mmvq.cu',),
+            owned_paths=('mmvq.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='mmvq_v1', patches=(str(p_mmvq_v1),)),
-                SlotOption(name='mmvq_v2', patches=(str(p_mmvq_v2),)),
+                _sealed('mmvq_v1', p_mmvq_v1),
+                _sealed('mmvq_v2', p_mmvq_v2),
             ),
         ),
         SlotSpec(
             name='compute_norm',
             dimension='C',
-            allowed_globs=('norm.cu',),
+            owned_paths=('norm.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='norm_v1', patches=(str(p_norm_v1),)),
+                _sealed('norm_v1', p_norm_v1),
             ),
         ),
         SlotSpec(
             name='data_kv',
             dimension='D',
+            owned_paths=(),
             options=(
-                SlotOption(name='stock', cdr_traits=frozenset({'kv_f16'})),
-                SlotOption(name='kv_q8_0', cdr_traits=frozenset({'kv_q8_0'}), requires_traits=frozenset({'flash_attn'})),
+                SlotOption(name='stock', cdr_traits=('kv_f16',)),
+                SlotOption(
+                    name='kv_q8_0',
+                    launch_flags={'--cache-type-k': 'q8_0', '--cache-type-v': 'q8_0'},
+                    cdr_traits=('kv_q8_0',),
+                    requires_traits=('flash_attn',),
+                ),
             ),
         ),
         SlotSpec(
             name='runtime_exec',
             dimension='R',
+            owned_paths=(),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='cuda_graph', cdr_traits=frozenset({'cuda_graph'})),
-                SlotOption(name='flash_attn', cdr_traits=frozenset({'flash_attn'})),
-                SlotOption(name='graph_fa', cdr_traits=frozenset({'cuda_graph', 'flash_attn'})),
+                SlotOption(name='cuda_graph', env_flags={'GGML_CUDA_GRAPH': '1'}, cdr_traits=('cuda_graph',)),
+                SlotOption(name='flash_attn', launch_flags={'-fa': 'on'}, cdr_traits=('flash_attn',)),
+                SlotOption(
+                    name='graph_fa',
+                    env_flags={'GGML_CUDA_GRAPH': '1'},
+                    launch_flags={'-fa': 'on'},
+                    cdr_traits=('cuda_graph', 'flash_attn'),
+                ),
             ),
         ),
     ]
