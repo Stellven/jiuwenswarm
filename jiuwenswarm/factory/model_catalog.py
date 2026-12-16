@@ -784,8 +784,10 @@ def resolve_model_pack_path(
                 if want_quant and want_quant != 'auto' and want_quant != p_quant and want_quant not in p.name.lower():
                     continue
                 score = 0
-                if exact_pid:
+                if want_pid and p_id == want_pid:
                     score += 100
+                elif exact_pid:
+                    score += 80
                 if want_mid and m_id == want_mid:
                     score += 60
                 if inferred_quant and p_quant == inferred_quant:
