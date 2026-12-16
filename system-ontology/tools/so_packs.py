@@ -1,4 +1,4 @@
-"""Verified Toronto Spark model-pack catalog loader and fail-closed route resolver (stdlib-only)."""
+"""Verified Spark routes and optional multi-platform model-pack lookup (stdlib-only)."""
 from __future__ import annotations
 
 import copy
@@ -12,12 +12,13 @@ from typing import Any
 DEFAULT_CATALOG_PATH = (
     pathlib.Path(__file__).resolve().parent.parent / "compiler" / "references" / "spark-pack-catalog.json"
 )
+MULTIPLATFORM_CATALOG_PATH = DEFAULT_CATALOG_PATH.with_name("pack-catalog.json")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _NORM_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _CACHE_LOCK = threading.Lock()
-_CATALOG_CACHE: dict[pathlib.Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+_CATALOG_CACHE: dict[pathlib.Path, tuple[str, dict[str, Any]]] = {}
 
 
 def _is_strict_pos_int(value: Any) -> bool:
@@ -52,24 +53,109 @@ def compute_pack_identity(files: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def load_pack_catalog(catalog_path: pathlib.Path | str | None = None) -> dict[str, Any]:
-    """Load the verified Spark pack catalog JSON (returns an isolated deep copy)."""
-    path = pathlib.Path(catalog_path).resolve() if catalog_path is not None else DEFAULT_CATALOG_PATH.resolve()
+def _load_catalog(path: pathlib.Path, root_key: str) -> dict[str, Any]:
+    path = path.resolve()
     try:
-        st = path.stat()
+        data = path.read_bytes()
     except OSError as exc:
-        raise FileNotFoundError(f"Spark pack catalog not found: {path.name}") from exc
-    sig = (st.st_mtime_ns, st.st_size)
+        raise FileNotFoundError(f"Pack catalog not found: {path.name}") from exc
+    digest = hashlib.sha256(data).hexdigest()
     with _CACHE_LOCK:
         cached = _CATALOG_CACHE.get(path)
-        if cached is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("packs"), dict):
-        raise ValueError("Invalid Spark pack catalog structure: expected top-level 'packs' mapping.")
+    if cached and cached[0] == digest:
+        raw = cached[1]
+    else:
+        raw = json.loads(data)
+    if not isinstance(raw, dict) or not isinstance(raw.get(root_key), dict):
+        raise ValueError(f"Invalid pack catalog structure: expected top-level {root_key!r} mapping.")
     with _CACHE_LOCK:
-        _CATALOG_CACHE[path] = (sig, raw)
+        _CATALOG_CACHE[path] = (digest, raw)
     return copy.deepcopy(raw)
+
+
+def load_pack_catalog(catalog_path: pathlib.Path | str | None = None) -> dict[str, Any]:
+    """Load the Spark catalog. Existing callers never need the optional v2 catalog."""
+    return _load_catalog(pathlib.Path(catalog_path) if catalog_path is not None else DEFAULT_CATALOG_PATH, "packs")
+
+
+def load_multiplatform_pack_catalog(catalog_path: pathlib.Path | str | None = None) -> dict[str, Any]:
+    """Load the v2 document. Its individual sections are read only on demand."""
+    path = pathlib.Path(catalog_path) if catalog_path is not None else MULTIPLATFORM_CATALOG_PATH
+    return _load_catalog(path, "targets")
+
+
+_PROFILE_ALIASES = {
+    "spark-gb10": ("tpc-spark-001", "dgx-spark", "spark"),
+    "bluezone-sm89": ("bluezone", "sm89", "sm-89"),
+    "jetson-orin": ("jetson", "orin", "sm87", "sm-87"),
+    "x86-64-cpu": ("cpu-linux",),
+    "pc-12g-64g": (),
+}
+
+
+def canonical_target_profile(raw: str) -> str | None:
+    key = _norm_key(raw).removeprefix("hw-") if isinstance(raw, str) else ""
+    return next((p for p, aliases in _PROFILE_ALIASES.items() if key == p or key in aliases), None)
+
+
+def target_profiles_match(a: str, b: str) -> bool:
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    left = canonical_target_profile(a) or _norm_key(a)
+    return bool(left) and left == (canonical_target_profile(b) or _norm_key(b))
+
+
+def resolve_known_target_profile(raw: str, catalog: dict[str, Any] | None = None) -> str | None:
+    """Prefer canonical platform identities. Arbitrary operator hostnames carry no profile."""
+    if not isinstance(raw, str) or not _norm_key(raw):
+        return None
+    canonical = canonical_target_profile(raw)
+    if canonical:
+        return canonical
+    cat = catalog if catalog is not None else load_multiplatform_pack_catalog()
+    for key, section in cat.get("targets", {}).items():
+        if not isinstance(section, dict):
+            continue
+        names = [key, section.get("physical_target"), section.get("hardware_id")]
+        if isinstance(section.get("aliases"), list):
+            names.extend(section["aliases"])
+        if any(target_profiles_match(raw, name) for name in names):
+            return key
+    return None
+
+
+def list_targets(catalog: dict[str, Any] | None = None) -> list[str]:
+    cat = catalog if catalog is not None else load_multiplatform_pack_catalog()
+    if "packs" in cat:
+        profile = canonical_target_profile(cat.get("physical_target"))
+        return [profile] if profile else []
+    return sorted(cat["targets"])
+
+
+def _sections(catalog, target_profile):
+    """Yield (v2 profile or None, section), preserving the v1 record format."""
+    if catalog is None:
+        catalog = load_pack_catalog() if target_profile is None else load_multiplatform_pack_catalog()
+    if "packs" in catalog:
+        if target_profile is None or target_profiles_match(target_profile, catalog.get("physical_target")):
+            yield None, catalog
+        return
+    targets = catalog.get("targets", {})
+    if target_profile is not None:
+        profiles = [resolve_known_target_profile(target_profile, catalog)]
+    else:
+        default = catalog.get("default_target_profile")
+        profiles = sorted(targets, key=lambda k: k != default)
+    for key in profiles:
+        section = targets.get(key)
+        if not isinstance(section, dict) or not isinstance(section.get("packs"), dict):
+            continue
+        if section.get("target_profile", key) != key:
+            continue
+        if any(canonical_target_profile(section.get(k)) not in (None, key)
+               for k in ("physical_target", "hardware_id")):
+            continue
+        yield key, section
 
 
 def _catalog_packs_map(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -193,28 +279,66 @@ def _validate_and_normalize_pack(
     )
 
 
-def resolve_pack(label: str, catalog: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    """Resolve an alias or canonical pack ID to a verified normalized pack record, or ``None`` if invalid/unknown."""
-    cat = catalog if catalog is not None else load_pack_catalog()
-    hit = _find_raw_pack(label, cat)
-    if hit is None:
-        return None
-    pid, entry = hit
-    default_target = str(cat.get("physical_target") or "").strip()
-    record, err = _validate_and_normalize_pack(pid, entry, default_physical_target=default_target)
-    return None if err is not None else record
+def _record(pid, entry, profile, section, require_verified):
+    """Share the original Spark identity checks. Logical entries never supply executable digests."""
+    physical = str(section.get("physical_target") or "").strip()
+    if profile is not None:
+        if (entry.get("pack_id", pid) != pid or entry.get("target_profile", profile) != profile
+                or entry.get("physical_target", physical) != physical):
+            return None, "pack_mismatch", f"Pack {pid!r} does not belong to {profile!r}."
+        status = entry.get("verification_status")
+        if status == "unverified":
+            if require_verified:
+                return None, "unverified_pack", f"Pack {pid!r} has no verified manifest."
+            return {
+                "pack_id": pid, "label": entry.get("label") or pid,
+                "quant": entry.get("quant"), "recipe": entry.get("recipe"),
+                "model_id": entry.get("model_id"), "target_id": entry.get("target_id"),
+                "target_profile": profile, "physical_target": physical,
+                "verification_status": status, "verified": False,
+                "manifest_sha256": None, "verified_pack_identity": None,
+                "total_bytes": None, "files": [], "staging_request": None,
+                "smoke_request": None, "smoke_report_sha256": None,
+            }, None, None
+        if status != "verified":
+            return None, "missing_pack_digests", f"Pack {pid!r} has no verification status."
+        manifest = entry.get("manifest")
+        if isinstance(manifest, dict) and "files" in entry and manifest.get("files") != entry["files"]:
+            return None, "missing_pack_digests", f"Pack {pid!r} has inconsistent shard lists."
+    record, error = _validate_and_normalize_pack(pid, entry, default_physical_target=physical)
+    if error:
+        return None, "missing_pack_digests", error
+    if profile is not None:
+        record.update(target_profile=profile, model_id=entry.get("model_id"), target_id=entry.get("target_id"),
+                      verified=True, verification_status="verified")
+    return record, None, None
 
 
-def list_packs(catalog: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Return all valid normalized packs from the catalog in deterministic pack_id order."""
-    cat = catalog if catalog is not None else load_pack_catalog()
-    default_target = str(cat.get("physical_target") or "").strip()
-    out: list[dict[str, Any]] = []
-    for pid in sorted(_catalog_packs_map(cat)):
-        rec, err = _validate_and_normalize_pack(pid, _catalog_packs_map(cat)[pid], default_physical_target=default_target)
-        if err is None and rec is not None:
-            out.append(rec)
-    return out
+def resolve_pack(label: str, catalog: dict[str, Any] | None = None, *, target_profile: str | None = None,
+                 require_verified: bool = True) -> dict[str, Any] | None:
+    """Resolve a pack on the selected target, defaulting to verified Spark packs."""
+    for profile, section in _sections(catalog, target_profile):
+        hit = _find_raw_pack(label, section)
+        if hit is not None:
+            return _record(*hit, profile, section, require_verified)[0]
+    return None
+
+
+def list_packs(catalog: dict[str, Any] | None = None, *, target_profile: str | None = None,
+               include_unverified: bool = False) -> list[dict[str, Any]]:
+    out = []
+    for profile, section in _sections(catalog, target_profile):
+        for pid, entry in _catalog_packs_map(section).items():
+            rec, _, _ = _record(pid, entry, profile, section, not include_unverified)
+            if rec is not None:
+                out.append(rec)
+    return sorted(out, key=lambda r: r["pack_id"])
+
+
+def list_packs_for_target(target_profile: str, catalog: dict[str, Any] | None = None, *,
+                          include_unverified: bool = True) -> list[dict[str, Any]]:
+    """Include logical entries for discovery without changing route defaults."""
+    return list_packs(catalog, target_profile=target_profile, include_unverified=include_unverified)
 
 
 def _clarification(
@@ -240,22 +364,25 @@ def _clarification(
     }
 
 
-def _resolve_descriptor(item, catalog, default_target):
+def _resolve_descriptor(item, sections, require_verified):
     fields = item if isinstance(item, dict) else {"label": item}
     key = next((fields[k] for k in ("pack_id", "id", "recipe", "quant", "label") if fields.get(k)), None)
-    hit = _find_raw_pack(key, catalog)
-    if hit is None:
+    for profile, section in sections:
+        hit = _find_raw_pack(key, section)
+        if hit is not None:
+            break
+    else:
         return None, "unknown_pack", f"Unknown catalog pack {key!r}."
     pid, entry = hit
-    record, error = _validate_and_normalize_pack(pid, entry, default_physical_target=default_target)
+    record, kind, error = _record(pid, entry, profile, section, require_verified)
     if error:
-        return None, "missing_pack_digests", error
+        return None, kind, error
     if isinstance(item, dict):
         for field in ("pack_id", "id", "recipe", "quant"):
             if field in fields:
                 if fields[field] == record.get(field):
                     continue
-                match = _find_raw_pack(fields[field], catalog)
+                match = _find_raw_pack(fields[field], section)
                 if match is None or match[0] != pid:
                     return None, "pack_mismatch", f"{field} conflicts with verified pack {pid!r}."
         for field, value in fields.items():
@@ -276,11 +403,12 @@ def resolve_pack_routes(
     *,
     reference_label: str | dict[str, Any] | None = None,
     catalog: dict[str, Any] | None = None,
+    target_profile: str | None = None,
+    require_verified: bool = True,
 ) -> dict[str, Any]:
-    """Resolve multi-pack routes and optional reference pack; fail closed on unknown, duplicate, digest-less, or colliding packs."""
-    cat = catalog if catalog is not None else load_pack_catalog()
-    default_target = str(cat.get("physical_target") or "").strip()
-    available = sorted(_catalog_packs_map(cat))
+    """Resolve distinct treatment and reference packs. Unverified discovery is opt-in."""
+    sections = list(_sections(catalog, target_profile))
+    available = sorted({pid for _, section in sections for pid in _catalog_packs_map(section)})
 
     if not isinstance(pack_labels, (list, tuple)) or not pack_labels:
         return _clarification(
@@ -300,7 +428,7 @@ def resolve_pack_routes(
     seen_manifests: set[str] = set()
 
     for raw_label in pack_labels:
-        record, kind, error = _resolve_descriptor(raw_label, cat, default_target)
+        record, kind, error = _resolve_descriptor(raw_label, sections, require_verified)
         if error:
             return _clarification(kind, error, ambiguous_fields=["subject.model.packs"],
                                   requested_packs=requested_display, reference_pack=ref_display, available_packs=available)
@@ -314,12 +442,13 @@ def resolve_pack_routes(
                 available_packs=available,
             )
         seen_ids.add(record["pack_id"])
-        seen_manifests.add(record["manifest_sha256"])
+        if record["manifest_sha256"]:
+            seen_manifests.add(record["manifest_sha256"])
         resolved_packs.append(record)
 
     resolved_ref: dict[str, Any] | None = None
     if reference_label is not None:
-        ref_rec, kind, error = _resolve_descriptor(reference_label, cat, default_target)
+        ref_rec, kind, error = _resolve_descriptor(reference_label, sections, require_verified)
         if error:
             return _clarification(kind, error, ambiguous_fields=["subject.model.reference_pack"],
                                   requested_packs=requested_display, reference_pack=ref_display, available_packs=available)
@@ -345,7 +474,8 @@ def mask_pack_aliases_in_text(text, pack_recs, catalog, ref_pack=None):
     if not text or not pack_recs:
         return text
     ref_id = (ref_pack or {}).get('pack_id')
-    raw_packs = catalog.get('packs') if isinstance(catalog.get('packs'), dict) else {}
+    profile = pack_recs[0].get("target_profile") if "targets" in catalog else None
+    raw_packs = {k: v for _, group in _sections(catalog, profile) for k, v in _catalog_packs_map(group).items()}
     ref_phrases = {
         str(c).strip().lower() for c in (
             [ref_id, *(raw_packs.get(ref_id) or {}).get('aliases', [])]

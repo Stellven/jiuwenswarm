@@ -8,12 +8,12 @@ import re
 from typing import Any, Literal, get_args
 
 _VENDOR_PREFIXES = frozenset(
-    "meta openai google anthropic nvidia microsoft alibaba xiaomi moonshot zhipu mistralai huggingface ggml ibm".split()
+    "meta openai google anthropic nvidia microsoft alibaba xiaomi moonshot zhipu mistralai huggingface ggml ibm liquidai".split()
 )
 GENERIC_ALIAS_STOP = frozenset(
     "model open flash base chat instruct spark dgx next test target on the for and with one nvidia meta local "
     "laptop pc gpu cpu gb tb ram vram gguf mxfp4 nvfp4 bf16 fp16 fp8 int4 iq2 iq3 xxs mopd measured reported "
-    "env hw spec compact generic openai reference full bluezone sm89 rtx 4080 super ada lovelace gddr6x ddr5 ibm".split()
+    "env hw spec compact generic openai reference full bluezone sm89 rtx 4080 super ada lovelace gddr6x ddr5 ibm liquidai".split()
 )
 _NON_VARIANT_SUFFIXES = frozenset(
     "gguf safetensors compact smoke baseline full preload improve deliver build target spec on dgx spark pc "
@@ -137,6 +137,11 @@ _VARIANT_TAIL_STEP_RE = re.compile(
     r"))",
     re.IGNORECASE,
 )
+# LiquidAI model names also use a separate active-size token, e.g. "24B/A2B".
+_LFM_SIZE_RE = re.compile(
+    r"(?:\s+\d+\.\d+[-_]|\s*/\s*|\s+)a?\d+(?:\.\d+)?[bm](?:[-_/]a?\d+(?:\.\d+)?[bm])*(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _PART_SPLIT_RE = re.compile(r"[-_.\s]+")
 _SIZE_ONLY_RE = re.compile(r"(?:\d+x)?\d+(?:\.\d+)?[bm]")
 _TRAIL_NUM_RE = re.compile(r"\s\d+(?:\.\d+)?$")
@@ -164,15 +169,15 @@ _SPACED_TIER_MODEL_RE = re.compile(
     r"(?:Tiny|Micro|Nano|Mini|Small|Medium|Large))(?![A-Za-z0-9])",
 )
 _EXTERNAL_FAMILY_MODEL_RE = re.compile(
-    r"(?<![A-Za-z0-9])((?:deepseek|kimi|glm|llama|mixtral|mistral|gemma|gpt|claude|gemini|grok|phi|"
-    r"internlm|baichuan|nemotron|olmo|starcoder|codellama|vicuna|zephyr|dbrx|jamba|smollm|minimax|hunyuan|doubao|granite)"
+    r"(?<![A-Za-z0-9])((?:lfm\d+(?:\.\d+)*|(?:deepseek|kimi|glm|llama|mixtral|mistral|gemma|gpt|claude|gemini|grok|phi|"
+    r"internlm|baichuan|nemotron|olmo|starcoder|codellama|vicuna|zephyr|dbrx|jamba|smollm|minimax|hunyuan|doubao|granite|lfm)"
     r"(?:[-_\s]+(?:v\d+(?:\.\d+)*|[rkmg]\d+(?:\.\d+)*|\d+(?:\.\d+)+[a-z]?|\d+[a-z]?|(?:\d+x)?\d+(?:\.\d+)?[bm]|"
-    r"scout|maverick|large|medium|small|mini|nano|tiny|micro|pro|ultra|flash|turbo|omni|coder|distill|sonnet|opus|haiku))"
+    r"scout|maverick|large|medium|small|mini|nano|tiny|micro|pro|ultra|flash|turbo|omni|coder|distill|sonnet|opus|haiku)))"
     r"(?:[-_][a-z0-9]+(?:\.[0-9]+)*)*)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
-_HAS_TIER_WORD_RE = re.compile(r"(?:tiny|micro|nano|mini|small|medium|large)", re.IGNORECASE)
+_TIER_HINT_SUBSTRS = ("tiny", "micro", "nano", "mini", "small", "medium", "large")
 _ANY_HARDWARE_HINT_RE = re.compile(
     r"(?:bluezone|rtx|4080|sm_?(?:87|89|121)|spark|gb10|jetson|orin|pc|laptop|h100|h200|a100|b100|b200|l40|v100|t4|mi300|mi250)",
     re.IGNORECASE,
@@ -455,18 +460,20 @@ def _extract_hardware_mentions_cleaned(
             return []
     else:
         text = cleaned
-    occupied: list[tuple[int, int]] = []
+    # Each pattern yields disjoint spans in order. One byte per character keeps
+    # precedence across patterns without rescanning every previous match.
+    occupied = bytearray(len(text))
     out: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for canon_key, pat in _HARDWARE_MENTION_PATTERNS:
         for m in pat.finditer(text):
             s, e = m.span()
-            if any(not (e <= os or s >= oe) for os, oe in occupied):
+            if occupied.find(b"\x01", s, e) >= 0:
                 continue
             disp = next((v for v in m.groupdict().values() if v), m.group(0)).strip()
             if not disp:
                 continue
-            occupied.append((s, e))
+            occupied[s:e] = b"\x01" * (e - s)
             eff_key = f"external:{re.sub(r'[^a-z0-9]+', '-', disp.lower()).strip('-')}" if canon_key == "external" else canon_key
             pair_key = (eff_key, disp.lower())
             if pair_key not in seen_pairs:
@@ -661,6 +668,10 @@ def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) ->
             if overlaps(s, e):
                 continue
             disp, new_end = _consume_variant_tail(cleaned, s, e)
+            if m.group("fam").lower() == "lfm":
+                while size := _LFM_SIZE_RE.match(cleaned, new_end):
+                    new_end = size.end()
+                disp = cleaned[s:new_end]
             pass_added.append((s, new_end))
             pass_last_end = new_end
             if (key := disp.lower()) not in seen_keys:
@@ -706,20 +717,24 @@ def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) ->
             seen_keys.add(low)
             mentions.append({"family": "", "display": disp, "is_unknown": True})
 
-    has_tier_word = _HAS_TIER_WORD_RE.search(cleaned) is not None
-    acc_h: set[str] = set()
-    for m in _HYPHEN_MODEL_RE.finditer(cleaned):
-        push_unknown(m.start(1), m.end(1), m.group(1), acc_h)
-    flush_pass()
-    if has_tier_word:
-        acc_vt: set[str] = set()
-        for m in _HYPHEN_VER_TIER_MODEL_RE.finditer(cleaned):
-            push_unknown(m.start(1), m.end(1), m.group(1), acc_vt)
+    has_sep = "-" in cleaned or "_" in cleaned
+    low_text = cleaned.lower()
+    has_tier_word = any(w in low_text for w in _TIER_HINT_SUBSTRS)
+    if has_sep:
+        acc_h: set[str] = set()
+        for m in _HYPHEN_MODEL_RE.finditer(cleaned):
+            push_unknown(m.start(1), m.end(1), m.group(1), acc_h)
         flush_pass()
-    acc_s: set[str] = set()
-    for m in _SPACED_MODEL_RE.finditer(cleaned):
-        push_unknown(m.start(1), m.end(1), m.group(1), acc_s, require_named_prefix=True)
-    flush_pass()
+        if has_tier_word:
+            acc_vt: set[str] = set()
+            for m in _HYPHEN_VER_TIER_MODEL_RE.finditer(cleaned):
+                push_unknown(m.start(1), m.end(1), m.group(1), acc_vt)
+            flush_pass()
+    if "B" in cleaned or "M" in cleaned:
+        acc_s: set[str] = set()
+        for m in _SPACED_MODEL_RE.finditer(cleaned):
+            push_unknown(m.start(1), m.end(1), m.group(1), acc_s, require_named_prefix=True)
+        flush_pass()
     if has_tier_word:
         acc_st: set[str] = set()
         for m in _SPACED_TIER_MODEL_RE.finditer(cleaned):
@@ -732,7 +747,7 @@ def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) ->
             continue
         push_unknown(m.start(1), m.end(1), raw_tok, acc_e)
     flush_pass()
-    if has_tier_word:
+    if has_sep and has_tier_word:
         acc_t: set[str] = set()
         for m in _HYPHEN_TIER_MODEL_RE.finditer(cleaned):
             push_unknown(m.start(1), m.end(1), m.group(1), acc_t, reject_tier_prefix=True)
