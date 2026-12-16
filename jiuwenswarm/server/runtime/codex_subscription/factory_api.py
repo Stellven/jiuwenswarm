@@ -182,10 +182,19 @@ def create_app(invoke, *, model, token, observe=lambda _: None, max_concurrency=
         if 'deny_native_tools' in inspect.signature(invoke).parameters:
             invoke_kwargs['deny_native_tools'] = True
         try:
-            async with asyncio.timeout(300):
-                async with slot:
-                    started = time.monotonic()
-                    reply = await invoke(prompt, **invoke_kwargs)
+            max_attempts = max(1, int(os.environ.get('FACTORY_BRIDGE_RETRIES', '3')))
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    async with asyncio.timeout(300):
+                        async with slot:
+                            started = time.monotonic()
+                            reply = await invoke(prompt, **invoke_kwargs)
+                    break
+                except CodexError as exc:
+                    if str(exc) in {'TURN_FAILED', 'TRANSPORT_ERROR', 'RUNTIME_TIMEOUT'} and attempt < max_attempts:
+                        await asyncio.sleep(2 * attempt)
+                        continue
+                    raise
             if reply.get('identity', {}).get('effective') != model:
                 raise ValueError('Model identity mismatch')
             text = reply.get('text')
