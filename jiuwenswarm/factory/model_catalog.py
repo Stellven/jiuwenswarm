@@ -616,7 +616,7 @@ def build_model_catalog(
         mid = f'model/{_slug(re.sub(r"[-_](?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_K(?:_[SML])?|Q[4-8]_0|MXFP4|F16)$", "", stem, flags=re.IGNORECASE))}'
         # Attach to an existing catalog model if filename matches known family
         low_fname = fname.lower()
-        if 'granite' in low_fname and 'model/granite-4.0-h-tiny' in models_by_id:
+        if 'granite' in low_fname and 'tiny' in low_fname and 'model/granite-4.0-h-tiny' in models_by_id:
             mid = 'model/granite-4.0-h-tiny'
             display = models_by_id[mid]['label']
         elif 'lfm2.5' in low_fname and 'model/lfm2.5-24b-a2b' in models_by_id:
@@ -679,6 +679,18 @@ def build_model_catalog(
             'source': str(reg.get('source') or 'registered_gguf'),
         })
 
+    env_default_model = os.environ.get('FACTORY_BLUEZONE_MODEL')
+    env_default_resolved = str(Path(env_default_model).expanduser().resolve()) if env_default_model else ''
+    for m in models_by_id.values():
+        m['packs'].sort(
+            key=lambda p: (
+                0 if (env_default_resolved and p.get('local_path') and str(Path(str(p['local_path'])).expanduser().resolve()) == env_default_resolved) else 1,
+                0 if p.get('staged_locally') and p.get('local_path') else 1,
+                0 if str(p.get('source', '')).startswith('registered') else (1 if p.get('source') == 'local_gguf' else 2),
+                str(p.get('pack_id') or '').lower(),
+            )
+        )
+
     models_list = sorted(
         models_by_id.values(),
         key=lambda m: (
@@ -740,14 +752,30 @@ def resolve_model_pack_path(
         want_quant = (weight_quant or '').strip().lower()
         want_target = (target_profile or '').strip().lower()
 
-        candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        literal_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        substring_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        fallback_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        inferred_quant = '' if want_quant in {'', 'auto'} else want_quant
+        has_exact_model = bool(
+            want_mid and any(
+                want_mid in {str(m.get('model_id') or '').lower(), str(m.get('label') or '').lower()}
+                for m in (catalog.get('models') or [])
+            )
+        )
         for model in catalog.get('models') or []:
             m_id = str(model.get('model_id') or '').lower()
             m_label = str(model.get('label') or '').lower()
-            if want_mid and want_mid not in {m_id, m_label} and want_mid not in m_id and want_mid not in m_label:
-                # Still check pack-level exact match if pack_id was provided
-                if not want_pid:
-                    continue
+            exact_model = bool(want_mid and want_mid in {m_id, m_label})
+            if has_exact_model and not exact_model:
+                continue
+            model_matches = (not want_mid) or exact_model or (want_mid in m_id or want_mid in m_label)
+            if want_pid and not inferred_quant and exact_model:
+                for pack in model.get('packs') or []:
+                    if str(pack.get('pack_id') or '').lower() == want_pid and pack.get('quant'):
+                        inferred_quant = str(pack.get('quant')).strip().lower()
+                        break
+            if not model_matches and not want_pid:
+                continue
             for pack in model.get('packs') or []:
                 lp = pack.get('local_path')
                 if not lp:
@@ -756,28 +784,47 @@ def resolve_model_pack_path(
                 if not p.is_file():
                     continue
                 p_id = str(pack.get('pack_id') or '').lower()
-                p_quant = str(pack.get('quant') or '').lower()
-                if want_pid and want_pid != p_id and want_pid not in p_id:
+                p_quant = str(pack.get('quant') or _detect_quant_from_name(p.name) or '').strip().lower()
+                literal_pid = bool(want_pid and p_id == want_pid)
+                substr_pid = bool(want_pid and not literal_pid and want_pid in p_id)
+                quant_fallback = bool(
+                    want_pid and not literal_pid and not substr_pid and exact_model
+                    and inferred_quant and inferred_quant != 'auto'
+                    and p_quant == inferred_quant
+                )
+                if want_pid and not (literal_pid or substr_pid or quant_fallback):
                     continue
                 if want_quant and want_quant != 'auto' and want_quant != p_quant and want_quant not in p.name.lower():
                     continue
                 score = 0
-                if want_pid and p_id == want_pid:
+                if literal_pid:
                     score += 100
+                elif substr_pid:
+                    score += 80
                 if want_mid and m_id == want_mid:
                     score += 60
-                if want_quant and p_quant == want_quant:
+                if inferred_quant and p_quant == inferred_quant:
                     score += 40
                 if want_target and want_target in [t.lower() for t in (pack.get('compatible_targets') or [])]:
                     score += 20
                 if str(pack.get('source', '')).startswith('registered'):
                     score += 10
-                candidates.append((score, p, {
+                entry = (score, p, {
                     'model_id': model.get('model_id'),
                     'pack_id': pack.get('pack_id'),
                     'quant': pack.get('quant') or _detect_quant_from_name(p.name),
                     'source': pack.get('source') or 'catalog',
-                }))
+                })
+                if literal_pid:
+                    literal_candidates.append(entry)
+                elif substr_pid:
+                    substring_candidates.append(entry)
+                elif quant_fallback:
+                    fallback_candidates.append(entry)
+                else:
+                    literal_candidates.append(entry)
+
+        candidates = literal_candidates or substring_candidates or fallback_candidates
 
         if candidates:
             candidates.sort(key=lambda item: item[0], reverse=True)

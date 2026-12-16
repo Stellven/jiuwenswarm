@@ -117,20 +117,30 @@ def _inputs(root, *, release=False, spec=None):
     return paths
 
 
-def resolve_target_spec(target, ontology):
+def resolve_target_spec(target, ontology, *, model_id=None, quant=None):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', target):
         raise ValueError('Invalid Factory target profile')
     configured = os.environ.get('FACTORY_TARGET_SPEC_ROOT')
     roots = [Path(configured).expanduser()] if configured else []
     roots.append(ontology / 'examples/specs')
-    for root in roots:
-        candidate = root / f'{target}.target.yaml'
-        if candidate.is_file():
-            spec = yaml.safe_load(candidate.read_text(encoding='utf-8'))
-            if (not isinstance(spec, dict) or spec.get('kind') != 'engine_spec'
-                    or spec.get('spec_level') != 'target' or spec.get('id') != target):
-                raise ValueError(f'Invalid target declaration in {candidate.name}')
-            return candidate.resolve()
+    preferred_names = []
+    low_mid = str(model_id or '').lower()
+    upper_quant = str(quant or '').upper()
+    if target == BLUEZONE:
+        if low_mid == 'model/lfm2.5-24b-a2b':
+            preferred_names.append(('lfm2.5-24b-a2b-on-bluezone-sm89.target.yaml', 'spec/lfm2.5-24b-a2b-on-bluezone-sm89/target'))
+        elif not low_mid or low_mid == 'model/granite-4.0-h-tiny':
+            preferred_names.append(('granite-4.0-h-tiny-on-bluezone-sm89.target.yaml', 'spec/granite-4.0-h-tiny-on-bluezone-sm89/target'))
+    preferred_names.append((f'{target}.target.yaml', target))
+    for filename, expected_id in preferred_names:
+        for root in roots:
+            candidate = root / filename
+            if candidate.is_file():
+                spec = yaml.safe_load(candidate.read_text(encoding='utf-8'))
+                if (not isinstance(spec, dict) or spec.get('kind') != 'engine_spec'
+                        or spec.get('spec_level') != 'target' or spec.get('id') != expected_id):
+                    raise ValueError(f'Invalid target declaration in {candidate.name}')
+                return candidate.resolve()
     raise ValueError(f'No ontology target declaration for {target}')
 
 
@@ -1160,7 +1170,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             target_spec = prepare_ontology(ROOT / 'system-ontology', ontology)
     else:
         ontology = intent_compiler.ontology_root()
-        target_spec = resolve_target_spec(BLUEZONE, ontology)
+        resolved_mid = (model_meta.get('model_id') if isinstance(model_meta, dict) else None) or spec.get('model_id')
+        target_spec = resolve_target_spec(BLUEZONE, ontology, model_id=resolved_mid, quant=quant)
     enrollment_path = os.environ.get('FACTORY_CAMPAIGN_PROFILE_GAPS') if managed else None
     enrollment = read_object(Path(enrollment_path)) if enrollment_path else None
     if managed:
@@ -1292,11 +1303,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 write_json(batch_path, batch)
             if retained is None:
                 on_stage('intent', intent_id)
+                target_id = str(target_document.get('id') or BLUEZONE)
                 grounding = {
                     'schema': 'intent.task-input/1',
                     'task_id': batch_id,
                     'intent': {'goal': goal, 'kind_hint': 'improve'},
-                    'anchors': {'target_spec': BLUEZONE, 'engine': {
+                    'anchors': {'target_spec': target_id, 'engine': {
                         'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
                     }},
                     'execution_constraints': {'dimension_shape': shape},
@@ -1304,7 +1316,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
                 status = await intent_compiler.compile_intent(
-                    grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
+                    grounding, intent_dir, target=target_id, ontology_dir=ontology,
                     docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
@@ -1742,6 +1754,8 @@ def main():
         write_json(output, dict(identity, status='failed', finished_at=time.time(), release_error=exc.reason))
         return 1
     except Exception as exc:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
         failure = attempts.failure_details(str(exc), stage=stage, exit_code=getattr(exc, 'returncode', None))
         if stage in ('planner', 'intent') and stage == failure['stage']:
             evidence = stage_evidence(output.parent)
