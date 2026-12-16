@@ -3,6 +3,7 @@ import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cock
 import {
   E2E_STEPS,
   activeContinuousCampaign,
+  labQueueSummary,
   shortSha,
   type CockpitLoopTab,
 } from './cockpitModel';
@@ -406,8 +407,17 @@ export function ThreeLoopFlywheelCanvas({
                 {s === 4 ? '▶ ' : ''}Lab Agent
               </tspan>
             </text>
-            <text x="572" y="102" fill={labBlockedNow ? '#fca5a5' : '#6ee7b7'} fontSize="10">
-              ● {labBlockedNow ? 'Guard Blocked — Promotion Vetoed' : `Verified ${snapshot?.kpi.lab.reported_valid_count ?? 0} · Queue ${snapshot?.kpi.lab.queue_depth ?? 0}`}
+            <text
+              x="572"
+              y="102"
+              fill={labBlockedNow ? '#fca5a5' : '#6ee7b7'}
+              fontSize="10"
+              data-testid="factory-runs-lab-queue-summary"
+            >
+              ●{' '}
+              {labBlockedNow
+                ? 'Guard Blocked — Promotion Vetoed'
+                : `Verified ${snapshot?.kpi.lab.reported_valid_count ?? 0} · ${labQueueSummary(snapshot).label}`}
             </text>
             <text x="572" y="122" fill="#cbd5e1" fontSize="9.8">
               ● Req: {labReqId || 'standby (:8790)'}

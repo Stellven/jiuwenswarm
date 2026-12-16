@@ -6,6 +6,7 @@ import {
   extractArmComparisonRows,
   filterLabRequests,
   isLabRequestBlocked,
+  labQueueSummary,
   shortSha,
   type CockpitArtifactKind,
   type CockpitLoopTab,
@@ -145,6 +146,10 @@ export function LabWorkbenchPanel({
   );
 
   const labBadge = capabilityBadgeMeta(labLoop?.status ?? 'degraded_offline');
+  const queue = labQueueSummary(snapshot);
+  const activeRequests = filterLabRequests(requests, 'active', pointsByReqId);
+  const activeLabel =
+    !queue.available || activeRequests.some((r) => r.source === 'factory_sqlite') ? 'Open records' : 'Active';
   const devices = labLoop?.queue?.devices;
   const hardwareLabel = devices ? 'Lab Manager device routing' : snapshot?.live_benchmark.roofline.hardware_label;
 
@@ -246,7 +251,7 @@ export function LabWorkbenchPanel({
           {(
             [
               ['all', `All (${requests.length})`],
-              ['active', `Active (${filterLabRequests(requests, 'active', pointsByReqId).length})`],
+              ['active', `${activeLabel} (${activeRequests.length})`],
               ['reported', `Reported (${requests.filter((r) => r.state === 'reported' && !isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length})`],
               ['blocked', `Blocked/Failed (${blockedCount})`],
             ] as const
@@ -266,7 +271,7 @@ export function LabWorkbenchPanel({
         <div
           className="ck-lab-table-scroll"
           role="region"
-          aria-label="Lab Manager request queue"
+          aria-label="Lab Manager request history"
           tabIndex={0}
           data-testid="factory-runs-lab-request-queue-scroll"
         >
@@ -753,6 +758,11 @@ export function LabWorkbenchPanel({
         </div>
       )}
 
+      {subTab !== 'reports' && !queue.available && (
+        <div className="ck-banner-notice" data-testid="factory-runs-lab-queue-unavailable">
+          Live queue unavailable.{requests.length > 0 && ' Requests show their last recorded status.'}
+        </div>
+      )}
       {devices && subTab !== 'reports' && <DeviceQueue devices={devices} shared={labLoop?.queue?.shared_pending} />}
       {subTab === 'reports' && reportsView}
       {subTab === 'manager' && managerCol}

@@ -144,6 +144,73 @@ def test_bad_or_legacy_device_data_preserves_delivery_history(gateway, legacy):
 
 
 @pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
+def test_overview_distinguishes_device_queue_from_stored_requests(browser, gateway, monkeypatch):
+    from playwright.sync_api import expect
+
+    client, queue = gateway
+    collect = cockpit_adapters.FactoryLoopAdapter.collect
+    remote = cockpit_adapters._http_json
+    queue_response = (401, {})
+
+    def with_history(factory):
+        data = collect(factory)
+        data['stored_lab_requests'] = [
+            dict(request_id=rid(i), source='factory_sqlite', state='requested') for i in (1, 2)
+        ]
+        return data
+
+    def manager(url, method, path, **kwargs):
+        if path == '/v1/requests':
+            return 401, {}
+        if path == '/v1/queue':
+            return queue_response
+        if path == '/v1/targets':
+            return 200, {'targets': []}
+        return remote(url, method, path, **kwargs)
+
+    monkeypatch.setattr(cockpit_adapters.FactoryLoopAdapter, 'collect', with_history)
+    monkeypatch.setattr(cockpit_adapters, '_http_json', manager)
+    snapshot = client.get('/api/factory/cockpit/snapshot').json()
+    assert snapshot['loops']['lab']['status'] == 'live'
+    assert snapshot['kpi']['lab']['queue_depth'] == 2  # Keep the legacy receipt count for API clients.
+
+    page = browser.new_page(viewport={'width': 1280, 'height': 800}, service_workers='block')
+    try:
+        page.route('**/*', ux.OfflineCockpit(client).route)
+        page.route_web_socket('**/*', lambda socket: socket.close())
+        page.goto(ux.OFFLINE_ORIGIN + '/software-factory/cockpit')
+        page.get_by_test_id('cockpit-poll-toggle').click()
+        card = page.get_by_test_id('factory-runs-lab-kpi-summary')
+        diagram = page.get_by_test_id('factory-runs-lab-queue-summary')
+        expect(card).to_contain_text('Queue unavailable')
+        expect(diagram).to_contain_text('Queue unavailable')
+        card.click()
+        notice = page.get_by_test_id('factory-runs-lab-queue-unavailable')
+        expect(notice).to_contain_text('last recorded status')
+        page.get_by_role('button', name='Open records (2)').click()
+        expect(page.get_by_test_id('factory-runs-lab-request-queue-scroll')).to_contain_text(rid(1))
+        page.get_by_test_id('cockpit-nav-overview').click()
+
+        # A usable device queue is authoritative even when the request index is inaccessible.
+        for payload, label in (
+            (queue, 'Queue 3'),
+            (dict(deliveries=queue['deliveries']), 'Queue unavailable'),
+            (dict(devices=[], pending=[queue['pending'][0]]), 'Queue 1'),
+            (dict(devices=[], pending=[]), 'Queue 0'),
+        ):
+            queue_response = (200, payload)
+            page.get_by_test_id('cockpit-refresh-btn').click()
+            expect(card).to_contain_text(label)
+            expect(diagram).to_contain_text(label)
+        card.click()
+        expect(page.get_by_test_id('factory-runs-lab-shared-pending')).to_contain_text('Shared pending · 0')
+        expect(notice).to_have_count(0)
+        expect(page.get_by_role('button', name='Open records (2)')).to_be_visible()
+    finally:
+        page.close()
+
+
+@pytest.mark.skipif(not (ux.DIST / 'index.html').is_file(), reason='Build the Cockpit SPA first')
 def test_lab_panel_shows_device_leases_and_unknowns(browser, gateway):
     from playwright.sync_api import expect
 
@@ -154,6 +221,7 @@ def test_lab_panel_shows_device_leases_and_unknowns(browser, gateway):
         page.route_web_socket('**/*', lambda socket: socket.close())
         page.goto(ux.OFFLINE_ORIGIN + '/software-factory/cockpit?loop=lab')
         expect(page.get_by_test_id('factory-runs-lab-shared-pending')).to_contain_text('Shared pending · 1')
+        expect(page.get_by_test_id('factory-runs-lab-queue-unavailable')).to_have_count(0)
         expect(page.get_by_role('columnheader', name='Available memory')).to_be_visible()
         busy = page.get_by_test_id('factory-runs-lab-device-bluezone-0')
         expect(busy.get_by_role('cell')).to_have_text([
