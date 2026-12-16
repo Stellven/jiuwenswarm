@@ -12,6 +12,7 @@ import re
 from statistics import median
 
 from ..lab_manager import admission_problems, report_problems
+from ..lab_screening import decode_screen_enabled
 from .history import HistoryStore, canonical, compatibility_problems, digest, record_ingest
 from .interfaces import ControlError, identifier
 
@@ -337,6 +338,9 @@ class ReportVerifier:
         if plan is not None and plan != sealed_plan:
             found.append('plan: supplied plan differs from sealed package')
         plan = sealed_plan
+        screening = decode_screen_enabled(package['contract']['document'])
+        if screening and (request['purpose'] != 'fast_screening' or request.get('baseline_ref')):
+            found.append('decode screen requires its live stock arm and fast_screening purpose')
         if plan.get('plan_sha256') != evidence_plan_digest(plan):
             found.append('plan/plan_sha256: differs from canonical sealed policy')
         frozen = package['contract']['document'].get('extensions', {}).get('factory.lab-control', {})
@@ -478,7 +482,9 @@ class ReportVerifier:
         elif purpose == 'diagnostic_profiling':
             verdict = 'diagnostic_only'
         elif purpose == 'fast_screening':
-            verdict = 'screening_pass' if comparison == 'historical' else 'inconclusive'
+            # The Manager independently replayed the three-arm token traces at ingestion.
+            passed = (ingested['report']['verdict'] == 'screening_pass' if screening else comparison == 'historical')
+            verdict = 'screening_pass' if passed else 'inconclusive'
         else:
             verdict = 'pass' if comparison == 'paired_ab' else 'inconclusive'
         if not found and failure == 'infra_failed':
@@ -493,7 +499,7 @@ class ReportVerifier:
                         comparison_mode=comparison, baseline_deltas=deltas,
                         telemetry=telemetry if not telemetry_problems(telemetry, {}) else {}, artifact_refs=artifact_refs)
         self.last_problems = list(dict.fromkeys(found + compare_problems + threshold_failures))
-        reusable = (not found and report.get('outcome') == 'completed' and failure == 'none'
+        reusable = (not screening and not found and report.get('outcome') == 'completed' and failure == 'none'
                     and all(row['verdict'] == 'pass' for row in report.get('checks', [])))
         self.history.put_feedback(version_id, request['proposal_id'], feedback,
                                   measurements if reusable else [], request_id=request_id)

@@ -15,6 +15,7 @@ from threading import RLock
 
 from ..lab_mailbox import MailboxError, TERMINAL
 from ..lab_manager import delivery_report_message
+from ..lab_screening import decode_screen_enabled
 from ..store import FactoryError, PersistenceFailed, ScopeDenied
 from .history import canonical, compatibility_problems, digest, record_ingest
 from .interfaces import CandidateLifecycleSignal, CodeReadySignal, ControlError, LabFeedback, LoopTestRequest, identifier
@@ -217,9 +218,19 @@ class LabControl:
             raise ValueError('candidate subject is owned by the pinned code-ready signal')
         supplied['candidate'] = deepcopy(code['bundle']['subject'])
         contract, _ = self.manager._contract(self.manager.store.get_task(signal['task_id']), signal['contract_ref']['id'])
+        if decode_screen_enabled(contract):
+            if spark_plan is not None or request.baseline_ref is not None:
+                raise ControlError('INVALID_PLAN', 'The decode screen uses the sealed release and its stock arm')
+            engine = code['release']['document'].get('engine') or {}
+            image = (engine.get('config') or {}).get('digest')
+            if not image:
+                raise ControlError('INVALID_PLAN', 'The decode screen requires a sealed OCI engine')
+            supplied['candidate'] = dict(kind='container_image', identity=dict(id=image))
+            if engine.get('build_attempt_id'):
+                supplied['candidate']['build_attempt_id'] = engine['build_attempt_id']
         for arm in contract['arms']:
             if arm['id'] in arm_subjects and arm['role'] in {'candidate', 'combined'} and arm_subjects[arm['id']] != 'candidate':
-                raise ValueError('Every candidate arm must use the pinned source subject')
+                raise ValueError('Every candidate arm must use the pinned code-ready subject')
         lab_task = self.planner.build(self.manager, signal['task_id'], request, arm_subjects, supplied,
                                       contract_ref=signal['contract_ref'], available_hooks=available_hooks)
         if spark_plan is not None:

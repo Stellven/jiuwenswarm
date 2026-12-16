@@ -353,6 +353,13 @@ def build_observed_report(package, request_id, lab, admission, files):
 
 def validate_observed_report(report, package, read_file):
     """Re-check observed values and verdicts on both ends, using locally verified bytes."""
+    from .lab_screening import decode_screen_enabled
+    if report.get('outcome') == 'completed' and decode_screen_enabled(package.get('contract', {}).get('document', {})):
+        from .lab_control.decode_evidence import ARTIFACT, validate_attachment
+        try:
+            validate_attachment(report, package, read_file)
+        except (ValueError, KeyError, TypeError, OSError, RecursionError, AttributeError, IndexError, OverflowError) as exc:
+            return [f'files/{ARTIFACT}: {exc}']
     if 'factory.kernel-profile' in package['lab_task'].get('extensions', {}):
         from .kernel_delivery import validate_attachment
         try:

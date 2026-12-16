@@ -308,7 +308,7 @@ def render(report, package, files, receipt=None, native_response=None):
              else 'Version and memory smoke' if version else 'Lab experiment')
     lines = [f'# {scope} — {title}', '', '## 1. Summary and scope', '',
              package.get('lab_task', {}).get('purpose') or 'The Lab request defines the workload.',
-             f"Recorded outcome **{report['outcome']}**. Experiment verdict **{verdict_of(report)}**."]
+             f"Recorded outcome **{report['outcome']}**. Experiment verdict **{verdict_of(report, package)}**."]
     required_mode = package.get('lab_task', {}).get('extensions', {}).get(MODE_EXTENSION)
     if required_mode:
         lines.append(f'The Manager required {code(required_mode)} execution evidence in the sealed request.')

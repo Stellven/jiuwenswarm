@@ -21,7 +21,7 @@ from jiuwenswarm.factory import release
 from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.lab_manager import PAIRED_VERIFICATION_EXTENSION as EXTENSION, admission_problems, paired_stock_arm
 from jiuwenswarm.factory.lab_report_markdown import render
-from jiuwenswarm.factory.lab_screening import BIT_EXACT, HANDOFF_FIELDS, QUALITY, gate_policy
+from jiuwenswarm.factory.lab_screening import BIT_EXACT, HANDOFF_FIELDS, QUALITY, decode_screen_enabled, gate_policy
 from jiuwenswarm.factory.lab_source_models import RESERVED_ARGS
 
 ARTIFACT = "activation-parity-prefix.json"
@@ -225,6 +225,14 @@ def _admission(package, request_id, extension, roles):
                  and (not pin.get("sha256") or member.get("sha256") == pin["sha256"]),
                  f"Pack member differs from contract: {pin['name']}", code)
 
+    _validate_launch(document, lab_task, contract, extension, roles, model)
+    return document, identity, receipt.get("admission_id")
+
+
+def _validate_launch(document, lab_task, contract, extension, roles, model):
+    """Check the sealed launch both before screen dispatch and during Agent admission."""
+    code = "pack_or_manifest_mismatch"
+    stock_arm = roles.get("baseline")
     launch = document.get("launch") or {}
     arms = launch.get("arms") or {}
     _require(launch == release.launch_section(arms) and set(arms) == set(roles.values()),
@@ -281,7 +289,6 @@ def _admission(package, request_id, extension, roles):
     _require(observed == expected, "The sealed launch must pin the model and single slot", code)
     _require("activity_counter" not in extension or "--no-warmup" in argv,
              "A process-wide activity counter requires --no-warmup")
-    return document, identity, receipt.get("admission_id")
 
 
 def _request(http, base, path, payload, observation):
@@ -323,6 +330,12 @@ def _completion(http, base, params, observation):
             elapsed = time.monotonic_ns() - start
             events.append(dict(elapsed_ns=elapsed, wire_base64=base64.b64encode(line).decode()))
     observation["client_completion_ms"] = (time.monotonic_ns() - start) / 1e6
+    _parse_completion(params, observation)
+
+
+def _parse_completion(params, observation):
+    """Derive completion evidence from the captured SSE stream, including on report replay."""
+    events = observation["events"]
     tokens, arrivals = [], []
     first = final = None
     for event in events:
@@ -462,6 +475,27 @@ def _proofs(arms, requests, *, gate_policy=BIT_EXACT, baseline=True, strict=Fals
     return checks, paired, reuse
 
 
+def _decode_screen_proofs(arms, requests):
+    """A short or interrupted trace cannot certify the fixed decode window."""
+    for role in ("baseline", "candidate", "opt_out"):
+        arm = arms.get(role, {})
+        _require(arm.get("ready") is True and "diagnostic" not in arm
+                 and type(arm.get("marker_in_full_log")) is bool,
+                 f"Missing launch or log evidence for {role}", "incomplete_decode_screen")
+        for request in requests:
+            row = arm.get("requests", {}).get(request["id"], {})
+            _require(row.get("complete") is True and "diagnostic" not in row
+                     and type(row.get("activation_marker")) is bool
+                     and _token_ids(row.get("input_ids")) and _token_ids(row.get("output_ids"))
+                     and len(row["output_ids"]) == request["params"]["n_predict"],
+                     f"Incomplete decode evidence for {role}/{request['id']}", "incomplete_decode_screen")
+    checks, paired, reuse = _proofs(arms, requests, strict=True)
+    # Once every arm and log is accounted for, an inert candidate is a definite failure.
+    if checks["candidate_activation"]["code"] == "activation_marker_absent":
+        checks["candidate_activation"]["verdict"] = "fail"
+    return checks, paired, reuse
+
+
 def _prefix_reused(fresh, extended):
     cached = extended.get("cached_prompt_tokens")
     if not (fresh.get("complete") and extended.get("complete")
@@ -547,7 +581,13 @@ def _run_arms(package, request_id, files, extension, roles, requests, evidence, 
                 code = "engine_execution_failed"
             record["diagnostic"] = dict(code=code, recipient="variant_owner", message=str(exc))
         if log_path.is_file():
-            marker_lines = _marker_lines(log_path.read_text(errors="replace"), extension["marker"])
+            if "plan_sha256" in evidence:
+                raw = log_path.read_bytes()
+                record["log_sha256"] = hashlib.sha256(raw).hexdigest()
+                log = raw.decode(errors="replace")
+            else:
+                log = log_path.read_text(errors="replace")
+            marker_lines = _marker_lines(log, extension["marker"])
             record["marker_in_full_log"] = bool(marker_lines)
             if counter and "startup_marker_lines" in record:
                 record["activity_witnesses"] = _activity_witnesses(counter, record["startup_marker_lines"], marker_lines)
@@ -818,12 +858,11 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     codes.extend(error["code"] for error in request_errors)
     codes.extend(proof["code"] for proof in proofs.values() if proof["verdict"] != "pass")
     candidate_requests = evidence["arms"].get("candidate", {}).get("requests", {})
-    if reuse.get("candidate") and any(
-        candidate_requests[request["id"]].get("client_ttft_ms") is None for request in requests
-    ):
-        codes.append("client_ttft_unproven")
-    if reuse.get("candidate") and candidate_requests[requests[1]["id"]].get("warm_decode_tok_s") is None:
-        codes.append("warm_decode_unproven")
+    if "plan_sha256" not in evidence and reuse.get("candidate"):
+        if any(candidate_requests[request["id"]].get("client_ttft_ms") is None for request in requests):
+            codes.append("client_ttft_unproven")
+        if candidate_requests[requests[1]["id"]].get("warm_decode_tok_s") is None:
+            codes.append("warm_decode_unproven")
     outcome = "completed"
     if diagnostic or check_failed or arm_error:
         outcome = "failed"
@@ -843,6 +882,9 @@ def _write_report(package, output, evidence, roles, requests, proofs, paired, re
     if evidence.get("quality_gate") and outcome == "completed":
         outcome = "partial"
     summary = f"Paired greedy verification {outcome}."
+    if "plan_sha256" in evidence:
+        summary = (f"Decode screen {outcome} in {evidence['elapsed_ns'] / 1e9:.3f} s. "
+                   "A pass can shortlist the candidate. Promotion requires independent acceptance validation.")
     if codes:
         summary += " " + ", ".join(dict.fromkeys(codes)) + "."
     summary += f" Raw evidence is in {ARTIFACT}."
@@ -896,14 +938,21 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
                     tests=package["lab_task"]["tests"], arms={},
                     execution_mode="native_x86_64" if prepare_native is not None else "docker_oci")
     roles, requests, proofs, paired, reuse = {}, [], {}, {}, {}
-    settings = package["contract"]["document"].get("extensions", {}).get(EXTENSION)
-    promote = isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
+    contract = package["contract"]["document"]
+    settings = contract.get("extensions", {}).get(EXTENSION)
+    screen = decode_screen_enabled(contract)
+    promote = not screen and isinstance(settings, dict) and settings.get(PROMOTE_WARMED) is True
+    plan = None
     smoke_start = time.monotonic_ns()
     native = prepare_native is not None
     policy = BIT_EXACT
     policy_declared = False
     pending_stock = None
     try:
+        if screen:
+            from jiuwenswarm.factory.lab_control import decode_screen
+            plan = decode_screen.validate_task(package["lab_task"], contract, evidence["contract_sha256"])
+            evidence["plan_sha256"] = plan["plan_sha256"]
         extension, roles, requests = _fixture(package, native=native)
         evidence["fixture"] = extension
         policy_declared = bool((HANDOFF_FIELDS | {"gate_policy"}).intersection(extension))
@@ -930,8 +979,11 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
                 if "input_ids" in (row := arm["requests"].get(request["id"], {}))
             }
             _require(len(inputs) <= 1, f"Arm tokenization differs for request {request['id']}", "pack_or_manifest_mismatch")
-        proofs, paired, reuse = _proofs(evidence["arms"], requests, gate_policy=policy,
-                                        baseline="baseline" in roles, strict=policy_declared)
+        if screen:
+            proofs, paired, reuse = _decode_screen_proofs(evidence["arms"], requests)
+        else:
+            proofs, paired, reuse = _proofs(evidence["arms"], requests, gate_policy=policy,
+                                            baseline="baseline" in roles, strict=policy_declared)
         if policy_declared and not any(test.get("check") == "exact_prefix_reuse"
                                        for test in package["lab_task"]["tests"]):
             proofs.pop("exact_prefix_reuse")
@@ -941,6 +993,12 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
         evidence["diagnostic"] = dict(code="unsupported_benchmark_request", recipient="lab_manager", message=str(exc))
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         evidence["diagnostic"] = dict(code="engine_preparation_failed", recipient="lab_manager", message=str(exc))
+    if screen:
+        evidence["elapsed_ns"] = time.monotonic_ns() - smoke_start
+        if plan and evidence["elapsed_ns"] > plan["decode_screen"]["time_budget_s"] * 1_000_000_000:
+            evidence["diagnostic"] = dict(code="decode_screen_timeout", recipient="lab_manager",
+                                          message="Decode screen exceeded its sealed time budget")
+            proofs, paired, reuse = {}, {}, {}
     evidence.update(checks=proofs, parity_by_request=paired, exact_prefix_reuse_by_arm=reuse)
     if promote:
         if policy_declared:
@@ -990,6 +1048,13 @@ def run(package, request_id, output, await_server, launch, load_image, *, prepar
             warmed["candidate_elapsed_ns"] = end - candidate_start
             warmed["elapsed_ns"] = end - warm_start
     _write(files / ARTIFACT, evidence)
+    if plan and "context" in plan:
+        # The LabControl facade also needs the dispatch identity for teardown and history.
+        failed = "diagnostic" in evidence or any(row["verdict"] == "fail" for row in proofs.values())
+        _write(files / "control-evidence.json", dict(
+            schema="factory.lab-control-evidence/1", **plan["context"], plan_sha256=plan["plan_sha256"],
+            failure_class="smoke_failed" if failed else "none", readiness="ready", telemetry={}, paired_samples=[],
+        ))
     _write_report(package, output, evidence, roles, requests, proofs, paired, reuse, started)
     if pending_stock:
         _save_stock_warmed(*pending_stock)
