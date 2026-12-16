@@ -1545,6 +1545,14 @@ async def execute_wave(spec, directory):
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
     write_json(directory / f'{directory.name}-leaderboard.json', board)
     write_json(directory / 'wave-handoff.json', handoff)
+    try:
+        from . import cdr_pipeline
+        cdr_path = directory / 'cdr-filter-report.json'
+        if cdr_path.is_file():
+            updated_cdr = cdr_pipeline.attach_lab_effectiveness(read_object(cdr_path), board['results'])
+            cdr_pipeline.write_cdr_artifacts(directory, updated_cdr)
+    except Exception:
+        pass
     if managed:
         _update_cc_scorecard(directory, spec, deliveries, board['results'],
                              certified=True, handoff=handoff, board=board)

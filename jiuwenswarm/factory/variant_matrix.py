@@ -932,17 +932,42 @@ def plan_dimensional_wave(
 
         admissible_combos = []
         memory_pruned_count = 0
-        pruned_count = 0
+        trait_pruned_count = 0
+        ledger_rule_pruned_count = 0
+        rejection_samples: list[dict] = []
         for sel in raw_iter:
             combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
+            ok_traits, trait_problems = validate_combo_traits(combo)
+            if not ok_traits:
+                trait_pruned_count += 1
+                if len(rejection_samples) < 24:
+                    rejection_samples.append({
+                        'stage': 'trait_admissibility',
+                        'choices': combo.choices,
+                        'reason': '; '.join(trait_problems[:3]),
+                    })
+                continue
             inputs = _admissible_inputs(combo, rules)
             if inputs is None:
-                pruned_count += 1
+                ledger_rule_pruned_count += 1
+                if len(rejection_samples) < 24:
+                    rejection_samples.append({
+                        'stage': 'tactics_ledger',
+                        'choices': combo.choices,
+                        'reason': 'blocked by tactics ledger rule',
+                    })
                 continue
             if not fits_resident_budget(inputs):
                 memory_pruned_count += 1
+                if len(rejection_samples) < 24:
+                    rejection_samples.append({
+                        'stage': 'memory_budget',
+                        'choices': combo.choices,
+                        'reason': f"pack size {inputs['pack'].get('size_gb')} GB exceeds resident budget {memory_budget} GB",
+                    })
                 continue
             admissible_combos.append((combo, inputs['pack'].get('id')))
+        pruned_count = trait_pruned_count + ledger_rule_pruned_count
 
         anchor_choices = {name: opt.name for name, opt in baseline.items()}
         stock_choices = {name: 'stock' for name in options}
@@ -988,15 +1013,30 @@ def plan_dimensional_wave(
             selected.extend(ranked[:budget])
 
         if telemetry_out is not None:
+            score_by_choices = {
+                tuple(sorted(c.choices.items())): (round(s, 4) if math.isfinite(s) else None)
+                for _, s, c in scored
+            }
             telemetry_out.update({
                 'ranking_mode': ranking_mode,
                 **({'kernel_bottleneck': profile['bottleneck_class']} if priority else {}),
                 'raw_cartesian_count': raw_total,
+                'trait_pruned_count': trait_pruned_count,
+                'ledger_rule_pruned_count': ledger_rule_pruned_count,
                 'pruned_count': pruned_count + memory_pruned_count + history_pruned_count,
                 'admissible_count': len(admissible_combos) - history_pruned_count,
                 'surviving_count': len(selected),
                 'anchor_count': anchor_count,
                 'new_candidate_count': len(selected) - anchor_count,
+                'rejection_samples': rejection_samples,
+                'selected_scores': [
+                    {
+                        'choices': c.choices,
+                        'score': score_by_choices.get(tuple(sorted(c.choices.items()))),
+                        'is_anchor': idx < anchor_count,
+                    }
+                    for idx, c in enumerate(selected)
+                ],
                 **(dict(history_pruned_count=history_pruned_count, memory_pruned_count=memory_pruned_count,
                         history_revisited_count=revisited_count) if history is not None else {}),
                 'top_scored': [
