@@ -538,7 +538,7 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                 c.store.validate_evidence(task_id, latest['evidence_ids'], task.get('constraints', {}).get('read_tasks', []))
                 return finish(latest['action']['type'])
             work = sched.next_work(host, task_id)
-            if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+            if c._auto_finalize_enabled(task) and sched.auto_finalize_ready(
                     host, task_id, busy=busy, stuck=stuck, work=work):
                 state['idle_turns'] = 0
                 work = sched.next_work(host, task_id)

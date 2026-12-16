@@ -1,7 +1,6 @@
 """Exercise native handoff, scheduler revision, and fresh closure with fixture reviewers."""
 import hashlib
 import json
-from pathlib import Path
 import shutil
 
 import pytest
@@ -141,7 +140,7 @@ class UncertainReviewer(RoleReviewer):
 
 def close(store, *results):
     return taskgraph.plan_patch(store, TASK, {'update': [dict(node_id=NODE, state='done',
-        evidence_ids=[result['obs_id'] for result in results])]}, taskgraph.plan_get(store, TASK)['rev'],
+        evidence_ids=list(dict.fromkeys(result['obs_id'] for result in results)))]}, taskgraph.plan_get(store, TASK)['rev'],
         store.get_task(TASK)['current_decision_rev'])
 
 
@@ -174,14 +173,9 @@ def test_scheduler_replaces_discretionary_checker_and_requires_fresh_signoffs(
         assert not result['passed'] and 'gate evidence' in result['reason']
         if verdict == 'cant_tell':
             assert result['outcome'] == 'error'
-            assert not scheduler_actions.failures(store, TASK)
-            work = []
-            monkeypatch.setattr(node_check, '_spawn', lambda argv, **kwargs: work.append(Path(argv[-1])))
-            for _ in range(scheduler_actions.ERROR_RETRIES):
-                assert scheduler_actions.retry_check_errors(store, TASK) == ({NODE}, set())
-                result = checks._decide(json.loads((work[-1] / 'request.json').read_text()))
-                assert result['outcome'] == 'error'
+            assert result['error_kind'] == 'missing_input'
             assert scheduler_actions.retry_check_errors(store, TASK) == (set(), {result['obs_id']})
+            assert scheduler_actions.failures(store, TASK)[0]['check_id'] == result['obs_id']
             assert run_pause.current(store, TASK) is None
         assert result['agent_reply']['verdict'] == verdict
 
