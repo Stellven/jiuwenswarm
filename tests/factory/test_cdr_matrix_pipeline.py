@@ -67,7 +67,12 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
             owned_paths=(),
             options=(
                 SlotOption(name='stock', cdr_traits=('kv_f16',)),
-                SlotOption(name='kv_q8_0', cdr_traits=('kv_q8_0',), requires_traits=('flash_attn',)),
+                SlotOption(
+                    name='kv_q8_0',
+                    launch_flags={'--cache-type-k': 'q8_0', '--cache-type-v': 'q8_0'},
+                    cdr_traits=('kv_q8_0',),
+                    requires_traits=('flash_attn',),
+                ),
             ),
         ),
         SlotSpec(
@@ -76,9 +81,14 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
             owned_paths=(),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='cuda_graph', cdr_traits=('cuda_graph',)),
-                SlotOption(name='flash_attn', cdr_traits=('flash_attn',)),
-                SlotOption(name='graph_fa', cdr_traits=('cuda_graph', 'flash_attn')),
+                SlotOption(name='cuda_graph', env_flags={'GGML_CUDA_GRAPH': '1'}, cdr_traits=('cuda_graph',)),
+                SlotOption(name='flash_attn', launch_flags={'-fa': 'on'}, cdr_traits=('flash_attn',)),
+                SlotOption(
+                    name='graph_fa',
+                    env_flags={'GGML_CUDA_GRAPH': '1'},
+                    launch_flags={'-fa': 'on'},
+                    cdr_traits=('cuda_graph', 'flash_attn'),
+                ),
             ),
         ),
     ]
