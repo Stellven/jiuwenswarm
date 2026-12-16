@@ -74,6 +74,7 @@ jobs:
         run: |
           npm ci
           npm run test:cockpit-day5
+          npm run test:paired-lab
           ./node_modules/.bin/vite build
       - name: Install replay and browser dependencies
         run: |
