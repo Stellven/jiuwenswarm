@@ -894,6 +894,84 @@ export interface CcExternalRepoPreset {
   held_out: Array<Record<string, unknown>>;
 }
 
+export interface CdrSlotSummary {
+  dimension: string;
+  slot_id: string;
+  option_count: number;
+  options: string[];
+}
+
+export interface CdrFunnelRejectionSample {
+  combo_id?: string;
+  stage?: string;
+  reason?: string;
+  choices?: Record<string, string>;
+}
+
+export interface CdrFunnelSummary {
+  raw_total: number;
+  rejected_traits: number | null;
+  after_traits: number | null;
+  rejected_ledger: number | null;
+  rejected_memory: number | null;
+  after_ledger: number | null;
+  rejected_scorer: number | null;
+  selected_top_k: number;
+  unique_source_builds: number;
+  rejection_samples: CdrFunnelRejectionSample[];
+}
+
+export interface CdrMatrixRow {
+  combo_id: string;
+  choices: Record<string, string>;
+  source_key?: string | null;
+  predicted_tok_s?: number | null;
+  actual_tok_s?: number | null;
+  speedup_x?: number | null;
+  parity?: boolean | null;
+  status?: string;
+}
+
+export interface CdrEffectivenessSummary {
+  measured_count: number;
+  spearman_rho: number | null;
+  mae_tok_s: number | null;
+  top_3_hit: boolean | null;
+  unique_builds: number;
+  delivered_combos: number;
+  compile_dedup_ratio: number;
+  filtered_out_combos: number;
+  winner_combo_id?: string | null;
+  winner_actual_tok_s?: number | null;
+}
+
+export interface WaveCdrReportPayload {
+  schema?: string;
+  source: 'cdr_report' | 'wave_fallback';
+  wave_id: string;
+  target_profile?: string;
+  status?: string;
+  deliveries_budget: number;
+  dimension_shape?: string;
+  disjoint_globs_verified?: boolean | null;
+  slots: CdrSlotSummary[];
+  funnel: CdrFunnelSummary;
+  matrix: CdrMatrixRow[];
+  effectiveness: CdrEffectivenessSummary;
+  heatmap?: {
+    schema?: string;
+    wave_id?: string;
+    cells?: Array<{
+      combo_id: string;
+      choices: Record<string, string>;
+      predicted_tok_s?: number | null;
+      actual_tok_s?: number | null;
+      parity?: boolean | null;
+      status?: string;
+    }>;
+  };
+}
+
 export interface CcIngestPreviewPayload {
   schema: string;
   ok: boolean;
@@ -1091,6 +1169,10 @@ export const cockpitApi = {
       throw new Error(`HTTP ${resp.status}`);
     }
     return await resp.text();
+  },
+
+  async getWaveCdrReport(waveId: string, signal?: AbortSignal): Promise<WaveCdrReportPayload> {
+    return fetchJson<WaveCdrReportPayload>(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/cdr`, { signal });
   },
 
   async getCcFactoryCatalog(signal?: AbortSignal): Promise<CcFactoryCatalogPayload> {

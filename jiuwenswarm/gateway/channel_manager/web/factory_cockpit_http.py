@@ -249,6 +249,15 @@ class FactoryCockpitService:
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
 
+    def wave_cdr_report(self, wave_id: str) -> dict[str, Any]:
+        try:
+            payload = self.factory_adapter.wave_cdr_report(wave_id)
+            return public_cockpit_value(payload, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
     def wave_benchmark_row(self, wave_id: str, filename: str, row: int):
         # Return the same public projection used by the charts. Raw results files
         # can contain runner environment and request content.
@@ -415,6 +424,10 @@ def attach_cockpit_routes(
     async def cockpit_continuous_runs_stop(campaign_id: str, request: Request):
         check_origin(request)
         return await call(resolved_service.stop_continuous_run_after_current, campaign_id)
+
+    @app.get(PREFIX + '/waves/{wave_id}/cdr')
+    async def cockpit_wave_cdr_report(wave_id: str):
+        return await call(resolved_service.wave_cdr_report, wave_id)
 
     @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename:path}')
     async def cockpit_wave_artifact(wave_id: str, filename: str, row: int | None = None):

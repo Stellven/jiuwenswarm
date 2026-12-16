@@ -1578,6 +1578,7 @@ class FactoryLoopAdapter:
         candidate = re.escape(wave_id) + r'-[1-9][0-9]*'
         return (filename in {'wave-handoff.json', 'wave-result.json', 'lab-report.json', 'intent.json', 'op-profile-sm89.md',
                              'requested-cells.json', 'batch-failures.json', f'{wave_id}-leaderboard.json',
+                             'cdr-filter-report.json', 'predicted-heatmap.json',
                              'lab/inputs.json', 'qualification/lab/inputs.json'}
                 or BATCH_FILE.fullmatch(filename) is not None
                 or re.fullmatch(r'intent-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}/contract\.yaml', filename) is not None
@@ -1630,6 +1631,118 @@ class FactoryLoopAdapter:
             if parent_cand == parent_dir / filename and parent_cand.is_file():
                 return parent_cand
         raise FileNotFoundError(f'Artifact not found for wave {wave_id}: {filename}')
+
+    def wave_cdr_report(self, wave_id: str) -> dict[str, Any]:
+        """Return CDR matrix, 3-stage filter funnel, and predicted-vs-actual effectiveness for a wave.
+
+        Prefers the native ``cdr-filter-report.json`` + ``predicted-heatmap.json`` artifacts
+        written by ``jiuwenswarm.factory.cdr_pipeline``; falls back truthfully to a synthesized
+        summary from the scanned wave receipt for pre-CDR historical waves.
+        """
+        if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
+            raise ValueError('Invalid wave_id')
+        if wave_id not in self._wave_dir_index:
+            self._scan_cdr_waves()
+        wave_dir = self._wave_dir_index.get(wave_id)
+        if wave_dir is None or wave_dir.is_symlink() or not wave_dir.is_dir():
+            raise FileNotFoundError(f'Unknown wave: {wave_id}')
+        resolved_wave = wave_dir.resolve()
+        report_path = resolved_wave / 'cdr-filter-report.json'
+        heatmap_path = resolved_wave / 'predicted-heatmap.json'
+        if report_path.is_file():
+            raw = _read_json_file(report_path)
+            if isinstance(raw, dict):
+                payload = dict(raw)
+                payload.setdefault('wave_id', wave_id)
+                payload['source'] = 'cdr_report'
+                if heatmap_path.is_file():
+                    hm = _read_json_file(heatmap_path)
+                    if isinstance(hm, dict):
+                        payload['heatmap'] = hm
+                return payload
+
+        # Fallback for historical waves recorded prior to cdr-filter-report.json
+        scanned = self._scan_cdr_waves()
+        wave_obj = next((w for w in (scanned.get('waves') or ()) if w.get('wave_id') == wave_id), None)
+        if wave_obj is None:
+            raise FileNotFoundError(f'No CDR report or scanned wave found for {wave_id}')
+        candidates = list(wave_obj.get('candidates') or ())
+        c_opts: list[str] = []
+        d_opts: list[str] = []
+        r_opts: list[str] = []
+        matrix_rows: list[dict[str, Any]] = []
+        measured_count = 0
+        best_id: str | None = None
+        best_tok: float | None = None
+        for idx, cand in enumerate(candidates):
+            cid = str(cand.get('candidate_id') or cand.get('id') or f'candidate-{idx + 1}')
+            c_val = str(cand.get('compute_cc') or cand.get('compute') or 'base')
+            d_val = str(cand.get('data_cc') or cand.get('quant') or 'default')
+            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or 'default')
+            if c_val not in c_opts:
+                c_opts.append(c_val)
+            if d_val not in d_opts:
+                d_opts.append(d_val)
+            if r_val not in r_opts:
+                r_opts.append(r_val)
+            actual = cand.get('decode_tok_s')
+            eligible = bool(cand.get('eligible', cand.get('parity') is True))
+            if isinstance(actual, (int, float)):
+                measured_count += 1
+                if eligible and (best_tok is None or float(actual) > best_tok):
+                    best_tok = float(actual)
+                    best_id = cid
+            matrix_rows.append({
+                'combo_id': cid,
+                'choices': {'compute': c_val, 'data': d_val, 'runtime': r_val},
+                'source_key': None,
+                'predicted_tok_s': None,
+                'actual_tok_s': round(float(actual), 4) if isinstance(actual, (int, float)) else None,
+                'speedup_x': cand.get('speedup_x'),
+                'parity': eligible,
+                'status': 'measured' if isinstance(actual, (int, float)) else 'unmeasured',
+            })
+        raw_total = max(len(candidates), len(c_opts) * len(d_opts) * len(r_opts))
+        return {
+            'schema': 'cdr_filter_report.v1',
+            'source': 'wave_fallback',
+            'wave_id': wave_id,
+            'target_profile': wave_obj.get('hardware') or wave_obj.get('target_profile') or 'unknown',
+            'status': 'historical',
+            'deliveries_budget': len(candidates),
+            'dimension_shape': wave_obj.get('dimension_shape') or f'{len(c_opts)} × {len(d_opts)} × {len(r_opts)}',
+            'disjoint_globs_verified': None,
+            'slots': [
+                {'dimension': 'compute', 'slot_id': 'C_compute', 'option_count': len(c_opts), 'options': c_opts},
+                {'dimension': 'data', 'slot_id': 'D_data', 'option_count': len(d_opts), 'options': d_opts},
+                {'dimension': 'runtime', 'slot_id': 'R_runtime', 'option_count': len(r_opts), 'options': r_opts},
+            ],
+            'funnel': {
+                'raw_total': raw_total,
+                'rejected_traits': None,
+                'after_traits': None,
+                'rejected_ledger': None,
+                'rejected_memory': None,
+                'after_ledger': None,
+                'rejected_scorer': None,
+                'selected_top_k': len(candidates),
+                'unique_source_builds': len(c_opts),
+                'rejection_samples': [],
+            },
+            'matrix': matrix_rows,
+            'effectiveness': {
+                'measured_count': measured_count,
+                'spearman_rho': None,
+                'mae_tok_s': None,
+                'top_3_hit': None,
+                'unique_builds': len(c_opts),
+                'delivered_combos': len(candidates),
+                'compile_dedup_ratio': round(len(candidates) / len(c_opts), 2) if c_opts else 1.0,
+                'filtered_out_combos': max(0, raw_total - len(candidates)),
+                'winner_combo_id': best_id,
+                'winner_actual_tok_s': round(best_tok, 4) if best_tok is not None else None,
+            },
+        }
 
 
 # ---------------------------------------------------------------------------

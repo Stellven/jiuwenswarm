@@ -73,7 +73,7 @@ def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Pat
         monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: None)
         monkeypatch.setattr(_sched, 'bind_dispatch', lambda *_: {'node_id': 'deliver_candidate_2', 'digest': 'd' * 64, 'final_digest': 'f' * 64})
 
-        lm = lab_manager.LabManager(store)
+        lm = lab_manager.LabManager(store, route='mailbox')
         monkeypatch.setattr(lm, '_contract', lambda task, cid: (contract, '0' * 64))
         monkeypatch.setattr(lm, '_delivery_dispatch', lambda tid, nid, ret, actor_node=None: {
             'node_id': nid, 'dispatch': 'd' * 64, 'final_digest': 'f' * 64,
