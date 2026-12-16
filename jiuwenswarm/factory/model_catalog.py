@@ -756,11 +756,11 @@ def resolve_model_pack_path(
         for model in catalog.get('models') or []:
             m_id = str(model.get('model_id') or '').lower()
             m_label = str(model.get('label') or '').lower()
-            model_matches = (not want_mid) or (want_mid in {m_id, m_label} or want_mid in m_id or want_mid in m_label)
-            if want_pid and not inferred_quant and model_matches:
+            exact_model = bool(want_mid and want_mid in {m_id, m_label})
+            model_matches = (not want_mid) or exact_model or (want_mid in m_id or want_mid in m_label)
+            if want_pid and not inferred_quant and exact_model:
                 for pack in model.get('packs') or []:
-                    p_id = str(pack.get('pack_id') or '').lower()
-                    if (want_pid == p_id or want_pid in p_id) and pack.get('quant'):
+                    if str(pack.get('pack_id') or '').lower() == want_pid and pack.get('quant'):
                         inferred_quant = str(pack.get('quant')).strip().lower()
                         break
             if not model_matches and not want_pid:
@@ -777,7 +777,7 @@ def resolve_model_pack_path(
                 literal_pid = bool(want_pid and p_id == want_pid)
                 substr_pid = bool(want_pid and not literal_pid and want_pid in p_id)
                 quant_fallback = bool(
-                    want_pid and not literal_pid and not substr_pid and want_mid and model_matches
+                    want_pid and not literal_pid and not substr_pid and exact_model
                     and inferred_quant and inferred_quant != 'auto'
                     and p_quant == inferred_quant
                 )
