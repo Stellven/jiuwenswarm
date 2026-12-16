@@ -68,6 +68,11 @@ class LabJob:
     started_at: str | None
     finished_at: str | None
 
+    @property
+    def bluezone_collection_pending(self):
+        return (self.target_profile == 'bluezone-sm89' and 'bluezone_wave_task' in self.payload
+                and self.receipt is not None and self.receipt.get('collection_pending') is True)
+
 
 @dataclass(frozen=True)
 class LabResult:
@@ -359,12 +364,23 @@ class HeterogeneousLabDispatcher:
         with self._db() as db:
             return self._get(db, job_id)
 
-    def abandon_bluezone_wave(self, task_id):
+    def retry_bluezone_collection(self, job):
+        """Reacquire the pair through normal scheduling, retaining the original report pins."""
+        with self._db(write=True) as db:
+            current = self._get(db, job.job_id)
+            if current != job or current.state != 'failed' or not current.bluezone_collection_pending:
+                return current
+            return self._finish_locked(db, current, None)
+
+    def abandon_bluezone_wave(self, task_id, *, cancelled=True):
         """Retire an exited Cockpit attempt without disturbing another runner or a committed receipt."""
         with ExitStack() as stack, self._db(write=True) as db:
             job = self._get(db, _job_id(task_id))
-            if (job is None or job.state in _TERMINAL or job.target_profile != 'bluezone-sm89'
-                    or job.payload.get('bluezone_wave_task') != task_id or not self._try_lock(job.job_id, stack)):
+            if (job is None or job.target_profile != 'bluezone-sm89'
+                    or job.payload.get('bluezone_wave_task') != task_id):
+                return
+            retire_pending = cancelled and job.state == 'failed' and job.bluezone_collection_pending
+            if (job.state in _TERMINAL and not retire_pending) or not self._try_lock(job.job_id, stack):
                 return
             self._finish_locked(db, job, LabResult('failed', error='Cockpit worker stopped before dispatch finished'))
 
@@ -400,7 +416,7 @@ class HeterogeneousLabDispatcher:
                 job_id, stamp = row['job_id'], now()
                 db.executemany('INSERT INTO gpu_leases VALUES (?, ?, ?)', ((target_id, gpu, job_id) for gpu in gpus))
                 db.execute("""UPDATE jobs SET state='leased', assigned_target=?, assigned_gpus=?,
-                              updated_at=?, leased_at=? WHERE job_id=?""",
+                              updated_at=?, leased_at=coalesce(leased_at, ?) WHERE job_id=?""",
                            (target_id, _json(gpus), stamp, stamp, job_id))
                 return self._get(db, job_id), backend
         return None
@@ -413,8 +429,11 @@ class HeterogeneousLabDispatcher:
         terminal = result is None or result.state in _TERMINAL
         stamp = now()
         if result is None:
+            # Collection is part of the original attempt. Keep its execution timestamps.
+            leased, started = (job.leased_at, job.started_at) if job.bluezone_collection_pending else (None, None)
             db.execute("""UPDATE jobs SET state='queued', assigned_target=NULL, assigned_gpus='[]',
-                          updated_at=?, leased_at=NULL, started_at=NULL WHERE job_id=?""", (stamp, job.job_id))
+                          updated_at=?, leased_at=?, started_at=?, finished_at=NULL, error=NULL
+                          WHERE job_id=?""", (stamp, leased, started, job.job_id))
         else:
             db.execute("""UPDATE jobs SET state=?, receipt=?, error=?, updated_at=?, finished_at=?
                           WHERE job_id=?""", (result.state, _json(result.receipt) if result.receipt is not None else None,
@@ -433,7 +452,8 @@ class HeterogeneousLabDispatcher:
         result = None
         busy = None
         try:
-            if job.receipt is not None:
+            # The synchronous wave runner owns collection and any leased finalist profiling.
+            if job.receipt is not None and not job.bluezone_collection_pending:
                 result = backend.poll(job)
                 if result is None:
                     return None, None
@@ -456,7 +476,8 @@ class HeterogeneousLabDispatcher:
             busy, result = exc.gpu, None
         except BaseException as exc:
             error = sanitize(f'{type(exc).__name__}: {exc}', encoding_errors='replace')
-            result = LabResult('failed', job.receipt, error)
+            # Only a fresh, explicitly retryable transport failure may retain collection pins.
+            result = LabResult('failed', None if job.bluezone_collection_pending else job.receipt, error)
             if not isinstance(exc, Exception):
                 raise
         finally:

@@ -266,13 +266,21 @@ distinct `FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE` and
 the Scheduler custody and Spark endpoints. Host paths stay on Bluezone.
 
 The wave result retains both the SHA-256 of the native `lab-report.json`
-attachment and the Manager's report digest in `lab_dispatch`. Replaying the
-same dispatch collects an already published report. When a worker times out
-or exits abnormally, Cockpit retires its unfinished wave and seed jobs and
-releases their reservations. A wave with no paired candidate measurements
-fails and retains the verified diagnostic report, even if stock ran. A failed
-sibling build can leave a partial report with a qualified finalist. A skipped
-Tier 2 cannot qualify a candidate.
+attachment and the Manager's report digest in `lab_dispatch`. Every measured
+candidate tier requires stock measurements for the same tier, quantization
+and two GPU UUIDs. Both publication and readback check this evidence. A
+candidate can exit after Tier 1. A failed sibling build can leave a partial
+report with a qualified finalist. A wave with no paired candidate measurements
+fails and retains the verified diagnostic report, even if stock ran.
+
+If the mailbox becomes unavailable during report collection, Cockpit releases
+the GPU pair after three attempts and retries collection once through the queue.
+If the outage persists, a failed job with `collection_pending` in its receipt
+can be collected by calling `dispatch_wave` with the original inputs and attempt
+ID. Keep the wave directory, mailbox and queue database intact. Recovery checks
+the sealed package, original request and both report digests before accepting
+the result. It never repeats the build or benchmark. A new campaign creates
+a separate attempt. Cancellation, timeout and invalid evidence end recovery.
 
 Managed waves can use `FACTORY_BLUEZONE_FAST_SCREEN=1` and
 `FACTORY_BLUEZONE_RESIDENT=1` under the same lease. Arms with the same admitted

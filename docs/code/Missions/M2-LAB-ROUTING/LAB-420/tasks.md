@@ -101,7 +101,7 @@ The earlier checksums above describe the prior candidate.
 
 * AC1–3. The local Factory run passed 491 tests. It extended the workflow
   command with `tests/factory/test_{bluezone_wave_dispatch,bluezone_wave_notifications,bluezone_wave_verification,lab_dispatcher,lab_dispatcher_manager}.py`.
-  These five files still need to be added to the workflow. Replay passed
+  The workflow at that revision omitted these five files. Replay passed
   four tests. The paid frontend gate skipped. The Vite
   production build passed. The release and source delivery command passed
   30 tests. These suites overlap.
@@ -131,3 +131,25 @@ python -m pytest -p no:cacheprovider -o addopts='' -o log_cli=false -q --tb=shor
 The host was a GB10 Spark. The [live procedure](../../../../../deploy/lab_agent/README.md#verify-a-real-cockpit-wave)
 still requires a real Factory campaign on the Bluezone PC, both RTX cards,
 a verified shared queue receipt and operator confirmation of live notification delivery.
+
+## Review of #435 at `232363014` on 2026-12-16
+
+* AC1, AC3. Removing both the stock Tier 2 entry and its file previously
+  allowed a candidate to win. The Agent now rejects the wave before publishing
+  it. Readback also rejects the previously accepted report. The tests cover
+  wrong GPUs, a candidate standing in for stock, missing rates and failed
+  parity. Valid Tier 1 exits and partial waves with failed builds still pass.
+* AC2, AC3. The loopback mailbox returned HTTP 503 three times after the
+  Agent posted a report. Recovery retained the same job, package, request,
+  start time and two report hashes. The fixture recorded one build and eight
+  device visits across the initial attempt and recovery. A restart during
+  an outage also recovered the staged report. Cancellation, changed evidence
+  and a mailbox rolled back to the requested state prevented recovery.
+* AC1–5. The local Factory workflow included the five modules listed above.
+  The updated Factory command passed 508 tests locally. The five modules
+  passed 101 tests in isolation. The broader command from the integration
+  check passed 505 tests and skipped three live checks. Deterministic replay
+  passed four tests and skipped the paid gate. The suites overlap.
+
+These offline tests used simulated build and measurement data. Live Bluezone
+and Discord evidence remains outstanding.

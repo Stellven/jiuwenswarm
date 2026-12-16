@@ -12,6 +12,7 @@ from deploy.lab_agent import verify_bluezone_wave as verify
 from jiuwenswarm.factory import fresh_bluezone, gui_wave_executor, gui_wave_isolation, gui_wave_lab
 from jiuwenswarm.factory.lab_build import sha256_file
 from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+from jiuwenswarm.factory.lab_mailbox import Mailbox
 from test_bluezone_wave_dispatch import isolate_wave_notifications, lock_dir, mismatch_tier, wave  # noqa: F401
 from test_lab_build import git, repo  # noqa: F401
 
@@ -70,6 +71,68 @@ def test_existing_wave_readback_cross_checks_queue_manager_and_cockpit(wave):
     with pytest.raises(ValueError, match='Cockpit wave result'):
         verify.check_wave(root)
     assert calls == before
+
+
+@pytest.mark.parametrize('defect', ['tier1', 'tier2', 'candidate_as_stock'])
+def test_candidate_without_matching_stock_tier_cannot_be_published(wave, monkeypatch, defect):
+    args, calls = wave
+    root = args[0]
+    benchmark = gui_wave_lab.benchmark
+
+    def omit_control(*params, **kwargs):
+        rows = benchmark(*params, **kwargs)
+        stock, = [row for row in rows if row.get('role') == 'baseline']
+        if defect == 'candidate_as_stock':
+            candidate, = [row for row in rows if row is not stock]
+            return [candidate, dict(candidate, role='baseline')]
+        del stock['gpu_results'][defect]
+        (root / 'lab' / f"{stock['id']}-{defect}.json").unlink()
+        return rows
+
+    monkeypatch.setattr(gui_wave_lab, 'benchmark', omit_control)
+    with pytest.raises(RuntimeError, match='paired control'):
+        verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    assert calls.count('build') == 1 and len(calls) == 9
+    assert not (root / 'lab-report.json').exists()
+    mailbox = Mailbox(root / 'wave-lab' / 'mailbox')
+    rid, = mailbox.requests()
+    assert mailbox.thread(rid)['state'] == 'failed'
+    assert not default_dispatcher().status()['active_leases']
+
+
+@pytest.mark.parametrize('defect', ['omitted', 'missing_rate', 'failed', 'wrong_gpu'])
+def test_readback_rejects_unpaired_candidate_even_with_matching_hashes(wave, defect):
+    args, _ = wave
+    root = args[0]
+    handoff, board, _, _ = verify.bluezone_wave_dispatch.dispatch_wave(*args)
+    report_path = root / 'lab-report.json'
+    report = gui_wave_executor.read_object(report_path)
+    stock, = [row for row in board['results'] if row.get('role') == 'baseline']
+    path = root / 'lab' / f"{stock['id']}-tier2.json"
+    key = str(path.relative_to(root))
+    if defect == 'omitted':
+        del stock['gpu_results']['tier2']
+        path.unlink()
+        del report['evidence'][key]
+    else:
+        pair = stock['gpu_results']['tier2']
+        if defect == 'missing_rate':
+            del pair[0]['decode_tok_s']
+        elif defect == 'failed':
+            pair[0]['parity'] = False
+        else:
+            pair[0]['gpu'] = pair[1]['gpu']
+        evidence = gui_wave_executor.read_object(path)
+        gui_wave_executor.write_json(path, dict(evidence, results=pair))
+        report['evidence'][key] = sha256_file(path)
+    # Rebuild the old report envelope so a stale digest cannot mask the defect.
+    leaderboard = root / f'{root.name}-leaderboard.json'
+    gui_wave_executor.write_json(leaderboard, board)
+    report.update(results=board['results'], leaderboard_sha256=sha256_file(leaderboard))
+    gui_wave_executor.write_json(report_path, report)
+    with pytest.raises(ValueError, match='paired control|leased GPUs'):
+        verify.bluezone_wave_dispatch.verify_wave_report(
+            root, handoff, board, report['campaign_id'], sha256_file(report_path))
 
 
 def test_verifier_checks_both_tiers_and_manager_receipt(seed):

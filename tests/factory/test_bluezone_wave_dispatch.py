@@ -506,8 +506,11 @@ def test_fresh_seed_qualification_dispatches_and_replays_once(wave, lock_dir, mo
     assert calls == ['qualification']
 
 
-@pytest.mark.parametrize('failure', ['lost_response', 'lost_commit', 'reconcile_outage'])
+@pytest.mark.parametrize('failure', ['lost_response', 'lost_commit', 'reconcile_outage', 'restart_during_outage'])
 def test_published_agent_report_recovers_without_repeating_measurements(wave, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import bluezone_wave_dispatch
     from jiuwenswarm.factory.lab_dispatcher import HeterogeneousLabDispatcher
     from jiuwenswarm.factory.lab_http import RemoteError
     from jiuwenswarm.factory.lab_manager import LabManager
@@ -533,7 +536,7 @@ def test_published_agent_report_recovers_without_repeating_measurements(wave, mo
         return observed
 
     monkeypatch.setattr(LabManager, 'report', collect)
-    if failure == 'lost_commit':
+    if failure in ('lost_commit', 'restart_during_outage'):
         def stop(self, job, result):
             assert result.state == 'completed'
             raise OSError('Dispatcher stopped before SQLite commit')
@@ -542,10 +545,172 @@ def test_published_agent_report_recovers_without_repeating_measurements(wave, mo
             patch.setattr(HeterogeneousLabDispatcher, '_finish', stop)
             with pytest.raises(OSError, match='SQLite commit'):
                 dispatch_wave(*deepcopy(args))
+    if failure == 'restart_during_outage':
+        def unavailable(*_):
+            raise RemoteError('Mailbox unavailable', status=503)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(LabManager, 'send', unavailable)
+            patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+            with pytest.raises(RuntimeError, match='Mailbox unavailable'):
+                dispatch_wave(*deepcopy(args))
+        assert default_dispatcher().status()['active_leases'] == {}
     receipt = dispatch_wave(*args)[-1]
     assert collected == [receipt['manager_report_sha256']] * 2
     assert calls.count('build') == 1 and len(calls) == 9
     assert default_dispatcher().status()['active_leases'] == {}
+
+
+@pytest.fixture
+def published_outage(wave, server, monkeypatch, request):
+    """Exhaust the runner's read budget after the Agent successfully posts its report."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import bluezone_wave_dispatch
+    from jiuwenswarm.factory.lab_http import RemoteMailbox, _Handler
+    from jiuwenswarm.factory.store import Store
+
+    args, calls = wave
+    url, root = server
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_MAILBOX_URL', url)
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_FACTORY_TOKEN', FACTORY)
+    monkeypatch.setenv('FACTORY_BLUEZONE_LAB_AGENT_TOKEN', LAB)
+    mailbox = Mailbox(root)
+    get = _Handler.do_GET
+    failures = []
+    first_reader = getattr(request, 'param', 'factory')
+
+    def unavailable(handler):
+        requests = mailbox.requests()
+        if (len(failures) < 3 and (failures or handler._role() == first_reader)
+                and requests and mailbox.latest(requests[0], 'report')):
+            failures.append(handler._role())
+            return handler._error(503, 'Mailbox briefly unavailable')
+        return get(handler)
+
+    with monkeypatch.context() as patch:
+        # Make each runner read issue one GET instead of retrying inside the transport.
+        patch.setattr(bluezone_wave_dispatch, 'RemoteMailbox', partial(RemoteMailbox, retries=1))
+        patch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+        patch.setattr(_Handler, 'do_GET', unavailable)
+        with pytest.raises(RuntimeError, match='503'):
+            dispatch_wave(*deepcopy(args))
+    assert failures == [first_reader, 'factory', 'factory']
+    rid, = mailbox.requests()
+    assert mailbox.thread(rid)['state'] == 'reported'
+    package = mailbox.package(rid)
+    with Store(args[0] / 'wave-lab') as store:
+        sent = store.read(package['origin']['task_id'], rid + ':request')['values']
+    dispatcher = default_dispatcher()
+    job = dispatcher.get_job(sent['idem_key'])
+    assert job.state == 'failed' and job.bluezone_collection_pending
+    assert job.payload['package_id'] == sent['package_id'] == package['package_id']
+    message = mailbox.latest(rid, 'report')
+    assert job.receipt['request_id'] == rid
+    assert job.receipt['manager_report_sha256'] == hashlib.sha256(canonical(message['body']).encode()).hexdigest()
+    assert job.receipt['report_sha256'] == message['files'][0]['sha256'] == sha256_file(args[0] / 'lab-report.json')
+    assert dispatcher.status()['active_leases'] == {}
+    assert calls.count('build') == 1 and len(calls) == 9
+    calls.clear()
+    return args, calls, mailbox, rid, dispatcher, job
+
+
+@pytest.mark.parametrize('published_outage', ['factory', 'lab'], indirect=True)
+def test_same_attempt_recovers_published_report_after_retry_exhaustion(published_outage):
+    args, calls, mailbox, rid, dispatcher, job = published_outage
+    message = mailbox.latest(rid, 'report')
+    receipt = dispatch_wave(*deepcopy(args))[-1]
+    assert receipt['job_id'] == job.job_id and receipt['request_id'] == rid
+    assert receipt['package_id'] == job.payload['package_id']
+    for key in ('manager_report_sha256', 'report_sha256'):
+        assert receipt[key] == job.receipt[key]
+    completed = dispatcher.get_job(job.job_id)
+    assert completed.state == 'completed' and completed.receipt == receipt and not completed.bluezone_collection_pending
+    assert (completed.leased_at, completed.started_at) == (job.leased_at, job.started_at)
+    assert mailbox.requests() == [rid] and mailbox.latest(rid, 'report') == message
+    assert dispatch_wave(*deepcopy(args))[-1] == receipt
+    assert not calls and dispatcher.status()['active_leases'] == {}
+
+
+def test_cockpit_retries_only_collection_after_releasing_the_pair(published_outage, monkeypatch):
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import bluezone_wave_dispatch
+    from jiuwenswarm.factory.lab_http import RemoteError
+    from jiuwenswarm.factory.lab_manager import LabManager
+
+    args, calls, mailbox, rid, dispatcher, job = published_outage
+    gui_wave_executor.WaveExecutor._abandon_dispatch(args[0], None, cancelled=False)
+    assert dispatcher.get_job(job.job_id) == job
+    reads, waits = [], []
+    original = LabManager.report
+
+    def unavailable(manager, task, request_id):
+        reads.append(request_id)
+        if len(reads) <= 3:
+            raise RemoteError('Service unavailable', status=503)
+        return original(manager, task, request_id)
+
+    def wait(seconds):
+        if dispatcher.get_job(job.job_id).state == 'failed':
+            assert dispatcher.status()['active_leases'] == {}
+            waits.append(seconds)
+
+    monkeypatch.setattr(LabManager, 'report', unavailable)
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=wait))
+    receipt = dispatch_wave(*deepcopy(args), retry_collection=True)[-1]
+    assert receipt['job_id'] == job.job_id and reads == [rid] * 4 and len(waits) == 1
+    assert mailbox.requests() == [rid] and not calls and dispatcher.status()['active_leases'] == {}
+
+
+@pytest.mark.parametrize('reason', ['abandoned', 'requested', 'changed_package', 'changed_request',
+                                    'changed_report', 'changed_message'])
+def test_same_attempt_cannot_revive_terminal_failure_after_outage(published_outage, reason):
+    args, calls, mailbox, rid, dispatcher, job = published_outage
+    folder = mailbox.root / 'requests' / rid
+    messages = folder / 'messages'
+    originals = {}
+    if reason == 'abandoned':
+        gui_wave_executor.WaveExecutor._abandon_dispatch(args[0], None, cancelled=True)
+        assert not dispatcher.retry_bluezone_collection(job).bluezone_collection_pending
+    elif reason == 'requested':
+        # A restored mailbox may have the request but none of the Agent's messages.
+        for path in messages.glob('lab-*.json'):
+            originals[path] = path.read_bytes()
+            path.unlink()
+        assert mailbox.thread(rid)['state'] == 'requested'
+    elif reason == 'changed_package':
+        path = folder / 'package.json'
+        originals[path] = path.read_bytes()
+        package = mailbox.package(rid)
+        package['lab_task']['purpose'] = 'Changed after publication'
+        path.write_text(canonical(package))
+    elif reason in ('changed_request', 'changed_message'):
+        message = mailbox.latest(rid, 'request' if reason == 'changed_request' else 'report')
+        path = messages / (message['id'] + '.json')
+        originals[path] = path.read_bytes()
+        if reason == 'changed_request':
+            message['body']['purpose'] = 'Changed after publication'
+        else:
+            message['body']['limits'] = ['Changed after publication']
+        path.write_text(canonical(message))
+    else:
+        path = args[0] / 'lab-report.json'
+        originals[path] = path.read_bytes()
+        path.write_bytes(originals[path] + b' ')
+    with pytest.raises(RuntimeError) as rejected:
+        dispatch_wave(*deepcopy(args))
+    assert str(rejected.value) != job.error
+    failed = dispatcher.get_job(job.job_id)
+    assert failed.state == 'failed' and not failed.bluezone_collection_pending
+    for path, original in originals.items():
+        path.write_bytes(original)
+    with pytest.raises(RuntimeError) as replay:
+        dispatch_wave(*deepcopy(args))
+    assert str(replay.value) == str(rejected.value)
+    assert mailbox.requests() == [rid]
+    assert not calls and dispatcher.status()['active_leases'] == {}
 
 
 def test_missing_stock_evidence_prevents_publication_and_releases_lease(wave, monkeypatch):

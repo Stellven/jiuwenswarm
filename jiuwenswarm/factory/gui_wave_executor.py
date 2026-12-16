@@ -211,7 +211,7 @@ class WaveExecutor:
             pass
 
     @staticmethod
-    def _abandon_dispatch(directory, attempt_id):
+    def _abandon_dispatch(directory, attempt_id, *, cancelled=True):
         # A killed worker cannot release its queue entry. The request lock is
         # still held here and a future Cockpit attempt will have a new ID.
         roots = [root for root in (directory, directory / 'qualification') if (root / 'wave-lab').is_dir()]
@@ -222,7 +222,7 @@ class WaveExecutor:
 
         dispatcher = default_dispatcher()
         for root in roots:
-            dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id))
+            dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id), cancelled=cancelled)
 
     def close(self):
         with self._process_lock:
@@ -331,7 +331,9 @@ class WaveExecutor:
                         self._process = None
                     if timed_out or child.returncode:
                         try:
-                            self._abandon_dispatch(directory, identity.get('attempt_id'))
+                            # A normal error exit can leave a published report awaiting collection.
+                            self._abandon_dispatch(directory, identity.get('attempt_id'),
+                                                   cancelled=timed_out or self._closed or child.returncode < 0)
                         except (OSError, sqlite3.Error, ValueError) as exc:
                             # Preserve the worker's own diagnostic even when storage is unavailable.
                             log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
@@ -1561,7 +1563,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     try:
         handoff, board, contenders, dispatch = await asyncio.to_thread(
             bluezone_wave_dispatch.dispatch_wave, directory, inputs, gpus, deliveries, handoff,
-            release=release, fresh=fresh.identity if measured else None,
+            release=release, fresh=fresh.identity if measured else None, retry_collection=True,
         )
     except bluezone_wave_dispatch.WaveMeasurementError as exc:
         if managed and not measured:
