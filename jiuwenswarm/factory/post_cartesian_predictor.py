@@ -91,8 +91,13 @@ def bottleneck_alignment(combo, bottleneck):
     return 0.0
 
 
-def select_diverse(ranked, groups, budget):
-    """Keep the best rank first, then prefer unused compute and other dimension choices."""
+def select_diverse(ranked, groups, budget, *, max_dim_share=1.0):
+    """Keep the best rank first, then prefer unused compute and other dimension choices.
+
+    When ``max_dim_share < 1.0`` and ``budget >= 4``, caps how many slots any single
+    non-compute dimension choice (e.g. a single D pack or R runtime) can take while
+    alternatives outside that cap remain available.
+    """
     if budget <= 0:
         return []
     if budget >= len(ranked) or not groups:
@@ -106,12 +111,14 @@ def select_diverse(ranked, groups, budget):
         remaining[rank] = (combo, keys, compute)
     uses = Counter()
     selected = []
+    cap = max(1, math.ceil(budget * float(max_dim_share))) if (max_dim_share < 1.0 and budget >= 4) else budget
 
     def diversity(item):
         rank, (_, keys, compute) = item
+        over_cap = any(uses[key] >= cap for key in keys if key != compute)
         # Rotate compute choices. For data/runtime, trade one place in rank
         # per prior use so secondary diversity cannot bury strong interactions.
-        return uses[compute], rank + sum(uses[key] for key in keys if key != compute), rank
+        return (1 if over_cap else 0), uses[compute], rank + sum(uses[key] for key in keys if key != compute), rank
 
     for _ in range(budget):
         rank, (combo, keys, _) = min(remaining.items(), key=diversity)

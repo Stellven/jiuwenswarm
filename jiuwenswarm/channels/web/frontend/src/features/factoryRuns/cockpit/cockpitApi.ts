@@ -946,6 +946,15 @@ export interface CdrEffectivenessSummary {
   winner_actual_tok_s?: number | null;
 }
 
+export interface CdrCalibrationSummary {
+  waves_used: string[];
+  samples_used: number;
+  global_scale: number;
+  auto_negative_rules?: number;
+  prior_mae_tok_s?: number | null;
+  prior_spearman_rho?: number | null;
+}
+
 export interface WaveCdrReportPayload {
   schema?: string;
   source: 'cdr_report' | 'wave_fallback';
@@ -955,6 +964,7 @@ export interface WaveCdrReportPayload {
   deliveries_budget: number;
   dimension_shape?: string;
   disjoint_globs_verified?: boolean | null;
+  calibration?: CdrCalibrationSummary | null;
   slots: CdrSlotSummary[];
   funnel: CdrFunnelSummary;
   matrix: CdrMatrixRow[];

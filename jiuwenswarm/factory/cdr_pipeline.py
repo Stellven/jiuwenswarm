@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import variant_matrix
+from . import cdr_calibrator, post_cartesian_predictor, variant_matrix
 
 CDR_REPORT_SCHEMA = 'factory.cdr-filter-report/1'
 CDR_HEATMAP_SCHEMA = 'factory.cdr-heatmap/1'
@@ -80,21 +80,52 @@ def run_cdr_selection(
     kernel_profile: Any = None,
     model_fully_resident: bool | None = None,
     base_commit: str | None = None,
+    prior_reports: Sequence[Mapping[str, Any]] = (),
+    exploration_ucb: float = 0.0,
+    max_option_share: float = 0.5,
 ) -> tuple[list[variant_matrix.VariantCombo], dict[str, Any], dict[str, Any]]:
     """Run disjointness check + 3-stage pre-compile filter over arbitrary raw C x D x R pools.
+
+    When ``prior_reports`` are provided, automatically:
+      1. Extracts Stage-2 negative Tactics Ledger rules & attempt history via
+         ``cdr_calibrator.extract_wave_lessons``.
+      2. Fits online Predicted-vs-Actual residual calibration via
+         ``cdr_calibrator.fit_cdr_calibration`` and wraps ``predictor``.
+      3. Applies balanced ``(C, D, R)`` diversity (``max_option_share``) so a single
+         over-predicted D or R option cannot monopolize the entire delivery budget.
 
     Returns ``(selected_combos, cdr_filter_report, predicted_heatmap)``.
     """
     variant_matrix.validate_slot_disjointness(slots)
+    merged_ledger = list(tactics_ledger or ())
+    merged_history = list(tactic_history or ())
+    calibration = cdr_calibrator.fit_cdr_calibration(prior_reports, target_profile=target_profile)
+    auto_lessons = cdr_calibrator.extract_wave_lessons(prior_reports, target_profile=target_profile)
+    if auto_lessons['negative_rules']:
+        merged_ledger.extend(auto_lessons['negative_rules'])
+    if auto_lessons['history_rows']:
+        merged_history.extend(auto_lessons['history_rows'])
+
+    eff_predictor = (
+        cdr_calibrator.calibrated_predictor(predictor, calibration, exploration_ucb=exploration_ucb)
+        if predictor is not None
+        else None
+    )
+
     telemetry: dict[str, Any] = {}
-    selected = variant_matrix.plan_dimensional_wave(
+    # Pull a slightly wider scored pool when applying balanced D/R diversity capping
+    pool_limit = deliveries_budget
+    if max_option_share < 1.0 and deliveries_budget >= 4:
+        pool_limit = min(cartesian_cap, max(deliveries_budget * 3, deliveries_budget + 12))
+
+    selected_pool = variant_matrix.plan_dimensional_wave(
         slots,
         dimension_shape=dimension_shape,
         parent_winner=parent_winner,
-        max_combos=deliveries_budget,
-        tactics_ledger=tactics_ledger,
-        tactic_history=tactic_history,
-        predictor=predictor,
+        max_combos=pool_limit,
+        tactics_ledger=merged_ledger or None,
+        tactic_history=merged_history or None,
+        predictor=eff_predictor,
         ranking_mode='post_cartesian',
         cartesian_cap=cartesian_cap,
         kernel_profile=kernel_profile,
@@ -103,6 +134,17 @@ def run_cdr_selection(
         base_commit=base_commit,
         telemetry_out=telemetry,
     )
+    if len(selected_pool) > deliveries_budget:
+        groups: dict[str, list[str]] = {}
+        for s in sorted(slots, key=lambda item: item.name):
+            dim = variant_matrix._slot_dimension(s)
+            groups.setdefault(dim, []).append(s.name)
+        ordered_groups = {k: groups[k] for k in ('C', 'D', 'R') if k in groups}
+        selected = post_cartesian_predictor.select_diverse(
+            selected_pool, ordered_groups, deliveries_budget, max_dim_share=max_option_share,
+        )
+    else:
+        selected = list(selected_pool[:deliveries_budget])
 
     score_lookup: dict[tuple[tuple[str, str], ...], float | None] = {}
     for row in telemetry.get('selected_scores') or ():
@@ -117,9 +159,9 @@ def run_cdr_selection(
         reused = src_key in unique_source_keys
         unique_source_keys[src_key] = unique_source_keys.get(src_key, 0) + 1
         pred = score_lookup.get(tuple(sorted(combo.choices.items())))
-        if pred is None and predictor is not None:
+        if pred is None and eff_predictor is not None:
             try:
-                val = float(predictor(combo))
+                val = float(eff_predictor(combo))
                 pred = round(val, 4) if math.isfinite(val) else None
             except Exception:
                 pred = None
@@ -144,6 +186,7 @@ def run_cdr_selection(
     selected_count = len(selected)
     scorer_pruned = max(0, after_ledger - selected_count)
     unique_builds = len(unique_source_keys)
+    patch_count = sum(1 for s in slots for o in s.options if o.patch)
 
     slot_summary = [
         {
@@ -174,8 +217,13 @@ def run_cdr_selection(
         'deliveries_budget': deliveries_budget,
         'dimension_shape': dimension_shape,
         'disjoint_globs_verified': True,
+        'calibration': {
+            **calibration,
+            'auto_negative_rules': len(auto_lessons['negative_rules']),
+        },
         'slots': slot_summary,
         'funnel': {
+            'patch_count': patch_count,
             'raw_total': raw_total,
             'rejected_traits': trait_rej,
             'after_traits': after_traits,
@@ -326,3 +374,69 @@ def write_cdr_artifacts(directory: str | Path, cdr_report: Mapping[str, Any], he
     heatmap_path = dest / 'predicted-heatmap.json'
     heatmap_path.write_text(json.dumps(hm, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     return report_path, heatmap_path
+
+
+def run_screened_sweep(
+    combos: Sequence[variant_matrix.VariantCombo],
+    *,
+    wave_id: str,
+    build_fn: Callable[[str, variant_matrix.VariantCombo], Any],
+    screen_fn: Callable[[str, variant_matrix.VariantCombo, Any], Mapping[str, Any]],
+    certify_fn: Callable[[str, variant_matrix.VariantCombo, Any], Mapping[str, Any]] | None = None,
+    finalist_k: int = 3,
+) -> dict[str, Any]:
+    """Execute a compile-once, 2-stage screened GPU sweep across selected CDR combos.
+
+    1. Deduplicates builds by ``source_signature_digest(combo)`` so each unique C source tree
+       is compiled at most once across all D x R runtime/quant combinations.
+    2. Runs fast Tier-1 ``screen_fn`` on every combo sharing a healthy build.
+    3. Promotes the top ``finalist_k`` coherent/passing screened combos to ``certify_fn``
+       (paired multi-rep measurement) when provided.
+    """
+    build_cache: dict[str, Any] = {}
+    build_errors: dict[str, str] = {}
+    screened: list[tuple[str, variant_matrix.VariantCombo, Any, dict[str, Any]]] = []
+    results_by_id: dict[str, dict[str, Any]] = {}
+
+    for idx, combo in enumerate(combos, 1):
+        cid = f'{wave_id}-{idx}'
+        src_key = source_signature_digest(combo)
+        if src_key not in build_cache and src_key not in build_errors:
+            try:
+                build_cache[src_key] = build_fn(src_key, combo)
+            except Exception as exc:
+                build_errors[src_key] = str(exc)
+        if src_key in build_errors:
+            results_by_id[cid] = {
+                'id': cid,
+                'decode_tok_s': None,
+                'parity': False,
+                'status': 'build_failed',
+                'error': build_errors[src_key],
+            }
+            continue
+        artifact = build_cache[src_key]
+        res = dict(screen_fn(cid, combo, artifact))
+        res.setdefault('id', cid)
+        results_by_id[cid] = res
+        tok = res.get('decode_tok_s')
+        if res.get('parity') is True and isinstance(tok, (int, float)) and math.isfinite(tok):
+            screened.append((cid, combo, artifact, res))
+
+    certified_ids: list[str] = []
+    if certify_fn is not None and screened and finalist_k > 0:
+        screened.sort(key=lambda item: -float(item[3]['decode_tok_s']))
+        for cid, combo, artifact, _ in screened[:finalist_k]:
+            cert = dict(certify_fn(cid, combo, artifact))
+            cert.setdefault('id', cid)
+            cert['certified'] = True
+            results_by_id[cid] = cert
+            certified_ids.append(cid)
+
+    ordered = [results_by_id[f'{wave_id}-{idx}'] for idx in range(1, len(combos) + 1)]
+    return {
+        'results': ordered,
+        'unique_builds': len(build_cache) + len(build_errors),
+        'certified_ids': certified_ids,
+        'screened_pass_count': len(screened),
+    }

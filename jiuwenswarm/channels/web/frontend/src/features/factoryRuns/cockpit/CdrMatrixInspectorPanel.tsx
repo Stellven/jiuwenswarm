@@ -100,6 +100,20 @@ export function CdrMatrixInspectorPanel({
               Disjoint Patch Globs Verified
             </span>
           )}
+          {report?.calibration && report.calibration.samples_used > 0 && (
+            <span
+              className="ck-pill ck-pill-l2 ck-mono"
+              style={{ fontSize: 10 }}
+              data-testid="cdr-calibration-badge"
+            >
+              Calibrated ({report.calibration.waves_used.length} prior wave
+              {report.calibration.waves_used.length === 1 ? '' : 's'} · {report.calibration.samples_used} GPU samples
+              {report.calibration.auto_negative_rules
+                ? ` · ${report.calibration.auto_negative_rules} auto-pruned rules`
+                : ''}
+              )
+            </span>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <label
