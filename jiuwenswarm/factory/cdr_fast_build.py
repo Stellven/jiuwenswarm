@@ -129,7 +129,7 @@ def lookup_or_build_binary(
 
 
 def build_unique_sources_parallel(
-    composed_sources: Mapping[str, variant_matrix.CompositionResult],
+    composed_sources: Mapping[str, variant_matrix.CompositionResult | Callable[[], dict[str, Any]]],
     *,
     cache_root: str | Path,
     cuda_root: str | Path | None = None,
@@ -137,12 +137,17 @@ def build_unique_sources_parallel(
     jobs_per_build: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
 ) -> dict[str, Any]:
-    """Compile each unique C-patch tree at most once, in parallel, with cross-wave tree-SHA caching."""
+    """Compile unique trees in parallel, using the binary cache or a caller's packaged builder."""
     t0 = time.monotonic()
     results: dict[str, dict[str, Any]] = {}
     cache_hits = 0
 
-    def _one(skey: str, comp: variant_matrix.CompositionResult) -> tuple[str, dict[str, Any]]:
+    def _one(skey, comp):
+        if callable(comp):
+            try:
+                return skey, {'ok': True, **comp()}
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+                return skey, {'ok': False, 'error': str(exc)}
         if not comp.ok or not comp.tree:
             return skey, {'ok': False, 'error': str(comp.conflict_receipt or 'composition_failed')}
         try:

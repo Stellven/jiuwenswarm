@@ -252,6 +252,8 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
                 'switches': {'LLAMA_MAMBA_BLOCK_FUSE': True}}
     arm = screen.arm_runtime(dict(env={'LLAMA_MAMBA_BLOCK_FUSE': '0'}, args=['--batch-size', '512']))
     one = dict(source=base, id='one', bundle=tmp_path / 'one', runtime={})
+    one['bundle'].write_bytes(b'source')
+    one['bundle_sha256'] = lab_build.sha256_file(one['bundle'])
     two = dict(one, runtime=arm, id='two')
     assert screen.delivery_key(one) != screen.delivery_key(two)
     assert screen.delivery_key(two) != screen.delivery_key(dict(two, gate_policy='quality_non_inferiority'))
@@ -529,6 +531,8 @@ def test_disagreeing_stock_controls_abort_before_any_candidate(lab_run, monkeypa
 def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monkeypatch):
     base = dict(base_commit='1' * 40, head_tree='2' * 40)
     row = dict(source=base, id='one', bundle=tmp_path / 'bundle')
+    row['bundle'].write_bytes(b'source')
+    row['bundle_sha256'] = lab_build.sha256_file(row['bundle'])
     builds = tmp_path / 'builds'
     cache = builds / '.warm-cache'
     slot = cache / 'slots' / ('a' * 20)

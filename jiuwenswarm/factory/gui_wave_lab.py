@@ -561,7 +561,7 @@ def rank_finalists(rows, stock, *, tier='tier1'):
     return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:slots]]
 
 
-def _build(bundle, cache, cuda, mode=None):
+def _build(bundle, cache, cuda, mode=None, shared_ccache=None, jobs=None):
     from .lab_build import RECIPES, assemble
 
     recipe = RECIPES['llama-server-cpu']
@@ -569,8 +569,10 @@ def _build(bundle, cache, cuda, mode=None):
         *recipe['flags'], '-DGGML_CUDA=ON', '-DCMAKE_CUDA_ARCHITECTURES=89-real',
         f'-DCMAKE_CUDA_COMPILER={cuda / "bin/nvcc"}',
     ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
-    record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False,
-                      build_env=dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64')))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64'))
+    if shared_ccache:
+        env['CCACHE_DIR'] = shared_ccache
+    record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False, jobs=jobs, build_env=env)
     if mode in ('fresh', 'managed'):
         from .bluezone_runtime import library_manifest
         from .fresh_bluezone import RUNTIME_FILE, runtime_launch
