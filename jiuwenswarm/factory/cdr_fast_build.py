@@ -145,15 +145,18 @@ def build_unique_sources_parallel(
     def _one(skey: str, comp: variant_matrix.CompositionResult) -> tuple[str, dict[str, Any]]:
         if not comp.ok or not comp.tree:
             return skey, {'ok': False, 'error': str(comp.conflict_receipt or 'composition_failed')}
-        info = lookup_or_build_binary(
-            comp.worktree_dir,
-            comp.tree,
-            cache_root=cache_root,
-            cuda_root=cuda_root,
-            jobs=jobs_per_build,
-            build_fn=build_fn,
-        )
-        return skey, {'ok': True, **info}
+        try:
+            info = lookup_or_build_binary(
+                comp.worktree_dir,
+                comp.tree,
+                cache_root=cache_root,
+                cuda_root=cuda_root,
+                jobs=jobs_per_build,
+                build_fn=build_fn,
+            )
+            return skey, {'ok': True, **info}
+        except Exception as exc:
+            return skey, {'ok': False, 'tree_sha': comp.tree, 'error': str(exc)}
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         futs = [pool.submit(_one, skey, comp) for skey, comp in composed_sources.items()]
@@ -199,7 +202,10 @@ def run_dual_gpu_screened_sweep(
         port = base_port + slot_idx * 4
         local_out = []
         for _, cid, combo in gpu_queues[slot_idx]:
-            res = dict(screen_fn(cid, combo, gpu, port))
+            try:
+                res = dict(screen_fn(cid, combo, gpu, port))
+            except Exception as exc:
+                res = {'id': cid, 'decode_tok_s': None, 'parity': False, 'status': 'screen_error', 'error': str(exc)}
             res.setdefault('id', cid)
             res['gpu'] = gpu
             local_out.append((cid, combo, res))
@@ -234,9 +240,12 @@ def run_dual_gpu_screened_sweep(
             port = base_port + 20 + slot_idx * 4
             out_local = []
             for cid, combo in cert_queues[slot_idx]:
-                cert = dict(certify_fn(cid, combo, gpu, port))
+                try:
+                    cert = dict(certify_fn(cid, combo, gpu, port))
+                    cert['certified'] = True
+                except Exception as exc:
+                    cert = {'id': cid, 'decode_tok_s': None, 'parity': False, 'status': 'certify_error', 'error': str(exc), 'certified': False}
                 cert.setdefault('id', cid)
-                cert['certified'] = True
                 cert['gpu'] = gpu
                 out_local.append((cid, cert))
             return out_local
