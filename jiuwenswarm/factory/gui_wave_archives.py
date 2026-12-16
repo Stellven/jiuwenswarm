@@ -81,14 +81,36 @@ def _stage_status(directory, identity, stage, folder):
     state = status.get('state')
     details = (failure_details(f'{stage.title()} {state}', stage=stage)
                if state in ('failed', 'rejected') else dict(stage=stage))
+    if stage == 'planner' and state == 'awaiting_cc':
+        details = dict(
+            stage=stage,
+            reason='Planner awaiting missing capability capsules',
+            error_id='planner_awaiting_cc',
+        )
     if stage == 'planner' and state == 'failed':
         error = status.get('error')
         if isinstance(error, str) and error.startswith('TLC unavailable:'):
             tool = 'planner_java_unavailable' if 'FACTORY_JAVA' in error else 'planner_tlc_unavailable'
             details = diagnostic(tool, stage)
-    if state in ('running', 'succeeded', 'failed', 'rejected'):
+    if state in ('running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'):
         details['stage_status'] = state
     return details
+
+
+def _lab_has_wave_candidates(directory, wave_id: str | None) -> bool:
+    """Distinguish post-Factory Lab candidate receipts from pre-admission baseline seed files."""
+    if not wave_id:
+        return False
+    prefix = f'{wave_id}-'
+    try:
+        with _directory(Path('lab'), directory) as lab_fd:
+            with os.scandir(lab_fd) as entries:
+                for entry in islice(entries, _MAX_CANDIDATES):
+                    if entry.name.startswith(prefix):
+                        return True
+    except OSError:
+        return False
+    return False
 
 
 def _stage(directory, identity):
@@ -103,9 +125,10 @@ def _stage(directory, identity):
                     return _stage_status(directory, identity, stage, folder)
                 return dict(stage=stage)
     folders = _folders(directory)
-    if 'lab' in folders:
+    has_factory = any(re.fullmatch(r'factory-[1-9][0-9]{0,3}', name) for name in folders)
+    if 'lab' in folders and (has_factory or _lab_has_wave_candidates(directory, identity.get('wave_id'))):
         return dict(stage='lab')
-    if any(re.fullmatch(r'factory-[1-9][0-9]{0,3}', name) for name in folders):
+    if has_factory:
         return dict(stage='factory')
     for prefix, stage in (('plan-', 'planner'), ('intent-', 'intent')):
         # Native folder names start with a UTC timestamp. Use the latest attempt
@@ -207,7 +230,26 @@ def _candidates(root, waves):
             with _directory(path, root) as directory:
                 for name in sorted(_folders(directory)):
                     if _ATTEMPT.fullmatch(name):
-                        yield directory, name, wave
+                        yield directory, Path(name), name, wave
+    # Bluezone 5x128 preadmission archives also live at .campaigns/<wave_id>-attempt-<8chars>/wave/
+    # (strictly wave-prefixed; bare .campaigns/attempt-* entries are intentionally excluded).
+    with suppress(OSError):
+        with _directory(Path('.campaigns'), root) as campaigns_dir:
+            for name in sorted(_folders(campaigns_dir)):
+                for wave in waves:
+                    prefix = f'{wave}-'
+                    if not name.startswith(prefix):
+                        continue
+                    attempt_id = name[len(prefix):]
+                    if not _ATTEMPT.fullmatch(attempt_id):
+                        continue
+                    rel = Path(name)
+                    with suppress(OSError):
+                        with _directory(rel, campaigns_dir) as outer_fd:
+                            if 'wave' in _folders(outer_fd):
+                                rel = rel / 'wave'
+                    yield campaigns_dir, rel, attempt_id, wave
+                    break
 
 
 def _attempt(directory, attempt_id, campaign_id, waves, expected_wave):
@@ -257,12 +299,12 @@ def archived_attempts(root: Path, campaign: dict) -> list[dict]:
     rows = {}
     with suppress(OSError, ValueError):
         with _directory(root.absolute()) as directory:
-            for container, name, wave in islice(_candidates(directory, waves), _MAX_CANDIDATES):
+            for container, rel_path, attempt_id, wave in islice(_candidates(directory, waves), _MAX_CANDIDATES):
                 with suppress(OSError, ValueError, RecursionError):
-                    with _directory(Path(name), container) as attempt:
-                        row = _attempt(attempt, name, campaign_id, waves, wave)
+                    with _directory(rel_path, container) as attempt:
+                        row = _attempt(attempt, attempt_id, campaign_id, waves, wave)
                     if row:
-                        key = row['wave_id'], name
+                        key = row['wave_id'], attempt_id
                         # Two different records claiming the same identity are ambiguous.
                         rows[key] = row if rows.get(key, row) == row else None
     ordered = sorted((row for row in rows.values() if row), key=lambda r: (r['iteration'], r['attempt_id']))
