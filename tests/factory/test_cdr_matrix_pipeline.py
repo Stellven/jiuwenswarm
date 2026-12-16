@@ -1,3 +1,4 @@
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -35,6 +36,10 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
     repo, base, patches = _init_repo_with_patches(tmp_path)
     p_mmvq_v1, p_mmvq_v2, p_norm_v1 = patches
 
+    def _sealed(name: str, patch_path: Path) -> SlotOption:
+        raw = patch_path.read_bytes()
+        return SlotOption(name=name, patch=raw, patch_sha256=hashlib.sha256(raw).hexdigest())
+
     # 3 Compute_mmvq x 2 Compute_norm x 2 Data x 4 Runtime = 48 raw combos (arbitrary ratio -> shrink to K=8)
     slots = [
         SlotSpec(
@@ -43,8 +48,8 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
             owned_paths=('mmvq.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='mmvq_v1', patch=p_mmvq_v1.read_bytes()),
-                SlotOption(name='mmvq_v2', patch=p_mmvq_v2.read_bytes()),
+                _sealed('mmvq_v1', p_mmvq_v1),
+                _sealed('mmvq_v2', p_mmvq_v2),
             ),
         ),
         SlotSpec(
@@ -53,7 +58,7 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
             owned_paths=('norm.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='norm_v1', patch=p_norm_v1.read_bytes()),
+                _sealed('norm_v1', p_norm_v1),
             ),
         ),
         SlotSpec(
