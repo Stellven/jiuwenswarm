@@ -2,6 +2,16 @@ import { useMemo, useState } from 'react';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
 import { clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 
+const screenLabels: Record<string, string> = {
+  screen_failed: 'Screen mismatch',
+  screen_error: 'Screen incomplete',
+  screened_out: 'Outside shortlist',
+  tier1_only: 'Tier 1 passed · outside Top 4',
+  quality_pending: 'Quality check pending',
+  certified: 'Screen passed',
+  validation_failed: 'Screen passed',
+};
+
 interface CdrWaveCarryoverPanelProps {
   cdrWaves?: CdrWavesPayload | null;
   activeProfile: HardwareModelProfileSpec;
@@ -432,6 +442,14 @@ export function CdrWaveCarryoverPanel({
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                          {c.screen_status && screenLabels[c.screen_status] && (
+                            <span
+                              className={`ck-pill ${c.screen_ok === false || c.screen_status === 'screen_error' ? 'ck-pill-danger' : 'ck-pill-muted'}`}
+                              style={{ fontSize: 9.2 }}
+                            >
+                              {screenLabels[c.screen_status]}
+                            </span>
+                          )}
                           <span
                             className={`ck-pill ${
                               c.stage1 === true ? 'ck-pill-l2' : c.stage1 === false ? 'ck-pill-danger' : 'ck-pill-muted'

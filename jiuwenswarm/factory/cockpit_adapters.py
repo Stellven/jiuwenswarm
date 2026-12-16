@@ -1473,6 +1473,9 @@ class FactoryLoopAdapter:
                     'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
                     'parity': cand.parity,
                     'stage1': cand.stage1,
+                    **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
+                       if 'screen_ok' in cand.data or cand.data.get('status') in ('tier1_only', 'quality_pending')
+                       else {}),
                     'eligible': cand.eligible and not partial,
                     'is_pareto': is_pareto and not partial,
                     'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
@@ -1933,8 +1936,9 @@ class FactoryLoopAdapter:
                 'predicted_tok_s': None,
                 'actual_tok_s': round(float(actual), 4) if isinstance(actual, (int, float)) else None,
                 'speedup_x': cand.get('speedup_x'),
-                'parity': eligible,
-                'status': 'measured' if isinstance(actual, (int, float)) else 'unmeasured',
+                'parity': cand.get('parity') if 'screen_status' in cand else eligible,
+                'status': cand.get('screen_status') or (
+                    'measured' if isinstance(actual, (int, float)) else 'unmeasured'),
             })
         raw_total = max(len(candidates), len(c_opts) * len(d_opts) * len(r_opts))
         return {

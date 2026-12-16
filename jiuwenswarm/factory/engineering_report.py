@@ -17,6 +17,12 @@ from .benchmark_evidence import client_stream, model_name, observed, receipt_mod
 
 
 DEFAULT_TITLE = "Factory Engineering Report"
+SCREEN_OUTCOMES = {
+    "screen_failed": "Screen output mismatch",
+    "screen_error": "Screen incomplete",
+    "screened_out": "Outside shortlist",
+    "quality_pending": "Quality check pending",
+}
 PEAK_GBS = 736
 TOTAL_VRAM_MIB = 16376.0
 NEGATIVE_OUTCOMES = {"regressed", "gate_failed", "build_failed"}
@@ -258,6 +264,10 @@ class Candidate:
 
     @property
     def eligible(self):
+        status = self.data.get('status')
+        if (status in SCREEN_OUTCOMES or status == 'tier1_only'
+                or ('screen_ok' in self.data and status != 'certified')):
+            return False
         return self.parity is not False and self.stage1 is not False and self.quality[0] in {"—", "Pass"}
 
     @cached_property
@@ -634,9 +644,13 @@ def _candidates(wave, bundle, comparison, boards, observations):
                 if field not in result:
                     data.pop(field, None)
             pack = _object(data.get("model_pack"))
-            evaluated = _text(result.get("status")).lower() not in {
+            status = _text(result.get("status")).lower()
+            evaluated = status not in SCREEN_OUTCOMES and status not in {
                 "planned", "skipped", "not_run", "pending", "queued",
             }
+            if status in SCREEN_OUTCOMES:
+                wave.decisions.append(("Pruned" if status in {"screen_failed", "screened_out"} else "Screen",
+                                       candidate_id, SCREEN_OUTCOMES[status]))
             # A planned handoff can describe a candidate. Observations must come from the result.
             for key in ("client_ttft_ms", "ttft_ms", "ttft_ms_p95", "ttft_p95_ms", "fresh_ttft_mean_ms",
                         "ttft_provenance", "timing_source", "boundary", "unit", "measurement_status",
@@ -1038,7 +1052,8 @@ def _kpis(rows):
 
 def _wave_summary(wave):
     measured = sum(row.evaluated for row in wave.candidates)
-    planned = len(wave.candidates) - measured
+    planned = sum(not row.evaluated and _text(row.data.get("status")) not in SCREEN_OUTCOMES
+                  for row in wave.candidates)
     dropped = sum(kind == "Pruned" for kind, _, _ in wave.decisions)
     return (wave.label, wave.shape, str(dropped) if dropped else "Unreported",
             str(planned), str(measured), {True: "TLC Verified", False: "TLC failed", None: "TLC unreported"}[wave.tlc])
@@ -1081,8 +1096,11 @@ MATRIX_HEADERS = (
 
 
 def _matrix_cells(row, frontier):
+    stage = SCREEN_OUTCOMES.get(_text(row.data.get("status")), _status(row.stage1))
+    if row.data.get("status") == "tier1_only":
+        stage = "Passed · outside Top 4"
     return (row.wave, row.id, *row.stack(), _fmt(row.decode), row.comparison, _fmt(row.ttft),
-            _fmt(row.vram, 0), _status(row.parity), _status(row.stage1), _marker_summary(row), *row.quality,
+            _fmt(row.vram, 0), _status(row.parity), stage, _marker_summary(row), *row.quality,
             "Pareto" if _is_pareto(row, frontier) else "—")
 
 
@@ -1656,8 +1674,9 @@ def _html_matrix(rows, frontier):
                  f'data-parity="{_status(row.parity)}" data-stage1="{_status(row.stage1)}"')
         cells = _matrix_cells(row, frontier)
         role = "control" if row.control else "candidate"
-        delivery = (f'<td>{_h(row.id)}<small>{_h(row.source)} · {role} · '
-                    f'{"evaluated" if row.evaluated else "awaiting measurement"}</small></td>')
+        state = SCREEN_OUTCOMES.get(_text(row.data.get("status")),
+                                    "evaluated" if row.evaluated else "awaiting measurement")
+        delivery = f'<td>{_h(row.id)}<small>{_h(row.source)} · {role} · {state}</small></td>'
         tail = _html_cells(cells[2:-1])
         badge = '<span class="badge">Pareto</span>' if cells[-1] == "Pareto" else "—"
         body.append(f'<tr {attrs}><td>{_h(row.wave)}</td>{delivery}{tail}<td>{badge}</td></tr>')

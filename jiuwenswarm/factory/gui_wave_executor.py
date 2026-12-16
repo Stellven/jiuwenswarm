@@ -29,6 +29,7 @@ from .contract import atomic_json
 from .gui_wave_archives import stage_evidence
 from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
 from .redact import sanitize
+from . import bluezone_screen
 
 BLUEZONE = 'bluezone-sm89'
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
@@ -405,7 +406,7 @@ def _quality_deliveries(handoff):
 
 
 def _ranked(handoff, board, *, allow_empty=False):
-    deliveries = {row['combo_id'] for row in handoff['deliveries']}
+    deliveries = {row['combo_id']: row for row in handoff['deliveries']}
     quality = _quality_deliveries(handoff)
     expected_gpus = set(handoff.get('gpu_ids', []))
     vram_limit = handoff.get('vram_limit_mib')
@@ -414,6 +415,10 @@ def _ranked(handoff, board, *, allow_empty=False):
     eligible = []
     for row in board['results']:
         if row.get('id') not in deliveries or row.get('id') in quality or row.get('role') == 'baseline':
+            continue
+        if row.get('status') in bluezone_screen.UNRANKED:
+            continue
+        if handoff.get('fast_screen') and not bluezone_screen.verified_finalist(row, expected_gpus):
             continue
         if row.get('parity') is not True or row.get('stage1_ok') is not True:
             continue
@@ -431,6 +436,10 @@ def _ranked(handoff, board, *, allow_empty=False):
             if len(values) == len(gpus) == 2:
                 gpu_sets.append(gpus)
         if len(gpu_sets) == 2 and gpu_sets[0] == gpu_sets[1] and _speed(row.get('decode_tok_s')):
+            if handoff.get('resident'):
+                from .bluezone_resident import verified_residency
+                if not verified_residency(deliveries[row['id']], row, screened=handoff.get('fast_screen')):
+                    continue
             paired_rate = sum(sample['decode_tok_s'] for sample in tiers['tier2']) / 2
             if math.isclose(paired_rate, row['decode_tok_s'], rel_tol=1e-6):
                 eligible.append(row)
@@ -669,6 +678,9 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
         tier1 = result.get('gpu_results', {}).get('tier1', [])
         tier2 = result.get('gpu_results', {}).get('tier2', [])
         samples = [*tier1, *tier2]
+        screen = result.get('gpu_results', {}).get('screen', [])
+        if result.get('status') in bluezone_screen.UNRANKED:
+            continue
         if build and (not samples or any('gpu_seconds' not in row for row in samples)):
             continue
         parity = None
@@ -687,7 +699,7 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
                        build_passed=build, parity_passed=parity,
                        control_tok_s=math.fsum(p['control'] for p in pairs) / 2 if pairs else None,
                        candidate_tok_s=math.fsum(p['candidate'] for p in pairs) / 2 if pairs else None,
-                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in samples) / 60,
+                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in [*samples, *screen]) / 60,
                        finding_id=finding_id)
         if pairs:
             receipt['device_pairs'] = pairs
@@ -843,7 +855,7 @@ async def _qualify_managed_profile(store, spec, source_task, report_id):
         await asyncio.sleep(max(0.05, min(0.5, wait[1] - time.time())))
 
 
-def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
+def _delivery_sources(store, task_id, nodes=None, *, scorecard=False, fast_screen=False):
     from . import lab_build, lab_manager, taskgraph
 
     task = store.get_task(task_id)
@@ -893,6 +905,8 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
                 custody_id=custody,
                 gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
             )
+            if fast_screen:
+                row['runtime'] = bluezone_screen.arm_runtime(selected[arm])
             if scorecard:
                 row.update(arm=arm, task_id=task_id,
                            cc_scorecard_owner=_scorecard_owner(store, task, all_nodes, node))
@@ -945,6 +959,50 @@ def _retain_winner_source(directory, contender):
             'commit', '-q', '-m', 'Retain the certified Bluezone wave source',
         )
     return lab_build._git(destination, 'rev-parse', 'HEAD')
+
+
+def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False):
+    """Only an admitted, identical source can share a staged read-only application."""
+    from . import lab_build
+
+    key = row['source']['base_commit'], row['source']['head_tree']
+    if mode == 'managed' and key in compiled:
+        owner, original = compiled[key]
+        build = dict(original, reused_from=owner)
+    else:
+        owner = row['id']
+        cache = builds / f'.{owner}'
+        cache.mkdir(mode=0o700)
+        build = lab_python(
+            'jiuwenswarm.factory.gui_wave_lab',
+            ('build', row['bundle'], warm_cache, cuda, *([mode] if mode else [])),
+            readonly=(row['bundle'], cuda), writable=(warm_cache,), timeout=7200,
+        )
+        built_app = Path(build['app']).resolve(strict=True)
+        if not built_app.is_relative_to(warm_cache.resolve()):
+            raise ValueError('Isolated build returned an invalid app directory')
+        staged_app = cache / 'app'
+        shutil.copytree(built_app, staged_app)
+        build['app'] = str(staged_app)
+        if resident and mode == 'managed':
+            from .bluezone_resident import stage_driver
+            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
+                raise ValueError('Invalid resident build slot')
+            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
+            if slot != warm_cache.resolve() / 'slots' / build['slot']:
+                raise ValueError('Resident build slot outside isolated cache')
+            build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
+    binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
+    if not binary.is_relative_to(builds / f'.{owner}') or not binary.is_file():
+        raise ValueError('Isolated build returned an invalid executable path')
+    if lab_build.sha256_file(binary) != build['executable_sha256']:
+        raise ValueError('Isolated build executable differs from its receipt')
+    if (release or mode) and (build.get('status') != 'succeeded' or build.get('image_built') is not False
+                              or (build.get('base_commit'), build.get('head_tree')) != key):
+        raise ValueError('Native build does not match the admitted source')
+    if mode == 'managed':
+        compiled.setdefault(key, (owner, dict(build)))
+    return build, binary
 
 
 def scheduler_failure(batch_id, outcome):
@@ -1026,6 +1084,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     shape = parse_dimension_shape(spec['dimension_shape'])
     count = spec['deliveries_per_run']
     managed = not (release or measured)
+    fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
+    resident = managed and os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1'
+    managed_runtime = fast_screen or resident
+    if managed_runtime:
+        from .release_gate.contract import MODEL
+        if lab_build.sha256_file(inputs['model']) == MODEL['sha256']:
+            quant = MODEL['quant']
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
@@ -1386,7 +1451,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
                 write_json(batch_path, batch)
             else:
-                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed)
+                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed,
+                                                      fast_screen=managed_runtime)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
@@ -1408,8 +1474,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             if revision and row['source']['base_commit'] != revision:
                 raise ValueError('Lab source bundle changed the pinned source revision')
             tree = row['source']['head_tree']
-            if not measured and tree not in head_trees:
-                head_trees.add(tree)
+            key = bluezone_screen.delivery_key(row) if managed_runtime else tree
+            if not measured and key not in head_trees:
+                head_trees.add(key)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 if release:
                     row['release_scope'] = delivery_scope(scope, batch, row)
@@ -1436,6 +1503,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     builds.mkdir()
     warm_cache = builds / '.warm-cache'
     warm_cache.mkdir(mode=0o700)
+    compiled = {}
     for row in deliveries:
         if measured:
             tree = row['source']['head_tree']
@@ -1448,32 +1516,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             head_trees.add(tree)
         if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
             raise ValueError('Lab source bundle changed after batch admission')
-        # Reuse a wave-scoped warm CMake/NVCC cache so unchanged object files are not
-        # recompiled from scratch per candidate, then stage each candidate's immutable
-        # app bundle into its own per-candidate directory for evidence custody.
-        cache = builds / f".{row['id']}"
-        cache.mkdir(mode=0o700)
+        # A managed screen can share an immutable app, never a measurement receipt.
         try:
-            build = await asyncio.to_thread(
-                lab_python, 'jiuwenswarm.factory.gui_wave_lab',
-                ('build', row['bundle'], warm_cache, cuda, *(['fresh'] if measured else [])),
-                readonly=(row['bundle'], cuda),
-                writable=(warm_cache,), timeout=7200,
-            )
-            built_app = Path(build['app']).resolve(strict=True)
-            if not built_app.is_relative_to(warm_cache.resolve()):
-                raise ValueError('Isolated build returned an invalid app directory')
-            staged_app = cache / 'app'
-            shutil.copytree(built_app, staged_app)
-            build['app'] = str(staged_app)
-            binary = (staged_app / 'llama-server').resolve(strict=True)
-            if not binary.is_relative_to(cache) or not binary.is_file():
-                raise ValueError('Isolated build returned an invalid executable path')
-            if lab_build.sha256_file(binary) != build['executable_sha256']:
-                raise ValueError('Isolated build executable differs from its receipt')
-            if (release or measured) and (build.get('status') != 'succeeded' or build.get('image_built') is not False
-                            or any(build.get(key) != row['source'][key] for key in ('base_commit', 'head_tree'))):
-                raise ValueError('Native build does not match the admitted source')
+            mode = 'fresh' if measured else 'managed' if managed_runtime else None
+            build, binary = await asyncio.to_thread(
+                _stage_build, row, builds, warm_cache, cuda, mode, compiled, release=release, resident=resident)
+            if managed_runtime:
+                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
+                row['runtime'] = build['runtime']
+                bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
             if measured:
                 build.setdefault('runtime', fresh.identity['seed_runtime'])
                 fresh_bluezone.runtime_launch(build['runtime'])
@@ -1494,6 +1545,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         build_path = builds / f"{row['id']}.json"
         write_json(build_path, build)
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
+        if managed_runtime:
+            candidate['runtime_libraries'] = build['runtime_libraries']
+            if resident:
+                candidate['resident'] = row['resident'] = build['resident']
         if measured:
             candidate['runtime'] = build['runtime']
             candidate['runtime_libraries'] = build['runtime_libraries']
@@ -1516,6 +1571,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
+             **({'runtime': row['runtime']} if managed_runtime else {}),
+             **({'resident': row['resident']} if resident and 'resident' in row else {}),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
             for row in deliveries
@@ -1524,6 +1581,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     }
     if batch_failures:
         handoff['batch_failures'] = batch_failures
+    if fast_screen:
+        handoff['fast_screen'] = True
+    if resident:
+        handoff['resident'] = True
     board_path = directory / f'{directory.name}-leaderboard.json'
 
     def leaderboard(results):
@@ -1537,6 +1598,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                                           checkpoint=lambda rows: write_json(board_path, leaderboard(rows)))
     elif release:
         results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
+    elif managed_runtime:
+        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit,
+                                          fast_screen=fast_screen, resident=resident)
     else:
         results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     board = leaderboard(results)
@@ -1559,7 +1623,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
         if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
             raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
-    if _quality_deliveries(handoff):
+    if managed_runtime or _quality_deliveries(handoff):
         write_json(board_path, board)
         write_json(directory / 'wave-handoff.json', handoff)
     try:
@@ -1607,6 +1671,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'intent_id': provenance[0]['intent_id'],
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
+                       **({'runtime': contender['runtime'], 'quant': quant} if managed_runtime else {}),
                        'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
                        'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}
 
