@@ -628,7 +628,7 @@ class LabManager:
         from .lab_build import COMMIT, MEDIA_TYPE, _git, make_bundle
         task = self.store.get_task(task_id)
         if include_base is None:
-            include_base = custody_delivery(task)
+            include_base = ((task.get('constraints') or {}).get('lab_delivery') == 'custody')
         if recipe is None:
             recipe = 'source-only'
         expected_base = None
@@ -1755,7 +1755,7 @@ def dispatch(store, task_id, operation, inputs):
             for path in [inputs['checkout'], *(d.get('checkout', '') for d in inputs.get('deps') or [])]:
                 if not roots or not any(Path(path).expanduser().resolve().is_relative_to(root) for root in roots):
                     raise ScopeDenied('A checkout to bundle must be inside the agent workspace')
-            if custody_delivery(host.get_task(task_id)):
+            if ((host.get_task(task_id).get('constraints') or {}).get('lab_delivery') == 'custody'):
                 inputs = {**inputs, 'include_base': True}
         return manager.source_bundle(task_id, **inputs)
     if operation == 'draft_task':
