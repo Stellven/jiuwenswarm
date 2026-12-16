@@ -440,7 +440,7 @@ def try_direct_combine_cdr(
     resolved_base: str | None = base_ref
 
     for dep_id in deps:
-        receipt = _upstream_diff_receipt(host, task_id, {'node_id': dep_id, 'depends_on': [dep_id]}) if host is not None else None
+        receipt = _upstream_diff_receipt(host, task_id, {'node_id': dep_id, 'depends_on': [dep_id]})
         if not receipt or not receipt.get('checkout') or not receipt.get('base_commit'):
             skipped_lanes.append({'node_id': dep_id, 'reason': 'no_verified_diff_receipt'})
             continue
