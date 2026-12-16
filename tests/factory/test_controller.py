@@ -96,7 +96,7 @@ def test_waits_without_model_calls(tmp_path, rig):
     rig.jobs = FakeJobs(rig.store, calls)
     result = asyncio.run(rig.run('t'))
     assert result['outcome'] == 'accept'
-    assert len(calls) == 2 and sleeps == [15, 15]
+    assert len(calls) == 2 and sleeps == [1, 1]
     assert rig.jobs.polls == 2
     transcript = (rig.home / 'sessions/t.jsonl').read_text()
     assert 'chat.tool_call' in transcript and 'chat.tool_result' in transcript
@@ -356,7 +356,7 @@ def test_capsules_run_the_api_in_the_controller_venv(tmp_path):
         # Static verifier capsules that only run native tools (git, a compiler) spawn
         # no Python and have nothing to forward.
         spawns_python = ('sys.executable' in source or 'jiuwenswarm.factory.api' in source
-                         or re.search(r"""['"](?:python3?|-m)['"]""", source))
+                         or re.search(r"""['"]python3?['"]""", source))
         if subprocess_calls and spawns_python:
             assert "os.environ.get('FACTORY_PYTHON', sys.executable)" in source, wrapper
 

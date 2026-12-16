@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 import json
 import math
@@ -16,6 +17,7 @@ import re
 import sys
 import subprocess
 import time
+from typing import Literal
 import uuid
 
 from .run_pause import unworked_turns
@@ -34,6 +36,18 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[2]
 ACTIVE = {'queued', 'running', 'cancel_requested'}
 TERMINAL = {'reject', 'accept', 'report_inconclusive', 'stop_missing_prerequisite', 'delivered'}
+
+
+@dataclass(frozen=True)
+class LoopAction:
+    kind: Literal['finish', 'sleep', 'continue_tick', 'run_direct', 'dispatch_node', 'dispatch_task_turn']
+    outcome: str | None = None
+    seconds: float = 0
+    untick: bool = False
+    reconcile_jobs: bool = False
+    node: dict | None = None
+    work_item: dict | None = None
+    wall_clock_s: float = 0
 
 
 EVOLVE_ACTIONS = {'investigate', 'tune', 'integrate', 'build', 'measure', 'keep_component', 'keep_dormant', 'revert_component'}
@@ -668,239 +682,305 @@ class Controller:
                     and not any(a['state'] in ACTIVE | {'unknown'} for a in self._snapshot(task_id)['attempts']))
 
     async def run(self, task_id):
+        from .parallel import settings
+        from .parallel_run import run_parallel, serial_node_turn
+        from .scheduler_direct import execute_direct_node
+
         with self._lock():
-            task = self.store.get_task(task_id)
-            state = self._load(task_id)
-            self._restore_source_preflight_reservations(task_id, state)
-            if 'pending_turn_rev' in state:
-                state['missing_decision'] = task['current_decision_rev'] == state['pending_turn_rev']
-            # An operator fix (e.g. baseline-import) reopens an inconclusive task; accept/reject stay final.
-            from .operator_notes import pending
-            reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
-            if ended := self._scheduler_end(task_id, state):
+            task, state, ended = self._prepare_run(task_id)
+            if ended is not None:
                 return ended
-            if state['outcome'] == 'partial' and not reopen:
-                from .parallel_run import resumable_retained_work
-                reopen = resumable_retained_work(self, task, state)
-            if state['outcome'] in TERMINAL and not reopen:
-                return self.status(task_id)
-            missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
-            if missing and not self.grants:
-                # A retained preflight can expose the missing grant as an actionable hold.
-                self._recover_source_preflights(task, state)
-                if self._paused(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                raise ValueError('Task allows effects with no operator grant: ' + ', '.join(missing)
-                                 + '. Re-run with ' + ' '.join('--grant ' + m for m in missing))
-            state['started'] = state['started'] if state['started'] is not None else self.clock()
-            if 'active_s' not in state:
-                state['active_s'] = max(0, self.clock() - state['started'])
-            state['tick'] = self.clock()
-            if state['turns']:
-                # Resumed after an exit/crash: the old agent session cannot be continued (NEW_SESSION_REQUIRED).
-                state['session_gen'] = state.get('session_gen', 0) + 1
-                state['needs_context'] = True
-            state['outcome'] = None
-            state.pop('finished', None)
-            self._save(task_id, state)
-            # Also reconciles on ordinary run, making restart safe by default.
-            self._reconcile(task_id)
-            from . import scheduler as _sched
-            from .scheduler_actions import complete_verified_node
-            _sched.reconcile_turns(self.store, task_id)
-            while (not self._paused(task_id, state)
-                   and (state.get('operator_notes') or pending(self.home, task_id, state)
-                        or not self._terminal_ready(task_id))):
-                if self._halt_failed_runs(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
-                    state['idle_turns'] = 0
-                    continue
-                work = _sched.next_work(self.store, task_id)
-                if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
-                        self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
-                    work = _sched.next_work(self.store, task_id)
-                if self.facade is None:
-                    from .node_worker import worker_start_problem
-                    if problem := worker_start_problem(self.home, work):
-                        state['stop_reason'] = problem
-                        return self._finish(task_id, state, 'paused')
-                if self.scheduler is None and work.get('to_finalize'):
-                    from .scheduler_agent import unavailable
-                    if missing := unavailable(self.home, task_id):
-                        state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
-                        return self._finish(task_id, state, 'paused')
-                break
-            from .parallel import settings
             cap, per_node, worktrees = settings(task)
-            if cap > 1:  # parallel task-graph execution (parallel_run.py); max_nodes 1 keeps this loop
-                from .parallel_run import run_parallel
+            if cap > 1:
                 return await run_parallel(self, task_id, task, state, cap, per_node, worktrees)
+
+            action = LoopAction('continue_tick')
             while True:
-                if ended := self._scheduler_end(task_id, state):
-                    return ended
-                self._scheduler_requests(task_id, state)  # replans to the planner seam, resolved capsule requests
-                if self._paused(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if self._custody_complete(task):
-                    return self._finish(task_id, state, 'delivered')
-                remaining = self._remaining(task, state)
-                if remaining['wall_clock_s'] <= 0:
-                    self._recover_source_preflights(task, state)
-                    return self._finish(task_id, state, 'paused' if self._paused(task_id, state) else 'partial')
-                decisions = self._snapshot(task_id)['decisions']
-                latest = max(decisions, key=lambda d: d['rev'], default={})
-                action = latest.get('action', {}).get('type')
-                if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
-                    self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
-                    return self._finish(task_id, state, action)
-                if self._halt_failed_runs(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
-                    state['idle_turns'] = 0
-                    continue
-                if remaining['turns'] <= 0:
-                    self._recover_source_preflights(task, state)
-                    return self._finish(task_id, state, 'paused' if self._paused(task_id, state) else 'partial')
-                active = [a for a in self._snapshot(task_id)['attempts'] if a['state'] in ACTIVE]
-                if active:
-                    if os.environ.get('FACTORY_YIELD_ON_JOBS') == '1':
+                match action:
+                    case LoopAction('continue_tick'):
+                        action = self._next_loop_action(task_id, task, state)
+                    case LoopAction('finish', outcome='waiting'):
                         state['outcome'] = 'waiting'
                         self._save(task_id, state)
                         return self.status(task_id)
-                    await self.sleep(min(1, remaining['wall_clock_s']))
-                    self._reconcile(task_id)
-                    self._save(task_id, state)
-                    if self._paused(task_id, state):  # the jobs keep running; the next run records them
-                        return self._finish(task_id, state, 'paused')
-                    continue
-                if self._paused(task_id, state):  # before the scheduler agent
-                    return self._finish(task_id, state, 'paused')
-                from .scheduler_actions import failures, pending_decisions, retry_check_errors
-                checking, _ = retry_check_errors(self.store, task_id)
-                if checking:
-                    if not self._paused(task_id, state):
-                        await self.sleep(min(1, remaining['wall_clock_s']))
-                    continue
-                stuck = self._finalize_pending(task_id, state)
-                if self._paused(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if stuck:
-                    self._manage(task_id, state, [dict(checkpoint=f'stuck:{n}:{self._last_turn(task_id, n)}',
-                                                       kind='reject', node_id=n) for n in stuck])
-                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
-                                 if item['node_id'] not in state.get('parallel_stuck', {})]
-                    if not ready_now:
-                        state['stop_reason'] = self._stuck_reason(state)
-                        return self._finish(task_id, state, 'paused')
-                self._revise_failed(task_id, state)  # a failed check: the scheduler revises, asks or replans
-                if self._paused(task_id, state):
-                    return self._finish(task_id, state, 'paused')
-                if ended := self._scheduler_end(task_id, state):
-                    return ended
-                halted = self._halt(task_id, state)
-                self._manage(task_id, state)  # one manager turn per durable checkpoint not yet managed
-                if halted:
-                    state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
-                                            'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
-                    return self._finish(task_id, state, 'paused')
-                if await self._wait_for_cc(task_id, state, remaining['wall_clock_s']):
-                    continue
-                if state.get('parallel_stuck'):
-                    ready_now = [item for item in _sched.next_work(self.store, task_id)['runnable']
-                                 if item['node_id'] not in state.get('parallel_stuck', {})]
-                    if not ready_now:
-                        state['stop_reason'] = self._stuck_reason(state)
-                        return self._finish(task_id, state, 'paused')
-                paused = self._paused_at(task_id)
-                if paused:
-                    # Nothing can run and the frontier is held or failed: stop without spending turns.
-                    # Upstream nodes keep their outputs; release/reopen then resume continues from here.
-                    state['stop_reason'] = 'paused at ' + '; '.join(f'{k} ({v})' for k, v in paused.items())
-                    return self._finish(task_id, state, 'paused')
-                if self._paused(task_id, state):  # before the agent turn
-                    return self._finish(task_id, state, 'paused')
-                external, waiting = self._external_wait(task)
-                if waiting:
-                    reason, deadline_reached = waiting
-                    state['stop_reason'] = reason
-                    self._save(task_id, state)
-                    if deadline_reached:
-                        return self._finish(task_id, state, 'partial')
-                    state['tick'] = None
-                    await self.sleep(15)
-                    state['tick'] = self.clock()
-                    continue
-                if external:
-                    state.pop('stop_reason', None)
+                    case LoopAction('finish', outcome=outcome):
+                        return self._finish(task_id, state, outcome)
+                    case LoopAction('sleep'):
+                        action = await self._sleep_tick(task_id, state, action)
+                    case LoopAction('run_direct', node=node, work_item=item, wall_clock_s=budget):
+                        if execute_direct_node(self.store, task_id, node):
+                            state['idle_turns'] = 0
+                            self._save(task_id, state)
+                            action = LoopAction('continue_tick')
+                        else:
+                            action = LoopAction('dispatch_node', work_item=item, wall_clock_s=budget)
+                    case LoopAction('dispatch_node', work_item=item, wall_clock_s=budget):
+                        await serial_node_turn(self, task, state, item, budget)
+                        action = self._stall_action(state, 'node progress') or LoopAction('continue_tick')
+                    case LoopAction('dispatch_task_turn', wall_clock_s=budget):
+                        action = await self._dispatch_task_turn(task_id, task, state, budget)
+
+    def _prepare_run(self, task_id):
+        task = self.store.get_task(task_id)
+        state = self._load(task_id)
+        self._restore_source_preflight_reservations(task_id, state)
+        if 'pending_turn_rev' in state:
+            state['missing_decision'] = task['current_decision_rev'] == state['pending_turn_rev']
+        # An operator fix (e.g. baseline-import) reopens an inconclusive task; accept/reject stay final.
+        from .operator_notes import pending
+        reopen = bool(state.get('operator_notes') or pending(self.home, task_id, state)) and state['outcome'] in {'report_inconclusive', 'partial', 'stop_missing_prerequisite'}
+        if ended := self._scheduler_end(task_id, state):
+            return None, None, ended
+        if state['outcome'] == 'partial' and not reopen:
+            from .parallel_run import resumable_retained_work
+            reopen = resumable_retained_work(self, task, state)
+        if state['outcome'] in TERMINAL and not reopen:
+            return None, None, self.status(task_id)
+        missing = sorted(set(task.get('allowed_effects', [])) - set(self.grants))
+        if missing and not self.grants:
+            # A retained preflight can expose the missing grant as an actionable hold.
+            self._recover_source_preflights(task, state)
+            if self._paused(task_id, state):
+                return None, None, self._finish(task_id, state, 'paused')
+            raise ValueError('Task allows effects with no operator grant: ' + ', '.join(missing)
+                             + '. Re-run with ' + ' '.join('--grant ' + m for m in missing))
+        state['started'] = state['started'] if state['started'] is not None else self.clock()
+        if 'active_s' not in state:
+            state['active_s'] = max(0, self.clock() - state['started'])
+        state['tick'] = self.clock()
+        if state['turns']:
+            # Resumed after an exit/crash: the old agent session cannot be continued (NEW_SESSION_REQUIRED).
+            state['session_gen'] = state.get('session_gen', 0) + 1
+            state['needs_context'] = True
+        state['outcome'] = None
+        state.pop('finished', None)
+        self._save(task_id, state)
+        # Also reconciles on ordinary run, making restart safe by default.
+        self._reconcile(task_id)
+        from . import scheduler as _sched
+        _sched.reconcile_turns(self.store, task_id)
+        while (not self._paused(task_id, state)
+               and (state.get('operator_notes') or pending(self.home, task_id, state)
+                    or not self._terminal_ready(task_id))):
+            advance = self._advance_verified_frontier(task_id, state)
+            if advance:
+                if advance.kind == 'finish':
+                    return None, None, self._finish(task_id, state, advance.outcome)
+                continue
+            work = _sched.next_work(self.store, task_id)
+            if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
+                    self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
                 work = _sched.next_work(self.store, task_id)
-                pending_checks = pending_decisions(self.store, task_id)
-                from .lab_manager import pending_reports
-                pending_lab = pending_reports(self.store, task_id, work['runnable'])
-                blocked = pending_checks | pending_lab
-                work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in blocked]
-                if blocked and not work['runnable']:
-                    await self.sleep(min(1 if pending_checks else 5, remaining['wall_clock_s']))
-                    continue
-                stuck_nodes = set(state.get('parallel_stuck', ()))
-                active_failures = [f for f in failures(self.store, task_id, include_running=True)
-                                   if f['node_id'] not in stuck_nodes]
-                failed_ids = {f['node_id'] for f in active_failures} | stuck_nodes
-                work['runnable'] = [item for item in work['runnable'] if item['node_id'] not in failed_ids]
-                if active_failures and not work['runnable']:
-                    # A review can settle after the Scheduler scan and remove the node from runnable work.
-                    continue
-                if work['runnable']:
-                    from .scheduler_direct import execute_direct_node
-                    from .taskgraph import plan_get as _plan_get
-                    _first_id = work['runnable'][0]['node_id']
-                    _first_node = next((n for n in _plan_get(self.store, task_id)['nodes'] if n['node_id'] == _first_id), None)
-                    if (_first_node and not any(work['runnable'][0].get('capsule_repairs', {}).get(kind)
-                                        for kind in ('scheduler_exhaustion', 'host_preflight'))
-                            and execute_direct_node(self.store, task_id, _first_node)):
-                        state['idle_turns'] = 0
-                        self._save(task_id, state)
-                        continue
-                    from .parallel_run import serial_node_turn
-                    await serial_node_turn(self, task, state, work['runnable'][0], remaining['wall_clock_s'])
-                    if state.get('idle_turns', 0) >= STALL_TURNS:
-                        state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without node progress'
-                        return self._finish(task_id, state, 'partial')
-                    continue
-                query = self._message(task, state)
-                before = self.store.get_task(task_id)['current_decision_rev']
-                state['turns'] += 1
-                # Reserve the turn durably before invoking the model. On
-                # interruption the next message reports the unconfirmed turn.
-                state['missing_decision'] = True
-                state['pending_turn_rev'] = before
-                self._save(task_id, state)
-                self.last_turn_error = None
-                try:
-                    error = await self._bounded_turn(task_id, query, state['turns'],
-                        f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
-                        remaining['wall_clock_s'])
-                except asyncio.TimeoutError:
-                    return self._finish(task_id, state, 'partial')
-                if error == 'ACTOR_UNAVAILABLE':
-                    continue
-                if self.last_turn_error in SESSION_ERRORS:
-                    # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
-                    # further turn in it fails at once. Start a new session with the full context, as a restart
-                    # does, instead of spending turns until the stall rule stops the run.
-                    state['session_gen'] = state.get('session_gen', 0) + 1
-                    state['needs_context'] = True
-                    state['session_restarts'] = state.get('session_restarts', 0) + 1
-                state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', [])) | set(state.pop('pending_operator_note_ids', [])))
-                state['missing_decision'] = self.store.get_task(task_id)['current_decision_rev'] == before
-                state.pop('pending_turn_rev', None)
-                # A turn that neither advanced the decision nor started a job made no progress.
-                started = any(a['state'] in ACTIVE for a in self._snapshot(task_id)['attempts'])
-                state['idle_turns'] = state.get('idle_turns', 0) + 1 if state['missing_decision'] and not started else 0
-                if state['idle_turns'] >= STALL_TURNS:
-                    state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without a decision or job'
-                    return self._finish(task_id, state, 'partial')
-                self._save(task_id, state)
+            if self.facade is None:
+                from .node_worker import worker_start_problem
+                if problem := worker_start_problem(self.home, work):
+                    state['stop_reason'] = problem
+                    return None, None, self._finish(task_id, state, 'paused')
+            if self.scheduler is None and work.get('to_finalize'):
+                from .scheduler_agent import unavailable
+                if missing := unavailable(self.home, task_id):
+                    state['stop_reason'] = 'paused: the scheduler agent is not available: ' + '; '.join(missing)
+                    return None, None, self._finish(task_id, state, 'paused')
+            break
+        return task, state, None
+
+    def _advance_verified_frontier(self, task_id, state):
+        from .scheduler_actions import complete_verified_node
+
+        # Record capped-run halts before completion can close the failure streak.
+        if self._halt_failed_runs(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        if complete_verified_node(self.store, task_id, stepped=state.get('stepped', ())):
+            state['idle_turns'] = 0
+            return LoopAction('continue_tick')
+        return None
+
+    def _budget_stop(self, task, state):
+        self._recover_source_preflights(task, state)
+        return LoopAction('finish', outcome='paused' if self._paused(task['task_id'], state) else 'partial')
+
+    def _stuck_frontier(self, task_id, state):
+        from .scheduler import next_work
+
+        stuck = state.get('parallel_stuck', {})
+        if stuck and not any(item['node_id'] not in stuck for item in next_work(self.store, task_id)['runnable']):
+            state['stop_reason'] = self._stuck_reason(state)
+            return LoopAction('finish', outcome='paused')
+        return None
+
+    def _next_loop_action(self, task_id, task, state):
+        from .operator_notes import pending
+
+        if ended := self._scheduler_end_action(task_id, state):
+            return ended
+        self._scheduler_requests(task_id, state)
+        if self._paused(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        if self._custody_complete(task):
+            return LoopAction('finish', outcome='delivered')
+
+        remaining = self._remaining(task, state)
+        budget = remaining['wall_clock_s']
+        if budget <= 0:
+            return self._budget_stop(task, state)
+        if self._terminal_ready(task_id) and not (state.get('operator_notes') or pending(self.home, task_id, state)):
+            latest = max(self._snapshot(task_id)['decisions'], key=lambda decision: decision['rev'])
+            self.store.validate_evidence(task_id, latest['evidence_ids'], read_tasks(task))
+            return LoopAction('finish', outcome=latest['action']['type'])
+        if advance := self._advance_verified_frontier(task_id, state):
+            return advance
+        if remaining['turns'] <= 0:
+            return self._budget_stop(task, state)
+
+        if any(attempt['state'] in ACTIVE for attempt in self._snapshot(task_id)['attempts']):
+            if os.environ.get('FACTORY_YIELD_ON_JOBS') == '1':
+                return LoopAction('finish', outcome='waiting')
+            return LoopAction('sleep', seconds=min(1, budget), reconcile_jobs=True)
+
+        if action := self._settle_serial_frontier(task_id, state, budget):
+            return action
+        external, waiting = self._external_wait(task)
+        if waiting:
+            reason, deadline_reached = waiting
+            state['stop_reason'] = reason
+            self._save(task_id, state)
+            if deadline_reached:
+                return LoopAction('finish', outcome='partial')
+            return LoopAction('sleep', seconds=15, untick=True)
+        if external:
+            state.pop('stop_reason', None)
+        return self._next_dispatch(task_id, state, budget)
+
+    def _settle_serial_frontier(self, task_id, state, budget):
+        from .scheduler_actions import retry_check_errors
+
+        if self._paused(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        checking, _ = retry_check_errors(self.store, task_id)
+        if checking:
+            if self._paused(task_id, state):
+                return LoopAction('continue_tick')
+            return LoopAction('sleep', seconds=min(1, budget))
+
+        stuck = self._finalize_pending(task_id, state)
+        if self._paused(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        if stuck:
+            self._manage(task_id, state, [dict(checkpoint=f'stuck:{node}:{self._last_turn(task_id, node)}',
+                                               kind='reject', node_id=node) for node in stuck])
+            if action := self._stuck_frontier(task_id, state):
+                return action
+
+        self._revise_failed(task_id, state)
+        if self._paused(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        if ended := self._scheduler_end_action(task_id, state):
+            return ended
+
+        halted = self._halt(task_id, state)
+        self._manage(task_id, state)
+        if halted:
+            state['stop_reason'] = ('paused at a ' + halted[0]['reason'] if halted[0].get('step') else
+                                    'halted for an operator: ' + '; '.join(h['reason'] for h in halted) + ' (HALT.md)')
+            return LoopAction('finish', outcome='paused')
+        if (seconds := self._cc_wait_seconds(task_id, state, budget)) is not None:
+            return LoopAction('sleep', seconds=seconds)
+        if action := self._stuck_frontier(task_id, state):
+            return action
+        if held := self._paused_at(task_id):
+            state['stop_reason'] = 'paused at ' + '; '.join(f'{key} ({reason})' for key, reason in held.items())
+            return LoopAction('finish', outcome='paused')
+        if self._paused(task_id, state):
+            return LoopAction('finish', outcome='paused')
+        return None
+
+    def _next_dispatch(self, task_id, state, budget):
+        from .lab_manager import pending_reports
+        from .scheduler import next_work
+        from .scheduler_actions import failures, pending_decisions
+        from .taskgraph import plan_get
+
+        runnable = next_work(self.store, task_id)['runnable']
+        pending_checks = pending_decisions(self.store, task_id)
+        pending_lab = pending_reports(self.store, task_id, runnable)
+        blocked = pending_checks | pending_lab
+        runnable = [item for item in runnable if item['node_id'] not in blocked]
+        if blocked and not runnable:
+            return LoopAction('sleep', seconds=min(1 if pending_checks else 5, budget))
+
+        stuck = set(state.get('parallel_stuck', ()))
+        failed = {failure['node_id'] for failure in failures(self.store, task_id, include_running=True)
+                  if failure['node_id'] not in stuck}
+        runnable = [item for item in runnable if item['node_id'] not in failed | stuck]
+        if not runnable:
+            # A check can settle after the scheduler scan and remove work from the frontier.
+            if failed:
+                return LoopAction('continue_tick')
+            return LoopAction('dispatch_task_turn', wall_clock_s=budget)
+
+        item = runnable[0]
+        node = next((node for node in plan_get(self.store, task_id)['nodes'] if node['node_id'] == item['node_id']), None)
+        repairs = item.get('capsule_repairs', {})
+        if node and not (repairs.get('scheduler_exhaustion') or repairs.get('host_preflight')):
+            return LoopAction('run_direct', node=node, work_item=item, wall_clock_s=budget)
+        return LoopAction('dispatch_node', work_item=item, wall_clock_s=budget)
+
+    async def _sleep_tick(self, task_id, state, action):
+        if action.untick:
+            state['tick'] = None
+        await self.sleep(action.seconds)
+        if action.untick:
+            state['tick'] = self.clock()
+        if action.reconcile_jobs:
+            self._reconcile(task_id)
+            self._save(task_id, state)
+            if self._paused(task_id, state):
+                return LoopAction('finish', outcome='paused')
+        return LoopAction('continue_tick')
+
+    @staticmethod
+    def _stall_action(state, progress):
+        if state.get('idle_turns', 0) >= STALL_TURNS:
+            state['stop_reason'] = f'stalled: {STALL_TURNS} consecutive turns without {progress}'
+            return LoopAction('finish', outcome='partial')
+        return None
+
+    async def _dispatch_task_turn(self, task_id, task, state, wall_clock_s):
+        query = self._message(task, state)
+        before = self.store.get_task(task_id)['current_decision_rev']
+        state['turns'] += 1
+        # Reserve the turn durably before invoking the model. On
+        # interruption the next message reports the unconfirmed turn.
+        state['missing_decision'] = True
+        state['pending_turn_rev'] = before
+        self._save(task_id, state)
+        self.last_turn_error = None
+        try:
+            error = await self._bounded_turn(task_id, query, state['turns'],
+                f"{task_id}-s{state['session_gen']}" if state.get('session_gen') else None,
+                wall_clock_s)
+        except asyncio.TimeoutError:
+            return LoopAction('finish', outcome='partial')
+        if error == 'ACTOR_UNAVAILABLE':
+            return LoopAction('continue_tick')
+        if self.last_turn_error in SESSION_ERRORS:
+            # The agent session cannot continue (an interrupted or timed-out turn marks it so); every
+            # further turn in it fails at once. Start a new session with the full context, as a restart
+            # does, instead of spending turns until the stall rule stops the run.
+            state['session_gen'] = state.get('session_gen', 0) + 1
+            state['needs_context'] = True
+            state['session_restarts'] = state.get('session_restarts', 0) + 1
+        state['operator_notes_delivered'] = sorted(set(state.get('operator_notes_delivered', [])) | set(state.pop('pending_operator_note_ids', [])))
+        state['missing_decision'] = self.store.get_task(task_id)['current_decision_rev'] == before
+        state.pop('pending_turn_rev', None)
+        # A turn that neither advanced the decision nor started a job made no progress.
+        started = any(a['state'] in ACTIVE for a in self._snapshot(task_id)['attempts'])
+        state['idle_turns'] = state.get('idle_turns', 0) + 1 if state['missing_decision'] and not started else 0
+        if stalled := self._stall_action(state, 'a decision or job'):
+            return stalled
+        self._save(task_id, state)
+        return LoopAction('continue_tick')
+
 
     def _halt_failed_runs(self, task_id, state):
         """Record capped-run halts before automatic closure can end the failure streak."""
@@ -953,6 +1033,13 @@ class Controller:
         return stops if stops and not work['runnable'] and not work.get('to_finalize') and not work['delivered'] else {}
 
     async def _wait_for_cc(self, task_id, state, budget, work=None):
+        seconds = self._cc_wait_seconds(task_id, state, budget, work)
+        if seconds is None:
+            return False
+        await self.sleep(seconds)
+        return True
+
+    def _cc_wait_seconds(self, task_id, state, budget, work=None):
         from .scheduler import next_work
         from .scheduler_actions import pending_cc_wait
 
@@ -966,9 +1053,8 @@ class Controller:
             if not work['runnable'] and not work.get('to_finalize') and not work['delivered'] and budget > 0:
                 state['cc_wait_reason'] = state['stop_reason'] = reason
                 self._save(task_id, state)
-                await self.sleep(min(1, budget, max(0, deadline - time.time())))
-                return True
-        return False
+                return min(1, budget, max(0, deadline - time.time()))
+        return None
 
     def _scheduler_runner_result(self, runner, task_id, node_id, **kwargs):
         """Preserve a transport exception even when the runner already submitted a proposal."""
@@ -986,13 +1072,19 @@ class Controller:
             state.get('revise_tries', {}).pop(f"{key}:{stopped['check_id']}", None)
 
     def _scheduler_end(self, task_id, state):
-        from .scheduler_actions import run_end
-        if record := run_end(self.store, task_id):
-            if state.get('outcome') == 'end_run':
+        if action := self._scheduler_end_action(task_id, state):
+            if state.get('outcome') == action.outcome:
                 return self.status(task_id)
+            return self._finish(task_id, state, action.outcome)
+        return None
+
+    def _scheduler_end_action(self, task_id, state):
+        from .scheduler_actions import run_end
+
+        if record := run_end(self.store, task_id):
             state['stop_reason'] = record['reason']
             state['scheduler_end_record'] = record['obs_id']
-            return self._finish(task_id, state, 'end_run')
+            return LoopAction('finish', outcome='end_run')
         return None
 
     def _scheduler_requests(self, task_id, state):
