@@ -622,11 +622,13 @@ class LabManager:
             return self.store.append_observation(task_id, dict(record, obs_id=obs_id))
 
     # capabilities
-    def source_bundle(self, task_id, checkout, base, recipe='source-only', repository=None, include_base=False,
+    def source_bundle(self, task_id, checkout, base, recipe='source-only', repository=None, include_base=None,
                       worktree=True, deps=(), extra_flags=(), receipt=None, expected_head_tree=None):
         """Store a source bundle of ``checkout`` against ``base``; return a subject that ships it."""
         from .lab_build import COMMIT, MEDIA_TYPE, _git, make_bundle
-        self.store.get_task(task_id)
+        task = self.store.get_task(task_id)
+        if include_base is None:
+            include_base = custody_delivery(task)
         if recipe is None:
             recipe = 'source-only'
         expected_base = None
@@ -1753,6 +1755,8 @@ def dispatch(store, task_id, operation, inputs):
             for path in [inputs['checkout'], *(d.get('checkout', '') for d in inputs.get('deps') or [])]:
                 if not roots or not any(Path(path).expanduser().resolve().is_relative_to(root) for root in roots):
                     raise ScopeDenied('A checkout to bundle must be inside the agent workspace')
+            if custody_delivery(host.get_task(task_id)):
+                inputs = {**inputs, 'include_base': True}
         return manager.source_bundle(task_id, **inputs)
     if operation == 'draft_task':
         fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose'}, {'arm_subjects', 'subjects'})
