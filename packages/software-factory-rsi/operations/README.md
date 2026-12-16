@@ -334,3 +334,16 @@ QA with its own metered deadline, supplying a verified first inventory page. Fac
 can query further pages and must cite inventory it received. Diagnosis resumes with the
 reply under the same case ID. An interrupted or unconfirmed QA invocation remains
 subject to the existing receipt reconciliation rules.
+
+
+## Predictive runtime waves
+
+Use the [Scheduler prediction contract](../docs/RSI-PREDICTION/TASK.md) in an isolated host with Node 24, Python 3.12 and NumPy. Set `RSI_MANAGED_PYTHON` to the approved Python interpreter if it is not `python3`. The stock ordering and both Ridge predictors need no checkpoint. Optional BoTorch and TabPFN adapters require their qualified runtimes and TabPFN needs its pinned local checkpoint. An adapter's source bytes and dependency versions are part of its identity.
+
+The host supplies the controller and explicitly approved enrollment. It must validate the operator grant, expiry, case, policy revisions and budget before opening each future boundary. Running plans retain their original pins.
+
+1. Import `openRuntimeWave` from `prediction-wave.mjs`. Pass the controller, enrollment and an `authorized` callback that checks current authority. The [connected fixture](prediction-wave.test.mjs) shows a minimal enrollment. The observer and Lab host own the case, verified proposal and original measurements.
+2. Use the returned `job.job_id` as the idempotency key. An unfinished reservation can already be in flight. Check transport status before dispatch. The Factory must call `scheduler.admit_engine_experiment(job)` and execute the admitted recipe. A completed job needs no dispatch.
+3. After the host records the exact Lab receipt and verified Cockpit result, call `wave.release(delivery)` with the job ID, request ID and report digest. A failed quality result remains in history and cannot become a parent. Reopening the same enrollment recovers its reservation. Use the next approved boundary and current proposal for another selection.
+
+This interface does not run a shared service or provision model access. For a frozen finite menu, the lower-level `python -m jiuwenswarm.factory.engine_prediction` accepts one JSON request on stdin. Use `enroll`, then `recommend` for adaptive policies, `reserve`, `record` and `verify`. See the [CLI fixture](../../../tests/factory/test_engine_prediction.py) for the request schema. The caller is responsible for authenticating Lab evidence before using the lower-level interface.
