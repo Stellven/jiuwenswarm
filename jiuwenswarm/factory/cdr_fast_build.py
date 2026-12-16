@@ -95,6 +95,8 @@ def lookup_or_build_binary(
             for so in (build_dir / 'bin').glob('lib*.so*'):
                 shutil.copy2(so, stage_dir / so.name)
 
+        if not (stage_bin.is_file() and os.access(stage_bin, os.X_OK)):
+            raise RuntimeError(f'Staged binary is missing or not executable: {stage_bin}')
         (stage_dir / '.ready').write_text('ok\n', encoding='utf-8')
         lock_path = cached.parent.parent / f'.lock-{tree_sha}'
         with lock_path.open('w', encoding='utf-8') as lock_f:
@@ -103,7 +105,7 @@ def lookup_or_build_binary(
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             except ImportError:
                 pass
-            if ready_marker.is_file() and cached.is_file():
+            if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
                 shutil.rmtree(stage_dir, ignore_errors=True)
             else:
                 if cached.parent.exists():
@@ -177,7 +179,7 @@ def run_dual_gpu_screened_sweep(
     base_port: int = 19410,
 ) -> dict[str, Any]:
     """Run Tier-1 fast screening concurrently across ``gpu_ids``, then Tier-2 certify top finalists."""
-    gpus = list(gpu_ids) or ['0']
+    gpus = list(dict.fromkeys(str(g) for g in gpu_ids if str(g).strip())) or ['0']
     t_screen0 = time.monotonic()
     results_by_id: dict[str, dict[str, Any]] = {}
     survivors: list[tuple[str, variant_matrix.VariantCombo, dict[str, Any]]] = []
