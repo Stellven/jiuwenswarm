@@ -62,6 +62,7 @@ jobs:
         working-directory: jiuwenswarm/channels/web/frontend
         run: |
           npm ci
+          npm run test:cockpit-day5
           ./node_modules/.bin/vite build
       - name: Install replay and browser dependencies
         run: |

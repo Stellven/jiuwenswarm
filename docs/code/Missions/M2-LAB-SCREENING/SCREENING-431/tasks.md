@@ -4,6 +4,35 @@ Branch `feat/bluezone-fast-screen-431` was rebased onto M2 `ffbeda61be656bdadfa8
 
 The paired Top-32 comparison, matrix measurements and 657 offline tests below used M2 `582af0a1039ff1a17519ff3e1c4ebfbe7a7933f1` before the rebase. The initial instrumented baseline, compatibility trials and pilot runs used `285410aec564ebcbf68d1d64c7f59ef6a2faa641`. See the PR checks for validation against the rebased tree.
 
+## PR #443 review verification · AC-006
+
+The review fixes were applied on top of `5c2b9d15` (M2 base `ffbeda61`). Both flags remain off by default. The following runs used the same Granite Q4_K_M pin, archived binaries, 32 ngram-mod configurations and two GPUs as control32. Both paths used the revised timing code and full Tier 1. The cold comparison copy labeled the Q4_K_M pin and enabled the extra timing fields for the audit. The archived two-line patch was confined to that copy.
+
+| Isolated Lab run | Wall time | Seconds per candidate | Loads including stock | Tier 2 in final order | Exact candidate samples |
+| --- | ---: | ---: | ---: | --- | ---: |
+| rev443-cold32 | 201.03 s | 6.28 | 76 | c29, c13, c21, c05 | 192/192 |
+| rev443-full32b, resident | 154.71 s | 4.83 | 22 | c13, c29, c05, c21 | 192/192 |
+
+The resident path saved 46.32 s (23.0%) and retained all four finalists. Their order changed. The first attempt at the resident run stopped before measurement when a GPU lease was busy. The retry acquired both shared leases. All 384 candidate rates were recalculated from saved token counts, first-event sizes and elapsed times. Outputs matched both the same-device stock and the archived controls on tokens, text and stop type. Neither 32-candidate run emitted grouped events. Deterministic tests cover single-token, four-token and uneven groups on the single, paired and fallback paths. A single timestamp or zero elapsed time yields no score.
+
+A custody test admitted ngram-cache batches 2, 4, 6 and 8 in the same package. The separate resident run `rev443-cache4` measured those four settings on both GPUs. All four completed both tiers and all 80 outputs matched. With all four candidates in Tier 2 this was a correctness check (97.44 s), separate from the Top-32 timing comparison. Parser tests cover all seven batches from 2 through 8 and reject malformed values.
+
+The duplicate fixture merges a source default and an explicit equivalent override, preserves the delivery IDs and admits four unique finalists from five submissions. An offline replay attributed the 32 real resident measurements to a fixture owner in a temporary store. It recovered all 32 dispatches and 4.2563 GPU minutes, including 2.8520 minutes for the 28 Tier-1-only entries. Only the four finalists had throughput comparisons. Separate fixtures cover a diagnostic wave with no winner, quality deferral, screen failures and zero-work duplicates.
+
+The Factory CI selection passed 395 tests including 85 focused tests. The additional selection passed 311. Cockpit checks passed (5 Python, 14 model and 2 heatmap tests), as did TypeScript and Vite with the existing chunk-size warning. Offline replay passed 4 tests and skipped the opt-in live gate. The runs used private directories, prebuilt binaries and the direct Lab call. No live campaign, service change, deployment or new cross-quantization comparison was performed.
+
+The private evidence archive contains the timing patch, receipts, sample data, file hashes and verification scripts. With the archived fixtures, isolated environment and idle GPU leases, run the cold command in the instrumented comparison copy and the remaining commands in the PR test copy. Use empty output paths for a new run.
+
+```sh
+python -B -u "$ROOT/compare443.py" rev443-cold32 32 linked-a
+python -B -u "$ROOT/full431.py" rev443-full32b 32 linked-a
+python -B -u "$ROOT/cache443.py" rev443-cache4 4 linked-a
+python -B "$ROOT/review443/ledger.py" rev443-full32b
+bash "$ROOT/review443/verify.sh"
+cd "$ROOT"
+python -B review443/check.py rev443-cold32 rev443-full32b rev443-cache4
+```
+
 ## Phase 2 · candidate residency and Top-8
 
 Both options remain off by default. For this workload, enable `FACTORY_BLUEZONE_RESIDENT=1` alone to keep every bit-exact contender in Tier 1. Screening remains experimental. The same four candidates reached Tier 2 in the full control and the resident-only run. Their order changed.

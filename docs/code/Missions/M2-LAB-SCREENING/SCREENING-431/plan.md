@@ -23,6 +23,14 @@ The flags are `FACTORY_BLUEZONE_RESIDENT=1` and `FACTORY_BLUEZONE_FAST_SCREEN=1`
 3. When screening, use a 32-token code warmup followed by two 32-token greedy windows on each GPU. A malformed stream fails. Insufficient timing metadata triggers the original checked request pair. Compare token IDs, text and stop reason on each device. Record draft and acceptance counts if supplied. Rank complete bit-exact pairs with the existing paired speed statistic. Save separate probes and `lab/screening.json`. Without screening, omit these requests and artifacts entirely. Quality-policy results wait for #228.
 4. Keep the 16-token formal warmup and full-length request protocol because a repeated prompt changes ngram performance. Rank the top four by Tier 1 paired performance. Only independently checked Tier 2 finalists on both cards can win. Preserve the Tier 1 records of those outside the final four with no official score.
 
+## Admission, timing and accounting
+
+For ngram-cache the batch comes from `LLAMA_M6_MAMBA_SPEC_BATCH`. Validate the capsule environment and arguments together. After applying source defaults, compare the base commit, tree, final arguments, sorted environment and gate policy. Keep one measurement per distinct launch. Link equivalent deliveries to the first one before screening or ranking.
+
+Use the same stream parser for single and paired requests. In a pair, require matching token IDs, text and stop type. Measure client decode from the first token-bearing event to the last. Divide the number of tokens delivered after the first event by this duration. It takes at least two distinct arrival times to observe a rate. Retain client arrival gaps as observed without interpolating token times within a packet.
+
+Sum both GPUs across the stages actually run for each attributable delivery. Store unranked work with null parity and rates and no device comparison. Reconcile both certified and diagnostic waves against the sealed ledger. A diagnostic wave cannot claim passing parity or performance credit. Cockpit shows the terminal status with a dash when no throughput was measured.
+
 ## Runtime boundaries
 
 For residency, stage a private C++ executable per source build inside the existing isolated build process. This requires the tested Linux llama.cpp build layout, GNU linker, matching common.cpp.o and library interfaces. A missing object or mismatched library fails the build. Preserve the original executable for the cold path and profiling.

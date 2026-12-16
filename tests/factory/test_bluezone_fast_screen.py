@@ -95,6 +95,51 @@ def test_incomplete_timing_uses_checked_legacy_pair(monkeypatch):
     assert result['tokens'] == [1, 4]
 
 
+@pytest.mark.parametrize('path', ['screen', 'paired', 'fallback'])
+@pytest.mark.parametrize('widths', [(1,) * 32, (4,) * 8, (3, 7, 2, 20)])
+def test_token_rate_uses_verified_tokens_after_first_arrival(monkeypatch, path, widths):
+    ids = list(range(32))
+    events, ticks, count = [], [0.0], 0
+    for width in widths:
+        events.append(dict(content='x' * width, tokens=ids[count:count + width]))
+        count += width
+        ticks.append(count / 100)
+    ticks.append(ticks[-1])
+    events.append(dict(stop=True, stop_type='limit', tokens_predicted=32,
+                       timings={} if path == 'fallback' else dict(predicted_n=32, predicted_per_second=150)))
+    requests = _stream(monkeypatch, events)
+    clock = iter(ticks * 2)
+    monkeypatch.setattr(screen, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
+        content='x' * 32, tokens=ids, stop=True, stop_type='limit', timings={'predicted_per_second': 150}))
+    row = lab._completion('http://localhost', lab.WORKLOADS[0], single=path != 'paired', record_drafts=True)
+    assert len(requests) == (2 if path == 'fallback' else 1)
+    assert row['decode_tok_s'] == pytest.approx(100)
+    assert row['server_decode_tok_s'] == 150
+    assert row['stream_events'] == len(widths) and row['first_event_tokens'] == widths[0]
+    assert row['decode_seconds'] == pytest.approx((32 - widths[0]) / 100)
+    assert row['ttft_ms'] == pytest.approx(10 * widths[0])
+
+
+@pytest.mark.parametrize('single', [False, True])
+def test_one_chunk_or_zero_elapsed_has_no_timing_verdict(monkeypatch, single):
+    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
+        content='XY', tokens=[1, 4], stop=True, stop_type='limit', timings={'predicted_per_second': 9}))
+    monkeypatch.setattr(screen, 'time', SimpleNamespace(monotonic=lambda: 1.0))
+    for events in (_events(), [dict(content='XY', tokens=[1, 4]), _events()[-1]]):
+        _stream(monkeypatch, events)
+        with pytest.raises(ValueError, match='arrivals'):
+            lab._completion('http://localhost', lab.WORKLOADS[0], single=single)
+
+
+def test_paired_stream_must_match_token_ids_even_when_text_matches(monkeypatch):
+    _stream(monkeypatch, _events())
+    monkeypatch.setattr(lab, '_fetch', lambda *a, **k: dict(
+        content='XY', tokens=[1, 9], stop=True, stop_type='limit', timings={'predicted_per_second': 9}))
+    with pytest.raises(ValueError, match='differs'):
+        lab._completion('http://localhost', lab.WORKLOADS[0])
+
+
 def test_shared_stock_has_three_independently_measured_references():
     calls = []
 
@@ -148,17 +193,57 @@ def test_custody_keeps_distinct_runtime_arms_and_respects_the_gate(tmp_path, mon
     arms['r0']['env'] = {'LD_PRELOAD': 'untrusted'}
     with pytest.raises(ValueError, match='environment'):
         executor._delivery_sources(store, 'task', nodes, fast_screen=True)
+    arms.clear()
+    for batch in (2, 4, 6, 8):
+        args, env = screen.launch(dict(speculation=dict(mode='ngram-cache', batch=batch)))
+        arms[f'b{batch}'] = dict(subject='src', args=args, env=env)
+    package['contract']['document']['arms'] = [dict(id=name, role='candidate') for name in arms]
+    rows = executor._delivery_sources(store, 'task', nodes, fast_screen=True)
+    assert [r['runtime']['speculation']['batch'] for r in rows] == [2, 4, 6, 8]
+    assert len({screen.delivery_key(row) for row in rows}) == 4
 
 
 @pytest.mark.parametrize('mode', ['ngram-mod', 'ngram-simple', 'ngram-map-k', 'ngram-cache'])
-def test_pinned_ngram_arm_roundtrip(mode):
-    runtime = {'speculation': dict(mode=mode, lookup=4, batch=2 if mode == 'ngram-cache' else 6)}
+@pytest.mark.parametrize('batch', range(2, 9))
+def test_pinned_ngram_arm_roundtrip(mode, batch):
+    runtime = {'speculation': dict(mode=mode, lookup=4, batch=batch)}
     args, env = screen.launch(runtime)
     arm = dict(args=args, env=env)
     assert screen.arm_runtime(arm) == runtime
     assert screen.launch(screen.merged_runtime({}, screen.arm_runtime(arm))) == (args, env)
     with pytest.raises(ValueError):
         screen.arm_runtime(dict(arm, env=dict(env, LLAMA_M6_MAMBA_SPEC_BATCH='999')))
+
+
+@pytest.mark.parametrize('batch', [None, '1', '9', '02', '-2', 2, 'Ⅵ', ''])
+def test_cache_requires_canonical_batch(batch):
+    env = {} if batch is None else {'LLAMA_M6_MAMBA_SPEC_BATCH': batch}
+    with pytest.raises(ValueError, match='batch'):
+        screen.arm_runtime(dict(args=['--spec-type', 'ngram-cache'], env=env))
+
+
+def test_only_unique_effective_launches_can_take_finalist_slots(lab_run):
+    run, candidates, calls = lab_run
+    defaults = dict(switches={'LLAMA_MAMBA_BLOCK_FUSE': True})
+    source = dict(base_commit='1' * 40, head_tree='2' * 40)
+    rows = []
+    for i, arm in enumerate([{}, {'env': {'LLAMA_MAMBA_BLOCK_FUSE': '1'}},
+                             *[{'args': ['--batch-size', str(n)]} for n in (4, 8, 16)]]):
+        rows.append(dict(candidates[i], source=source, arm=f'arm{i}',
+                         runtime=screen.merged_runtime(defaults, screen.arm_runtime(arm))))
+    unique, skipped = executor._unique_launches(rows)
+    assert [r['id'] for r in unique] == ['id1', 'id3', 'id4', 'id5']
+    assert skipped == [dict(id='id2', duplicate_of='id1', status='duplicate_runtime',
+                            stage1_ok=None, parity=None, gpu_results={})]
+    assert rows[1]['arm'] == 'arm1'
+    run(unique)
+    assert {call[0] for call in calls if call[2] == 2} == {1, 3, 4, 5}
+    assert not any(call[0] == 2 for call in calls)
+    assert screen.delivery_key(rows[0]) != screen.delivery_key(dict(rows[1], gate_policy='quality_non_inferiority'))
+    assert screen.delivery_key(rows[0]) != screen.delivery_key(dict(rows[1], source=dict(source, head_tree='3' * 40)))
+    a = dict(rows[0], runtime=dict(speculation=dict(mode='ngram-cache', batch=4)))
+    b = dict(rows[1], runtime=dict(speculation=dict(mode='ngram-cache', batch=4, lookup=8, exact=False)))
+    assert screen.delivery_key(a) == screen.delivery_key(b)
 
 
 def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypatch):
@@ -316,6 +401,59 @@ def test_all_screened_out_cannot_create_a_winner(lab_run):
     rows = run(contenders[-4:])
     assert len(rows) == 4 and all(call[2] == 'screen' for call in calls if call[0])
     assert all('decode_tok_s' not in row for row in rows)
+
+
+@pytest.mark.parametrize('mode,dispatches,minutes', [
+    ('resident', 12, 16), ('screen', 32, 44), ('all_out', 4, 4),
+])
+def test_usage_survives_ledger_roundtrip_without_inventing_scores(tmp_path, lab_run, mode, dispatches, minutes):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import plan_catalog
+    from jiuwenswarm.factory.store import Store
+
+    run, contenders, _ = lab_run
+    if mode == 'all_out':
+        contenders = contenders[-4:]
+    if mode == 'resident':
+        # Last arm has a quality policy and performs no work without a screen.
+        contenders = [dict(c, resident={'driver_sha256': 'b' * 64}, runtime_libraries={})
+                      for c in [*contenders[:12], contenders[-1]]]
+    results = run(contenders, mode != 'resident', reuse=mode == 'resident')
+    for result in results:
+        for samples in result['gpu_results'].values():
+            for sample in samples:
+                sample['gpu_seconds'] = 30
+    results.append(dict(id='alias', status='duplicate_runtime', duplicate_of=contenders[0]['id'],
+                        stage1_ok=None, parity=None, gpu_results={}))
+    spec = dict(campaign_id='crun-123456abcdef', iteration=1, target_profile='bluezone-sm89')
+    wave = tmp_path / executor.wave_id(spec['campaign_id'], 1)
+    wave.mkdir()
+    home = executor._campaign_home(wave, spec)
+    release = Host(home / 'ccstore').prepare(plan_catalog.CCS / 'cuda_op_timer')
+    with Store(home) as store:
+        store.create_task(dict(task_id='task', objective='Account for attributable managed measurements'))
+    owner = dict(home=home, task_id='task', node_id='integrate', cc_id='profiler.cuda_op_timer', release=release)
+    deliveries = [dict(id=r['id'], cc_scorecard_owner=owner, executable_sha256='a' * 64)
+                  for r in results if r.get('role') != 'baseline']
+    handoff = dict(gpu_ids=['left', 'right'], vram_limit_mib=100, fast_screen=mode != 'resident',
+                   resident=mode == 'resident', deliveries=[
+                       dict(combo_id=c['id'], gate_policy=c['gate_policy'], resident=c.get('resident'))
+                       for c in contenders])
+    diagnostic = mode == 'all_out'
+    score = executor._update_cc_scorecard(wave, spec, deliveries, results, certified=not diagnostic,
+                                          diagnostic=diagnostic, handoff=handoff, board=dict(results=results))
+    capsule = score['capsules'][release]
+    assert capsule['dispatches'] == dispatches and capsule['gpu_minutes_spent'] == minutes
+    assert capsule['measured_waves'] == int(not diagnostic)
+    history = executor._wave_receipt_history(wave, dict(spec, iteration=2))
+    charged = {row['dispatch_id']: row for row in history}
+    assert set(charged) == {r['id'] for r in results if r['gpu_results'] and r.get('role') != 'baseline'}
+    for result in results:
+        if result.get('status') in screen.UNRANKED and result['gpu_results']:
+            receipt = charged[result['id']]
+            assert receipt['parity_passed'] is receipt['control_tok_s'] is receipt['candidate_tok_s'] is None
+            assert 'device_pairs' not in receipt
+            assert receipt['gpu_minutes'] == len(result['gpu_results'])
 
 
 def test_disagreeing_stock_controls_abort_before_any_candidate(lab_run, monkeypatch):

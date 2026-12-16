@@ -678,20 +678,19 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
         tier1 = result.get('gpu_results', {}).get('tier1', [])
         tier2 = result.get('gpu_results', {}).get('tier2', [])
         samples = [*tier1, *tier2]
-        screen = result.get('gpu_results', {}).get('screen', [])
-        if result.get('status') in bluezone_screen.UNRANKED:
-            continue
-        if build and (not samples or any('gpu_seconds' not in row for row in samples)):
+        spent = [*result.get('gpu_results', {}).get('screen', []), *samples]
+        usage_only = result.get('status') in bluezone_screen.UNRANKED
+        if build and (not spent or any('gpu_seconds' not in row for row in spent)):
             continue
         parity = None
         pairs = []
-        if build and samples and all(not row.get('error') for row in samples):
+        if not usage_only and build and samples and all(not row.get('error') for row in samples):
             parity = all(row.get('parity') is True for row in samples)
             if parity and delivery['id'] in qualified and result.get('quant') == control.get('quant'):
                 pairs = cc_scorecard.device_pairs(control_pair, tier2)
                 if cc_scorecard.paired_effect(pairs) is None:
                     pairs = []
-        if diagnostic and build and parity is not False:
+        if diagnostic and build and parity is not False and not usage_only:
             continue
         finding_id = 'cc-wave-finding:' + delivery['id']
         receipt = dict(dispatch_id=delivery['id'], wave_id=directory.name, wave_number=spec['iteration'],
@@ -699,7 +698,7 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
                        build_passed=build, parity_passed=parity,
                        control_tok_s=math.fsum(p['control'] for p in pairs) / 2 if pairs else None,
                        candidate_tok_s=math.fsum(p['candidate'] for p in pairs) / 2 if pairs else None,
-                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in [*samples, *screen]) / 60,
+                       gpu_minutes=math.fsum(sample['gpu_seconds'] for sample in spent) / 60,
                        finding_id=finding_id)
         if pairs:
             receipt['device_pairs'] = pairs
@@ -1003,6 +1002,20 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
     if mode == 'managed':
         compiled.setdefault(key, (owner, dict(build)))
     return build, binary
+
+
+def _unique_launches(contenders):
+    """Keep the first equivalent launch and retain the other delivery IDs for audit."""
+    owners, unique, duplicates = {}, [], []
+    for candidate in contenders:
+        key = bluezone_screen.delivery_key(candidate)
+        if key in owners:
+            duplicates.append(dict(id=candidate['id'], status='duplicate_runtime', duplicate_of=owners[key],
+                                   stage1_ok=None, parity=None, gpu_results={}))
+        else:
+            owners[key] = candidate['id']
+            unique.append(candidate)
+    return unique, duplicates
 
 
 def scheduler_failure(batch_id, outcome):
@@ -1474,9 +1487,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             if revision and row['source']['base_commit'] != revision:
                 raise ValueError('Lab source bundle changed the pinned source revision')
             tree = row['source']['head_tree']
-            key = bluezone_screen.delivery_key(row) if managed_runtime else tree
-            if not measured and key not in head_trees:
-                head_trees.add(key)
+            # Managed arms cannot be compared until the staged source defaults are known.
+            if not measured and (managed_runtime or tree not in head_trees):
+                head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 if release:
                     row['release_scope'] = delivery_scope(scope, batch, row)
@@ -1556,6 +1569,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                                                      build_sha256=lab_build.sha256_file(build_path))
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
+    duplicates = []
+    if managed_runtime:
+        contenders, duplicates = _unique_launches(contenders)
     if not contenders and not measured:
         if managed:
             _update_cc_scorecard(directory, spec, deliveries, failures,
@@ -1571,7 +1587,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
-             **({'runtime': row['runtime']} if managed_runtime else {}),
+             **({'runtime': row['runtime'], 'arm': row['arm']} if managed_runtime else {}),
              **({'resident': row['resident']} if resident and 'resident' in row else {}),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
@@ -1588,7 +1604,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     board_path = directory / f'{directory.name}-leaderboard.json'
 
     def leaderboard(results):
-        return {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *failures]}
+        return {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *duplicates, *failures]}
 
     if measured:
         handoff.update(requested_cells=fresh_bluezone.cells_for(shape), fresh_inputs=fresh.identity)

@@ -18,6 +18,7 @@ from .benchmark_evidence import client_stream, model_name, observed, receipt_mod
 
 DEFAULT_TITLE = "Factory Engineering Report"
 SCREEN_OUTCOMES = {
+    "duplicate_runtime": "Duplicate configuration",
     "screen_failed": "Screen output mismatch",
     "screen_error": "Screen incomplete",
     "screened_out": "Outside shortlist",
@@ -649,7 +650,7 @@ def _candidates(wave, bundle, comparison, boards, observations):
                 "planned", "skipped", "not_run", "pending", "queued",
             }
             if status in SCREEN_OUTCOMES:
-                wave.decisions.append(("Pruned" if status in {"screen_failed", "screened_out"} else "Screen",
+                wave.decisions.append(("Pruned" if status in {"screen_failed", "screened_out", "duplicate_runtime"} else "Screen",
                                        candidate_id, SCREEN_OUTCOMES[status]))
             # A planned handoff can describe a candidate. Observations must come from the result.
             for key in ("client_ttft_ms", "ttft_ms", "ttft_ms_p95", "ttft_p95_ms", "fresh_ttft_mean_ms",

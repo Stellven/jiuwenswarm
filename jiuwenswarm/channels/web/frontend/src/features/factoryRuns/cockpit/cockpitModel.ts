@@ -19,6 +19,13 @@ import type {
   LiveBenchmarkPoint,
 } from './cockpitApi';
 
+export function candidateDecodeLabel(candidate: CdrWaveCandidate): string {
+  if (candidate.decode_tok_s !== null) return `${candidate.decode_tok_s.toFixed(1)} tok/s`;
+  if (candidate.tier1_decode_tok_s !== undefined) return `${candidate.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`;
+  if (candidate.screen_status) return '—';
+  return candidate.evaluated ? 'Unavailable' : 'Planned';
+}
+
 export type CockpitLoopTab = 'overview' | 'benchmark' | 'factory' | 'lab' | 'rsi' | 'cc_factory' | 'track_b';
 export type LabSubTab = 'split' | 'manager' | 'agent' | 'reports';
 export type LabQueueFilter = 'all' | 'active' | 'reported' | 'blocked';

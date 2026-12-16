@@ -15,7 +15,8 @@ REFERENCES = 'stock-references'
 FORMAL_REFERENCES = 'formal-references'
 WINDOW = 32
 SHORTLIST = 8
-UNRANKED = frozenset({'screen_failed', 'screen_error', 'screened_out', 'quality_pending', 'tier1_only'})
+UNRANKED = frozenset({'screen_failed', 'screen_error', 'screened_out', 'quality_pending', 'tier1_only',
+                      'duplicate_runtime'})
 
 
 def _flags(values):
@@ -41,18 +42,23 @@ def _speculation(flags, env):
         return None
     if mode not in ('ngram-simple', 'ngram-mod', 'ngram-map-k', 'ngram-cache'):
         raise ValueError('Unsupported Bluezone speculation mode')
-    if mode == 'ngram-mod':
-        lookup = flags.get('--spec-ngram-mod-n-match')
-        proposals = flags.get('--spec-ngram-mod-n-max')
-    elif mode == 'ngram-cache':
-        lookup, proposals = '4', '1'
+    if mode == 'ngram-cache':
+        # The capsule emits no proposal or lookup flags for cache mode.
+        batch = env.get('LLAMA_M6_MAMBA_SPEC_BATCH')
+        if not isinstance(batch, str) or len(batch) != 1 or batch not in '2345678':
+            raise ValueError('Invalid Bluezone speculation environment batch for ngram-cache')
+        spec = dict(mode=mode, lookup=4, batch=int(batch))
     else:
-        lookup = flags.get(f'--spec-{mode}-size-n')
-        proposals = flags.get(f'--spec-{mode}-size-m')
-    if not all(isinstance(n, str) and n.isascii() and n.isdecimal() and len(n) <= 2
-               for n in (lookup, proposals)):
-        raise ValueError('Incomplete Bluezone ngram settings')
-    spec = dict(mode=mode, lookup=int(lookup), batch=int(proposals) + 1)
+        if mode == 'ngram-mod':
+            lookup = flags.get('--spec-ngram-mod-n-match')
+            proposals = flags.get('--spec-ngram-mod-n-max')
+        else:
+            lookup = flags.get(f'--spec-{mode}-size-n')
+            proposals = flags.get(f'--spec-{mode}-size-m')
+        if not all(isinstance(n, str) and n.isascii() and n.isdecimal() and len(n) <= 2
+                   for n in (lookup, proposals)):
+            raise ValueError('Incomplete Bluezone ngram settings')
+        spec = dict(mode=mode, lookup=int(lookup), batch=int(proposals) + 1)
     if env.get('LLAMA_M6_MAMBA_SPEC_EXACT') == '1':
         spec['exact'] = True
     args, switches = runtime_launch({'speculation': spec})
@@ -111,8 +117,10 @@ def merged_runtime(build, arm):
 
 
 def delivery_key(row):
-    return (row['source']['head_tree'], row.get('gate_policy', 'bit_exact'),
-            json.dumps(row.get('runtime', {}), sort_keys=True))
+    """Compare effective launches after applying the source defaults."""
+    args, env = launch(row['runtime'])
+    return (row['source']['base_commit'], row['source']['head_tree'], row.get('gate_policy', 'bit_exact'),
+            tuple(args), tuple(sorted(env.items())))
 
 
 def verified_finalist(row, gpus):
@@ -134,8 +142,8 @@ def draft_counts(timings):
     return {'draft_n': n, 'draft_n_accepted': accepted}
 
 
-def streamed_completion(endpoint, payload):
-    """Read one native completion. Return None only for unsupported timing evidence."""
+def streamed_completion(endpoint, payload, *, expected=None, record_drafts=True):
+    """Verify a native stream, optionally against a paired non-streaming completion."""
     request = Request(endpoint + '/completion', data=json.dumps(dict(payload, stream=True)).encode(),
                       headers={'Content-Type': 'application/json'})
     start = time.monotonic()
@@ -158,7 +166,7 @@ def streamed_completion(endpoint, payload):
                 raise ValueError('Invalid streamed tokens or text')
             if tokens:
                 ids.extend(tokens)
-                arrivals.append(now)
+                arrivals.append((now, len(tokens)))
             pieces.append(content)
             if event.get('stop') is True:
                 final = event
@@ -172,20 +180,32 @@ def streamed_completion(endpoint, payload):
     for value in (count, timings.get('predicted_n')):
         if value is not None and (type(value) is not int or value != len(ids)):
             raise ValueError('Streamed token count differs from server')
+    text = ''.join(pieces)
+    if expected is not None and (ids != expected['tokens'] or text != expected['content']
+                                 or final['stop_type'] != expected['stop_type']):
+        raise ValueError('Streaming timing run differs from the exact completion')
+    if len(arrivals) < 2 or arrivals[-1][0] <= arrivals[0][0]:
+        raise ValueError('Insufficient distinct token arrivals for client timing')
+    # The measured interval begins after the entire first chunk was delivered.
+    # Later chunks can each contain several speculative tokens.
+    first, initial_tokens = arrivals[0]
+    elapsed = arrivals[-1][0] - first
+    rate = (len(ids) - initial_tokens) / elapsed
+    gaps = sorted((b - a) * 1000 for (a, _), (b, _) in zip(arrivals, arrivals[1:]))
+    metrics = dict(client_decode_tok_s=rate, ttft_ms=(first - start) * 1000,
+                   itl_p95_ms=gaps[math.ceil(.95 * len(gaps)) - 1])
+    if record_drafts:
+        metrics.update(draft_counts(timings), stream_events=len(arrivals),
+                       first_event_tokens=initial_tokens, decode_seconds=elapsed)
+    if expected is not None:
+        return metrics
     speed = timings.get('predicted_per_second')
-    if (count is None or speed is None or len(arrivals) < 2 or len(ids) != len(arrivals)):
-        return None
-    if type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0:
+    if speed is not None and (type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
         raise ValueError('Invalid server decode speed')
-    elapsed = arrivals[-1] - arrivals[0]
-    if elapsed <= 0:
-        raise ValueError('Invalid token arrival times')
-    rate = (len(ids) - 1) / elapsed
-    gaps = sorted((b - a) * 1000 for a, b in zip(arrivals, arrivals[1:]))
-    return dict(tokens=ids, text=''.join(pieces), stop_type=final['stop_type'],
-                decode_tok_s=rate, client_decode_tok_s=rate, server_decode_tok_s=speed,
-                ttft_ms=(arrivals[0] - start) * 1000, itl_p95_ms=gaps[math.ceil(.95 * len(gaps)) - 1],
-                sampling='single_stream', **draft_counts(timings))
+    if count is None or speed is None:
+        return None
+    return dict(tokens=ids, text=text, stop_type=final['stop_type'], sampling='single_stream',
+                decode_tok_s=rate, server_decode_tok_s=speed, **metrics)
 
 
 def probes(workloads):

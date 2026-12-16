@@ -10,10 +10,9 @@ import subprocess
 import sys
 import time
 from threading import Event, Thread
-from urllib.request import Request
 from pathlib import Path
 
-from .capability_capsules.cuda_op_timer.run import HTTP, _fetch
+from .capability_capsules.cuda_op_timer.run import _fetch
 from .gui_wave_isolation import gpu_locks, lab_python
 from . import bluezone_screen as screening
 
@@ -84,33 +83,7 @@ WORKLOADS = [
 
 
 def _client_timings(endpoint, payload, expected, *, record_drafts=False):
-    request = Request(endpoint + '/completion', data=json.dumps(dict(payload, stream=True)).encode(),
-                      headers={'Content-Type': 'application/json'})
-    started = time.monotonic()
-    arrivals = []
-    text = []
-    with HTTP.open(request, timeout=110) as response:
-        for line in response:
-            if time.monotonic() - started > 110:
-                raise ValueError('Streaming completion exceeded its time budget')
-            if not line.startswith(b'data: '):
-                continue
-            event = json.loads(line[6:])
-            if event.get('stop') is True:
-                break
-            if event.get('tokens'):
-                arrivals.append(time.monotonic())
-            text.append(event['content'])
-        else:
-            raise ValueError('Streaming completion ended without a stop receipt')
-    if (len(arrivals) < 2 or ''.join(text) != expected['content']
-            or event.get('stop_type') != expected['stop_type'] or event.get('truncated')):
-        raise ValueError('Streaming timing run differs from the exact completion')
-    intervals = sorted((right - left) * 1000 for left, right in zip(arrivals, arrivals[1:]))
-    return {'ttft_ms': (arrivals[0] - started) * 1000,
-            'itl_p95_ms': intervals[math.ceil(.95 * len(intervals)) - 1],
-            'client_decode_tok_s': (len(arrivals) - 1) / (arrivals[-1] - arrivals[0]),
-            **(screening.draft_counts(event.get('timings') or {}) if record_drafts else {})}
+    return screening.streamed_completion(endpoint, payload, expected=expected, record_drafts=record_drafts)
 
 
 def _payload(workload, warmup=False):

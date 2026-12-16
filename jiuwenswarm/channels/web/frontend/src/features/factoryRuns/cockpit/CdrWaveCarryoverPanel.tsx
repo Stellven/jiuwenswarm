@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
-import { clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+import { candidateDecodeLabel, clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 
 const screenLabels: Record<string, string> = {
+  duplicate_runtime: 'Duplicate configuration',
   screen_failed: 'Screen mismatch',
   screen_error: 'Screen incomplete',
   screened_out: 'Outside shortlist',
@@ -380,11 +381,7 @@ export function CdrWaveCarryoverPanel({
                         <span style={{ color: '#7c3aed' }}>R:</span> {c.stack.R}
                       </td>
                       <td className="ck-mono" style={{ fontWeight: 800, color: c.eligible ? '#991b1b' : '#94a3b8' }}>
-                        {c.decode_tok_s !== null
-                          ? `${c.decode_tok_s.toFixed(1)} tok/s`
-                          : c.tier1_decode_tok_s !== undefined
-                            ? `${c.tier1_decode_tok_s.toFixed(1)} tok/s (Tier 1)`
-                            : c.evaluated ? 'Unavailable' : 'Planned'}
+                        {candidateDecodeLabel(c)}
                       </td>
                       <td style={{ minWidth: 210 }}>
                         {c.stock_comparison && c.speedup_x !== null ? (
