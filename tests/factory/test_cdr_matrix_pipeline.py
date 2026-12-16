@@ -40,38 +40,40 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
         SlotSpec(
             name='compute_mmvq',
             dimension='C',
-            allowed_globs=('mmvq.cu',),
+            owned_paths=('mmvq.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='mmvq_v1', patches=(str(p_mmvq_v1),)),
-                SlotOption(name='mmvq_v2', patches=(str(p_mmvq_v2),)),
+                SlotOption(name='mmvq_v1', patch=p_mmvq_v1.read_bytes()),
+                SlotOption(name='mmvq_v2', patch=p_mmvq_v2.read_bytes()),
             ),
         ),
         SlotSpec(
             name='compute_norm',
             dimension='C',
-            allowed_globs=('norm.cu',),
+            owned_paths=('norm.cu',),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='norm_v1', patches=(str(p_norm_v1),)),
+                SlotOption(name='norm_v1', patch=p_norm_v1.read_bytes()),
             ),
         ),
         SlotSpec(
             name='data_kv',
             dimension='D',
+            owned_paths=(),
             options=(
-                SlotOption(name='stock', cdr_traits=frozenset({'kv_f16'})),
-                SlotOption(name='kv_q8_0', cdr_traits=frozenset({'kv_q8_0'}), requires_traits=frozenset({'flash_attn'})),
+                SlotOption(name='stock', cdr_traits=('kv_f16',)),
+                SlotOption(name='kv_q8_0', cdr_traits=('kv_q8_0',), requires_traits=('flash_attn',)),
             ),
         ),
         SlotSpec(
             name='runtime_exec',
             dimension='R',
+            owned_paths=(),
             options=(
                 SlotOption(name='stock'),
-                SlotOption(name='cuda_graph', cdr_traits=frozenset({'cuda_graph'})),
-                SlotOption(name='flash_attn', cdr_traits=frozenset({'flash_attn'})),
-                SlotOption(name='graph_fa', cdr_traits=frozenset({'cuda_graph', 'flash_attn'})),
+                SlotOption(name='cuda_graph', cdr_traits=('cuda_graph',)),
+                SlotOption(name='flash_attn', cdr_traits=('flash_attn',)),
+                SlotOption(name='graph_fa', cdr_traits=('cuda_graph', 'flash_attn')),
             ),
         ),
     ]

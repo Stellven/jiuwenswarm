@@ -18,13 +18,13 @@ CDR_REPORT_SCHEMA = 'factory.cdr-filter-report/1'
 CDR_HEATMAP_SCHEMA = 'factory.cdr-heatmap/1'
 
 
-def _source_signature(combo: variant_matrix.VariantCombo) -> tuple[tuple[str, tuple[str, ...]], ...]:
+def _source_signature(combo: variant_matrix.VariantCombo) -> tuple[tuple[str, str], ...]:
     """Canonical key of only the source patches applied by ``combo`` (ignoring pure runtime/data flags)."""
     items = []
     for slot, option in sorted(combo.selections, key=lambda pair: pair[0].name):
-        patches = tuple(str(p) for p in (option.patches or ()))
-        if patches:
-            items.append((slot.name, patches))
+        if option.patch:
+            digest = option.patch_sha256 or hashlib.sha256(option.patch).hexdigest()
+            items.append((slot.name, digest))
     return tuple(items)
 
 

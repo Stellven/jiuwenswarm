@@ -28,56 +28,59 @@ def _build_client(wave_root: Path) -> TestClient:
 def test_cockpit_wave_cdr_endpoint_returns_native_report_and_effectiveness(tmp_path: Path) -> None:
     wave_dir = tmp_path / 'wave-cdr-native'
     wave_dir.mkdir(parents=True)
-    # Minimal wave-handoff so _scan_cdr_waves indexes wave-cdr-native
     (wave_dir / 'wave-handoff.json').write_text(json.dumps({
         'wave_id': 'wave-cdr-native',
         'dimension_shape': '2 x 2 x 2',
         'hardware': 'bluezone-sm89',
     }), encoding='utf-8')
 
-    c_slot = variant_matrix.VariantSlot(
-        dimension='compute',
-        slot_id='C_compute',
+    c_slot = variant_matrix.SlotSpec(
+        name='C_compute',
+        dimension='C',
+        owned_paths=(),
         options=(
-            variant_matrix.VariantOption(
-                option_id='c-gemv-v1',
-                traits=('cuda_sm89',),
-                metadata={'predicted_speedup': 1.15},
-            ),
-            variant_matrix.VariantOption(
-                option_id='c-gemv-v2',
-                traits=('cuda_sm89',),
-                metadata={'predicted_speedup': 1.25},
-            ),
+            variant_matrix.SlotOption(name='stock'),
+            variant_matrix.SlotOption(name='c-gemv-v2', cdr_traits=('cuda_sm89',)),
         ),
     )
-    d_slot = variant_matrix.VariantSlot(
-        dimension='data',
-        slot_id='D_data',
+    d_slot = variant_matrix.SlotSpec(
+        name='D_data',
+        dimension='D',
+        owned_paths=(),
         options=(
-            variant_matrix.VariantOption(option_id='d-q4km', traits=('quant_q4km',), metadata={'vram_gib': 5.2}),
-            variant_matrix.VariantOption(option_id='d-q3k-hybrid', traits=('quant_q3k',), metadata={'vram_gib': 4.1}),
+            variant_matrix.SlotOption(name='stock', cdr_traits=('quant_q4km',)),
+            variant_matrix.SlotOption(name='d-q3k-hybrid', cdr_traits=('quant_q3k',)),
         ),
     )
-    r_slot = variant_matrix.VariantSlot(
-        dimension='runtime',
-        slot_id='R_runtime',
+    r_slot = variant_matrix.SlotSpec(
+        name='R_runtime',
+        dimension='R',
+        owned_paths=(),
         options=(
-            variant_matrix.VariantOption(option_id='r-graph', traits=('cuda_graph',), metadata={'predicted_speedup': 1.10}),
-            variant_matrix.VariantOption(option_id='r-eager', traits=('eager',), metadata={'predicted_speedup': 1.00}),
+            variant_matrix.SlotOption(name='stock'),
+            variant_matrix.SlotOption(name='r-graph', cdr_traits=('cuda_graph',)),
         ),
     )
 
+    def predictor(combo: variant_matrix.VariantCombo) -> float:
+        score = 300.0
+        if combo.choices.get('C_compute') == 'c-gemv-v2':
+            score += 90.0
+        if combo.choices.get('D_data') == 'd-q3k-hybrid':
+            score += 40.0
+        if combo.choices.get('R_runtime') == 'r-graph':
+            score += 55.0
+        return score
+
     selected, report, heatmap = cdr_pipeline.run_cdr_selection(
+        [c_slot, d_slot, r_slot],
         wave_id='wave-cdr-native',
-        slots=[c_slot, d_slot, r_slot],
-        deliveries_budget=4,
         target_profile='bluezone-sm89',
-        base_tok_s=300.0,
+        deliveries_budget=4,
+        predictor=predictor,
     )
     assert len(selected) == 4
 
-    # Attach synthetic measured Lab outcomes so effectiveness metrics populate
     lab_results = [
         {
             'id': row['combo_id'],
@@ -136,4 +139,4 @@ def test_cockpit_wave_cdr_endpoint_fallback_and_errors(tmp_path: Path) -> None:
     assert body['effectiveness']['spearman_rho'] is None
 
     assert client.get('/api/factory/cockpit/waves/nonexistent-wave-999/cdr').status_code == 404
-    assert client.get('/api/factory/cockpit/waves/bad..id/cdr').status_code == 400
+    assert client.get('/api/factory/cockpit/waves/bad!id/cdr').status_code == 400
