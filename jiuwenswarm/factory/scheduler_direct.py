@@ -285,9 +285,23 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         if not cand_arms:
             return None
         preferred_arm = node.get('arm') if isinstance(node.get('arm'), str) else None
-        if preferred_arm not in cand_arms and len(cand_arms) != 1:
-            return None
-        cand_arm = preferred_arm if preferred_arm in cand_arms else cand_arms[0]
+        if preferred_arm in cand_arms:
+            cand_arm = preferred_arm
+        elif len(cand_arms) == 1:
+            cand_arm = cand_arms[0]
+        else:
+            norm_node = node['node_id'].lower().replace('_', '-')
+            matched = [a for a in cand_arms if a.lower() in norm_node
+                       or (a.lower().startswith('candidate-') and norm_node.endswith('-' + a.lower()[len('candidate-'):]))]
+            if len(matched) == 1:
+                cand_arm = matched[0]
+            else:
+                from . import taskgraph as _tg
+                deliver_nodes = [n['node_id'] for n in _tg.plan_get(host, task_id)['nodes'] if n.get('kind') == 'deliver']
+                if node['node_id'] in deliver_nodes and len(deliver_nodes) == len(cand_arms):
+                    cand_arm = cand_arms[deliver_nodes.index(node['node_id'])]
+                else:
+                    return None
         baseline_arms = _cv2.arms_for(loaded_contract, ['baseline', 'reference']) if isinstance(loaded_contract, dict) else []
 
         checks = (loaded_contract.get('correctness') or {}).get('checks', [])
@@ -295,7 +309,8 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
                               for arm in _cv2.arms_for(loaded_contract, check.get('applies_to', []))
                               if arm in baseline_arms}
         baseline_subject = (task.get('source') or {}).get('baseline_subject')
-        if required_baselines and (len(required_baselines) != 1 or not isinstance(baseline_subject, dict)):
+        shared_stock = bool((task.get('constraints') or {}).get('shared_stock_policy'))
+        if required_baselines and not shared_stock and (len(required_baselines) != 1 or not isinstance(baseline_subject, dict)):
             return None
         engine = ((loaded_contract.get('subject') or {}).get('engine') or {}).get('name')
         profile = (loaded_contract.get('target') or {}).get('profile')
@@ -312,7 +327,7 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         )
         subjects = {'candidate': bundle['subject']}
         arm_subjects = {cand_arm: 'candidate'}
-        if required_baselines:
+        if required_baselines and not shared_stock:
             reference_identity = baseline_subject.get('identity') or {}
             candidate_identity = bundle['subject']['identity']
             if (reference_identity == candidate_identity or any(
