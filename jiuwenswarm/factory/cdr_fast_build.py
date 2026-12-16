@@ -96,15 +96,19 @@ def lookup_or_build_binary(
                 shutil.copy2(so, stage_dir / so.name)
 
         (stage_dir / '.ready').write_text('ok\n', encoding='utf-8')
-        try:
-            os.replace(stage_dir, cached.parent)
-        except OSError:
-            # Another worker published the exact same tree_sha concurrently
-            if not (ready_marker.is_file() and cached.is_file()):
-                shutil.rmtree(cached.parent, ignore_errors=True)
-                os.replace(stage_dir, cached.parent)
-            else:
+        lock_path = cached.parent.parent / f'.lock-{tree_sha}'
+        with lock_path.open('w', encoding='utf-8') as lock_f:
+            try:
+                import fcntl
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                pass
+            if ready_marker.is_file() and cached.is_file():
                 shutil.rmtree(stage_dir, ignore_errors=True)
+            else:
+                if cached.parent.exists():
+                    shutil.rmtree(cached.parent, ignore_errors=True)
+                os.replace(stage_dir, cached.parent)
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise

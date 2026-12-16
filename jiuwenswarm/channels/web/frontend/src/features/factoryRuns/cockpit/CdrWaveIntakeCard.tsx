@@ -794,11 +794,12 @@ export function CdrWaveIntakeCard({
                       aria-label="Iterations (K)"
                       value={iterationsDraft}
                       onChange={(e) => {
-                        const raw = e.target.value.replace(/[^0-9]/g, '');
+                        const raw = e.target.value;
+                        if (!/^\d*$/.test(raw)) return;
                         setIterationsDraft(raw);
                         if (raw !== '') {
                           const parsed = Number(raw);
-                          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 20) {
+                          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 20) {
                             setIterationsK(parsed);
                           }
                         }
@@ -844,11 +845,12 @@ export function CdrWaveIntakeCard({
                     aria-label="Deliveries per run (N)"
                     value={deliveriesDraft}
                     onChange={(e) => {
-                      const raw = e.target.value.replace(/[^0-9]/g, '');
+                      const raw = e.target.value;
+                      if (!/^\d*$/.test(raw)) return;
                       setDeliveriesDraft(raw);
                       if (raw !== '') {
                         const parsed = Number(raw);
-                        if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 4096) {
+                        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4096) {
                           setDeliveriesPerRun(parsed);
                         }
                       }
