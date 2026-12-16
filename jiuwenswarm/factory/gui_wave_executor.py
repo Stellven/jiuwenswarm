@@ -128,11 +128,11 @@ def resolve_target_spec(target, ontology, *, model_id=None, quant=None):
     if target == BLUEZONE:
         if low_mid == 'model/lfm2.5-24b-a2b':
             preferred_names.append(('lfm2.5-24b-a2b-on-bluezone-sm89.target.yaml', 'spec/lfm2.5-24b-a2b-on-bluezone-sm89/target'))
-        elif (not low_mid or low_mid == 'model/granite-4.0-h-tiny') and upper_quant and upper_quant != 'Q2_K':
+        elif not low_mid or low_mid == 'model/granite-4.0-h-tiny':
             preferred_names.append(('granite-4.0-h-tiny-on-bluezone-sm89.target.yaml', 'spec/granite-4.0-h-tiny-on-bluezone-sm89/target'))
     preferred_names.append((f'{target}.target.yaml', target))
-    for root in roots:
-        for filename, expected_id in preferred_names:
+    for filename, expected_id in preferred_names:
+        for root in roots:
             candidate = root / filename
             if candidate.is_file():
                 spec = yaml.safe_load(candidate.read_text(encoding='utf-8'))

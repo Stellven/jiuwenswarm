@@ -55,7 +55,7 @@ def test_resolve_target_spec_selects_quant_agnostic_bluezone_target():
     q2_spec = gwe.resolve_target_spec(
         'bluezone-sm89', ontology, model_id='model/granite-4.0-h-tiny', quant='Q2_K'
     )
-    assert q2_spec.name == 'bluezone-sm89.target.yaml'
+    assert q2_spec.name == 'granite-4.0-h-tiny-on-bluezone-sm89.target.yaml'
 
     lfm_spec = gwe.resolve_target_spec(
         'bluezone-sm89', ontology, model_id='model/lfm2.5-24b-a2b', quant='Q4_K_M'

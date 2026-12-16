@@ -679,9 +679,12 @@ def build_model_catalog(
             'source': str(reg.get('source') or 'registered_gguf'),
         })
 
+    env_default_model = os.environ.get('FACTORY_BLUEZONE_MODEL')
+    env_default_resolved = str(Path(env_default_model).expanduser().resolve()) if env_default_model else ''
     for m in models_by_id.values():
         m['packs'].sort(
             key=lambda p: (
+                0 if (env_default_resolved and p.get('local_path') and str(Path(str(p['local_path'])).expanduser().resolve()) == env_default_resolved) else 1,
                 0 if p.get('staged_locally') and p.get('local_path') else 1,
                 0 if str(p.get('source', '')).startswith('registered') else (1 if p.get('source') == 'local_gguf' else 2),
                 str(p.get('pack_id') or '').lower(),
