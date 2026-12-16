@@ -1,10 +1,15 @@
 # Verification record · 2026-12-16
 
-## CDR paired sweep after #443 · AC-007
+## CDR paired sweep after #443 · AC-007 and AC-008
 
-`feat/431-cdr-resident-sweep` starts at M2 `3c1630444a8d71c8f566081fd4ecf79690a96c3e`, including #443 and #441. The private Linux verification copy passed 449 tests in the 21-file Factory CI selection, 312 regression tests and 5 Cockpit checks. The replay selection passed 4 tests with the opt-in live gate skipped. TypeScript, Vite, Cockpit model and heatmap tests passed. These selections overlap.
+The follow-up branch uses M2 `ea39dde5`, including #443, #441, #457 and #463. The managed launch selects the staged Granite-4.0-H-Tiny Q4_K_M pack, keeps the Lab's f16 KV default, and requests automatic diagnostics and weight reuse. The Fresh and Release routes have separate evidence contracts. The shared eight-delivery run for #462 is pending deployment.
 
-The real Cockpit run uses a separate HOME and campaign root, the standard shared GPU locks, and a loopback listener on port 5175. For the managed route, the model comes from `FACTORY_BLUEZONE_MODEL` and f16 is the Lab default. At this revision, explicit weight or KV fields on the HTTP request select the Fresh route. The bundled target pins Q2_K. For Q4_K_M, check the file name, size and SHA-256 against `release_gate.contract.MODEL`, then use the repository's `release_gate.ontology.prepare_ontology` and point the isolated worker's `FACTORY_ONTOLOGY_DIR` at that private copy. The first unmodified Q2_K target correctly stopped with `pack_mismatch` before planning.
+### Isolated preflight history
+
+- The original two-delivery run `gui-wave-crun-c92eaf94aaff-iter1` used a private target fixture before #457. The source checker could not match the operator JSON digest with the Markdown document locked by Intent. No build ran. Replaying the retained 5,308-byte document in an isolated store verified the original hash, artifact link and claim coverage after the fix. That replay only exercises the evidence check.
+- On #457, `gui-wave-crun-eb350aff6bac-iter1` used the bundled Granite target from Cockpit. The real source checker and independent inspection verdict passed. The Scheduler paused for a replan because a whole MoE fusion required more than the assigned weighted reduction site. Neither delivery reached the Lab. The new replan diagnostic preserves this pause. The managed resident objective now asks the Planner to match the method to the entire assigned region and identify verifiable changes per lane.
+- On #463, the launcher moved the resident checkbox into Advanced Overrides. A read-only browser check matched the selected model, pack, shape, budget and diagnostics to the previous request. Selecting an explicit weight or KV override suppressed the resident field.
+- The next run `gui-wave-crun-87cbaa8e4321-iter1` passed Intent, Planner and the independent engine inspection. Two integration lanes reached source review. A one-column input can occur in prefill, so the reviewers required proof of a generation-only dispatch. During repair the configured model route returned HTTP 502 after five attempts. Neither candidate reached a GPU. The managed objective now asks for a generation-aware caller or a site already restricted to generation. Model transport failures and replans produce separate sanitized diagnostics. Neither can grant admission.
 
 ## Historical baselines from #443
 

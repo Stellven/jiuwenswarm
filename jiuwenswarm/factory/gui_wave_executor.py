@@ -1065,37 +1065,20 @@ def _verify_delivery_bundle(row, bundle):
         raise ValueError('Lab source bundle changed after batch admission')
 
 
-def _publish_cuda_profile(store, task, profile, data, *, managed, measured):
-    """Keep the same bytes from Intent's document through the source evidence check."""
-    task_id = task['task_id']
-    digest = hashlib.sha256(data).hexdigest()
-    if managed:
-        from .contract import load_for_task
-
-        locked = load_for_task(task, task['contract_id'])['inputs']['cuda-op-profile']
-        if (digest, len(data)) != (locked['sha256'], locked['size']):
-            raise ValueError('CUDA profile differs from the admitted Intent document')
-    if managed or measured:
-        store.put_artifact(task_id, 'wave-kernel-profile', data, 'text/markdown', None)
-    store.append_observation(task_id, {
-        **({'source_artifacts': ['wave-kernel-profile']} if managed or measured else {}),
-        'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
-        'values': {'profile': sanitize(profile), 'sha256': digest},
-        'limitations': ('Paired decode measurements on the configured stock and seed.' if measured
-                        else 'Operator-supplied decode profile used to guide investigation.'),
-    })
-
-
 def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False,
                  shared_ccache=None, jobs=None):
     """Only an admitted, identical source can share a staged read-only application."""
     from . import lab_build
 
     key = row['source']['base_commit'], row['source']['head_tree']
-    owner, original = compiled.get(key, (row['id'], None)) if mode == 'managed' else (row['id'], None)
-    cache = builds / f'.{owner}'
-
-    def assemble(staged_app):
+    if mode == 'managed' and key in compiled:
+        owner, original = compiled[key]
+        build = dict(original)
+        if owner != row['id']:
+            build['reused_from'] = owner
+    else:
+        owner = row['id']
+        cache = builds / f'.{owner}'
         cache.mkdir(mode=0o700)
         parallel_args = [shared_ccache, jobs] if shared_ccache else []
         snapshot = tempfile.TemporaryDirectory(dir=cache) if mode == 'managed' else nullcontext()
@@ -1114,48 +1097,13 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
         built_app = Path(build['app']).resolve(strict=True)
         if not built_app.is_relative_to(warm_cache.resolve()):
             raise ValueError('Isolated build returned an invalid app directory')
-        shutil.copytree(built_app, staged_app, dirs_exist_ok=True)
-        build['app'] = str(staged_app)
-        if resident and mode == 'managed':
-            from .bluezone_resident import stage_driver
-            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
-                raise ValueError('Invalid resident build slot')
-            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
-            if slot != warm_cache.resolve() / 'slots' / build['slot']:
-                raise ValueError('Resident build slot outside isolated cache')
-            build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
-        return build
-
+        if not (resident and mode == 'managed'):
+            staged_app = cache / 'app'
+            shutil.copytree(built_app, staged_app)
+            build['app'] = str(staged_app)
+    expected = builds / f'.{owner}'
     if resident and mode == 'managed':
-        from . import cdr_fast_build
-        # Publish the launcher and pinned libraries alongside the executable.
-        # Only reuse an admitted receipt from this wave and source base.
-        if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in key):
-            raise ValueError('Invalid resident source identity')
-        root = builds / '.resident' / key[0]
-        build = {}
-
-        def stage(_source, target):
-            if original is not None:
-                raise ValueError('Admitted resident tree disappeared from cache')
-            build.update(assemble(target.parent))
-            return target
-
-        cached = cdr_fast_build.lookup_or_build_binary(
-            row['bundle'], key[1], cache_root=root, build_fn=stage)
-        if cached['cache_hit']:
-            if original is None or original.get('app') != str(Path(cached['binary']).parent):
-                raise ValueError('Unadmitted resident tree cache entry')
-            build = dict(original, reused_from=owner)
-        build['app'] = str(Path(cached['binary']).parent)
-        build['tree_cache_hit'] = cached['cache_hit']
-        expected = root / 'by-tree' / key[1]
-    elif original is not None:
-        build = dict(original, reused_from=owner)
-        expected = cache
-    else:
-        build = assemble(cache / 'app')
-        expected = cache
+        expected = _stage_resident_tree(row, builds, warm_cache, build, key, admitted=key in compiled)
     binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
     if not binary.is_relative_to(expected) or not binary.is_file():
         raise ValueError('Isolated build returned an invalid executable path')
@@ -1259,6 +1207,57 @@ def _unique_launches(contenders):
             owners[key] = candidate['id']
             unique.append(candidate)
     return unique, duplicates
+
+
+def _stage_resident_tree(row, builds, warm_cache, build, key, *, admitted):
+    """Publish one application and its launcher after the Lab has admitted the build."""
+    from . import cdr_fast_build
+    from .bluezone_resident import stage_driver
+
+    if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in key):
+        raise ValueError('Invalid resident source identity')
+    root = builds / '.resident' / key[0]
+
+    def stage(_source, target):
+        if admitted:
+            raise ValueError('Admitted resident tree disappeared from cache')
+        if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
+            raise ValueError('Invalid resident build slot')
+        slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
+        if slot != warm_cache.resolve() / 'slots' / build['slot']:
+            raise ValueError('Resident build slot outside isolated cache')
+        shutil.copytree(build['app'], target.parent, dirs_exist_ok=True)
+        dest = builds / f".{row['id']}" / 'driver'
+        build['resident'] = stage_driver(slot, target.parent, dest)
+        return target
+
+    cached = cdr_fast_build.lookup_or_build_binary(row['bundle'], key[1], cache_root=root, build_fn=stage)
+    app = str(Path(cached['binary']).parent)
+    if cached['cache_hit'] and (not admitted or build['app'] != app or 'resident' not in build):
+        raise ValueError('Unadmitted resident tree cache entry')
+    build.update(app=app, tree_cache_hit=cached['cache_hit'])
+    return root / 'by-tree' / key[1]
+
+
+def _publish_cuda_profile(store, task, profile, data, *, managed, measured):
+    """Keep the same bytes from Intent's document through the source evidence check."""
+    task_id = task['task_id']
+    digest = hashlib.sha256(data).hexdigest()
+    if managed:
+        from .contract import load_for_task
+
+        locked = load_for_task(task, task['contract_id'])['inputs']['cuda-op-profile']
+        if (digest, len(data)) != (locked['sha256'], locked['size']):
+            raise ValueError('CUDA profile differs from the admitted Intent document')
+    if managed or measured:
+        store.put_artifact(task_id, 'wave-kernel-profile', data, 'text/markdown', None)
+    store.append_observation(task_id, {
+        **({'source_artifacts': ['wave-kernel-profile']} if managed or measured else {}),
+        'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
+        'values': {'profile': sanitize(profile), 'sha256': digest},
+        'limitations': ('Paired decode measurements on the configured stock and seed.' if measured
+                        else 'Operator-supplied decode profile used to guide investigation.'),
+    })
 
 
 def scheduler_failure(batch_id, outcome):
@@ -1464,7 +1463,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'Start from the pinned stock engine. This wave has no certified parent winner. '
             'Use stock for candidate lineage and as the greedy-token parity reference.'
         )
-    capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured else CAPSULES)
+    capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured or resident else CAPSULES)
     timing_context = (
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
@@ -1485,6 +1484,17 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         objective += (
             ' In inspect_engine, read the wave-kernel-profile artifact linked by gui-cuda-op-profile. '
             'Cite both IDs when using the cuda-op-profile document as engine_map evidence.'
+        )
+    if resident:
+        objective += (
+            ' For each source lane, record the edit site, dispatch guard, expected GPU cost change, '
+            'stock fallback and matched Lab metric as structured engine_map fields. '
+            'Match the assigned source region to the full scope of the selected capsule. '
+            'Use backend.build_cuda_decode_optimizer for local CUDA changes. '
+            'For generation-only changes, verify a caller that establishes generation state. '
+            'A single-column shape can also occur during prompt processing. '
+            'Include the necessary caller in the edit scope or choose a site already restricted to generation. '
+            'A whole-block fusion requires ownership of every affected producer and consumer.'
         )
     if measured:
         objective += (

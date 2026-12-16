@@ -34,6 +34,8 @@ _REMEDIES = {
     'gpu_lock_unavailable': 'Worker GPU lock is busy or FACTORY_GPU_LOCK_DIR is not provisioned. Wait for active GPU runs to finish or provision locks.',
     'lab_mailbox_unavailable': 'Lab mailbox could not be reached. Check FACTORY_LAB_MAILBOX and Lab Manager status.',
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
+    'scheduler_replan': 'Scheduler paused for replanning. Review the revised plan and source scope before retrying.',
+    'model_bridge_unavailable': 'The agent could not reach the model after retries. Check model availability before retrying.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
     'worker_timeout': 'The worker exceeded its execution budget. Check the last recorded stage.',
@@ -59,6 +61,10 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
         return diagnostic('report_mismatch', 'lab')
     if text.startswith('scheduler did not settle ') and 'iteration_exhausted' in text:
         return diagnostic('iteration_exhausted', 'factory')
+    if text.startswith('scheduler did not settle ') and re.search(r': replan (?:request )?[0-9a-f]{32}:', text):
+        return diagnostic('scheduler_replan', 'factory')
+    if 'model bridge retries exhausted' in text or 'model bridge unavailable after' in text:
+        return diagnostic('model_bridge_unavailable', 'factory' if text.startswith('scheduler did not settle ') else stage)
     if 'clone' in text and ('git' in text or 'source' in text):
         code = re.search(r'(?:exit(?:ed)?(?: (?:code|status))?|returned non-zero exit status|returncode)\s*[=:]?\s*(\d{1,3})\b', text)
         return diagnostic('source_clone_failed', 'source', int(code[1]) if code else exit_code)

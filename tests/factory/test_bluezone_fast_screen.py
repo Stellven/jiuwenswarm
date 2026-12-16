@@ -578,7 +578,7 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     receipt['slot'] = '../../outside'
     with pytest.raises(ValueError, match='slot'):
         changed = dict(base, head_tree='3' * 40)
-        executor._stage_build(dict(row, id='three', source=changed), *args[:-1], {}, resident=True)
+        executor._stage_build(dict(row, id='four', source=changed), *args[:-1], {}, resident=True)
 
 
 def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch):
@@ -879,6 +879,29 @@ def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_r
     assert _verified_sweep(tmp_path, handoff, board, result) is None
     with pytest.raises(ValueError, match='does not match'):
         executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
+
+
+def test_scheduler_replan_pause_retains_stage_without_exposing_private_details():
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    pause = {'reason': 'Replan ' + 'a' * 32 + ': private source scope /private/engine'}
+    error = executor.scheduler_failure('batch1', dict(outcome='paused', paused=pause))
+    detail = gui_wave_attempts.failure_details(error)
+    assert detail['stage'] == 'factory' and detail['error_id'] == 'scheduler_replan'
+    assert 'private' not in detail['reason'] and 'a' * 32 not in detail['reason']
+    assert gui_wave_attempts.failure_details('Replan advice only')['error_id'].startswith('unclassified-')
+
+
+@pytest.mark.parametrize('stage,reason', [
+    ('factory', 'Scheduler did not settle wave: Actor model bridge retries exhausted on turn 15'),
+    ('intent', 'Intent Compiler failed: Model bridge unavailable after 5 call(s)'),
+])
+def test_model_bridge_outage_preserves_stage_and_redacts_worker_text(stage, reason):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    detail = gui_wave_attempts.failure_details(reason + ': private route /private/engine', stage=stage)
+    assert detail['stage'] == stage and detail['error_id'] == 'model_bridge_unavailable'
+    assert 'private' not in detail['reason']
 
 
 def test_managed_resident_campaign_propagates_only_on_bluezone():
