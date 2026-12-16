@@ -593,3 +593,107 @@ def test_issue_281_p2_cc_factory_inputs_and_track_b_demo_toast(browser, cockpit_
         expect(toast).not_to_contain_text("Launched Track B run")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_425_quant_kv_batch_progress_and_bridge_quota_banner(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    posted_payloads: list[dict] = []
+
+    campaign = {
+        "schema": "factory.continuous-run/1",
+        "campaign_id": "crun-425000abcdef",
+        "prompt": "Optimize Granite 4.0 H Tiny decode throughput",
+        "target_profile": "bluezone-sm89",
+        "dimension_shape": "16x1x4",
+        "iterations_k": 4,
+        "deliveries_per_run": 16,
+        "total_deliveries_budget": 64,
+        "weight_quant": "Q4_K_M",
+        "kv_cache": "f16",
+        "carry_over_best": True,
+        "initial_parent_winner": None,
+        "status": "running",
+        "phase": "Planner · Batch",
+        "current_iteration": 1,
+        "completed_iterations": 0,
+        "stop_after_current": False,
+        "created_at": 100,
+        "created_at_iso": "2026-12-16T16:00:00Z",
+        "updated_at": 120,
+        "updated_at_iso": "2026-12-16T16:01:00Z",
+        "iterations": [
+            {"iteration": 1, "status": "running", "parent_winner": None, "resolved_parent_winner": None, "deliveries_budget": 16, "intent_id": None, "best_candidate_id": None, "best_decode_tok_s": None, "started_at": 100, "finished_at": None, "note": ""},
+        ],
+        "batch_progress": {
+            "planning_batch_current": 7,
+            "planning_batch_total": 16,
+            "active_parallel_builders": 4,
+            "build_completed": 3,
+            "build_total": 16,
+            "warm_build_cache_hits": 3,
+            "tier1_completed": 5,
+            "tier1_total": 16,
+            "tier2_completed": 2,
+            "tier2_total": 16,
+            "stage_label": "Planning batch 7/16 · 4 active builders · 3 warm cache hits · Lab T1 5/16 · T2 2/16",
+        },
+        "bridge_diagnostic": {
+            "code": "model_bridge_quota_depleted",
+            "severity": "error",
+            "endpoint": "http://127.0.0.1:18768",
+            "failure_count": 3,
+            "summary": "Local model bridge (:18768) reported workspace credit/quota depletion (provider_error:TURN_FAILED).",
+            "guidance": "Replenish workspace credits or switch the active model route on :18768 (studio-route.env).",
+            "raw_error": "provider_error:TURN_FAILED",
+        },
+    }
+    upstream["continuous_runs"] = {"active_campaign_id": campaign["campaign_id"], "campaigns": [campaign]}
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == RUNS and route.request.method == "POST":
+            body = json.loads(route.request.post_data or "{}")
+            posted_payloads.append(body)
+            route.fulfill(json={**campaign, "weight_quant": body.get("weight_quant"), "kv_cache": body.get("kv_cache")})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent")
+        # 1) Live batch/stage progress breakdown visible
+        bp = page.get_by_test_id("continuous-run-batch-progress")
+        expect(bp).to_be_visible()
+        expect(bp).to_contain_text("Planning batch 7/16")
+        expect(bp).to_contain_text("Active builders: 4")
+        expect(bp).to_contain_text("Warm build cache hits: 3")
+        expect(bp).to_contain_text("Lab Tier 1: 5/16")
+
+        # 2) Model-bridge quota alert banner visible with actionable guidance
+        banner = page.get_by_test_id("model-bridge-quota-banner")
+        expect(banner).to_be_visible()
+        expect(banner).to_contain_text("18768")
+        expect(banner).to_contain_text("3× TURN_FAILED")
+        expect(banner).to_contain_text("studio-route.env")
+
+        # 3) Quant & KV selectors lock Q4_K_M + f16 on standard continuous-run submission
+        page.get_by_test_id("cdr-weight-quant-select").select_option("Q4_K_M")
+        page.get_by_test_id("cdr-kv-cache-select").select_option("f16")
+        upstream["continuous_runs"]["active_campaign_id"] = None
+        campaign["status"] = "completed"
+        page.get_by_role("button", name=re.compile(r"Start Continuous Run", re.I)).first.click()
+        assert posted_payloads and posted_payloads[-1]["weight_quant"] == "Q4_K_M"
+        assert posted_payloads[-1]["kv_cache"] == "f16"
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    finally:
+        context.close()

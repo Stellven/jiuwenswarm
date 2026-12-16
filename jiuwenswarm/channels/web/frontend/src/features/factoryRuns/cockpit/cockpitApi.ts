@@ -515,6 +515,30 @@ export interface WaveAttempt {
   source: 'recorded' | 'archive';
 }
 
+export interface ContinuousRunBatchProgress {
+  planning_batch_current: number;
+  planning_batch_total: number;
+  active_parallel_builders: number;
+  build_completed: number;
+  build_total: number;
+  warm_build_cache_hits: number;
+  tier1_completed: number;
+  tier1_total: number;
+  tier2_completed: number;
+  tier2_total: number;
+  stage_label: string;
+}
+
+export interface ModelBridgeDiagnostic {
+  code: 'model_bridge_quota_depleted' | 'model_bridge_turn_failed' | string;
+  severity: 'error' | 'warning' | string;
+  endpoint: string;
+  failure_count: number;
+  summary: string;
+  guidance: string;
+  raw_error?: string;
+}
+
 export interface ContinuousRunCampaign {
   schema: string;
   campaign_id: string;
@@ -524,6 +548,8 @@ export interface ContinuousRunCampaign {
   iterations_k: number;
   deliveries_per_run: number;
   total_deliveries_budget: number;
+  weight_quant?: string | null;
+  kv_cache?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
@@ -533,6 +559,8 @@ export interface ContinuousRunCampaign {
   completed_iterations: number;
   report_sha256?: string | null;
   error?: string | null;
+  batch_progress?: ContinuousRunBatchProgress | null;
+  bridge_diagnostic?: ModelBridgeDiagnostic | null;
   stop_after_current: boolean;
   created_at: number;
   created_at_iso: string | null;
@@ -1183,8 +1211,8 @@ export const cockpitApi = {
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
     finalists?: 1 | 3;
-    weight_quant?: 'Q4_K_M';
-    kv_cache?: 'f16';
+    weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
+    kv_cache?: 'f16' | 'q8_0' | 'q4_0';
   }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {

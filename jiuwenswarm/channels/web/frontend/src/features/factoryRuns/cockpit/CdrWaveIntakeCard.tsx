@@ -70,6 +70,8 @@ export function CdrWaveIntakeCard({
   const [iterationsK, setIterationsK] = useState<number>(8);
   const [deliveriesPerRun, setDeliveriesPerRun] = useState(initialPreset.deliveriesPerRun);
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
+  const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
+  const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
   const [finalists, setFinalists] = useState<1 | 3>(1);
   const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
@@ -178,11 +180,13 @@ export function CdrWaveIntakeCard({
         total_deliveries_budget: iterationsK * deliveriesPerRun,
         ...profiling,
         carry_over_best: carryOverBest,
+        ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
+        ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
         iteration_1_parent_winner: parentWinner || null,
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, parentWinner, profiling, prompt, shapeSummary, targetProfile]);
+  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, shapeSummary, targetProfile, weightQuant]);
 
   const handleCopyJson = async () => {
     try {
@@ -275,7 +279,13 @@ export function CdrWaveIntakeCard({
           target_profile: targetProfile,
           iterations_k: iterations,
           deliveries_per_run: deliveries,
-          ...(freshBluezone ? { weight_quant: 'Q4_K_M', kv_cache: 'f16' } : profiling),
+          ...(freshBluezone
+            ? { weight_quant: 'Q4_K_M' as const, kv_cache: 'f16' as const }
+            : {
+                ...profiling,
+                ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
+                ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
+              }),
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
           initial_parent_winner: freshBluezone ? null : parentWinner || null,
@@ -317,6 +327,14 @@ export function CdrWaveIntakeCard({
       }
       if (res.status === 400 && /already running/i.test(res.detail ?? '')) {
         setSubmitState({ tone: 'err', message: 'A run is already active. Wait for it to finish, then try again.' });
+        return;
+      }
+      if (/TURN_FAILED|18768|quota|credit/i.test(`${res.detail ?? ''} ${res.message ?? ''}`)) {
+        setSubmitState({
+          tone: 'err',
+          message:
+            'Model bridge (:18768) reported provider_error:TURN_FAILED / workspace quota depletion. Replenish credits or switch the active route in studio-route.env before retrying.',
+        });
         return;
       }
       setSubmitState({
@@ -427,6 +445,40 @@ export function CdrWaveIntakeCard({
         <p role="alert" data-testid="factory-runs-launch-blocker">{continuousRuns.blocker.message}</p>
       )}
 
+      {activeCampaign?.bridge_diagnostic && (
+        <div
+          role="alert"
+          data-testid="model-bridge-quota-banner"
+          style={{
+            marginBottom: 12,
+            padding: '10px 12px',
+            borderRadius: 9,
+            border: '1px solid #fca5a5',
+            background: '#fef2f2',
+            color: '#991b1b',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+            <strong style={{ fontSize: 12 }}>
+              Model Bridge Alert ({activeCampaign.bridge_diagnostic.endpoint}) ·{' '}
+              {activeCampaign.bridge_diagnostic.code === 'model_bridge_quota_depleted'
+                ? 'Workspace Credits / Quota Depleted'
+                : 'Repeated Provider Turn Failures'}
+            </strong>
+            <span className="ck-pill ck-pill-amber ck-mono" style={{ fontSize: 9.8 }}>
+              {activeCampaign.bridge_diagnostic.failure_count}× TURN_FAILED
+            </span>
+          </div>
+          <div style={{ fontSize: 11.5 }}>{activeCampaign.bridge_diagnostic.summary}</div>
+          <div style={{ fontSize: 11, color: '#7f1d1d' }}>
+            <strong>Next step:</strong> {activeCampaign.bridge_diagnostic.guidance}
+          </div>
+        </div>
+      )}
+
       {activeCampaign && (
         <div
           style={{
@@ -469,11 +521,17 @@ export function CdrWaveIntakeCard({
               </span>
               <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
                 <span data-testid="factory-runs-campaign-id">{activeCampaign.campaign_id}</span> · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
-                {activeCampaign.error && <div role="alert">{activeCampaign.error}</div>}
+                {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
+                {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
                 {activeCampaign.report_sha256 && (
                   <div data-testid="factory-runs-lab-report-sha256">{activeCampaign.report_sha256}</div>
                 )}
               </span>
+              {activeCampaign.error && (
+                <div role="alert" className="ck-mono" style={{ fontSize: 10.2, color: '#b91c1c' }}>
+                  {activeCampaign.error}
+                </div>
+              )}
             </div>
             {isRunningCampaign && !activeCampaign.observed && (
               <button
@@ -499,6 +557,37 @@ export function CdrWaveIntakeCard({
               </button>
             )}
           </div>
+          {activeCampaign.batch_progress && (
+            <div
+              data-testid="continuous-run-batch-progress"
+              style={{
+                marginTop: 8,
+                padding: '7px 10px',
+                borderRadius: 7,
+                background: '#ffffff',
+                border: '1px solid #dbeafe',
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 8,
+                alignItems: 'center',
+                fontSize: 10.8,
+              }}
+            >
+              <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 10 }}>
+                Planning batch {activeCampaign.batch_progress.planning_batch_current}/{activeCampaign.batch_progress.planning_batch_total}
+              </span>
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
+                Active builders: {activeCampaign.batch_progress.active_parallel_builders} ({activeCampaign.batch_progress.build_completed}/{activeCampaign.batch_progress.build_total} built)
+              </span>
+              <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 10 }}>
+                Warm build cache hits: {activeCampaign.batch_progress.warm_build_cache_hits}
+              </span>
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
+                Lab Tier 1: {activeCampaign.batch_progress.tier1_completed}/{activeCampaign.batch_progress.tier1_total} · Tier 2: {activeCampaign.batch_progress.tier2_completed}/{activeCampaign.batch_progress.tier2_total}
+              </span>
+            </div>
+          )}
+
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
             {activeCampaign.iterations.map((it) => {
               const bg =
@@ -619,6 +708,55 @@ export function CdrWaveIntakeCard({
                   data-testid="wave-shape-input"
                 />
               </div>
+            </label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+              Weight Quant (Continuous Run Lock)
+              <select
+                value={weightQuant}
+                onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
+                aria-label="Weight Quant"
+                style={{
+                  width: '100%',
+                  marginTop: 4,
+                  padding: '6px 8px',
+                  borderRadius: 7,
+                  border: '1px solid #cbd5e1',
+                  fontSize: 11,
+                }}
+                data-testid="cdr-weight-quant-select"
+              >
+                <option value="auto">Auto (target default)</option>
+                <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
+                <option value="Q2_K">Q2_K (2-bit K-quant)</option>
+                <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
+                <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
+              </select>
+            </label>
+
+            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+              KV Cache Precision
+              <select
+                value={kvCache}
+                onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
+                aria-label="KV Cache Precision"
+                style={{
+                  width: '100%',
+                  marginTop: 4,
+                  padding: '6px 8px',
+                  borderRadius: 7,
+                  border: '1px solid #cbd5e1',
+                  fontSize: 11,
+                }}
+                data-testid="cdr-kv-cache-select"
+              >
+                <option value="auto">Auto (target default)</option>
+                <option value="f16">f16 (exact FP16 KV)</option>
+                <option value="q8_0">q8_0 (8-bit quantized KV)</option>
+                <option value="q4_0">q4_0 (4-bit quantized KV)</option>
+              </select>
             </label>
           </div>
 
