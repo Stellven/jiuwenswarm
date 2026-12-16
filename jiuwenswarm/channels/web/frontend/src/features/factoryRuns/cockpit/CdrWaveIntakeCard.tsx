@@ -3,6 +3,7 @@ import { Copy, Play, Repeat, Square } from 'lucide-react';
 import {
   cockpitApi,
   type CdrWavesPayload,
+  type CockpitModelCatalogPayload,
   type ContinuousRunCampaign,
   type ContinuousRunsPayload,
 } from './cockpitApi';
@@ -72,6 +73,17 @@ export function CdrWaveIntakeCard({
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
   const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
   const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
+  const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedPackId, setSelectedPackId] = useState<string>('');
+  const [showRegisterModel, setShowRegisterModel] = useState<boolean>(false);
+  const [regSourceMode, setRegSourceMode] = useState<'gguf' | 'hf'>('gguf');
+  const [regLocalPath, setRegLocalPath] = useState<string>('');
+  const [regHfRepo, setRegHfRepo] = useState<string>('');
+  const [regLabel, setRegLabel] = useState<string>('');
+  const [regQuant, setRegQuant] = useState<string>('');
+  const [regSubmitting, setRegSubmitting] = useState<boolean>(false);
+  const [regMessage, setRegMessage] = useState<{ tone: 'idle' | 'ok' | 'err'; text: string }>({ tone: 'idle', text: '' });
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
   const [finalists, setFinalists] = useState<1 | 3>(1);
   const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
@@ -89,6 +101,131 @@ export function CdrWaveIntakeCard({
   useEffect(() => {
     setParentWinner(initialParentWinner);
   }, [initialParentWinner]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    cockpitApi
+      .getModels(ctrl.signal)
+      .then((data) => {
+        if (!ctrl.signal.aborted) {
+          setModelCatalog(data);
+        }
+      })
+      .catch(() => {
+        // Offline/test environments without /models gracefully fall back to built-in profiles
+      });
+    return () => ctrl.abort();
+  }, []);
+
+  const catalogTargets = useMemo(() => {
+    const builtIn = [
+      { target_profile: 'bluezone-sm89', label: 'bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)' },
+      { target_profile: 'spark-gb10', label: 'spark-gb10 (DGX Spark GB10 · MiMo)' },
+    ];
+    if (!modelCatalog?.targets?.length) return builtIn;
+    const seen = new Set(builtIn.map((t) => t.target_profile));
+    const merged = [...builtIn];
+    for (const t of modelCatalog.targets) {
+      if (!seen.has(t.target_profile)) {
+        seen.add(t.target_profile);
+        merged.push({ target_profile: t.target_profile, label: `${t.target_profile} (${t.label})` });
+      }
+    }
+    return merged;
+  }, [modelCatalog]);
+
+  const compatibleModels = useMemo(() => {
+    const all = modelCatalog?.models ?? [];
+    if (all.length === 0) return [];
+    const matching = all.filter(
+      (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
+    );
+    return matching.length > 0 ? matching : all;
+  }, [modelCatalog, targetProfile]);
+
+  const activeModel = useMemo(() => {
+    if (compatibleModels.length === 0) return null;
+    if (selectedModelId) {
+      const hit = compatibleModels.find((m) => m.model_id === selectedModelId);
+      if (hit) return hit;
+    }
+    return compatibleModels[0];
+  }, [compatibleModels, selectedModelId]);
+
+  const activePacks = useMemo(() => {
+    if (!activeModel) return [];
+    const scoped = activeModel.packs.filter(
+      (p) => !p.compatible_targets.length || p.compatible_targets.includes(targetProfile),
+    );
+    return scoped.length > 0 ? scoped : activeModel.packs;
+  }, [activeModel, targetProfile]);
+
+  const activePack = useMemo(() => {
+    if (activePacks.length === 0) return null;
+    if (selectedPackId) {
+      const hit = activePacks.find((p) => p.pack_id === selectedPackId);
+      if (hit) return hit;
+    }
+    return activePacks[0];
+  }, [activePacks, selectedPackId]);
+
+  const handleSelectModel = (newModelId: string) => {
+    setSelectedModelId(newModelId);
+    const chosen = compatibleModels.find((m) => m.model_id === newModelId);
+    if (chosen) {
+      const firstPack = chosen.packs[0];
+      setSelectedPackId(firstPack?.pack_id ?? '');
+      const tLabel = targetProfile;
+      setPrompt(
+        `Optimize ${chosen.label}${firstPack?.quant && firstPack.quant !== 'unspecified' ? ` (${firstPack.quant})` : ''} decode throughput and Client TTFT on ${tLabel} with paired baseline vs candidate parity verification.`,
+      );
+    }
+  };
+
+  const handleRegisterModel = async () => {
+    setRegSubmitting(true);
+    setRegMessage({ tone: 'idle', text: '' });
+    try {
+      const res = await cockpitApi.registerModel({
+        ...(regSourceMode === 'gguf' ? { local_path: regLocalPath.trim() } : { hf_repo: regHfRepo.trim() }),
+        ...(regLabel.trim() ? { label: regLabel.trim() } : {}),
+        ...(regQuant.trim() ? { quant: regQuant.trim() } : {}),
+        compatible_targets: [targetProfile],
+      });
+      if (!res.ok) {
+        setRegMessage({ tone: 'err', text: res.detail || `Registration failed (HTTP ${res.status})` });
+        return;
+      }
+      if (res.catalog) {
+        setModelCatalog(res.catalog);
+      }
+      const registeredId = res.entry?.model_id;
+      const registeredPack = res.entry?.pack_id;
+      if (registeredId) setSelectedModelId(registeredId);
+      if (registeredPack) setSelectedPackId(registeredPack);
+      const insp = res.entry?.gguf_inspection;
+      const inspNote = insp
+        ? ` · GGUF ${insp.architecture ?? (insp.is_moe ? 'MoE' : 'dense')}, ${insp.size_gb ?? '?'} GB${insp.groups ? ` (${insp.groups.routed_moe_experts} MoE / ${insp.groups.sensitive_core} core tensors)` : ''}`
+        : '';
+      setRegMessage({
+        tone: 'ok',
+        text: `Registered ${res.entry?.label ?? registeredId}${inspNote}`,
+      });
+      if (res.entry?.label) {
+        setPrompt(
+          `Optimize ${res.entry.label} decode throughput and Client TTFT on ${targetProfile} with paired baseline vs candidate parity verification.`,
+        );
+      }
+      setRegLocalPath('');
+      setRegHfRepo('');
+      setRegLabel('');
+      setRegQuant('');
+    } catch (err) {
+      setRegMessage({ tone: 'err', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setRegSubmitting(false);
+    }
+  };
 
   const activeCampaign: ContinuousRunCampaign | null = useMemo(() => {
     const serverCampaigns = continuousRuns?.campaigns ?? [];
@@ -153,12 +290,14 @@ export function CdrWaveIntakeCard({
   );
 
   const intentPayload = useMemo(() => {
-    const prof = HARDWARE_MODEL_PROFILES[targetProfile];
+    const prof = HARDWARE_MODEL_PROFILES[targetProfile] ?? HARDWARE_MODEL_PROFILES['bluezone-sm89'];
     const base = {
       schema: continuousMode ? 'factory.continuous-run-intent/1' : 'factory.cdr-wave-intent/1',
       objective: prompt.trim(),
-      target_profile: prof.id,
-      model: prof.model,
+      target_profile: targetProfile,
+      model: activeModel?.label ?? prof.model,
+      ...(selectedModelId ? { model_id: selectedModelId } : activeModel ? { model_id: activeModel.model_id } : {}),
+      ...(activePack ? { pack_id: activePack.pack_id } : {}),
       dimension_shape: shapeSummary ? { C: shapeSummary.C, D: shapeSummary.D, R: shapeSummary.R } : dimensionShape.trim(),
       hardware_guard: {
         memory_kind: prof.memoryKind,
@@ -186,7 +325,7 @@ export function CdrWaveIntakeCard({
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, shapeSummary, targetProfile, weightQuant]);
+  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, selectedModelId, shapeSummary, targetProfile, weightQuant]);
 
   const handleCopyJson = async () => {
     try {
@@ -285,6 +424,8 @@ export function CdrWaveIntakeCard({
                 ...profiling,
                 ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
                 ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
+                ...(selectedModelId ? { model_id: selectedModelId } : {}),
+                ...(selectedPackId ? { pack_id: selectedPackId } : {}),
               }),
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
@@ -661,7 +802,16 @@ export function CdrWaveIntakeCard({
               Target Profile
               <select
                 value={targetProfile}
-                onChange={(e) => applyPreset(e.target.value as HardwareProfileId)}
+                onChange={(e) => {
+                  const next = e.target.value as HardwareProfileId;
+                  setSelectedModelId('');
+                  setSelectedPackId('');
+                  if (next in PROMPT_PRESETS) {
+                    applyPreset(next);
+                  } else {
+                    setTargetProfile(next);
+                  }
+                }}
                 style={{
                   width: '100%',
                   marginTop: 4,
@@ -672,8 +822,11 @@ export function CdrWaveIntakeCard({
                 }}
                 data-testid="wave-intake-profile"
               >
-                <option value="bluezone-sm89">bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)</option>
-                <option value="spark-gb10">spark-gb10 (DGX Spark GB10 · MiMo)</option>
+                {catalogTargets.map((t) => (
+                  <option key={t.target_profile} value={t.target_profile}>
+                    {t.label}
+                  </option>
+                ))}
               </select>
             </label>
 
@@ -709,6 +862,222 @@ export function CdrWaveIntakeCard({
                 />
               </div>
             </label>
+          </div>
+
+          {/* Dynamic Model & Pack Catalog Selector + Zero-Code GGUF/HF Registration (Issue #442) */}
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: '1px solid #e2e8f0',
+              background: '#f8fafc',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 7,
+            }}
+            data-testid="cdr-dynamic-model-selector"
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Model &amp; Pack Catalog ({compatibleModels.length} compatible)
+              </span>
+              <button
+                type="button"
+                className="ck-sub-btn"
+                style={{ fontSize: 10.2, padding: '2px 8px' }}
+                onClick={() => setShowRegisterModel((v) => !v)}
+                data-testid="cdr-register-model-toggle"
+              >
+                {showRegisterModel ? 'Close Register' : '+ Register Model (GGUF / HF)'}
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: 8 }}>
+              <label style={{ fontSize: 10.5, fontWeight: 600, color: '#475569' }}>
+                Model
+                <select
+                  value={activeModel?.model_id ?? ''}
+                  onChange={(e) => handleSelectModel(e.target.value)}
+                  aria-label="Catalog Model"
+                  disabled={compatibleModels.length === 0}
+                  style={{
+                    width: '100%',
+                    marginTop: 3,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    fontSize: 11,
+                  }}
+                  data-testid="cdr-model-select"
+                >
+                  {compatibleModels.length === 0 ? (
+                    <option value="">Target default model</option>
+                  ) : (
+                    compatibleModels.map((m) => (
+                      <option key={m.model_id} value={m.model_id}>
+                        {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <label style={{ fontSize: 10.5, fontWeight: 600, color: '#475569' }}>
+                Pack / Quant
+                <select
+                  value={activePack?.pack_id ?? ''}
+                  onChange={(e) => setSelectedPackId(e.target.value)}
+                  aria-label="Catalog Pack"
+                  disabled={activePacks.length === 0}
+                  style={{
+                    width: '100%',
+                    marginTop: 3,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    fontSize: 11,
+                  }}
+                  data-testid="cdr-pack-select"
+                >
+                  {activePacks.length === 0 ? (
+                    <option value="">Default pack</option>
+                  ) : (
+                    activePacks.map((p) => (
+                      <option key={p.pack_id} value={p.pack_id}>
+                        {p.pack_id} ({p.quant}{p.staged_locally ? ' · local' : ''})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+            </div>
+
+            {activeModel && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} data-testid="cdr-model-meta-pills">
+                <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
+                  arch: {activeModel.architecture}
+                </span>
+                {activeModel.vram_gb != null && (
+                  <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                    VRAM: ~{activeModel.vram_gb} GiB
+                  </span>
+                )}
+                <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                  targets: {activeModel.compatible_targets.join(', ') || targetProfile}
+                </span>
+                {activePack?.staged_locally && (
+                  <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
+                    GGUF Staged Locally
+                  </span>
+                )}
+              </div>
+            )}
+
+            {showRegisterModel && (
+              <div
+                style={{
+                  marginTop: 4,
+                  padding: '8px 10px',
+                  borderRadius: 7,
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+                data-testid="cdr-register-model-form"
+              >
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`ck-sub-btn ${regSourceMode === 'gguf' ? 'on-l1' : ''}`}
+                    style={{ fontSize: 10.2, padding: '2px 8px' }}
+                    onClick={() => setRegSourceMode('gguf')}
+                  >
+                    Local GGUF Path
+                  </button>
+                  <button
+                    type="button"
+                    className={`ck-sub-btn ${regSourceMode === 'hf' ? 'on-l1' : ''}`}
+                    style={{ fontSize: 10.2, padding: '2px 8px' }}
+                    onClick={() => setRegSourceMode('hf')}
+                  >
+                    Hugging Face Repo ID
+                  </button>
+                </div>
+
+                {regSourceMode === 'gguf' ? (
+                  <input
+                    type="text"
+                    value={regLocalPath}
+                    onChange={(e) => setRegLocalPath(e.target.value)}
+                    placeholder="/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf"
+                    aria-label="Local GGUF Path"
+                    className="ck-mono"
+                    style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                    data-testid="cdr-register-local-path-input"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    value={regHfRepo}
+                    onChange={(e) => setRegHfRepo(e.target.value)}
+                    placeholder="LiquidAI/LFM2.5-24B-A2B-GGUF"
+                    aria-label="Hugging Face Repo ID"
+                    className="ck-mono"
+                    style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                    data-testid="cdr-register-hf-repo-input"
+                  />
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.6fr auto', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    value={regLabel}
+                    onChange={(e) => setRegLabel(e.target.value)}
+                    placeholder="Display label (optional)"
+                    aria-label="Model Display Label"
+                    style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                    data-testid="cdr-register-label-input"
+                  />
+                  <input
+                    type="text"
+                    value={regQuant}
+                    onChange={(e) => setRegQuant(e.target.value)}
+                    placeholder="Quant (e.g. Q4_K_M)"
+                    aria-label="Model Quant"
+                    className="ck-mono"
+                    style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                    data-testid="cdr-register-quant-input"
+                  />
+                  <button
+                    type="button"
+                    className="ck-btn ck-btn-l2"
+                    disabled={regSubmitting || (regSourceMode === 'gguf' ? !regLocalPath.trim() : !regHfRepo.trim())}
+                    onClick={() => void handleRegisterModel()}
+                    style={{ padding: '5px 10px', fontSize: 10.6 }}
+                    data-testid="cdr-register-model-submit"
+                  >
+                    {regSubmitting ? 'Inspecting…' : 'Inspect & Register'}
+                  </button>
+                </div>
+
+                {regMessage.text && (
+                  <div
+                    className="ck-mono"
+                    style={{
+                      fontSize: 10.4,
+                      color: regMessage.tone === 'err' ? '#b91c1c' : '#047857',
+                    }}
+                    data-testid="cdr-register-model-status"
+                  >
+                    {regMessage.text}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>

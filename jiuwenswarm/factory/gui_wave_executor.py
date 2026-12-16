@@ -76,17 +76,38 @@ def _gpu_ids():
     return cards
 
 
-def _inputs(root, *, release=False):
+def _inputs(root, *, release=False, spec=None):
+    from . import model_catalog
     from .release_gate.deployment import release_model
+
+    if release:
+        model_path = release_model()
+        resolved_model_meta = None
+    elif isinstance(spec, dict) and any(spec.get(k) for k in ('model_id', 'pack_id', 'model_path', 'weight_quant')):
+        model_path, resolved_model_meta = model_catalog.resolve_model_pack_path(
+            model_id=spec.get('model_id'),
+            pack_id=spec.get('pack_id'),
+            model_path=spec.get('model_path'),
+            weight_quant=spec.get('weight_quant'),
+            target_profile=spec.get('target_profile') or BLUEZONE,
+            registry_path=model_catalog.default_registry_path([Path(root)]),
+        )
+    else:
+        model_path = _configured_path(
+            'FACTORY_BLUEZONE_MODEL',
+            Path.home() / 'models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q2_K.gguf',
+        )
+        resolved_model_meta = None
 
     paths = {
         'profile': _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json'),
         'stock': _configured_path('FACTORY_BLUEZONE_STOCK_BINARY',
                                   root.parent / 'run4-granite-production/build-cuda-sm89/bin/llama-server'),
-        'model': release_model() if release else _configured_path('FACTORY_BLUEZONE_MODEL',
-                                  Path.home() / 'models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q2_K.gguf'),
+        'model': model_path,
         'cuda': _configured_path('FACTORY_BLUEZONE_CUDA_ROOT', Path.home() / 'cuda-13.2'),
     }
+    if resolved_model_meta is not None:
+        paths['model_meta'] = resolved_model_meta
     missing = [name for name in ('profile', 'model', 'stock') if not paths[name].is_file()]
     if not (paths['cuda'] / 'bin/nvcc').is_file():
         missing.append('CUDA toolkit')
@@ -1007,7 +1028,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     if measured:
         inputs = fresh.files
     else:
-        inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent)
+        inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
+        model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+        if isinstance(model_meta, dict) and model_meta.get('quant') and model_meta['quant'] != 'unspecified':
+            quant = str(model_meta['quant'])
+        elif spec.get('weight_quant'):
+            quant = str(spec['weight_quant'])
     gpus = _gpu_ids()
     check_isolation()
     with gpu_locks(gpus):
