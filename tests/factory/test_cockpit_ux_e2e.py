@@ -867,7 +867,6 @@ def test_issue_430_cdr_heatmap_reveal_and_filter_funnel(browser, cockpit_client,
     finally:
         context.close()
 
-
 @pytest.mark.parametrize("width,height", VIEWPORTS.values())
 def test_issue_442_dynamic_model_catalog_and_registration(browser, cockpit_client, width, height):
     """Issue #442: dynamic model & target discovery, UI GGUF registration, and zero-hardcode launch."""
@@ -983,6 +982,129 @@ def test_issue_442_dynamic_model_catalog_and_registration(browser, cockpit_clien
         assert posted_runs and posted_runs[-1]["model_id"] == "model/lfm2.5-24b-a2b"
         assert posted_runs[-1]["pack_id"] == "lfm2.5-24b-a2b-q4_k_m"
         assert not page_errors, page_errors
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_448_cdr_truthfulness_funnel_and_launcher_ux(browser, cockpit_client, width, height):
+    """Issue #448: #Patches, 1st/2nd/3rd Filter, Live vs Historical separation, and Delivery Size (N) UX."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    hist_id = "run5-49-evolver"
+    live_id = "cdr-wave2-lfm25-closedloop"
+
+    def _cand(cid, c, d, r, tok, sx):
+        return {
+            "id": cid, "quant": d, "source": "lab_report", "gpu": None,
+            "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+            "stack": {"C": c, "D": d, "R": r},
+            "decode_tok_s": tok, "ttft_ms": 60.0, "vram_peak_mib": 3200.0, "speedup_x": sx,
+            "ci95": None, "comparison_baseline": "stock-q4km", "comparison_text": f"{sx:.2f}x",
+            "control": False, "evaluated": True, "parity": True, "stage1": True,
+            "eligible": True, "is_pareto": True,
+        }
+
+    upstream["cdr_waves"] = {
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny", "source": "wave_receipt"},
+        "waves": [
+            {
+                "wave_id": hist_id, "status": "completed", "label": "run5-49-evolver (Historical)",
+                "objective": "Historical Granite run", "target_profile": "bluezone-sm89", "model": "Granite-4.0-H-Tiny",
+                "dimension_shape": "4 × 2 × 2", "parent_winner": None, "disjoint": True, "tlc_passed": True,
+                "updated_at": 1796800000, "updated_at_iso": "2026-12-14T12:00:00Z", "files": [],
+                "stock_baseline_decode": 298.6, "best_candidate_id": "hist-01", "best_quant": "Q4_K_M",
+                "best_decode_tok_s": 440.0, "best_speedup_x": 1.47, "best_vram_mib": 3200.0,
+                "evaluated_count": 1, "total_candidates": 1, "pruned_count": 0, "pruned_decisions": [],
+                "candidates": [_cand("hist-01", "c-old", "Q4_K_M", "eager", 440.0, 1.47)],
+            },
+            {
+                "wave_id": live_id, "status": "running", "label": "cdr-wave2-lfm25-closedloop",
+                "objective": "Live LFM2.5 closed-loop CDR wave", "target_profile": "bluezone-sm89", "model": "LFM2.5-24B-A2B",
+                "dimension_shape": "4 × 4 × 4", "parent_winner": None, "disjoint": True, "tlc_passed": True,
+                "updated_at": 1796950000, "updated_at_iso": "2026-12-16T18:00:00Z", "files": ["cdr-filter-report.json"],
+                "stock_baseline_decode": 298.6, "best_candidate_id": "cdr-01", "best_quant": "Q4_K_M",
+                "best_decode_tok_s": 512.4, "best_speedup_x": 1.716, "best_vram_mib": 14100.0,
+                "evaluated_count": 2, "total_candidates": 2, "pruned_count": 12, "pruned_decisions": [],
+                "candidates": [_cand("cdr-01", "c-gemv-v2", "Q4_K_M", "cuda_graph", 512.4, 1.716)],
+            },
+        ],
+        "carryover_progression": [],
+    }
+
+    def _cdr_payload(wid, status):
+        return {
+            "schema": "cdr_filter_report.v1", "source": "cdr_report", "wave_id": wid,
+            "target_profile": "bluezone-sm89", "status": status, "deliveries_budget": 16,
+            "dimension_shape": "4 × 4 × 4", "disjoint_globs_verified": True,
+            "slots": [
+                {"dimension": "C", "slot_id": "C_compute", "option_count": 4, "options": ["stock", "c-gemv-v2", "c-mmq-v1", "c-fused"]},
+                {"dimension": "D", "slot_id": "D_data", "option_count": 2, "options": ["stock", "q3k-hybrid"]},
+                {"dimension": "R", "slot_id": "R_runtime", "option_count": 2, "options": ["stock", "cuda_graph"]},
+            ],
+            "funnel": {
+                "patch_count": 5, "raw_total": 64, "rejected_traits": 16, "after_traits": 48,
+                "rejected_ledger": 12, "rejected_memory": 4, "after_ledger": 32,
+                "rejected_scorer": 16, "selected_top_k": 16, "unique_source_builds": 4, "rejection_samples": [],
+            },
+            "matrix": [
+                {"combo_id": "cdr-01", "choices": {"C_compute": "c-gemv-v2", "D_data": "q3k-hybrid", "R_runtime": "cuda_graph"}, "predicted_tok_s": 502.0, "actual_tok_s": 512.4, "parity": True, "status": "measured"},
+            ],
+            "effectiveness": {
+                "measured_count": 1, "spearman_rho": 0.99, "mae_tok_s": 10.4, "top_3_hit": True,
+                "unique_builds": 4, "delivered_combos": 16, "compile_dedup_ratio": 4.0, "filtered_out_combos": 48,
+                "winner_combo_id": "cdr-01", "winner_actual_tok_s": 512.4,
+            },
+        }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == f"/api/factory/cockpit/waves/{live_id}/cdr":
+            route.fulfill(json=_cdr_payload(live_id, "running"))
+        elif path == f"/api/factory/cockpit/waves/{hist_id}/cdr":
+            route.fulfill(json=_cdr_payload(hist_id, "completed"))
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=benchmark", wait_until="domcontentloaded")
+        # 1) Live wave selected by default & clearly badged as LIVE WAVE
+        expect(page.get_by_test_id("cdr-wave-freshness-badge")).to_contain_text("LIVE WAVE")
+        expect(page.get_by_test_id("cdr-funnel-patches-count")).to_have_text("5")
+        expect(page.get_by_test_id("cdr-funnel-raw-count")).to_have_text("64")
+        expect(page.get_by_test_id("cdr-funnel-traits-count")).to_have_text("48")
+        expect(page.get_by_test_id("cdr-funnel-ledger-count")).to_have_text("32")
+        expect(page.get_by_test_id("cdr-funnel-topk-count")).to_contain_text("16 / 16")
+        expect(page.get_by_test_id("cdr-inspector-explainer")).to_contain_text("1st Filter")
+
+        # 2) Switching to historical wave unmistakably surfaces HISTORICAL WAVE badge & separation banner
+        page.get_by_test_id("cdr-inspector-wave-select").select_option(hist_id)
+        expect(page.get_by_test_id("cdr-wave-freshness-badge")).to_contain_text("HISTORICAL WAVE")
+        expect(page.get_by_test_id("cdr-historical-separation-banner")).to_contain_text(hist_id)
+
+        # 3) Launcher Delivery Size (N) explainer visible
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_be_visible()
+        expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_contain_text("1st Filter")
+        assert not page_errors and not console_errors, (page_errors, console_errors)
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
         context.close()
