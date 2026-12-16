@@ -616,7 +616,7 @@ def build_model_catalog(
         mid = f'model/{_slug(re.sub(r"[-_](?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_K(?:_[SML])?|Q[4-8]_0|MXFP4|F16)$", "", stem, flags=re.IGNORECASE))}'
         # Attach to an existing catalog model if filename matches known family
         low_fname = fname.lower()
-        if 'granite' in low_fname and 'model/granite-4.0-h-tiny' in models_by_id:
+        if 'granite' in low_fname and 'tiny' in low_fname and 'model/granite-4.0-h-tiny' in models_by_id:
             mid = 'model/granite-4.0-h-tiny'
             display = models_by_id[mid]['label']
         elif 'lfm2.5' in low_fname and 'model/lfm2.5-24b-a2b' in models_by_id:
@@ -678,6 +678,15 @@ def build_model_catalog(
             'gguf_inspection': reg.get('gguf_inspection'),
             'source': str(reg.get('source') or 'registered_gguf'),
         })
+
+    for m in models_by_id.values():
+        m['packs'].sort(
+            key=lambda p: (
+                0 if p.get('staged_locally') and p.get('local_path') else 1,
+                0 if str(p.get('source', '')).startswith('registered') else (1 if p.get('source') == 'local_gguf' else 2),
+                str(p.get('pack_id') or '').lower(),
+            )
+        )
 
     models_list = sorted(
         models_by_id.values(),
@@ -741,13 +750,19 @@ def resolve_model_pack_path(
         want_target = (target_profile or '').strip().lower()
 
         candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        inferred_quant = want_quant
         for model in catalog.get('models') or []:
             m_id = str(model.get('model_id') or '').lower()
             m_label = str(model.get('label') or '').lower()
-            if want_mid and want_mid not in {m_id, m_label} and want_mid not in m_id and want_mid not in m_label:
-                # Still check pack-level exact match if pack_id was provided
-                if not want_pid:
-                    continue
+            model_matches = (not want_mid) or (want_mid in {m_id, m_label} or want_mid in m_id or want_mid in m_label)
+            if want_pid and not inferred_quant:
+                for pack in model.get('packs') or []:
+                    p_id = str(pack.get('pack_id') or '').lower()
+                    if (want_pid == p_id or want_pid in p_id) and pack.get('quant'):
+                        inferred_quant = str(pack.get('quant')).strip().lower()
+                        break
+            if not model_matches and not want_pid:
+                continue
             for pack in model.get('packs') or []:
                 lp = pack.get('local_path')
                 if not lp:
@@ -757,16 +772,24 @@ def resolve_model_pack_path(
                     continue
                 p_id = str(pack.get('pack_id') or '').lower()
                 p_quant = str(pack.get('quant') or '').lower()
-                if want_pid and want_pid != p_id and want_pid not in p_id:
+                exact_pid = bool(want_pid and (want_pid == p_id or want_pid in p_id))
+                quant_fallback = bool(
+                    want_pid and not exact_pid and model_matches
+                    and inferred_quant and inferred_quant != 'auto'
+                    and (inferred_quant == p_quant or inferred_quant in p.name.lower())
+                )
+                if want_pid and not exact_pid and not quant_fallback:
                     continue
                 if want_quant and want_quant != 'auto' and want_quant != p_quant and want_quant not in p.name.lower():
                     continue
                 score = 0
-                if want_pid and p_id == want_pid:
+                if exact_pid:
                     score += 100
+                elif quant_fallback:
+                    score += 75
                 if want_mid and m_id == want_mid:
                     score += 60
-                if want_quant and p_quant == want_quant:
+                if inferred_quant and p_quant == inferred_quant:
                     score += 40
                 if want_target and want_target in [t.lower() for t in (pack.get('compatible_targets') or [])]:
                     score += 20
