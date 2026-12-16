@@ -2,13 +2,12 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {artifact} from '../integrations/m2/assess.js';
 import {digest} from '../rsi/records/index.js';
-import {pendingBaselinePosts,confirmBaselinePost} from './single-arm.mjs';
+import {confirmEngineInput,pendingEngineInputs} from './engine-improvement.mjs';
 
 const eventId = key=>'lab-diagnosis/'+key;
-// decideReport attaches comparison_refs (possibly empty) only after it has verified
-// the ordinary Factory trace and excluded reproduction jobs and rejected reports.
-const accepted = item=>item && !item.reproduction_key &&
-  (['observed','assessed'].includes(item.status) || (item.status==='needs_evidence' && Array.isArray(item.comparison_refs)));
+// Diagnosis questions require the matching verified Factory report digest.
+const accepted = item=>item && !item.reproduction_key && !item.compiled_delivery &&
+  (['observed','assessed'].includes(item.status) || (item.status==='needs_evidence' && (item.verified_report===true || Array.isArray(item.comparison_refs))));
 const text = value=>typeof value==='string' ? value.slice(0,160) : null;
 
 export function currentLabRequest(c,request) {
@@ -62,7 +61,7 @@ export function ingestLabQuestions(c,item,inbox) {
   }
 }
 
-// Only the orchestrator receives the RSI mailbox credential. The mailbox enforces GET-only access.
+// The mailbox limits the orchestrator credential to diagnosis reads and report-scoped advisory posts.
 export class LabDiagnosisInbox {
   constructor(url,tokenFile) {
     this.url=new URL(url);
@@ -71,7 +70,6 @@ export class LabDiagnosisInbox {
     this.tokenFile=tokenFile;
     this.cursor='';
     this.messages=new Map();
-    this.postOffset=0;
     this.next=0;
     this.error=null;
   }
@@ -83,22 +81,18 @@ export class LabDiagnosisInbox {
       this.cursor=rows.length===4 ? rows.at(-1).id : '';
       const token=readFileSync(this.tokenFile,'utf8').trim();
       if (!token) throw Error('Empty RSI mailbox credential');
-      const pending=pendingBaselinePosts(c);
-      const start=this.postOffset%Math.max(1,pending.length);
-      const batch=[...pending.slice(start),...pending.slice(0,start)].slice(0,4);
-      this.postOffset=start+batch.length;
-      const posts=await Promise.allSettled(batch.map(async wait=>{
-        const body={diagnosis_key:wait.case_id,report_sha256:wait.report_sha256,run_id:wait.run_id,advisory:wait.advisory};
-        const res=await fetch(new URL('/v1/requests/'+wait.request_id+'/messages',this.url),{method:'POST',
+      const posts=pendingEngineInputs(c).map(async request=>{
+        const body={diagnosis_key:request.case_id,report_sha256:request.report_sha256,run_id:request.run_id,advisory:request.advisory};
+        const response=await fetch(new URL('/v1/requests/'+request.request_id+'/messages',this.url),{method:'POST',
           headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(5000),
           body:JSON.stringify({sender:'rsi',type:'diagnosis_advisory',body})});
-        if (!res.ok) throw Error('Lab baseline advisory returned HTTP '+res.status);
-        const m=await res.json();
-        if (m.request_id!==wait.request_id || m.sender!=='rsi' || m.type!=='diagnosis_advisory' ||
-            !/^rsi-\d{6}$/.test(m.id) || digest(m.body)!==digest(body)) throw Error('Lab baseline acknowledgement mismatch');
-        confirmBaselinePost(c,wait,m.id);
-      }));
-      const results=await Promise.allSettled(rows.map(async row=>{
+        if (!response.ok) throw Error('Lab evidence advisory returned HTTP '+response.status);
+        const message=await response.json();
+        if (message.request_id!==request.request_id || message.sender!=='rsi' || message.type!=='diagnosis_advisory' ||
+            !/^rsi-\d{6}$/.test(message.id) || digest(message.body)!==digest(body)) throw Error('Lab evidence acknowledgement mismatch');
+        confirmEngineInput(c,request,message.id);
+      });
+      const reads=rows.map(async row=>{
         const item=JSON.parse(row.details);
         if (!accepted(item) || !/^labreq-[a-f0-9]{24}$/.test(item.request_id)) return;
         const endpoint=new URL('/v1/requests/'+item.request_id+'/diagnoses',this.url);
@@ -119,10 +113,11 @@ export class LabDiagnosisInbox {
           if (/^lab-\d{6}$/.test(message?.message_id))
             this.messages.set(row.id,Math.max(this.messages.get(row.id)??0,Number(message.message_id.slice(4))));
         }
-      }));
-      if (results.some(r=>r.status==='rejected')) throw Error('Could not verify or read a Lab Manager diagnosis response');
-      const failed=posts.find(r=>r.status==='rejected');
+      });
+      const [posted,results]=await Promise.all([Promise.allSettled(posts),Promise.allSettled(reads)]);
+      const failed=posted.find(result=>result.status==='rejected');
       if (failed) throw failed.reason;
+      if (results.some(r=>r.status==='rejected')) throw Error('Could not verify or read a Lab Manager diagnosis response');
       this.error=null;
     } catch (error) {
       this.error=error.code==='ENOENT'?'RSI mailbox credential unavailable':error.message;

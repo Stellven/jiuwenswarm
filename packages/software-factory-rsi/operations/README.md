@@ -6,18 +6,18 @@ The PC hosts the deterministic Factory observer, the optional local LLM observer
 
 Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. This credential can read diagnosis requests and post report-linked advisories. Installations using only Factory report handoff can omit it.
 
-### Automatic single-arm investigations
+### Improving the Factory from an engine report
 
-A finished, admitted single-arm report can open a read-only thread in **Investigations** when the primary governed measurement misses its contract goal or lacks a baseline and has no numeric goal. Authors can set a numeric goal at `measurement.metrics.<metric>.target` in the declared unit. RSI checks the metric definition, result and mandatory test checks, and uses the existing diagnosis token allowance.
+RSI can open an investigation from a verified measurement or check on one delivered inference engine, including an engine that meets its goal. The case keeps the engine identity, Factory receipt and pointer to the original Lab observation. RSI uses the existing diagnosis allowance and approval mode.
 
-RSI posts a baseline request on the original Lab mailbox thread. An acknowledgement changes the cockpit status to **Waiting for Lab**. Lab can supply the measurement through ordinary Factory report ingestion from the same source, with the measured arm declared as `baseline` or `reference`. Automatic matching requires pinned model files, hardware profile, workload, protocol, test, metric boundary and comparable Lab setup. A matching receipt resumes the original case with both measurements and the earlier finding. Recording a baseline request spends no Spark allowance. Change sessions still need a separately qualified opportunity.
+RSI uses the observation and relevant prior investigations to propose a concrete change to how the Factory builds engines and a measurement for evaluating that change. Set `RSI_DIAGNOSIS_WEB_SEARCH=1` to permit the diagnosis worker to look up public technical references. It sends only policy-approved terms derived from the kind of measurement or check. A proposal describes an experiment. A performance claim requires measurements from an actual engine. An enrolled Factory route receives authorized proposals and preserves the original investigation. If a verified report lacks usable input, RSI can request a specific sealed measurement or check and resume on the same engine when the verified evidence arrives.
 
 After posting a report, the Lab can call `LabAgent.request_diagnosis` or use its existing Lab credential with the CLI:
 
 ```sh
 jiuwenswarm-factory lab-agent --mailbox "$LAB_MANAGER_URL" request-diagnosis "$REQUEST_ID" \
   --run-id "$FACTORY_RUN_ID" --report-sha256 "$FACTORY_REPORT_SHA256" \
-  --question "What could explain the decode difference between these arms?"
+  --question "What Factory change could improve this engine’s decode throughput?"
 ```
 
 RSI matches the returned report to its Factory receipt and records the question in its controller journal. Reposting the same question for the same run and report reuses the request. In Manual mode the operator approves or rejects it in Logs. An accepted diagnosis produces a finding linked to the request and report. The Lab can keep working while RSI reviews it.
@@ -96,7 +96,7 @@ The public **Lab report handoff** panel shows counts. In the private cockpit, op
 
 If a receipt matches an existing RSI reproduction, the orchestrator reconciles it against the original request and reservation. Restarting the orchestrator or replaying the receipt does not submit another Lab job. A smoke report is recorded as an observation.
 
-For a paired development report the orchestrator reads the admitted release, sealed contract, Lab test and reported cells automatically. It takes arm roles from the test's explicit comparison or the contract, checks each declared workload and passing checks, verifies the aggregate, and journals each baseline and candidate value with its report pointer. The private handoff panel links to the comparison. One report with three workloads supplies one run of evidence for reproduction. It cannot establish cross-run recurrence.
+An operator can enroll a separate opportunity assessment with its own recurrence and reproduction requirements. The default engine investigation starts from the verified report itself.
 
 For cross-run assessment, the host can delegate a standing experiment scope once. Place a JSON object with `schema` set to `software-factory-rsi/m2-comparison-scope/1`, `contract_sha256`, and `review` under `comparison-scopes/<contract-sha256>.json` in the operations directory. The review uses the [M2 opportunity format](../README.md#assess-m2-development-runs), including target revision, costs, metric semantics, and physical Spark, environment, protocol, model and workload references. Use explicit metric selectors. The orchestrator resolves omitted `request_id`, `report_sha256`, and `report_pointer` from matching verified records. Each selector must match exactly one cell. A different Spark requires its own measurement identity. Scopes are trusted RSI configuration outside the Factory and Lab stores.
 

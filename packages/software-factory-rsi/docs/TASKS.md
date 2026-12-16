@@ -1,5 +1,7 @@
 # Software Factory RSI tasks
 
+[RSI-M2-REPRODUCTION](RSI-M2-REPRODUCTION/TASK.md) also owns the #239 handoff from one verified engine report to a Factory improvement proposal. The Lab Manager retains report custody and the PC controller owns case recovery.
+
 | Task | Source and scope | Dependencies |
 | --- | --- | --- |
 | [RSI-CORE](RSI-CORE/TASK.md) | Package the third-draft policy and standalone controller for M2. [Scope](../01-scope.md), [Planner changes](../05-changes.md), [memory](../09-rsi-memory.md). | Node.js 24 or later |

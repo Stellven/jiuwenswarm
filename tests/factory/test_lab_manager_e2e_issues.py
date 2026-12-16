@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tarfile
@@ -1669,6 +1670,8 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert (agent_oci_view / "index.json").is_file()
         assert (agent_oci_view / "blobs" / "sha256" / base_digest.removeprefix("sha256:")).is_file()
 
+        supporting = tmp_path / "measurement-notes.txt"
+        supporting.write_text("A sealed measurement attachment.\n", encoding="utf-8")
         agent.accept(agent_req_id, note="admitted real OCI v2 image")
         agent.report(agent_req_id, {
             "outcome": "completed",
@@ -1679,7 +1682,15 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
                 {"test_id": "measure", "arm": "candidate", "metric": "ttft", "unit": "ms", "value": 84.2, "samples": [83.9, 84.2, 84.5]},
             ],
             "checks": [],
-        })
+        }, files={supporting.name: supporting})
+
+        reader = runpy.run_path(str(
+            REPO_ROOT / "packages/software-factory-rsi/integrations/m2/trace.py"
+        ))
+        factory_home = restarted_mgr.factory_home.resolve()
+        factory_task = pkg_a["origin"]["task_id"]
+        prior = reader["observe_reports"](factory_home, None, 0, 0, [])
+        assert all(row["observation_id"] != agent_req_id + ":report" for row in prior["rows"])
 
         # Step H: Manager collects, validates report, indexes SQLite measurements, and emits separate correlated runtime_receipt!
         st_col, col = _http_json("POST", f"{restarted_url}/v1/packages/v2/{req_id}/collect", {}, token=FACTORY_TOKEN)
@@ -1698,6 +1709,65 @@ def test_v2_full_e2e_auth_blobs_oci_restart_conflict_agent_and_report(tmp_path, 
         assert rt_receipt["release_digest"] == asm_receipt["release_digest"]
         assert rt_receipt["report_sha256"] == col["report_sha256"]
         assert rt_receipt["valid"] is True
+
+        # The observer reads the real Manager artifacts without inventing a
+        # scheduler request or using a Lab stage as a Factory terminal decision.
+        observed = reader["observe_reports"](
+            factory_home, None, prior["task_cursor"], prior["report_cursor"], [],
+        )
+        [packet] = [row["packet"] for row in observed["rows"]
+                    if row["observation_id"] == agent_req_id + ":report"]
+        assert packet["artifact"]["sha256"] == rt_receipt["report_sha256"]
+        assert packet["release_digest"] == packet["admitted_release_digest"] == rt_receipt["release_digest"]
+        assert packet["request_id"] == agent_req_id
+        assert packet["package_id"] == exec_pkg["package_id"]
+        assert packet["contract_sha256"] == contract_sha and packet["report_status"] == "valid"
+        replay = reader["observe_reports"](
+            factory_home, None, observed["task_cursor"], observed["report_cursor"], [],
+        )
+        assert replay["rows"] == []
+        retry = reader["observe_reports"](
+            factory_home, None, replay["task_cursor"], replay["report_cursor"],
+            [(factory_task, agent_req_id + ":report")],
+        )
+        assert [row["packet"] for row in retry["rows"]] == [packet]
+        trace = reader["trace_run"](factory_home, packet["run_id"], verify_files=True)
+        assert trace["finished"] is False
+        [delivery] = trace["requests"]
+        assert packet["attachment_count"] == 1
+        assert delivery["compiled_delivery"] is True and delivery["v2_request_id"] == req_id
+        assert delivery["engine_id"] == archive_sha
+        [attachment] = delivery["report"]["files"]
+        assert attachment["name"] == supporting.name and attachment["verification"] == "sha256"
+        assert attachment["sha256"] == hashlib.sha256(supporting.read_bytes()).hexdigest()
+        assert delivery["request_id"] == agent_req_id
+        assert delivery["report"]["artifact"]["sha256"] == rt_receipt["report_sha256"]
+        assert [row["value"] for row in delivery["report"]["results"]] == [52.4, 84.2]
+
+        from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter, LabBridgeAdapter
+
+        factory = FactoryLoopAdapter(extra_store_dirs=[factory_home])
+        detail = LabBridgeAdapter(manager_url="").get_request_detail(agent_req_id, factory_adapter=factory)
+        assert detail["custody_available"] is True and detail["valid"] is True
+        assert detail["report_sha256"] == packet["artifact"]["sha256"]
+        assert detail["report"]["results"][0]["value"] == 52.4
+        assert detail["package"]["lab_task"]["extensions"]["factory.lab-package-v2"]["engine_id"] == archive_sha
+        with reader["snapshot_db"](factory_home, "rsi-compiled-verification-") as db:
+            rows = db.execute(
+                'SELECT kind, obs_id, "values", source_artifacts FROM observations WHERE task_id=?', (factory_task,),
+            )
+            for row in rows:
+                assert row["kind"] != "lab_request"
+                if row["obs_id"] != agent_req_id + ":report":
+                    continue
+                values = json.loads(row["values"])
+                reader_trace = reader["Trace"](db, factory_home, factory_task, True)
+                altered = dict(row, values=json.dumps(dict(values, report_sha256="0" * 64)))
+                with pytest.raises(ValueError, match="differs from the Manager validation"):
+                    reader_trace.compiled_request(altered)
+                altered = dict(row, values=json.dumps(dict(values, v2_request_id=agent_req_id)))
+                with pytest.raises(ValueError, match="compiled delivery identity"):
+                    reader_trace.compiled_request(altered)
 
         from jiuwenswarm.factory import final_binding, lab_compiled_delivery
 

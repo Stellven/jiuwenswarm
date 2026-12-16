@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import {digest} from '../rsi/records/index.js';
 import {fixture} from '../integrations/m2/test-support/iteration.mjs';
 import {control,tick} from './orchestrator.mjs';
-import {retainSingleArm} from './single-arm.mjs';
+import {retainEngineImprovement} from './engine-improvement.mjs';
 import {InvestigationFeed} from './cockpit/investigations.mjs';
 import {dirname} from 'node:path';
 
-test('normal single-arm diagnosis delegates verified QA within its grant and replays without a second call',async t=>{
+test('single-engine diagnosis delegates verified QA within its grant and replays without a second call',async t=>{
   const previousRuntime=process.env.RSI_DIAGNOSIS_RUNTIME, previousModel=process.env.RSI_DIAGNOSIS_MODEL;
   process.env.RSI_DIAGNOSIS_RUNTIME='deepagent';
   process.env.RSI_DIAGNOSIS_MODEL='fixture';
@@ -19,12 +19,13 @@ test('normal single-arm diagnosis delegates verified QA within its grant and rep
   c.store.appendEvent('workspace_config',{factoryId:c.factoryId});
   const route={run_id:'slow',task_id:'fixture-task',node_id:'build',finding_id:'target',
     direct:{cc:'engine.test',parent_release:digest('parent')}};
-  c.store.transaction(()=>retainSingleArm(c,{source_id:'test',run_id:route.run_id,
-    request_id:'labreq-'+digest('report').slice(0,24),report_sha256:digest('report')},
-    {role:'observed',metric:'decode_tokens_per_second',unit:'tokens/s',goal:20,value:10,workload:'p512',
-      profile:'spark-gb10',test_id:'timing',arm:'candidate',pointer:'/body/results/0',scope:digest('protocol')}));
+  c.store.transaction(()=>retainEngineImprovement(c,{source_id:'test',run_id:route.run_id,
+    request_id:'labreq-'+digest('report').slice(0,24),report_sha256:digest('report'),receipt_sha256:digest('receipt')},
+    {profile:'spark-gb10',engine_id:digest('engine'),release_digest:digest('release'),checks:[],
+      results:[{metric:'decode_tokens_per_second',unit:'tokens/s',value:10,workload:'p512',
+        test_id:'timing',arm:'candidate',pointer:'/body/results/0'}]}));
   control(c,{action:'start',mode:'Autonomous',modeVersion:'initial',tokens:220000,days:1,expected:c.status().budget.id});
-  const [event]=c.store.events({type:'signal_diagnosis_requested'});
+  const [event]=c.store.events({type:'engine_improvement_requested'});
   const request=event.payload;
   const qaUsage={input_tokens:221,cached_input_tokens:20,output_tokens:12};
   const diagnosisUsage={input_tokens:160,cached_input_tokens:30,output_tokens:40};
@@ -52,7 +53,7 @@ test('normal single-arm diagnosis delegates verified QA within its grant and rep
       assert.equal(result.data.evidence[0].node_id,'build');
       await read('ask_factory_qa','What does the catalog confirm?');
       action.onProviderUsage(1,diagnosisUsage);
-      return {text:JSON.stringify({finding:'The inventory confirms the candidate.',next_check:'Ask Lab for a measured baseline.',
+      return {text:JSON.stringify({observation_pointer:'/body/results/0',change:'Tune the engine build for decode.',evaluation:'Measure decode throughput and confirm exact output.',
         proposed_fix:'Ship this change.',cc_request:{mode:'direct',cc:'engine.test',why:'ship',patch:'diff --git a/test b/test'}}),
         usage:diagnosisUsage,providerCalls:[diagnosisUsage]};
     }
@@ -64,7 +65,12 @@ test('normal single-arm diagnosis delegates verified QA within its grant and rep
   assert.deepEqual(invocation.completion.usage,{input_tokens:381,cached_input_tokens:50,output_tokens:52});
   assert.equal(c.store.events({type:'diagnosis_provider_receipt'}).length,2);
   const feed=new InvestigationFeed(dirname(c.store.directory));
-  try {assert.match(JSON.stringify(feed.read(request.case_id)),/Catalog contains engine.test/);} finally {feed.close();}
+  try {
+    const investigation=feed.read(request.case_id);
+    assert.match(JSON.stringify(investigation),/Catalog contains engine.test/);
+    assert.equal(investigation.status,'Improvement proposed');
+    assert.equal(c.store.events({type:'engine_improvement_proposed'})[0].payload.case_id,request.case_id);
+  } finally {feed.close();}
   for (const type of ['orchestration_fix','rsi_cc_submitted','iteration_session_opened'])
     assert.equal(c.store.events({type}).length,0);
 });
