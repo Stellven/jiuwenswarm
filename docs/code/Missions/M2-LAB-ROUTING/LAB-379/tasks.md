@@ -2,6 +2,23 @@
 
 [Task](TASK.md) · [Acceptance](spec.md) · [Verification](plan.md#reproduce) · Revision 2 · 2026-12-16
 
+## T04 · Queue visibility follow-up on M2 `ffbeda61b`
+
+AC-004 / V04 · The Overview card and diagram now show a count only when
+the Manager supplies the device list and shared pending count. The Lab
+panel keeps the request history and explains when the live queue is
+unavailable. The snapshot API retains its existing fallback count.
+
+The Chromium regression reproduced `Queue 2` on M2 with two stored requests
+and HTTP 401 from the queue. The fix showed `Queue unavailable` for both
+HTTP 401 and a receipt-only response. Refreshing with scheduler data showed
+3, 1 and 0 jobs while both request records remained accessible.
+
+On Linux with Python 3.12.3 and Node 22.24.0, the [focused suite](plan.md#reproduce)
+passed 111 tests with the built frontend. Run `npm run test:cockpit-day3` in
+`jiuwenswarm/channels/web/frontend` for the model checks. All three passed.
+The Manager and GPU readings were simulated. No live fleet was exercised.
+
 ## Rebase after #391 on M2 `2ed26bb81`
 
 The Agent validates the sealed decode plan and caps the timeout before

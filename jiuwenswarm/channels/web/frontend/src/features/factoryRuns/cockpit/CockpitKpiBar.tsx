@@ -5,6 +5,7 @@ import {
   bestWaveBenchmark,
   capabilityBadgeMeta,
   clientTtftValue,
+  labQueueSummary,
   resolveActiveHardwareProfile,
   scopedLabSeries,
   scopedWaveCandidates,
@@ -53,6 +54,7 @@ export function CockpitKpiBar({
   const ttftMeasured = ttftDim?.measured && clientTtftValue(ttftDim.raw_value, ttftDim.provenance) !== null;
 
   const labKpi = snapshot?.kpi.lab;
+  const queue = labQueueSummary(snapshot);
   const labBadge = capabilityBadgeMeta(labKpi?.status ?? 'degraded_offline');
   const memDim = latestMeasured?.dimensions.mem;
   const waveVram = bestWaveCandidate?.vram_peak_mib ?? null;
@@ -208,14 +210,14 @@ export function CockpitKpiBar({
             </>
           )}
         </div>
-        <div className="ck-kpi-sub">
+        <div className="ck-kpi-sub" data-testid="factory-runs-lab-kpi-summary">
           {isBluezoneSm89
-            ? `2× RTX 4080 SUPER · 736 GB/s GDDR6X · Queue ${labKpi?.queue_depth ?? 0}`
+            ? `2× RTX 4080 SUPER · 736 GB/s GDDR6X · ${queue.label}`
             : latestGuardBlocked
               ? 'Exceeded 108G guard — vetoed ✗'
               : blockedCount > 0
                 ? `0 self-graded · ${blockedCount} blocked · SHA-256 custody`
-                : `0 self-graded · Queue ${labKpi?.queue_depth ?? 0} · SHA-256 custody`}
+                : `0 self-graded · ${queue.label} · SHA-256 custody`}
         </div>
       </button>
 

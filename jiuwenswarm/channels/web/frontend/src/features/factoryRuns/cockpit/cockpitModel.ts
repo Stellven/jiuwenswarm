@@ -1644,6 +1644,20 @@ export interface LabArmComparisonRow {
   verdictTone: 'pass' | 'fail' | 'warn' | 'muted';
 }
 
+export function labQueueSummary(snapshot: CockpitSnapshot | null) {
+  const queue = snapshot?.loops.lab.queue;
+  const depth = snapshot?.kpi.lab.queue_depth;
+  // Older Managers can return HTTP 200 with receipts only. The KPI then counts
+  // unresolved requests, including stored ones. Only the scheduler supplies both fields.
+  const available =
+    Array.isArray(queue?.devices) &&
+    queue.shared_pending != null &&
+    depth != null &&
+    Number.isSafeInteger(depth) &&
+    depth >= 0;
+  return { available, label: available ? `Queue ${depth}` : 'Queue unavailable' };
+}
+
 export function isLabRequestBlocked(req: LabRequestSummary, point?: LiveBenchmarkPoint | null): boolean {
   const st = String(req.state ?? '').toLowerCase();
   const vd = String(req.verdict ?? '').toLowerCase();

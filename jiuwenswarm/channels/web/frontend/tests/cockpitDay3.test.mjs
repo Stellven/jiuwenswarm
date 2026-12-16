@@ -5,7 +5,26 @@ import {
   extractArmComparisonRows,
   filterLabRequests,
   isLabRequestBlocked,
+  labQueueSummary,
 } from '../node_modules/.cache/cockpit-day3/cockpit/cockpitModel.mjs';
+
+test('queue depth requires a device queue even when the Lab gateway is live', () => {
+  const snapshot = (queue, depth) => ({
+    loops: { lab: { queue, gateway_capabilities: { queue: true, requests: false } } },
+    kpi: { lab: { status: 'live', queue_depth: depth } },
+  });
+  const unavailable = { available: false, label: 'Queue unavailable' };
+  assert.deepEqual(labQueueSummary(null), unavailable);
+  for (const queue of [undefined, { deliveries: [] }, { devices: [] }, { shared_pending: 0 }]) {
+    assert.deepEqual(labQueueSummary(snapshot(queue, 0)), unavailable);
+    assert.deepEqual(labQueueSummary(snapshot(queue, 2)), unavailable);
+  }
+  const empty = { devices: [], shared_pending: 0 };
+  for (const depth of [undefined, null, -1, 1.5, '2']) {
+    assert.deepEqual(labQueueSummary(snapshot(empty, depth)), unavailable);
+  }
+  assert.deepEqual(labQueueSummary(snapshot(empty, 0)), { available: true, label: 'Queue 0' });
+});
 
 test('filterLabRequests and isLabRequestBlocked classify active, reported, and blocked Lab runs accurately', () => {
   const requests = [
