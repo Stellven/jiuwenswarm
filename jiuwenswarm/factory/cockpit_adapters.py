@@ -3846,6 +3846,19 @@ class ContinuousRunController:
             if kv_cache not in {'f16', 'q8_0', 'q4_0'}:
                 raise ValueError(f'Unsupported kv_cache: {kv_cache}')
 
+        raw_model_id = str(payload.get('model_id') or '').strip()
+        model_id: str | None = raw_model_id or None
+        raw_pack_id = str(payload.get('pack_id') or '').strip()
+        pack_id: str | None = raw_pack_id or None
+        raw_model_path = str(payload.get('model_path') or '').strip()
+        model_path: str | None = raw_model_path or None
+        if model_id and len(model_id) > 160:
+            raise ValueError('model_id is too long')
+        if pack_id and len(pack_id) > 160:
+            raise ValueError('pack_id is too long')
+        if model_path and len(model_path) > 512:
+            raise ValueError('model_path is too long')
+
         now = time.time()
         campaign_id = f"crun-{uuid.uuid4().hex[:12]}"
         if release_gate:
@@ -3884,6 +3897,9 @@ class ContinuousRunController:
             'total_deliveries_budget': iterations_k * deliveries_per_run,
             **({'weight_quant': weight_quant} if weight_quant else {}),
             **({'kv_cache': kv_cache} if kv_cache else {}),
+            **({'model_id': model_id} if model_id else {}),
+            **({'pack_id': pack_id} if pack_id else {}),
+            **({'model_path': model_path} if model_path else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
@@ -4058,6 +4074,9 @@ class ContinuousRunController:
                     'deliveries_per_run': camp['deliveries_per_run'],
                     **({'weight_quant': camp['weight_quant']} if camp.get('weight_quant') else {}),
                     **({'kv_cache': camp['kv_cache']} if camp.get('kv_cache') else {}),
+                    **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
+                    **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
+                    **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,

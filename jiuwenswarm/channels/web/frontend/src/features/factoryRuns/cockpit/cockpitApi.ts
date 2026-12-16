@@ -550,6 +550,9 @@ export interface ContinuousRunCampaign {
   total_deliveries_budget: number;
   weight_quant?: string | null;
   kv_cache?: string | null;
+  model_id?: string | null;
+  pack_id?: string | null;
+  model_path?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
   status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
@@ -1127,6 +1130,87 @@ export interface CcFactoryCatalogPayload {
   presets: CcExternalRepoPreset[];
 }
 
+export interface GgufInspectionSummary {
+  path?: string;
+  size_bytes?: number;
+  size_gb?: number;
+  gguf_version?: number | null;
+  tensor_count?: number;
+  gguf_architecture?: string | null;
+  gguf_name?: string | null;
+  expert_count?: number | null;
+  is_moe: boolean;
+  is_hybrid?: boolean;
+  architecture?: string;
+  expert_patterns?: string[];
+  groups?: {
+    routed_moe_experts: number;
+    dense_ffn: number;
+    sensitive_core: number;
+    other: number;
+  };
+  detected_quant?: string;
+  estimated_vram_gb?: number | null;
+  inspector?: string;
+}
+
+export interface CockpitModelPack {
+  pack_id: string;
+  label: string;
+  quant: string;
+  target_profile: string;
+  compatible_targets: string[];
+  size_gb?: number | null;
+  vram_gb?: number | null;
+  verification_status: string;
+  staged_locally?: boolean;
+  filename?: string | null;
+  hf_repo?: string | null;
+  gguf_inspection?: GgufInspectionSummary | null;
+  source: string;
+}
+
+export interface CockpitModelEntry {
+  model_id: string;
+  label: string;
+  architecture: 'dense' | 'moe' | 'hybrid' | 'hybrid-moe' | string;
+  source: string;
+  hf_repo?: string | null;
+  vram_gb?: number | null;
+  compatible_targets: string[];
+  packs: CockpitModelPack[];
+}
+
+export interface CockpitTargetCatalogEntry {
+  target_profile: string;
+  label: string;
+  short_name?: string;
+  hardware_id?: string | null;
+  physical_target?: string;
+  vram_cap_gb?: number | null;
+  peak_bandwidth_gbs?: number | null;
+  aliases?: string[];
+}
+
+export interface CockpitModelCatalogPayload {
+  schema: string;
+  generated_at_iso: string;
+  targets: CockpitTargetCatalogEntry[];
+  models: CockpitModelEntry[];
+}
+
+export interface RegisterModelPayload {
+  local_path?: string;
+  hf_repo?: string;
+  label?: string;
+  model_id?: string;
+  pack_id?: string;
+  quant?: string;
+  architecture?: string;
+  vram_gb?: number;
+  compatible_targets?: string[];
+}
+
 export const cockpitApi = {
   getSnapshot(signal?: AbortSignal): Promise<CockpitSnapshot> {
     return fetchJson<unknown>('/api/factory/cockpit/snapshot', { signal }).then(validateSnapshot);
@@ -1213,6 +1297,9 @@ export const cockpitApi = {
     finalists?: 1 | 3;
     weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
     kv_cache?: 'f16' | 'q8_0' | 'q4_0';
+    model_id?: string;
+    pack_id?: string;
+    model_path?: string;
   }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
@@ -1281,6 +1368,44 @@ export const cockpitApi = {
 
   async getCcFactoryCatalog(signal?: AbortSignal): Promise<CcFactoryCatalogPayload> {
     return fetchJson<CcFactoryCatalogPayload>('/api/factory/cockpit/cc-factory/catalog', { signal });
+  },
+
+  async getModels(signal?: AbortSignal): Promise<CockpitModelCatalogPayload> {
+    return fetchJson<CockpitModelCatalogPayload>('/api/factory/cockpit/models', { signal });
+  },
+
+  async registerModel(
+    payload: RegisterModelPayload,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    entry?: Record<string, unknown> & { model_id?: string; pack_id?: string; label?: string; architecture?: string; gguf_inspection?: GgufInspectionSummary | null };
+    catalog?: CockpitModelCatalogPayload;
+    detail?: string;
+  }> {
+    const resp = await fetch(apiUrl('/api/factory/cockpit/models/register'), {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      entry?: Record<string, unknown> & { model_id?: string; pack_id?: string; label?: string; architecture?: string; gguf_inspection?: GgufInspectionSummary | null };
+      catalog?: CockpitModelCatalogPayload;
+      detail?: string;
+      error?: string;
+    };
+    if (resp.ok) {
+      return { ok: true, status: resp.status, entry: body.entry, catalog: body.catalog };
+    }
+    return {
+      ok: false,
+      status: resp.status,
+      detail: body.detail || body.error || `HTTP ${resp.status}`,
+    };
   },
 
   async ingestExternalCcRecipe(

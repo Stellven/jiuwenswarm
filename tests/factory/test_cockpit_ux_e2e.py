@@ -866,3 +866,123 @@ def test_issue_430_cdr_heatmap_reveal_and_filter_funnel(browser, cockpit_client,
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_442_dynamic_model_catalog_and_registration(browser, cockpit_client, width, height):
+    """Issue #442: dynamic model & target discovery, UI GGUF registration, and zero-hardcode launch."""
+    from playwright.sync_api import expect
+
+    if not (DIST / "index.html").is_file():
+        pytest.skip("Build the Cockpit SPA in jiuwenswarm/channels/web/frontend first")
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    posted_runs: list[dict] = []
+    registered_payloads: list[dict] = []
+
+    catalog_state = {
+        "schema": "factory.model-catalog/1",
+        "generated_at_iso": "2026-12-16T18:00:00Z",
+        "targets": [
+            {"target_profile": "bluezone-sm89", "label": "Bluezone sm_89 (2x RTX 4080 SUPER · 16 GiB/card)", "short_name": "BLUEZONE sm_89"},
+            {"target_profile": "spark-gb10", "label": "DGX Spark GB10 (Blackwell · 108 GiB unified)", "short_name": "SPARK GB10"},
+        ],
+        "models": [
+            {
+                "model_id": "model/granite-4.0-h-tiny",
+                "label": "IBM Granite-4.0-H-Tiny",
+                "architecture": "hybrid-moe",
+                "source": "pack_catalog",
+                "vram_gb": 4.2,
+                "compatible_targets": ["bluezone-sm89"],
+                "packs": [
+                    {"pack_id": "granite-q4-k-m", "label": "Granite Q4_K_M", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "vram_gb": 4.2, "verification_status": "local_gguf_verified", "staged_locally": True, "source": "local_gguf"},
+                ],
+            },
+        ],
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        elif path == "/api/factory/cockpit/models":
+            route.fulfill(json=catalog_state)
+        elif path == "/api/factory/cockpit/models/register" and route.request.method == "POST":
+            body = json.loads(route.request.post_data or "{}")
+            registered_payloads.append(body)
+            new_entry = {
+                "model_id": "model/lfm2.5-24b-a2b",
+                "pack_id": "lfm2.5-24b-a2b-q4_k_m",
+                "label": body.get("label") or "LiquidAI LFM2.5-24B-A2B",
+                "architecture": "hybrid-moe",
+                "quant": body.get("quant") or "Q4_K_M",
+                "vram_gb": 14.2,
+                "gguf_inspection": {"is_moe": True, "architecture": "hybrid-moe", "size_gb": 12.6, "groups": {"routed_moe_experts": 64, "dense_ffn": 0, "sensitive_core": 28, "other": 2}},
+            }
+            catalog_state["models"].insert(0, {
+                "model_id": new_entry["model_id"],
+                "label": new_entry["label"],
+                "architecture": "hybrid-moe",
+                "source": "registered_gguf",
+                "vram_gb": 14.2,
+                "compatible_targets": ["bluezone-sm89"],
+                "packs": [
+                    {"pack_id": new_entry["pack_id"], "label": new_entry["label"], "quant": new_entry["quant"], "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "vram_gb": 14.2, "verification_status": "local_gguf_verified", "staged_locally": True, "source": "registered_gguf"},
+                ],
+            })
+            route.fulfill(json={"ok": True, "entry": new_entry, "catalog": catalog_state})
+        elif path == RUNS and route.request.method == "POST":
+            body = json.loads(route.request.post_data or "{}")
+            posted_runs.append(body)
+            route.fulfill(json={
+                "schema": "factory.continuous-run/1", "campaign_id": "crun-442000abcdef",
+                "prompt": body.get("prompt", ""), "target_profile": body.get("target_profile", "bluezone-sm89"),
+                "model_id": body.get("model_id"), "pack_id": body.get("pack_id"),
+                "dimension_shape": body.get("dimension_shape", "4x2x4"), "iterations_k": 4,
+                "deliveries_per_run": 16, "total_deliveries_budget": 64, "carry_over_best": True,
+                "initial_parent_winner": None, "status": "running", "current_iteration": 1,
+                "completed_iterations": 0, "stop_after_current": False, "created_at": 100,
+                "created_at_iso": "2026-12-16T18:00:00Z", "updated_at": 120,
+                "updated_at_iso": "2026-12-16T18:00:05Z", "iterations": [{"iteration": 1, "status": "running", "note": ""}],
+            })
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        model_select = page.get_by_test_id("cdr-model-select")
+        expect(model_select).to_be_visible()
+        expect(model_select).to_contain_text("IBM Granite-4.0-H-Tiny")
+
+        # Register a new GGUF model via UI without code changes
+        page.get_by_test_id("cdr-register-model-toggle").click()
+        page.get_by_test_id("cdr-register-local-path-input").fill("/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf")
+        page.get_by_test_id("cdr-register-label-input").fill("LiquidAI LFM2.5-24B-A2B")
+        page.get_by_test_id("cdr-register-quant-input").fill("Q4_K_M")
+        page.get_by_test_id("cdr-register-model-submit").click()
+
+        status = page.get_by_test_id("cdr-register-model-status")
+        expect(status).to_be_visible()
+        expect(status).to_contain_text("LiquidAI LFM2.5-24B-A2B")
+        expect(status).to_contain_text("hybrid-moe")
+        expect(model_select).to_have_value("model/lfm2.5-24b-a2b")
+
+        # Start continuous run and confirm model_id + pack_id propagated dynamically
+        page.get_by_role("button", name=re.compile(r"Start Continuous Run", re.I)).first.click()
+        assert registered_payloads and registered_payloads[-1]["local_path"].endswith("LFM2.5-24B-A2B-Q4_K_M.gguf")
+        assert posted_runs and posted_runs[-1]["model_id"] == "model/lfm2.5-24b-a2b"
+        assert posted_runs[-1]["pack_id"] == "lfm2.5-24b-a2b-q4_k_m"
+        assert not page_errors, page_errors
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
