@@ -279,9 +279,9 @@ def _verified_seed_kernel_profile(fresh):
     return data, lab_build.sha256_file(path)
 
 
-def qualify(directory, fresh, gpus, vram_limit):
+def qualify(directory, fresh, gpus, vram_limit, *, attempt_id=None):
     """Collect stock and seed measurements before exposing either as Planner evidence."""
-    from .gui_wave_lab import benchmark
+    from .bluezone_wave_dispatch import dispatch_seed
 
     source = directory / 'seed-source'
     subprocess.run(['git', '-c', 'protocol.file.allow=always', 'clone', '--no-local', '--quiet', '--',
@@ -289,8 +289,7 @@ def qualify(directory, fresh, gpus, vram_limit):
                    check=True, timeout=120, capture_output=True)
     _build_pin(source, fresh.seed_binary, fresh.identity['seed'])
     qualification = directory / 'qualification'
-    qualification.mkdir()
-    rows = benchmark(qualification, fresh.files, gpus, [fresh.seed], vram_limit, fresh=fresh.identity)
+    rows = dispatch_seed(directory, fresh, gpus, vram_limit, attempt_id=attempt_id)
     baseline, = [row for row in rows if row.get('role') == 'baseline']
     seed, = [row for row in rows if row['id'] == fresh.seed['id']]
     if not seed['parity']:

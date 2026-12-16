@@ -25,6 +25,7 @@ BackendKind = Literal['local_bluezone', 'remote_spark']
 JobState = Literal['queued', 'leased', 'running', 'completed', 'failed', 'cancelled']
 ResultState = Literal['running', 'completed', 'failed', 'cancelled']
 _TERMINAL = {'completed', 'failed', 'cancelled'}
+_INTERRUPTED = 'Dispatcher stopped before the backend recorded a receipt'
 
 
 @dataclass(frozen=True)
@@ -94,13 +95,20 @@ class BluezoneLocalLabBackend:
     """Invoke a synchronous runner while holding the provisioned Bluezone GPU locks.
 
     The runner receives the assigned physical GPU UUIDs in the job and returns a
-    JSON receipt. Existing Bluezone code may acquire those same locks inside the
-    runner on the calling thread.
+    JSON receipt or a terminal result with its receipt. Existing Bluezone code
+    may acquire those same locks inside the runner on the calling thread.
     """
 
-    def __init__(self, runner: Callable[[LabJob], dict] | None, *, lock_dir=None):
+    def __init__(self, runner: Callable[[LabJob], dict | LabResult] | None, *, lock_dir=None):
         self.runner = runner
         self.lock_dir = lock_dir
+        # A wave runner owns its staged inputs and reconciles interrupted Manager requests.
+        task = getattr(runner, 'wave_task_id', None)
+        self.wave_task_id = task if isinstance(task, str) and task.strip() else None
+        self.replay_submission = self.wave_task_id is not None
+
+    def accepts(self, payload):
+        return payload.get('bluezone_wave_task') == self.wave_task_id
 
     def submit(self, job: LabJob) -> LabResult:
         if self.runner is None:
@@ -112,7 +120,12 @@ class BluezoneLocalLabBackend:
                 stack.enter_context(share_gpu_locks(job.assigned_gpus, lock_dir=self.lock_dir))
             except GpuLeaseBusy as exc:
                 raise _LocalContention(exc.gpu) from exc
-            return LabResult('completed', self.runner(job))
+            result = self.runner(job)
+            if isinstance(result, LabResult):
+                if result.state not in _TERMINAL:
+                    raise ValueError('A synchronous Bluezone runner must return a terminal result')
+                return result
+            return LabResult('completed', result)
 
     def poll(self, job: LabJob) -> LabResult | None:
         return None  # The local runner always produces a terminal result in submit.
@@ -262,6 +275,10 @@ def _json(value):
     return json.dumps(value, allow_nan=False)
 
 
+def _job_id(key):
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def _job(row):
     fields = dict(row)
     for key in ('payload', 'assigned_gpus', 'receipt'):
@@ -300,17 +317,32 @@ class HeterogeneousLabDispatcher:
         if existing != (target, backend):
             raise ValueError(f'Target {target.target_id} is already registered')
 
-    def enqueue(self, campaign_id, wave_id, target_profile, model_id, payload, *, priority=0, required_gpus=1) -> LabJob:
+    def enqueue(self, campaign_id, wave_id, target_profile, model_id, payload, *, priority=0, required_gpus=1,
+                idempotency_key=None) -> LabJob:
         if not all(isinstance(value, str) and value for value in (campaign_id, wave_id, target_profile, model_id)):
             raise ValueError('Campaign, wave, target profile and model IDs must be nonempty strings')
         if not isinstance(payload, dict) or type(priority) is not int:
             raise ValueError('A Lab job requires an object payload and integer priority')
         if type(required_gpus) is not int or required_gpus < 1:
             raise ValueError('required_gpus must be a positive integer')
-        if target_profile in self._targets and required_gpus > len(self._targets[target_profile][0].gpu_ids):
-            raise ValueError(f'{target_profile} cannot provide {required_gpus} GPUs')
-        job_id, stamp = uuid4().hex, now()
+        if target_profile == 'bluezone-sm89' and 'bluezone_wave_task' in payload:
+            task = payload['bluezone_wave_task']
+            if not isinstance(task, str) or not task.strip():
+                raise ValueError('bluezone_wave_task must be a nonempty string')
+        if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
+            raise ValueError('idempotency_key must be a nonempty string')
+        job_id = uuid4().hex if idempotency_key is None else _job_id(idempotency_key)
+        stamp = now()
         with self._db(write=True) as db:
+            if idempotency_key is not None and (prior := self._get(db, job_id)):
+                # Compare the serialized payload so true and 1 remain distinct.
+                if ((prior.campaign_id, prior.wave_id, prior.target_profile, prior.model_id, prior.priority,
+                     prior.required_gpus) != (campaign_id, wave_id, target_profile, model_id, priority, required_gpus)
+                        or json.dumps(prior.payload, sort_keys=True) != json.dumps(payload, sort_keys=True)):
+                    raise ValueError('idempotency_key already belongs to a different Lab job')
+                return prior
+            if target_profile in self._targets and required_gpus > len(self._targets[target_profile][0].gpu_ids):
+                raise ValueError(f'{target_profile} cannot provide {required_gpus} GPUs')
             db.execute("""INSERT INTO jobs (job_id, campaign_id, wave_id, target_profile, model_id, priority,
                           payload, required_gpus, state, created_at, updated_at)
                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
@@ -327,6 +359,15 @@ class HeterogeneousLabDispatcher:
         with self._db() as db:
             return self._get(db, job_id)
 
+    def abandon_bluezone_wave(self, task_id):
+        """Retire an exited Cockpit attempt without disturbing another runner or a committed receipt."""
+        with ExitStack() as stack, self._db(write=True) as db:
+            job = self._get(db, _job_id(task_id))
+            if (job is None or job.state in _TERMINAL or job.target_profile != 'bluezone-sm89'
+                    or job.payload.get('bluezone_wave_task') != task_id or not self._try_lock(job.job_id, stack)):
+                return
+            self._finish_locked(db, job, LabResult('failed', error='Cockpit worker stopped before dispatch finished'))
+
     def _try_lock(self, job_id, stack):
         # Open, lock and unlink guard files only under the queue's write transaction.
         # A crash drops flock ownership, while SQLite retains the reservation to reconcile.
@@ -339,16 +380,19 @@ class HeterogeneousLabDispatcher:
             stack.enter_context(attempt.pop_all())
         return True
 
-    def _claim(self, stack, unavailable):
+    def _claim(self, stack, unavailable, target_profile):
         with self._db(write=True) as db:
             leased = {}
             for row in db.execute('SELECT target_id, gpu_id FROM gpu_leases'):
                 leased.setdefault(row['target_id'], set()).add(row['gpu_id'])
-            for row in db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, rowid"):
+            for row in db.execute("""SELECT * FROM jobs WHERE state='queued' AND (? IS NULL OR target_profile=?)
+                                     ORDER BY priority DESC, rowid""", (target_profile, target_profile)):
                 target_id = row['target_profile']
                 if target_id not in self._targets:
                     continue
                 target, backend = self._targets[target_id]
+                if isinstance(backend, BluezoneLocalLabBackend) and not backend.accepts(json.loads(row['payload'])):
+                    continue
                 busy = leased.get(target_id, set()) | unavailable.get(target_id, set())
                 gpus = [gpu for gpu in target.gpu_ids if gpu not in busy][:row['required_gpus']]
                 if len(gpus) != row['required_gpus'] or not self._try_lock(row['job_id'], stack):
@@ -362,25 +406,28 @@ class HeterogeneousLabDispatcher:
         return None
 
     def _finish(self, job, result):
+        with self._db(write=True) as db:
+            return self._finish_locked(db, job, result)
+
+    def _finish_locked(self, db, job, result):
         terminal = result is None or result.state in _TERMINAL
         stamp = now()
-        with self._db(write=True) as db:
-            if result is None:
-                db.execute("""UPDATE jobs SET state='queued', assigned_target=NULL, assigned_gpus='[]',
-                              updated_at=?, leased_at=NULL, started_at=NULL WHERE job_id=?""", (stamp, job.job_id))
-            else:
-                db.execute("""UPDATE jobs SET state=?, receipt=?, error=?, updated_at=?, finished_at=?
-                              WHERE job_id=?""", (result.state, _json(result.receipt) if result.receipt is not None else None,
-                                                  result.error, stamp, stamp if terminal else None, job.job_id))
-            if terminal or result.delegated:
-                db.execute('DELETE FROM gpu_leases WHERE job_id=?', (job.job_id,))
-            if not terminal and result.delegated:
-                # Commit the receipt and release the admission slot atomically.
-                # Keep the job running so restart recovery can still collect it.
-                db.execute("UPDATE jobs SET assigned_gpus='[]', leased_at=NULL WHERE job_id=?", (job.job_id,))
-            if terminal:
-                (self._locks / job.job_id).unlink(missing_ok=True)
-            return self._get(db, job.job_id)
+        if result is None:
+            db.execute("""UPDATE jobs SET state='queued', assigned_target=NULL, assigned_gpus='[]',
+                          updated_at=?, leased_at=NULL, started_at=NULL WHERE job_id=?""", (stamp, job.job_id))
+        else:
+            db.execute("""UPDATE jobs SET state=?, receipt=?, error=?, updated_at=?, finished_at=?
+                          WHERE job_id=?""", (result.state, _json(result.receipt) if result.receipt is not None else None,
+                                              result.error, stamp, stamp if terminal else None, job.job_id))
+        if terminal or result.delegated:
+            db.execute('DELETE FROM gpu_leases WHERE job_id=?', (job.job_id,))
+        if not terminal and result.delegated:
+            # Commit the receipt and release the admission slot atomically.
+            # Keep the job running so restart recovery can still collect it.
+            db.execute("UPDATE jobs SET assigned_gpus='[]', leased_at=NULL WHERE job_id=?", (job.job_id,))
+        if terminal:
+            (self._locks / job.job_id).unlink(missing_ok=True)
+        return self._get(db, job.job_id)
 
     def _operate(self, job, backend, *, fresh=False):
         result = None
@@ -398,7 +445,7 @@ class HeterogeneousLabDispatcher:
                     job = self._get(db, job.job_id)
                 result = backend.submit(job)
             else:
-                result = LabResult('failed', error='Dispatcher stopped before the backend recorded a receipt')
+                result = LabResult('failed', error=_INTERRUPTED)
             if (not isinstance(result, LabResult) or result.state not in _TERMINAL | {'running'}
                     or (result.receipt is not None and not isinstance(result.receipt, dict))
                     or (result.state == 'running' and result.receipt is None)):
@@ -417,9 +464,11 @@ class HeterogeneousLabDispatcher:
                 job = self._finish(job, result)
         return job, busy
 
-    def _refresh(self):
+    def _refresh(self, target_profile):
         with self._db() as db:
-            active = [row['job_id'] for row in db.execute("SELECT job_id FROM jobs WHERE state IN ('leased', 'running')")]
+            active = [row['job_id'] for row in db.execute(
+                "SELECT job_id FROM jobs WHERE state IN ('leased', 'running') AND (? IS NULL OR assigned_target=?)",
+                (target_profile, target_profile))]
         updated = None
         for job_id in active:
             with ExitStack() as stack:
@@ -429,27 +478,35 @@ class HeterogeneousLabDispatcher:
                             or not self._try_lock(job_id, stack)):
                         continue
                     _, backend = self._targets[job.assigned_target]
-                # The running transition is committed before entering the backend.
-                if job.state == 'leased':
-                    self._finish(job, None)
-                    continue
+                    # Resolve abandoned leases in this transaction so a concurrent
+                    # Cockpit retirement cannot race with a requeue.
+                    if job.state == 'leased':
+                        self._finish_locked(db, job, None)
+                        continue
+                    if isinstance(backend, BluezoneLocalLabBackend) and not backend.accepts(job.payload):
+                        # Only the wave's own runner may reconcile the request.
+                        # Ordinary callbacks cannot be retried safely.
+                        result = None if job.payload.get('bluezone_wave_task') else LabResult('failed', error=_INTERRUPTED)
+                        self._finish_locked(db, job, result)
+                        continue
                 observed, _ = self._operate(job, backend)
                 if observed is not None:
                     updated = observed
         return updated
 
-    def dispatch_next(self) -> LabJob | None:
+    def dispatch_next(self, *, target_profile=None) -> LabJob | None:
         """Collect active work and submit one eligible job in priority/FIFO order.
 
+        Setting target_profile restricts both polling and submission to that profile.
         Return the submitted job, or an active job update if no queued job can
         run. Direct Spark jobs hold the slot until completion. With a device
         queue the Manager owns GPU scheduling after durable admission.
         """
-        updated = self._refresh()
+        updated = self._refresh(target_profile)
         unavailable = {}
         while True:
             with ExitStack() as stack:
-                claimed = self._claim(stack, unavailable)
+                claimed = self._claim(stack, unavailable, target_profile)
                 if claimed is None:
                     return updated
                 job, backend = claimed
@@ -479,13 +536,13 @@ class HeterogeneousLabDispatcher:
         return dict(queue_depth=sum(queued.values()), active_leases=active, targets=targets)
 
 
-def default_dispatcher(db_path, *, bluezone_runner=None, spark_mailbox=None, factory_home=None):
+def default_dispatcher(db_path=None, *, bluezone_runner=None, spark_mailbox=None, factory_home=None):
     """Build the default inventory without contacting the GPU driver or Spark.
 
     FACTORY_BLUEZONE_GPU_IDS supplies comma-separated GPU UUIDs. Without it, use
     the two provisioned UUID lock files from FACTORY_GPU_LOCK_DIR when available.
-    FACTORY_SPARK_GPU_ID defaults to '0'. Spark uses the normal Lab Manager URL
-    and token settings. Supply the synchronous Bluezone runner at construction.
+    FACTORY_SPARK_GPU_ID names the admission slot. The Manager assigns the devices.
+    FACTORY_LAB_DISPATCH_DB overrides the shared queue in the Factory home.
     """
     lock_dir = os.environ.get('FACTORY_GPU_LOCK_DIR')
     configured = os.environ.get('FACTORY_BLUEZONE_GPU_IDS')
@@ -502,6 +559,8 @@ def default_dispatcher(db_path, *, bluezone_runner=None, spark_mailbox=None, fac
         configured_mailbox = os.environ.get('FACTORY_LAB_MAILBOX', '')
         if configured_mailbox.startswith(('http://', 'https://')):
             endpoint = configured_mailbox
+    if db_path is None:
+        db_path = os.environ.get('FACTORY_LAB_DISPATCH_DB') or home_path(factory_home) / 'lab-dispatch.sqlite'
     dispatcher = HeterogeneousLabDispatcher(db_path)
     dispatcher.register_target(
         LabTarget('bluezone-sm89', 'local_bluezone', bluezone_ids, 16376, capabilities={'granite', 'nsys', 'ncu'}),
