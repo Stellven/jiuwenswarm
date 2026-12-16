@@ -106,15 +106,18 @@ def check_isolation():
         raise RuntimeError('Bluezone lab could not start the required isolated process')
 
 
-def lab_python(module, arguments, *, readonly=(), writable=(), devices=(), timeout):
+def lab_command(module, arguments, *, readonly=(), writable=(), devices=()):
     package = Path(__file__).resolve().parents[1]
     runtime = {Path(sys.base_prefix), Path(sys.prefix)}
     mounts = [package, *sorted(path for path in runtime if not path.is_relative_to('/usr')), *readonly]
     args = sandbox(readonly=mounts, writable=writable, devices=devices)
+    return [*args, '--setenv', 'PYTHONPATH', os.pathsep.join((str(package.parent), sysconfig.get_path('purelib'))),
+            '--', str(Path(sys.executable).resolve()), '-m', module, *map(str, arguments)]
+
+
+def lab_python(module, arguments, *, readonly=(), writable=(), devices=(), timeout):
     result = subprocess.run(
-        [*args, '--setenv', 'PYTHONPATH', os.pathsep.join((str(package.parent), sysconfig.get_path('purelib'))),
-         '--', str(Path(sys.executable).resolve()),
-         '-m', module, *map(str, arguments)],
+        lab_command(module, arguments, readonly=readonly, writable=writable, devices=devices),
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
     )
     if result.returncode:

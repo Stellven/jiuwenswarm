@@ -372,6 +372,8 @@ export interface CdrWaveCandidate {
   comparison_text: string;
   parity: boolean | null;
   stage1: boolean | null;
+  screen_status?: string;
+  screen_ok?: boolean | null;
   eligible: boolean;
   is_pareto: boolean;
   stack: { C: string; D: string; R: string };
@@ -798,6 +800,7 @@ const candidate = fields({
   ci95: nullable((value) => Array.isArray(value) && value.length === 2 && value.every(number)),
   comparison_baseline: nullable(string), comparison_text: string,
   control: boolean, evaluated: boolean, parity: nullable(boolean), stage1: nullable(boolean),
+  screen_status: optional(string), screen_ok: optional(nullable(boolean)),
   eligible: boolean, is_pareto: boolean,
   benchmark_provenance: optional(provenance), ttft_provenance: optional(provenance),
   stock_comparison: optional(nullable(stockComparison)), kernel_profile: optional(kernelSummary),

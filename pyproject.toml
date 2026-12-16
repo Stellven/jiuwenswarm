@@ -172,6 +172,7 @@ namespaces = false
 "*" = ["LICENSE"]
 jiuwenswarm = [
     "factory/AGENT.md",
+    "factory/bluezone_resident.cpp",
     "factory/ccs/**/*",
     "factory/lab_control/README.md",
     "factory/labkit/**/*",

@@ -15,6 +15,7 @@ import {
   buildCockpitArtifact,
   buildContinuousRunSchedule,
   buildHillClimbTrajectory,
+  candidateDecodeLabel,
   computeDualLogLogRoofline,
   computeNormalizedRooflineGeometry,
   computeWaveDualLogLogRoofline,
@@ -28,6 +29,17 @@ import {
   resolveActiveHardwareProfile,
   rooflineRampPct,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
+
+test('only candidates still awaiting execution show Planned', () => {
+  const row = { decode_tok_s: null, evaluated: false };
+  assert.equal(candidateDecodeLabel(row), 'Planned');
+  assert.equal(candidateDecodeLabel({ ...row, evaluated: true }), 'Unavailable');
+  for (const screen_status of ['screened_out', 'screen_failed', 'screen_error', 'quality_pending', 'duplicate_runtime']) {
+    assert.equal(candidateDecodeLabel({ ...row, screen_status }), '—');
+  }
+  assert.equal(candidateDecodeLabel({ ...row, screen_status: 'tier1_only', tier1_decode_tok_s: 20 }), '20.0 tok/s (Tier 1)');
+  assert.equal(candidateDecodeLabel({ ...row, screen_status: 'certified', decode_tok_s: 30 }), '30.0 tok/s');
+});
 
 const clientTiming = {
   kind: 'historical_measured', unit: 'ms', timing_source: 'client_stream_first_token',

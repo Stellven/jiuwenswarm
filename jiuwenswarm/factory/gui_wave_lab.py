@@ -10,11 +10,11 @@ import subprocess
 import sys
 import time
 from threading import Event, Thread
-from urllib.request import Request
 from pathlib import Path
 
-from .capability_capsules.cuda_op_timer.run import HTTP, _fetch
+from .capability_capsules.cuda_op_timer.run import _fetch
 from .gui_wave_isolation import gpu_locks, lab_python
+from . import bluezone_screen as screening
 
 PORT = 5175
 _LONG_CONTEXT_DOC = "\n".join(
@@ -82,33 +82,8 @@ WORKLOADS = [
 ]
 
 
-def _client_timings(endpoint, payload, expected):
-    request = Request(endpoint + '/completion', data=json.dumps(dict(payload, stream=True)).encode(),
-                      headers={'Content-Type': 'application/json'})
-    started = time.monotonic()
-    arrivals = []
-    text = []
-    with HTTP.open(request, timeout=110) as response:
-        for line in response:
-            if time.monotonic() - started > 110:
-                raise ValueError('Streaming completion exceeded its time budget')
-            if not line.startswith(b'data: '):
-                continue
-            event = json.loads(line[6:])
-            if event.get('stop') is True:
-                break
-            if event.get('tokens'):
-                arrivals.append(time.monotonic())
-            text.append(event['content'])
-        else:
-            raise ValueError('Streaming completion ended without a stop receipt')
-    if (len(arrivals) < 2 or ''.join(text) != expected['content']
-            or event.get('stop_type') != expected['stop_type'] or event.get('truncated')):
-        raise ValueError('Streaming timing run differs from the exact completion')
-    intervals = sorted((right - left) * 1000 for left, right in zip(arrivals, arrivals[1:]))
-    return {'ttft_ms': (arrivals[0] - started) * 1000,
-            'itl_p95_ms': intervals[math.ceil(.95 * len(intervals)) - 1],
-            'client_decode_tok_s': (len(arrivals) - 1) / (arrivals[-1] - arrivals[0])}
+def _client_timings(endpoint, payload, expected, *, record_drafts=False):
+    return screening.streamed_completion(endpoint, payload, expected=expected, record_drafts=record_drafts)
 
 
 def _payload(workload, warmup=False):
@@ -118,9 +93,15 @@ def _payload(workload, warmup=False):
     }
 
 
-def _completion(endpoint, workload, *, warmup=False):
+def _completion(endpoint, workload, *, warmup=False, single=False, record_drafts=False):
     name = workload['id']
     payload = _payload(workload, warmup)
+    if single and warmup:
+        payload['n_predict'] = screening.WINDOW
+    if single and not warmup:
+        sample = screening.streamed_completion(endpoint, payload)
+        if sample is not None:
+            return sample
     report = _fetch(endpoint + '/completion', payload, timeout=110)
     ids = report.get('tokens')
     speed = (report.get('timings') or {}).get('predicted_per_second')
@@ -130,8 +111,9 @@ def _completion(endpoint, workload, *, warmup=False):
             or report.get('stop') is not True or report.get('truncated')
             or type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0):
         raise ValueError(f'{name} returned no valid token stream or decode timing')
-    timings = {} if warmup else _client_timings(endpoint, payload, report)
+    timings = {} if warmup else _client_timings(endpoint, payload, report, record_drafts=record_drafts)
     return {'tokens': ids, 'text': report['content'], 'stop_type': report['stop_type'],
+            **({'sampling': 'legacy_fallback'} if single and not warmup else {}),
             'decode_tok_s': timings.get('client_decode_tok_s', speed), 'server_decode_tok_s': speed, **timings}
 
 
@@ -144,15 +126,42 @@ def _server(binary, inputs, gpu, host, runtime=None):
     command = [str(binary), '-m', str(inputs['model']), '-ngl', '99', '-c', '4096', '-np', '1',
                '-ctk', KV['k'], '-ctv', KV['v'], '--host', host, '--port', str(PORT)]
     if runtime:
-        from .fresh_bluezone import runtime_launch
-
-        args, switches = runtime_launch(runtime)
+        args, switches = screening.launch(runtime)
         command.extend(args)
         env.update(switches)
     return command, env
 
 
-def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None):
+def _ready(engine, endpoint, interval=0.2):
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline and engine.poll() is None:
+        try:
+            if _fetch(endpoint + '/health').get('status') == 'ok':
+                return
+        except OSError:
+            pass
+        time.sleep(interval)
+    code = engine.poll()
+    reason = 'timeout' if code is None else f'exit={code}'
+    raise RuntimeError(f'llama-server did not become healthy on {endpoint} ({reason})')
+
+
+def _measure_stage(endpoint, stage, stream_once, observe=lambda: None, *, record_drafts=False):
+    observe()
+    _completion(endpoint, WORKLOADS[0], warmup=True, single=stream_once)
+    observe()
+    samples = {}
+    short = stage == screening.SCREEN
+    for workload in (screening.probes(WORKLOADS) if short else WORKLOADS):
+        if short or workload['tier'] <= stage:
+            repeats = samples[workload['id']] = []
+            for _ in range(1 if short else stage):
+                repeats.append(_completion(endpoint, workload, single=stream_once, record_drafts=record_drafts))
+                observe()
+    return samples
+
+
+def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None, single=False):
     from .bluezone_runtime import loaded_libraries, verify_libraries
 
     if libraries is not None:
@@ -166,16 +175,7 @@ def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None):
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as engine:
         try:
-            deadline = time.monotonic() + 75
-            while time.monotonic() < deadline and engine.poll() is None:
-                try:
-                    if _fetch(endpoint + '/health').get('status') == 'ok':
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.2)
-            else:
-                raise RuntimeError(f'llama-server did not become healthy on {host}:{PORT}')
+            _ready(engine, endpoint)
             loaded, digests = {}, {}
 
             def observe_mappings():
@@ -185,16 +185,14 @@ def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None):
                         raise ValueError('Bluezone mapped code changed during measurement')
                     loaded.update(current)
 
-            observe_mappings()
-            _completion(endpoint, WORKLOADS[0], warmup=True)
-            observe_mappings()
-            samples = {}
-            for workload in WORKLOADS:
-                if workload['tier'] <= tier:
-                    repeats = samples[workload['id']] = []
-                    for _ in range(tier):
-                        repeats.append(_completion(endpoint, workload))
-                        observe_mappings()
+            def measure_stage(stage, stream_once):
+                return _measure_stage(endpoint, stage, stream_once, observe_mappings)
+
+            if tier in (screening.REFERENCES, screening.FORMAL_REFERENCES):
+                if runtime or libraries is not None or single:
+                    raise ValueError('Stock references require the unmodified managed baseline')
+                return screening.stock_references(measure_stage, include_screen=tier == screening.REFERENCES)
+            samples = measure_stage(tier, single)
             if libraries is None:
                 return samples
             verify_libraries(binary, app_libraries)
@@ -224,7 +222,8 @@ def _parity(samples, control):
 
 
 
-def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None, libraries=None):
+def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None, libraries=None, single=False,
+                    resident=None):
     done = Event()
     usage = []
     errors = []
@@ -240,25 +239,37 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 errors.append(exc)
                 return
-            if done.wait(0.5):
+            if done.wait(0.1 if resident else 0.5):
                 return
 
     monitor = Thread(target=sample_memory)
     monitor.start()
     try:
-        args = ('measure', binary, inputs['model'], inputs['cuda'], gpu, tier, json.dumps(runtime or {}))
+        args = ('measure-single' if single else 'measure', binary, inputs['model'], inputs['cuda'], gpu,
+                tier, json.dumps(runtime or {}))
         if libraries is not None:
             args += (json.dumps(libraries),)
-        samples = lab_python(
-            'jiuwenswarm.factory.gui_wave_lab', args,
-            readonly=(binary.parent, inputs['model'], inputs['cuda']),
-            devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
-        )
+        if resident:
+            card, candidate = resident
+            samples, visit = card.measure(candidate, inputs, gpu, device, tier)
+        else:
+            samples = lab_python(
+                'jiuwenswarm.factory.gui_wave_lab', args,
+                readonly=(binary.parent, inputs['model'], inputs['cuda']),
+                devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
+            )
+    except RuntimeError as exc:
+        if tier not in (screening.SCREEN, screening.REFERENCES, screening.FORMAL_REFERENCES):
+            raise
+        peak = f'{max(usage)} MiB' if usage else 'unavailable'
+        raise RuntimeError(f'{exc} (observed GPU peak {peak})') from exc
     finally:
         done.set()
         monitor.join()
     if errors or len(usage) < 2 or max(usage) > vram_limit:
         raise ValueError('Bluezone VRAM sampling failed or exceeded the target budget')
+    if resident:
+        return samples, max(usage), visit
     if libraries is not None:
         return samples['samples'], max(usage), samples['loaded_runtime_libraries']
     return samples, max(usage)
@@ -293,7 +304,9 @@ def validate_fresh_samples(samples, tier, peak, budget):
                 raise ValueError(f'Bluezone Tier-{tier} device receipt has invalid native samples for {workload}')
 
 
-def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None):
+def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
+              fast_screen=False, resident=False):
+    from . import bluezone_resident
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
@@ -304,7 +317,19 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     evidence.mkdir()
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
     quant = 'Q2_K'
+    fast_screen = fast_screen and release is None and fresh is None
+    resident = resident and release is None and fresh is None
+    managed_runtime = fast_screen or resident
+    if managed_runtime:
+        from .release_gate.contract import MODEL
+        if pins['model'] == MODEL['sha256']:
+            quant = MODEL['quant']
     receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
+    if resident:
+        receipt.update(quant=quant, kv=KV, resident=True)
+    if fast_screen:
+        receipt.update(quant=quant, kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
+                       screen_warmup={'workload': WORKLOADS[0]['id'], 'n_predict': screening.WINDOW})
     if release:
         from .release_gate.contract import MODEL, campaign_id, wave_scope
         from .release_gate.deployment import check_window
@@ -326,10 +351,11 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         quant = MODEL['quant']
         receipt.update(quant=quant, kv=KV, fresh_inputs=fresh, model_size=inputs['model'].stat().st_size)
     write_json(evidence / 'inputs.json', receipt)
+    references = {}
 
-    def measure_pair(pool, candidate, tier, stock=None):
+    def measure_pair(pool, candidate, tier, control=None):
         binary = candidate['binary']
-        if (release or fresh) and sha256_file(binary) != candidate['executable_sha256']:
+        if (release or fresh or managed_runtime) and sha256_file(binary) != candidate['executable_sha256']:
             raise ValueError('Lab executable differs from the admitted build')
         runtime = candidate.get('runtime', {})
         if fresh:
@@ -337,13 +363,36 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             verify_libraries(binary, app_libraries)
             libraries = {**app_libraries, **cuda_libraries}
             args = (runtime, libraries)
+        elif managed_runtime:
+            # Ngram state can be warm on the second completion. Keep the formal
+            # measurement protocol identical for the baseline and all finalists.
+            args = (runtime, None, tier == screening.SCREEN)
         else:
-            args = ()
+            args = (runtime,) if runtime and not release else ()
         elapsed = {}
 
         def measure(gpu, device):
             start = time.monotonic()
+            if managed_runtime and candidate is stock:
+                initial = screening.SCREEN if fast_screen else 1
+                if tier == initial:
+                    mode = screening.REFERENCES if fast_screen else screening.FORMAL_REFERENCES
+                    series, peak = _measure_on_gpu(binary, inputs, gpu, device, mode, vram_limit)
+                    for stage in (1, 2):
+                        validate_fresh_samples(series[str(stage)]['samples'], stage, peak, vram_limit)
+                    if not _parity(series['1']['samples'], series['2']['samples']):
+                        raise ValueError('Stock formal references differ across stages')
+                    # Charge startup and shutdown once. Peak VRAM covers the shared session.
+                    overhead = time.monotonic() - start - sum(row['seconds'] for row in series.values())
+                    references[gpu] = series, peak, max(0, overhead)
+                series, peak, overhead = references[gpu]
+                current = series[str(tier)]
+                elapsed[gpu] = current['seconds'] + (overhead if tier == initial else 0)
+                return current['samples'], peak
             try:
+                if sessions:
+                    return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit,
+                                           resident=(sessions.cards[gpu], candidate))
                 return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, *args)
             finally:
                 elapsed[gpu] = time.monotonic() - start
@@ -358,12 +407,27 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                     validate_fresh_samples(sample, tier, peak, vram_limit)
                     verify_trace(mappings, libraries, candidate['executable_sha256'])
                     loaded[gpu] = mappings
-                rows.append(sample_result(gpu, sample, peak, stock[gpu] if stock else sample))
+                elif managed_runtime and candidate is not stock and tier != screening.SCREEN:
+                    validate_fresh_samples(sample, tier, peak, vram_limit)
+                if tier == screening.SCREEN:
+                    expected = {item['id'] for item in screening.probes(WORKLOADS)}
+                    if (sample.keys() != expected or any(len(repeats) != 1 or
+                            len(repeats[0]['tokens']) != screening.WINDOW for repeats in sample.values())):
+                        raise ValueError('Incomplete Bluezone screen windows')
+                rows.append(sample_result(gpu, sample, peak, control[gpu] if control else sample))
+                if sessions and candidate is not stock:
+                    rows[-1]['resident'], = trace
                 samples[gpu] = sample
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                rows.append({'gpu': gpu, 'parity': False, 'error': str(exc)})
+                if managed_runtime and candidate is stock:
+                    raise RuntimeError(f'Stock reference failed on {gpu}: {exc}') from exc
+                rows.append({'gpu': gpu, 'parity': None if tier == screening.SCREEN else False, 'error': str(exc)})
             if not (release or fresh):
                 rows[-1]['gpu_seconds'] = elapsed[gpu]
+        if tier == screening.SCREEN and screening.requires_quality(
+                candidate.get('cdr_traits'), candidate.get('gate_policy')):
+            for row in rows:
+                row['parity'] = None
         measured = {'results': rows, 'samples': samples}
         if release:
             measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
@@ -376,16 +440,37 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                             executable_sha256=candidate['executable_sha256'], input_sha256=pins,
                             wave_id=directory.name, delivery=candidate.get('measurement_delivery'),
                             runtime_libraries=libraries, loaded_runtime_libraries=loaded)
-        write_json(evidence / f"{candidate['id']}-tier{tier}.json", measured)
+        if managed_runtime:
+            if sha256_file(binary) != candidate['executable_sha256']:
+                raise ValueError('Bluezone executable changed during measurement')
+            measured.update(id=candidate['id'], tier=tier, wave_id=directory.name, input_sha256=pins,
+                            executable_sha256=candidate['executable_sha256'], runtime=runtime,
+                            gate_policy=candidate.get('gate_policy', 'bit_exact'))
+        suffix = 'screen' if tier == screening.SCREEN else f'tier{tier}'
+        write_json(evidence / f"{candidate['id']}-{suffix}.json", measured)
         return rows, samples
 
     stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
-    if release or fresh:
+    if release or fresh or managed_runtime:
         stock['executable_sha256'] = pins['stock']
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
-    with gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool:
+    # bwrap --die-with-parent follows its spawning thread. Close the resident
+    # children before the pool threads exit, and release both GPU leases last.
+    with (gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool,
+          bluezone_resident.sessions(gpus, resident) as sessions):
+        if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
+            raise ValueError('Duplicate Bluezone candidate identity')
+        if fast_screen:
+            ordered = sessions.order(contenders) if sessions else contenders
+            screens, summary = screening.screen_wave(pool, measure_pair, stock, ordered, rank_finalists)
+            write_json(evidence / 'screening.json', summary)
+            contenders = [candidates[name] for name in summary['selected']]
+            if not contenders:
+                if any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
+                    raise ValueError('Wave model or stock executable changed during screening')
+                return list(screens.values())
         stock1, reference1 = measure_pair(pool, stock, 1)
         if not all(row['parity'] for row in stock1):
             raise RuntimeError('Tier-1 stock measurements failed on the GPU pair')
@@ -394,7 +479,11 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         if checkpoint:
             checkpoint([preliminary_stock])
         results = []
-        for candidate in contenders:
+        for candidate in (sessions.order(contenders) if sessions else contenders):
+            if resident and screening.requires_quality(candidate.get('cdr_traits'), candidate.get('gate_policy')):
+                results.append(dict(id=candidate['id'], quant=quant, status='quality_pending',
+                                    stage1_ok=None, parity=None, gpu_results={}))
+                continue
             rows, _ = measure_pair(pool, candidate, 1, reference1)
             passed = all(row['parity'] for row in rows)
             results.append({'id': candidate['id'], 'quant': quant, 'stage1_ok': passed,
@@ -418,6 +507,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             baseline = {'id': stock['id'], 'role': 'baseline', 'quant': quant, 'parity': True,
                         'stage1_ok': True, 'decode_tok_s': stock_rate,
                         'gpu_results': {'tier1': stock1, 'tier2': stock2}}
+            if sessions:
+                by_id = {row['id']: row for row in finalists}
+                finalists = [by_id[c['id']] for c in sessions.order([candidates[k] for k in by_id])]
             for row in finalists:
                 pair, _ = measure_pair(pool, candidates[row['id']], 2, reference2)
                 row['gpu_results']['tier2'] = pair
@@ -431,23 +523,42 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 if checkpoint:
                     checkpoint([*results, baseline])
             results.append(baseline)
-    if (release or fresh) and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
+    if resident and not fast_screen:
+        for result in results:
+            if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:
+                result.update(status='tier1_only', parity=None)
+    if fast_screen:
+        for result in results:
+            if result.get('role') == 'baseline':
+                result['gpu_results']['screen'] = summary['stock']
+                continue
+            name = result['id']
+            result['screen_ok'] = True
+            result['gpu_results']['screen'] = screens[name]['gpu_results']['screen']
+            if result['stage1_ok'] and 'tier2' not in result['gpu_results']:
+                result.update(status='tier1_only', parity=None)
+            else:
+                result['status'] = 'certified' if result['parity'] else 'validation_failed'
+            screens[name] = result
+        results = [*screens.values(), *(row for row in results if row.get('role') == 'baseline')]
+    if (release or fresh or managed_runtime) and any(sha256_file(inputs[name]) != digest for name, digest in pins.items()):
         raise ValueError('Wave model or stock executable changed during measurement')
     if fresh and cuda_library_manifest(inputs['cuda']) != cuda_libraries:
         raise ValueError('Bluezone CUDA runtime libraries changed during measurement')
     return results
 
 
-def rank_finalists(rows, stock):
+def rank_finalists(rows, stock, *, tier='tier1'):
     from .cc_scorecard import device_pairs, paired_effect
 
     ranked = []
     for row in rows:
-        if row['stage1_ok']:
-            delta = paired_effect(device_pairs(stock, row['gpu_results']['tier1']))
+        if tier == screening.SCREEN or row['stage1_ok']:
+            delta = paired_effect(device_pairs(stock, row['gpu_results'][tier]))
             if delta is not None:
                 ranked.append((-delta, row['id'], row))
-    return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:4]]
+    slots = screening.SHORTLIST if tier == screening.SCREEN else 4
+    return [row for _, _, row in sorted(ranked, key=lambda item: item[:2])[:slots]]
 
 
 def _build(bundle, cache, cuda, mode=None):
@@ -460,7 +571,7 @@ def _build(bundle, cache, cuda, mode=None):
     ], env={'PATH': f'{cuda / "bin"}:{{PATH}}'})
     record = assemble(bundle, cache, recipes={'source-only': recipe}, image=False,
                       build_env=dict(os.environ, LD_LIBRARY_PATH=str(cuda / 'lib64')))
-    if mode == 'fresh':
+    if mode in ('fresh', 'managed'):
         from .bluezone_runtime import library_manifest
         from .fresh_bluezone import RUNTIME_FILE, runtime_launch
         from .lab_build import _git
@@ -482,15 +593,25 @@ if __name__ == '__main__':
     if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
         raise OSError(ctypes.get_errno(), 'Unable to protect the isolated lab driver')
     action, *args = sys.argv[1:]
-    if action == 'build':
+    if action == 'link-resident':
+        from .bluezone_resident import link_driver
+        result = link_driver(*map(Path, args))
+    elif action == 'resident':
+        from .bluezone_resident import isolated
+        isolated(*map(Path, args[:3]), args[3])
+        sys.exit(0)
+    elif action == 'build':
         result = _build(*map(Path, args[:3]), *args[3:])
     elif action == 'profile':
         from .gui_kernel_profile import isolated
         result = isolated(*args)
-    elif action == 'measure':
+    elif action in ('measure', 'measure-single'):
         binary, model, cuda, gpu, tier, *runtime = args
+        if (action, tier) not in {('measure-single', screening.SCREEN), ('measure', screening.REFERENCES),
+                                 ('measure', screening.FORMAL_REFERENCES)}:
+            tier = int(tier)
         result = _measure(Path(binary), {'model': Path(model), 'cuda': Path(cuda)}, gpu, '127.0.0.2',
-                          int(tier), *(json.loads(value) for value in runtime))
+                          tier, *(json.loads(value) for value in runtime), single=action == 'measure-single')
     else:
         raise ValueError('Unknown isolated lab operation')
     print(json.dumps(result))

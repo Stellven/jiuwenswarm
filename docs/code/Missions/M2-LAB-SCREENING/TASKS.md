@@ -4,6 +4,7 @@ This program implements the screening funnel in [issue #226](https://github.com/
 
 | Task | Owner | Outcome | Evidence |
 | --- | --- | --- | --- |
+| [SCREENING-431](SCREENING-431/TASK.md) | Bluezone Lab | [#431](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/431) dual-GPU screening and candidate residency for managed waves (SCREENING-IF-003@r3) | [Checks](SCREENING-431/tasks.md) |
 | [RESIDENT-285](RESIDENT-285/TASK.md) | Lab Manager | [#285](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/285) opt-in GB10 resident A/B under the existing GPU job, optional prior #284 screening (RESIDENT-IF-001@r1) | [Checks](RESIDENT-285/tasks.md) |
 | [SCREENING-226](SCREENING-226/TASK.md) | Lab Manager | Stage 1 and 2A screening, held-out Stage 2B, verified pack staging, and pinned Scheduler exclusions (`SCREENING-IF-001@r2`) | [Work and verification](SCREENING-226/tasks.md) |
 | [SCREENING-284](SCREENING-284/TASK.md) | Lab Manager | [Issue #284](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/284) reuses the Stage 1 checks from SCREENING-226 for a bounded, opt-in llama.cpp decode screen (`SCREENING-IF-002@r1`) | [Work and verification](SCREENING-284/tasks.md) |

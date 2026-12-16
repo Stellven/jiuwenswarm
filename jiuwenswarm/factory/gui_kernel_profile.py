@@ -13,9 +13,9 @@ from . import kernel_profile as kp
 HOST = '127.0.0.2'
 
 
-def _command(binary, inputs, gpu):
+def _command(binary, inputs, gpu, runtime=None):
     from .gui_wave_lab import _server
-    return _server(binary, inputs, gpu, HOST)
+    return _server(binary, inputs, gpu, HOST, runtime)
 
 
 def _workload():
@@ -34,7 +34,8 @@ def isolated(binary, model, cuda, raw):
     context = job['context']
     if kp.file_digest(model) != context['model_sha256']:
         raise ValueError('diagnostic model changed')
-    command, env = _command(Path(binary), dict(model=Path(model), cuda=Path(cuda)), context['gpu_uuid'])
+    command, env = _command(Path(binary), dict(model=Path(model), cuda=Path(cuda)), context['gpu_uuid'],
+                            job.get('runtime'))
     env['HOME'] = '/tmp'
     return kp.collect(context, job['tier'], command, env, f'http://{HOST}:{PORT}',
                       _workload()[1], job['tokens'])
@@ -80,13 +81,19 @@ def _identity(directory, candidate, gpu):
     tokens = samples['samples'][gpu][workload][0]['tokens'][:33]
     if len(tokens) < 2 or any(type(t) is not int or t < 0 for t in tokens):
         raise ValueError('unverified decode tokens')
-    command, _ = _command(Path('engine'), dict(model='model', cuda=Path('cuda')), gpu)
+    managed_runtime = handoff.get('fast_screen') or handoff.get('resident')
+    runtime = delivery.get('runtime') if managed_runtime else None
+    if managed_runtime and (runtime is None or samples.get('runtime') != runtime):
+        raise ValueError('profile runtime differs from measured candidate')
+    command, _ = _command(Path('engine'), dict(model='model', cuda=Path('cuda')), gpu, runtime)
     context = dict(candidate_id=candidate, target_profile=handoff['target_profile'], gpu_uuid=gpu,
                    executable_sha256=delivery['executable_sha256'], model_sha256=pins['sha256']['model'],
-                   launch_sha256=kp.digest(command), workload_sha256=kp.workload_digest(payload),
+                   launch_sha256=kp.digest([command, runtime] if runtime else command),
+                   workload_sha256=kp.workload_digest(payload),
                    parent_sha256=kp.digest([handoff, board, pins, samples]))
     kp.validate_context(context)
     return dict(context=context, tokens=tokens, quant=delivery.get('quant'), winner=ranked[0]['id'] == candidate,
+                **({'runtime': runtime} if runtime else {}),
                 tier=options['profile_tier'] if ranked[0]['id'] == candidate else 'tier3a')
 
 

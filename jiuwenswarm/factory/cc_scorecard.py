@@ -306,7 +306,9 @@ def certified_receipts(store, target_profile, *, campaign_id=None, before=None):
         if (hashlib.sha256(encoded(evidence).encode()).hexdigest() == marker['dispatch_sha256']
                 and all(row['wave_number'] == number for row in evidence)
                 and (marker.get('performance_certified') is True
-                     or all(row['control_tok_s'] is None and
-                            (not row['build_passed'] or row['parity_passed'] is False) for row in evidence))):
+                     # A diagnostic wave can include unranked work. It can never
+                     # supply passing parity or a throughput comparison.
+                     or all(row['control_tok_s'] is None and row['candidate_tok_s'] is None
+                            and row['parity_passed'] is not True for row in evidence))):
             rows.extend(evidence)
     return sorted(rows, key=lambda row: (row['wave_number'], row['dispatch_id']))
