@@ -149,7 +149,7 @@ def run_cdr_selection(
         {
             'name': s.name,
             'dimension': variant_matrix._slot_dimension(s),
-            'allowed_globs': list(s.allowed_globs),
+            'allowed_globs': list(s.owned_paths),
             'options': [
                 {
                     'name': o.name,
