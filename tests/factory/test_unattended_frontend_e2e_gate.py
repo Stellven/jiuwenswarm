@@ -66,7 +66,10 @@ def _native_receipts(directory, campaign, shape):
     assert request['kv_cache'] == report['model']['kv']['k'] == report['model']['kv']['v'] == 'f16'
     assert sha256(board_path.read_bytes()).hexdigest() == report['leaderboard_sha256']
     assert report['results'] == board['results']
-    assert all(row['stage1_ok'] is True and row['parity'] is True for row in report['results'])
+    measured_candidates = [row for row in report['results'] if row.get('role') != 'baseline' and row.get('status') != 'build_failed']
+    assert measured_candidates, 'At least one candidate must compile and be measured in Lab'
+    assert all(row['stage1_ok'] is True and row['parity'] is True
+               for row in report['results'] if row.get('status') != 'build_failed')
     fresh_bluezone_evidence.certify(directory, handoff, board, request[fresh_bluezone.MODE], result)
 
     for batch in handoff['pipeline']:
@@ -103,6 +106,9 @@ def _native_receipts(directory, campaign, shape):
 
     for delivery in handoff['deliveries']:
         build = _read(directory / 'builds' / f"{delivery['combo_id']}.json")
+        if build.get('status') == 'build_failed':
+            assert delivery.get('executable_sha256') is None
+            continue
         executable = Path(build['app']) / 'llama-server'
         assert executable.resolve().is_relative_to(directory / 'builds')
         assert lab_build.sha256_file(executable) == build['executable_sha256'] == delivery['executable_sha256']

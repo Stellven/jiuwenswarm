@@ -254,6 +254,11 @@ def certify(directory, handoff, board, expected_inputs, result):
                 raise ValueError('Bluezone summary changed an original cell or its admitted source')
             build_path = _inside(directory, directory / 'builds' / f"{row['id']}.json")
             build = read_object(build_path)
+            if row.get('status') == 'build_failed':
+                if (build.get('status') != 'build_failed' or build.get('cell') != native['cell']
+                        or delivery.get('executable_sha256') is not None):
+                    raise ValueError('Bluezone failed build receipt differs from the admitted cell')
+                continue
             executable = _inside(directory / 'builds' / f".{row['id']}", Path(build['app']) / 'llama-server')
             if (build['schema'] != lab_build.BUILD or build['status'] != 'succeeded' or build['image_built'] is not False
                     or build['recipe'] != 'source-only' or build['cell'] != native['cell'] or build['delivery'] != binding
