@@ -251,7 +251,7 @@ def _route(store, task_id, capability, packet, inputs):
             return {'analysis':intake(contract)}
         if operation == 'ab_submit':
             required = {'base_image', 'candidate_image', 'base_env', 'candidate_env', 'rounds', 'idem_key', 'component'}
-            fields(inputs, required | {'contract_id', 'node_id'}, required)
+            fields(inputs, required | {'contract_id', 'node_id', 'resident_comparison'}, required)
             return manager.ab_submit(task_id, **inputs)
         if operation == 'submit':
             fields(inputs, {'image', 'build_attempt_id', 'contract_id', 'run_config', 'idem_key', 'node_id'},

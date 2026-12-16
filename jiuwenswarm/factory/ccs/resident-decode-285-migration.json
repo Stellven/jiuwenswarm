@@ -1,0 +1,18 @@
+{
+  "format": "factory-cc-migration/1",
+  "releases": [
+    {
+      "path": "lab_client/cc.yaml",
+      "from_version": "1.2.6",
+      "from_release": "e6d4a763cc351a1f14d0a82002b2f0f78343186bda6b5f1e6c62cb62895cf957",
+      "from_commit": "b24537dd38366ae154c30d2236698dd38d41da97",
+      "to_version": "1.2.7",
+      "to_release": "4973f1e3a20002edc9dc941ca29192a593feb4345c90f606c4c896df39984835",
+      "changed_files": [
+        "cc.yaml"
+      ],
+      "unrecorded_versions": [],
+      "reason": "Allow explicit GB10 resident decode screening through Lab Client (#285)"
+    }
+  ]
+}

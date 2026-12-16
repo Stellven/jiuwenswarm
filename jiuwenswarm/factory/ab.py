@@ -11,7 +11,7 @@ import runpy
 import sys
 import time
 
-from . import components, contract as contracts
+from . import components, contract as contracts, resident_ab
 from .config import AB_GATE, LAB_TIMEOUT
 from .store import encoded
 
@@ -21,29 +21,88 @@ def environment(contract, requested):
 
 
 def submit(manager, task_id, base_image, candidate_image, base_env, candidate_env,
-           rounds, idem_key, component, contract_id=None, node_id=None):
+           rounds, idem_key, component, contract_id=None, node_id=None, resident_comparison=None, *, retry_attempt=None):
     task = manager.store.get_task(task_id)
     contract_id = contract_id or task.get('contract_id')
-    contract = dict(contracts.load_for_task(task, contract_id))
+    contract = contracts.load_for_task(task, contract_id)
     if contract.get('external_execution_only'):
         raise ValueError('Contract requires external bin/capped execution; factory A/B launch is disabled')
     if contract.get('adapter') == 'strata-v1':
         raise ValueError('Strata repeatability contract is non-scoring; use methodology.ablation to propose a separately approved comparison contract')
-    if not contracts.reference_info(contract).get('stdout_sha256'):
-        raise ValueError('Operator must freeze the contract reference before A/B scoring')
-    material = components.load(component)
-    if material.get('kind') == 'builder_spec':
-        raise ValueError('A/B submission requires a patch-bearing component')
-    if type(rounds) is not int or not 1 <= rounds <= 100:
-        raise ValueError('rounds must be an integer in 1..100')
-    envs = [environment(contract, e) for e in (base_env, candidate_env)]
-    if any(e.get('LLAMA_EXPERT_FILL_DIAG') == '1' for e in envs):
-        raise ValueError('DIAG=1 is explain-only; use a lab run, then untraced ABBA for scoring')
+    policy = None
+    if resident_comparison is not None:
+        policy = resident_ab.policy_for(task, contract, resident_comparison, component, rounds, base_env, candidate_env)
+    else:
+        resident_ab.require_ordinary_contract(contract)
+        if not contracts.reference_info(contract).get('stdout_sha256'):
+            raise ValueError('Operator must freeze the contract reference before A/B scoring')
+        material = components.load(component)
+        if material.get('kind') == 'builder_spec':
+            raise ValueError('A/B submission requires a patch-bearing component')
+        if type(rounds) is not int or not 1 <= rounds <= 100:
+            raise ValueError('rounds must be an integer in 1..100')
+        envs = [environment(contract, e) for e in (base_env, candidate_env)]
+        if any(e.get('LLAMA_EXPERT_FILL_DIAG') == '1' for e in envs):
+            raise ValueError('DIAG=1 is explain-only; use a lab run, then untraced ABBA for scoring')
     admissions = []
     for image in (base_image, candidate_image):
         if not isinstance(image, dict) or set(image) != {'tag', 'id', 'build_attempt_id'}:
             raise ValueError('Each A/B image requires tag, id and build_attempt_id')
         admissions.append(manager.admit(task_id, {k: image[k] for k in ('tag', 'id')}, image['build_attempt_id']))
+    if policy:
+        spec = resident_ab.bind(manager.store, task, contract, admissions, resident_comparison, policy)
+        request = dict(mode='ab', resident=True, contract=dict(contract), component=component, spec=spec,
+                       admissions=dict(zip(('base', 'candidate'), admissions)))
+        if not task.get('contract_id'):
+            # A task can pin the digest while the client supplies the contract path.
+            request['contract_path'] = str(contract.path)
+    else:
+        request = _isolated_request(manager, dict(contract), admissions, envs, rounds, material, component)
+    if node_id is not None:
+        request['node_id'] = node_id
+    if retry_attempt is not None and encoded(request) != encoded(retry_attempt['request']):
+        raise resident_ab.Ineligible('The admitted comparison changed. Submit a new screening request.')
+    digest = hashlib.sha256(encoded(request).encode()).hexdigest()
+    config = manager.spool_root / 'configs' / (digest + '.json')
+    if not config.exists():
+        contracts.atomic_json(config, request)
+    elif policy and encoded(json.loads(config.read_bytes())) != encoded(request):
+        raise resident_ab.Ineligible('Stored comparison configuration differs from the admitted request')
+    argv = [sys.executable, '-m', 'jiuwenswarm.factory.ab_runner', '--task', task_id,
+            '--run', '{attempt_id}', '--config', str(config), '--spool', str(manager.spool_root)]
+    env = dict(FACTORY_HOME=str(manager.store.home))
+    if policy:
+        return manager.jobs.submit(task_id, 'lab', request, idem_key, 'gpu', argv, policy['time_budget_s'] + 60,
+                                   env, retry_of=retry_attempt['attempt_id'] if retry_attempt else None)
+    for key in ('FACTORY_DOCKER', 'FACTORY_ABRUN', 'ABRUN_RUNNER', 'ABRUN_PREFLIGHT_RUNNER',
+                'ABRUN_PREFLIGHT_CACHE_DIR', 'FACTORY_OM_RUN'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return manager.jobs.submit(task_id, 'lab', request, idem_key, 'gpu', argv, LAB_TIMEOUT * 4 * rounds, env)
+
+
+def retry_resident(jobs, attempt, idem_key):
+    """Re-admit the original selection against today's pins before reserving another launch."""
+    from .manager import Manager
+
+    request = attempt['request']
+    argv = attempt['resources']['argv']
+    manager = Manager(jobs.store, argv[argv.index('--spool') + 1], jobs=jobs)
+    # Collect any interrupted attempt and perform owned cleanup before a new launch.
+    manager.status(attempt['attempt_id'])
+    plan = resident_ab.get_plan(request)
+    selection = {key: plan[key] for key in ('version', 'mode', 'baseline', 'candidate')}
+
+    def image(arm):
+        admission = request['admissions'][arm]
+        return dict(admission['image'], build_attempt_id=admission['build_attempt_id'])
+
+    return submit(manager, attempt['task_id'], image('base'), image('candidate'), {}, {},
+                  plan['rounds'], idem_key, request['component'], contract_id=request.get('contract_path'),
+                  node_id=request.get('node_id'), resident_comparison=selection, retry_attempt=attempt)
+
+
+def _isolated_request(manager, contract, admissions, envs, rounds, material, component):
     regexes = [c['regex'] for c in material['engagement_checks'] if c['source'] == 'stderr']
     spec = dict(id='ab', outdir_base=str(manager.spool_root / '{attempt_id}'), runner='om_run',
                 tool=contract['workload']['tool'], argv=contract['workload']['argv'],
@@ -59,23 +118,8 @@ def submit(manager, task_id, base_image, candidate_image, base_env, candidate_en
     if base_enabled and regexes:
         spec['arms']['base'].update(switch_regex=regexes, switch_regex_is_config=True)
     # There is no activation switch/log in patch 09: its obligation is sampled threads.
-    request = dict(mode='ab', contract=contract, component=component, component_material=material,
-                   admissions=dict(zip(('base', 'candidate'), admissions)), spec=spec)
-    if node_id is not None:
-        request['node_id'] = node_id
-    digest = hashlib.sha256(encoded(request).encode()).hexdigest()
-    config = manager.spool_root / 'configs' / (digest + '.json')
-    if not config.exists():
-        contracts.atomic_json(config, request)
-    argv = [sys.executable, '-m', 'jiuwenswarm.factory.ab_runner', '--task', task_id,
-            '--run', '{attempt_id}', '--config', str(config), '--spool', str(manager.spool_root)]
-    env = dict(FACTORY_HOME=str(manager.store.home))
-    for key in ('FACTORY_DOCKER', 'FACTORY_ABRUN', 'ABRUN_RUNNER', 'ABRUN_PREFLIGHT_RUNNER',
-                'ABRUN_PREFLIGHT_CACHE_DIR', 'FACTORY_OM_RUN'):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    return manager.jobs.submit(task_id, 'lab', request, idem_key, 'gpu', argv,
-                               LAB_TIMEOUT * 4 * rounds, env)
+    return dict(mode='ab', contract=contract, component=component, component_material=material,
+                admissions=dict(zip(('base', 'candidate'), admissions)), spec=spec)
 
 
 def gate_evaluate(grouped):
@@ -197,11 +241,16 @@ def ingest(manager, task_id, run_id, root):
                 raise UploadConflict('A/B manifest SHA256 mismatch')
             content[name] = data
         request = attempt['request']
+        if request.get('resident') and attempt['state'] not in {'succeeded', 'failed', 'cancelled'}:
+            raise ValueError('Resident upload requires a terminal queue result')
         if json.loads(content['config.json']) != dict(request, lab_run_id=run_id):
             raise ValueError('A/B configuration differs from submitted request')
         ack = dict(upload_id=run_id + ':upload', sha256=digest, ack_state='durable')
         if not previous:
-            values, evaluation, recomputed = analyse(request, content)
+            if request.get('resident'):
+                values, evaluation, recomputed = resident_ab.analyse(attempt, content, store=manager.store)
+            else:
+                values, evaluation, recomputed = analyse(request, content)
             refs = []
             for name, data in {'manifest.json': raw, **content}.items():
                 artifact = manager.store.put_artifact(task_id, run_id + ':' + name, data,
@@ -231,6 +280,8 @@ def ingest(manager, task_id, run_id, root):
 
 
 def acceptance(material, values, evaluation):
+    if values.get('purpose') == 'fast_screening':
+        return dict(type='screening', verdict='invalid', reasons=['Requires independent acceptance validation'])
     rule = material.get('acceptance', {'type': 'performance'})
     kind, reasons = rule['type'], []
     result = dict(type=kind, verdict='accept', reasons=reasons)

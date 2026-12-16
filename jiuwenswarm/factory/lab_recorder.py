@@ -188,7 +188,7 @@ def verify_boundary(info, intent, *, memory_bytes, cpus, environment):
 
 def run_container(argv, *, output, image, mounts=(), gpu=False, environment=None, protocol=None,
                   timeout_s=900, interval_ms=1000, guard_gib=8, memory_bytes=104*2**30, cpus=8,
-                  lease_root=None, output_limit=16*1024*1024):
+                  lease_root=None, output_limit=16*1024*1024, observe_gpu=None):
     if isinstance(protocol, (str, Path)):
         with Path(protocol).open('rb') as stream: protocol = stream.read(1024*1024+1)
     environment = dict(environment or {})
@@ -252,7 +252,13 @@ def run_container(argv, *, output, image, mounts=(), gpu=False, environment=None
                 now = time.monotonic()
                 if now-start >= timeout_s: report['reason'] = 'timeout'; break
                 if now >= next_sample:
-                    value = memory_sample(group, pid); journal.sample(value)
+                    value = memory_sample(group, pid)
+                    if observe_gpu is not None:
+                        value['gpu_processes'] = observe_gpu()
+                    journal.sample(value)
+                    if observe_gpu is not None and any(other != pid for other in value['gpu_processes']):
+                        report['reason'] = 'gpu_overlap'
+                        break
                     if value['available_bytes'] < guard_gib*2**30: report['reason'] = 'memory_guard'; break
                     if any(value['memory_events'].get(k, 0) for k in ('oom', 'oom_kill', 'oom_group_kill')):
                         report['reason'] = 'oom_event'; break

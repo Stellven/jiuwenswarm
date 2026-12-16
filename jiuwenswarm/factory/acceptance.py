@@ -201,6 +201,8 @@ def validate_promotion(
         attempt = attempts.get(acceptance_attempt_id)
         if attempt is None:
             raise ValueError(f'Promotion requires an existing acceptance attempt: {acceptance_attempt_id!r} not found')
+        if (attempt.get('request') or {}).get('resident'):
+            raise ValueError('Resident screening cannot be used as an acceptance attempt')
         if attempt.get('state') != 'succeeded':
             raise ValueError(f'Acceptance attempt {acceptance_attempt_id!r} did not succeed (state={attempt.get("state")!r})')
 
