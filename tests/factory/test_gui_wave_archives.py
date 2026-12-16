@@ -264,3 +264,51 @@ def test_retained_errors_are_safe_even_if_the_archive_is_missing(tmp_path):
     assert 'wave_attempts' not in public and 'private' not in json.dumps(public)
     assert 'Source clone failed' in public['error'] == public['iterations'][0]['note']
     assert ledger['error'] == CLONE['error']
+
+
+def test_bluezone_campaigns_nested_wave_archives_recover_all_seven_attempts(tmp_path, monkeypatch):
+    """Issue #329: recover real Bluezone .campaigns/<wave>-attempt-*/wave/ archives without pre-admission lab/ masking Planner."""
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+    ledger = tmp_path / '.campaigns' / (CAMPAIGN['campaign_id'] + '.json')
+    write(ledger, dict(CAMPAIGN, schema='factory.continuous-run/1', status='stopped', updated_at=500))
+
+    cases = {
+        'attempt-e_pmdchx': ('wave-result.json', CLONE),
+        'attempt-ov2fn133': ('wave-result.json', dict(
+            status='failed', error="argument should be a str or an os.PathLike object where __fspath__ returns a str, not 'list'")),
+        'attempt-129blfnp': (PLAN, dict(state='failed', error='TLC unavailable: Java 11+ is required to run TLC (set FACTORY_JAVA or put java on PATH)')),
+        'attempt-chxsn8ic': ('plan-20261214T180648Z-407073/status.json', dict(state='awaiting_cc', cc_request_id='ccreq-a983b92a1acc')),
+        'attempt-hoemk4d_': ('plan-20261214T180029Z-2f3598/status.json', dict(state='awaiting_cc', cc_request_id='ccreq-83eef0b16d09')),
+        'attempt-po_dvdal': ('plan-20261214T175618Z-888bef/status.json', dict(state='rejected', error='unrealizable_requirement: private input')),
+        'attempt-kqtx9hju': (INTENT, dict(state='running', phase='private phase')),
+    }
+    for attempt_id, (rel_file, receipt) in cases.items():
+        wave_dir = tmp_path / '.campaigns' / f'{WAVE}-{attempt_id}' / 'wave'
+        write(wave_dir / 'wave-request.json', REQUEST)
+        write(wave_dir / rel_file, receipt)
+        # Pre-admission baseline seed files inside lab/ must NOT hide Planner/Intent stage verdicts
+        write(wave_dir / 'lab' / 'stock-q4-k-m-tier1.json', {'decode_tok_s': 298.6})
+
+    # Bare .campaigns/attempt-* without <wave_id>- prefix must still be ignored
+    write(tmp_path / '.campaigns' / 'attempt-00000099' / 'wave-request.json', REQUEST)
+    write(tmp_path / '.campaigns' / 'attempt-00000099' / 'wave-result.json', CLONE)
+
+    rows = archived_attempts(tmp_path, CAMPAIGN)
+    assert len(rows) == 7
+    by_id = {row['attempt_id']: row for row in rows}
+    assert {row['attempt_id'] for row in rows if row['terminal']} == {'attempt-e_pmdchx', 'attempt-ov2fn133'}
+    assert by_id['attempt-e_pmdchx']['error_id'] == 'source_clone_failed'
+    assert by_id['attempt-e_pmdchx']['exit_code'] == 128
+    assert by_id['attempt-ov2fn133']['error_id'] == 'invalid_path_input'
+    assert by_id['attempt-129blfnp']['stage'] == 'planner'
+    assert by_id['attempt-129blfnp']['error_id'] == 'planner_java_unavailable'
+    assert by_id['attempt-chxsn8ic']['stage'] == 'planner'
+    assert by_id['attempt-chxsn8ic']['stage_status'] == 'awaiting_cc'
+    assert by_id['attempt-chxsn8ic']['error_id'] == 'planner_awaiting_cc'
+    assert by_id['attempt-hoemk4d_']['stage'] == 'planner'
+    assert by_id['attempt-po_dvdal']['stage'] == 'planner'
+    assert by_id['attempt-po_dvdal']['error_id'] == 'planner_rejected'
+    assert by_id['attempt-kqtx9hju']['stage'] == 'intent'
+    assert by_id['attempt-kqtx9hju']['stage_status'] == 'running'
+    serialized = json.dumps(rows)
+    assert 'private' not in serialized and 'git' not in serialized and '/home/' not in serialized

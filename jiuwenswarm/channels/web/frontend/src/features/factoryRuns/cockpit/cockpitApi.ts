@@ -496,7 +496,7 @@ const attemptStatuses = [
 ] as const;
 const attemptStages = ['setup', 'source', 'intent', 'planner', 'factory', 'lab', 'worker'] as const;
 
-const stageStatuses = ['running', 'succeeded', 'failed', 'rejected'] as const;
+const stageStatuses = ['running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'] as const;
 
 export interface WaveAttempt {
   attempt_id: string;
