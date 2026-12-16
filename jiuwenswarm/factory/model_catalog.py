@@ -749,13 +749,14 @@ def resolve_model_pack_path(
         want_quant = (weight_quant or '').strip().lower()
         want_target = (target_profile or '').strip().lower()
 
-        candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        exact_candidates: list[tuple[int, Path, dict[str, Any]]] = []
+        fallback_candidates: list[tuple[int, Path, dict[str, Any]]] = []
         inferred_quant = want_quant
         for model in catalog.get('models') or []:
             m_id = str(model.get('model_id') or '').lower()
             m_label = str(model.get('label') or '').lower()
             model_matches = (not want_mid) or (want_mid in {m_id, m_label} or want_mid in m_id or want_mid in m_label)
-            if want_pid and not inferred_quant:
+            if want_pid and not inferred_quant and model_matches:
                 for pack in model.get('packs') or []:
                     p_id = str(pack.get('pack_id') or '').lower()
                     if (want_pid == p_id or want_pid in p_id) and pack.get('quant'):
@@ -774,7 +775,7 @@ def resolve_model_pack_path(
                 p_quant = str(pack.get('quant') or '').lower()
                 exact_pid = bool(want_pid and (want_pid == p_id or want_pid in p_id))
                 quant_fallback = bool(
-                    want_pid and not exact_pid and model_matches
+                    want_pid and not exact_pid and want_mid and model_matches
                     and inferred_quant and inferred_quant != 'auto'
                     and (inferred_quant == p_quant or inferred_quant in p.name.lower())
                 )
@@ -785,8 +786,6 @@ def resolve_model_pack_path(
                 score = 0
                 if exact_pid:
                     score += 100
-                elif quant_fallback:
-                    score += 75
                 if want_mid and m_id == want_mid:
                     score += 60
                 if inferred_quant and p_quant == inferred_quant:
@@ -795,12 +794,18 @@ def resolve_model_pack_path(
                     score += 20
                 if str(pack.get('source', '')).startswith('registered'):
                     score += 10
-                candidates.append((score, p, {
+                entry = (score, p, {
                     'model_id': model.get('model_id'),
                     'pack_id': pack.get('pack_id'),
                     'quant': pack.get('quant') or _detect_quant_from_name(p.name),
                     'source': pack.get('source') or 'catalog',
-                }))
+                })
+                if quant_fallback:
+                    fallback_candidates.append(entry)
+                else:
+                    exact_candidates.append(entry)
+
+        candidates = exact_candidates or fallback_candidates
 
         if candidates:
             candidates.sort(key=lambda item: item[0], reverse=True)
