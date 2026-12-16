@@ -77,6 +77,8 @@ def cockpit_client(tmp_path, monkeypatch):
             "completed_iterations": 1, "stop_after_current": False, "iterations": [], "updated_at": 1,
         }],
     })
+    # Register the setting with monkeypatch even if it was absent before the app adds its wave root.
+    monkeypatch.setenv("FACTORY_EXTRA_SCHEDULER_HOMES", "")
     app = create_cockpit_app(dist_dir=DIST, extra_stores=[tmp_path])
     with TestClient(app, base_url=OFFLINE_ORIGIN) as client:
         yield client

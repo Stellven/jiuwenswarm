@@ -10,6 +10,7 @@ import {
 } from './cockpitModel';
 import { CdrWaveIntakeCard } from './CdrWaveIntakeCard';
 import { PlannerDemoPlayer } from './PlannerDemoPlayer';
+import { WaveAttemptHistory } from './WaveAttemptHistory';
 
 export type FactorySubTab = 'summary' | 'intent' | 'planner' | 'scheduler';
 
@@ -117,6 +118,7 @@ export function FactoryOverviewPanel({
           continuousRuns={snapshot?.continuous_runs}
           defaultProfile={launcherProfile}
         />
+        <WaveAttemptHistory runs={snapshot?.continuous_runs} />
         <div className="ck-grid-2">
           <div className="ck-card" style={{ borderTop: '3px solid #2563eb' }}>
             <div className="ck-card-title">

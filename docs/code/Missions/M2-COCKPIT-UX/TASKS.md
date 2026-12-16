@@ -19,6 +19,7 @@
 | [UX-281](UX-281/TASK.md) | Reusable offline and read-only live browser audit | Codex | Yes, Issue #281 | Cockpit SPA, mock API or live read surface, Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-281/` | [tasks.md](UX-281/tasks.md) |
 | [UX-286](UX-286/TASK.md) | Roofline readability, measured telemetry and active campaign status | Codex | Yes, Issue #286 | Cockpit snapshot, retained Bluezone receipts and Playwright Chromium | `docs/code/Missions/M2-COCKPIT-UX/UX-286/` | [tasks.md](UX-286/tasks.md) |
 | [UX-328](UX-328/TASK.md) | Check the Planner runtime before a managed wave starts | Codex | Yes, [#328](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/328) | Built-in worker, Java and TLC | `UX-328/` | [tasks.md](UX-328/tasks.md) |
+| [UX-329](UX-329/TASK.md) | Retain preadmission wave attempts and expose their outcomes in Cockpit | Codex | Yes, [#329](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/329) | Continuous runs, wave executor and retained archives | `UX-329/` | [tasks.md](UX-329/tasks.md) |
 | [UX-333](UX-333/TASK.md) | Fresh Bluezone browser launch and deterministic replay | Codex | Yes, consolidated M2 request | UX-328, native Factory, Bluezone Lab | `UX-333/` | [tasks.md](UX-333/tasks.md) |
 
 ## Source coverage allocation
@@ -37,7 +38,11 @@
 
 Issue #328 assigns worker qualification to UX-328/AC-001, Cockpit remediation to AC-002 and execution isolation to AC-003.
 
+Issue #329 assigns lifecycle persistence to UX-329/AC-001, historical evidence to AC-002 and safe operator feedback to AC-003.
+
 ## Interface index
+
+[UX-329-IF-001](UX-329/TASK.md#ux-329-if-001) defines the optional history on continuous runs.
 
 [UX-328-IF-001](UX-328/TASK.md#ux-328-if-001) defines launch rejections for unavailable proof tools.
 

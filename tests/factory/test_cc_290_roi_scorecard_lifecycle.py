@@ -379,11 +379,12 @@ def test_wave_owner_comes_from_accepted_sealed_source_diff(contract_capsules, pl
                          node_id='integrate', task_id='pf', home=planned.home)
 
 
-def test_managed_campaign_resumes_same_exhausted_iteration():
+def test_managed_campaign_resumes_same_exhausted_iteration(tmp_path):
     from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
 
     class WaveExecutor:
         def __init__(self):
+            self.root = tmp_path
             self.calls = []
 
         def command_for(self, target):
