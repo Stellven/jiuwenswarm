@@ -304,34 +304,41 @@ export function CdrMatrixInspectorPanel({
           {/* 3. CDR Slot Inventory */}
           {report.slots.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
-              {report.slots.map((slot) => (
-                <div
-                  key={slot.slot_id}
-                  style={{
-                    flex: '1 1 220px',
-                    background: '#ffffff',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: 8,
-                    padding: '6px 10px',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, color: '#334155', marginBottom: 4 }}>
-                    {slot.dimension.toUpperCase()} · <span className="ck-mono">{slot.slot_id}</span> ({slot.option_count})
+              {report.slots.map((slot) => {
+                const slotId = slot.slot_id || slot.name || slot.dimension;
+                const optCount = slot.option_count ?? slot.options.length;
+                return (
+                  <div
+                    key={slotId}
+                    style={{
+                      flex: '1 1 220px',
+                      background: '#ffffff',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: 8,
+                      padding: '6px 10px',
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                      {slot.dimension.toUpperCase()} · <span className="ck-mono">{slotId}</span> ({optCount})
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {slot.options.slice(0, 10).map((opt) => {
+                        const label = typeof opt === 'string' ? opt : opt.name;
+                        return (
+                          <span key={label} className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
+                            {label}
+                          </span>
+                        );
+                      })}
+                      {slot.options.length > 10 && (
+                        <span className="ck-muted" style={{ fontSize: 10 }}>
+                          +{slot.options.length - 10} more
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                    {slot.options.slice(0, 10).map((opt) => (
-                      <span key={opt} className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 10 }}>
-                        {opt}
-                      </span>
-                    ))}
-                    {slot.options.length > 10 && (
-                      <span className="ck-muted" style={{ fontSize: 10 }}>
-                        +{slot.options.length - 10} more
-                      </span>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 

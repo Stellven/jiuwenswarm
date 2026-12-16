@@ -148,15 +148,17 @@ def run_cdr_selection(
     slot_summary = [
         {
             'name': s.name,
+            'slot_id': s.name,
             'dimension': variant_matrix._slot_dimension(s),
             'allowed_globs': list(s.owned_paths),
+            'option_count': len(s.options),
             'options': [
                 {
                     'name': o.name,
-                    'patch_count': len(o.patches or ()),
+                    'patch_count': 1 if o.patch else 0,
                     'traits': sorted(o.cdr_traits),
                     'requires_traits': sorted(o.requires_traits),
-                    'forbids_traits': sorted(o.forbids_traits),
+                    'conflicts_with_traits': sorted(o.conflicts_with_traits),
                 }
                 for o in s.options
             ],

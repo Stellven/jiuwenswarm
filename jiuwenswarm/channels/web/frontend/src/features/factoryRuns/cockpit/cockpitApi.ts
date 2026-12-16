@@ -896,9 +896,10 @@ export interface CcExternalRepoPreset {
 
 export interface CdrSlotSummary {
   dimension: string;
-  slot_id: string;
-  option_count: number;
-  options: string[];
+  slot_id?: string;
+  name?: string;
+  option_count?: number;
+  options: Array<string | { name: string; patch_count?: number }>;
 }
 
 export interface CdrFunnelRejectionSample {
