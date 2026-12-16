@@ -355,10 +355,14 @@ def verify_matrix(handoff, board, expected_inputs):
         raise ValueError('Fresh Bluezone evidence does not cover all originally requested source cells')
     gpu_ids = set(handoff['gpu_ids'])
     stock = [row for row in board['results'] if row.get('role') == 'baseline']
+    measured = [row for row in results if _measured_tiers(row, gpu_ids)]
     if (len(gpu_ids) != 2 or len(stock) != 1
             or stock[0].get('parity') is not True or stock[0].get('stage1_ok') is not True
-            or any(row.get('quant') != MODEL['quant'] or not _measured_tiers(row, gpu_ids)
-                   for row in [*stock, *results])):
+            or stock[0].get('quant') != MODEL['quant'] or not _measured_tiers(stock[0], gpu_ids)
+            or not measured
+            or any(row.get('quant') != MODEL['quant']
+                   or (row.get('status') != 'build_failed' and not _measured_tiers(row, gpu_ids))
+                   for row in results)):
         raise ValueError('Fresh Bluezone evidence lacks paired measurements for the requested cells')
 
 

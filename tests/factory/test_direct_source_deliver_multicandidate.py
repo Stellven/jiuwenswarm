@@ -69,7 +69,8 @@ def test_direct_source_deliver_handles_multicandidate_shared_stock(tmp_path: Pat
         }
         fake_receipt = {'checkout': str(repo), 'base_commit': base, 'head_tree': head_tree, 'diff_sha256': 'a' * 64}
         monkeypatch.setattr(scheduler_direct, '_upstream_diff_receipt', lambda *_: fake_receipt)
-        from jiuwenswarm.factory import scheduler as _sched
+        from jiuwenswarm.factory import final_binding, scheduler as _sched
+        monkeypatch.setattr(final_binding, 'frozen_binding', lambda *_: None)
         monkeypatch.setattr(_sched, 'bind_dispatch', lambda *_: {'node_id': 'deliver_candidate_2', 'digest': 'd' * 64, 'final_digest': 'f' * 64})
 
         lm = lab_manager.LabManager(store)
