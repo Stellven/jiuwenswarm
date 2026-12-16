@@ -51,69 +51,74 @@ def lookup_or_build_binary(
         }
 
     cached.parent.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = cached.parent.parent / f'.staging-{tree_sha}-{os.getpid()}-{threading.get_ident()}'
-    shutil.rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    stage_bin = stage_dir / cached.name
-    wt = Path(worktree_dir)
-    try:
-        if build_fn is not None:
-            built = Path(build_fn(wt, stage_bin))
-            if built.resolve() != stage_bin.resolve():
-                shutil.copy2(built, stage_bin)
-        else:
-            build_dir = wt / 'build-cdr'
-            cmake_cmd = [
-                'cmake', '-S', str(wt), '-B', str(build_dir),
-                '-DCMAKE_BUILD_TYPE=Release',
-                '-DGGML_CUDA=ON',
-                '-DCMAKE_CUDA_ARCHITECTURES=89',
-                '-DLLAMA_BUILD_TESTS=OFF',
-                '-DLLAMA_BUILD_EXAMPLES=OFF',
-                '-DLLAMA_BUILD_TOOLS=ON',
-            ]
-            if shutil.which('ninja'):
-                cmake_cmd.extend(['-G', 'Ninja'])
-            if shutil.which('ccache'):
-                cmake_cmd.extend([
-                    '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-                    '-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache',
-                ])
-            env = dict(os.environ)
-            if cuda_root:
-                cpath = Path(cuda_root)
-                env['CUDAToolkit_ROOT'] = str(cpath)
-                env['PATH'] = f"{cpath / 'bin'}:{env.get('PATH', '')}"
+    lock_path = cached.parent.parent / f'.lock-{tree_sha}'
+    with lock_path.open('w', encoding='utf-8') as lock_f:
+        try:
+            import fcntl
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
+            return {
+                'tree_sha': tree_sha,
+                'binary': str(cached),
+                'cache_hit': True,
+                'elapsed_s': round(time.monotonic() - t0, 3),
+            }
 
-            subprocess.run(cmake_cmd, env=env, check=True)
-            subprocess.run(
-                ['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', str(max(1, int(jobs)))],
-                env=env, check=True,
-            )
-            built_bin = build_dir / 'bin' / 'llama-server'
-            shutil.copy2(built_bin, stage_bin)
-            for so in (build_dir / 'bin').glob('lib*.so*'):
-                shutil.copy2(so, stage_dir / so.name)
-
-        if not (stage_bin.is_file() and os.access(stage_bin, os.X_OK)):
-            raise RuntimeError(f'Staged binary is missing or not executable: {stage_bin}')
-        (stage_dir / '.ready').write_text('ok\n', encoding='utf-8')
-        lock_path = cached.parent.parent / f'.lock-{tree_sha}'
-        with lock_path.open('w', encoding='utf-8') as lock_f:
-            try:
-                import fcntl
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-            except ImportError:
-                pass
-            if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
-                shutil.rmtree(stage_dir, ignore_errors=True)
-            else:
-                if cached.parent.exists():
-                    shutil.rmtree(cached.parent, ignore_errors=True)
-                os.replace(stage_dir, cached.parent)
-    except Exception:
+        stage_dir = cached.parent.parent / f'.staging-{tree_sha}-{os.getpid()}-{threading.get_ident()}'
         shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_bin = stage_dir / cached.name
+        wt = Path(worktree_dir)
+        try:
+            if build_fn is not None:
+                built = Path(build_fn(wt, stage_bin))
+                if built.resolve() != stage_bin.resolve():
+                    shutil.copy2(built, stage_bin)
+            else:
+                build_dir = wt / 'build-cdr'
+                cmake_cmd = [
+                    'cmake', '-S', str(wt), '-B', str(build_dir),
+                    '-DCMAKE_BUILD_TYPE=Release',
+                    '-DGGML_CUDA=ON',
+                    '-DCMAKE_CUDA_ARCHITECTURES=89',
+                    '-DLLAMA_BUILD_TESTS=OFF',
+                    '-DLLAMA_BUILD_EXAMPLES=OFF',
+                    '-DLLAMA_BUILD_TOOLS=ON',
+                ]
+                if shutil.which('ninja'):
+                    cmake_cmd.extend(['-G', 'Ninja'])
+                if shutil.which('ccache'):
+                    cmake_cmd.extend([
+                        '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
+                        '-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache',
+                    ])
+                env = dict(os.environ)
+                if cuda_root:
+                    cpath = Path(cuda_root)
+                    env['CUDAToolkit_ROOT'] = str(cpath)
+                    env['PATH'] = f"{cpath / 'bin'}:{env.get('PATH', '')}"
+
+                subprocess.run(cmake_cmd, env=env, check=True)
+                subprocess.run(
+                    ['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', str(max(1, int(jobs)))],
+                    env=env, check=True,
+                )
+                built_bin = build_dir / 'bin' / 'llama-server'
+                shutil.copy2(built_bin, stage_bin)
+                for so in (build_dir / 'bin').glob('lib*.so*'):
+                    shutil.copy2(so, stage_dir / so.name)
+
+            if not (stage_bin.is_file() and os.access(stage_bin, os.X_OK)):
+                raise RuntimeError(f'Staged binary is missing or not executable: {stage_bin}')
+            (stage_dir / '.ready').write_text('ok\n', encoding='utf-8')
+            if cached.parent.exists():
+                shutil.rmtree(cached.parent, ignore_errors=True)
+            os.replace(stage_dir, cached.parent)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
 
     return {
         'tree_sha': tree_sha,
@@ -179,7 +184,7 @@ def run_dual_gpu_screened_sweep(
     base_port: int = 19410,
 ) -> dict[str, Any]:
     """Run Tier-1 fast screening concurrently across ``gpu_ids``, then Tier-2 certify top finalists."""
-    gpus = list(dict.fromkeys(str(g) for g in gpu_ids if str(g).strip())) or ['0']
+    gpus = list(dict.fromkeys(str(g).strip() for g in gpu_ids if str(g).strip())) or ['0']
     t_screen0 = time.monotonic()
     results_by_id: dict[str, dict[str, Any]] = {}
     survivors: list[tuple[str, variant_matrix.VariantCombo, dict[str, Any]]] = []
