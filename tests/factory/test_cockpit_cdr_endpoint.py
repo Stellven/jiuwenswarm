@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from jiuwenswarm.factory import cdr_pipeline, variant_matrix
-from jiuwenswarm.factory.cockpit_adapters import FactoryBridgeAdapter
+from jiuwenswarm.factory.cockpit_adapters import FactoryLoopAdapter
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
     FactoryCockpitService,
     attach_cockpit_routes,
@@ -17,8 +17,10 @@ from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import (
 
 def _build_client(wave_root: Path) -> TestClient:
     app = FastAPI()
-    adapter = FactoryBridgeAdapter(extra_store_roots=[wave_root])
-    service = FactoryCockpitService(factory_adapter=adapter)
+    service = FactoryCockpitService()
+    adapter = FactoryLoopAdapter()
+    adapter._extra_store_roots = lambda: [wave_root]  # type: ignore[method-assign]
+    service.factory_adapter = adapter
     attach_cockpit_routes(app, service=service)
     return TestClient(app)
 
