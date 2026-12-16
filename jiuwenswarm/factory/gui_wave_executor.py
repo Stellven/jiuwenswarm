@@ -1105,6 +1105,8 @@ async def execute_wave(spec, directory):
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
         f"{timing_context} "
         f"Use these installed methodology capsules as relevant: {', '.join(capsule_advice)}. "
+        "Paired stock baseline measurements and repeatability checks are performed by the Bluezone Lab harness "
+        "after source custody; do not request an N-baseline replan on inspect_engine. "
         f"Requested C/D/R dimensions: {shape}."
     )
     if measured:
@@ -1345,7 +1347,8 @@ async def execute_wave(spec, directory):
                     or scheduled.get('pending_attempts')
                     or scheduled.get('paused') or scheduled.get('scheduler_end_record')):
                 unsettled = scheduler_failure(batch_id, scheduled)
-                if not measured or scheduled.get('active_jobs') or scheduled.get('pending_attempts'):
+                if (scheduled.get('active_jobs') or scheduled.get('pending_attempts')
+                        or (not measured and not deliveries)):
                     raise RuntimeError(unsettled)
             if measured:
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
