@@ -8,7 +8,7 @@ SECRET_PATTERNS = [
     re.compile(rb'(?i)bearer\s+[A-Za-z0-9._-]{16,}'),
     re.compile(rb'(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}'),
     re.compile(rb'(?<![\w.+-])[A-Za-z0-9_+.-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}(?![\w.-])'),
-    re.compile(rb'''(?ix)(?:access_token|refresh_token|id_token|api_key|password|secret|token)["']?\s*[:=]\s*["']?[A-Za-z0-9_./+-]{16,}'''),
+    re.compile(rb'''(?ix)(?:access_token|refresh_token|id_token|api_key|password|secret|(?<!per_)token)["']?\s*[:=]\s*["']?(?![0-9.]+(?:[^A-Za-z0-9_./+-]|$))[A-Za-z0-9_./+-]{16,}'''),
     re.compile(rb'(?i)(?:state|code|code_challenge)=[A-Za-z0-9_%-]{12,}'),
 ]
 # Exact necessary conditions for each pattern above, in the same order. A
@@ -16,7 +16,7 @@ SECRET_PATTERNS = [
 # guard literal, so skipping a pattern whose guard fails never changes output.
 # The token rule is checked on lowercased bytes as a case-sensitive pattern,
 # which is equivalent to the (?i) rule and much faster than scanning it.
-_TOKEN_LOWER = re.compile(rb'''(?:access_token|refresh_token|id_token|api_key|password|secret|token)["']?\s*[:=]\s*["']?[a-z0-9_./+-]{16,}''')
+_TOKEN_LOWER = re.compile(rb'''(?:access_token|refresh_token|id_token|api_key|password|secret|(?<!per_)token)["']?\s*[:=]\s*["']?(?![0-9.]+(?:[^a-z0-9_./+-]|$))[a-z0-9_./+-]{16,}''')
 _GUARDS = (
     lambda data, lower: b'eyJ' in data,
     lambda data, lower: b'bearer' in lower,
