@@ -2,9 +2,11 @@
 """Executable CCv2 implementation for scheduler.select_cdr_wave."""
 from __future__ import annotations
 
+import base64
 import json
 import sys
 
+from jiuwenswarm.factory import cdr_pipeline
 from jiuwenswarm.factory.rsi_predictor_bridge import DefaultRooflinePredictor
 from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, plan_dimensional_wave
 
@@ -12,9 +14,17 @@ from jiuwenswarm.factory.variant_matrix import SlotOption, SlotSpec, plan_dimens
 def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
     out = []
     for s in raw_slots:
-        opts = tuple(
-            SlotOption(
+        opts = []
+        for o in s.get("options", []):
+            raw_patch = b""
+            if o.get("patch_b64"):
+                raw_patch = base64.b64decode(o["patch_b64"])
+            elif isinstance(o.get("patch"), str) and o["patch"]:
+                raw_patch = o["patch"].encode("utf-8")
+            opts.append(SlotOption(
                 name=str(o["name"]),
+                patch=raw_patch,
+                patch_sha256=o.get("patch_sha256"),
                 env_flags=dict(o.get("env_flags") or {}),
                 launch_flags=dict(o.get("launch_flags") or {}),
                 tactic_ids=tuple(o.get("tactic_ids") or ()),
@@ -23,13 +33,11 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
                 requires_traits=tuple(o.get("requires_traits") or ()),
                 conflicts_with_traits=tuple(o.get("conflicts_with_traits") or ()),
                 prediction_inputs=dict(o.get("prediction_inputs") or {}),
-            )
-            for o in s.get("options", [])
-        )
+            ))
         out.append(SlotSpec(
             name=str(s["name"]),
             owned_paths=tuple(s.get("owned_paths") or ()),
-            options=opts,
+            options=tuple(opts),
             dimension=s.get("dimension"),
             cc_id=s.get("cc_id"),
             cc_release=s.get("cc_release"),
@@ -44,7 +52,31 @@ def select_wave(payload: dict) -> dict:
     parent_winner = payload.get("parent_winner")
     tactics_rules = payload.get("tactics_rules") or ()
     ranking_mode = str(payload.get("ranking_mode") or "post_cartesian")
+    wave_id = str(payload.get("wave_id") or "")
     pred = DefaultRooflinePredictor()
+    pred_fn = lambda c: pred.score(c, target_profile=target_profile).predicted_tok_s
+
+    if wave_id:
+        combos, cdr_report, heatmap = cdr_pipeline.run_cdr_selection(
+            slots,
+            wave_id=wave_id,
+            target_profile=target_profile,
+            deliveries_budget=max_combos,
+            dimension_shape=payload.get("dimension_shape"),
+            parent_winner=parent_winner,
+            tactics_ledger=tactics_rules,
+            tactic_history=payload.get("tactic_history"),
+            predictor=pred_fn,
+            kernel_profile=payload.get("kernel_profile"),
+            model_fully_resident=payload.get("model_fully_resident"),
+        )
+        return {
+            "selected": [{"choices": dict(c.choices)} for c in combos],
+            "telemetry": cdr_report.get("funnel") or {},
+            "cdr_report": cdr_report,
+            "heatmap": heatmap,
+        }
+
     telemetry: dict = {}
     combos = plan_dimensional_wave(
         slots,
@@ -57,7 +89,7 @@ def select_wave(payload: dict) -> dict:
         kernel_profile=payload.get("kernel_profile"),
         model_fully_resident=payload.get("model_fully_resident"),
         quality_authority=(None, None, payload.get("model_id")),
-        predictor=lambda c: pred.score(c, target_profile=target_profile).predicted_tok_s,
+        predictor=pred_fn,
         ranking_mode=ranking_mode,
         include_stock_control=(parent_winner is None),
         telemetry_out=telemetry,

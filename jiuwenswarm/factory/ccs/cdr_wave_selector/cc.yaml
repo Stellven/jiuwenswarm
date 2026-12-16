@@ -57,11 +57,20 @@ capabilities:
       ranking_mode:
         kind: text
         optional: true
+      wave_id:
+        kind: text
+        optional: true
     gives:
       selected:
         kind: json
       telemetry:
         kind: json
+      cdr_report:
+        kind: json
+        optional: true
+      heatmap:
+        kind: json
+        optional: true
     needs:
     - python
     changes:
