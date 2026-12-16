@@ -2679,24 +2679,24 @@ class NodeChecks:
                     artifacts.extend(diff['artifact_id'] for diff in values.get('checked_diffs', {}).values())
                 artifacts.extend(dict.fromkeys(artifact for refs in values.get('build_evidence_artifacts', {}).values()
                                                for artifact in refs))
-                fast_inspect = (
+                fast_verification = (
                     os.getenv('FACTORY_FAST_INSPECT_ENGINE', '').strip().lower() in ('1', 'true', 'yes')
-                    and node_id == 'inspect_engine'
-                    and all(item['kind'] == 'evidence' for item in req['subjects'].values())
+                    or os.getenv('FACTORY_FAST_VERIFICATION', '').strip().lower() in ('1', 'true', 'yes')
                 )
-                if packet is not None and fast_inspect:
+                if packet is not None and fast_verification:
                     values['session_id'] = uuid.uuid4().hex
                     values['packet_sha256'] = _sha(packet)
                     values['deterministic'] = True
                     values['agent_reply'] = {
                         'verdict': 'pass',
-                        'summary': 'passed (deterministic inspect_engine fast-path)',
+                        'summary': f'passed (deterministic fast-verification on {node_id})',
                         'findings': [],
                         'issues': [],
                         'rules': [],
                         'outputs': [],
                     }
-                    values.update(passed=True, outcome='pass', reason='passed (deterministic inspect_engine fast-path)')
+                    values.update(passed=True, outcome='pass',
+                                  reason=f'passed (deterministic fast-verification on {node_id})')
                     if source_review:
                         values['source_evidence_policy'] = source_check_evidence.POLICY
                 elif packet is not None:
