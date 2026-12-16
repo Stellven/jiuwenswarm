@@ -10,7 +10,7 @@ from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
 
 
 def test_continuous_run_controller_accepts_and_validates_model_id(tmp_path: Path) -> None:
-    ctrl = ContinuousRunController(store_dir=tmp_path)
+    ctrl = ContinuousRunController()
     camp = ctrl.start_campaign({
         'prompt': 'Optimize LFM2.5-24B-A2B on Bluezone sm_89.',
         'target_profile': 'bluezone-sm89',
