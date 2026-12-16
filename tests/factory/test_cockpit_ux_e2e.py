@@ -391,6 +391,7 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         page.get_by_test_id("factory-runs-benchmark-continuous-run").click()
         target = page.get_by_role("combobox", name="Target Profile", exact=True)
         objective = page.get_by_test_id("factory-runs-wave-intake-prompt")
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
         starting_point = page.get_by_label("Starting point")
         expect(target).to_have_value("spark-gb10")
         expect(objective).to_have_value(re.compile("MiMo.*spark-gb10"))
@@ -686,7 +687,8 @@ def test_issue_425_quant_kv_batch_progress_and_bridge_quota_banner(browser, cock
         expect(banner).to_contain_text("3× TURN_FAILED")
         expect(banner).to_contain_text("studio-route.env")
 
-        # 3) Quant & KV selectors lock Q4_K_M + f16 on standard continuous-run submission
+        # 3) Quant & KV selectors inside Advanced Overrides lock Q4_K_M + f16 on standard continuous-run submission
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
         page.get_by_test_id("cdr-weight-quant-select").select_option("Q4_K_M")
         page.get_by_test_id("cdr-kv-cache-select").select_option("f16")
         upstream["continuous_runs"]["active_campaign_id"] = None
@@ -1100,10 +1102,20 @@ def test_issue_448_cdr_truthfulness_funnel_and_launcher_ux(browser, cockpit_clie
         expect(page.get_by_test_id("cdr-wave-freshness-badge")).to_contain_text("HISTORICAL WAVE")
         expect(page.get_by_test_id("cdr-historical-separation-banner")).to_contain_text(hist_id)
 
-        # 3) Launcher Delivery Size (N) explainer visible
+        # 3) Launcher Delivery Size (N) explainer visible & Advanced Overrides collapsed by default
         page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
         expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_be_visible()
         expect(page.get_by_test_id("cdr-delivery-size-explainer")).to_contain_text("1st Filter")
+        expect(page.get_by_test_id("cdr-pack-select")).to_have_count(0)
+        expect(page.get_by_test_id("cdr-weight-quant-select")).not_to_be_visible()
+        expect(page.get_by_test_id("cdr-prompt-scope-hint")).to_be_visible()
+        # Expand Advanced Overrides -> Starting point populated with Bluezone winners & conflict warning works
+        page.get_by_test_id("cdr-advanced-overrides-toggle").click()
+        expect(page.get_by_test_id("cdr-weight-quant-select")).to_be_visible()
+        expect(page.get_by_test_id("factory-runs-wave-intake-starting-point")).to_contain_text(hist_id)
+        page.get_by_test_id("factory-runs-wave-intake-prompt").fill("Keep weights at Q4_K_M and exact greedy parity.")
+        page.get_by_test_id("cdr-weight-quant-select").select_option("Q2_K")
+        expect(page.get_by_test_id("cdr-override-conflict-warning")).to_be_visible()
         assert not page_errors and not console_errors, (page_errors, console_errors)
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:

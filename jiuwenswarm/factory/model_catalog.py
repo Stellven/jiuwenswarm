@@ -531,6 +531,8 @@ def build_model_catalog(
                 existing['hf_repo'] = hf_repo
             if existing['architecture'] == 'dense' and architecture != 'dense':
                 existing['architecture'] = architecture
+            elif existing['architecture'] in {'hybrid', 'moe'} and architecture == 'hybrid-moe':
+                existing['architecture'] = 'hybrid-moe'
         return existing
 
     def _add_pack(model_entry: dict[str, Any], pack_entry: dict[str, Any]) -> None:
@@ -546,10 +548,15 @@ def build_model_catalog(
         for target_id in pack_entry.get('compatible_targets') or ():
             if target_id not in model_entry['compatible_targets']:
                 model_entry['compatible_targets'].append(target_id)
-        if pack_entry.get('vram_gb') is not None:
-            cur = model_entry.get('vram_gb')
-            cand = float(pack_entry['vram_gb'])
-            model_entry['vram_gb'] = cand if cur is None else min(cur, cand)
+        # Prefer the representative Q4_K_M or primary staged pack VRAM footprint rather than a tiny min
+        vram_candidates = [
+            p for p in model_entry['packs']
+            if isinstance(p.get('vram_gb'), (int, float)) and float(p['vram_gb']) > 0
+        ]
+        if vram_candidates:
+            q4 = [p for p in vram_candidates if str(p.get('quant') or '').upper() == 'Q4_K_M']
+            chosen_pool = q4 or vram_candidates
+            model_entry['vram_gb'] = round(max(float(p['vram_gb']) for p in chosen_pool), 2)
 
     # 1. Load system-ontology pack-catalog.json
     if resolved_catalog is not None:
@@ -607,42 +614,54 @@ def build_model_catalog(
                         'source': 'pack_catalog',
                     })
 
-    # 2. Discover local GGUF files on host/Lab
+    # 2. Discover local GGUF files on host/Lab (group multi-shard *-00001-of-00002.gguf cleanly)
+    shard_re = re.compile(r'-\d{5}-of-\d{5}$', re.IGNORECASE)
     local_ggufs = _discover_local_gguf_files(scan_dirs)
+    grouped_ggufs: dict[str, list[dict[str, Any]]] = {}
     for info in local_ggufs:
+        stem_no_shard = shard_re.sub('', Path(info['path']).stem)
+        group_key = f"{Path(info['path']).parent}::{stem_no_shard.lower()}"
+        grouped_ggufs.setdefault(group_key, []).append(info)
+
+    for shard_infos in grouped_ggufs.values():
+        shard_infos.sort(key=lambda item: Path(item['path']).name)
+        info = shard_infos[0]
         fname = Path(info['path']).name
-        stem = Path(info['path']).stem
+        stem = shard_re.sub('', Path(info['path']).stem)
         display = str(info.get('gguf_name') or stem)
-        mid = f'model/{_slug(re.sub(r"[-_](?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_K(?:_[SML])?|Q[4-8]_0|MXFP4|F16)$", "", stem, flags=re.IGNORECASE))}'
-        # Attach to an existing catalog model if filename matches known family
-        low_fname = fname.lower()
-        if 'granite' in low_fname and 'tiny' in low_fname and 'model/granite-4.0-h-tiny' in models_by_id:
-            mid = 'model/granite-4.0-h-tiny'
-            display = models_by_id[mid]['label']
-        elif 'lfm2.5' in low_fname and 'model/lfm2.5-24b-a2b' in models_by_id:
-            mid = 'model/lfm2.5-24b-a2b'
-            display = models_by_id[mid]['label']
-        elif 'mimo' in low_fname and 'model/mimo-v2.6-flash-mopd' in models_by_id:
-            mid = 'model/mimo-v2.6-flash-mopd'
-            display = models_by_id[mid]['label']
+        mid = f'model/{_slug(re.sub(r"[-_](?:QAD[-_])?(?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_K(?:_[SML])?|Q[4-8]_0|MXFP4|F16)$", "", stem, flags=re.IGNORECASE))}'
+        # Attach to an existing catalog model ONLY when exact model family matches (never lump 350M draft models!)
+        low_stem = stem.lower()
+        is_draft = bool(re.search(r'(?:^|[-_])(?:350m|draft)(?:$|[-_])', low_stem))
+        if not is_draft:
+            if 'granite' in low_stem and 'tiny' in low_stem and 'model/granite-4.0-h-tiny' in models_by_id:
+                mid = 'model/granite-4.0-h-tiny'
+                display = models_by_id[mid]['label']
+            elif ('lfm2.5-24b' in low_stem or 'lfm2_5_24b' in low_stem) and 'model/lfm2.5-24b-a2b' in models_by_id:
+                mid = 'model/lfm2.5-24b-a2b'
+                display = models_by_id[mid]['label']
+            elif 'mimo' in low_stem and 'model/mimo-v2.6-flash-mopd' in models_by_id:
+                mid = 'model/mimo-v2.6-flash-mopd'
+                display = models_by_id[mid]['label']
 
         arch = str(info.get('architecture') or 'dense')
-        vram_gb = info.get('estimated_vram_gb')
+        total_size_gb = round(sum(float(s.get('size_gb') or 0.0) for s in shard_infos), 3)
+        vram_gb = _estimate_vram_gb(total_size_gb, arch) if total_size_gb > 0 else info.get('estimated_vram_gb')
         compat = _compatible_targets_for_vram(vram_gb)
         model_entry = _ensure_model(mid, display, architecture=arch, source='local_gguf')
         _add_pack(model_entry, {
             'pack_id': _slug(stem),
-            'label': fname,
+            'label': fname if len(shard_infos) == 1 else f'{stem} ({len(shard_infos)} shards)',
             'quant': str(info.get('detected_quant') or 'unspecified'),
             'target_profile': compat[0],
             'compatible_targets': compat,
-            'size_gb': info.get('size_gb'),
+            'size_gb': total_size_gb,
             'vram_gb': vram_gb,
             'verification_status': 'local_gguf_verified',
             'local_path': info['path'],
             'staged_locally': True,
             'filename': fname,
-            'manifest_files': [fname],
+            'manifest_files': [Path(s['path']).name for s in shard_infos],
             'gguf_inspection': info,
             'source': 'local_gguf',
         })

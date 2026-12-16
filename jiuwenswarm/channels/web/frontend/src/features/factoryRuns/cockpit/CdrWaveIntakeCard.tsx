@@ -129,8 +129,8 @@ export function CdrWaveIntakeCard({
 
   const catalogTargets = useMemo(() => {
     const builtIn = [
-      { target_profile: 'bluezone-sm89', label: 'bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)' },
-      { target_profile: 'spark-gb10', label: 'spark-gb10 (DGX Spark GB10 · MiMo)' },
+      { target_profile: 'bluezone-sm89', label: 'bluezone-sm89 (2× RTX 4080 SUPER · 16 GiB/card)' },
+      { target_profile: 'spark-gb10', label: 'spark-gb10 (DGX Spark GB10 · 108 GiB unified)' },
     ];
     if (!modelCatalog?.targets?.length) return builtIn;
     const seen = new Set(builtIn.map((t) => t.target_profile));
@@ -172,23 +172,25 @@ export function CdrWaveIntakeCard({
 
   const activePack = useMemo(() => {
     if (activePacks.length === 0) return null;
+    if (weightQuant !== 'auto') {
+      const quantMatch = activePacks.find(
+        (p) => p.quant.toUpperCase() === weightQuant.toUpperCase() && p.staged_locally,
+      ) ?? activePacks.find((p) => p.quant.toUpperCase() === weightQuant.toUpperCase());
+      if (quantMatch) return quantMatch;
+    }
     if (selectedPackId) {
       const hit = activePacks.find((p) => p.pack_id === selectedPackId);
       if (hit) return hit;
     }
-    return activePacks[0];
-  }, [activePacks, selectedPackId]);
+    return activePacks.find((p) => p.staged_locally) ?? activePacks[0];
+  }, [activePacks, selectedPackId, weightQuant]);
 
   const handleSelectModel = (newModelId: string) => {
     setSelectedModelId(newModelId);
     const chosen = compatibleModels.find((m) => m.model_id === newModelId);
     if (chosen) {
-      const firstPack = chosen.packs[0];
-      setSelectedPackId(firstPack?.pack_id ?? '');
-      const tLabel = targetProfile;
-      setPrompt(
-        `Optimize ${chosen.label}${firstPack?.quant && firstPack.quant !== 'unspecified' ? ` (${firstPack.quant})` : ''} decode throughput and Client TTFT on ${tLabel} with paired baseline vs candidate parity verification.`,
-      );
+      const preferred = chosen.packs.find((p) => p.staged_locally) ?? chosen.packs[0];
+      setSelectedPackId(preferred?.pack_id ?? '');
     }
   };
 
@@ -221,11 +223,6 @@ export function CdrWaveIntakeCard({
         tone: 'ok',
         text: `Registered ${res.entry?.label ?? registeredId}${inspNote}`,
       });
-      if (res.entry?.label) {
-        setPrompt(
-          `Optimize ${res.entry.label} decode throughput and Client TTFT on ${targetProfile} with paired baseline vs candidate parity verification.`,
-        );
-      }
       setRegLocalPath('');
       setRegHfRepo('');
       setRegLabel('');
@@ -252,20 +249,99 @@ export function CdrWaveIntakeCard({
     const opts: Array<{ value: string; label: string }> = [
       { value: '', label: 'None (start Iteration 1 from GPU stock baseline)' },
     ];
+    const seen = new Set<string>(['']);
+    const prof = HARDWARE_MODEL_PROFILES[targetProfile] ?? HARDWARE_MODEL_PROFILES['bluezone-sm89'];
+    const activeModelHint = (activeModel?.label ?? activeModel?.model_id ?? '').toLowerCase();
+    const matchesTargetOrModel = (row: { target_profile?: string; model?: string }) => {
+      if (matchesBenchmarkScope(row, prof)) return true;
+      const rowTarget = (row.target_profile ?? '').trim().toLowerCase();
+      // Never leak a wave explicitly bound to a different hardware target
+      if (rowTarget && rowTarget !== 'unknown' && rowTarget !== targetProfile.toLowerCase()) {
+        return false;
+      }
+      if (rowTarget === targetProfile.toLowerCase()) return true;
+      const rowModel = (row.model ?? '').trim().toLowerCase();
+      if (rowModel && rowModel !== 'unknown') {
+        if (activeModelHint && (activeModelHint.includes(rowModel) || rowModel.includes(activeModelHint.split(' ').pop() || ''))) {
+          return true;
+        }
+        if (targetProfile === 'bluezone-sm89' && (rowModel.includes('granite') || rowModel.includes('lfm2.5'))) {
+          return true;
+        }
+        if (targetProfile === 'spark-gb10' && rowModel.includes('mimo')) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     for (const step of cdrWaves?.carryover_progression ?? []) {
-      if (!matchesBenchmarkScope(step, HARDWARE_MODEL_PROFILES[targetProfile])) continue;
+      if (!step.best_candidate_id || !matchesTargetOrModel(step)) continue;
+      const val = `${step.wave_id}:${step.best_candidate_id}`;
+      if (seen.has(val)) continue;
+      seen.add(val);
       opts.push({
-        value: `${step.wave_id}:${step.best_candidate_id}`,
+        value: val,
         label: `${step.label} → ${step.best_candidate_id} (${step.best_decode_tok_s.toFixed(1)} tok/s${
           step.best_speedup_x ? ` · ${step.best_speedup_x.toFixed(3)}×` : ''
         })`,
       });
     }
+    // Also surface certified wave winners even if carryover_progression was empty
+    for (const wave of cdrWaves?.waves ?? []) {
+      if (!wave.best_candidate_id || wave.best_decode_tok_s == null || !matchesTargetOrModel(wave)) continue;
+      const val = `${wave.wave_id}:${wave.best_candidate_id}`;
+      if (seen.has(val)) continue;
+      seen.add(val);
+      opts.push({
+        value: val,
+        label: `${wave.label || wave.wave_id} → ${wave.best_candidate_id} (${wave.best_decode_tok_s.toFixed(1)} tok/s${
+          wave.best_speedup_x ? ` · ${wave.best_speedup_x.toFixed(3)}×` : ''
+        })`,
+      });
+    }
     return opts;
-  }, [cdrWaves?.carryover_progression, targetProfile]);
+  }, [activeModel?.label, activeModel?.model_id, cdrWaves?.carryover_progression, cdrWaves?.waves, targetProfile]);
   const parentWinner = parentOptions.some((option) => option.value === selectedParentWinner)
     ? selectedParentWinner
     : '';
+
+  const overrideConflicts = useMemo(() => {
+    const warnings: string[] = [];
+    const text = prompt.toLowerCase();
+    if (weightQuant !== 'auto') {
+      const mentionedQuants = (['Q4_K_M', 'Q2_K', 'IQ2_XS', 'MXFP4'] as const).filter((q) =>
+        text.includes(q.toLowerCase()),
+      );
+      if (mentionedQuants.length === 1 && mentionedQuants[0] !== weightQuant) {
+        warnings.push(
+          `Prompt mentions ${mentionedQuants[0]}, but Advanced Quantization Lock is set to ${weightQuant}.`,
+        );
+      }
+    }
+    if (kvCache !== 'auto') {
+      const mentionedKv = (['f16', 'q8_0', 'q4_0'] as const).filter((kv) =>
+        new RegExp(`\\b${kv}\\b`, 'i').test(prompt),
+      );
+      if (mentionedKv.length === 1 && mentionedKv[0] !== kvCache) {
+        warnings.push(
+          `Prompt mentions ${mentionedKv[0]} KV, but Advanced KV Cache Precision is set to ${kvCache}.`,
+        );
+      }
+    }
+    return warnings;
+  }, [kvCache, prompt, weightQuant]);
+
+  const activeAdvancedCount = useMemo(() => {
+    let count = 0;
+    if (weightQuant !== 'auto') count += 1;
+    if (kvCache !== 'auto') count += 1;
+    if (parentWinner) count += 1;
+    if (profileTier !== 'off') count += 1;
+    const defaultShape = PROMPT_PRESETS[targetProfile]?.shape ?? '4x2x4';
+    if (dimensionShape.trim() !== defaultShape) count += 1;
+    return count;
+  }, [dimensionShape, kvCache, parentWinner, profileTier, targetProfile, weightQuant]);
 
   const applyPreset = (profile: HardwareProfileId) => {
     const preset = PROMPT_PRESETS[profile];
@@ -787,12 +863,15 @@ export function CdrWaveIntakeCard({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
             Plain-English Optimization Prompt
+            <div style={{ fontSize: 10.3, fontWeight: 500, color: '#64748b', marginTop: 2 }} data-testid="cdr-prompt-scope-hint">
+              Describe your goal or extra constraints (e.g., exact greedy parity, TTFT target). Hardware Target &amp; Model below are bound automatically — no need to repeat them in text.
+            </div>
             <textarea
-              rows={4}
+              rows={3}
               value={prompt}
               aria-label="Plain-English Optimization Prompt"
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Describe the target model, hardware profile, and decode/TTFT objective..."
+              placeholder="Maximize decode throughput with exact greedy parity (no need to repeat target hardware or model)..."
               style={{
                 width: '100%',
                 marginTop: 4,
@@ -807,7 +886,8 @@ export function CdrWaveIntakeCard({
             />
           </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          {/* Minimal Non-Redundant Selectors: Hardware Target + Model (Issue #454 / #448) */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, alignItems: 'start' }} data-testid="cdr-dynamic-model-selector">
             <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
               Target Profile
               <select
@@ -840,304 +920,173 @@ export function CdrWaveIntakeCard({
               </select>
             </label>
 
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              Shape Override <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
-              <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
-                {PRESET_SHAPES.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    className={`ck-sub-btn ${dimensionShape === s ? 'on-l1' : ''}`}
-                    style={{ padding: '4px 8px', fontSize: 10.5 }}
-                    onClick={() => setDimensionShape(s)}
-                    data-testid={`wave-shape-${s}`}
-                  >
-                    {s}
-                  </button>
-                ))}
-                <input
-                  type="text"
-                  value={dimensionShape}
-                  onChange={(e) => setDimensionShape(e.target.value)}
-                  style={{
-                    width: 62,
-                    padding: '4px 6px',
-                    borderRadius: 6,
-                    border: '1px solid #cbd5e1',
-                    fontSize: 10.8,
-                    fontFamily: 'SF Mono,Menlo,monospace',
-                  }}
-                  aria-label="Custom C x D x R shape"
-                  data-testid="wave-shape-input"
-                />
-              </div>
-            </label>
-          </div>
-
-          {/* Dynamic Model & Pack Catalog Selector + Zero-Code GGUF/HF Registration (Issue #442) */}
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: 8,
-              border: '1px solid #e2e8f0',
-              background: '#f8fafc',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 7,
-            }}
-            data-testid="cdr-dynamic-model-selector"
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-              <span style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-                Model &amp; Pack Catalog ({compatibleModels.length} compatible)
-              </span>
-              <button
-                type="button"
-                className="ck-sub-btn"
-                style={{ fontSize: 10.2, padding: '2px 8px' }}
-                onClick={() => setShowRegisterModel((v) => !v)}
-                data-testid="cdr-register-model-toggle"
-              >
-                {showRegisterModel ? 'Close Register' : '+ Register Model (GGUF / HF)'}
-              </button>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1.15fr 0.85fr', gap: 8 }}>
-              <label style={{ fontSize: 10.5, fontWeight: 600, color: '#475569' }}>
-                Model
-                <select
-                  value={activeModel?.model_id ?? ''}
-                  onChange={(e) => handleSelectModel(e.target.value)}
-                  aria-label="Catalog Model"
-                  disabled={compatibleModels.length === 0}
-                  style={{
-                    width: '100%',
-                    marginTop: 3,
-                    padding: '5px 8px',
-                    borderRadius: 6,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    fontSize: 11,
-                  }}
-                  data-testid="cdr-model-select"
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <label htmlFor="cdr-model-select-input" style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  Model ({compatibleModels.length || 1})
+                </label>
+                <button
+                  type="button"
+                  className="ck-sub-btn"
+                  style={{ fontSize: 10, padding: '1px 7px' }}
+                  onClick={() => setShowRegisterModel((v) => !v)}
+                  data-testid="cdr-register-model-toggle"
                 >
-                  {compatibleModels.length === 0 ? (
-                    <option value="">Target default model</option>
-                  ) : (
-                    compatibleModels.map((m) => (
-                      <option key={m.model_id} value={m.model_id}>
-                        {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-
-              <label style={{ fontSize: 10.5, fontWeight: 600, color: '#475569' }}>
-                Pack / Quant
-                <select
-                  value={activePack?.pack_id ?? ''}
-                  onChange={(e) => setSelectedPackId(e.target.value)}
-                  aria-label="Catalog Pack"
-                  disabled={activePacks.length === 0}
-                  style={{
-                    width: '100%',
-                    marginTop: 3,
-                    padding: '5px 8px',
-                    borderRadius: 6,
-                    border: '1px solid #cbd5e1',
-                    background: '#ffffff',
-                    fontSize: 11,
-                  }}
-                  data-testid="cdr-pack-select"
-                >
-                  {activePacks.length === 0 ? (
-                    <option value="">Default pack</option>
-                  ) : (
-                    activePacks.map((p) => (
-                      <option key={p.pack_id} value={p.pack_id}>
-                        {p.pack_id} ({p.quant}{p.staged_locally ? ' · local' : ''})
-                      </option>
-                    ))
-                  )}
-                </select>
-              </label>
-            </div>
-
-            {activeModel && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} data-testid="cdr-model-meta-pills">
-                <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
-                  arch: {activeModel.architecture}
-                </span>
-                {activeModel.vram_gb != null && (
-                  <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
-                    VRAM: ~{activeModel.vram_gb} GiB
-                  </span>
-                )}
-                <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
-                  targets: {activeModel.compatible_targets.join(', ') || targetProfile}
-                </span>
-                {activePack?.staged_locally && (
-                  <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
-                    GGUF Staged Locally
-                  </span>
-                )}
+                  {showRegisterModel ? 'Close' : '+ Register GGUF / HF'}
+                </button>
               </div>
-            )}
-
-            {showRegisterModel && (
-              <div
+              <select
+                id="cdr-model-select-input"
+                value={activeModel?.model_id ?? ''}
+                onChange={(e) => handleSelectModel(e.target.value)}
+                aria-label="Catalog Model"
+                disabled={compatibleModels.length === 0}
                 style={{
-                  marginTop: 4,
-                  padding: '8px 10px',
+                  width: '100%',
+                  padding: '6px 8px',
                   borderRadius: 7,
                   border: '1px solid #cbd5e1',
                   background: '#ffffff',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
+                  fontSize: 11,
                 }}
-                data-testid="cdr-register-model-form"
+                data-testid="cdr-model-select"
               >
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className={`ck-sub-btn ${regSourceMode === 'gguf' ? 'on-l1' : ''}`}
-                    style={{ fontSize: 10.2, padding: '2px 8px' }}
-                    onClick={() => setRegSourceMode('gguf')}
-                  >
-                    Local GGUF Path
-                  </button>
-                  <button
-                    type="button"
-                    className={`ck-sub-btn ${regSourceMode === 'hf' ? 'on-l1' : ''}`}
-                    style={{ fontSize: 10.2, padding: '2px 8px' }}
-                    onClick={() => setRegSourceMode('hf')}
-                  >
-                    Hugging Face Repo ID
-                  </button>
-                </div>
-
-                {regSourceMode === 'gguf' ? (
-                  <input
-                    type="text"
-                    value={regLocalPath}
-                    onChange={(e) => setRegLocalPath(e.target.value)}
-                    placeholder="/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf"
-                    aria-label="Local GGUF Path"
-                    className="ck-mono"
-                    style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
-                    data-testid="cdr-register-local-path-input"
-                  />
+                {compatibleModels.length === 0 ? (
+                  <option value="">{HARDWARE_MODEL_PROFILES[targetProfile]?.model ?? 'Target default model'}</option>
                 ) : (
-                  <input
-                    type="text"
-                    value={regHfRepo}
-                    onChange={(e) => setRegHfRepo(e.target.value)}
-                    placeholder="LiquidAI/LFM2.5-24B-A2B-GGUF"
-                    aria-label="Hugging Face Repo ID"
-                    className="ck-mono"
-                    style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
-                    data-testid="cdr-register-hf-repo-input"
-                  />
+                  compatibleModels.map((m) => (
+                    <option key={m.model_id} value={m.model_id}>
+                      {m.label} [{m.architecture}{m.vram_gb != null ? ` · ~${m.vram_gb} GiB` : ''}]
+                    </option>
+                  ))
                 )}
+              </select>
+            </div>
+          </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.6fr auto', gap: 6, alignItems: 'center' }}>
-                  <input
-                    type="text"
-                    value={regLabel}
-                    onChange={(e) => setRegLabel(e.target.value)}
-                    placeholder="Display label (optional)"
-                    aria-label="Model Display Label"
-                    style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
-                    data-testid="cdr-register-label-input"
-                  />
-                  <input
-                    type="text"
-                    value={regQuant}
-                    onChange={(e) => setRegQuant(e.target.value)}
-                    placeholder="Quant (e.g. Q4_K_M)"
-                    aria-label="Model Quant"
-                    className="ck-mono"
-                    style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
-                    data-testid="cdr-register-quant-input"
-                  />
-                  <button
-                    type="button"
-                    className="ck-btn ck-btn-l2"
-                    disabled={regSubmitting || (regSourceMode === 'gguf' ? !regLocalPath.trim() : !regHfRepo.trim())}
-                    onClick={() => void handleRegisterModel()}
-                    style={{ padding: '5px 10px', fontSize: 10.6 }}
-                    data-testid="cdr-register-model-submit"
-                  >
-                    {regSubmitting ? 'Inspecting…' : 'Inspect & Register'}
-                  </button>
-                </div>
+          {activeModel && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} data-testid="cdr-model-meta-pills">
+              <span className="ck-pill ck-pill-l1 ck-mono" style={{ fontSize: 9.8 }}>
+                arch: {activeModel.architecture}
+              </span>
+              {activeModel.vram_gb != null && (
+                <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                  VRAM: ~{activeModel.vram_gb} GiB
+                </span>
+              )}
+              {activePack?.staged_locally && (
+                <span className="ck-pill ck-pill-l2 ck-mono" style={{ fontSize: 9.8 }}>
+                  GGUF Staged ({activePack.quant})
+                </span>
+              )}
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.8 }}>
+                Quant / KV / Shape: {activeAdvancedCount === 0 ? 'Auto (Intent Compiler)' : `${activeAdvancedCount} Advanced override${activeAdvancedCount > 1 ? 's' : ''}`}
+              </span>
+            </div>
+          )}
 
-                {regMessage.text && (
-                  <div
-                    className="ck-mono"
-                    style={{
-                      fontSize: 10.4,
-                      color: regMessage.tone === 'err' ? '#b91c1c' : '#047857',
-                    }}
-                    data-testid="cdr-register-model-status"
-                  >
-                    {regMessage.text}
-                  </div>
-                )}
+          {showRegisterModel && (
+            <div
+              style={{
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+              data-testid="cdr-register-model-form"
+            >
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`ck-sub-btn ${regSourceMode === 'gguf' ? 'on-l1' : ''}`}
+                  style={{ fontSize: 10.2, padding: '2px 8px' }}
+                  onClick={() => setRegSourceMode('gguf')}
+                >
+                  Local GGUF Path
+                </button>
+                <button
+                  type="button"
+                  className={`ck-sub-btn ${regSourceMode === 'hf' ? 'on-l1' : ''}`}
+                  style={{ fontSize: 10.2, padding: '2px 8px' }}
+                  onClick={() => setRegSourceMode('hf')}
+                >
+                  Hugging Face Repo ID
+                </button>
               </div>
-            )}
-          </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              Weight Quant (Continuous Run Lock)
-              <select
-                value={weightQuant}
-                onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
-                aria-label="Weight Quant"
-                style={{
-                  width: '100%',
-                  marginTop: 4,
-                  padding: '6px 8px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 11,
-                }}
-                data-testid="cdr-weight-quant-select"
-              >
-                <option value="auto">Auto (target default)</option>
-                <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
-                <option value="Q2_K">Q2_K (2-bit K-quant)</option>
-                <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
-                <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
-              </select>
-            </label>
+              {regSourceMode === 'gguf' ? (
+                <input
+                  type="text"
+                  value={regLocalPath}
+                  onChange={(e) => setRegLocalPath(e.target.value)}
+                  placeholder="/home/tcpuser01/models/LFM2.5-24B-A2B-Q4_K_M.gguf"
+                  aria-label="Local GGUF Path"
+                  className="ck-mono"
+                  style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-local-path-input"
+                />
+              ) : (
+                <input
+                  type="text"
+                  value={regHfRepo}
+                  onChange={(e) => setRegHfRepo(e.target.value)}
+                  placeholder="LiquidAI/LFM2.5-24B-A2B-GGUF"
+                  aria-label="Hugging Face Repo ID"
+                  className="ck-mono"
+                  style={{ width: '100%', padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-hf-repo-input"
+                />
+              )}
 
-            <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-              KV Cache Precision
-              <select
-                value={kvCache}
-                onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
-                aria-label="KV Cache Precision"
-                style={{
-                  width: '100%',
-                  marginTop: 4,
-                  padding: '6px 8px',
-                  borderRadius: 7,
-                  border: '1px solid #cbd5e1',
-                  fontSize: 11,
-                }}
-                data-testid="cdr-kv-cache-select"
-              >
-                <option value="auto">Auto (target default)</option>
-                <option value="f16">f16 (exact FP16 KV)</option>
-                <option value="q8_0">q8_0 (8-bit quantized KV)</option>
-                <option value="q4_0">q4_0 (4-bit quantized KV)</option>
-              </select>
-            </label>
-          </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 0.6fr auto', gap: 6, alignItems: 'center' }}>
+                <input
+                  type="text"
+                  value={regLabel}
+                  onChange={(e) => setRegLabel(e.target.value)}
+                  placeholder="Display label (optional)"
+                  aria-label="Model Display Label"
+                  style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-label-input"
+                />
+                <input
+                  type="text"
+                  value={regQuant}
+                  onChange={(e) => setRegQuant(e.target.value)}
+                  placeholder="Quant (e.g. Q4_K_M)"
+                  aria-label="Model Quant"
+                  className="ck-mono"
+                  style={{ padding: '5px 8px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 10.8 }}
+                  data-testid="cdr-register-quant-input"
+                />
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-l2"
+                  disabled={regSubmitting || (regSourceMode === 'gguf' ? !regLocalPath.trim() : !regHfRepo.trim())}
+                  onClick={() => void handleRegisterModel()}
+                  style={{ padding: '5px 10px', fontSize: 10.6 }}
+                  data-testid="cdr-register-model-submit"
+                >
+                  {regSubmitting ? 'Inspecting…' : 'Inspect & Register'}
+                </button>
+              </div>
+
+              {regMessage.text && (
+                <div
+                  className="ck-mono"
+                  style={{
+                    fontSize: 10.4,
+                    color: regMessage.tone === 'err' ? '#b91c1c' : '#047857',
+                  }}
+                  data-testid="cdr-register-model-status"
+                >
+                  {regMessage.text}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Continuous Run Controls (Iterations K, Deliveries per run N, Carryover checkbox) */}
           {continuousMode && (
@@ -1302,59 +1251,211 @@ export function CdrWaveIntakeCard({
             </div>
           )}
 
-          {continuousMode && targetProfile === 'bluezone-sm89' && (
-            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <label>
-                GPU diagnostics after scoring{' '}
-                <select
-                  data-testid="factory-runs-kernel-profile-tier"
-                  value={profileTier}
-                  onChange={(e) => setProfileTier(e.target.value as typeof profileTier)}
-                >
-                  <option value="off">Off</option>
-                  <option value="tier3a">Kernel timings · nsys</option>
-                  <option value="auto">Auto · counters when available</option>
-                  <option value="tier3b">Timings + winner counters · ncu</option>
-                </select>
-              </label>
-              {profiling && (
-                <label>
-                  Profile{' '}
+          {/* Optional Collapsed Advanced Overrides Drawer (Issue #454 / #448) */}
+          <details
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: '1px solid #e2e8f0',
+              background: '#f8fafc',
+            }}
+            data-testid="cdr-advanced-overrides-drawer"
+          >
+            <summary
+              style={{
+                cursor: 'pointer',
+                fontSize: 11,
+                fontWeight: 700,
+                color: '#334155',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+              data-testid="cdr-advanced-overrides-toggle"
+            >
+              <span>Advanced Overrides (Quant, KV, Shape, Starting Point, Diagnostics)</span>
+              <span className={`ck-pill ${activeAdvancedCount > 0 ? 'ck-pill-amber' : 'ck-pill-muted'} ck-mono`} style={{ fontSize: 9.6 }}>
+                {activeAdvancedCount > 0 ? `${activeAdvancedCount} active` : 'Auto · Intent Compiler'}
+              </span>
+            </summary>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  Quantization Lock
                   <select
-                    data-testid="factory-runs-kernel-profile-finalists"
-                    value={finalists}
-                    onChange={(e) => setFinalists(e.target.value === '3' ? 3 : 1)}
+                    value={weightQuant}
+                    onChange={(e) => setWeightQuant(e.target.value as 'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4')}
+                    aria-label="Weight Quant"
+                    style={{
+                      width: '100%',
+                      marginTop: 4,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 11,
+                    }}
+                    data-testid="cdr-weight-quant-select"
                   >
-                    <option value={1}>Winner only</option>
-                    <option value={3}>Top 3</option>
+                    <option value="auto">Auto (inferred by Intent Compiler)</option>
+                    <option value="Q4_K_M">Q4_K_M (4-bit K-quant)</option>
+                    <option value="Q2_K">Q2_K (2-bit K-quant)</option>
+                    <option value="IQ2_XS">IQ2_XS (2-bit Spark)</option>
+                    <option value="MXFP4">MXFP4 (4-bit Blackwell)</option>
                   </select>
                 </label>
+
+                <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                  KV Cache Precision
+                  <select
+                    value={kvCache}
+                    onChange={(e) => setKvCache(e.target.value as 'auto' | 'f16' | 'q8_0' | 'q4_0')}
+                    aria-label="KV Cache Precision"
+                    style={{
+                      width: '100%',
+                      marginTop: 4,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 11,
+                    }}
+                    data-testid="cdr-kv-cache-select"
+                  >
+                    <option value="auto">Auto (inferred by Intent Compiler)</option>
+                    <option value="f16">f16 (exact FP16 KV)</option>
+                    <option value="q8_0">q8_0 (8-bit quantized KV)</option>
+                    <option value="q4_0">q4_0 (4-bit quantized KV)</option>
+                  </select>
+                </label>
+              </div>
+
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Dimension Shape Override (C × D × R) <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
+                <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {PRESET_SHAPES.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`ck-sub-btn ${dimensionShape === s ? 'on-l1' : ''}`}
+                      style={{ padding: '4px 8px', fontSize: 10.5 }}
+                      onClick={() => setDimensionShape(s)}
+                      data-testid={`wave-shape-${s}`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                  <input
+                    type="text"
+                    value={dimensionShape}
+                    onChange={(e) => setDimensionShape(e.target.value)}
+                    style={{
+                      width: 66,
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      border: '1px solid #cbd5e1',
+                      background: '#ffffff',
+                      fontSize: 10.8,
+                      fontFamily: 'SF Mono,Menlo,monospace',
+                    }}
+                    aria-label="Custom C x D x R shape"
+                    data-testid="wave-shape-input"
+                  />
+                </div>
+              </label>
+
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Starting point
+                <select
+                  value={parentWinner}
+                  onChange={(e) => setParentWinner(e.target.value)}
+                  style={{
+                    width: '100%',
+                    marginTop: 4,
+                    padding: '6px 8px',
+                    borderRadius: 7,
+                    border: '1px solid #cbd5e1',
+                    background: '#ffffff',
+                    fontSize: 11,
+                  }}
+                  data-testid="factory-runs-wave-intake-starting-point"
+                >
+                  {parentOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {continuousMode && targetProfile === 'bluezone-sm89' && (
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
+                  <label style={{ fontWeight: 700, color: '#334155' }}>
+                    GPU diagnostics after scoring{' '}
+                    <select
+                      data-testid="factory-runs-kernel-profile-tier"
+                      value={profileTier}
+                      onChange={(e) => setProfileTier(e.target.value as typeof profileTier)}
+                    >
+                      <option value="off">Off</option>
+                      <option value="tier3a">Kernel timings · nsys</option>
+                      <option value="auto">Auto · counters when available</option>
+                      <option value="tier3b">Timings + winner counters · ncu</option>
+                    </select>
+                  </label>
+                  {profiling && (
+                    <label style={{ fontWeight: 700, color: '#334155' }}>
+                      Profile{' '}
+                      <select
+                        data-testid="factory-runs-kernel-profile-finalists"
+                        value={finalists}
+                        onChange={(e) => setFinalists(e.target.value === '3' ? 3 : 1)}
+                      >
+                        <option value={1}>Winner only</option>
+                        <option value={3}>Top 3</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
               )}
             </div>
-          )}
+          </details>
 
-          <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-            Starting point
-            <select
-              value={parentWinner}
-              onChange={(e) => setParentWinner(e.target.value)}
+          {overrideConflicts.length > 0 && (
+            <div
+              role="status"
               style={{
-                width: '100%',
-                marginTop: 4,
-                padding: '6px 8px',
-                borderRadius: 7,
-                border: '1px solid #cbd5e1',
-                fontSize: 11,
+                padding: '7px 10px',
+                borderRadius: 8,
+                border: '1px solid #f59e0b',
+                background: '#fffbeb',
+                color: '#92400e',
+                fontSize: 10.8,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
               }}
-              data-testid="factory-runs-wave-intake-starting-point"
+              data-testid="cdr-override-conflict-warning"
             >
-              {parentOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              <span>
+                <strong>Prompt vs. Override Conflict:</strong> {overrideConflicts.join(' ')}
+              </span>
+              <button
+                type="button"
+                className="ck-sub-btn"
+                style={{ fontSize: 10.2, padding: '2px 8px' }}
+                onClick={() => {
+                  setWeightQuant('auto');
+                  setKvCache('auto');
+                }}
+              >
+                Reset Overrides to Auto
+              </button>
+            </div>
+          )}
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             {continuousMode ? (
