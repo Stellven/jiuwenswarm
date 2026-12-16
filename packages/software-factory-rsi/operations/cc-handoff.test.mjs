@@ -9,6 +9,9 @@ import {createRecord,digest} from '../rsi/records/index.js';
 import {fixture} from '../integrations/m2/test-support/iteration.mjs';
 import {tick,control} from './orchestrator.mjs';
 import {triage,guidance} from './observer_triage.mjs';
+import {fileURLToPath} from 'node:url';
+import {spawnSync} from 'node:child_process';
+import {executedCapsule} from './component-action.mjs';
 import {acceptPacket,ccAction} from './cc-handoff.mjs';
 
 test('CLI submits all three request forms and recovers the exact diff after a lost acknowledgement',async t=>{
@@ -84,4 +87,34 @@ test('enrolled autonomous diagnosis hands off once on restart with host-bound ev
     {run_id:item.run_id,route_pin:digest(route),proposal:received},()=>assert.fail('stale route imported')),/outside/);
   await assert.rejects(acceptPacket([route],{run_id:item.run_id,proposal:{...received,finding_id:'other'}}),/outside/);
   assert.equal(ccAction({mode:'direct',cc:'sample',why:'fault',patch:'diff'},route),null);
+});
+
+test('raw Scheduler evidence cannot be routed as a CC, even with the right node',()=>{
+  const route={run_id:'run',node_id:'node',finding_id:'host'};
+  const call={id:'call',kind:'capsule_call_output',producer:'test.count',node_id:'node',host_record:'observation/host',
+    release:digest('release')};
+  const packet={run_id:'run',run:[call]};
+  const diagnosis={owner:'cc',finding:'Incorrect output',citations:['call']};
+  const action=executedCapsule(packet,diagnosis,route);
+  assert.equal(action.cc,call.producer);
+  assert.equal(action.parent_release,call.release);
+  for (const owner of ['scheduler','insufficient_evidence','planner'])
+    assert.equal(executedCapsule(packet,{...diagnosis,owner},route),null);
+  for (const change of [{run_id:'other'},{node_id:'other'},{finding_id:'other'}])
+    assert.equal(executedCapsule(packet,diagnosis,{...route,...change}),null);
+  assert.equal(executedCapsule({...packet,run:[call,call]},diagnosis,route),null);
+  assert.equal(executedCapsule({...packet,repository:{gap:'unverified'}},diagnosis,route),null);
+  assert.equal(executedCapsule(packet,{...diagnosis,citations:[]},route),null);
+});
+
+test('submission socket treats EOF as a probe and reports missing enrollment for a real request',()=>{
+  const invoke=input=>spawnSync(process.execPath,[fileURLToPath(new URL('./cc-handoff.mjs',import.meta.url))],
+    {input,encoding:'utf8',env:{...process.env,RSI_CC_ROUTES:''}});
+  const health=invoke('');
+  assert.equal(health.status,0);
+  assert.equal(health.stdout,'');
+  const missing=invoke('{}');
+  assert.equal(missing.status,1);
+  assert.match(missing.stderr,/RSI_CC_ROUTES/);
+  assert.match(JSON.parse(missing.stdout).error,/No CC routes/);
 });

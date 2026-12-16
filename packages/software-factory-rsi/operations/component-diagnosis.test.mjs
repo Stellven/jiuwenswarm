@@ -114,3 +114,21 @@ test('uncertain invocation is never silently replayed',async t=>{
   await assert.rejects(diagnoseComponent(open(),packet,()=>assert.fail()),/outcome_unknown/);
 });
 
+test('an unresolved owner gets the bound return site once and reuses every receipt on restart',async t=>{
+  const {controller,open}=setup(t);
+  const site={id:'scheduler.py#L8',quote:'return dict(to_finalize=to_finalize[:2])'};
+  const disputed={...packet,run:[...packet.run,{kind:'scheduler_component_boundary',id:'frontier'}],
+    repository:{...packet.repository,files:[{id:'scheduler.py',excerpts:[site]}]}};
+  let attempts=0;
+  const model=async ({input})=>{
+    attempts++;
+    const body=JSON.parse(input);
+    if (body.role!=='lead') return answer(body.role);
+    if (!body.previous) return answer('lead',{owner:'insufficient_evidence'});
+    assert.ok(body.evidence.some(row=>row.id===site.id));
+    return answer('lead',{owner:'scheduler',citations:['frontier',site.id]});
+  };
+  assert.equal((await diagnoseComponent(controller,disputed,model)).owner,'scheduler');
+  assert.equal(attempts,4);
+  assert.equal((await diagnoseComponent(open(),disputed,()=>assert.fail())).owner,'scheduler');
+});

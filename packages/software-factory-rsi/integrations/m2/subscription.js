@@ -18,10 +18,11 @@ export function parseSubscriptionReceipt(lines) {
 function executor({cwd,maxBuffer,probe}) {
   if (probe) return probe;
   const executable = process.env.RSI_CODEX_BIN || 'codex';
-  const env = Object.fromEntries(['HOME','CODEX_HOME','PATH','LANG','USER','XDG_RUNTIME_DIR','SSL_CERT_FILE']
+  const windows=process.platform==='win32'?['SystemRoot','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','USERNAME','COMSPEC','PATHEXT']:[];
+  const env = Object.fromEntries([...windows,'HOME','CODEX_HOME','PATH','LANG','USER','XDG_RUNTIME_DIR','SSL_CERT_FILE']
     .filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
   return (args,stdin,milliseconds)=>new Promise((resolve,reject)=>{
-    const child = execFile(executable,args,{cwd,env,timeout:milliseconds,maxBuffer,killSignal:'SIGKILL'},(error,out,stderr)=>{
+    const child = execFile(executable,args,{cwd,env,windowsHide:true,timeout:milliseconds,maxBuffer,killSignal:'SIGKILL'},(error,out,stderr)=>{
       if (error && (typeof error.code!=='number' || !out)) reject(Error('Codex subprocess failed.'));
       else resolve({out,stderr,failed:!!error});
     });

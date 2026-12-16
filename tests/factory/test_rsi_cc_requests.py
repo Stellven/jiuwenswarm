@@ -48,7 +48,7 @@ def test_rsi_request_requires_scheduler_and_replays_once(planned, tmp_path, monk
     assert not rsi_cc_requests.pending(planned, 'pf', 'integrate')
     # The new capsule can become available and an old release can disappear before an acknowledgement is retried.
     changed_catalog = {change['cc']: {'version': '2.0.0'}} if mode == 'new' else {}
-    monkeypatch.setattr(scheduler, 'catalog', lambda: changed_catalog)
+    monkeypatch.setattr(scheduler, 'catalog', lambda *, store=None, task_id=None: changed_catalog)
     replay = api.dispatch(planned.scoped('pf'), 'pf', 'scheduler.cc_request', packet)['result']
     assert replay['request_id'] == result['request_id'] and replay['reused']
     mutated = {'inputs': dict(packet['inputs'], why='A different rationale')}

@@ -15,9 +15,10 @@ const compiler = 'jiuwenswarm/factory/plan_compile.py';
 const skill = new URL('../rsi/skills/local-planner-change.v1.md', import.meta.url);
 
 import {factoryContext} from '../rsi/skills/factory-context.js';
-import {CaseUnavailable,diagnoseComponent,repositoryEvidence} from './component-diagnosis.mjs';
+import {CaseUnavailable,diagnoseComponent,repositoryEvidence,resolveBoundary} from './component-diagnosis.mjs';
 import {guidance} from './observer_triage.mjs';
 import {artifact} from '../integrations/m2/assess.js';
+import {finalizationReplay,routeSchedulerChange} from './scheduler-change.mjs';
 
 function runner(settings, command, packet) {
   return new Promise((resolve, reject) => {
@@ -112,7 +113,19 @@ export async function diagnoseCorrection(settings,controller,config,defect,model
   const packet=await correctionEvidence(settings,controller,config,defect);
   const receipts=[];
   let diagnosis;
-  try { diagnosis=await diagnoseComponent(controller,packet,model,receipts); }
+  try {
+    const prior=settings.revisit_boundary?.[defect.run_id];
+    if (prior) {
+      const original=controller.store.resolve(prior);
+      const body=original.payload.content;
+      if (original.factory_id!==controller.factoryId || original.payload.artifact_type!=='scheduler_component_diagnosis'
+          || body.run_id!==defect.run_id || body.revision!==settings.component_sources?.[defect.run_id]?.revision
+          || body.plan_record_sha256!==(packet.plan_record_sha256??null)
+          || body.correction_id!==(packet.correction_id??null)) throw Error('Different component investigation');
+      receipts.push(prior);
+      diagnosis=await resolveBoundary(controller,packet,body.diagnosis,model,receipts);
+    } else diagnosis=await diagnoseComponent(controller,packet,model,receipts);
+  }
   catch(error) {
     if (!(error instanceof CaseUnavailable)) throw error;
     diagnosis={owner:'insufficient_evidence',finding:error.message,alternative:'Investigation incomplete',
@@ -124,11 +137,15 @@ export async function diagnoseCorrection(settings,controller,config,defect,model
       alternative:diagnosis.alternative,next_check:'Resolve the executed release, host call, inputs and returned output.',
       citations:diagnosis.citations};
   }
+  if (diagnosis.owner==='cc' && finalizationReplay(packet)) {
+    diagnosis={...diagnosis,owner:'insufficient_evidence',next_check:'Resolve the contradictory Scheduler node IDs first.'};
+  }
   const binding=settings.component_sources?.[defect.run_id];
   const ref=artifact(controller,'scheduler_component_diagnosis',{run_id:defect.run_id,
     plan_record_sha256:packet.plan_record_sha256??null,correction_id:packet.correction_id??null,
     revision:binding?.revision??null,diagnosis},receipts);
-  return {ref,...diagnosis};
+  const change=await routeSchedulerChange(controller,settings,packet,binding,diagnosis,ref);
+  return {ref,...diagnosis,...(change && {scheduler_change:change})};
 }
 
 export async function diagnoseEnrolledRun(directory,controller,config,runId,model) {
@@ -202,7 +219,8 @@ export async function tick(settings, store, factory, workspace) {
       throw Error('Component diagnosis requires the Factory-bound RSI workspace');
     const diagnosis=await diagnoseCorrection(settings,workspace.controller,workspace.config,defect);
     if (diagnosis.owner!=='planner') {
-      unavailable.push({run:defect.run_id,reason:diagnosis.finding,owner:diagnosis.owner,next_check:diagnosis.next_check,diagnosis_ref:diagnosis.ref});
+      unavailable.push({run:defect.run_id,reason:diagnosis.finding,owner:diagnosis.owner,next_check:diagnosis.next_check,diagnosis_ref:diagnosis.ref,
+        ...(diagnosis.scheduler_change && {scheduler_change:diagnosis.scheduler_change})});
       continue;
     }
     if (trial.status!=='reproduced') {
