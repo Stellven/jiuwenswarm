@@ -144,6 +144,7 @@ def run_cdr_selection(
     selected_count = len(selected)
     scorer_pruned = max(0, after_ledger - selected_count)
     unique_builds = len(unique_source_keys)
+    patch_count = sum(1 for s in slots for o in s.options if o.patch)
 
     slot_summary = [
         {
@@ -176,6 +177,7 @@ def run_cdr_selection(
         'disjoint_globs_verified': True,
         'slots': slot_summary,
         'funnel': {
+            'patch_count': patch_count,
             'raw_total': raw_total,
             'rejected_traits': trait_rej,
             'after_traits': after_traits,

@@ -99,6 +99,7 @@ def test_cockpit_wave_cdr_endpoint_returns_native_report_and_effectiveness(tmp_p
     body = resp.json()
     assert body['source'] == 'cdr_report'
     assert body['wave_id'] == 'wave-cdr-native'
+    assert body['funnel']['patch_count'] == 0
     assert body['funnel']['raw_total'] == 8
     assert body['funnel']['selected_top_k'] == 4
     assert body['effectiveness']['measured_count'] == 4

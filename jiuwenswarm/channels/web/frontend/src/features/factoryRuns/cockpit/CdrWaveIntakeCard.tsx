@@ -672,7 +672,7 @@ export function CdrWaveIntakeCard({
                 </label>
 
                 <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
-                  Deliveries per run (N)
+                  Delivery Size per run (N)
                   <input
                     type="number"
                     min={1}
@@ -692,6 +692,29 @@ export function CdrWaveIntakeCard({
                     data-testid="continuous-run-deliveries-n"
                   />
                 </label>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 10.6,
+                  lineHeight: 1.45,
+                  color: '#1e3a8a',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 7,
+                  padding: '7px 10px',
+                }}
+                data-testid="cdr-delivery-size-explainer"
+              >
+                <strong>How Delivery Size (N={deliveriesPerRun}) works:</strong> CC actors author{' '}
+                <strong>#patches</strong> across disjoint <code>C × D × R</code> slots (custom compute kernels,
+                quantization packs, and runtime flags), which combine cheaply into <strong>#combinations</strong> (up to
+                4,096). Before compiling or spending GPU time, the scheduler runs <strong>3 filters</strong> —{' '}
+                <strong>(1) Trait Rules</strong> (incompatible pairs), <strong>(2) Tactics Ledger &amp; VRAM</strong>{' '}
+                (known failures / OOM), and <strong>(3) Roofline + RSI Scorer</strong> — and sends only the top{' '}
+                <strong>{deliveriesPerRun}</strong> combinations to Lab for real GPU measurement (
+                <strong>Predicted vs Actual</strong>). Pick a smaller N for faster iteration or a larger N when you have
+                more GPU time.
               </div>
 
               <label

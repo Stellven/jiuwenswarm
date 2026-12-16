@@ -1686,10 +1686,18 @@ class FactoryLoopAdapter:
             if r_val not in r_opts:
                 r_opts.append(r_val)
             actual = cand.get('decode_tok_s')
-            eligible = bool(cand.get('eligible', cand.get('parity') is True))
+            raw_parity = cand.get('parity')
+            if isinstance(raw_parity, bool):
+                parity_ok: bool | None = raw_parity
+            elif isinstance(cand.get('eligible'), bool):
+                parity_ok = bool(cand['eligible'])
+            elif isinstance(cand.get('gate_verdict'), str):
+                parity_ok = cand['gate_verdict'].upper() == 'PASS'
+            else:
+                parity_ok = None
             if isinstance(actual, (int, float)):
                 measured_count += 1
-                if eligible and (best_tok is None or float(actual) > best_tok):
+                if parity_ok is not False and (best_tok is None or float(actual) > best_tok):
                     best_tok = float(actual)
                     best_id = cid
             matrix_rows.append({
@@ -1699,7 +1707,7 @@ class FactoryLoopAdapter:
                 'predicted_tok_s': None,
                 'actual_tok_s': round(float(actual), 4) if isinstance(actual, (int, float)) else None,
                 'speedup_x': cand.get('speedup_x'),
-                'parity': eligible,
+                'parity': parity_ok,
                 'status': 'measured' if isinstance(actual, (int, float)) else 'unmeasured',
             })
         raw_total = max(len(candidates), len(c_opts) * len(d_opts) * len(r_opts))
@@ -1718,6 +1726,7 @@ class FactoryLoopAdapter:
                 {'dimension': 'runtime', 'slot_id': 'R_runtime', 'option_count': len(r_opts), 'options': r_opts},
             ],
             'funnel': {
+                'patch_count': sum(1 for c in c_opts if c not in {'base', 'stock', 'default'}),
                 'raw_total': raw_total,
                 'rejected_traits': None,
                 'after_traits': None,

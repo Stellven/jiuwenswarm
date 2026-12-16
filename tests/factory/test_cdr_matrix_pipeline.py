@@ -127,6 +127,7 @@ def test_cdr_pipeline_arbitrary_pool_filtering_and_effectiveness(tmp_path: Path)
 
     assert len(selected) == 8
     assert report['disjoint_globs_verified'] is True
+    assert report['funnel']['patch_count'] == 3
     assert report['funnel']['raw_total'] == 48
     # kv_q8_0 without flash_attn must be rejected by Filter 1 (Trait Admissibility)
     assert report['funnel']['rejected_traits'] > 0

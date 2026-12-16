@@ -910,6 +910,7 @@ export interface CdrFunnelRejectionSample {
 }
 
 export interface CdrFunnelSummary {
+  patch_count?: number | null;
   raw_total: number;
   rejected_traits: number | null;
   after_traits: number | null;

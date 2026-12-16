@@ -154,18 +154,50 @@ export function CdrMatrixInspectorPanel({
 
       {report && funnel && eff && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {/* 1. 3-Stage Pre-Compile Filter Funnel */}
+          <div
+            style={{
+              fontSize: 11,
+              color: '#475569',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              borderRadius: 7,
+              padding: '6px 10px',
+              lineHeight: 1.4,
+            }}
+            data-testid="cdr-inspector-explainer"
+          >
+            <strong>Combinatorial Scheduler Flow:</strong> Sealed CC <strong>#patches</strong> multiply across{' '}
+            <code>C × D × R</code> slots into <strong>#combinations</strong>, then pass through{' '}
+            <strong>1st Filter (Traits)</strong> → <strong>2nd Filter (Ledger &amp; VRAM)</strong> →{' '}
+            <strong>3rd Filter (Roofline + RSI Top-K)</strong> to deliver the top{' '}
+            <strong>{report.deliveries_budget}</strong> candidates to Lab for real GPU{' '}
+            <strong>Predicted vs Actual</strong> verification.
+          </div>
+
+          {/* 1. #Patches -> #Combinations -> 1st / 2nd / 3rd Filter -> Compile-Once Dedup */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
               gap: 8,
             }}
             data-testid="cdr-filter-funnel"
           >
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-patches">
+              <div style={{ fontSize: 10, color: '#1d4ed8', textTransform: 'uppercase', fontWeight: 700 }}>
+                # Patches (CC)
+              </div>
+              <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#1e3a8a' }}>
+                {funnel.patch_count ?? '—'}
+              </div>
+              <div className="ck-mono" style={{ fontSize: 10, color: '#1d4ed8' }}>
+                Across {report.slots.length} CDR slots
+              </div>
+            </div>
+
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-combinations">
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Raw Cartesian Pool
+                # Combinations
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
                 {funnel.raw_total}
@@ -175,9 +207,9 @@ export function CdrMatrixInspectorPanel({
               </div>
             </div>
 
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-1">
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 1 · Trait Rules
+                1st Filter · Traits
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
                 {funnel.after_traits ?? '—'}
@@ -187,9 +219,9 @@ export function CdrMatrixInspectorPanel({
               </div>
             </div>
 
-            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-2">
               <div style={{ fontSize: 10, color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 2 · Ledger &amp; Mem
+                2nd Filter · Ledger/Mem
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#0f172a' }}>
                 {funnel.after_ledger ?? '—'}
@@ -199,19 +231,21 @@ export function CdrMatrixInspectorPanel({
               </div>
             </div>
 
-            <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-filter-3">
               <div style={{ fontSize: 10, color: '#6d28d9', textTransform: 'uppercase', fontWeight: 700 }}>
-                Stage 3 · Top-K Budget
+                3rd Filter · Delivery Size
               </div>
               <div className="ck-mono" style={{ fontSize: 18, fontWeight: 800, color: '#5b21b6' }}>
                 {funnel.selected_top_k} / {report.deliveries_budget}
               </div>
               <div className="ck-mono" style={{ fontSize: 10, color: '#6d28d9' }}>
-                {eff.filtered_out_combos} filtered before Lab
+                {funnel.rejected_scorer != null
+                  ? `-${funnel.rejected_scorer} ranked out`
+                  : `${eff.filtered_out_combos} filtered before Lab`}
               </div>
             </div>
 
-            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 8, padding: '8px 10px' }}>
+            <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 8, padding: '8px 10px' }} data-testid="cdr-funnel-dedup">
               <div style={{ fontSize: 10, color: '#047857', textTransform: 'uppercase', fontWeight: 700 }}>
                 Compile-Once Dedup
               </div>
