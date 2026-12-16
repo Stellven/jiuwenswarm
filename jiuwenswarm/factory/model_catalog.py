@@ -752,11 +752,19 @@ def resolve_model_pack_path(
         literal_candidates: list[tuple[int, Path, dict[str, Any]]] = []
         substring_candidates: list[tuple[int, Path, dict[str, Any]]] = []
         fallback_candidates: list[tuple[int, Path, dict[str, Any]]] = []
-        inferred_quant = want_quant
+        inferred_quant = '' if want_quant in {'', 'auto'} else want_quant
+        has_exact_model = bool(
+            want_mid and any(
+                want_mid in {str(m.get('model_id') or '').lower(), str(m.get('label') or '').lower()}
+                for m in (catalog.get('models') or [])
+            )
+        )
         for model in catalog.get('models') or []:
             m_id = str(model.get('model_id') or '').lower()
             m_label = str(model.get('label') or '').lower()
             exact_model = bool(want_mid and want_mid in {m_id, m_label})
+            if has_exact_model and not exact_model:
+                continue
             model_matches = (not want_mid) or exact_model or (want_mid in m_id or want_mid in m_label)
             if want_pid and not inferred_quant and exact_model:
                 for pack in model.get('packs') or []:
