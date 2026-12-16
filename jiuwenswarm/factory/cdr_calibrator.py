@@ -86,29 +86,46 @@ def fit_cdr_calibration(
     global_log = sum(log_ratios) / (len(log_ratios) + lam)
     global_scale = _clamp(math.exp(global_log), 0.25, 4.0)
 
-    # 2. Per-(slot, option) residual log-multipliers after global_scale
-    opt_residuals: dict[str, list[float]] = defaultdict(list)
-    for choices, pred, act in obs:
-        rem = math.log(act / (pred * global_scale))
+    # 2. Coordinate-descent per-(slot, option) additive log-residuals (2 passes)
+    # Accurately attributes error to the responsible slot (e.g. data_pack) without 1/K dilution.
+    opt_log: dict[str, float] = {}
+    opt_counts: dict[str, int] = defaultdict(int)
+    for choices, _, _ in obs:
         for slot, opt in choices.items():
-            opt_residuals[f'{slot}={opt}'].append(rem)
+            key = f'{slot}={opt}'
+            opt_log.setdefault(key, 0.0)
+            opt_counts[key] += 1
 
-    option_multipliers: dict[str, float] = {}
+    slots_order = sorted({slot for choices, _, _ in obs for slot in choices})
+    for _ in range(3):
+        for slot in slots_order:
+            buckets: dict[str, list[float]] = defaultdict(list)
+            for choices, pred, act in obs:
+                if slot not in choices:
+                    continue
+                other = sum(opt_log.get(f'{s}={o}', 0.0) for s, o in choices.items() if s != slot)
+                rem = math.log(act / (pred * global_scale)) - other
+                buckets[f'{slot}={choices[slot]}'].append(rem)
+            for key, vals in buckets.items():
+                opt_log[key] = _clamp(sum(vals) / (len(vals) + lam * 0.5), math.log(0.5), math.log(2.0))
+
+    option_multipliers: dict[str, float] = {k: round(math.exp(v), 4) for k, v in opt_log.items()}
     option_uncertainty: dict[str, float] = {}
-    for key, vals in opt_residuals.items():
-        mean_log = sum(vals) / (len(vals) + lam)
-        option_multipliers[key] = round(_clamp(math.exp(mean_log), 0.5, 2.0), 4)
-        # Empirical uncertainty decays with sample count
-        var = sum((v - mean_log) ** 2 for v in vals) / max(1, len(vals))
-        option_uncertainty[key] = round(min(0.25, math.sqrt(var) + 0.08 / math.sqrt(len(vals) + 1)), 4)
+    opt_sq_err: dict[str, list[float]] = defaultdict(list)
+    for choices, pred, act in obs:
+        est_log = sum(opt_log.get(f'{s}={o}', 0.0) for s, o in choices.items())
+        err = math.log(act / (pred * global_scale)) - est_log
+        for slot, opt in choices.items():
+            opt_sq_err[f'{slot}={opt}'].append(err * err)
+    for key, sqs in opt_sq_err.items():
+        var = sum(sqs) / max(1, len(sqs))
+        option_uncertainty[key] = round(min(0.25, math.sqrt(var) + 0.08 / math.sqrt(len(sqs) + 1)), 4)
 
     # 3. Pairwise interaction residuals (e.g. data_pack x runtime_exec)
     pair_residuals: dict[str, list[float]] = defaultdict(list)
     for choices, pred, act in obs:
         keys = sorted(f'{slot}={opt}' for slot, opt in choices.items())
-        # Dampened geometric mean of option multipliers so multi-slot combos don't over-compound
-        opt_logs = [math.log(option_multipliers.get(k, 1.0)) for k in keys]
-        opt_factor = math.exp(sum(opt_logs) / max(1, len(opt_logs)))
+        opt_factor = math.exp(sum(opt_log.get(k, 0.0) for k in keys))
         rem = math.log(act / (pred * global_scale * opt_factor))
         for k1, k2 in combinations(keys, 2):
             pair_residuals[f'{k1}|{k2}'].append(rem)
@@ -158,8 +175,7 @@ def calibrated_predictor(
         if not keys:
             return round(raw * global_scale, 4)
 
-        opt_logs = [math.log(float(opt_mults.get(k, 1.0))) for k in keys]
-        opt_factor = math.exp(sum(opt_logs) / len(keys))
+        opt_factor = math.exp(sum(math.log(float(opt_mults.get(k, 1.0))) for k in keys))
 
         pair_logs = [math.log(float(pair_mults[f'{k1}|{k2}'])) for k1, k2 in combinations(keys, 2) if f'{k1}|{k2}' in pair_mults]
         pair_factor = math.exp(sum(pair_logs) / len(pair_logs)) if pair_logs else 1.0
