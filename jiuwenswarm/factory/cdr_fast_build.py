@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
 from . import cdr_pipeline, variant_matrix
+from .file_lock import exclusive_file_lock
 
 
 def cached_binary_path(cache_root: str | Path, tree_sha: str, binary_name: str = 'llama-server') -> Path:
@@ -52,12 +53,7 @@ def lookup_or_build_binary(
 
     cached.parent.parent.mkdir(parents=True, exist_ok=True)
     lock_path = cached.parent.parent / f'.lock-{tree_sha}'
-    with lock_path.open('w', encoding='utf-8') as lock_f:
-        try:
-            import fcntl
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        except ImportError:
-            pass
+    with exclusive_file_lock(lock_path):
         if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
             return {
                 'tree_sha': tree_sha,

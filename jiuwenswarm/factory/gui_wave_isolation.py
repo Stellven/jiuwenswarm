@@ -1,7 +1,6 @@
 """Host isolation and exclusive device leases for Bluezone lab processes."""
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,11 @@ import stat
 import subprocess
 import sys
 import sysconfig
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 GPU_UUID = re.compile(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -25,6 +29,8 @@ class GpuLeaseBusy(RuntimeError):
 
 @contextmanager
 def gpu_locks(gpus, *, lock_dir=None):
+    if fcntl is None:
+        raise RuntimeError('Bluezone GPU leases require a POSIX lab host')
     root = lock_dir or os.environ.get('FACTORY_GPU_LOCK_DIR')
     if not root:
         raise RuntimeError('FACTORY_GPU_LOCK_DIR must name the shared GPU lock directory')

@@ -6,8 +6,7 @@ simulation mode exposed to operators. Host progress is separate from evidence.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-import fcntl
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -18,6 +17,7 @@ import subprocess
 import time
 import uuid
 
+from .file_lock import exclusive_file_lock
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
@@ -369,9 +369,9 @@ class Controller:
     def _lock(self):
         # Reconciliation and the task-level tool profile share FACTORY_HOME.
         # Cancellation remains independently available.
-        with (self.home / 'controller.lock').open('a') as handle:
+        with ExitStack() as stack:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                stack.enter_context(exclusive_file_lock(self.home / 'controller.lock', blocking=False))
             except BlockingIOError:
                 raise ValueError('A controller is already running in FACTORY_HOME') from None
             yield
