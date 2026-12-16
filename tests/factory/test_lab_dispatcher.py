@@ -154,6 +154,14 @@ def test_spark_retries_ambiguous_submission_with_same_request_id(tmp_path, lock_
         assert dispatcher.dispatch_next().receipt == {'state': 'submission_unconfirmed'}
     request_id, = box.requests()
     reopened = default_dispatcher(db, spark_mailbox=box, factory_home=store.home)
+    # The Factory send receipt is durable, but the dispatcher hasn't seen it.
+    # A failed reconciliation must not release the slot or admit the next job.
+    box.outage = True
+    assert reopened.dispatch_next() is None
+    assert reopened.get_job(first.job_id).receipt == {'state': 'submission_unconfirmed'}
+    assert reopened.get_job(second.job_id).state == 'queued'
+    assert reopened.status()['active_leases'] == {SPARK: {'0': first.job_id}}
+    box.outage = False
     resumed = reopened.dispatch_next()
     assert (resumed.job_id, resumed.receipt['request_id']) == (first.job_id, request_id)
     assert len([message for message in box.thread(request_id)['messages'] if message['type'] == 'request']) == 1

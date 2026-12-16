@@ -28,6 +28,8 @@ digest the request's release does not name is refused. The protocol is written u
 Routes (JSON unless noted)::
 
     GET  /v1/health
+    PUT  /v1/device                         (lab) report this worker's GPU observation
+    PUT  /v1/requests/<id>/close-if-unclaimed  (factory) permanently fence a delivery before failover
     GET  /v1/requests
     GET  /v1/queue                          deliveries in durable receipt order
     GET  /v1/requests/<id>/readiness        the published delivery and its current readiness
@@ -46,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from copy import copy
 import errno
 import hashlib
 import hmac
@@ -70,7 +73,7 @@ MAX_JSON = 32 << 20         # package or message body
 MAX_FILE = 256 << 30        # one attachment; an engine image is a few GiB
 DELIVERY_RECEIPT_HEADER = 'X-Lab-Delivery-Receipt'
 MAX_DELIVERY_RECEIPT = 8 << 10
-ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs|diagnoses|readiness)(?:/(?P<sha>[^/]+))?)?$')
+ROUTE = re.compile(r'^/v1/requests/(?P<id>[^/]+)(?:/(?P<what>package|messages|files|blobs|diagnoses|readiness|close-if-unclaimed)(?:/(?P<sha>[^/]+))?)?$')
 
 
 def read_token(value=None, path=None, env='FACTORY_LAB_TOKEN'):
@@ -111,6 +114,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _error(self, status, message):
         self._send(status, dict(error=message))
 
+    @property
+    def mailbox_io(self):
+        return self.server
+
     def _role(self):
         header = self.headers.get('Authorization', '')
         token = header[7:].strip() if header.startswith('Bearer ') else ''
@@ -150,7 +157,7 @@ class _Handler(BaseHTTPRequestHandler):
             if method in {'PUT', 'POST'}:
                 self._drain()
             return self._error(401, 'A valid bearer token is required')
-        mailbox = self.server.mailbox
+        mailbox = self.mailbox_io.mailbox
         try:
             path, request_id, what, sha, query = self._route()
             if method == 'GET' and what == 'diagnoses':
@@ -166,14 +173,22 @@ class _Handler(BaseHTTPRequestHandler):
                             or body.get('type') != 'diagnosis_advisory'
                             or body.get('files')):
                         return self._error(403, 'RSI may only read diagnosis requests or post diagnosis_advisory messages')
-                    with self.server.post_lock:
+                    with self.mailbox_io.post_lock:
                         message = mailbox.post(request_id, 'rsi', 'diagnosis_advisory', body.get('body'), [])
                     return self._send(201, message)
                 if method in {'POST', 'PUT'}:
                     self._drain()
                 return self._error(403, 'RSI may only read diagnosis requests or post diagnosis_advisory messages')
+            if path == '/v1/device' and method == 'PUT':
+                if role != 'lab':
+                    self._drain()
+                    return self._error(403, 'Only a Lab worker may report device status')
+                mailbox.publish_device(self._json_body())
+                return self._send(200)
             if path == '/v1/health' and method == 'GET':
                 result = dict(format=FORMAT, role=role)
+                if device := mailbox.device():
+                    result['device'] = device
                 if role == 'factory' and (os.environ.get('FACTORY_LAB_PROFILE') == 'bluezone-sm89'
                                           or os.environ.get('FACTORY_LAB_NSYS_BIN')
                                           or os.environ.get('FACTORY_LAB_NCU_BIN')):
@@ -199,6 +214,13 @@ class _Handler(BaseHTTPRequestHandler):
                         return self._error(403, 'Only the factory opens requests')
                     created = mailbox.open_request(request_id, self._json_body())
                     return self._send(201 if created else 200, dict(created=created))
+            if what == 'close-if-unclaimed' and method == 'PUT':
+                if role != 'factory':
+                    self._drain()
+                    return self._error(403, 'Only the factory may close an unclaimed delivery')
+                if self._json_body() != {}:
+                    return self._error(400, 'Expected an empty object')
+                return self._send(200, dict(request_id=request_id, closed=mailbox.close_if_unclaimed(request_id)))
             if what == 'readiness' and method == 'GET':
                 return self._send(200, dict(delivery=mailbox.delivery_receipt(request_id)))
             if what == 'readiness' and method == 'PUT':
@@ -219,7 +241,7 @@ class _Handler(BaseHTTPRequestHandler):
                     body = self._json_body()
                     if body.get('sender', role) != role:
                         return self._error(403, f'This token posts as {role}')
-                    with self.server.post_lock:
+                    with self.mailbox_io.post_lock:
                         message = mailbox.post(request_id, role, body.get('type'), body.get('body'), body.get('files') or [])
                     headers = None
                     if role == 'factory' and message['type'] == 'request':
@@ -245,8 +267,8 @@ class _Handler(BaseHTTPRequestHandler):
                         self._drain()
                         return self._error(400, 'size and offset query parameters are required')
                     try:
-                        with self.server.writer(sha):
-                            have = mailbox.receive(request_id, sha, size, offset, self.rfile, length, self.server.max_file)
+                        with self.mailbox_io.writer(sha):
+                            have = mailbox.receive(request_id, sha, size, offset, self.rfile, length, self.mailbox_io.max_file)
                     except Busy:
                         self.close_connection = True
                         return self._error(503, 'Another transfer of this file is in progress; retry')
@@ -293,11 +315,11 @@ class _Handler(BaseHTTPRequestHandler):
             except (KeyError, ValueError):
                 self._drain()
                 return self._error(400, 'size and offset query parameters are required')
-            if size > self.server.max_file:
+            if size > self.mailbox_io.max_file:
                 self._drain()
                 return self._error(413, 'Blob over the size limit')
             try:
-                with self.server.writer(sha):
+                with self.mailbox_io.writer(sha):
                     have = mailbox.blob_receive(request_id, sha, size, offset, self.rfile, length)
             except Busy:
                 self.close_connection = True
@@ -360,20 +382,14 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle('POST')
 
 
-class MailboxServer(ThreadingHTTPServer):
-    daemon_threads = True
+class MailboxIO:
+    """Shared storage and per-digest writer exclusion for an HTTP mailbox or gateway."""
 
-    def __init__(self, address, mailbox, tokens, max_file=MAX_FILE, log=None):
-        if not any(tokens.values()):
-            raise ValueError('The lab mailbox server needs at least one token')
-        configured = [token for token in tokens.values() if token]
-        if len(configured) != len(set(configured)):
-            raise ValueError('Mailbox role tokens must be distinct')
-        self.mailbox, self.tokens, self.max_file, self.log = mailbox, tokens, max_file, log
-        mailbox.background = True  # shard assembly never runs inside a request (Mailbox.assemble_shards)
+    def __init__(self, mailbox, max_file=MAX_FILE):
+        self.mailbox, self.max_file = mailbox, max_file
+        mailbox.background = True
         self.post_lock = threading.Lock()
         self._locks, self._locks_guard = {}, threading.Lock()
-        super().__init__(address, _Handler)
 
     def file_lock(self, sha):
         # One writer per digest: the blob cache is shared by every request.
@@ -389,6 +405,20 @@ class MailboxServer(ThreadingHTTPServer):
             yield
         finally:
             lock.release()
+
+
+class MailboxServer(MailboxIO, ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, mailbox, tokens, max_file=MAX_FILE, log=None):
+        if not any(tokens.values()):
+            raise ValueError('The lab mailbox server needs at least one token')
+        configured = [token for token in tokens.values() if token]
+        if len(configured) != len(set(configured)):
+            raise ValueError('Mailbox role tokens must be distinct')
+        self.tokens, self.log = tokens, log
+        MailboxIO.__init__(self, mailbox, max_file)
+        ThreadingHTTPServer.__init__(self, address, _Handler)
 
 
 class Busy(Exception):
@@ -482,6 +512,12 @@ class RemoteMailbox:
     def health(self):
         return self._call('GET', '/v1/health')
 
+    def publish_device(self, device):
+        # The next heartbeat supersedes this one. Keep normal transfer retries unchanged.
+        client = copy(self)
+        client.timeout_s, client.retries = min(self.timeout_s, 2), 1
+        client._call('PUT', '/v1/device', device)
+
     def requests(self):
         return self._call('GET', '/v1/requests')['requests']
 
@@ -489,6 +525,22 @@ class RemoteMailbox:
         snapshot = self.delivery_queue_snapshot()
         unavailable = snapshot.get('unavailable_targets', [])
         return [row for row in snapshot['deliveries'] if row.get('target_id') not in unavailable]
+
+    def device_queue_sequence(self, request_id, package_sha256):
+        """Verify Manager admission without scanning the fleet. Direct mailboxes have no sequence."""
+        client = copy(self)
+        client.timeout_s, client.retries = min(self.timeout_s, 2), 1
+        try:
+            receipt = client._call('GET', f'/v1/queue/{request_id}')
+        except RemoteError as exc:
+            if exc.status in {404, 405, 501}:
+                return None
+            raise
+        if (not isinstance(receipt, dict) or receipt.get('request_id') != request_id
+                or receipt.get('package_sha256') != package_sha256
+                or type(receipt.get('sequence')) is not int or receipt['sequence'] < 1):
+            raise RemoteError('Invalid Manager device queue receipt')
+        return receipt['sequence']
 
     def delivery_queue_snapshot(self):
         """Include the gateway's availability information for operator views."""
@@ -509,6 +561,13 @@ class RemoteMailbox:
 
     def set_delivery_readiness(self, request_id, ready, reason=''):
         return self._call('PUT', f'/v1/requests/{request_id}/readiness', dict(ready=ready, reason=reason))
+
+    def close_if_unclaimed(self, request_id):
+        response = self._call('PUT', f'/v1/requests/{request_id}/close-if-unclaimed', {})
+        if (not isinstance(response, dict) or response.get('request_id') != request_id
+                or type(response.get('closed')) is not bool):
+            raise RemoteError('Invalid delivery closure response')
+        return response['closed']
 
     def delivery_receipt(self, request_id):
         try:

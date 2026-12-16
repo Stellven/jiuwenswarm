@@ -939,11 +939,24 @@ class SourceDeliveryPipeline:
             self._mark_stage(request_id, "model_readiness", "completed", details=result)
             return result
 
-    def record_runtime_dispatch(self, request_id: str, *, target_id: str, mailbox_request_id: str | None = None):
+    def record_runtime_dispatch(
+        self, request_id: str, *, target_id: str, mailbox_request_id: str | None = None, fenced_targets=(),
+    ):
+        """Move a running delivery only after the prior worker confirmed closure before claim."""
         with self._lock:
             delivery = self._deliveries[request_id]
-            if delivery["stages"]["runtime_evaluation"]["status"] != "pending":
+            stage = delivery["stages"]["runtime_evaluation"]
+            if stage["status"] not in ("pending", "running"):
                 return
+            if delivery.get("agent_request_id") and delivery["agent_request_id"] != mailbox_request_id:
+                raise DeliveryConflictError("Dispatch does not match the assembled Agent request")
+            if stage["status"] == "running":
+                details = stage["details"]
+                if details["target_id"] == target_id:
+                    return
+                if (details["target_id"] not in fenced_targets or target_id in fenced_targets
+                        or not mailbox_request_id or details["mailbox_request_id"] != mailbox_request_id):
+                    raise DeliveryConflictError("Prior runtime dispatch has not been released")
             delivery["target_id"] = target_id
             self._mark_stage(
                 request_id,

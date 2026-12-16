@@ -1,10 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Download, Eye, FileText } from 'lucide-react';
-import {
-  type CockpitSnapshot,
-  type LabRequestSummary,
-  type LiveBenchmarkPoint,
-} from './cockpitApi';
+import { type CockpitSnapshot, type LabDevice, type LabRequestSummary, type LiveBenchmarkPoint } from './cockpitApi';
 import {
   capabilityBadgeMeta,
   extractArmComparisonRows,
@@ -26,6 +22,81 @@ interface LabWorkbenchPanelProps {
   onOpenArtifact: (kind: CockpitArtifactKind, point?: LiveBenchmarkPoint) => void;
   onNavigate: (tab: CockpitLoopTab, sub?: string) => void;
   onNotify?: (message: string) => void;
+}
+
+const deviceTone: Record<LabDevice['state'], string> = {
+  idle: 'ck-pill-l2',
+  busy: 'ck-pill-l1',
+  stale: 'ck-pill-amber',
+  offline: 'ck-pill-danger',
+  unavailable: 'ck-pill-amber',
+  disabled: 'ck-pill-muted',
+};
+
+function availableMemory(device: LabDevice) {
+  const bytes = device.free_vram_bytes ?? device.available_unified_bytes;
+  if (bytes == null) return 'Unknown';
+  return `${(bytes / 2 ** 30).toFixed(1)} GiB ${device.free_vram_bytes === null ? 'shared' : 'VRAM'}`;
+}
+
+function DeviceQueue({ devices, shared }: { devices: LabDevice[]; shared?: number }) {
+  return (
+    <section className="ck-card" aria-label="Lab device queue" data-testid="factory-runs-lab-device-queue">
+      <div className="ck-card-title">
+        <span>Device queue</span>
+        <span className="ck-pill ck-pill-muted" data-testid="factory-runs-lab-shared-pending">
+          Shared pending · {shared ?? 'Unknown'}
+        </span>
+      </div>
+      {devices.length ? (
+        <div
+          className="ck-lab-table-scroll ck-device-queue"
+          role="region"
+          aria-label="Device assignments"
+          tabIndex={0}
+          data-testid="factory-runs-lab-devices-scroll"
+        >
+          <table className="ck-table">
+            <thead>
+              <tr>
+                <th>Target</th>
+                <th>GPU UUID</th>
+                <th>Health</th>
+                <th>Available memory</th>
+                <th>Queued</th>
+                <th>Lease owner</th>
+                <th>Last heartbeat (UTC)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {devices.map((device) => (
+                <tr key={device.target_id} data-testid={`factory-runs-lab-device-${device.target_id}`}>
+                  <td>
+                    <strong>{device.target_id}</strong>
+                    {device.profile && <div>{device.profile}</div>}
+                  </td>
+                  <td className="ck-mono">{device.gpu_uuid ?? 'Unknown'}</td>
+                  <td>
+                    <span className={`ck-pill ${deviceTone[device.state]}`}>{device.state}</span>
+                  </td>
+                  <td>{availableMemory(device)}</td>
+                  <td>{device.queue_depth}</td>
+                  <td className="ck-mono">{device.lease_owner ?? (device.state === 'idle' ? 'None' : 'Unknown')}</td>
+                  <td className="ck-mono">
+                    {device.observed_at
+                      ? new Date(device.observed_at).toISOString().slice(0, 19).replace('T', ' ')
+                      : 'Unknown'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <span>No devices registered.</span>
+      )}
+    </section>
+  );
 }
 
 export function LabWorkbenchPanel({
@@ -74,9 +145,8 @@ export function LabWorkbenchPanel({
   );
 
   const labBadge = capabilityBadgeMeta(labLoop?.status ?? 'degraded_offline');
-  const hardwareLabel =
-    snapshot?.live_benchmark.roofline.hardware_label ??
-    'NVIDIA DGX Spark GB10 (arm64 · Blackwell · CUDA 13.0 · 127.25 GiB Unified RAM)';
+  const devices = labLoop?.queue?.devices;
+  const hardwareLabel = devices ? 'Lab Manager device routing' : snapshot?.live_benchmark.roofline.hardware_label;
 
   const totalMessages = requests.reduce((sum, r) => sum + (r.message_count ?? 0), 0);
   const totalOpenQuestions = requests.reduce((sum, r) => sum + (r.open_questions ?? 0), 0);
@@ -87,9 +157,13 @@ export function LabWorkbenchPanel({
 
   const gwCaps = labLoop?.gateway_capabilities;
   const targets = labLoop?.targets ?? [];
-  const primaryTarget = targets[0] ?? null;
-  const displayTargetId = activeRequest?.target_id ?? activeRequest?.accepted_by ?? primaryTarget?.target_id ?? null;
-  const displayHardware = activeRequest?.hardware ?? primaryTarget?.hardware ?? activeRequest?.accepted_profile ?? null;
+  const leases = devices?.filter((device) => device.lease_owner === activeRequest?.request_id);
+  const lease = leases?.find((device) => device.target_id === activeRequest?.target_id)
+    ?? (leases?.length === 1 ? leases[0] : null);
+  const displayTargetId = activeRequest?.target_id ?? lease?.target_id ?? activeRequest?.accepted_by ?? null;
+  const target = targets.find((item) => item.target_id === displayTargetId);
+  const displayHardware =
+    lease?.profile ?? activeRequest?.hardware ?? target?.hardware ?? activeRequest?.accepted_profile;
   const measIndex = labLoop?.measurement_index;
 
   const openCustodyDrawer = (reqId?: string | null) => {
@@ -108,8 +182,13 @@ export function LabWorkbenchPanel({
         <div className="ck-lab-mark">LAB</div>
         <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: 13.5, fontWeight: 800, color: '#065f46' }}>
-            Independent Verification Boundary ·{' '}
-            <span className="ck-mono" style={{ fontSize: 11.5 }}>{hardwareLabel}</span>
+            Independent Verification Boundary
+            {hardwareLabel && (
+              <span className="ck-mono" style={{ fontSize: 11.5 }}>
+                {' '}
+                · {hardwareLabel}
+              </span>
+            )}
           </div>
           <div style={{ fontSize: 11, color: '#047857', marginTop: 2 }}>
             3 Role-Scoped Bearer Tokens (<span className="ck-mono">factory / lab / rsi</span>) · 64 MiB Chunk Resume ·{' '}
@@ -125,15 +204,13 @@ export function LabWorkbenchPanel({
           </span>
         ) : (
           <span className="ck-pill ck-pill-amber ck-mono" data-testid="lab-target-pending-pill">
-            target: unadvertised (pending :19220 /v1/targets)
+            {activeRequest ? 'Target unconfirmed' : 'No request selected'}
           </span>
         )}
         <span className={`ck-pill ${labBadge.pillClass}`}>
           {labLoop?.source ?? 'offline'} · {labBadge.label}
         </span>
-        <span className="ck-pill ck-pill-muted ck-mono">
-          Devices: {snapshot?.kpi.lab.online_devices ?? 0}
-        </span>
+        <span className="ck-pill ck-pill-muted ck-mono">Online devices · {snapshot?.kpi.lab.online_devices ?? 0}</span>
         <button
           type="button"
           className="ck-btn ck-btn-l2"
@@ -169,7 +246,7 @@ export function LabWorkbenchPanel({
           {(
             [
               ['all', `All (${requests.length})`],
-              ['active', `Active (${(snapshot?.kpi.lab.queue_depth ?? 0) + (snapshot?.kpi.lab.running_count ?? 0)})`],
+              ['active', `Active (${filterLabRequests(requests, 'active', pointsByReqId).length})`],
               ['reported', `Reported (${requests.filter((r) => r.state === 'reported' && !isLabRequestBlocked(r, pointsByReqId.get(r.request_id))).length})`],
               ['blocked', `Blocked/Failed (${blockedCount})`],
             ] as const
@@ -384,7 +461,7 @@ export function LabWorkbenchPanel({
         <div className="ck-card-title">
           <span>Tier 2 · Lab Agent (--preflight, Execution, Teardown &amp; Sealing)</span>
           <span className="ck-pill ck-pill-l2 ck-mono">
-            {displayTargetId ?? (snapshot?.kpi.lab.online_devices ? 'spark-agent online' : 'standby')}
+            {displayTargetId ?? 'No confirmed target'}
           </span>
         </div>
 
@@ -434,7 +511,7 @@ export function LabWorkbenchPanel({
                         <strong>{pt?.generation_label ?? shortSha(item.request_id, 12)}</strong>
                         <br />
                         <span className="ck-mono" style={{ fontSize: 9.5, color: '#64748b' }}>
-                          {item.hardware ? `hw: ${item.hardware}` : item.accepted_by ?? 'target unadvertised'}
+                          {item.hardware ? `hw: ${item.hardware}` : item.target_id ?? item.accepted_by ?? 'target unadvertised'}
                         </span>
                       </td>
                       <td>
@@ -676,6 +753,7 @@ export function LabWorkbenchPanel({
         </div>
       )}
 
+      {devices && subTab !== 'reports' && <DeviceQueue devices={devices} shared={labLoop?.queue?.shared_pending} />}
       {subTab === 'reports' && reportsView}
       {subTab === 'manager' && managerCol}
       {subTab === 'agent' && agentCol}

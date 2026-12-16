@@ -341,6 +341,35 @@ class Mailbox:
             return []
         return sorted(p.name for p in base.iterdir() if REQUEST_ID.fullmatch(p.name) and (p / 'package.json').is_file())
 
+    def device(self):
+        """Keep the observation timestamp visible, even after the worker stops."""
+        from .lab_device import DEVICE_TTL_S, observation_time
+
+        try:
+            device = json.loads((self.root / 'device.json').read_text(encoding='utf-8'))
+            age = (datetime.now(timezone.utc) - observation_time(device)).total_seconds()
+        except (OSError, ValueError):
+            return None
+        if not 0 <= age <= DEVICE_TTL_S:
+            device['busy'] = True
+        return device
+
+    def publish_device(self, device):
+        from .contract_v2 import _atomic_write
+        from .lab_device import DEVICE_TTL_S, observation_time
+
+        stamp = observation_time(device)
+        with self._queue_transaction():
+            current = self.device()
+            now_utc = datetime.now(timezone.utc)
+            if not 0 <= (now_utc - stamp).total_seconds() <= DEVICE_TTL_S:
+                raise MailboxError('Device observation is outside the freshness window')
+            if current and stamp <= observation_time(current) <= now_utc:
+                if device == current:
+                    return
+                raise MailboxError('Device observation is out of order')
+            _atomic_write(self.root / 'device.json', device)
+
     def queued_requests(self):
         """Durable published, non-terminal requests in accepted/created order across restarts."""
         found = []
@@ -472,6 +501,38 @@ class Mailbox:
             if row is None:
                 raise MailboxError('Unknown lab request')
             return self._delivery_row(row, thread)
+
+    def close_if_unclaimed(self, request_id):
+        """Permanently fence a delivery here before the factory sends it elsewhere.
+
+        Publication and claim take this same cross-process lock. Fence even a missing
+        request since a prior publication could still be in flight.
+        """
+        directory = self._dir(request_id)
+        fence = directory / 'closed-unclaimed'
+        with self._queue_transaction() as db:
+            thread = self.thread(request_id)
+            if thread['invalid'] or thread['ignored'] or any(m['type'] == 'accepted' for m in thread['messages']):
+                return False
+            if not fence.is_file():
+                if thread['state'] != 'requested':
+                    return False
+                # A human can place a hold between the Manager's last readiness
+                # read and this transaction. Only a worker preflight may move it.
+                held = db.execute("SELECT reason FROM deliveries WHERE request_id=? AND readiness='waiting_prep'",
+                                  (request_id,)).fetchone()
+                if held and not held['reason'].startswith('Target configuration: '):
+                    return False
+                _install(directory, fence.name, b'')
+            if request_published(thread) and thread['state'] == 'requested':
+                self._append(request_id, 'factory', 'cancel', dict(reason='Delivery closed before claim'), ())
+            if request_published(thread):
+                _fsync_dir(directory / 'messages')
+            else:
+                db.execute('DELETE FROM publishing WHERE request_id = ?', (request_id,))
+            for parent in (directory, directory.parent, self.root):
+                _fsync_dir(parent)
+            return True
 
     # ---- writing ----------------------------------------------------------------------
     def open_request(self, request_id, package):
@@ -768,6 +829,8 @@ class Mailbox:
         if publication and (directory / 'package.json').is_file():
             with self._queue_transaction() as db:
                 # Leave recovery intents only for an admissible, fully staged send.
+                if (directory / 'closed-unclaimed').is_file():
+                    raise QueueClaimError('Delivery closed before claim')
                 check_message(sender, kind, body, self.thread(request_id))
                 self._check_post_files(request_id, files)
                 canonical(dict(body=body, files=files)).encode('utf-8')
@@ -776,6 +839,10 @@ class Mailbox:
                            (request_id, request_id))
         with self._queue_transaction() as db:
             thread = self.thread(request_id)
+            # A Factory cancel racing with failover must never receive a successful
+            # acknowledgement from a receiver which has already released this job.
+            if (sender == 'factory' or (sender == 'lab' and kind == 'accepted')) and (directory / 'closed-unclaimed').is_file():
+                raise QueueClaimError('Delivery closed before claim')
             if sender == 'lab' and kind == 'accepted' and request_published(thread):
                 prior_claim = any(m['type'] == 'accepted' for m in thread['messages'])
                 if prior_claim or thread['state'] not in LAB_TRANSITIONS['accepted'][0]:
