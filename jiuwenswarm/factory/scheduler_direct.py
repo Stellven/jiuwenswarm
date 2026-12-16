@@ -373,10 +373,206 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
         return None
 
 
+def _extract_sealed_patch(checkout: Path, base_commit: str) -> tuple[bytes, str, tuple[str, ...]]:
+    """Extract a sealed git format-patch and exact touched repo-relative paths from a lane worktree."""
+    import hashlib
+    import subprocess
+
+    changed_raw = subprocess.check_output(
+        ['git', 'diff', '--name-only', f'{base_commit}..HEAD'],
+        cwd=checkout, text=True,
+    )
+    paths = tuple(sorted(p.strip() for p in changed_raw.splitlines() if p.strip()))
+    if not paths:
+        return b'', '', ()
+    with tempfile.TemporaryDirectory(prefix='cdr-patch-') as td:
+        subprocess.run(
+            ['git', 'format-patch', '--stdout', f'{base_commit}..HEAD'],
+            cwd=checkout, check=True, stdout=open(Path(td) / 'lane.patch', 'wb'),
+        )
+        raw = (Path(td) / 'lane.patch').read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest(), paths
+
+
+def try_direct_combine_cdr(
+    host,
+    task_id: str,
+    node: dict,
+    *,
+    wave_dir: str | Path | None = None,
+    base_repo: str | Path | None = None,
+    base_ref: str | None = None,
+    data_slot: object | None = None,
+    runtime_slot: object | None = None,
+    deliveries_budget: int | None = None,
+    target_profile: str | None = None,
+    tactics_ledger: list | None = None,
+    predictor=None,
+) -> dict | None:
+    """Host-direct 0-LLM execution for the terminal ``combine_cdr`` (``kind: merge``) DAG node.
+
+    Uses the official ``scheduler.select_cdr_wave`` (Actor + Checker) and ``cdr_pipeline`` to:
+      1. Collect sealed patches from healthy upstream ``integrate_*`` lanes (fault-isolating any
+         failed/empty lane so it never stalls the wave).
+      2. Run the 3-stage pre-compile filter (Traits -> Tactics Ledger/VRAM -> Roofline/RSI Top-K)
+         and verify with ``scheduler.select_cdr_wave.verify``.
+      3. Compose each unique C-patch source tree ONCE (compile-once dedup via ``compose_unique_sources``).
+      4. Persist ``cdr-filter-report.json``, ``predicted-heatmap.json``, and ``cdr-composed-manifest.json``.
+    """
+    import json
+    from . import cdr_pipeline, variant_matrix
+    from .ccs.cdr_wave_selector import run as selector_cc
+    from .rsi_predictor_bridge import DefaultRooflinePredictor
+    from .variant_matrix import SlotOption, SlotSpec
+
+    task = host.get_task(task_id) if host is not None else {}
+    out_dir = Path(wave_dir) if wave_dir is not None else (Path(host.home) / 'cdr-waves' / task_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = str(target_profile or (task.get('target') if isinstance(task, dict) else None) or 'bluezone-sm89')
+    budget = int(deliveries_budget or ((task.get('constraints') or {}).get('deliveries_per_run') if isinstance(task, dict) else None) or 16)
+
+    # 1. Fault-isolated patch collection across upstream integrate_* lanes
+    deps = list(node.get('depends_on') or ())
+    c_slots: list[SlotSpec] = []
+    skipped_lanes: list[dict] = []
+    seen_owned: set[str] = set()
+    resolved_repo: Path | None = Path(base_repo) if base_repo else None
+    resolved_base: str | None = base_ref
+
+    for dep_id in deps:
+        receipt = _upstream_diff_receipt(host, task_id, {'node_id': dep_id, 'depends_on': [dep_id]})
+        if not receipt or not receipt.get('checkout') or not receipt.get('base_commit'):
+            skipped_lanes.append({'node_id': dep_id, 'reason': 'no_verified_diff_receipt'})
+            continue
+        checkout = Path(receipt['checkout'])
+        base = str(receipt['base_commit'])
+        if not checkout.is_dir():
+            skipped_lanes.append({'node_id': dep_id, 'reason': 'checkout_missing'})
+            continue
+        try:
+            raw_patch, sha, touched = _extract_sealed_patch(checkout, base)
+        except Exception as exc:
+            skipped_lanes.append({'node_id': dep_id, 'reason': f'patch_extract_failed: {exc}'})
+            continue
+        if not raw_patch or not touched:
+            skipped_lanes.append({'node_id': dep_id, 'reason': 'empty_patch'})
+            continue
+        overlap = seen_owned & set(touched)
+        if overlap:
+            skipped_lanes.append({'node_id': dep_id, 'reason': f'overlapping_paths: {sorted(overlap)}'})
+            continue
+        seen_owned.update(touched)
+        if resolved_repo is None:
+            resolved_repo = checkout
+        if resolved_base is None:
+            resolved_base = base
+        c_slots.append(SlotSpec(
+            name=f'C_{dep_id}',
+            dimension='C',
+            owned_paths=touched,
+            options=(
+                SlotOption(name='stock'),
+                SlotOption(name=dep_id, patch=raw_patch, patch_sha256=sha, cdr_traits=(f'patch:{dep_id}',)),
+            ),
+        ))
+
+    if not c_slots:
+        c_slots.append(SlotSpec(name='C_base', dimension='C', owned_paths=(), options=(SlotOption(name='stock'),)))
+
+    d_slot = data_slot if isinstance(data_slot, SlotSpec) else SlotSpec(
+        name='D_data', dimension='D', owned_paths=(), options=(SlotOption(name='stock'),),
+    )
+    r_slot = runtime_slot if isinstance(runtime_slot, SlotSpec) else SlotSpec(
+        name='R_runtime',
+        dimension='R',
+        owned_paths=(),
+        options=(
+            SlotOption(name='stock'),
+            SlotOption(name='cuda_graph', env_flags={'GGML_CUDA_GRAPH_OPT': '1'}, cdr_traits=('cuda_graph',)),
+            SlotOption(name='flash_attn', launch_flags={'-fa': 'on'}, cdr_traits=('flash_attn',)),
+            SlotOption(
+                name='graph_fa_ub512',
+                launch_flags={'-fa': 'on', '-ub': '512'},
+                env_flags={'GGML_CUDA_GRAPH_OPT': '1'},
+                cdr_traits=('cuda_graph', 'flash_attn'),
+            ),
+        ),
+    )
+    all_slots = [*c_slots, d_slot, r_slot]
+
+    # 2. Actor + Checker via cdr_pipeline + official scheduler.select_cdr_wave.verify
+    wave_id = out_dir.name
+    if predictor is None:
+        roofline = DefaultRooflinePredictor()
+        predictor = lambda c: roofline.score(c, target_profile=target).predicted_tok_s
+
+    selected, report, heatmap = cdr_pipeline.run_cdr_selection(
+        all_slots,
+        wave_id=wave_id,
+        target_profile=target,
+        deliveries_budget=budget,
+        tactics_ledger=tactics_ledger,
+        predictor=predictor,
+    )
+    verify_res = selector_cc.verify({
+        'selected': [{'choices': dict(c.choices)} for c in selected],
+        'max_combos': budget,
+    })
+    if not verify_res.get('done'):
+        raise ValueError(f"scheduler.select_cdr_wave.verify failed: {verify_res.get('checks')}")
+
+    # 3. Compile-once source composition
+    composed_manifest: dict = {'unique_count': 0, 'total_combos': len(selected), 'sources': {}}
+    if resolved_repo is not None and resolved_base is not None:
+        comp = cdr_pipeline.compose_unique_sources(resolved_repo, resolved_base, selected, out_dir / 'composed-worktrees')
+        composed_manifest['unique_count'] = comp['unique_count']
+        for skey, res in comp['unique_sources'].items():
+            composed_manifest['sources'][skey] = {
+                'ok': res.ok,
+                'worktree_dir': str(res.worktree_dir),
+                'tree': res.tree,
+                'commit': res.commit,
+                'variant_id': res.variant_id,
+                'conflict_receipt': res.conflict_receipt,
+            }
+
+    report['skipped_lanes'] = skipped_lanes
+    report_path, heatmap_path = cdr_pipeline.write_cdr_artifacts(out_dir, report, heatmap)
+    manifest_path = out_dir / 'cdr-composed-manifest.json'
+    manifest_path.write_text(json.dumps(composed_manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+
+    result = {
+        'mode': 'direct_combine_cdr',
+        'node_id': node.get('node_id', 'combine_cdr'),
+        'wave_id': wave_id,
+        'selected_count': len(selected),
+        'unique_builds': composed_manifest['unique_count'] or report['funnel']['unique_source_builds'],
+        'patch_count': sum(1 for s in all_slots for o in s.options if o.patch),
+        'raw_total': report['funnel']['raw_total'],
+        'skipped_lanes': skipped_lanes,
+        'checks': verify_res.get('checks') or [],
+        'report_path': str(report_path),
+        'heatmap_path': str(heatmap_path),
+        'manifest_path': str(manifest_path),
+    }
+    if host is not None and hasattr(host, 'put_artifact'):
+        host.put_artifact(
+            task_id, f"cdr-combine:{result['node_id']}",
+            json.dumps(result, sort_keys=True).encode('utf-8'),
+            'application/json', None,
+        )
+    return result
+
+
 def execute_direct_node(host, task_id, node, *, manager=None):
     """Run any eligible non-agent node deterministically in host Python (0 LLM turns)."""
     if node.get('kind') == 'inspect':
         return try_direct_reuse_inspect(host, task_id, node)
+    if node.get('kind') == 'merge' and (
+        node.get('node_id') == 'combine_cdr'
+        or 'scheduler.select_cdr_wave' in (node.get('capsules') or ())
+    ):
+        return try_direct_combine_cdr(host, task_id, node)
     if node.get('kind') == 'deliver':
         from .lab_compiled_delivery import predecessor_attempts
         from .lab_manager import custody_delivery, custody_receipt

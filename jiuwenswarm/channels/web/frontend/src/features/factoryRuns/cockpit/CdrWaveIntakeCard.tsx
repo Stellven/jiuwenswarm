@@ -69,7 +69,9 @@ export function CdrWaveIntakeCard({
   // Issue #258: Continuous Run (N Iterations) controls
   const [continuousMode, setContinuousMode] = useState<boolean>(initialContinuousMode);
   const [iterationsK, setIterationsK] = useState<number>(8);
+  const [iterationsDraft, setIterationsDraft] = useState<string>('8');
   const [deliveriesPerRun, setDeliveriesPerRun] = useState(initialPreset.deliveriesPerRun);
+  const [deliveriesDraft, setDeliveriesDraft] = useState<string>(String(initialPreset.deliveriesPerRun));
   const [carryOverBest, setCarryOverBest] = useState<boolean>(true);
   const [weightQuant, setWeightQuant] = useState<'auto' | 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4'>('auto');
   const [kvCache, setKvCache] = useState<'auto' | 'f16' | 'q8_0' | 'q4_0'>('auto');
@@ -101,6 +103,14 @@ export function CdrWaveIntakeCard({
   useEffect(() => {
     setParentWinner(initialParentWinner);
   }, [initialParentWinner]);
+
+  useEffect(() => {
+    setIterationsDraft(String(iterationsK));
+  }, [iterationsK]);
+
+  useEffect(() => {
+    setDeliveriesDraft(String(deliveriesPerRun));
+  }, [deliveriesPerRun]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -778,7 +788,7 @@ export function CdrWaveIntakeCard({
           <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
             Plain-English Optimization Prompt
             <textarea
-              rows={3}
+              rows={4}
               value={prompt}
               aria-label="Plain-English Optimization Prompt"
               onChange={(e) => setPrompt(e.target.value)}
@@ -1148,11 +1158,26 @@ export function CdrWaveIntakeCard({
                   Iterations (K · 1–20)
                   <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center' }}>
                     <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={iterationsK}
-                      onChange={(e) => setIterationsK(Math.max(1, Math.min(20, Number(e.target.value) || 1)))}
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Iterations (K)"
+                      value={iterationsDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!/^\d*$/.test(raw)) return;
+                        setIterationsDraft(raw);
+                        if (raw !== '') {
+                          const parsed = Number(raw);
+                          if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 20) {
+                            setIterationsK(parsed);
+                          }
+                        }
+                      }}
+                      onBlur={() => {
+                        const clamped = Math.max(1, Math.min(20, Number(iterationsDraft) || 1));
+                        setIterationsK(clamped);
+                        setIterationsDraft(String(clamped));
+                      }}
                       style={{
                         width: 56,
                         padding: '4px 6px',
@@ -1170,7 +1195,10 @@ export function CdrWaveIntakeCard({
                         type="button"
                         className={`ck-sub-btn ${iterationsK === k ? 'on-l2' : ''}`}
                         style={{ padding: '3px 7px', fontSize: 10 }}
-                        onClick={() => setIterationsK(k)}
+                        onClick={() => {
+                          setIterationsK(k);
+                          setIterationsDraft(String(k));
+                        }}
                       >
                         K={k}
                       </button>
@@ -1181,11 +1209,26 @@ export function CdrWaveIntakeCard({
                 <label style={{ fontSize: 10.8, fontWeight: 750, color: '#065f46' }}>
                   Deliveries per run (N)
                   <input
-                    type="number"
-                    min={1}
-                    max={4096}
-                    value={deliveriesPerRun}
-                    onChange={(e) => setDeliveriesPerRun(Math.max(1, Math.min(4096, Number(e.target.value) || 32)))}
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Deliveries per run (N)"
+                    value={deliveriesDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (!/^\d*$/.test(raw)) return;
+                      setDeliveriesDraft(raw);
+                      if (raw !== '') {
+                        const parsed = Number(raw);
+                        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 4096) {
+                          setDeliveriesPerRun(parsed);
+                        }
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.max(1, Math.min(4096, Number(deliveriesDraft) || 32));
+                      setDeliveriesPerRun(clamped);
+                      setDeliveriesDraft(String(clamped));
+                    }}
                     style={{
                       width: '100%',
                       marginTop: 4,
