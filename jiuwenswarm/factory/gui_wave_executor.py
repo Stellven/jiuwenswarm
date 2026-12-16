@@ -1223,11 +1223,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 write_json(batch_path, batch)
             if retained is None:
                 on_stage('intent', intent_id)
+                target_id = str(target_document.get('id') or BLUEZONE)
                 grounding = {
                     'schema': 'intent.task-input/1',
                     'task_id': batch_id,
                     'intent': {'goal': goal, 'kind_hint': 'improve'},
-                    'anchors': {'target_spec': BLUEZONE, 'engine': {
+                    'anchors': {'target_spec': target_id, 'engine': {
                         'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
                     }},
                     'execution_constraints': {'dimension_shape': shape},
@@ -1235,7 +1236,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 if measured:
                     grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
                 status = await intent_compiler.compile_intent(
-                    grounding, intent_dir, target=BLUEZONE, ontology_dir=ontology,
+                    grounding, intent_dir, target=target_id, ontology_dir=ontology,
                     docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
