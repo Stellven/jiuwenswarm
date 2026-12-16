@@ -27,6 +27,33 @@ const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
 const FRESH_BLUEZONE_PROMPT =
   'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
 
+const BLUEZONE_MODEL_OPTIONS = [
+  {
+    id: 'granite-4.0-h-tiny',
+    label: 'Granite-4.0-H-Tiny (7B-A1B · Q4_K_M)',
+    prompt:
+      'Accelerate Granite-4.0-H-Tiny (7B-A1B) useful decode throughput on bluezone-sm89 (2x RTX 4080 SUPER, 16,376 MiB VRAM/card) across Q4_K_M and Q2_K strata with Stage 1 & greedy parity gates.',
+  },
+  {
+    id: 'lfm2.5-24b-a2b',
+    label: 'LFM2.5-24B-A2B (24B-A2B MoE · Q4_K_M)',
+    prompt:
+      'Optimize LFM2.5-24B-A2B (hybrid shortconv + 64-expert top-4 MoE, 2B active) decode throughput on bluezone-sm89 (RTX 4080 SUPER, 16 GiB VRAM) while preserving coherence under 15.5 GiB VRAM. Combine disjoint Compute CUDA kernel patches, mixed-precision MoE expert packs, and CUDA graph / ubatch runtime flags; use nsys timings and prior Predicted-vs-Actual receipts.',
+  },
+  {
+    id: 'lfm2.5-24b-a2b-moe-q3k-hybrid',
+    label: 'LFM2.5-24B-A2B (MoE-Q3K-Hybrid CC · 11.0 GB)',
+    prompt:
+      'Optimize LFM2.5-24B-A2B using our custom MoE-Q3K-Hybrid CC pack (routed experts Q3_K, sensitive 682 MB untouched, 11.7 GiB VRAM) on bluezone-sm89 with CUDA graphs, fused top-4 MoE MMVQ kernels, and coherence verification.',
+  },
+  {
+    id: 'lfm2.5-24b-a2b-moe-q3k-downq4k',
+    label: 'LFM2.5-24B-A2B (MoE-Q3K-DownQ4K CC · 10.8 GB)',
+    prompt:
+      'Optimize LFM2.5-24B-A2B using our custom MoE-Q3K-DownQ4K CC pack (gate/up experts Q3_K, down experts Q4_K, sensitive 682 MB untouched) on bluezone-sm89 with CUDA graphs and MoE kernel tuning.',
+  },
+] as const;
+
 const PROMPT_PRESETS: Record<HardwareProfileId, {
   label: string;
   profile: HardwareProfileId;
@@ -62,6 +89,7 @@ export function CdrWaveIntakeCard({
   const initialPreset = PROMPT_PRESETS[defaultProfile];
   const [prompt, setPrompt] = useState(initialPreset.prompt);
   const [targetProfile, setTargetProfile] = useState<HardwareProfileId>(defaultProfile);
+  const [modelId, setModelId] = useState<string>('granite-4.0-h-tiny');
   const [dimensionShape, setDimensionShape] = useState(initialPreset.shape);
   const [selectedParentWinner, setParentWinner] = useState(initialParentWinner);
 
@@ -273,6 +301,7 @@ export function CdrWaveIntakeCard({
         {
           prompt: selectedPrompt,
           target_profile: targetProfile,
+          ...(!freshBluezone && targetProfile === 'bluezone-sm89' ? { model_id: modelId } : {}),
           iterations_k: iterations,
           deliveries_per_run: deliveries,
           ...(freshBluezone ? { weight_quant: 'Q4_K_M', kv_cache: 'f16' } : profiling),
@@ -583,10 +612,40 @@ export function CdrWaveIntakeCard({
                 }}
                 data-testid="wave-intake-profile"
               >
-                <option value="bluezone-sm89">bluezone-sm89 (2× RTX 4080 SUPER · Granite-4.0-H-Tiny)</option>
+                <option value="bluezone-sm89">bluezone-sm89 (2× RTX 4080 SUPER · 16 GiB)</option>
                 <option value="spark-gb10">spark-gb10 (DGX Spark GB10 · MiMo)</option>
               </select>
             </label>
+
+            {targetProfile === 'bluezone-sm89' && (
+              <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
+                Model / Quant Pack
+                <select
+                  value={modelId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setModelId(nextId);
+                    const opt = BLUEZONE_MODEL_OPTIONS.find((m) => m.id === nextId);
+                    if (opt) setPrompt(opt.prompt);
+                  }}
+                  style={{
+                    width: '100%',
+                    marginTop: 4,
+                    padding: '6px 8px',
+                    borderRadius: 7,
+                    border: '1px solid #cbd5e1',
+                    fontSize: 11,
+                  }}
+                  data-testid="wave-intake-model-select"
+                >
+                  {BLUEZONE_MODEL_OPTIONS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
               Dimension Shape (C × D × R)

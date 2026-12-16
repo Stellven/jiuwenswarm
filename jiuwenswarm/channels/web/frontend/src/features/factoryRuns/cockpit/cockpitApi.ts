@@ -1101,6 +1101,7 @@ export const cockpitApi = {
   async startContinuousRun(payload: {
     prompt: string;
     target_profile: string;
+    model_id?: string;
     iterations_k: number;
     deliveries_per_run: number;
     dimension_shape: string | { C: number; D: number; R: number };

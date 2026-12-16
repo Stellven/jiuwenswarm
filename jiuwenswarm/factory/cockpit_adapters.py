@@ -3495,6 +3495,13 @@ class ContinuousRunController:
             raise ValueError('deliveries_per_run must be between 1 and 4096')
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
+        raw_model_id = payload.get('model_id')
+        model_id: str | None = None
+        if raw_model_id is not None and str(raw_model_id).strip():
+            cand_model = str(raw_model_id).strip()
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', cand_model):
+                raise ValueError('model_id must contain only letters, digits, dots, underscores, or hyphens')
+            model_id = cand_model
         dimension_shape = payload.get('dimension_shape') or '8x2x4'
         from .kernel_profile import policy
         profile_options = {key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
@@ -3538,6 +3545,7 @@ class ContinuousRunController:
             'campaign_id': campaign_id,
             'prompt': prompt,
             'target_profile': target_profile,
+            **({'model_id': model_id} if model_id else {}),
             'dimension_shape': dimension_shape,
             'iterations_k': iterations_k,
             'deliveries_per_run': deliveries_per_run,
@@ -3699,6 +3707,7 @@ class ContinuousRunController:
                     'iterations_k': camp['iterations_k'],
                     'prompt': camp['prompt'],
                     'target_profile': camp['target_profile'],
+                    **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
                     'dimension_shape': camp['dimension_shape'],
                     'deliveries_per_run': camp['deliveries_per_run'],
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
