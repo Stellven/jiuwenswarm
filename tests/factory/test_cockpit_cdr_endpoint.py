@@ -140,3 +140,78 @@ def test_cockpit_wave_cdr_endpoint_fallback_and_errors(tmp_path: Path) -> None:
 
     assert client.get('/api/factory/cockpit/waves/nonexistent-wave-999/cdr').status_code == 404
     assert client.get('/api/factory/cockpit/waves/bad!id/cdr').status_code == 400
+
+
+def test_cockpit_wave_cdr_endpoint_hydrates_lab_report_json(tmp_path: Path) -> None:
+    """When cdr-filter-report.json is pre-Lab, lab-report.json hydrates actual_tok_s & winner (#430)."""
+    wave_dir = tmp_path / 'wave-cdr-lab-hydrate'
+    wave_dir.mkdir(parents=True)
+    (wave_dir / 'wave-handoff.json').write_text(json.dumps({
+        'wave_id': 'wave-cdr-lab-hydrate',
+        'dimension_shape': '2 x 2 x 1',
+        'hardware': 'bluezone-sm89',
+    }), encoding='utf-8')
+
+    c_slot = variant_matrix.SlotSpec(
+        name='C_compute',
+        dimension='C',
+        owned_paths=(),
+        options=(
+            variant_matrix.SlotOption(name='stock'),
+            variant_matrix.SlotOption(name='c-mmq-v2'),
+        ),
+    )
+    d_slot = variant_matrix.SlotSpec(
+        name='D_data',
+        dimension='D',
+        owned_paths=(),
+        options=(
+            variant_matrix.SlotOption(name='stock'),
+            variant_matrix.SlotOption(name='q2_k'),
+        ),
+    )
+    r_slot = variant_matrix.SlotSpec(
+        name='R_runtime',
+        dimension='R',
+        owned_paths=(),
+        options=(
+            variant_matrix.SlotOption(name='stock'),
+            variant_matrix.SlotOption(name='cuda_graph'),
+        ),
+    )
+
+    _, report, heatmap = cdr_pipeline.run_cdr_selection(
+        [c_slot, d_slot, r_slot],
+        wave_id='wave-cdr-lab-hydrate',
+        target_profile='bluezone-sm89',
+        deliveries_budget=4,
+        predictor=lambda combo: 480.0 if combo.choices.get('C_compute') == 'c-mmq-v2' else 320.0,
+    )
+    # Persist pre-Lab cdr-filter-report.json + predicted-heatmap.json (measured_count == 0)
+    cdr_pipeline.write_cdr_artifacts(wave_dir, report, heatmap)
+
+    # Persist separate lab-report.json with measured results
+    lab_candidates = [
+        {
+            'combo_id': row['combo_id'],
+            'decode_tok_s': row['predicted_tok_s'] + (14.5 if row['choices'].get('C_compute') == 'c-mmq-v2' and idx == 1 else -4.0),
+            'parity': True,
+            'status': 'measured',
+        }
+        for idx, row in enumerate(report['matrix'])
+    ]
+    expected_winner = max(lab_candidates, key=lambda c: c['decode_tok_s'])
+    (wave_dir / 'lab-report.json').write_text(json.dumps({
+        'wave_id': 'wave-cdr-lab-hydrate',
+        'candidates': lab_candidates,
+    }), encoding='utf-8')
+
+    client = _build_client(tmp_path)
+    resp = client.get('/api/factory/cockpit/waves/wave-cdr-lab-hydrate/cdr')
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body['source'] == 'cdr_report'
+    assert body['effectiveness']['measured_count'] == 4
+    assert body['effectiveness']['winner_combo_id'] == expected_winner['combo_id']
+    assert body['effectiveness']['winner_actual_tok_s'] == expected_winner['decode_tok_s']
+    assert body['heatmap']['cells'] and len(body['heatmap']['cells']) == 4
