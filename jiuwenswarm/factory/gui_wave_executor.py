@@ -679,12 +679,14 @@ def _update_cc_scorecard(directory, spec, deliveries, results, *,
         tier2 = result.get('gpu_results', {}).get('tier2', [])
         samples = [*tier1, *tier2]
         spent = [*result.get('gpu_results', {}).get('screen', []), *samples]
-        usage_only = result.get('status') in bluezone_screen.UNRANKED
         if build and (not spent or any('gpu_seconds' not in row for row in spent)):
             continue
+        # Even an exception with an empty message leaves metered work but no parity verdict.
+        usage_only = (result.get('status') in bluezone_screen.UNRANKED
+                      or any('error' in row for row in samples))
         parity = None
         pairs = []
-        if not usage_only and build and samples and all(not row.get('error') for row in samples):
+        if not usage_only and build and samples:
             parity = all(row.get('parity') is True for row in samples)
             if parity and delivery['id'] in qualified and result.get('quant') == control.get('quant'):
                 pairs = cc_scorecard.device_pairs(control_pair, tier2)

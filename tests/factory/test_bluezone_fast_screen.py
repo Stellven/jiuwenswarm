@@ -407,10 +407,6 @@ def test_all_screened_out_cannot_create_a_winner(lab_run):
     ('resident', 12, 16), ('screen', 32, 44), ('all_out', 4, 4),
 ])
 def test_usage_survives_ledger_roundtrip_without_inventing_scores(tmp_path, lab_run, mode, dispatches, minutes):
-    from jiuwenswarm.ccv2.ccv2 import Host
-    from jiuwenswarm.factory import plan_catalog
-    from jiuwenswarm.factory.store import Store
-
     run, contenders, _ = lab_run
     if mode == 'all_out':
         contenders = contenders[-4:]
@@ -423,8 +419,27 @@ def test_usage_survives_ledger_roundtrip_without_inventing_scores(tmp_path, lab_
         for samples in result['gpu_results'].values():
             for sample in samples:
                 sample['gpu_seconds'] = 30
-    results.append(dict(id='alias', status='duplicate_runtime', duplicate_of=contenders[0]['id'],
-                        stage1_ok=None, parity=None, gpu_results={}))
+    diagnostic = mode == 'all_out'
+    capsule, charged = _ledger_roundtrip(tmp_path, contenders, results, fast_screen=mode != 'resident',
+                                         resident=mode == 'resident', diagnostic=diagnostic)
+    assert capsule['dispatches'] == dispatches and capsule['gpu_minutes_spent'] == minutes
+    assert capsule['measured_waves'] == int(not diagnostic)
+    for result in results:
+        if result.get('status') in screen.UNRANKED and result['gpu_results']:
+            receipt = charged[result['id']]
+            assert receipt['parity_passed'] is receipt['control_tok_s'] is receipt['candidate_tok_s'] is None
+            assert 'device_pairs' not in receipt
+            assert receipt['gpu_minutes'] == len(result['gpu_results'])
+
+
+def _ledger_roundtrip(tmp_path, contenders, results, *, fast_screen, resident, diagnostic):
+    from jiuwenswarm.ccv2.ccv2 import Host
+    from jiuwenswarm.factory import plan_catalog
+    from jiuwenswarm.factory.store import Store
+
+    alias = dict(id='alias', status='duplicate_runtime', duplicate_of=contenders[0]['id'],
+                 stage1_ok=None, parity=None, gpu_results={})
+    results = [*results, alias]
     spec = dict(campaign_id='crun-123456abcdef', iteration=1, target_profile='bluezone-sm89')
     wave = tmp_path / executor.wave_id(spec['campaign_id'], 1)
     wave.mkdir()
@@ -435,25 +450,65 @@ def test_usage_survives_ledger_roundtrip_without_inventing_scores(tmp_path, lab_
     owner = dict(home=home, task_id='task', node_id='integrate', cc_id='profiler.cuda_op_timer', release=release)
     deliveries = [dict(id=r['id'], cc_scorecard_owner=owner, executable_sha256='a' * 64)
                   for r in results if r.get('role') != 'baseline']
-    handoff = dict(gpu_ids=['left', 'right'], vram_limit_mib=100, fast_screen=mode != 'resident',
-                   resident=mode == 'resident', deliveries=[
+    handoff = dict(gpu_ids=['left', 'right'], vram_limit_mib=100, fast_screen=fast_screen,
+                   resident=resident, deliveries=[
                        dict(combo_id=c['id'], gate_policy=c['gate_policy'], resident=c.get('resident'))
                        for c in contenders])
-    diagnostic = mode == 'all_out'
+    board = dict(results=results)
+    if diagnostic:
+        assert not executor._ranked(handoff, board, allow_empty=True)
     score = executor._update_cc_scorecard(wave, spec, deliveries, results, certified=not diagnostic,
-                                          diagnostic=diagnostic, handoff=handoff, board=dict(results=results))
-    capsule = score['capsules'][release]
-    assert capsule['dispatches'] == dispatches and capsule['gpu_minutes_spent'] == minutes
-    assert capsule['measured_waves'] == int(not diagnostic)
+                                          diagnostic=diagnostic, handoff=handoff, board=board)
     history = executor._wave_receipt_history(wave, dict(spec, iteration=2))
+    assert executor.read_object(wave / 'cc-wave-receipts.json')['dispatches'] == history
     charged = {row['dispatch_id']: row for row in history}
+    assert len(charged) == len(history)
     assert set(charged) == {r['id'] for r in results if r['gpu_results'] and r.get('role') != 'baseline'}
-    for result in results:
-        if result.get('status') in screen.UNRANKED and result['gpu_results']:
-            receipt = charged[result['id']]
-            assert receipt['parity_passed'] is receipt['control_tok_s'] is receipt['candidate_tok_s'] is None
-            assert 'device_pairs' not in receipt
-            assert receipt['gpu_minutes'] == len(result['gpu_results'])
+    return score['capsules'][release], charged
+
+
+@pytest.mark.parametrize('fast_screen, failed_tier, minutes', [
+    (False, 1, 0.5), (False, 2, 1.5), (True, 1, 0.7), (True, 2, 1.7),
+])
+@pytest.mark.parametrize('failure', ['timeout', 'empty_timeout', 'mismatch'])
+def test_diagnostic_wave_charges_formal_failure_once(tmp_path, lab_run, monkeypatch, fast_screen,
+                                                     failed_tier, minutes, failure):
+    run, contenders, _ = lab_run
+    candidate = dict(contenders[0], resident={'driver_sha256': 'b' * 64}, runtime_libraries={})
+    measure = lab._measure_on_gpu
+
+    def fail_one_gpu(exe, inputs, gpu, device, tier, *args, **kwargs):
+        affected = exe == candidate['binary'] and gpu == 'left' and tier == failed_tier
+        if affected and failure != 'mismatch':
+            raise TimeoutError('measurement timed out' if failure == 'timeout' else '')
+        measured = measure(exe, inputs, gpu, device, tier, *args, **kwargs)
+        if affected:
+            next(iter(measured[0].values()))[0]['tokens'][0] = 9
+        return measured
+
+    monkeypatch.setattr(lab, '_measure_on_gpu', fail_one_gpu)
+    results = run([candidate], fast_screen, reuse=True)
+    result = next(row for row in results if row['id'] == candidate['id'])
+    stages = result['gpu_results']
+    left, right = stages[f'tier{failed_tier}']
+    assert ('error' in left) == (failure != 'mismatch')
+    assert left['parity'] is False and right['parity'] is True
+    # Distinct per-device costs catch both dropped stages and double charges.
+    seconds = {'screen': (5, 7), 'tier1': (13, 17), 'tier2': (23, 37)}
+    for stage, samples in stages.items():
+        for sample, duration in zip(samples, seconds[stage], strict=True):
+            assert sample['gpu_seconds'] >= 0
+            sample['gpu_seconds'] = duration
+
+    capsule, charged = _ledger_roundtrip(tmp_path, [candidate], results, fast_screen=fast_screen,
+                                         resident=True, diagnostic=True)
+    assert capsule['dispatches'] == 1 and capsule['gpu_minutes_spent'] == minutes
+    assert capsule['measured_waves'] == 0 and capsule['best_speedup'] is None
+    receipt = charged[candidate['id']]
+    assert receipt['build_passed'] is True and receipt['gpu_minutes'] == minutes
+    assert receipt['parity_passed'] is (False if failure == 'mismatch' else None)
+    assert receipt['control_tok_s'] is receipt['candidate_tok_s'] is None
+    assert 'device_pairs' not in receipt
 
 
 def test_disagreeing_stock_controls_abort_before_any_candidate(lab_run, monkeypatch):

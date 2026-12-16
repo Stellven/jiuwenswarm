@@ -4,6 +4,19 @@ Branch `feat/bluezone-fast-screen-431` was rebased onto M2 `ffbeda61be656bdadfa8
 
 The paired Top-32 comparison, matrix measurements and 657 offline tests below used M2 `582af0a1039ff1a17519ff3e1c4ebfbe7a7933f1` before the rebase. The initial instrumented baseline, compatibility trials and pilot runs used `285410aec564ebcbf68d1d64c7f59ef6a2faa641`. See the PR checks for validation against the rebased tree.
 
+## PR #443 diagnostic accounting · AC-006
+
+The offline `lab_run` fixture injected a failure on one GPU in Tier 1 or Tier 2, with residency on and screening either off or on. On `39778bdd`, the four timeouts lost the dispatch and the four exceptions with an empty message were counted as output mismatches. All four genuine mismatches kept their failure verdicts.
+
+After the fix all 12 cases record one dispatch and no eligible winner, throughput or device comparison. Timeouts keep parity unset. Actual output mismatches retain failed parity. The on-disk receipts and the next iteration's ledger agree. The duplicate with no work is excluded. Simulated costs across both devices are 12 seconds for screening, 30 for Tier 1 and 60 for Tier 2. The expected totals at failure are 0.5 and 1.5 GPU minutes without screening, or 0.7 and 1.7 with screening.
+
+Ran the following in an isolated Python 3.12 environment with CUDA hidden and live tests disabled. The focused suite passed 97 tests. The scorecard lifecycle suite passed 19. The 17-file Factory CI selection passed 407 tests including the 97 focused tests. The earlier hardware measurements below are unchanged.
+
+```sh
+PYTHONPATH=. python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short tests/factory/test_bluezone_fast_screen.py
+PYTHONPATH=. python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short tests/factory/test_cc_290_roi_scorecard_lifecycle.py
+```
+
 ## PR #443 review verification · AC-006
 
 The review fixes were applied on top of `5c2b9d15` (M2 base `ffbeda61`). Both flags remain off by default. The following runs used the same Granite Q4_K_M pin, archived binaries, 32 ngram-mod configurations and two GPUs as control32. Both paths used the revised timing code and full Tier 1. The cold comparison copy labeled the Q4_K_M pin and enabled the extra timing fields for the audit. The archived two-line patch was confined to that copy.
