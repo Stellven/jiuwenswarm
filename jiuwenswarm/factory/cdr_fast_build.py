@@ -37,9 +37,12 @@ def lookup_or_build_binary(
     build_fn: Callable[[Path, Path], Path] | None = None,
 ) -> dict[str, Any]:
     """Return a compiled ``llama-server`` for ``tree_sha``, reusing the cross-wave cache on hit."""
+    import threading
+
     t0 = time.monotonic()
     cached = cached_binary_path(cache_root, tree_sha)
-    if cached.is_file() and os.access(cached, os.X_OK):
+    ready_marker = cached.parent / '.ready'
+    if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
         return {
             'tree_sha': tree_sha,
             'binary': str(cached),
@@ -47,53 +50,65 @@ def lookup_or_build_binary(
             'elapsed_s': round(time.monotonic() - t0, 3),
         }
 
-    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.parent.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = cached.parent.parent / f'.staging-{tree_sha}-{os.getpid()}-{threading.get_ident()}'
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_bin = stage_dir / cached.name
     wt = Path(worktree_dir)
-    if build_fn is not None:
-        built = Path(build_fn(wt, cached))
-        if built.resolve() != cached.resolve():
-            shutil.copy2(built, cached)
-        return {
-            'tree_sha': tree_sha,
-            'binary': str(cached),
-            'cache_hit': False,
-            'elapsed_s': round(time.monotonic() - t0, 3),
-        }
+    try:
+        if build_fn is not None:
+            built = Path(build_fn(wt, stage_bin))
+            if built.resolve() != stage_bin.resolve():
+                shutil.copy2(built, stage_bin)
+        else:
+            build_dir = wt / 'build-cdr'
+            cmake_cmd = [
+                'cmake', '-S', str(wt), '-B', str(build_dir),
+                '-DCMAKE_BUILD_TYPE=Release',
+                '-DGGML_CUDA=ON',
+                '-DCMAKE_CUDA_ARCHITECTURES=89',
+                '-DLLAMA_BUILD_TESTS=OFF',
+                '-DLLAMA_BUILD_EXAMPLES=OFF',
+                '-DLLAMA_BUILD_TOOLS=ON',
+            ]
+            if shutil.which('ninja'):
+                cmake_cmd.extend(['-G', 'Ninja'])
+            if shutil.which('ccache'):
+                cmake_cmd.extend([
+                    '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
+                    '-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache',
+                ])
+            env = dict(os.environ)
+            if cuda_root:
+                cpath = Path(cuda_root)
+                env['CUDAToolkit_ROOT'] = str(cpath)
+                env['PATH'] = f"{cpath / 'bin'}:{env.get('PATH', '')}"
 
-    build_dir = wt / 'build-cdr'
-    cmake_cmd = [
-        'cmake', '-S', str(wt), '-B', str(build_dir),
-        '-DCMAKE_BUILD_TYPE=Release',
-        '-DGGML_CUDA=ON',
-        '-DCMAKE_CUDA_ARCHITECTURES=89',
-        '-DLLAMA_BUILD_TESTS=OFF',
-        '-DLLAMA_BUILD_EXAMPLES=OFF',
-        '-DLLAMA_BUILD_TOOLS=ON',
-    ]
-    if shutil.which('ninja'):
-        cmake_cmd.extend(['-G', 'Ninja'])
-    if shutil.which('ccache'):
-        cmake_cmd.extend([
-            '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache',
-            '-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache',
-        ])
-    env = dict(os.environ)
-    if cuda_root:
-        cpath = Path(cuda_root)
-        env['CUDAToolkit_ROOT'] = str(cpath)
-        env['PATH'] = f"{cpath / 'bin'}:{env.get('PATH', '')}"
+            subprocess.run(cmake_cmd, env=env, check=True)
+            subprocess.run(
+                ['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', str(max(1, int(jobs)))],
+                env=env, check=True,
+            )
+            built_bin = build_dir / 'bin' / 'llama-server'
+            shutil.copy2(built_bin, stage_bin)
+            for so in (build_dir / 'bin').glob('lib*.so*'):
+                shutil.copy2(so, stage_dir / so.name)
 
-    subprocess.run(cmake_cmd, env=env, check=True)
-    subprocess.run(
-        ['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', str(max(1, int(jobs)))],
-        env=env, check=True,
-    )
-    built_bin = build_dir / 'bin' / 'llama-server'
-    shutil.copy2(built_bin, cached)
-    for so in (build_dir / 'bin').glob('lib*.so*'):
-        dst = cached.parent / so.name
-        if not dst.exists():
-            shutil.copy2(so, dst)
+        (stage_dir / '.ready').write_text('ok\n', encoding='utf-8')
+        try:
+            os.replace(stage_dir, cached.parent)
+        except OSError:
+            # Another worker published the exact same tree_sha concurrently
+            if not (ready_marker.is_file() and cached.is_file()):
+                shutil.rmtree(cached.parent, ignore_errors=True)
+                os.replace(stage_dir, cached.parent)
+            else:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
     return {
         'tree_sha': tree_sha,
         'binary': str(cached),
@@ -198,19 +213,29 @@ def run_dual_gpu_screened_sweep(
     if certify_fn is not None and survivors and finalist_k > 0:
         survivors.sort(key=lambda item: -float(item[2]['decode_tok_s']))
         top = survivors[:finalist_k]
-        with ThreadPoolExecutor(max_workers=min(len(gpus), len(top))) as pool:
-            futs = {}
-            for i, (cid, combo, _) in enumerate(top):
-                gpu = gpus[i % len(gpus)]
-                port = base_port + 20 + i * 2
-                futs[pool.submit(certify_fn, cid, combo, gpu, port)] = cid
-            for fut in as_completed(futs):
-                cid = futs[fut]
-                cert = dict(fut.result())
+        # Dedicated serial queue per GPU so two certifications never contend on the same GPU
+        cert_queues: list[list[tuple[str, variant_matrix.VariantCombo]]] = [[] for _ in gpus]
+        for i, (cid, combo, _) in enumerate(top):
+            cert_queues[i % len(gpus)].append((cid, combo))
+
+        def _cert_worker(slot_idx: int) -> list[tuple[str, dict[str, Any]]]:
+            gpu = gpus[slot_idx]
+            port = base_port + 20 + slot_idx * 4
+            out_local = []
+            for cid, combo in cert_queues[slot_idx]:
+                cert = dict(certify_fn(cid, combo, gpu, port))
                 cert.setdefault('id', cid)
                 cert['certified'] = True
-                results_by_id[cid] = cert
-                certified_ids.append(cid)
+                cert['gpu'] = gpu
+                out_local.append((cid, cert))
+            return out_local
+
+        active_slots = [i for i, q in enumerate(cert_queues) if q]
+        with ThreadPoolExecutor(max_workers=len(active_slots)) as pool:
+            for fut in as_completed([pool.submit(_cert_worker, i) for i in active_slots]):
+                for cid, cert in fut.result():
+                    results_by_id[cid] = cert
+                    certified_ids.append(cid)
     tier2_s = round(time.monotonic() - t_cert0, 3)
     total_s = round(tier1_s + tier2_s, 3)
     ordered = [results_by_id[f'{wave_id}-{idx}'] for idx in range(1, len(combos) + 1)]
