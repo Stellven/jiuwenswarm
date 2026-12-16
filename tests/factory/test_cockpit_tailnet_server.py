@@ -192,10 +192,25 @@ def _start_mock_lab_gateway():
             elif path == '/v1/measurements':
                 self._send(200, {
                     'schema': 'lab-loop.measurements/1',
-                    'count': 3,
+                    'count': 4,
                     'measurements': [
+                        # The index can return a shorter diagnostic stream before the baseline.
+                        {
+                            'id': 'diagnostic-ttft',
+                            'workload': 'diagnostic:streaming_latency',
+                            'unified_metric': 'ttft',
+                            'original_metric': 'client_ttft_ms',
+                            'timing_source': 'client_stream_first_token',
+                            'value': 3.0,
+                            'unit': 'ms',
+                            'measurement_status': 'measured',
+                            'arm': 'candidate',
+                            'request_id': 'labreq-bluezone-001',
+                            'report_sha256': 'a' * 64,
+                        },
                         {
                             'id': 'm1',
+                            'workload': 'short-32',
                             'unified_metric': 'decode_rate',
                             'original_metric': 'decode_tokens_per_second',
                             'value': 42.5,
@@ -275,6 +290,7 @@ def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
         assert data['gateway_capabilities']['measurements'] is True
         assert data['gateway_capabilities']['runs'] is True
         assert data['gateway_capabilities']['targets'] is True
+        assert data['measurement_index']['measured_row_count'] == 4
         assert len(data['requests']) == 1
 
         req = data['requests'][0]
@@ -285,6 +301,8 @@ def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
         assert req['outcome'] == 'completed'
         assert req['metrics']['decode_tokens_per_second'] == 42.5
         assert req['metrics']['ttft_ms'] == 136.0
+        assert req['metrics']['ttft'] == 136.0
+        assert 'client_ttft_ms' not in req['metrics']
         assert req['metrics']['peak_memory'] == 50115317760.0
 
         # Aggregator must turn the synthesized Lab measurement into a real Roofline benchmark point
@@ -308,6 +326,8 @@ def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
         assert detail is not None
         assert detail['request_id'] == 'labreq-bluezone-001'
         assert detail['report']['schema'] == 'factory.lab-report/1'
+        assert detail['package']['lab_task']['workload'] == 'short-32'
+        assert detail['metrics']['ttft'] == 136.0
         assert len(detail['report']['results']) == 3
     finally:
         server.shutdown()

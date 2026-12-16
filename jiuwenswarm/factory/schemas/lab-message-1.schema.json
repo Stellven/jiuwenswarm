@@ -29,7 +29,7 @@
     "id": {
       "type": "string",
       "description": "Sender and six-digit sender-local sequence.",
-      "pattern": "^(factory|lab)-[0-9]{6}$"
+      "pattern": "^(factory|lab|rsi)-[0-9]{6}$"
     },
     "seq": {
       "type": "integer",
@@ -39,7 +39,8 @@
     "sender": {
       "enum": [
         "factory",
-        "lab"
+        "lab",
+        "rsi"
       ],
       "description": "Side that posted the message."
     },
@@ -54,6 +55,7 @@
         "answer",
         "report",
         "request_diagnosis",
+        "diagnosis_advisory",
         "failed",
         "cancelled"
       ],
@@ -464,6 +466,56 @@
               "type": "string",
               "description": "Question containing one to 600 characters after trimming whitespace.",
               "pattern": "^\\s*\\S(?:[\\s\\S]{0,598}\\S)?\\s*$"
+            }
+          }
+        },
+        "files": {
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "diagnosis_advisory"
+        },
+        "sender": {
+          "const": "rsi"
+        },
+        "id": {
+          "pattern": "^rsi-[0-9]{6}$"
+        },
+        "body": {
+          "type": "object",
+          "description": "RSI advice on a posted report. The Lab verdict remains unchanged.",
+          "additionalProperties": false,
+          "required": ["diagnosis_key", "report_sha256", "advisory"],
+          "properties": {
+            "diagnosis_key": {
+              "type": "string",
+              "pattern": "^\\s*\\S(?:[\\s\\S]{0,126}\\S)?\\s*$"
+            },
+            "report_sha256": {
+              "$ref": "#/$defs/sha256",
+              "maxLength": 64
+            },
+            "advisory": {
+              "type": "string",
+              "pattern": "^\\s*\\S(?:[\\s\\S]{0,1998}\\S)?\\s*$"
+            },
+            "proposed_fix": {
+              "type": ["string", "null"],
+              "maxLength": 2000
+            },
+            "confidence": {
+              "type": ["string", "number", "null"],
+              "pattern": "^\\s*(?:\\S(?:[\\s\\S]{0,62}\\S)?\\s*)?$",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "run_id": {
+              "type": ["string", "null"],
+              "pattern": "^\\s*(?:\\S(?:[\\s\\S]{0,126}\\S)?\\s*)?$"
             }
           }
         },

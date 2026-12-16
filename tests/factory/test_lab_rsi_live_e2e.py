@@ -1,4 +1,4 @@
-"""Opt-in real-engine acceptance for #119. All services and artifacts are isolated.
+"""Opt-in real-engine acceptance for #119 and #121. All services and artifacts are isolated.
 
 Set FACTORY_LAB_E2E_LLAMA_SERVER and FACTORY_LAB_E2E_MODEL to existing local
 assets. The test uses CPU inference, bounded requests, and ephemeral HTTP ports;
@@ -225,7 +225,34 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
                                    "results": probes["diagnostics"]}
         if discord_e2e:
             evidence["notifications"].append(notification(diagnostics))
-            assert len(discord_e2e["state"]["received"]) == 2
+
+        question = "Is the first output delay reproducible after warm-up?"
+        linked = execute({
+            "idem_key": "real-linked-diagnostics", "diagnostic_tests": ["streaming_latency", "repeat_variance"],
+            "source_request_id": baseline["request_id"], "source_report_sha256": baseline["report_sha256"],
+            "diagnostic_question": question,
+        })
+        assert question not in json.dumps(linked)
+        assert linked["source_request_id"] == baseline["request_id"]
+        assert linked["source_report_sha256"] == baseline["report_sha256"]
+        with Store(gateway.factory_home) as store:
+            assert store.get_task(linked["task_id"])["current_decision_rev"] == 0
+        document = _stored_file(gateway, linked, "diagnostics.json")
+        assert document["source"] == {"request_id": baseline["request_id"],
+                                      "report_sha256": baseline["report_sha256"], "question": question}
+        stream = document["diagnostics"]["streaming_latency"]
+        assert stream["status"] == "completed", stream
+        metrics = stream["metrics"]
+        assert metrics["total_request_duration_ms"]["value"] >= metrics["client_ttft_ms"]["value"] > 0
+        assert metrics["server_prompt_eval_ms"]["value"] >= 0
+        variance = document["diagnostics"]["repeat_variance"]
+        assert variance["params"]["warmup_repeats"] == 1 and len(variance["runs"]) == 5
+        assert all(len(stats["samples"]) == 5 for stats in variance["stats"].values())
+        evidence["linked_diagnostics"] = {"request_id": linked["request_id"],
+                                          "report_sha256": linked["report_sha256"], **document}
+        if discord_e2e:
+            evidence["notifications"].append(notification(linked))
+            assert len(discord_e2e["state"]["received"]) == 3
 
         gateway.close()
         httpd.shutdown()
@@ -239,10 +266,17 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
         code, rebuilt = _http_json(f"{base}/v1/measurements/rebuild", "POST", {}, token=FACTORY)
         assert code == 200, rebuilt
         assert indexed_rows("physical_device_id") == original_rows
+        query = urllib.parse.urlencode({"request_id": linked["request_id"], "workload": "diagnostic:streaming_latency"})
+        code, rows = _http_json(f"{base}/v1/measurements?{query}")
+        assert code == 200 and rows["count"] == 3
+        assert {r["timing_source"]: r["value"] for r in rows["measurements"]} == {
+            m["timing_source"]: m["value"] for m in metrics.values()
+        }
+        assert gateway.run(linked["run_id"])["source_report_sha256"] == baseline["report_sha256"]
         if discord_e2e:
             from jiuwenswarm.factory.lab_discord import main as discord_cli_main
 
-            for run in (baseline, diagnostics):
+            for run in (baseline, diagnostics, linked):
                 # Recollection, restart and explicit CLI delivery share the same receipt.
                 gateway._collect_experiment(dict(gateway.runs[run["run_id"]]))
                 assert gateway.run(run["run_id"])["discord_notification"]["status"] == "sent"
@@ -252,8 +286,8 @@ def test_real_engine_http_agent_report_index_restart_and_diagnostics(tmp_path, s
                     "--allow-local",
                 ]) == 0
             assert gateway.discord_outbox.process_pending() == []
-            assert len(discord_e2e["state"]["received"]) == 2
-            evidence["notification_restart_and_dedup"] = {"status": "passed", "http_posts": 2}
+            assert len(discord_e2e["state"]["received"]) == 3
+            evidence["notification_restart_and_dedup"] = {"status": "passed", "http_posts": 3}
         evidence["restart_and_rebuild"] = "passed"
         assert [(p.stat().st_size, p.stat().st_mtime_ns) for p in (engine, model)] == before
         (tmp_path / "live-e2e-result.json").write_text(json.dumps(evidence, indent=2) + "\n")

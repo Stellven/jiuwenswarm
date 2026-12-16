@@ -663,8 +663,9 @@ index (`measurement-index.sqlite` by default, or `measurement_index_db` in
   boundaries (`decode_rate`, `prefill_rate`, `ttft`, `server_prompt_eval_time`,
   `whole_request_latency`, `peak_memory`, etc.).
 - `GET /v1/experiments` returns active (non-terminal) experiments and the
-  catalog of optional diagnostic tests (all off by default: `repeat_variance`,
-  `long_context_probe`, `prefill_sweep`, `nsys_profile`); when authenticated
+  catalog of optional diagnostic tests. All five are off by default
+  (`streaming_latency`, `repeat_variance`, `long_context_probe`, `prefill_sweep`,
+  `nsys_profile`). When authenticated
   with a Factory bearer token, it also returns refreshed `active_deliveries`
   (preserving `/v1/queue` offline `stale: true` fallback and
   `unavailable_targets`). `GET /v1/diagnostics` returns the optional diagnostic
@@ -706,10 +707,10 @@ In `spark_command_adapter.py`:
   Prompt precedence is `prompts_by_request`, then the `factory.lab-loop`
   override, then request parameters, then defaults. Missing streamed content
   leaves client TTFT unavailable, including in the human-readable summary.
-- Optional standalone diagnostic tests (`repeat_variance`, `long_context_probe`,
-  `prefill_sweep`, `nsys_profile`) emit structured evidence in
+- Optional standalone diagnostic tests emit structured evidence in
   `diagnostics.json` (`factory.lab-diagnostics/1`) and index their summary
-  metrics under `workload=diagnostic:<id>`.
+  metrics under `workload=diagnostic:<id>`. Comparisons and Cockpit benchmark
+  summaries exclude those rows to keep baseline timings intact.
 - A failed optional profiler setup, launch, or cleanup preserves the completed
   baseline report. Nsight captures use a unique prefix per invocation and
   require a nonempty capture plus a successful or expected shutdown exit;
@@ -718,6 +719,45 @@ In `spark_command_adapter.py`:
   fallback `memory.current` / `docker stats`) and emitted with accounting boundary
   `container_cgroup_memory_peak` and `memory_pool: null` so queries filtering
   `memory_pool=gpu` never conflate container cgroup memory.
+
+### Investigate an existing Lab report
+
+For a follow-up, take the original `request_id` and `report_sha256` from the
+Manager run or measurement. Send a Factory-authenticated `POST /v1/experiments`
+with one or two probes and all three source fields. Supply the usual target
+and workload settings for the new run. The link does not copy launch settings.
+
+```json
+{
+  "wait": false,
+  "target_profile": "spark-gb10",
+  "stream": true,
+  "diagnostic_tests": ["streaming_latency", "repeat_variance"],
+  "source_request_id": "<original request_id>",
+  "source_report_sha256": "<original report_sha256>",
+  "diagnostic_question": "Does the first output delay persist after warm-up?"
+}
+```
+
+The Manager verifies the stored report and seals the selected tests, source
+and question into the new request. Keep the question within 600 characters
+and omit secrets. The question travels in the sealed package and the
+`diagnostics.json` attachment. Public run listings expose only the source
+identifiers. For an independent experiment, omit all three source fields.
+The existing limit of four probes applies. Runs with purpose
+`diagnostic_profiling` record evidence without advancing a decision or
+automatically requesting another diagnosis.
+
+Pass optional overrides in `diagnostic_params`, keyed by probe ID.
+
+| Probe | Request | Returned evidence |
+| --- | --- | --- |
+| `streaming_latency` | One SSE request even for a nonstreaming baseline. Default `n_predict` 12, allowed 1–32. Optional `prompt` up to 512 characters. | Send to first nonempty content and send to completion use one client clock. Server prompt time is separate. Absent timings stay unavailable. |
+| `repeat_variance` | One excluded warm-up and five measured requests by default. Optional `repeats` 2–20, `n_predict` 1–512 (default 32), `prompt` up to 4096 characters. Same prompt, seed 42, no prompt caching. | Per-run samples, median, min, max, range and coefficient of variation. `client_ttft_cv_pct` requires streamed content. Server variance uses `server_prompt_eval_cv_pct`. Historical `ttft_cv_pct` rows describe server prompt time. |
+
+Query `GET /v1/measurements?request_id=<new request_id>&workload=diagnostic:streaming_latency`
+for the stream timings and pointers to the evidence. Use
+`workload=diagnostic:repeat_variance` for the variability summaries.
 
 Before publishing a change to this path, run the focused regression suites and
 the real-engine acceptance test on Linux with existing engine/model assets:
@@ -731,7 +771,7 @@ python -m pytest -q -s -o addopts= --noconftest \
 
 The opt-in test runs CPU inference through the HTTP gateway, HTTP mailbox,
 unchanged command Agent, report store, and SQLite index. It checks a one-prompt
-12-token streaming run, bounded standalone diagnostics, physical-device
+12-token streaming run, standalone and report-linked diagnostics, physical-device
 queries, and persistence after Manager restart and index rebuild. It records
 asset hashes and `live-e2e-result.json` in the test directory. If Nsight is
 absent, the result explicitly records `unavailable`; this does not qualify GPU
@@ -740,7 +780,7 @@ is skipped, so an ordinary unit-test pass alone is not real-engine acceptance.
 
 When testing an integration tree that also contains PR #124, add
 `FACTORY_LAB_E2E_DISCORD=1`. The same real-engine test then verifies background
-notifications for both reports, their request IDs, stored report hashes,
+notifications for all three reports, their request IDs, stored report hashes,
 metrics and Markdown attachments, plus deduplication after Manager restart,
 recollection and CLI delivery. It uses an ephemeral local webhook fixture and
 sends no messages to Discord. This flag requires PR #124's notification code

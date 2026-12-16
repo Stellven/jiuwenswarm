@@ -4,6 +4,7 @@
 
 | Task | Allocation | Dependency | Interface and verification |
 | --- | --- | --- | --- |
+| [LAB-121](LAB-121/TASK.md) | [#121](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/121) · streaming latency, repeat variance and report linkage | [#119](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/119) diagnostic catalog, LAB-IF-002, LAB-IF-003, LAB-IF-379 | LAB-IF-121 r1 · [plan](LAB-121/plan.md) · [evidence](LAB-121/tasks.md) |
 | [LAB-304](LAB-304/TASK.md) | [#304](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/304) · worker compatibility and pack routing | Sealed Lab packages and enrolled targets | LAB-IF-304 r1 · [plan](LAB-304/plan.md) |
 | [LAB-379](LAB-379/TASK.md) | [#379](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/379) · shared queue, device leases, failover and Cockpit visibility | LAB-IF-304 r1, Factory priority dispatcher, GPU locks and command workers | [LAB-IF-379 r2](LAB-379/TASK.md#lab-if-379-r2) · [plan](LAB-379/plan.md) · [evidence](LAB-379/tasks.md) |
 

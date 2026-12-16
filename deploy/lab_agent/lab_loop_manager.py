@@ -49,6 +49,7 @@ from weakref import WeakValueDictionary
 
 from deploy.lab_agent.device_dispatch import DeviceDispatcher
 from deploy.lab_agent.device_queue import QueueFull
+from deploy.lab_agent.diagnostic_params import STREAMING_LIMITS, VARIANCE_LIMITS, validate_probe_params
 from jiuwenswarm.factory import release as release_mod
 from jiuwenswarm.factory.blobstore import BlobStore, _fsync_dir
 from jiuwenswarm.factory.contract_v2 import file_sha256
@@ -79,6 +80,7 @@ from jiuwenswarm.factory.lab_packaging import (
     validate_lab_package_v2,
 )
 from jiuwenswarm.factory.lab_screening_wave import LabScreenings
+from jiuwenswarm.factory.redact import sanitize
 from jiuwenswarm.factory.store import FactoryError, NotFound, Store
 
 
@@ -565,8 +567,15 @@ SHARED_VOCABULARY = {
         "default_boundary": "repeat_variance_cv_pct",
         "default_memory_pool": None,
     },
-    "ttft_cv_pct": {
+    "ttft_cv_pct": {  # Historical server-side variance records.
         "unified_term": "ttft_cv_pct",
+        "default_unit": "%",
+        "default_timing_source": "server_timings.prompt_ms",
+        "default_boundary": "repeat_variance_cv_pct",
+        "default_memory_pool": None,
+    },
+    "server_prompt_eval_cv_pct": {
+        "unified_term": "server_prompt_eval_cv_pct",
         "default_unit": "%",
         "default_timing_source": "server_timings.prompt_ms",
         "default_boundary": "repeat_variance_cv_pct",
@@ -597,13 +606,24 @@ SHARED_VOCABULARY = {
 
 # Optional standalone diagnostic tests (off by default; RSI discovers via GET /v1/experiments and runs via POST /v1/experiments).
 OPTIONAL_DIAGNOSTIC_TESTS: dict[str, dict] = {
+    "streaming_latency": {
+        "id": "streaming_latency",
+        "title": "Streaming Latency",
+        "description": "Time one short stream from send to first nonempty content and completion. Report server prompt evaluation separately.",
+        "default_enabled": False,
+        "default_params": {"n_predict": 12},
+        "limits": STREAMING_LIMITS,
+        "metrics": ["client_ttft_ms", "total_request_duration_ms", "server_prompt_eval_ms"],
+        "requires_tools": [],
+    },
     "repeat_variance": {
         "id": "repeat_variance",
         "title": "Repeat Variance Probe",
-        "description": "Re-run the same prompt sequentially with cache_prompt=false to quantify decode, TTFT, and wall-clock variance (stdev / CV%).",
+        "description": "Warm up once, then measure repeated requests with the same prompt, fixed seed and prompt caching disabled.",
         "default_enabled": False,
         "default_params": {"repeats": 5, "n_predict": 32},
-        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "ttft_cv_pct", "total_request_duration_cv_pct"],
+        "limits": VARIANCE_LIMITS,
+        "metrics": ["decode_rate_cv_pct", "client_ttft_cv_pct", "server_prompt_eval_cv_pct", "total_request_duration_cv_pct"],
         "requires_tools": [],
     },
     "long_context_probe": {
@@ -758,6 +778,10 @@ class MeasurementIndex:
     def _index_single_report(self, db: sqlite3.Connection, store: Store, task_id: str, request_id: str) -> int:
         report_aid = f"{request_id}:report.json"
         try:
+            # Invalid receipts can still have stored attachments. Keep them out of rebuilds too.
+            receipt = store.read(task_id, f"{request_id}:report")
+            if receipt["kind"] != "lab_report" or receipt["values"].get("valid") is not True:
+                return 0
             rep_art = store.read_artifact(task_id, report_aid)
             envelope = json.loads((self.factory_home / rep_art["location"]).read_bytes().decode("utf-8"))
         except Exception:
@@ -1835,9 +1859,12 @@ class NSparkLabManager:
                 continue
             seen.add(diag_id)
             merged_params = dict(catalog[diag_id].get("default_params") or {})
-            if isinstance(extra_params.get(diag_id), dict):
+            if diag_id in extra_params:
+                if not isinstance(extra_params[diag_id], dict):
+                    raise ValueError(f"diagnostic_params[{diag_id!r}] must be an object")
                 merged_params.update(extra_params[diag_id])
             merged_params.update(item_params)
+            validate_probe_params(diag_id, merged_params)
             normalized.append({"id": diag_id, "params": merged_params})
         return normalized
 
@@ -1965,7 +1992,47 @@ class NSparkLabManager:
             self._save_state()
             self._changed.notify_all()
 
+    def _diagnostic_source(self, payload, tests, purpose):
+        """Link an investigation to a verified Manager receipt without replaying its launch settings."""
+        if not {"source_request_id", "source_report_sha256", "diagnostic_question"}.intersection(payload):
+            return None
+        if purpose != "diagnostic_profiling" or not 1 <= len(tests) <= 2:
+            raise ValueError("A report-linked experiment requires one or two diagnostic tests")
+        rid = payload.get("source_request_id")
+        digest = payload.get("source_report_sha256")
+        question = payload.get("diagnostic_question")
+        if (not isinstance(rid, str) or not re.fullmatch(r"labreq-[a-f0-9]{16,64}", rid)
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or not isinstance(question, str) or not question.strip() or len(question) > 600):
+            raise ValueError("Expected source_request_id, source_report_sha256 and a question of 1–600 characters")
+        question = question.strip()
+        if sanitize(question) != question:
+            raise ValueError("Remove sensitive content from diagnostic_question")
+        # The public report SHA covers the stored message envelope, including file references.
+        with self._lock:
+            task_id = self.req_custody.get(rid, {}).get("task_id")
+            if not task_id:
+                task_id = next((r["task_id"] for r in self.runs.values() if r.get("request_id") == rid), None)
+        if not task_id:
+            raise ValueError("Unknown diagnostic source request")
+        try:
+            with Store(self.factory_home) as store:
+                observation = store.read(task_id, rid + ":report")
+                envelope = store.read_artifact(task_id, rid + ":report.json")
+        except (FactoryError, OSError) as exc:
+            raise ValueError("Diagnostic source report is unavailable or damaged") from exc
+        if (observation["kind"] != "lab_report" or observation["values"].get("valid") is not True
+                or observation["values"].get("request_id") != rid
+                or envelope["artifact_id"] not in observation["source_artifacts"]
+                or envelope["sha256"] != digest):
+            raise ValueError("Diagnostic source does not match a verified Lab report")
+        return {"request_id": rid, "report_sha256": digest, "question": question}
+
     def submit_experiment(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("lab_loop_ext", {}), dict):
+            raise ValueError("Experiment and lab_loop_ext must be JSON objects")
+        if "diagnostic_source" in payload or "diagnostic_source" in payload.get("lab_loop_ext", {}):
+            raise ValueError("Use the source report fields to link a diagnostic")
         if "sol_execbench" in payload:
             from deploy.lab_agent.sol_lab import normalize_submission
             payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
@@ -1998,6 +2065,7 @@ class NSparkLabManager:
             if any(r["task_id"] == task_id or r["contract_id"] == contract_id for r in self.runs.values()):
                 raise ValueError("The experiment task or contract id is already in use")
 
+        source = self._diagnostic_source(payload, diagnostic_tests, purpose)
         lab_loop_hint = dict(payload.get("lab_loop_ext") or {})
         for key in ("model_id", "model_ref", "simulate_failure"):
             if key in payload and key not in lab_loop_hint:
@@ -2053,10 +2121,15 @@ class NSparkLabManager:
                     proposal_id=payload.get("proposal_id") or run_id,
                     hypothesis_id=payload.get("hypothesis_id") or run_id,
                     diagnostic_tests=[d["id"] for d in diagnostic_tests],
+                    _diagnostic_plan=diagnostic_tests,
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
                     _notification_authorized=True)
+                if source:
+                    self.runs[run_id].update(source_request_id=source["request_id"],
+                                             source_report_sha256=source["report_sha256"],
+                                             _diagnostic_source=source)
                 if queued:
                     self.runs[run_id]["_device_requirements"] = requirements
                 self._save_state()
@@ -2077,9 +2150,16 @@ class NSparkLabManager:
         ):
             if key in payload and key not in lab_loop_ext:
                 lab_loop_ext[key] = payload[key]
-        diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        # Honor the settings admitted before queueing even if the catalog changed on restart.
+        diagnostic_tests = record.get("_diagnostic_plan")
+        if diagnostic_tests is None:
+            diagnostic_tests = self._normalize_diagnostic_tests(payload)
+        lab_loop_ext.pop("diagnostic_tests", None)
+        lab_loop_ext.pop("diagnostic_source", None)
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
+            if source := record.get("_diagnostic_source"):
+                lab_loop_ext["diagnostic_source"] = source
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
         contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
         try:
@@ -2259,7 +2339,8 @@ class NSparkLabManager:
             report_sha = store.read_artifact(task_id, collected["report_artifact_id"])["sha256"]
             accepted = valid and body["verdict"] == "pass"
             summary = body.get("summary") or "; ".join(collected["problems"])
-            if store.get_task(task_id)["current_decision_rev"] == 0:
+            diagnostic = record.get("purpose") == "diagnostic_profiling"
+            if not diagnostic and store.get_task(task_id)["current_decision_rev"] == 0:
                 store.advance_decision(task_id, 0, dict(action={"type": "accept" if accepted else "reject"},
                                                        evidence_ids=[collected["evidence_id"]],
                                                        reason_for_change=summary))
@@ -2267,7 +2348,8 @@ class NSparkLabManager:
             instructions = record.get("_instructions", {})
             question = instructions.get("diagnosis_question")
             diagnosis = record.get("diagnosis_request")
-            if valid and instructions.get("auto_request_diagnosis", True) and (not accepted or question) and not diagnosis:
+            if (valid and not diagnostic and instructions.get("auto_request_diagnosis", True)
+                    and (not accepted or question) and not diagnosis):
                 try:
                     diagnosis = self.request_diagnosis(request_id=request_id, run_id=record["factory_run_id"],
                         report_sha256=report_sha, question=(question or summary)[:590], target_id=target_id)
@@ -3339,6 +3421,9 @@ class NSparkLabManager:
         rows = self.index.query(q_params)["measurements"]
         by_req: dict[str, dict] = {}
         for row in rows:
+            # A short diagnostic stream cannot stand in for the measured workload.
+            if (row.get("workload") or "").startswith("diagnostic:"):
+                continue
             if row.get("measurement_status") != "measured" or row.get("value") is None:
                 continue
             rid = row["request_id"]

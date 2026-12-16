@@ -217,6 +217,11 @@ def _summarize_report_checks(report_body: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _is_diagnostic_measurement(row):
+    # Optional probes share metric names with the baseline but use a different workload.
+    return str(row.get('workload') or '').startswith('diagnostic:')
+
+
 def _benchmark_observation(row, receipt, pointer=None):
     keys = (
         'id', 'original_metric', 'metric', 'unit', 'value', 'boundary', 'timing_source',
@@ -2412,6 +2417,8 @@ class LabBridgeAdapter:
         # Enrich request summaries with :19220 manager run records & measurement-index rows when available
         meas_by_req: dict[str, list[dict[str, Any]]] = {}
         for row in measured_rows:
+            if _is_diagnostic_measurement(row):
+                continue
             rid = str(row.get('request_id') or '')
             if rid:
                 meas_by_req.setdefault(rid, []).append(row)
@@ -2826,6 +2833,7 @@ class LabBridgeAdapter:
                     mrows = [
                         row for row in ((mbody or {}).get('measurements') or [])
                         if isinstance(row, dict) and row.get('request_id') == req_id
+                        and not _is_diagnostic_measurement(row)
                     ]
                     if mrun is not None or mrows:
                         first_row = mrows[0] if mrows else {}
