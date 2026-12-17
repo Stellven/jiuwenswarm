@@ -38,6 +38,8 @@ from jiuwenswarm.factory.cockpit_adapters import (
     FactoryLoopAdapter,
     LabBridgeAdapter,
     RsiBridgeAdapter,
+    RSI_READ_HOP_HEADER,
+    RSI_STATUS_PATH,
     public_cockpit_value,
 )
 from jiuwenswarm.factory.cockpit_slots import (
@@ -611,8 +613,10 @@ def attach_cockpit_routes(
             filename=f'{export_id}.tar.gz',
         )
 
-    @app.get(PREFIX + '/rsi/status')
-    async def cockpit_rsi_status():
+    @app.get(RSI_STATUS_PATH)
+    async def cockpit_rsi_status(request: Request):
+        if request.headers.get(RSI_READ_HOP_HEADER) and resolved_service.rsi_adapter.read_url:
+            raise HTTPException(508, 'Select a Factory Cockpit connected directly to RSI.')
         return await call(resolved_service.rsi_status)
 
     @app.get(PREFIX + '/rsi/run-evidence/{run_id}')

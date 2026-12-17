@@ -602,6 +602,57 @@ def test_cockpit_full_online_aggregation_lineage_custody_and_zero_secret_leak(tm
             assert str(tmp_path) not in body_text
 
 
+def test_laptop_rsi_reads_published_status_only(monkeypatch):
+    base = 'https://factory.example/lab'
+    route = '/api/factory/cockpit/rsi/status'
+    upstream = {
+        'status': 'live', 'source': 'rsi_cockpit_http', 'degraded_reason': None, 'operator_configured': True,
+        'summary': {'diagnosis_count': 1, 'handoff_count': 0, 'pending_approvals': 0},
+        'diagnoses': [{'diagnosis_key': 'diag-1', 'summary': 'Decode stalled'}], 'report_handoffs': [],
+        'raw_status': {'plannerAdmissions': [{'summary': 'Reuse a tested plan'}]},
+    }
+    forwarded = []
+
+    def read(url, method, path, *, headers, timeout, max_bytes):
+        assert (url, method, path) == (base, 'GET', route)
+        assert headers == {'X-Factory-RSI-Read': '1'}
+        forwarded.append(headers)
+        return 200, upstream
+
+    monkeypatch.setenv('RSI_COCKPIT_READ_URL', base)
+    monkeypatch.setattr('jiuwenswarm.factory.cockpit_adapters._http_json', read)
+    app = FastAPI()
+    attach_cockpit_routes(app, rsi_adapter=RsiBridgeAdapter(cockpit_url='', operator_token='private-token'))
+    client = TestClient(app)
+    for state, source in [('live', 'rsi_cockpit_http'), ('degraded_file_fallback', 'rsi_operations_dir'),
+                          ('degraded_offline', 'none')]:
+        upstream.update(status=state, source=source)
+        assert client.get(route).json() == {**upstream, 'operator_configured': False}
+
+    assert client.get(route, headers=forwarded[-1]).status_code == 508
+    assert client.get('/api/factory/cockpit/rsi/run-evidence/run-1').status_code == 403
+    assert client.post('/api/factory/cockpit/rsi/orchestration', json={'action': 'start'},
+                       headers={'Origin': 'http://testserver'}).status_code == 403
+    assert len(forwarded) == 3
+
+    upstream.update(status='live', source='rsi_cockpit_http', diagnoses=['invalid row'])
+    result = client.get(route).json()
+    assert result['status'] == 'degraded_offline' and result['diagnoses'] == []
+    assert 'invalid RSI status' in result['degraded_reason']
+
+    def disconnected(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr('jiuwenswarm.factory.cockpit_adapters._http_json', disconnected)
+    result = client.get(route).json()
+    assert result['status'] == 'degraded_offline' and not result['operator_configured']
+    assert 'RSI_COCKPIT_READ_URL' in result['degraded_reason']
+
+    monkeypatch.setenv('RSI_COCKPIT_READ_URL', '/')
+    result = RsiBridgeAdapter(cockpit_url='').get_status()
+    assert 'RSI_COCKPIT_READ_URL' in result['degraded_reason']
+
+
 def test_cockpit_full_offline_and_partial_file_fallback(tmp_path, monkeypatch):
     # Ensure env vars don't point to external services during offline test
     for var in (

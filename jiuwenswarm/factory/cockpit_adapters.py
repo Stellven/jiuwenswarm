@@ -47,6 +47,8 @@ from .telemetry import home_path
 
 SAFE_REF_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$')
 SAFE_EXPORT_ID = re.compile(r'^custody-[a-f0-9]{16,32}$')
+RSI_READ_HOP_HEADER = 'X-Factory-RSI-Read'
+RSI_STATUS_PATH = '/api/factory/cockpit/rsi/status'
 RSI_RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 SAFE_WAVE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|html|txt)$', re.IGNORECASE)
@@ -105,6 +107,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
     body: dict[str, Any] | None = None,
     timeout: float = 4.0,
+    max_bytes: int | None = None,
 ) -> tuple[int, Any]:
     """Minimal stdlib HTTP(S) JSON client with strict timeout and zero shell calls."""
     parsed = urlsplit(base_url.rstrip('/'))
@@ -125,7 +128,9 @@ def _http_json(
     try:
         conn.request(method, full_path, body=payload_bytes, headers=req_headers)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ValueError('HTTP JSON response exceeds the size limit')
         status = int(resp.status)
     finally:
         conn.close()
@@ -3529,6 +3534,7 @@ class RsiBridgeAdapter:
         timeout: float = 4.0,
         control_timeout: float = 18.0,
     ):
+        self.read_url = (os.environ.get('RSI_COCKPIT_READ_URL') or '').strip()
         self._explicit_url = cockpit_url
         self._explicit_token = operator_token
         self._explicit_token_file = Path(operator_token_file).expanduser() if operator_token_file else None
@@ -3863,7 +3869,49 @@ class RsiBridgeAdapter:
             })
         return entries
 
+    def _published_status(self) -> dict[str, Any]:
+        """Read the Loop 3 projection from a Factory Cockpit without operator credentials."""
+        parsed = urlsplit(self.read_url)
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment or parsed.port == 0):
+            raise ValueError('Invalid RSI_COCKPIT_READ_URL')
+        code, body = _http_json(self.read_url, 'GET', RSI_STATUS_PATH, headers={RSI_READ_HOP_HEADER: '1'},
+                                timeout=self.timeout, max_bytes=4 * 1024 * 1024)
+        if code != 200:
+            raise BridgeHttpError(code, f'Upstream Factory Cockpit returned HTTP {code} for RSI status.')
+
+        # The published representation is already a Loop 3 envelope, not a native /status.json.
+        invalid = BridgeHttpError(502, 'Upstream Factory Cockpit returned an invalid RSI status.')
+        if not isinstance(body, dict) or not isinstance(body.get('summary'), dict):
+            raise invalid
+        status = body.get('status')
+        if status not in ('live', 'degraded_file_fallback', 'degraded_offline') or not isinstance(body.get('source'), str):
+            raise invalid
+        for records in (body.get('diagnoses'), body.get('report_handoffs'), body.get('admissions', [])):
+            if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+                raise invalid
+        for key in ('handoff_count', 'diagnosis_count', 'pending_approvals'):
+            count = body['summary'].get(key)
+            if count is not None and (type(count) is not int or count < 0):
+                raise invalid
+        if body.get('raw_status') is not None and not isinstance(body['raw_status'], dict):
+            raise invalid
+        if body.get('degraded_reason') is not None and not isinstance(body['degraded_reason'], str):
+            raise invalid
+        fields = ('status', 'source', 'degraded_reason', 'summary', 'report_handoffs', 'diagnoses',
+                  'admissions', 'raw_status')
+        published = {key: body[key] for key in fields if key in body}
+        return public_cockpit_value({**published, 'operator_configured': False}, extra_secrets=self.secrets())
+
     def get_status(self) -> dict[str, Any]:
+        if self.read_url:
+            try:
+                return self._published_status()
+            except BridgeHttpError as exc:
+                return self._offline_status(exc.message)
+            except (ValueError, OSError, http.client.HTTPException):
+                return self._offline_status('Cannot read upstream RSI status. Check RSI_COCKPIT_READ_URL and the connection.')
+
         url = self._resolved_url()
         token = self._resolved_token()
         ops_dir = self._resolved_ops_dir()
@@ -3939,12 +3987,18 @@ class RsiBridgeAdapter:
                     extra_secrets=self.secrets(),
                 )
 
+        return self._offline_status(
+            degraded_reason or 'RSI cockpit service is offline and RSI_OPERATIONS_DIR is not available.',
+            operator_configured=bool(token),
+        )
+
+    def _offline_status(self, reason: str, *, operator_configured: bool = False) -> dict[str, Any]:
         return public_cockpit_value(
             {
                 'status': CapabilityStatus.DEGRADED_OFFLINE.value,
                 'source': 'none',
-                'degraded_reason': degraded_reason or 'RSI cockpit service is offline and RSI_OPERATIONS_DIR is not available.',
-                'operator_configured': bool(token),
+                'degraded_reason': reason,
+                'operator_configured': operator_configured,
                 'summary': {
                     'autonomy_level': 'A0',
                     'mode': 'Manual',
@@ -3963,6 +4017,8 @@ class RsiBridgeAdapter:
         )
 
     def get_run_evidence(self, run_id: str) -> dict[str, Any]:
+        if self.read_url:
+            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
         if not RSI_RUN_ID.fullmatch(run_id or '') or '..' in run_id or '/' in run_id or '\\' in run_id:
             raise BridgeHttpError(400, 'Invalid RSI run_id')
 
@@ -4021,6 +4077,8 @@ class RsiBridgeAdapter:
         raise BridgeHttpError(404, f'No RSI run evidence found for {run_id}')
 
     def post_orchestration(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.read_url:
+            raise BridgeHttpError(403, 'The upstream Factory Cockpit publishes read-only RSI status.')
         if not isinstance(payload, dict):
             raise BridgeHttpError(400, 'Expected a JSON object for RSI orchestration')
         action = payload.get('action')

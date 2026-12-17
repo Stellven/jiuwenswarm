@@ -8,6 +8,7 @@ One image for the factory controller and core, for **linux/amd64 and linux/arm64
 | `/var/cache/factory` | Volume: `git` mirrors, `build` slots and build receipts (`FACTORY_LAB_BUILD_CACHE`), `ccache` (`CCACHE_DIR`), `blobs` (`FACTORY_LAB_BLOB_CACHE`) |
 | `FACTORY_LAB_MANAGER_URL` | The lab manager endpoint, for example `http://<lab tailnet address>:8790`. With it set, every request goes there; the in-process lab queue is refused |
 | `FACTORY_LAB_TOKEN_FILE` | The factory token, mounted as a secret file (never an environment value): `/run/secrets/factory_lab_token` in compose. The lab manager takes `--factory-token-file` and `--lab-token-file`; make each with `python -c "import secrets;print(secrets.token_hex(24))"`, keep them out of git (`deploy/factory/secrets/` is ignored and never enters the build context), readable by uid 10001 |
+| `RSI_COCKPIT_READ_URL` | On a laptop, set this to the base URL of the published Factory Cockpit (for example `http://<lab-tailnet-address>:19210`) and restart `factory-cockpit`. Open **RSI** to read diagnoses and cross-run findings. The laptop uses the public read endpoint without an operator token. |
 | `FACTORY_LAB_CACHE` | `/var/cache/factory/lab`: the factory's cache of files fetched from the lab manager |
 | `FACTORY_BLOB_PARALLEL` | Blobs uploaded at once (default 4) |
 | `DOCKER_HOST` | The Docker daemon or BuildKit builder the factory builds with; mount `/var/run/docker.sock` and add its group (`--group-add`) for a local one |
