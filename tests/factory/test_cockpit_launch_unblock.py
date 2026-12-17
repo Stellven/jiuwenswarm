@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from jiuwenswarm.factory import gui_wave_executor as gwe
 from jiuwenswarm.factory import intent_compiler, model_catalog
 
 
@@ -46,6 +45,8 @@ def test_ontology_pack_resolves_to_staged_local_gguf_and_excludes_350m(tmp_path:
 
 
 def test_resolve_target_spec_selects_quant_agnostic_bluezone_target():
+    from jiuwenswarm.factory import gui_wave_executor as gwe
+
     ontology = intent_compiler.ontology_root()
     q4_spec = gwe.resolve_target_spec(
         'bluezone-sm89', ontology, model_id='model/granite-4.0-h-tiny', quant='Q4_K_M'

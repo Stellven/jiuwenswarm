@@ -660,6 +660,7 @@ def build_stage0_plan(
     llm_extractor: Callable[[str, list[dict[str, str]]], list[dict[str, Any]]] | None = None,
     advisor_invoke: Callable[[str, str], Any] | None = None,
     catalog: dict[str, Any] | None = None,
+    dynamic_models: Any = None,
 ) -> dict[str, Any]:
     """Produce the single lightweight ``stage0_plan.json`` (``schema: stage0.plan/1``)."""
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -685,7 +686,7 @@ def build_stage0_plan(
     if not ok_rev:
         raise Stage0ValidationError(rev_reason, path="hints.engine_revision", code="invalid_revision")
 
-    catalog = catalog if catalog is not None else build_catalog_index(base_onto)
+    catalog = catalog if catalog is not None else build_catalog_index(base_onto, dynamic_models=dynamic_models)
     binding_text = raw_text
     if compile_options and ('packs' in compile_options or 'reference_pack' in compile_options):
         packs_catalog = so_packs.load_pack_catalog()
@@ -942,6 +943,7 @@ def lock_and_materialize(
     onto_dir: pathlib.Path | None = None,
     overlay_dir: pathlib.Path | None = None,
     ws: so_check.Workspace | None = None,
+    dynamic_models: Any = None,
 ) -> dict[str, Any]:
     """Enforce hard gate, write locked ``stage0_plan.json`` + ephemeral ``v0.6.1`` overlay + ``task.json``."""
     locked_plan = copy.deepcopy(plan)
@@ -957,7 +959,12 @@ def lock_and_materialize(
     out_dir = pathlib.Path(out_dir).resolve()
     ov_dir = pathlib.Path(overlay_dir).resolve() if overlay_dir else (out_dir / "overlay")
 
-    base_ws = ws if ws is not None else (get_cached_workspace(base_onto) or so_check.Workspace(base_onto))
+    if ws is not None:
+        base_ws = ws
+    elif dynamic_models:
+        base_ws = build_catalog_index(base_onto, dynamic_models=dynamic_models)["workspace"]
+    else:
+        base_ws = get_cached_workspace(base_onto) or so_check.Workspace(base_onto)
     spec = build_v061_target(locked_plan, base_onto, ws=base_ws)
     target_yaml = dump_yaml(spec)
     task_input = build_task_input(locked_plan, spec["id"], base_onto)

@@ -118,6 +118,32 @@ def contract_view(contract):
                 target=contract.get('target'))
 
 
+_ARM_RUNTIME_FIELDS = frozenset({'env', 'args', 'activation_markers', 'notes'})
+
+
+def _arm_envelope(arm, subject, runtime_spec, *, allowed_env_keys=None):
+    entry = dict(subject=subject)
+    if runtime_spec is None:
+        return entry
+    if not isinstance(runtime_spec, dict) or runtime_spec.keys() - _ARM_RUNTIME_FIELDS:
+        raise ValueError(f'arm_runtimes/{arm}: expected an object with optional env, args, activation_markers, notes')
+    from . import bluezone_screen
+    decoded = bluezone_screen.arm_runtime(runtime_spec, allowed_env_keys=allowed_env_keys)
+    launch_args, launch_env = bluezone_screen.launch(decoded, allowed_env_keys=allowed_env_keys)
+    if launch_env:
+        entry['env'] = launch_env
+    if launch_args:
+        entry['args'] = launch_args
+    if decoded.get('activation_markers'):
+        entry['activation_markers'] = list(decoded['activation_markers'])
+    if 'notes' in runtime_spec and runtime_spec['notes'] is not None:
+        notes = runtime_spec['notes']
+        if not isinstance(notes, str) or not notes.strip():
+            raise ValueError(f'arm_runtimes/{arm}/notes: expected non-empty text')
+        entry['notes'] = notes
+    return entry
+
+
 def parse_lab_task(value):
     if isinstance(value, str):
         try:
@@ -683,7 +709,8 @@ class LabManager:
         return dict(artifact_id=artifact_id, sha256=made['sha256'], size=made['size'], recipe=recipe, deps=made['deps'],
                     subject=dict(kind='source', identity=identity, transfer='attach'))
 
-    def draft_task(self, task_id, arm_subjects, subjects, contract_id=None, lab_task_id=None, purpose=None):
+    def draft_task(self, task_id, arm_subjects, subjects, contract_id=None, lab_task_id=None, purpose=None,
+                   arm_runtimes=None, *, allowed_env_keys=None):
         """A lab task that runs every check and metric of the contract on the given arms."""
         task = self.store.get_task(task_id)
         contract, digest = self._contract(task, contract_id)
@@ -695,6 +722,18 @@ class LabManager:
         if not isinstance(arm_subjects, dict) or not arm_subjects:
             raise ValueError('arm_subjects maps contract arms to subject names')
         arms = [arm for arm in (a['id'] for a in contract['arms']) if arm in arm_subjects]
+        if arm_runtimes is not None:
+            if not isinstance(arm_runtimes, dict):
+                raise ValueError('arm_runtimes must map contract arms to runtime activation objects')
+            unknown_arms = [arm for arm in arm_runtimes if arm not in arms]
+            if unknown_arms:
+                raise ValueError(f'arm_runtimes/{unknown_arms[0]}: not one of the drafted arms ({", ".join(arms)})')
+        arm_specs = {
+            arm: _arm_envelope(arm, arm_subjects[arm],
+                               arm_runtimes.get(arm) if arm_runtimes is not None else None,
+                               allowed_env_keys=allowed_env_keys)
+            for arm in arms
+        }
         tests = []
         for check in contract['correctness']['checks']:
             applies = [arm for arm in arms_for(contract, check['applies_to']) if arm in arms]
@@ -704,7 +743,7 @@ class LabManager:
                           measure=metric_ids(contract), arms=arms, requests=request_ids(contract)))
         draft = dict(schema='factory.lab-task/1', lab_task_id=lab_task_id or f'{contract["contract_id"]}-lab',
                      purpose=purpose or contract['purpose'], contract=dict(id=contract['contract_id'], sha256=digest),
-                     subjects=subjects, arms={arm: dict(subject=arm_subjects[arm]) for arm in arms}, tests=tests,
+                     subjects=subjects, arms=arm_specs, tests=tests,
                      deliverables=dict(raw_samples=True, sections=['setup', 'results', 'deviations']),
                      constraints=dict(lab_profile=contract['target']['profile']), questions=dict(allowed=True))
         # A pinned IFBench plan groups metrics with their own workloads. The
@@ -1753,8 +1792,13 @@ def pending_reports(store, task_id, runnable):
             if mailbox.thread(request_id)['state'] not in TERMINAL}
 
 
+def _fields(value, allowed, required=()):
+    if not isinstance(value, dict) or set(value) - set(allowed) or set(required) - set(value):
+        raise ValueError('Invalid or missing input fields')
+
+
 def dispatch(store, task_id, operation, inputs):
-    from .api import fields
+    fields = _fields
     if hasattr(store, '_check'):
         store._check(task_id, write=True)
         host = store._store
@@ -1774,7 +1818,8 @@ def dispatch(store, task_id, operation, inputs):
                 inputs = {**inputs, 'include_base': True}
         return manager.source_bundle(task_id, **inputs)
     if operation == 'draft_task':
-        fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose'}, {'arm_subjects', 'subjects'})
+        fields(inputs, {'arm_subjects', 'subjects', 'contract_id', 'lab_task_id', 'purpose', 'arm_runtimes'},
+               {'arm_subjects', 'subjects'})
         return manager.draft_task(task_id, **inputs)
     if operation == 'compose':
         fields(inputs, {'lab_task', 'contract_id', 'node_id', 'release', 'compiled_engine'}, {'lab_task'})

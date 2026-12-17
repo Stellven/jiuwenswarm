@@ -524,6 +524,28 @@ def materialize_overlay(
     if examples_dir.is_dir():
         _strip_conflicting_spec_id(examples_dir, spec["id"], base_onto=base_onto, ws=ws)
 
+    if ws is not None:
+        dynamic_ids = getattr(ws, "_dynamic_object_ids", None) or set()
+        given = spec.get("given") if isinstance(spec.get("given"), dict) else {}
+        for ref_key in ("model", "hardware", "environment"):
+            ref_id = given.get(ref_key)
+            if (
+                isinstance(ref_id, str)
+                and ref_id not in ("", "UNSET")
+                and ref_id in ws.objects
+                and (ref_id in dynamic_ids or ref_id not in ws.files)
+            ):
+                ref_doc = so_security.scrub_host_info(copy.deepcopy(ws.objects[ref_id]))
+                if so_security.contains_host_path(ref_doc):
+                    raise so_catalog.Stage0ValidationError(
+                        f"dynamic ontology object '{ref_id}' contains a local host path",
+                        path=f"given.{ref_key}", code="host_path",
+                    )
+                dyn_slug = so_catalog.slugify(ref_id.replace("/", "-"), f"dynamic-{ref_key}")
+                dyn_path = overlay_dir / "examples" / "given" / f"dynamic-{dyn_slug}.yaml"
+                dyn_path.parent.mkdir(parents=True, exist_ok=True)
+                dyn_path.write_text(so_catalog.dump_yaml(ref_doc), encoding="utf-8", newline="\n")
+
     tpath = overlay_target_path(overlay_dir, spec["id"])
     tpath.parent.mkdir(parents=True, exist_ok=True)
     tpath.write_text(so_catalog.dump_yaml(spec), encoding="utf-8", newline="\n")
