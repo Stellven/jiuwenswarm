@@ -1522,12 +1522,14 @@ export function LiveBenchmarkingPage({
         activeProfile={activeProfile}
       />
 
-      {series.length > 0 && (
+      {(series.length > 0 || (useWavePlot && visibleWavePoints.length > 0)) && (
         <div className="ck-card" data-testid="benchmark-ledger-table">
           <div className="ck-card-title">
             <span>Lab Configuration Results &amp; Pareto Ledger (Click Any Row to Focus)</span>
             <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-benchmark-ledger-scope">
-              {activeProfile.shortName} · {ledgerSeries.filter((point) => point.measured).length} measured · {ledgerSeries.filter((point) => point.status === 'running').length} in flight
+              {useWavePlot && ledgerSeries.length === 0 && visibleWavePoints.length > 0
+                ? `${activeProfile.shortName} · ${visibleWavePoints.length} measured · ${campaign ? 1 : 0} in flight`
+                : `${activeProfile.shortName} · ${ledgerSeries.filter((point) => point.measured).length} measured · ${ledgerSeries.filter((point) => point.status === 'running').length} in flight`}
             </span>
           </div>
 
@@ -1546,11 +1548,47 @@ export function LiveBenchmarkingPage({
                 </tr>
               </thead>
               <tbody>
-                {ledgerSeries.length === 0 && (
+                {ledgerSeries.length === 0 && !(useWavePlot && visibleWavePoints.length > 0) && (
                   <tr>
                     <td colSpan={8}>No Lab configuration results for {activeProfile.shortName}.</td>
                   </tr>
                 )}
+                {ledgerSeries.length === 0 && useWavePlot && [...visibleWavePoints].reverse().map((wp) => {
+                  const cand = wp.candidate;
+                  const rowCls = wp.isPareto ? 'winner-row' : cand.parity === false ? 'blocked-row' : '';
+                  return (
+                    <tr key={`${wp.wave.wave_id}:${cand.id}`} className={rowCls}>
+                      <td>
+                        <strong>{cand.id}</strong>{' '}
+                        {wp.isPareto && (
+                          <span className="ck-pill ck-pill-amber" style={{ fontSize: 9, padding: '1px 5px', marginLeft: 3 }}>
+                            ★ Pareto
+                          </span>
+                        )}
+                        <div className="ck-mono" style={{ fontSize: 9.5, color: '#64748b' }}>
+                          {wp.wave.wave_id}
+                        </div>
+                      </td>
+                      <td className="ck-mono">{wp.quantKey || cand.quant || '—'}</td>
+                      <td className="ck-mono">
+                        {cand.decode_tok_s != null ? `${cand.decode_tok_s.toFixed(1)} tok/s` : '—'}
+                      </td>
+                      <td className="ck-mono">
+                        {cand.ttft_ms != null ? `${cand.ttft_ms.toFixed(2)} ms` : '—'}
+                      </td>
+                      <td className="ck-mono">—</td>
+                      <td className="ck-mono">
+                        {cand.vram_peak_mib != null ? `${Math.round(cand.vram_peak_mib).toLocaleString()} MiB` : '—'}
+                      </td>
+                      <td>
+                        <span className={`ck-pill ${cand.parity === false ? 'ck-pill-red' : 'ck-pill-l2'}`}>
+                          {cand.parity === false ? 'FAIL' : 'PASS'}
+                        </span>
+                      </td>
+                      <td className="ck-mono">{wp.wave.wave_id}</td>
+                    </tr>
+                  );
+                })}
                 {[...ledgerSeries].reverse().map((item) => {
                   const seriesIdx = item.cycle - 1;
                   const dp = useWavePlot ? undefined : pointByCycle.get(item.cycle);
