@@ -255,6 +255,7 @@ def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypat
             seen.append((method, path, body))
             assert 'host' not in (headers or {})
             assert 'cookie' not in (headers or {})
+            assert (headers or {}).get('origin') == 'http://bluezone.test:19210'
 
         def getresponse(self):
             resp = BytesIO(b'{"ok":true,"source":"remote-linux"}')

@@ -309,6 +309,13 @@ def create_cockpit_app(
             key: value for key, value in request.headers.items()
             if read_only or key.lower() != 'authorization'
         }
+        if thin_remote_proxy and studio:
+            upstream_origin = f'{studio.scheme}://{studio.netloc}'
+            fwd_headers = {
+                key: value for key, value in fwd_headers.items()
+                if key.lower() not in {'origin', 'referer'}
+            }
+            fwd_headers['origin'] = upstream_origin
         try:
             if request.method.upper() == 'GET':
                 status_code, resp_headers, body = await asyncio.to_thread(
