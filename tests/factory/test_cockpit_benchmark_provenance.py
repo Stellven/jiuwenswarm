@@ -367,7 +367,7 @@ def test_built_cockpit_benchmark_source_filters_tooltip_and_stale_state(browser,
 
     context.route('**/*', serve)
     try:
-        page.goto(ORIGIN)
+        page.goto(f'{ORIGIN}/?view=cockpit')
         overview = page.get_by_test_id('kpi-card-roofline')
         expect(overview).to_contain_text('492.42 tok/s')
         expect(overview).to_contain_text('Client TTFT 95.87 ms')

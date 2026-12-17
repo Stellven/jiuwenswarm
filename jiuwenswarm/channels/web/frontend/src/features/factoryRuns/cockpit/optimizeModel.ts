@@ -440,3 +440,54 @@ export function extractBestSimpleResult(
     updatedAtIso: bestWave.updated_at_iso ?? null,
   };
 }
+
+export interface SimpleImprovementRow {
+  modelLabel: string;
+  hardwareLabel: string;
+  beforeTokS: number;
+  afterTokS: number;
+  speedupX: number;
+  parityVerified: boolean;
+  updatedAtIso: string | null;
+}
+
+export function extractRecentSimpleImprovements(
+  snapshot: CockpitSnapshot | null,
+  targetProfile: HardwareProfileId,
+  limit = 4,
+): SimpleImprovementRow[] {
+  const waves = snapshot?.cdr_waves?.waves ?? [];
+  const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === targetProfile)?.shortLabel ?? targetProfile;
+  const rows: SimpleImprovementRow[] = [];
+
+  for (const w of waves) {
+    if (w.target_profile !== targetProfile) continue;
+    if (typeof w.best_decode_tok_s !== 'number' || w.best_decode_tok_s <= 0) continue;
+    if (typeof w.stock_baseline_decode !== 'number' || w.stock_baseline_decode <= 0) continue;
+    const beforeTokS = w.stock_baseline_decode;
+    const afterTokS = w.best_decode_tok_s;
+    const speedupX = w.best_speedup_x ?? Number((afterTokS / beforeTokS).toFixed(2));
+    const bestCandidate =
+      w.candidates.find((c) => c.id === w.best_candidate_id) ??
+      w.candidates.find((c) => c.decode_tok_s === afterTokS);
+    const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
+    rows.push({
+      modelLabel: w.model && w.model !== 'unknown' ? w.model : 'IBM Granite-4.0-H-Tiny',
+      hardwareLabel: hwLabel,
+      beforeTokS,
+      afterTokS,
+      speedupX,
+      parityVerified,
+      updatedAtIso: w.updated_at_iso ?? null,
+    });
+  }
+
+  rows.sort((a, b) => {
+    const tA = a.updatedAtIso ? Date.parse(a.updatedAtIso) : 0;
+    const tB = b.updatedAtIso ? Date.parse(b.updatedAtIso) : 0;
+    if (tB !== tA) return tB - tA;
+    return b.afterTokS - a.afterTokS;
+  });
+
+  return rows.slice(0, Math.max(1, limit));
+}

@@ -162,7 +162,7 @@ def test_cockpit_ux(request, browser, tmp_path):
 
                 def land():
                     launch = monotonic()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded", timeout=4500)
+                    page.goto(f"{origin}/?view=cockpit", wait_until="domcontentloaded", timeout=4500)
                     brand = human.text("Software Factory Lab RSI Cockpit")
                     velocity = human.role("button", re.compile(r"^VERIFIED VELOCITY", re.I))
                     waves = human.role("button", re.compile(r"^ROOFLINE.*\b[1-9]\d* C.?D.?R waves?", re.I))
@@ -367,7 +367,7 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         page = context.new_page()
         console_errors = []
         page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-        page.goto(OFFLINE_ORIGIN)
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit")
         nav = page.get_by_role("navigation", name="3-Loop Cockpit Navigation")
         expect(nav.get_by_role("button")).to_have_count(7)
         assert nav.evaluate("""nav => [...nav.querySelectorAll('button')].every(button => {
@@ -474,7 +474,7 @@ def test_issue_286_benchmark_and_campaign(browser, cockpit_client, width, height
 
     context.route("**/*", serve)
     try:
-        page.goto(OFFLINE_ORIGIN)
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit")
         tile = page.get_by_test_id("factory-runs-active-campaign")
         expect(tile).to_contain_text("crun-012345abcdef")
         expect(tile).to_contain_text("Iter 3/5")
@@ -1243,7 +1243,7 @@ def test_issue_459_clean_checkout_all_tabs_zero_errors(browser, cockpit_client, 
 
     context.route("**/*", serve)
     try:
-        page.goto(OFFLINE_ORIGIN, wait_until="domcontentloaded")
+        page.goto(f"{OFFLINE_ORIGIN}/?view=cockpit", wait_until="domcontentloaded")
         for nav_id in ("cockpit-nav-overview", "cockpit-nav-benchmark", "cockpit-nav-factory", "cockpit-nav-lab", "cockpit-nav-cc_factory"):
             page.get_by_test_id(nav_id).click()
             assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), nav_id
@@ -1464,8 +1464,12 @@ def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width
 
     context.route("**/*", serve)
     try:
-        # 1) Navigate from Dev Cockpit -> Simple Mode (Optimize My Model)
+        # 1) Default landing route '/' opens Simple Mode (Optimize My Model) directly (#478)
         page.goto(OFFLINE_ORIGIN, wait_until="domcontentloaded")
+        expect(page.get_by_test_id("optimize-my-model-view")).to_be_visible()
+        # Verify 1-click round-trip to Dev Cockpit and back to Simple Mode
+        page.get_by_test_id("optimize-open-dev-cockpit").click()
+        expect(page.get_by_test_id("unified-cockpit-shell")).to_be_visible()
         page.get_by_test_id("cockpit-simple-mode-btn").click()
         expect(page.get_by_test_id("optimize-my-model-view")).to_be_visible()
         expect(page.get_by_test_id("optimize-model-select")).to_have_value("model/granite-4.0-h-tiny")

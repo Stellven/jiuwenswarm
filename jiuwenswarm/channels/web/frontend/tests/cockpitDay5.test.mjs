@@ -11,6 +11,7 @@ import {
   defaultSimplePlan,
   deriveSimpleProgressState,
   extractBestSimpleResult,
+  extractRecentSimpleImprovements,
   parseOptimizeChatMessage,
 } from '../node_modules/.cache/cockpit-day5/cockpit/optimizeModel.mjs';
 import {
@@ -777,4 +778,59 @@ test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, cl
   assert.equal(res.afterTokS, 492.8);
   assert.equal(res.speedupX, 1.65);
   assert.equal(res.parityVerified, true);
+});
+
+test('issue #478: default landing route supports ?view=cockpit escape hatch and recent simple improvements', () => {
+  assert.equal(readFactoryLocation('', '/', ''), undefined);
+  assert.deepEqual(readFactoryLocation('', '/', '?view=cockpit'), { view: 'cockpit', loop: 'overview' });
+  assert.deepEqual(readFactoryLocation('', '/', '?view=cockpit&loop=factory&sub=intent'), {
+    view: 'cockpit',
+    loop: 'factory',
+    sub: 'intent',
+  });
+  assert.deepEqual(readFactoryLocation('', '/', '?loop=benchmark'), {
+    view: 'cockpit',
+    loop: 'benchmark',
+  });
+  assert.deepEqual(readFactoryLocation('', '/optimize', '?view=cockpit'), {
+    view: 'cockpit',
+    loop: 'overview',
+  });
+  assert.deepEqual(readFactoryLocation('', '/software-factory/cockpit', '?view=optimize'), {
+    view: 'optimize',
+  });
+
+  const rows = extractRecentSimpleImprovements(
+    {
+      cdr_waves: {
+        waves: [
+          {
+            wave_id: 'gui-wave-crun-old-iter1',
+            target_profile: 'bluezone-sm89',
+            model: 'IBM Granite-4.0-H-Tiny',
+            stock_baseline_decode: 295.0,
+            best_decode_tok_s: 450.0,
+            best_speedup_x: 1.53,
+            updated_at_iso: '2026-12-16T10:00:00Z',
+            candidates: [{ id: 'c1', decode_tok_s: 450.0, parity: true, stage1: true }],
+          },
+          {
+            wave_id: 'gui-wave-crun-new-iter1',
+            target_profile: 'bluezone-sm89',
+            model: 'LiquidAI LFM2.5-24B-A2B',
+            stock_baseline_decode: 112.0,
+            best_decode_tok_s: 168.0,
+            best_speedup_x: 1.5,
+            updated_at_iso: '2026-12-17T12:00:00Z',
+            candidates: [{ id: 'c2', decode_tok_s: 168.0, parity: true, stage1: true }],
+          },
+        ],
+      },
+    },
+    'bluezone-sm89',
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].modelLabel, 'LiquidAI LFM2.5-24B-A2B');
+  assert.equal(rows[1].modelLabel, 'IBM Granite-4.0-H-Tiny');
+  assert.equal('wave_id' in rows[0], false);
 });

@@ -19,7 +19,7 @@ import { SkillPanel } from './components/SkillPanel';
 import { AgentManagementPanel } from './components/AgentManagementPanel';
 import { SoftwareFactoryPage } from './features/factoryRuns/SoftwareFactoryPage';
 import { CapsulesWorkspace } from './features/factoryRuns/CapsulesWorkspace';
-import { capsuleHref, cockpitHref, navigationSection, readFactoryEntry, readFactoryLocation } from './features/factoryRuns/softwareFactoryNav';
+import { capsuleHref, navigationSection, optimizeHref, readFactoryEntry, readFactoryLocation } from './features/factoryRuns/softwareFactoryNav';
 import { RsiPage } from './features/rsi/RsiPage';
 import {
   normalizeRSIEnabled,
@@ -3469,12 +3469,12 @@ function AppContent({
       if (nav !== 'settings') setRequestedSettingsModuleId(null);
       if (nav === 'softwareFactory' || nav === 'capabilityCapsules') {
         if (navigationSection(readFactoryLocation(window.location.hash, window.location.pathname, window.location.search)) !== nav) {
-          const hash = nav === 'capabilityCapsules' ? capsuleHref() : cockpitHref('overview');
+          const hash = nav === 'capabilityCapsules' ? capsuleHref() : optimizeHref();
           window.location.hash = hash;
           setFactoryEntry(readFactoryEntry(hash));
         }
       } else if (readFactoryLocation(window.location.hash, window.location.pathname, window.location.search)) {
-        const isFactoryPath = /^\/(?:(?:software-)?factory(?:\/.*)?|cockpit\/?)$/i.test(window.location.pathname);
+        const isFactoryPath = /^\/(?:(?:software-)?factory(?:\/.*)?|cockpit\/?|optimize\/?)$/i.test(window.location.pathname);
         const targetUrl = isFactoryPath ? '/' : window.location.pathname + window.location.search;
         window.history.replaceState(window.history.state, '', targetUrl);
         setFactoryEntry(undefined);

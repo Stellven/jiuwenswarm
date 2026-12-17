@@ -191,17 +191,40 @@ export function readFactoryLocation(
   if (fromHash) return fromHash;
 
   const cleanPath = (pathname || '').trim();
-  if (!cleanPath || cleanPath === '/') return undefined;
-
   const qs = search && search.startsWith('?') ? search.slice(1) : search;
+  const params = qs ? new URLSearchParams(qs) : null;
+  const viewParam = params?.get('view')?.trim().toLowerCase();
+
+  if (!cleanPath || cleanPath === '/') {
+    if (viewParam === 'cockpit') {
+      params?.delete('view');
+      const rest = params?.toString();
+      return readFactoryEntry(rest ? `#software-factory/cockpit?${rest}` : '#software-factory/cockpit');
+    }
+    if (viewParam === 'optimize' || viewParam === 'simple') {
+      return { view: 'optimize' };
+    }
+    if (params && (params.has('loop') || params.has('sub') || params.has('trace'))) {
+      return readFactoryEntry(`#software-factory/cockpit?${qs}`);
+    }
+    return undefined;
+  }
 
   const optimizePathMatch = /^\/(?:(?:software-)?factory\/)?optimize\/?$/i.exec(cleanPath);
   if (optimizePathMatch) {
+    if (viewParam === 'cockpit') {
+      params?.delete('view');
+      const rest = params?.toString();
+      return readFactoryEntry(rest ? `#software-factory/cockpit?${rest}` : '#software-factory/cockpit');
+    }
     return { view: 'optimize' };
   }
 
   const cockpitPathMatch = /^\/(?:(?:software-)?factory(?:\/cockpit)?|cockpit)\/?$/i.exec(cleanPath);
   if (cockpitPathMatch) {
+    if (viewParam === 'optimize' || viewParam === 'simple') {
+      return { view: 'optimize' };
+    }
     return readFactoryEntry(qs ? `#software-factory/cockpit?${qs}` : '#software-factory/cockpit');
   }
 
