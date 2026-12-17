@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { FileText, Pause, Play, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
+import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
 import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
+import { ConnectLabModal } from './ConnectLabModal';
 import { FactoryOverviewPanel, type FactorySubTab } from './FactoryOverviewPanel';
 import { LabWorkbenchPanel } from './LabWorkbenchPanel';
 import { LineageInspectorModal } from './LineageInspectorModal';
@@ -78,7 +79,8 @@ export function CockpitShell({
 
   const [benchmarkProfile, setBenchmarkProfile] = useState<HardwareProfileId | null>(null);
   const [tab, setTabState] = useState<CockpitLoopTab>(initialLoop);
-  const trackB = useTrackBRuns(tab === 'track_b' || tab === 'benchmark' || tab === 'overview');
+  const [connectLabOpen, setConnectLabOpen] = useState(false);
+  const trackB = useTrackBRuns(tab === 'track_b');
   const repoBench = useMemo(() => computeRepoFactoryBenchmark(trackB.runs), [trackB.runs]);
   const [benchSub, setBenchSub] = useState<BenchmarkFocusDim>(
     initialLoop === 'benchmark' && initialSub && VALID_BENCH_SUBS.has(initialSub)
@@ -492,6 +494,16 @@ export function CockpitShell({
               data-testid="cockpit-refresh-btn"
             >
               <RefreshCw size={11} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="ck-sim-btn"
+              onClick={() => setConnectLabOpen(true)}
+              title="Configure and test remote GPU Lab & model endpoint"
+              data-testid="cockpit-connect-lab-btn"
+            >
+              <Plug size={11} aria-hidden />
+              <span>Connect Lab</span>
             </button>
           </div>
 
@@ -1031,6 +1043,15 @@ export function CockpitShell({
         </div>
 
       <ArtifactModal artifact={modalArtifact} onClose={() => setModalArtifact(null)} onNotify={showToast} />
+      <ConnectLabModal
+        open={connectLabOpen}
+        currentLabStatus={snapshot?.loops.lab.status ?? null}
+        onClose={() => setConnectLabOpen(false)}
+        onSaved={(summary) => {
+          showToast(summary);
+          void refresh();
+        }}
+      />
       <LineageInspectorModal
         lineage={resolvedTraceLineage ?? selectedLineage}
         query={traceQuery}

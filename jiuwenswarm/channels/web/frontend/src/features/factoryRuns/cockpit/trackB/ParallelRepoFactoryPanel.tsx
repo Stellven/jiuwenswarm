@@ -302,7 +302,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
             data-testid="track-b-launch-demo-btn"
           >
             <Play size={13} aria-hidden />
-            <span>Launch Demo</span>
+            <span>Launch Demo (Offline Mock)</span>
           </button>
         </div>
       </section>
@@ -396,7 +396,7 @@ export const ParallelRepoFactoryPanel = memo(function ParallelRepoFactoryPanel({
                     5-Stage Pipeline · <code className="ck-mono">{run.run_id}</code>
                   </span>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {run.demo && <span className="ck-pill ck-pill-amber" data-testid="factory-runs-track-b-demo-source">Demo fixture · Example results</span>}
+                    {run.demo && <span className="ck-pill ck-pill-amber" data-testid="factory-runs-track-b-demo-source">SIMULATED / MOCK · Not from live DB</span>}
                     {!run.demo && run.commit_sha && (
                       <span className="ck-pill ck-pill-muted ck-mono">commit {run.commit_sha.slice(0, 8)}</span>
                     )}

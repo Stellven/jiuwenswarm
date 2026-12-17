@@ -412,9 +412,11 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
 
         page.get_by_role("button", name="← Back to Cockpit View").click()
         page.get_by_role("button", name="2. Planner (TaskGraph)").click()
-        example = page.get_by_test_id("factory-runs-planner-topology-example")
-        expect(example).to_have_text("EXAMPLE")
-        expect(example.locator("../..").locator("svg")).not_to_contain_text(re.compile("DONE|VERIFIED|BOUND|SEALED"))
+        topology_badge = page.locator(
+            '[data-testid="factory-runs-planner-topology-empty"], [data-testid="factory-runs-planner-topology-live"]'
+        ).first
+        expect(topology_badge).to_be_visible()
+        expect(page.locator("body")).not_to_contain_text(re.compile("prepare_env|pack_weights|Play Orchestration"))
 
         page.get_by_test_id("cockpit-nav-lab").click()
         blocked = page.get_by_role("button", name="Blocked/Failed (1)", exact=True)
@@ -1116,6 +1118,249 @@ def test_issue_448_cdr_truthfulness_funnel_and_launcher_ux(browser, cockpit_clie
         page.get_by_test_id("factory-runs-wave-intake-prompt").fill("Keep weights at Q4_K_M and exact greedy parity.")
         page.get_by_test_id("cdr-weight-quant-select").select_option("Q2_K")
         expect(page.get_by_test_id("cdr-override-conflict-warning")).to_be_visible()
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_453_truthful_taskgraph_contract_and_human_labels(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    upstream["loops"]["factory"]["active_graph"] = {
+        "source": "planner_handoff",
+        "plan_id": "gui-wave-crun-04db60dd2349-iter1-batch2-plan-20261216T102416Z-ea5af8",
+        "task_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "intent_run_id": "intent-20261216T102000Z-abc123",
+        "schema": "factory.taskgraph/1",
+        "tlc_verified": True,
+        "node_count": 3,
+        "nodes": [
+            {"node_id": "inspect_engine", "kind": "inspect", "title": "Inventory llama.cpp checkout", "state": "done", "depends_on": []},
+            {"node_id": "integrate_moe", "kind": "integrate", "title": "Fuse MoE expert GEMV", "state": "proposed", "depends_on": ["inspect_engine"]},
+            {"node_id": "deliver_1", "kind": "deliver", "title": "Deliver sealed candidate", "state": "proposed", "depends_on": ["integrate_moe"]},
+        ],
+    }
+    upstream["loops"]["factory"]["active_contract"] = {
+        "source": "planner_handoff",
+        "intent_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "task_id": "gui-wave-crun-04db60dd2349-iter1-batch2",
+        "wave_id": None,
+        "filename": "task_input.yaml",
+        "schema": "intent.contract/2",
+        "content": "schema: intent.contract/2\ncontract: {id: gui-wave-crun-04db60dd2349-iter1-batch2, state: accepted}\n",
+        "files": [
+            {"name": "task_input.yaml", "role": "intent.contract/2", "size_bytes": 2048},
+            {"name": "graph.json", "role": "factory.taskgraph/1", "size_bytes": 4096},
+        ],
+    }
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if route.request.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []} if path.endswith("/runs") else {"status": "ok"})
+        elif path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+        else:
+            response = cockpit_client.get(path)
+            route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=summary", wait_until="domcontentloaded")
+        expect(page.get_by_test_id("factory-runs-compiled-taskgraph-svg")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-inspect_engine")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-integrate_moe")).to_be_visible()
+        expect(page.get_by_test_id("taskgraph-node-deliver_1")).to_be_visible()
+        expect(page.get_by_test_id("summary-planner-play-btn")).to_have_count(0)
+        expect(page.locator("body")).not_to_contain_text(re.compile("prepare_env|pack_weights|Play Orchestration|PlannerDemoPlayer"))
+
+        page.get_by_role("button", name="2. Planner (TaskGraph)").click()
+        expect(page.get_by_test_id("planner-orchestration-play-btn")).to_have_count(0)
+        expect(page.get_by_test_id("factory-runs-planner-topology-live")).to_contain_text("3 nodes")
+        page.get_by_test_id("taskgraph-node-integrate_moe").click()
+        expect(page.get_by_test_id("taskgraph-node-inspector")).to_contain_text("Fuse MoE expert GEMV")
+        expect(page.get_by_test_id("cockpit-factory-planner")).to_contain_text("Iter 1 · Batch 2")
+
+        page.get_by_role("button", name="1. Intent (Contract)").click()
+        expect(page.get_by_test_id("factory-intent-contract-preview")).to_contain_text("gui-wave-crun-04db60dd2349-iter1-batch2")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).to_contain_text("task_input.yaml")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).not_to_contain_text("spark-target-spec.md")
+        expect(page.get_by_test_id("factory-intent-workspace-files")).not_to_contain_text("bluezone-sm89-target-spec.md")
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_459_clean_checkout_all_tabs_zero_errors(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors, bad_responses, track_b_hits = [], [], [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    empty_snap = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    empty_snap["cdr_waves"] = {"waves": [], "carryover_progression": [], "active_profile": None}
+    empty_snap["live_benchmark"]["series"] = []
+    empty_snap["deliveries"] = []
+    empty_snap["loops"]["factory"]["intents"] = []
+    empty_snap["loops"]["factory"]["plans"] = []
+    empty_snap["loops"]["factory"]["scheduler_runs"] = []
+    empty_snap["loops"]["factory"]["active_graph"] = None
+    empty_snap["loops"]["factory"]["active_contract"] = None
+    empty_snap["continuous_runs"] = {
+        "active_campaign_id": None,
+        "blocker": {"code": "reviewer_model_missing", "message": "Set FACTORY_REVIEW_MODEL (gpt-6.2-sol on Bluezone)."},
+        "campaigns": [],
+    }
+
+    def serve(route):
+        url = route.request.url
+        path = urlsplit(url).path
+        if url.startswith(OFFLINE_TRACK_B):
+            track_b_hits.append(url)
+            route.abort("connectionrefused")
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=empty_snap)
+            return
+        response = cockpit_client.get(path)
+        if response.status_code >= 400:
+            bad_responses.append((response.status_code, path))
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        page.goto(OFFLINE_ORIGIN, wait_until="domcontentloaded")
+        for nav_id in ("cockpit-nav-overview", "cockpit-nav-benchmark", "cockpit-nav-factory", "cockpit-nav-lab", "cockpit-nav-cc_factory"):
+            page.get_by_test_id(nav_id).click()
+            assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), nav_id
+
+        page.get_by_test_id("cockpit-nav-factory").click()
+        expect(page.get_by_test_id("factory-runs-planner-topology-empty")).to_be_visible()
+        page.get_by_role("button", name="1. Intent (Contract)").click()
+        expect(page.get_by_role("combobox", name="Target Profile", exact=True)).to_have_value("bluezone-sm89")
+        expect(page.get_by_test_id("factory-runs-launch-blocker")).to_contain_text("FACTORY_REVIEW_MODEL")
+        expect(page.get_by_test_id("factory-runs-continuous-run-submit")).to_be_disabled()
+        expect(page.get_by_test_id("factory-intent-contract-empty")).to_be_visible()
+        expect(page.get_by_test_id("factory-intent-files-empty")).to_be_visible()
+        page.get_by_role("button", name="2. Planner (TaskGraph)").click()
+        expect(page.get_by_test_id("factory-runs-planner-topology-empty")).to_be_visible()
+        page.get_by_role("button", name="3. Scheduler (Build & Seal)").click()
+        expect(page.get_by_test_id("cockpit-factory-scheduler")).to_be_visible()
+
+        assert not track_b_hits, f"Unexpected Track B polling outside track_b tab: {track_b_hits}"
+        assert not bad_responses, bad_responses
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    saved_calls = []
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/models":
+            # Deliberately put 350m BEFORE Granite-4.0-H-Tiny to prove UI + sorting fixes default selection
+            route.fulfill(json={
+                "schema": "factory.model-catalog/1",
+                "targets": [{"target_profile": "bluezone-sm89", "label": "Bluezone sm_89"}],
+                "models": [
+                    {
+                        "model_id": "model/granite-4.0-h-350m",
+                        "label": "Granite 4.0 H 350m",
+                        "architecture": "hybrid",
+                        "source": "local_gguf",
+                        "compatible_targets": ["bluezone-sm89"],
+                        "packs": [{"pack_id": "granite-350m", "label": "granite-350m.gguf", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "size_gb": 0.21, "vram_gb": 0.23, "staged_locally": True, "source": "local_gguf"}],
+                    },
+                    {
+                        "model_id": "model/granite-4.0-h-tiny",
+                        "label": "IBM Granite-4.0-H-Tiny",
+                        "architecture": "hybrid-moe",
+                        "source": "pack_catalog",
+                        "compatible_targets": ["bluezone-sm89"],
+                        "packs": [{"pack_id": "granite-tiny-q4", "label": "granite-tiny.gguf", "quant": "Q4_K_M", "target_profile": "bluezone-sm89", "compatible_targets": ["bluezone-sm89"], "size_gb": 4.05, "vram_gb": 4.53, "staged_locally": True, "source": "local_gguf"}],
+                    },
+                ],
+            })
+            return
+        if path == "/api/factory/cockpit/remote-lab/config" and req.method == "GET":
+            route.fulfill(json={"lab_url": "http://100.95.174.50:19225", "has_token": False, "model_endpoint": "", "review_model": ""})
+            return
+        if path == "/api/factory/cockpit/remote-lab/test" and req.method == "POST":
+            body = req.post_data_json or {}
+            url_val = str(body.get("lab_url") or "")
+            tok_val = str(body.get("token") or "")
+            if "19999" in url_val:
+                route.fulfill(json={"ok": False, "reachable": False, "auth_ok": False, "status": "unreachable", "error": "Connection refused by 127.0.0.1:19999. Verify Lab Manager / Mailbox is running on that port."})
+            elif tok_val == "bad-token":
+                route.fulfill(json={"ok": False, "reachable": True, "auth_ok": False, "status": "auth_failed", "http_status": 401, "error": "Authentication rejected (HTTP 401). Verify your Lab Bearer token and try again."})
+            else:
+                route.fulfill(json={"ok": True, "reachable": True, "auth_ok": True, "status": "connected", "summary": "Connected · 2x RTX 4080 SUPER (sm_89)", "targets_count": 1, "latency_ms": 14.2})
+            return
+        if path == "/api/factory/cockpit/remote-lab/config" and req.method == "POST":
+            saved_calls.append(req.post_data_json)
+            route.fulfill(json={"ok": True, "config": {"lab_url": (req.post_data_json or {}).get("lab_url", ""), "has_token": True, "model_endpoint": "", "review_model": ""}})
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Default model dropdown selects IBM Granite-4.0-H-Tiny (never 350m draft)
+        page.goto(f"{OFFLINE_ORIGIN}/software-factory#factory/cockpit?loop=factory&sub=intent", wait_until="domcontentloaded")
+        model_select = page.get_by_test_id("cdr-model-select")
+        expect(model_select).to_have_value("model/granite-4.0-h-tiny")
+
+        # 2) Connect Lab modal: unreachable Lab failure-bait -> human-readable error, 0 console errors
+        page.get_by_test_id("cockpit-connect-lab-btn").click()
+        expect(page.get_by_test_id("connect-lab-modal")).to_be_visible()
+        page.get_by_test_id("connect-lab-url-input").fill("http://127.0.0.1:19999")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        banner = page.get_by_test_id("connect-lab-status-banner")
+        expect(banner).to_contain_text("Connection refused")
+        expect(banner).not_to_contain_text("Unclassified")
+
+        # 3) Bad token failure-bait -> clear HTTP 401 auth error, 0 console errors
+        page.get_by_test_id("connect-lab-url-input").fill("http://100.95.174.50:19225")
+        page.get_by_test_id("connect-lab-token-input").fill("bad-token")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        expect(banner).to_contain_text("Authentication rejected")
+
+        # 4) Healthy connection -> Connected · 2x RTX 4080 SUPER + Save & Connect succeeds
+        page.get_by_test_id("connect-lab-token-input").fill("valid-token")
+        page.get_by_test_id("connect-lab-test-btn").click()
+        expect(banner).to_contain_text("Connected · 2x RTX 4080 SUPER")
+        page.get_by_test_id("connect-lab-save-btn").click()
+        expect(page.get_by_test_id("connect-lab-modal")).to_have_count(0)
+        assert len(saved_calls) == 1
         assert not page_errors and not console_errors, (page_errors, console_errors)
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
