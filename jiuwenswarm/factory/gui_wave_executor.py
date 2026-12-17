@@ -1244,8 +1244,15 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     )
+    resolved_mid = str((inputs.get('model_meta') or {}).get('model_id') or spec.get('model_id') or '').strip()
+    if resolved_mid.lower() == 'model/lfm2.5-24b-a2b':
+        model_display = 'LiquidAI LFM2.5-24B-A2B'
+    elif not resolved_mid or resolved_mid.lower() == 'model/granite-4.0-h-tiny':
+        model_display = 'Granite 4.0 H Tiny'
+    else:
+        model_display = resolved_mid.removeprefix('model/')
     objective = (
-        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
+        f"{spec['prompt']}\n\nOptimize {model_display} on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
