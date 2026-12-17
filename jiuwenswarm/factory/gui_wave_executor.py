@@ -1485,17 +1485,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             ' In inspect_engine, read the wave-kernel-profile artifact linked by gui-cuda-op-profile. '
             'Cite both IDs when using the cuda-op-profile document as engine_map evidence.'
         )
-    if resident:
-        objective += (
-            ' For each source lane, record the edit site, dispatch guard, expected GPU cost change, '
-            'stock fallback and matched Lab metric as structured engine_map fields. '
-            'Match the assigned source region to the full scope of the selected capsule. '
-            'Use backend.build_cuda_decode_optimizer for local CUDA changes. '
-            'For generation-only changes, verify a caller that establishes generation state. '
-            'A single-column shape can also occur during prompt processing. '
-            'Include the necessary caller in the edit scope or choose a site already restricted to generation. '
-            'A whole-block fusion requires ownership of every affected producer and consumer.'
-        )
     if measured:
         objective += (
             ' Bind backend.build_cuda_decode_optimizer to each CUDA integration diff, '
