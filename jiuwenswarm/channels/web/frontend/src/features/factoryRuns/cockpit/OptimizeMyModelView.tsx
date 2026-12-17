@@ -61,6 +61,7 @@ const QUICK_PROMPTS = [
 export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
   const { snapshot, loading, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
   const [modelInitialized, setModelInitialized] = useState(false);
 
@@ -93,12 +94,17 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
       .then((data) => {
         if (cancelled) return;
         setCatalog(data);
+        setCatalogError(null);
         if (!modelInitialized) {
           setPlan(defaultSimplePlan(data.models ?? [], 'bluezone-sm89'));
           setModelInitialized(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setCatalogError('Could not load available models from the Factory server. Check that the server is running and reachable.');
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -359,6 +365,55 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           </button>
         </div>
       </header>
+
+      {catalogError && (
+        <div
+          role="alert"
+          data-testid="optimize-server-error-banner"
+          style={{
+            background: '#fef2f2',
+            borderBottom: '1px solid #fecaca',
+            color: '#991b1b',
+            padding: '10px 24px',
+            fontSize: 12.5,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <span>{catalogError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setCatalogError(null);
+              void refresh();
+              void cockpitApi
+                .getModels()
+                .then((data) => {
+                  setCatalog(data);
+                  setCatalogError(null);
+                })
+                .catch(() => {
+                  setCatalogError('Still unable to reach the Factory server. Verify the host URL and server status.');
+                });
+            }}
+            style={{
+              border: '1px solid #fca5a5',
+              background: '#fff',
+              color: '#991b1b',
+              borderRadius: 6,
+              padding: '4px 10px',
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Main 3-Step Container */}
       <main
