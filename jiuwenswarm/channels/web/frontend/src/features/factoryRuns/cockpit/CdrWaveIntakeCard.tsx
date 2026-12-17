@@ -10,9 +10,13 @@ import {
 import {
   HARDWARE_MODEL_PROFILES,
   buildContinuousRunSchedule,
+  describeWaveErrorRemediation,
+  formatHumanCampaignLabel,
   matchesBenchmarkScope,
+  sortModelsForTargetProfile,
   type HardwareProfileId,
 } from './cockpitModel';
+import { CopyableIdBadge } from './CopyableIdBadge';
 import { getApiBase, isTailnetCockpit } from '../../../utils/env';
 
 interface CdrWaveIntakeCardProps {
@@ -150,7 +154,7 @@ export function CdrWaveIntakeCard({
     const matching = all.filter(
       (m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(targetProfile),
     );
-    return matching.length > 0 ? matching : all;
+    return sortModelsForTargetProfile(matching.length > 0 ? matching : all, targetProfile);
   }, [modelCatalog, targetProfile]);
 
   const activeModel = useMemo(() => {
@@ -566,9 +570,10 @@ export function CdrWaveIntakeCard({
       }
       setSubmitState({
         tone: 'err',
-        message: res.status === 400 && (freshBluezone || res.detail?.startsWith('reviewer_'))
-          ? res.message || res.detail || 'Run blocked. Check Factory configuration.'
-          : 'The Cockpit could not start your run. Check the run status before trying again.',
+        message:
+          res.status === 400 && (res.message || res.detail)
+            ? String(res.message || res.detail).slice(0, 240)
+            : 'The Cockpit could not start your run. Check the run status before trying again.',
       });
     } catch {
       setSubmitState({
@@ -669,7 +674,22 @@ export function CdrWaveIntakeCard({
 
       {/* Live Continuous Run Progress Banner + Graceful Stop After Current Run */}
       {continuousRuns?.blocker && (
-        <p role="alert" data-testid="factory-runs-launch-blocker">{continuousRuns.blocker.message}</p>
+        <div
+          role="alert"
+          data-testid="factory-runs-launch-blocker"
+          style={{
+            marginBottom: 10,
+            padding: '9px 12px',
+            borderRadius: 8,
+            border: '1px solid #fcd34d',
+            background: '#fffbeb',
+            color: '#92400e',
+            fontSize: 11.5,
+            fontWeight: 600,
+          }}
+        >
+          Launch prerequisite required: {continuousRuns.blocker.message}
+        </div>
       )}
 
       {activeCampaign?.bridge_diagnostic && (
@@ -734,8 +754,8 @@ export function CdrWaveIntakeCard({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="ck-mono" style={{ fontWeight: 800, fontSize: 11.5, color: '#0f172a' }}>
-                Iteration {activeCampaign.current_iteration} / {activeCampaign.iterations_k} ·{' '}
+              <span style={{ fontWeight: 800, fontSize: 12, color: '#0f172a' }}>
+                {formatHumanCampaignLabel(activeCampaign)} ·{' '}
                 {activeCampaign.status === 'running'
                   ? activeCampaign.phase ?? 'Running'
                   : activeCampaign.status === 'stopping_after_current'
@@ -746,17 +766,41 @@ export function CdrWaveIntakeCard({
                         ? 'Completed'
                         : activeCampaign.status}
               </span>
-              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6 }}>
-                <span data-testid="factory-runs-campaign-id">{activeCampaign.campaign_id}</span> · {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
-                {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
-                {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
+              <span className="ck-pill ck-pill-muted ck-mono" style={{ fontSize: 9.6, display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                <CopyableIdBadge value={activeCampaign.campaign_id} maxChars={24} testId="factory-runs-campaign-id" />
+                <span>
+                  {activeCampaign.target_profile} · {activeCampaign.deliveries_per_run} deliv/run
+                  {activeCampaign.weight_quant ? ` · ${activeCampaign.weight_quant}` : ''}
+                  {activeCampaign.kv_cache ? ` · ${activeCampaign.kv_cache} KV` : ''}
+                </span>
                 {activeCampaign.report_sha256 && (
-                  <div data-testid="factory-runs-lab-report-sha256">{activeCampaign.report_sha256}</div>
+                  <CopyableIdBadge value={activeCampaign.report_sha256} prefix="sha256" maxChars={16} testId="factory-runs-lab-report-sha256" />
                 )}
               </span>
               {activeCampaign.error && (
-                <div role="alert" className="ck-mono" style={{ fontSize: 10.2, color: '#b91c1c' }}>
-                  {activeCampaign.error}
+                <div
+                  role="alert"
+                  style={{
+                    fontSize: 10.8,
+                    color: '#991b1b',
+                    background: '#fef2f2',
+                    border: '1px solid #fecaca',
+                    borderRadius: 6,
+                    padding: '5px 8px',
+                    width: '100%',
+                  }}
+                >
+                  <div className="ck-mono" style={{ fontWeight: 700 }}>{activeCampaign.error}</div>
+                  {(() => {
+                    const lastAttempt = activeCampaign.wave_attempts?.[activeCampaign.wave_attempts.length - 1];
+                    const hint = describeWaveErrorRemediation({
+                      stage: lastAttempt?.stage,
+                      errorId: lastAttempt?.error_id,
+                      reason: activeCampaign.error,
+                      exitCode: lastAttempt?.exit_code,
+                    });
+                    return hint ? <div style={{ color: '#92400e', marginTop: 3 }}>{hint}</div> : null;
+                  })()}
                 </div>
               )}
             </div>
@@ -1463,7 +1507,8 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l2"
                 style={{ padding: '6px 13px', fontSize: 11.2 }}
-                disabled={isRunningCampaign || submitting}
+                disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                title={continuousRuns?.blocker?.message}
                 onClick={() => void handleStartContinuousRun()}
                 data-testid="factory-runs-continuous-run-submit"
               >
@@ -1475,7 +1520,8 @@ export function CdrWaveIntakeCard({
                 type="button"
                 className="ck-btn ck-btn-l1"
                 style={{ padding: '6px 12px', fontSize: 11.2 }}
-                disabled={isTailnetCockpit() && (isRunningCampaign || submitting)}
+                disabled={(isTailnetCockpit() && (isRunningCampaign || submitting)) || Boolean(continuousRuns?.blocker)}
+                title={continuousRuns?.blocker?.message}
                 onClick={() => void handleSubmitSingleWave()}
                 data-testid="factory-runs-wave-intake-submit"
               >
@@ -1497,7 +1543,8 @@ export function CdrWaveIntakeCard({
                 <button
                   type="button"
                   className="ck-btn ck-btn-l1"
-                  disabled={isRunningCampaign || submitting}
+                  disabled={isRunningCampaign || submitting || Boolean(continuousRuns?.blocker)}
+                  title={continuousRuns?.blocker?.message}
                   onClick={() => void startCockpitRun(1, freshMatrix.C * freshMatrix.R, false, true)}
                   data-testid="factory-runs-fresh-bluezone-submit"
                 >
