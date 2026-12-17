@@ -2253,9 +2253,14 @@ class FactoryLoopAdapter:
         best_tok: float | None = None
         for idx, cand in enumerate(candidates):
             cid = str(cand.get('candidate_id') or cand.get('id') or f'candidate-{idx + 1}')
-            c_val = str(cand.get('compute_cc') or cand.get('compute') or 'base')
-            d_val = str(cand.get('data_cc') or cand.get('quant') or 'default')
-            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or 'default')
+            stack = cand.get('stack') if isinstance(cand.get('stack'), dict) else {}
+            choices = cand.get('choices') if isinstance(cand.get('choices'), dict) else {}
+            c_raw = cand.get('compute_cc') or cand.get('compute') or choices.get('C_compute') or stack.get('C')
+            c_val = str(c_raw) if c_raw and str(c_raw) != '—' else cid
+            d_raw = cand.get('data_cc') or choices.get('D_data') or stack.get('D') or cand.get('quant')
+            d_val = str(d_raw) if d_raw and str(d_raw) != '—' else 'default'
+            r_raw = cand.get('runtime_cc') or cand.get('runtime') or choices.get('R_runtime') or stack.get('R')
+            r_val = str(r_raw) if r_raw and str(r_raw) != '—' else 'default'
             if c_val not in c_opts:
                 c_opts.append(c_val)
             if d_val not in d_opts:
