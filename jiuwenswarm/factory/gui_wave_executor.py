@@ -1059,6 +1059,23 @@ def scheduler_failure(batch_id, outcome):
     return sanitize(f'Scheduler did not settle {batch_id}: {detail}')[:600]
 
 
+def _objective_model_display(spec, inputs, target_document=None) -> str:
+    """Derive a target-consistent model identifier for the compiled wave objective."""
+    subject_model = ''
+    if isinstance(target_document, dict):
+        subject = target_document.get('subject')
+        if isinstance(subject, dict):
+            subject_model = str(subject.get('model') or '').strip()
+    model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+    meta_label = str(model_meta.get('label') or '').strip() if isinstance(model_meta, dict) else ''
+    meta_id = str(model_meta.get('model_id') or '').strip() if isinstance(model_meta, dict) else ''
+    spec_id = str(spec.get('model_id') or '').strip() if isinstance(spec, dict) else ''
+    raw = subject_model or meta_label or meta_id or spec_id
+    if not raw:
+        return 'Granite 4.0 H Tiny'
+    return raw.removeprefix('model/')
+
+
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
     from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
     from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
@@ -1244,13 +1261,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     )
-    resolved_mid = str((inputs.get('model_meta') or {}).get('model_id') or spec.get('model_id') or '').strip()
-    if resolved_mid.lower() == 'model/lfm2.5-24b-a2b':
-        model_display = 'LiquidAI LFM2.5-24B-A2B'
-    elif not resolved_mid or resolved_mid.lower() == 'model/granite-4.0-h-tiny':
-        model_display = 'Granite 4.0 H Tiny'
-    else:
-        model_display = resolved_mid.removeprefix('model/')
+    model_display = _objective_model_display(spec, inputs, target_document)
     objective = (
         f"{spec['prompt']}\n\nOptimize {model_display} on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "

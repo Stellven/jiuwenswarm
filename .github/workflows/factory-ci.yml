@@ -46,6 +46,7 @@ jobs:
             tests/factory/test_cockpit_launch_unblock.py \
             tests/factory/test_cockpit_issue_448.py \
             tests/factory/test_cockpit_model_catalog.py \
+            tests/factory/test_gui_wave_objective_model_binding.py \
             tests/factory/test_openjiuwen_deep_agent_architecture_guard.py
 
   deterministic-agent-replay:
