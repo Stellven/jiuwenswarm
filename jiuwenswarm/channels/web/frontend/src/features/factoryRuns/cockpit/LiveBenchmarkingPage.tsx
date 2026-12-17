@@ -3,10 +3,14 @@ import { FileText } from 'lucide-react';
 import { cockpitApi, type BenchmarkDimensionKey, type BenchmarkProvenance,
   type CockpitModelCatalogPayload, type CockpitSnapshot, type LiveBenchmarkPoint } from './cockpitApi';
 import {
+  ANY_MODEL_SCOPE,
+  availableModelsForHardwareProfile,
   benchmarkSourceLabel,
   benchmarkWaveLabel,
   bestWaveBenchmark,
+  defaultModelForHardwareProfile,
   matchesBenchmarkScope,
+  resolveHardwareModelProfile,
   scopedLabSeries,
   DUAL_ROOFLINE_BOUNDS,
   HARDWARE_MODEL_PROFILES,
@@ -221,8 +225,12 @@ export function LiveBenchmarkingPage({
   });
   const [highlight, setHighlight] = useState<DualTooltipState | null>(null);
   const [modelCatalog, setModelCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [modelSelectionByProfile, setModelSelectionByProfile] = useState<
+    Partial<Record<HardwareProfileId, string>>
+  >({});
 
-  const activeProfile = resolvedHw.profile;
+  const baseProfileId = resolvedHw.profile.id;
+  const requestedModel = modelSelectionByProfile[baseProfileId] ?? null;
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -236,6 +244,26 @@ export function LiveBenchmarkingPage({
       });
     return () => ctrl.abort();
   }, []);
+
+  const activeProfile = useMemo(
+    () =>
+      resolveHardwareModelProfile(baseProfileId, {
+        model: requestedModel ?? resolvedHw.profile.model,
+        catalog: modelCatalog,
+      }),
+    [baseProfileId, modelCatalog, requestedModel, resolvedHw.profile.model],
+  );
+
+  const availableModels = useMemo(() => {
+    const list = availableModelsForHardwareProfile(snapshot, activeProfile.id, modelCatalog);
+    if (
+      activeProfile.model !== ANY_MODEL_SCOPE &&
+      !list.some((name) => name.toLowerCase() === activeProfile.model.toLowerCase())
+    ) {
+      return [activeProfile.model, ...list];
+    }
+    return list;
+  }, [activeProfile.id, activeProfile.model, modelCatalog, snapshot]);
 
   const activeCatalogModels = useMemo(() => {
     if (!modelCatalog?.models?.length) return [];
@@ -259,14 +287,14 @@ export function LiveBenchmarkingPage({
   const cdrWaves = snapshot?.cdr_waves;
   const useWavePlot = isBluezoneSm89;
   const sparkSeries = useMemo(
-    () => scopedLabSeries(snapshot, HARDWARE_MODEL_PROFILES['spark-gb10']),
-    [snapshot],
+    () => scopedLabSeries(snapshot, isBluezoneSm89 ? HARDWARE_MODEL_PROFILES['spark-gb10'] : activeProfile),
+    [snapshot, isBluezoneSm89, activeProfile],
   );
   const ledgerSeries = useWavePlot ? scopedLabSeries(snapshot, activeProfile) : sparkSeries;
   const dualGeom = useMemo(() => computeDualLogLogRoofline(sparkSeries), [sparkSeries]);
   const waveGeom = useMemo(
-    () => computeWaveDualLogLogRoofline(cdrWaves?.waves ?? [], HARDWARE_MODEL_PROFILES['bluezone-sm89']),
-    [cdrWaves?.waves],
+    () => computeWaveDualLogLogRoofline(cdrWaves?.waves ?? [], activeProfile),
+    [cdrWaves?.waves, activeProfile],
   );
   const unknownScopeCount = series.filter((point) => point.measured && (!point.target_profile || !point.model)).length
     + (cdrWaves?.waves ?? []).filter((wave) => wave.target_profile === 'unknown' || wave.model === 'unknown').length;
@@ -395,7 +423,19 @@ export function LiveBenchmarkingPage({
   const waveSource = gate3Candidate?.benchmark_provenance;
   const stock = gate3Candidate?.stock_comparison;
   const profileHint = cdrWaves?.active_profile;
-  const profileSource = profileHint && matchesBenchmarkScope(profileHint, activeProfile) ? profileHint.source : resolvedHw.detectedFrom;
+  const profileSource = profileHint && matchesBenchmarkScope(profileHint, activeProfile)
+    ? profileHint.source
+    : requestedModel !== null
+      ? 'user_model_selector'
+      : resolvedHw.detectedFrom;
+  const activeModelDisplay = activeProfile.model === ANY_MODEL_SCOPE ? 'All Models' : activeProfile.model;
+  const decodeCeilingSummary = useMemo(() => {
+    const entries = Object.entries(activeProfile.quantCeilings);
+    if (isBluezoneSm89 && entries.length >= 2) {
+      return `${activeProfile.id} · ${entries.slice(0, 2).map(([q, spec]) => `${q}: ${spec.ceilingRangeLabel}`).join(' · ')}`;
+    }
+    return `${activeProfile.id} · Ref ceiling ${activeProfile.defaultDecodeCeilingTokS} tok/s · Feasible below red roof`;
+  }, [activeProfile, isBluezoneSm89]);
   const profileWave = cdrWaves?.waves.find((wave) => profileSource === `wave:${wave.wave_id}`);
   const profileReceipt = profileWave?.files.includes('wave-handoff.json') ? 'wave-handoff.json' : undefined;
   const decodeSources = useWavePlot
@@ -424,6 +464,9 @@ export function LiveBenchmarkingPage({
             const prof = HARDWARE_MODEL_PROFILES[pid];
             const isActive = activeProfile.id === pid;
             const hasData = pid === 'bluezone-sm89' ? resolvedHw.hasBluezoneWaves : resolvedHw.hasSparkSeries;
+            const modelText = isActive
+              ? activeModelDisplay
+              : defaultModelForHardwareProfile(snapshot, pid);
             return (
               <button
                 key={pid}
@@ -434,11 +477,32 @@ export function LiveBenchmarkingPage({
                 aria-pressed={isActive}
                 data-testid={`factory-runs-benchmark-profile-${pid}`}
               >
-                {prof.shortName} · {pid === 'bluezone-sm89' ? 'Granite-4.0-H-Tiny' : 'MiMo'}
+                {prof.shortName} · {modelText}
                 {hasData ? ' ●' : ''}
               </button>
             );
           })}
+          <select
+            aria-label="Benchmark model scope"
+            className="ck-sub-btn ck-mono"
+            style={{ fontSize: 10.6, padding: '3px 8px', maxWidth: 220 }}
+            value={activeProfile.model}
+            onChange={(event) => {
+              const nextModel = event.target.value;
+              setModelSelectionByProfile((prev) => ({
+                ...prev,
+                [activeProfile.id]: nextModel,
+              }));
+            }}
+            data-testid="factory-runs-benchmark-model-select"
+          >
+            <option value={ANY_MODEL_SCOPE}>All models</option>
+            {availableModels.map((modelName) => (
+              <option key={modelName} value={modelName}>
+                {modelName}
+              </option>
+            ))}
+          </select>
           {activeCatalogModels.length > 0 && (
             <span
               className="ck-pill ck-pill-l2 ck-mono"
@@ -542,9 +606,7 @@ export function LiveBenchmarkingPage({
           </button>
           <div className="ck-roof-foot">
             <span className="ck-kpi-sub" style={{ fontSize: 10.2 }}>
-              {isBluezoneSm89
-                ? 'bluezone-sm89 · Q4: 981–1,132 · Q2: 1,636–1,840 tok/s'
-                : 'spark-gb10 · Ref ceiling 54.8 tok/s · Feasible below red roof'}
+              {decodeCeilingSummary}
             </span>
             <button
               type="button"
@@ -892,7 +954,7 @@ export function LiveBenchmarkingPage({
                 {useWavePlot && bestWavePoint ? (
                   <div className="ck-mono" style={{ fontSize: 10.6, fontWeight: 700, color: spec.color }}>
                     {dimKey === 'decode'
-                      ? `${bestWavePoint.candidate.id}: ${bestWavePoint.candidate.decode_tok_s?.toFixed(2)} tok/s ÷ ${bestWavePoint.ceilingTokS} tok/s (${bestWavePoint.quantKey}) = ${(bestWavePoint.decodeNormThr * 100).toFixed(1)}% · Implied BW ≈ ${bestWavePoint.impliedBandwidthGBs} / 736 GB/s`
+                      ? `${bestWavePoint.candidate.id}: ${bestWavePoint.candidate.decode_tok_s?.toFixed(2)} tok/s ÷ ${bestWavePoint.ceilingTokS} tok/s (${bestWavePoint.quantKey}) = ${(bestWavePoint.decodeNormThr * 100).toFixed(1)}% · Implied BW ≈ ${bestWavePoint.impliedBandwidthGBs} / ${activeProfile.peakBandwidthGBs} GB/s`
                       : ttftRatio === null ? 'Client TTFT unavailable' : `${bestWavePoint.candidate.id}: ${bestWavePoint.candidate.ttft_ms?.toFixed(2)} ms ÷ ${activeProfile.ttftFloorMs} ms floor = ${ttftRatio?.toFixed(2)}×`}
                   </div>
                 ) : (
@@ -916,7 +978,7 @@ export function LiveBenchmarkingPage({
         <div className="ck-card-title" style={{ marginBottom: 6, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span>
-              Roofline Coordinates — {activeProfile.shortName} · {activeProfile.modelLabel.split(' ')[0]} (Log-Log Axes)
+              Roofline Coordinates — {activeProfile.shortName} · {activeModelDisplay} (Log-Log Axes)
             </span>
             <span className="ck-pill ck-pill-muted ck-mono" data-testid="factory-runs-roofline-calibration">
               {activeKernelProfile ? `Kernel profile · ${activeKernelProfile.profiler_tier}` : 'Modeled reference bounds'}

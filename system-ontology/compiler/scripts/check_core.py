@@ -11,6 +11,7 @@ from contextlib import redirect_stdout
 import hashlib
 import io
 import json
+import math
 import pathlib
 import re
 import sys
@@ -88,6 +89,207 @@ def held(verdict):
     return [withheld] if isinstance(withheld, str) else list(withheld)
 
 
+_BINARY_BYTE_UNITS = {
+    'b': 1.0, 'byte': 1.0, 'bytes': 1.0,
+    'kib': float(1024), 'mib': float(1024 ** 2), 'gib': float(1024 ** 3), 'tib': float(1024 ** 4),
+}
+_DEC_BYTE_UNITS = {'kb': 1e3, 'mb': 1e6, 'gb': 1e9, 'tb': 1e12}
+_BIN_DEC_BYTE_UNITS = {
+    'kb': float(1024), 'mb': float(1024 ** 2), 'gb': float(1024 ** 3), 'tb': float(1024 ** 4),
+}
+_OTHER_UNITS = {
+    'token': ('tokens', 1.0), 'tokens': ('tokens', 1.0), 'tok': ('tokens', 1.0), 'toks': ('tokens', 1.0),
+    'ns': ('time', 1e-9), 'nanosecond': ('time', 1e-9), 'nanoseconds': ('time', 1e-9),
+    'us': ('time', 1e-6), 'µs': ('time', 1e-6), 'μs': ('time', 1e-6),
+    'microsecond': ('time', 1e-6), 'microseconds': ('time', 1e-6),
+    'ms': ('time', 1e-3), 'millisecond': ('time', 1e-3), 'milliseconds': ('time', 1e-3),
+    's': ('time', 1.0), 'sec': ('time', 1.0), 'secs': ('time', 1.0), 'second': ('time', 1.0), 'seconds': ('time', 1.0),
+    'min': ('time', 60.0), 'mins': ('time', 60.0), 'minute': ('time', 60.0), 'minutes': ('time', 60.0),
+    'tok/s': ('rate', 1.0), 'token/s': ('rate', 1.0), 'tokens/s': ('rate', 1.0),
+    'tok/sec': ('rate', 1.0), 'token/sec': ('rate', 1.0), 'tokens/sec': ('rate', 1.0), 'tps': ('rate', 1.0),
+    '%': ('score', 0.01), 'percent': ('score', 0.01),
+}
+_ALL_UNIT_PAT = '(?:' + '|'.join(
+    re.escape(u) for u in sorted({*_BINARY_BYTE_UNITS, *_DEC_BYTE_UNITS, *_OTHER_UNITS}, key=len, reverse=True)
+) + ')'
+_NUM_PAT = r'(-?[0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+_VAL_UNIT_RE = re.compile(rf'(?<![\w.]) {_NUM_PAT} \s* ({_ALL_UNIT_PAT}) (?![A-Za-z0-9_/])', re.I | re.X)
+_AGAINST_BARE_RE = re.compile(
+    rf'^\s*(?:<=|>=|<|>|≤|≥|at\s+most|at\s+least|under|below|within)?\s*{_NUM_PAT}(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?',
+    re.I,
+)
+_UPPER_CMP = (
+    r'(?:<=|≤|<|\bat\s+most\b|\bno\s+more\s+than\b|\bnot\s+exceed(?:ing)?\b|\bexceed(?:s|ing)?\b'
+    r'|\bunder\b|\bbelow\b|\bwithin\b|\binside\b|\bup\s+to\b|\bmaximum(?:\s+(?:of|is))?\b'
+    r'|\bcap(?:ped)?(?:\s+(?:at|is|of))?\b|\blimit(?:ed)?(?:\s+(?:to|is|of))?\b)'
+)
+_LOWER_CMP = (
+    r'(?:>=|≥|>|\bat\s+least\b|\bno\s+less\s+than\b|\babove\b|\bminimum(?:\s+(?:of|is))?\b|\bfloor(?:\s+(?:of|is))?\b)'
+)
+_STRONG_CMP_RE = re.compile(
+    r'^(?:<=|≤|>=|≥|at\s+most|at\s+least|no\s+more\s+than|no\s+less\s+than|not\s+exceed(?:ing)?)$',
+    re.I,
+)
+_UPPER_PROSE_RE = re.compile(
+    rf'({_UPPER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:\s*({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
+    re.I,
+)
+_LOWER_PROSE_RE = re.compile(
+    rf'({_LOWER_CMP})\s*(?:the\s+)?{_NUM_PAT}(?:\s*({_ALL_UNIT_PAT})(?![A-Za-z0-9_/]))?',
+    re.I,
+)
+_AGAINST_QUALIFIERS = frozenset({
+    'per', 'total', 'of', 'on', 'in', 'for', 'across', 'from', 'to', 'strictly',
+    'under', 'below', 'above', 'over', 'and', 'or', 'max', 'min', 'cap', 'limit',
+    'gpu', 'gpus', 'card', 'cards', 'device', 'devices', 'arm', 'arms',
+    'binary', 'decimal', 'score', 'parity', 'ratio', 'exact',
+})
+
+
+def _request_delivery(req):
+    pinned = {}
+    for src in (req.get('compile_options'), req):
+        if not isinstance(src, dict):
+            continue
+        if isinstance(src.get('delivery_mode'), str) and src['delivery_mode'].strip() and 'mode' not in pinned:
+            pinned['mode'] = src['delivery_mode'].strip()
+        if type(src.get('delivery_count')) is int and 'min_deliveries' not in pinned and 'max_deliveries' not in pinned:
+            pinned['min_deliveries'] = src['delivery_count']
+            pinned['max_deliveries'] = src['delivery_count']
+            pinned.setdefault('distinct', True)
+        if type(src.get('min_deliveries')) is int and 'min_deliveries' not in pinned:
+            pinned['min_deliveries'] = src['min_deliveries']
+        if type(src.get('max_deliveries')) is int and 'max_deliveries' not in pinned:
+            pinned['max_deliveries'] = src['max_deliveries']
+    grounding = req.get('grounding')
+    if isinstance(grounding, dict) and isinstance(grounding.get('delivery'), dict) and grounding['delivery']:
+        pinned.update(grounding['delivery'])
+    if isinstance(req.get('delivery'), dict) and req['delivery']:
+        pinned.update(req['delivery'])
+    return pinned or None
+
+
+def _resolve_unit(unit_tok, context_text='', *, req_unit=None, req_unit_basis=None):
+    if not unit_tok:
+        return None, None
+    u = str(unit_tok).strip().lower()
+    if u in _BINARY_BYTE_UNITS:
+        return 'bytes', _BINARY_BYTE_UNITS[u]
+    if u in _DEC_BYTE_UNITS:
+        ctx = str(context_text).lower()
+        if re.search(r'\bdecimal\b', ctx):
+            return 'bytes', _DEC_BYTE_UNITS[u]
+        if re.search(r'\bbinary\b', ctx):
+            return 'bytes', _BIN_DEC_BYTE_UNITS[u]
+        if req_unit_basis == 'binary' and str(req_unit or '').strip().lower() in _DEC_BYTE_UNITS:
+            return 'bytes', _BIN_DEC_BYTE_UNITS[u]
+        return 'bytes', _DEC_BYTE_UNITS[u]
+    if u in _OTHER_UNITS:
+        return _OTHER_UNITS[u]
+    return None, None
+
+
+def _requirement_numeric_pin(rmeta, quantities):
+    raw_val = rmeta.get('value')
+    if not (isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)):
+        raw_val = rmeta.get('threshold')
+        if not (isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)):
+            return None
+    req_unit = rmeta.get('unit')
+    req_basis = rmeta.get('unit_basis')
+    q_dim = (quantities.get(rmeta.get('quantity')) or {}).get('dimension')
+    if req_unit:
+        u_dim, scale = _resolve_unit(req_unit, req_unit_basis=req_basis, req_unit=req_unit)
+        if u_dim is None:
+            return None
+        return (q_dim or u_dim), float(raw_val) * scale, scale, str(req_unit), req_basis, raw_val
+    return (q_dim or 'score'), float(raw_val), 1.0, None, req_basis, raw_val
+
+
+def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
+    b = ob['bound']
+    rel, bb = b['relation'], b['basis']
+    if bb != 'absolute' or rel not in ('at_most', 'at_least'):
+        return
+    pin = _requirement_numeric_pin(rmeta, quantities)
+    if pin is None:
+        return
+    req_dim, req_canon, req_scale, req_unit, req_basis, raw_val = pin
+    pin_label = f'{raw_val} {req_unit}' if req_unit else f'{raw_val}'
+    tol = max(1e-9, abs(req_canon) * 1e-6)
+
+    def _compare(val_num, unit_tok, ctx, err_path):
+        if not math.isfinite(val_num):
+            bad('SOURCE', err_path, f'non-finite bound limit on pinned {rid} ({pin_label})')
+            return
+        if unit_tok:
+            dim, scale = _resolve_unit(unit_tok, ctx, req_unit=req_unit, req_unit_basis=req_basis)
+            if dim != req_dim or scale is None:
+                bad('SOURCE', err_path, f'unit {unit_tok!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
+                return
+            canon = val_num * scale
+        else:
+            canon = val_num * req_scale
+        if not math.isfinite(canon):
+            bad('SOURCE', err_path, f'non-finite bound limit on pinned {rid} ({pin_label})')
+            return
+        if rel == 'at_most' and (canon < 0 or canon > req_canon + tol):
+            bad('SOURCE', err_path, f'bound limit ({val_num:g}{" " + unit_tok if unit_tok else ""}) weakens pinned {rid} ({pin_label})')
+        elif rel == 'at_least' and canon < req_canon - tol:
+            bad('SOURCE', err_path, f'bound limit ({val_num:g}{" " + unit_tok if unit_tok else ""}) weakens pinned {rid} ({pin_label})')
+
+    against = b.get('against')
+    if isinstance(against, str) and against.strip():
+        matches = list(_VAL_UNIT_RE.finditer(against))
+        if matches:
+            for m in matches:
+                num = float(m.group(1).replace(',', ''))
+                win = against[max(0, m.start() - 24): m.end() + 24]
+                _compare(num, m.group(2), win, path + '/bound/against')
+        elif bm := _AGAINST_BARE_RE.match(against):
+            num = float(bm.group(1).replace(',', ''))
+            tail = (bm.group(2) or '').strip()
+            if tail and tail.lower() not in _AGAINST_QUALIFIERS:
+                bad('SOURCE', path + '/bound/against', f'unit {tail!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
+            else:
+                _compare(num, None, against, path + '/bound/against')
+
+    prose_re = _UPPER_PROSE_RE if rel == 'at_most' else _LOWER_PROSE_RE
+    v = ob.get('verdict') or {}
+    prose_fields = (
+        (path + '/verdict/rule', v.get('rule')),
+        (path + '/verdict/rule_once_decided', v.get('rule_once_decided')),
+        (path + '/statement', ob.get('statement')),
+    )
+    for fpath, text in prose_fields:
+        if not isinstance(text, str) or not text.strip():
+            continue
+        found = list(prose_re.finditer(text))
+        if not found:
+            continue
+        matched_dim = False
+        wrong_strong = []
+        for m in found:
+            cmp_tok, num_s, unit_tok = m.group(1).strip(), m.group(2), m.group(3)
+            num = float(num_s.replace(',', ''))
+            win = text[max(0, m.start() - 24): m.end() + 24]
+            if unit_tok:
+                dim, scale = _resolve_unit(unit_tok, win, req_unit=req_unit, req_unit_basis=req_basis)
+                if dim == req_dim and scale is not None:
+                    matched_dim = True
+                    _compare(num, unit_tok, win, fpath)
+                elif _STRONG_CMP_RE.match(cmp_tok):
+                    wrong_strong.append(unit_tok)
+            elif req_dim == 'score':
+                tail = text[m.end():].lstrip()
+                tail_word = re.match(r'([A-Za-z]+)', tail)
+                if not tail_word or tail_word.group(1).lower() in _AGAINST_QUALIFIERS:
+                    matched_dim = True
+                    _compare(num, None, win, fpath)
+        if not matched_dim and wrong_strong:
+            bad('SOURCE', fpath, f'unit {wrong_strong[0]!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
+
+
 def main():
     ap = argparse.ArgumentParser(description='Independent validator for intent.contract/2.')
     ap.add_argument('--request', required=True)
@@ -159,6 +361,9 @@ def main():
         {'path': p.strip(), 'says': d.partition('  → ')[0].strip(), 'owner': d.partition('  → ')[2].strip()}
         for _, p, d in re.findall(r'^\s*\d+\.\s+\[(\w+)\] ([^\n]+)\n\s+([^\n]+)', head.split('Non-blocking issues', 1)[0], re.MULTILINE)
     ]
+
+    def blocking_under(prefix):
+        return [f for f in BLOCKING if f['path'] == prefix or f['path'].startswith(prefix + '.')]
     MECH = {
         b.split('\n')[0].split(' → ')[0].strip(): (
             b.split('\n')[0].split(' → ')[1].strip(),
@@ -183,6 +388,30 @@ def main():
     if 'delivery' in c:
         for d_path, d_msg in delivery_problems(c['delivery']):
             bad('DELIVERY', d_path, d_msg)
+    req_delivery = _request_delivery(req)
+    if req_delivery:
+        got_d = c.get('delivery')
+        if not isinstance(got_d, dict):
+            bad('DELIVERY', '/delivery', 'contract omits delivery block pinned by request')
+        else:
+            if 'mode' in req_delivery and got_d.get('mode') != req_delivery['mode']:
+                bad('DELIVERY', '/delivery/mode', f'expected pinned delivery.mode {req_delivery["mode"]!r}, got {got_d.get("mode")!r}')
+            if req_delivery.get('distinct') is True and got_d.get('distinct') is not True:
+                bad('DELIVERY', '/delivery/distinct', f'expected pinned delivery.distinct=true, got {got_d.get("distinct")!r}')
+            elif req_delivery.get('distinct') is False and got_d.get('distinct') not in (False, True):
+                bad('DELIVERY', '/delivery/distinct', 'missing pinned delivery.distinct')
+            rmin, rmax = req_delivery.get('min_deliveries'), req_delivery.get('max_deliveries')
+            gmin, gmax = got_d.get('min_deliveries'), got_d.get('max_deliveries')
+            if type(rmin) is int:
+                if type(gmin) is not int or gmin < rmin:
+                    bad('DELIVERY', '/delivery/min_deliveries', f'min_deliveries ({gmin!r}) weakens pinned request min_deliveries ({rmin})')
+                if type(gmax) is int and gmax < rmin:
+                    bad('DELIVERY', '/delivery/max_deliveries', f'max_deliveries ({gmax}) is below pinned request min_deliveries ({rmin})')
+            if type(rmax) is int:
+                if type(gmax) is not int or gmax > rmax:
+                    bad('DELIVERY', '/delivery/max_deliveries', f'max_deliveries ({gmax!r}) exceeds pinned request max_deliveries ({rmax})')
+                if type(gmin) is int and gmin > rmax:
+                    bad('DELIVERY', '/delivery/min_deliveries', f'min_deliveries ({gmin}) exceeds pinned request max_deliveries ({rmax})')
 
     engine_name = c['subject']['engine']['name']
     revision = c['subject']['engine']['revision']
@@ -253,6 +482,23 @@ def main():
             bad('DIRECTION', f'/measurement/observed/{rid}/polarity', f'expected {exp_dir}')
         if (obs_entry.get('definition') or {}) != exp_obs_def(r, wl['value']):
             bad('SOURCE', f'/measurement/observed/{rid}/definition', f'operational definition of {rid} does not match pinned target')
+        if obs_entry.get('status') != r.get('status'):
+            bad('SOURCE', f'/measurement/observed/{rid}/status', f'status of {rid} does not match pinned target')
+        exp_state = {}
+        if 'candidates' in r:
+            exp_state['candidates'] = [
+                f'{x["value"]} {x["unit"]}' + (f' ({x["unit_basis"]})' if x.get('unit_basis') else '')
+                for x in r['candidates']
+            ]
+        if 'value' in r and r['kind'] == 'pass_fail':
+            exp_state['value'] = r['value']
+            if 'unit' in r:
+                exp_state['unit'] = r['unit']
+        uid = f'U-{rid}'
+        if blocking_under('contract.requirements.' + rid) and any(uid in held(o['verdict']) for o in obligations):
+            exp_state['undecided'] = uid
+        if (obs_entry.get('state') or {}) != exp_state:
+            bad('SOURCE', f'/measurement/observed/{rid}/state', f'state of {rid} does not match pinned target')
 
     rc = req.get('constraints') or {}
     g_ec = req['grounding'].get('execution_constraints') if isinstance(req.get('grounding'), dict) and isinstance(req['grounding'].get('execution_constraints'), dict) else {}
@@ -502,9 +748,6 @@ def main():
     used_u, used_n, used_arms, used_reqs, used_parts = set(), set(), set(), set(), set()
     by_item, needs_baseline_any = {}, False
 
-    def blocking_under(prefix):
-        return [f for f in BLOCKING if f['path'] == prefix or f['path'].startswith(prefix + '.')]
-
     for i, o in enumerate(obligations):
         p, f, v = f'/obligations/{i}', o['from'], o['verdict']
         item = f.get('item') or ('AIM' if f.get('origin') == 'target_requirement' and f.get('as') == 'aim' else None)
@@ -574,6 +817,8 @@ def main():
             if exp_basis and bb != exp_basis:
                 bad('DIRECTION', p + '/bound', f'relation {rel} must have basis: {exp_basis}')
             rmeta = REQS.get(f.get('requirement'), {}) if f.get('origin') == 'target_requirement' else {}
+            if b.get('quantity') and rmeta.get('quantity') and b['quantity'] != rmeta['quantity']:
+                bad('SOURCE', p + '/bound/quantity', f'bound quantity {b["quantity"]!r} does not match pinned requirement quantity {rmeta["quantity"]!r}')
             qn = b.get('quantity') or rmeta.get('quantity')
             is_beh = bool(rmeta) and not rmeta.get('quantity')
             if qn and qn in POLARITY:
@@ -588,6 +833,8 @@ def main():
                 bad('DIRECTION', p + '/bound/relation', f'behavior requirement {f.get("requirement")} must use boolean relation holds (not {rel})')
             if kind == 'change' and f.get('origin') == 'target_requirement' and not is_beh and bb != 'relative_to_ref':
                 bad('BINDING', p + '/bound/basis', f'target_requirement bound on {f.get("requirement")} in a change contract must be relative_to_ref')
+            if rmeta:
+                _check_numeric_bound(o, p, f.get('requirement'), rmeta, ws.quantities, bad)
         if f['origin'] == 'target_requirement':
             rid = f.get('requirement')
             if rid not in REQS:

@@ -357,13 +357,24 @@ def test_compiler_to_plan_expands_one_delivery_sink(tmp_path, catalog, mode, wid
 
 @pytest.mark.parametrize('count', [1, 2, 3, 4])
 @pytest.mark.parametrize('shape', [
-    None, '1x1x1', {'C': 1, 'D': 1, 'R': 1}, '2x2x2', '16x16x16', '17x16x16', '20x20x20',
+    None, 'auto', '1x1x1', {'C': 1, 'D': 1, 'R': 1}, '2x2x2', '2x8', '16x16x16', '64x1x64',
 ])
 def test_static_deliveries_do_not_depend_on_search_space(catalog, count, shape):
     arms = [f'arm{i}' for i in range(count)]
     doc = _cdr_contract(min_deliveries=count, max_deliveries=count, dimension_shape=shape, candidate_arms=arms)
     doc['measurement']['held_equal'] = ['Same device.']
     _check_plan(doc, _multi_deliver_ir(count, arms=arms), catalog)
+
+
+@pytest.mark.parametrize('oversized', ['17x16x16', '20x20x20', '100x100x100'])
+def test_oversized_search_space_is_rejected_at_admission(oversized):
+    doc = _cdr_contract(min_deliveries=1, max_deliveries=1, dimension_shape=oversized, candidate_arms=['arm0'])
+    doc['measurement']['held_equal'] = ['Same device.']
+    probs = req.problems(doc)
+    assert any('4096' in p for p in probs), probs
+    res = ai_planner.admit_contract(doc)
+    assert res['admitted'] is False
+    assert any('4096' in p for p in res['problems']), res
 
 
 @pytest.mark.parametrize('shape', [None, '1x1x1'])

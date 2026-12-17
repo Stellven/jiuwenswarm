@@ -13,9 +13,11 @@ import type {
   CdrWaveCcAction,
   CdrWaveSummary,
   CockpitLineage,
+  CockpitModelCatalogPayload,
   CockpitModelEntry,
   CockpitSlot,
   CockpitSnapshot,
+  CockpitTargetCatalogEntry,
   CompiledTaskGraphNode,
   ContinuousRunCampaign,
   LabRequestDetail,
@@ -1196,6 +1198,17 @@ export function computeDualLogLogRoofline(series: LiveBenchmarkPoint[]): DualLog
 
 export type HardwareProfileId = 'bluezone-sm89' | 'spark-gb10';
 
+export const ANY_MODEL_SCOPE = '*';
+
+export interface QuantCeilingSpec {
+  ceilingTokS: number;
+  ceilingRangeLabel: string;
+  estActiveWeightGB: number;
+  color: string;
+  soft: string;
+  border: string;
+}
+
 export interface HardwareModelProfileSpec {
   id: HardwareProfileId;
   shortName: string;
@@ -1211,17 +1224,7 @@ export interface HardwareModelProfileSpec {
   memoryGuardLabel: string;
   ttftFloorMs: number;
   defaultDecodeCeilingTokS: number;
-  quantCeilings: Record<
-    string,
-    {
-      ceilingTokS: number;
-      ceilingRangeLabel: string;
-      estActiveWeightGB: number;
-      color: string;
-      soft: string;
-      border: string;
-    }
-  >;
+  quantCeilings: Record<string, QuantCeilingSpec>;
   derivations: Record<'decode' | 'ttft', RooflineDerivationSpec>;
 }
 
@@ -1371,11 +1374,262 @@ export const HARDWARE_MODEL_PROFILES: Record<HardwareProfileId, HardwareModelPro
   },
 };
 
+const QUANT_SCALE_PALETTE: Record<string, { factor: number; color: string; soft: string; border: string }> = {
+  IQ2_XS: { factor: 0.50, color: '#059669', soft: '#ecfdf5', border: '#a7f3d0' },
+  Q2_K: { factor: 0.60, color: '#059669', soft: '#ecfdf5', border: '#a7f3d0' },
+  Q3_K_M: { factor: 0.78, color: '#0d9488', soft: '#f0fdfa', border: '#99f6e4' },
+  Q4_K_M: { factor: 1.0, color: '#2563eb', soft: '#eff6ff', border: '#bfdbfe' },
+  Q4_0: { factor: 0.96, color: '#2563eb', soft: '#eff6ff', border: '#bfdbfe' },
+  MXFP4: { factor: 1.0, color: '#2563eb', soft: '#eff6ff', border: '#bfdbfe' },
+  Q5_K_M: { factor: 1.18, color: '#4f46e5', soft: '#eef2ff', border: '#c7d2fe' },
+  Q6_K: { factor: 1.38, color: '#7c3aed', soft: '#f5f3ff', border: '#ddd6fe' },
+  Q8_0: { factor: 1.72, color: '#7c3aed', soft: '#f5f3ff', border: '#ddd6fe' },
+  F16: { factor: 3.25, color: '#c026d3', soft: '#fdf4ff', border: '#f5d0fe' },
+};
+
+export function isAnyModelScope(model: string | null | undefined): boolean {
+  const normalized = (model ?? '').trim().toLowerCase();
+  return normalized === '' || normalized === ANY_MODEL_SCOPE || normalized === 'all' || normalized === 'any';
+}
+
+export function normalizeBenchmarkModelName(raw: string | null | undefined): string {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized || normalized === 'unknown') return '';
+  return normalized.replace(/^model\//, '');
+}
+
+export function isHardwareProfileId(value: string | null | undefined): value is HardwareProfileId {
+  return value === 'bluezone-sm89' || value === 'spark-gb10';
+}
+
+function quantScaleFor(quantKey: string): { factor: number; color: string; soft: string; border: string } {
+  const upper = quantKey.trim().toUpperCase();
+  if (QUANT_SCALE_PALETTE[upper]) return QUANT_SCALE_PALETTE[upper];
+  if (upper.includes('IQ2') || upper.includes('Q2')) return QUANT_SCALE_PALETTE.Q2_K;
+  if (upper.includes('Q3')) return QUANT_SCALE_PALETTE.Q3_K_M;
+  if (upper.includes('Q5')) return QUANT_SCALE_PALETTE.Q5_K_M;
+  if (upper.includes('Q6')) return QUANT_SCALE_PALETTE.Q6_K;
+  if (upper.includes('Q8')) return QUANT_SCALE_PALETTE.Q8_0;
+  if (upper.includes('F16') || upper.includes('BF16')) return QUANT_SCALE_PALETTE.F16;
+  return QUANT_SCALE_PALETTE.Q4_K_M;
+}
+
+function buildQuantCeiling(peakBandwidthGBs: number, baseQ4WeightGB: number, quantKey: string): QuantCeilingSpec {
+  const scale = quantScaleFor(quantKey);
+  const estActiveWeightGB = Number(Math.max(0.2, baseQ4WeightGB * scale.factor).toFixed(2));
+  const ceilingTokS = Number((peakBandwidthGBs / estActiveWeightGB).toFixed(1));
+  return {
+    ceilingTokS,
+    ceilingRangeLabel: `~${Math.round(ceilingTokS).toLocaleString()} tok/s`,
+    estActiveWeightGB,
+    color: scale.color,
+    soft: scale.soft,
+    border: scale.border,
+  };
+}
+
+export function resolveQuantCeiling(profile: HardwareModelProfileSpec, quantKey: string): QuantCeilingSpec {
+  const upper = (quantKey || 'Q4_K_M').trim().toUpperCase();
+  const exact = profile.quantCeilings[upper];
+  if (exact) return exact;
+  const fallbackQ4GB =
+    profile.quantCeilings.Q4_K_M?.estActiveWeightGB ??
+    profile.peakBandwidthGBs / Math.max(1, profile.defaultDecodeCeilingTokS);
+  return buildQuantCeiling(profile.peakBandwidthGBs, fallbackQ4GB, upper);
+}
+
+function findCatalogModelEntry(
+  catalog: CockpitModelCatalogPayload | null | undefined,
+  modelName: string,
+): CockpitModelEntry | null {
+  const target = normalizeBenchmarkModelName(modelName);
+  if (!target || !catalog?.models?.length) return null;
+  return (
+    catalog.models.find(
+      (entry) =>
+        normalizeBenchmarkModelName(entry.model_id) === target ||
+        normalizeBenchmarkModelName(entry.label) === target,
+    ) ?? null
+  );
+}
+
+function estimateActiveWeightQ4GB(
+  modelName: string,
+  catalogModel: CockpitModelEntry | null,
+  fallbackQ4GB: number,
+): number {
+  const activeMatch = modelName.match(/-A(\d+(?:\.\d+)?)B\b/i);
+  if (activeMatch) {
+    const activeBillions = Number(activeMatch[1]);
+    if (Number.isFinite(activeBillions) && activeBillions > 0) {
+      return Number(Math.max(0.35, activeBillions * 0.65).toFixed(2));
+    }
+  }
+  const vramGb = catalogModel?.vram_gb;
+  if (typeof vramGb === 'number' && Number.isFinite(vramGb) && vramGb > 0) {
+    const isMoe = Boolean(
+      catalogModel?.packs?.some((pack) => Boolean(pack.gguf_inspection?.is_moe)) ||
+      catalogModel?.architecture?.toLowerCase().includes('moe'),
+    );
+    const activeRatio = isMoe ? 0.22 : 0.85;
+    return Number(Math.max(0.45, vramGb * activeRatio).toFixed(2));
+  }
+  const paramMatch = modelName.match(/(?:^|[-_ /])(\d+(?:\.\d+)?)B(?:\b|[-_])/i);
+  if (paramMatch) {
+    const totalBillions = Number(paramMatch[1]);
+    if (Number.isFinite(totalBillions) && totalBillions > 0) {
+      return Number(Math.max(0.45, totalBillions * 0.65).toFixed(2));
+    }
+  }
+  return fallbackQ4GB;
+}
+
+export interface ResolveHardwareModelProfileOptions {
+  model?: string | null;
+  catalog?: CockpitModelCatalogPayload | null;
+  catalogModel?: CockpitModelEntry | null;
+  targetCatalog?: CockpitTargetCatalogEntry | null;
+}
+
+export function resolveHardwareModelProfile(
+  profileId: HardwareProfileId,
+  options?: ResolveHardwareModelProfileOptions,
+): HardwareModelProfileSpec {
+  const base = HARDWARE_MODEL_PROFILES[profileId];
+  const targetCatalog =
+    options?.targetCatalog ??
+    options?.catalog?.targets?.find((t) => t.target_profile.toLowerCase() === profileId) ??
+    null;
+  const peakBandwidthGBs =
+    typeof targetCatalog?.peak_bandwidth_gbs === 'number' && targetCatalog.peak_bandwidth_gbs > 0
+      ? targetCatalog.peak_bandwidth_gbs
+      : base.peakBandwidthGBs;
+  const effectiveBandwidthGBs = Number((peakBandwidthGBs * (base.effectiveBandwidthGBs / base.peakBandwidthGBs)).toFixed(2));
+  const requestedModel = options?.model?.trim();
+
+  if (!requestedModel || normalizeBenchmarkModelName(requestedModel) === normalizeBenchmarkModelName(base.model)) {
+    if (peakBandwidthGBs === base.peakBandwidthGBs) return base;
+    return {
+      ...base,
+      peakBandwidthGBs,
+      effectiveBandwidthGBs,
+    };
+  }
+
+  if (isAnyModelScope(requestedModel)) {
+    return {
+      ...base,
+      model: ANY_MODEL_SCOPE,
+      modelLabel: 'All Models',
+      peakBandwidthGBs,
+      effectiveBandwidthGBs,
+      derivations: {
+        decode: {
+          ...base.derivations.decode,
+          shortTitle: `${base.shortName} Decode Ceiling — All Scoped Models (${peakBandwidthGBs} GB/s reference)`,
+          whyLimit: `Single-request decode streams active quantized weights plus KV/state from ${peakBandwidthGBs} GB/s memory bandwidth on ${base.shortName}. Select a single model to inspect model-specific weight ceilings.`,
+          inputs: [
+            ['Target GPU Profile', base.hardwareLabel],
+            ['Active Scope', 'All known models on this hardware profile'],
+            ['Peak Memory Bandwidth', `${peakBandwidthGBs} GB/s (${effectiveBandwidthGBs} GB/s eff.)`],
+            ['Memory Guard', base.memoryGuardLabel],
+          ],
+        },
+        ttft: {
+          ...base.derivations.ttft,
+          shortTitle: `${base.shortName} Prefill / TTFT Lower Bound (${base.ttftFloorMs} ms reference floor)`,
+          inputs: [
+            ['Target GPU Profile', base.hardwareLabel],
+            ['Active Scope', 'All known models on this hardware profile'],
+            ['Compute-Time Floor', `${base.ttftFloorMs} ms modeled lower bound`],
+          ],
+        },
+      },
+    };
+  }
+
+  const catalogModel = options?.catalogModel ?? findCatalogModelEntry(options?.catalog, requestedModel);
+  const fallbackQ4GB =
+    base.quantCeilings.Q4_K_M?.estActiveWeightGB ??
+    peakBandwidthGBs / Math.max(1, base.defaultDecodeCeilingTokS);
+  const baseQ4WeightGB = estimateActiveWeightQ4GB(requestedModel, catalogModel, fallbackQ4GB);
+  const quantKeys = new Set<string>(['Q4_K_M', 'Q2_K', 'Q8_0']);
+  for (const pack of catalogModel?.packs ?? []) {
+    const q = pack.quant?.trim().toUpperCase();
+    if (q) quantKeys.add(q);
+  }
+  const quantCeilings: Record<string, QuantCeilingSpec> = {};
+  for (const q of quantKeys) {
+    quantCeilings[q] = buildQuantCeiling(peakBandwidthGBs, baseQ4WeightGB, q);
+  }
+  const defaultDecodeCeilingTokS = quantCeilings.Q4_K_M?.ceilingTokS ?? base.defaultDecodeCeilingTokS;
+  const archNote = catalogModel?.architecture ? ` (${catalogModel.architecture})` : '';
+  const modelLabel = `${requestedModel}${archNote}`;
+
+  return {
+    ...base,
+    model: requestedModel,
+    modelLabel,
+    peakBandwidthGBs,
+    effectiveBandwidthGBs,
+    defaultDecodeCeilingTokS,
+    quantCeilings,
+    derivations: {
+      decode: {
+        ...base.derivations.decode,
+        shortTitle: `${requestedModel} Decode Ceiling — Q4_K_M: ${quantCeilings.Q4_K_M.ceilingRangeLabel} · Q2_K: ${quantCeilings.Q2_K.ceilingRangeLabel}`,
+        ceiling: defaultDecodeCeilingTokS,
+        whyLimit: `Single-request decode for ${modelLabel} streams active quantized weights plus KV/state from ${peakBandwidthGBs} GB/s memory bandwidth on ${base.shortName}. Modeled ceilings scale with quantization weight size; total DRAM traffic requires hardware counters.`,
+        inputs: [
+          ['Target GPU Profile', base.hardwareLabel],
+          ['Model Workload', modelLabel],
+          ['Peak Memory Bandwidth', `${peakBandwidthGBs} GB/s (${effectiveBandwidthGBs} GB/s eff.)`],
+          ['Memory Guard', base.memoryGuardLabel],
+          ['Q4_K_M Modeled Ceiling', `${quantCeilings.Q4_K_M.ceilingRangeLabel} (~${quantCeilings.Q4_K_M.estActiveWeightGB} GB/tok)`],
+          ['Q2_K Modeled Ceiling', `${quantCeilings.Q2_K.ceilingRangeLabel} (~${quantCeilings.Q2_K.estActiveWeightGB} GB/tok)`],
+        ],
+        formulaBlock: `1) Implied Bandwidth Formula:
+   Implied_BW (GB/s) = Fresh_Decode (tok/s) × Est_Active_Weight (GB/tok)
+
+2) Modeled Precision Ceilings @ ${peakBandwidthGBs} GB/s:
+   Q4_K_M (~${quantCeilings.Q4_K_M.estActiveWeightGB} GB/tok): ${peakBandwidthGBs} ÷ ${quantCeilings.Q4_K_M.estActiveWeightGB} = ${quantCeilings.Q4_K_M.ceilingTokS} tok/s
+   Q2_K   (~${quantCeilings.Q2_K.estActiveWeightGB} GB/tok): ${peakBandwidthGBs} ÷ ${quantCeilings.Q2_K.estActiveWeightGB} = ${quantCeilings.Q2_K.ceilingTokS} tok/s
+
+3) X-Factor Speedup vs Matched GPU Stock:
+   X = Observed_Fresh_Decode ÷ Matched_Stock_Decode`,
+      },
+      ttft: {
+        ...base.derivations.ttft,
+        shortTitle: `${requestedModel} Prefill / TTFT Lower Bound (${base.ttftFloorMs} ms hardware floor)`,
+        inputs: [
+          ['Target GPU Profile', base.hardwareLabel],
+          ['Model Workload', modelLabel],
+          ['Compute-Time Floor', `${base.ttftFloorMs} ms modeled lower bound`],
+          ['Promotion Latency Gate', 'TTFT regression ≤ 5% vs matched stock baseline'],
+        ],
+      },
+    },
+  };
+}
+
 export function matchesBenchmarkScope(
   observation: { target_profile?: string | null; model?: string | null },
   profile: HardwareModelProfileSpec,
+  selectedModel?: string | null,
 ): boolean {
-  return observation.target_profile === profile.id && observation.model?.toLowerCase() === profile.model.toLowerCase();
+  const obsTarget = observation.target_profile?.trim().toLowerCase() ?? '';
+  if (!obsTarget || obsTarget === 'unknown' || obsTarget !== profile.id.toLowerCase()) {
+    return false;
+  }
+  const obsModel = normalizeBenchmarkModelName(observation.model);
+  if (!obsModel) {
+    return false;
+  }
+  const targetScope = selectedModel !== undefined ? selectedModel : profile.model;
+  if (isAnyModelScope(targetScope)) {
+    return true;
+  }
+  return obsModel === normalizeBenchmarkModelName(targetScope);
 }
 
 export function scopedLabSeries(snapshot: CockpitSnapshot | null, profile: HardwareModelProfileSpec): LiveBenchmarkPoint[] {
@@ -1389,11 +1643,92 @@ export function scopedWaveCandidates(wave: CdrWaveSummary, profile: HardwareMode
   }, profile));
 }
 
+export function availableModelsForHardwareProfile(
+  snapshot: CockpitSnapshot | null,
+  profileId: HardwareProfileId,
+  catalog?: CockpitModelCatalogPayload | null,
+): string[] {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  const addModel = (raw: string | null | undefined) => {
+    const trimmed = (raw ?? '').trim();
+    const key = normalizeBenchmarkModelName(trimmed);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    models.push(trimmed);
+  };
+
+  const activeHint = snapshot?.cdr_waves?.active_profile;
+  if (activeHint?.target_profile?.toLowerCase() === profileId) {
+    addModel(activeHint.model);
+  }
+  for (const wave of snapshot?.cdr_waves?.waves ?? []) {
+    if (wave.target_profile?.toLowerCase() === profileId) {
+      addModel(wave.model);
+      for (const cand of wave.candidates) {
+        if ((cand.target_profile ?? wave.target_profile)?.toLowerCase() === profileId) {
+          addModel(cand.model);
+        }
+      }
+    }
+  }
+  for (const point of snapshot?.live_benchmark.series ?? []) {
+    if (point.target_profile?.toLowerCase() === profileId) {
+      addModel(point.model);
+    }
+  }
+  for (const entry of catalog?.models ?? []) {
+    const compatible =
+      entry.compatible_targets.length === 0 ||
+      entry.compatible_targets.some((t) => t.toLowerCase() === profileId);
+    if (!compatible) continue;
+    const idNorm = normalizeBenchmarkModelName(entry.model_id);
+    const labelNorm = normalizeBenchmarkModelName(entry.label);
+    if ((idNorm && seen.has(idNorm)) || (labelNorm && seen.has(labelNorm))) continue;
+    const preferredName = labelNorm === idNorm ? entry.label : entry.model_id.replace(/^model\//i, '');
+    addModel(preferredName);
+  }
+
+  return models;
+}
+
+export function defaultModelForHardwareProfile(
+  snapshot: CockpitSnapshot | null,
+  profileId: HardwareProfileId,
+): string {
+  const activeHint = snapshot?.cdr_waves?.active_profile;
+  if (activeHint?.target_profile?.toLowerCase() === profileId && normalizeBenchmarkModelName(activeHint.model)) {
+    return activeHint.model.trim();
+  }
+  const waves = snapshot?.cdr_waves?.waves ?? [];
+  for (let i = waves.length - 1; i >= 0; i -= 1) {
+    const wave = waves[i];
+    if (wave.target_profile?.toLowerCase() === profileId && normalizeBenchmarkModelName(wave.model)) {
+      return wave.model.trim();
+    }
+  }
+  const series = snapshot?.live_benchmark.series ?? [];
+  for (let i = series.length - 1; i >= 0; i -= 1) {
+    const point = series[i];
+    if (point.measured && point.target_profile?.toLowerCase() === profileId && normalizeBenchmarkModelName(point.model)) {
+      return point.model!.trim();
+    }
+  }
+  return HARDWARE_MODEL_PROFILES[profileId].model;
+}
+
+export interface ResolveHardwareProfileOptions {
+  modelOverride?: string | null;
+  catalog?: CockpitModelCatalogPayload | null;
+}
+
 export interface ResolvedHardwareContext {
   profile: HardwareModelProfileSpec;
   detectedFrom: string;
   hasBluezoneWaves: boolean;
   hasSparkSeries: boolean;
+  availableModels: string[];
+  selectedModel: string;
 }
 
 /**
@@ -1411,62 +1746,69 @@ export function activeContinuousCampaign(snapshot: CockpitSnapshot | null) {
 export function resolveActiveHardwareProfile(
   snapshot: CockpitSnapshot | null,
   manualOverride?: HardwareProfileId | null,
+  options?: ResolveHardwareProfileOptions,
 ): ResolvedHardwareContext {
   const waves = snapshot?.cdr_waves?.waves ?? [];
-  const bluezoneWaves = waves.filter((wave) => matchesBenchmarkScope(wave, HARDWARE_MODEL_PROFILES['bluezone-sm89']));
-  const sparkSeries = scopedLabSeries(snapshot, HARDWARE_MODEL_PROFILES['spark-gb10']).filter((point) => point.measured);
+  const bluezoneAny = resolveHardwareModelProfile('bluezone-sm89', { model: ANY_MODEL_SCOPE });
+  const sparkAny = resolveHardwareModelProfile('spark-gb10', { model: ANY_MODEL_SCOPE });
+  const bluezoneWaves = waves.filter((wave) => matchesBenchmarkScope(wave, bluezoneAny));
+  const sparkWaves = waves.filter((wave) => matchesBenchmarkScope(wave, sparkAny));
+  const sparkSeries = scopedLabSeries(snapshot, sparkAny).filter((point) => point.measured);
   const hasBluezoneWaves = bluezoneWaves.length > 0;
-  const hasSparkSeries = sparkSeries.length > 0;
+  const hasSparkSeries = sparkSeries.length > 0 || sparkWaves.length > 0;
+
+  let profileId: HardwareProfileId;
+  let detectedFrom: string;
 
   if (manualOverride && HARDWARE_MODEL_PROFILES[manualOverride]) {
-    return {
-      profile: HARDWARE_MODEL_PROFILES[manualOverride],
-      detectedFrom: 'user_selector',
-      hasBluezoneWaves,
-      hasSparkSeries,
-    };
+    profileId = manualOverride;
+    detectedFrom = 'user_selector';
+  } else {
+    const activeHint = snapshot?.cdr_waves?.active_profile;
+    if (
+      activeHint &&
+      isHardwareProfileId(activeHint.target_profile) &&
+      normalizeBenchmarkModelName(activeHint.model)
+    ) {
+      profileId = activeHint.target_profile;
+      detectedFrom = activeHint.source || 'cdr_waves.active_profile';
+    } else {
+      const labTargets = snapshot?.loops.lab.targets ?? [];
+      const enabledSm89 = labTargets.find((t) => t.enabled && t.profile === 'bluezone-sm89');
+      if (enabledSm89 || hasBluezoneWaves) {
+        profileId = 'bluezone-sm89';
+        detectedFrom = enabledSm89 ? `lab.target:${enabledSm89.target_id}` : 'cdr_waves';
+      } else if (hasSparkSeries) {
+        profileId = 'spark-gb10';
+        detectedFrom = 'lab.spark_series';
+      } else {
+        profileId = 'bluezone-sm89';
+        detectedFrom = 'default_gpu_profile';
+      }
+    }
   }
 
-  const activeHint = snapshot?.cdr_waves?.active_profile;
-  const hintedProfile = activeHint && Object.values(HARDWARE_MODEL_PROFILES).find(
-    (profile) => matchesBenchmarkScope(activeHint, profile),
-  );
-  if (hintedProfile) {
-    return {
-      profile: hintedProfile,
-      detectedFrom: activeHint.source || 'cdr_waves.active_profile',
-      hasBluezoneWaves,
-      hasSparkSeries,
-    };
-  }
+  const requestedModel = options?.modelOverride;
+  const chosenModel =
+    requestedModel !== undefined && requestedModel !== null
+      ? isAnyModelScope(requestedModel)
+        ? ANY_MODEL_SCOPE
+        : requestedModel.trim()
+      : defaultModelForHardwareProfile(snapshot, profileId);
 
-  const labTargets = snapshot?.loops.lab.targets ?? [];
-  const enabledSm89 = labTargets.find(
-    (t) => t.enabled && t.profile === 'bluezone-sm89',
-  );
-  if (enabledSm89 || hasBluezoneWaves) {
-    return {
-      profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
-      detectedFrom: enabledSm89 ? `lab.target:${enabledSm89.target_id}` : 'cdr_waves',
-      hasBluezoneWaves,
-      hasSparkSeries,
-    };
-  }
-
-  if (hasSparkSeries) {
-    return {
-      profile: HARDWARE_MODEL_PROFILES['spark-gb10'],
-      detectedFrom: 'lab.spark_series',
-      hasBluezoneWaves,
-      hasSparkSeries,
-    };
-  }
+  const profile = resolveHardwareModelProfile(profileId, {
+    model: chosenModel,
+    catalog: options?.catalog,
+  });
+  const availableModels = availableModelsForHardwareProfile(snapshot, profileId, options?.catalog);
 
   return {
-    profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
-    detectedFrom: 'default_gpu_profile',
+    profile,
+    detectedFrom,
     hasBluezoneWaves,
     hasSparkSeries,
+    availableModels,
+    selectedModel: profile.model,
   };
 }
 
@@ -1548,7 +1890,7 @@ export function computeWaveDualLogLogRoofline(
 
   const points: WaveRooflinePoint[] = flatRows.map(({ wave, cand }) => {
     const q = (cand.quant || 'Q4_K_M').toUpperCase();
-    const qSpec = profile.quantCeilings[q] ?? Object.values(profile.quantCeilings)[0];
+    const qSpec = resolveQuantCeiling(profile, q);
     const qIdx = quantSeen[q] ?? 0;
     const qTot = Math.max(1, quantTotals[q] ?? 1);
     quantSeen[q] = qIdx + 1;
@@ -2277,6 +2619,10 @@ export function buildCockpitArtifact(
     case 'intent_spec': {
       const activeProfile = resolveActiveHardwareProfile(snapshot).profile;
       if (activeProfile.id === 'bluezone-sm89') {
+        const quantLines = Object.entries(activeProfile.quantCeilings).map(
+          ([q, spec], idx) =>
+            `  ${idx + 1}. \`${q}\` Decode Ceiling: \`${spec.ceilingRangeLabel}\` (\`${activeProfile.peakBandwidthGBs} GB/s GDDR6X ÷ ~${spec.estActiveWeightGB} GB/tok\`)`,
+        );
         return {
           kind,
           loopLabel: 'LOOP 1 · ROOFLINE TARGET SPECIFICATION (BLUEZONE sm_89)',
@@ -2291,11 +2637,10 @@ export function buildCockpitArtifact(
             `- **Target Hardware**: ${activeProfile.hardwareLabel}`,
             `- **Active Model**: ${activeProfile.modelLabel}`,
             '- **Precision-Specific Theoretical Roofline Ceilings**:',
-            '  1. `Q4_K_M` Decode Ceiling: `981–1,132 tok/s` (`736 GB/s GDDR6X ÷ ~0.65–0.75 GB/tok`)',
-            '  2. `Q2_K` Decode Ceiling: `1,636–1,840 tok/s` (`736 GB/s GDDR6X ÷ ~0.40–0.45 GB/tok`; Big-Jump winner `461.9–492.8 tok/s`)',
-            '  3. Client TTFT Lower Bound: `32.0 ms` (`sm_89` Tensor Core compute floor + launch overhead)',
-            '  4. Discrete VRAM Hard Guard: `<= 16,376 MiB` per RTX 4080 SUPER card (explicitly NOT host x86-64 184 GiB DDR5 RAM)',
-            '  5. Promotion Gates: Stage 1 + Parity (`100%` or bounded KL/perplexity), VRAM ≤ 16,376 MiB, TTFT regression ≤ 5%, Pareto frontier',
+            ...quantLines,
+            `  ${quantLines.length + 1}. Client TTFT Lower Bound: \`${activeProfile.ttftFloorMs.toFixed(1)} ms\` (\`sm_89\` Tensor Core compute floor + launch overhead)`,
+            `  ${quantLines.length + 2}. Discrete VRAM Hard Guard: \`<= ${activeProfile.memoryCapValue.toLocaleString()} ${activeProfile.memoryCapUnit}\` per RTX 4080 SUPER card (explicitly NOT host x86-64 184 GiB DDR5 RAM)`,
+            `  ${quantLines.length + 3}. Promotion Gates: Stage 1 + Parity (\`100%\` or bounded KL/perplexity), VRAM ≤ ${activeProfile.memoryCapValue.toLocaleString()} ${activeProfile.memoryCapUnit}, TTFT regression ≤ 5%, Pareto frontier`,
             '',
             '## Honesty & Verification Boundary',
             '- Implied bandwidth (`tok/s × active_weight_GB`) is explicitly distinguished from true total DRAM traffic (which requires hardware counters).',

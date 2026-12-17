@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from . import kernel_profile as kp
+from .model_catalog import GGML_TYPE_MAP, GGUF_FILE_TYPE_MAP
 
 TIMING_SOURCES = {'tier3a_cuda_events': 'cuda_event_ops', 'tier3a_nsys': 'nsys_decode_trace',
                   'tier3b_ncu': 'nsys_decode_trace_with_ncu_dram_counters'}
@@ -58,14 +59,7 @@ def target_scores(rows, bottleneck):
     return combined
 
 
-# Stable llama.cpp GGUF general.file_type values for common profiling packs.
-_GGUF_QUANT = {0: 'f32', 1: 'f16', 2: 'q4_0', 3: 'q4_1', 7: 'q8_0', 8: 'q5_0',
-               9: 'q5_1', 10: 'q2_k', 11: 'q3_k_s', 12: 'q3_k_m', 13: 'q3_k_l',
-               14: 'q4_k_s', 15: 'q4_k_m', 16: 'q5_k_s', 17: 'q5_k_m', 18: 'q6_k',
-               19: 'iq2_xxs', 20: 'iq2_xs', 21: 'q2_k_s', 22: 'iq3_xs', 23: 'iq3_xxs',
-               24: 'iq1_s', 25: 'iq4_nl', 26: 'iq3_s', 27: 'iq3_m', 28: 'iq2_s',
-               29: 'iq2_m', 30: 'iq4_xs', 31: 'iq1_m', 32: 'bf16', 36: 'tq1_0',
-               37: 'tq2_0', 38: 'mxfp4', 39: 'nvfp4', 40: 'q1_0', 41: 'q2_0', 42: 'f8_e4m3'}
+_GGUF_QUANT = {k: v.lower() for k, v in GGUF_FILE_TYPE_MAP.items()}
 
 
 def measured_quant(headers):
