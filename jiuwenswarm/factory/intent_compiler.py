@@ -1000,6 +1000,7 @@ _XML_TOOL_CALL = re.compile(
     re.S | re.I,
 )
 _XML_TOOL_PARAM = re.compile(r'<parameter=([a-zA-Z0-9_-]+)>(.*?)</parameter>', re.S | re.I)
+_XML_TOOL_JSON = re.compile(r'<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>', re.S | re.I)
 
 
 def _reply_body(text: str) -> str:
@@ -1896,13 +1897,27 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
 
 
 def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
-    """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> tags."""
+    """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> or <tool> tags."""
     cleaned = _THINK_BLOCK.sub('', reply or '')
+    for json_match in _XML_TOOL_JSON.finditer(cleaned):
+        try:
+            body = yaml.safe_load(json_match.group(1))
+        except yaml.YAMLError:
+            continue
+        if isinstance(body, dict) and 'schema' not in body:
+            for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                if kind in body:
+                    return kind, body[kind], body.get('strict', False)
     for match in _XML_TOOL_CALL.finditer(cleaned):
         kind = match.group(1).strip().lower()
-        if kind not in ('inspect_types', 'read_doc', 'check_digest'):
-            continue
         params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(match.group(2))]
+        if kind not in ('inspect_types', 'read_doc', 'check_digest'):
+            action_param = next((v.lower() for k, v in params if k.lower() == 'action'), None)
+            if action_param in ('inspect_types', 'read_doc', 'check_digest'):
+                kind = action_param
+                params = [(k, v) for k, v in params if k.lower() != 'action']
+            else:
+                continue
         if not params:
             continue
         if kind == 'read_doc':

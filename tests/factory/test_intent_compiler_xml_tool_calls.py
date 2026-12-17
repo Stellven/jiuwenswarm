@@ -69,3 +69,16 @@ def test_reply_body_strips_think_block_before_fenced_yaml():
     assert req_types is None
     assert parsed == {'schema': 'intent.decision/1', 'status': 'compiled'}
     assert 'schema: intent.decision/1' in yaml_text
+
+
+def test_xml_tool_action_parses_tool_json_and_sandbox_action_wrapper():
+    tool_json = '<tool>{"inspect_types": ["graph-capture", "step-scheduler", "telemetry"]}</tool>'
+    assert ic._tool_action(tool_json) == ('inspect_types', ['graph-capture', 'step-scheduler', 'telemetry'], False)
+
+    sandbox_wrap = (
+        '<tool_call><function=sandbox>'
+        '<parameter=action>inspect_types</parameter>'
+        '<parameter=ids>["graph-capture", "device-backend", "layer-compute"]</parameter>'
+        '</function></tool_call>'
+    )
+    assert ic._tool_action(sandbox_wrap) == ('inspect_types', ['graph-capture', 'device-backend', 'layer-compute'], False)
