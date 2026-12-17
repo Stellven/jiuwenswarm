@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,44 @@ from jiuwenswarm.factory.gui_wave_isolation import GPU_UUID
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROLES = ('factory', 'lab', 'rsi')
 VALID_TARGET_PROFILES = ('bluezone-sm89', 'spark-gb10', 'cpu-only')
+BLUEZONE_SETTINGS = (
+    'FACTORY_LAB_NATIVE_GPU_DEVICE', 'FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH',
+    'FACTORY_LAB_EXECUTION_MODE', 'FACTORY_LAB_STOCK_BINARY', 'FACTORY_LAB_NATIVE_BINARY',
+)
+
+
+@contextmanager
+def _worker_settings(config):
+    """Probe the same native settings the worker inherits, without reserving a busy GPU."""
+    if config['cpu_only'] or config.get('target_profile', 'bluezone-sm89') != 'bluezone-sm89':
+        yield
+        return
+    from deploy.lab_agent.spark_command_adapter import _native_bluezone_gpu
+
+    saved = config.get('native_env', {})
+    devices = config['gpu_uuids']
+    defaults = {'FACTORY_LAB_EXECUTION_MODE': 'native_x86_64'}
+    if len(devices) == 1:
+        defaults['FACTORY_LAB_NATIVE_GPU_DEVICE'] = devices[0]
+    added = []
+    try:
+        for key in BLUEZONE_SETTINGS:
+            value = saved.get(key) or defaults.get(key)
+            if value and key not in os.environ:
+                os.environ[key] = value
+                added.append(key)
+        if os.environ.get('FACTORY_LAB_NATIVE_GPU_DEVICE') not in devices:
+            raise ValueError('Set FACTORY_LAB_NATIVE_GPU_DEVICE to one detected GPU UUID: ' + ', '.join(devices))
+        if os.environ['FACTORY_LAB_EXECUTION_MODE'] != 'native_x86_64':
+            raise ValueError('Bluezone requires FACTORY_LAB_EXECUTION_MODE=native_x86_64')
+        try:
+            _native_bluezone_gpu()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f'Check nvidia-smi and FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH (libcudart.so): {exc}') from exc
+        yield
+    finally:
+        for key in added:
+            del os.environ[key]
 
 
 def _default_shared_gpu_lock_dir() -> Path:
@@ -264,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_lock_dir=str(gpu_lock_dir),
                 gpu_uuids=gpus,
             )
+            if target_profile == 'bluezone-sm89':
+                config['native_env'] = {key: os.environ[key] for key in BLUEZONE_SETTINGS if os.environ.get(key)}
             provision(state, config)
             print(f'Lab Agent initialized at {state}')
             start = shlex.join([sys.executable, '-m', 'deploy.factory.lab_agent_bootstrap', '--state-dir', str(state)])
@@ -281,15 +322,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(_read_tokens(state)['factory'])
             return 0
         tokens = check(state, config)
-        if args.check:
-            device_summary = 'CPU-only' if config['cpu_only'] else f'{len(config["gpu_uuids"])} NVIDIA GPU(s)'
-            print(f'Lab preflight passed at {state} ({device_summary})')
-            return 0
-        try:
-            with exclusive_file_lock(state / '.agent.lock', blocking=False):
-                return run_agent(state, config, tokens)
-        except BlockingIOError:
-            parser.error(f'A Lab Agent is already running at {state}')
+        with _worker_settings(config):
+            if args.check:
+                device_summary = 'CPU-only' if config['cpu_only'] else f'{len(config["gpu_uuids"])} NVIDIA GPU(s)'
+                print(f'Lab preflight passed at {state} ({device_summary})')
+                return 0
+            try:
+                with exclusive_file_lock(state / '.agent.lock', blocking=False):
+                    return run_agent(state, config, tokens)
+            except BlockingIOError:
+                parser.error(f'A Lab Agent is already running at {state}')
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

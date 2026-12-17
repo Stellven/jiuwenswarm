@@ -40,7 +40,7 @@ from .cockpit_schema import (
     parse_timestamp,
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
-from .lab_manager import LabManager, package_run_id
+from .lab_manager import PAIRED_VERIFICATION_EXTENSION, LabManager, package_run_id, paired_stock_arm
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
@@ -149,6 +149,31 @@ def _source_candidate(package):
             if isinstance(identity, dict) and isinstance(identity.get('head_tree'), str) and identity['head_tree']:
                 trees.add(identity['head_tree'])
     return trees.pop() if len(trees) == 1 else None
+
+
+def _paired_benchmark_scope(package, report):
+    """Bind the paired runner's warm request and candidate to the sealed delivery."""
+    wrapper = engineering_report._object(package.get('contract'))
+    contract = engineering_report._object(wrapper.get('document'))
+    extension = engineering_report._object(contract.get('extensions')).get(PAIRED_VERIFICATION_EXTENSION)
+    if not report or not isinstance(extension, dict) or 'baseline_image_id' not in extension:
+        return {}
+    try:
+        task, subjects = package['lab_task'], package['subjects']
+        candidate, = (arm['id'] for arm in contract['arms'] if arm['role'] == 'candidate')
+        subject = subjects[task['arms'][candidate]['subject']]
+        engine = package['release']['document']['engine']
+        workload = contract['workload']
+        fresh, warm = workload['requests']
+        if (report['contract']['sha256'] == wrapper['sha256'] and candidate
+                and paired_stock_arm(contract, task, subjects)
+                and subject['kind'] == 'container_image' and subject['identity']['id']
+                and subject['identity']['id'] in (engine['config']['digest'], engine.get('manifest', {}).get('digest'))
+                and workload['tool'] == 'llama-server' and fresh['id'] != warm['id']):
+            return {'paired_candidate_arm': candidate, 'benchmark_workload': 'llama-server:' + warm['id']}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {'measurement_status': 'unavailable'}
 
 
 def _bound_terminal_state(request_id, receipt, terminal):
@@ -2593,6 +2618,7 @@ class LabBridgeAdapter:
             'report_sha256': report_sha256,
             'reported_at_iso': iso_utc(parse_timestamp(report_msg.get('at'))) if report_msg else None,
             'metrics': _extract_metrics_from_report(report_body),
+            **_paired_benchmark_scope(pkg, report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
             'source': source,

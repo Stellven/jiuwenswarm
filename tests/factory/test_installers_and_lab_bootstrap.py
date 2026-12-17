@@ -67,6 +67,48 @@ def test_init_gpu_state_and_check(tmp_path, monkeypatch, capsys):
 
 
 @POSIX_ONLY
+def test_bluezone_preflight_and_worker_use_installed_settings(tmp_path, monkeypatch, capsys):
+    from deploy.lab_agent import spark_command_adapter
+
+    state = tmp_path / 'state'
+    devices = [GPU_UUID, GPU_UUID[:-1] + 'd']
+    monkeypatch.setattr(lab_agent_bootstrap, 'detect_gpus', lambda: devices)
+    native = {
+        'FACTORY_LAB_NATIVE_GPU_DEVICE': devices[1],
+        'FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH': str(tmp_path / 'cuda'),
+        'FACTORY_LAB_STOCK_BINARY': str(tmp_path / 'stock'),
+        'FACTORY_LAB_NATIVE_BINARY': str(tmp_path / 'variant'),
+    }
+    args = ['--state-dir', str(state)]
+    main = lab_agent_bootstrap.main
+    for key, value in native.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv('FACTORY_LAB_EXECUTION_MODE', raising=False)
+    assert main([*args, '--init', '--gpu-lock-dir', str(state / 'gpu-locks')]) == 0
+    for key in native:
+        monkeypatch.delenv(key)
+
+    def check_settings(*args):
+        assert {key: os.environ.get(key) for key in native} == native
+        assert os.environ['FACTORY_LAB_EXECUTION_MODE'] == 'native_x86_64'
+        return 0
+
+    probe = Mock(side_effect=check_settings)
+    monkeypatch.setattr(spark_command_adapter, '_native_bluezone_gpu', probe)
+    monkeypatch.setattr(lab_agent_bootstrap, 'run_agent', check_settings)
+    assert main([*args, '--check']) == 0
+    probe.assert_called_once()
+    assert main(args) == 0
+    assert 'FACTORY_LAB_NATIVE_GPU_DEVICE' not in os.environ
+
+    # The same two-card install without native settings used to pass --check.
+    assert main([*args, '--init', '--gpu-lock-dir', str(state / 'gpu-locks')]) == 0
+    with pytest.raises(SystemExit):
+        main([*args, '--check'])
+    assert 'FACTORY_LAB_NATIVE_GPU_DEVICE' in capsys.readouterr().err
+
+
+@POSIX_ONLY
 def test_invalid_gpu_uuid_is_rejected_before_provisioning(tmp_path, monkeypatch, capsys):
     shared_locks = tmp_path / 'shared-gpu-locks'
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(shared_locks))

@@ -221,7 +221,8 @@ def test_configured_spark_lease_is_held_during_command(tmp_path, monkeypatch):
         pass
 
 
-def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize('direct', [False, True])
+def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_child(tmp_path, monkeypatch, direct):
     from jiuwenswarm.factory.lab_dispatcher import BluezoneLocalLabBackend
 
     (tmp_path / f'{UUID}.lock').touch()
@@ -229,7 +230,8 @@ def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_chi
     monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
     box = Mailbox(tmp_path / 'mailbox')
     agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
-    publish(box, agent.profile, dispatch_gpu_uuid=UUID, dispatch_min_free_vram_bytes=2048)
+    assignment = {} if direct else dict(dispatch_gpu_uuid=UUID, dispatch_min_free_vram_bytes=2048)
+    publish(box, agent.profile, **assignment)
     # Simulate the native launch without invoking CUDA. A real command failure must
     # stay terminal even if the failed command prints a lock contention message.
     child = """
@@ -404,6 +406,8 @@ def test_heartbeat_continues_during_blocking_step_and_retries_a_failed_probe(tmp
 
 
 def test_only_physical_contention_retries_without_operator_release(tmp_path, monkeypatch, capsys):
+    # Keep the inventory idle so the actual adapter preflight exercises flock.
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading())
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
     monkeypatch.setenv('FACTORY_LAB_PROFILE', 'bluezone-sm89')
     monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)

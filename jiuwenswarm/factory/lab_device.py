@@ -108,13 +108,19 @@ def sample(profile, owner):
     return result
 
 
-def _request_body(thread):
-    return next((m['body'] for m in thread['messages'] if m['type'] == 'request'), {})
+def _dispatch_body(profile, thread):
+    body = next((m['body'] for m in thread['messages'] if m['type'] == 'request'), {})
+    # Direct mailbox deliveries have no Manager assignment. Use the same
+    # physical pin as the native child for both readiness and the final lease.
+    if profile == 'bluezone-sm89' and 'dispatch_gpu_uuid' not in body and 'dispatch_min_free_vram_bytes' not in body:
+        if device := os.environ.get('FACTORY_LAB_NATIVE_GPU_DEVICE'):
+            return dict(body, dispatch_gpu_uuid=device)
+    return body
 
 
 def dispatch_problem(profile, thread):
     """Recheck a Manager assignment locally, including after a worker restart."""
-    body = _request_body(thread)
+    body = _dispatch_body(profile, thread)
     if 'dispatch_gpu_uuid' not in body and 'dispatch_min_free_vram_bytes' not in body:
         return None
     assigned = body.get('dispatch_gpu_uuid')
@@ -139,7 +145,7 @@ def dispatch_problem(profile, thread):
 @contextmanager
 def command_lease(profile, thread):
     """Reserve a queued command's GPU before launch. Bluezone's adapter reuses this lock."""
-    assigned = _request_body(thread).get('dispatch_gpu_uuid')
+    assigned = _dispatch_body(profile, thread).get('dispatch_gpu_uuid')
     if not assigned or (profile == 'spark-gb10' and not os.environ.get('FACTORY_GPU_LOCK_DIR')):
         yield None, {}
         return
