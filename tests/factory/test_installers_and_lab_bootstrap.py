@@ -1,6 +1,7 @@
 """Installation state and desktop write authorization."""
 import asyncio
 import json
+import os
 import stat
 import subprocess
 from unittest.mock import Mock
@@ -12,29 +13,39 @@ from deploy.factory import cockpit_desktop, lab_agent_bootstrap
 
 
 GPU_UUID = 'GPU-12345678-1234-5678-9abc-123456789abc'
+POSIX_ONLY = pytest.mark.skipif(os.name == 'nt', reason='POSIX-only Lab Agent bootstrap')
 
 
+@POSIX_ONLY
 def test_init_gpu_state_and_check(tmp_path, monkeypatch, capsys):
+    shared_locks = tmp_path / 'shared-gpu-locks'
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(shared_locks))
     detect = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=f'{GPU_UUID}\n'))
     monkeypatch.setattr(lab_agent_bootstrap.subprocess, 'run', detect)
     main = lab_agent_bootstrap.main
-    args = ['--state-dir', str(tmp_path), '--host', '0.0.0.0', '--connect-host', 'lab.example', '--port', '8791']
+    args = [
+        '--state-dir', str(tmp_path / 'state'),
+        '--host', '0.0.0.0', '--connect-host', 'lab.example', '--port', '8791',
+        '--target-profile', 'spark-gb10',
+    ]
 
     assert main(['--init', *args]) == 0
     detect.assert_called_once_with(
         ['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'],
         check=True, capture_output=True, text=True, timeout=10,
     )
-    lock = tmp_path / 'gpu-locks' / f'{GPU_UUID}.lock'
+    lock = shared_locks / f'{GPU_UUID}.lock'
     assert lock.is_file()
-    config = json.loads((tmp_path / 'config.json').read_text())
+    state = tmp_path / 'state'
+    config = json.loads((state / 'config.json').read_text())
     assert config == {
         'host': '0.0.0.0', 'connect_host': 'lab.example', 'port': 8791,
-        'cpu_only': False, 'gpu_uuids': [GPU_UUID],
+        'cpu_only': False, 'target_profile': 'spark-gb10',
+        'gpu_lock_dir': str(shared_locks.resolve()), 'gpu_uuids': [GPU_UUID],
     }
     tokens = {}
     for role in ('factory', 'lab', 'rsi'):
-        path = tmp_path / 'tokens' / f'{role}.token'
+        path = state / 'tokens' / f'{role}.token'
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         tokens[path] = path.read_text().strip()
         assert len(tokens[path]) >= 32
@@ -46,41 +57,48 @@ def test_init_gpu_state_and_check(tmp_path, monkeypatch, capsys):
     assert main(['--init', *args]) == 0
     assert lock.stat().st_ino == inode
     assert all(path.read_text().strip() == token for path, token in tokens.items())
-    state_args = ['--state-dir', str(tmp_path)]
+    state_args = ['--state-dir', str(state)]
     assert main(['--check', *state_args]) == 0
     assert 'Lab preflight passed' in capsys.readouterr().out
     assert main(['--print-connect-cmd', *state_args]) == 0
     assert capsys.readouterr().out == 'factory-cockpit --lab-url http://lab.example:8791\n'
     assert main(['--print-connect-cmd', '--show-token', *state_args]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == tokens[tmp_path / 'tokens' / 'factory.token']
+    assert capsys.readouterr().out.splitlines()[-1] == tokens[state / 'tokens' / 'factory.token']
 
 
+@POSIX_ONLY
 def test_invalid_gpu_uuid_is_rejected_before_provisioning(tmp_path, monkeypatch, capsys):
+    shared_locks = tmp_path / 'shared-gpu-locks'
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(shared_locks))
     monkeypatch.setattr(lab_agent_bootstrap.subprocess, 'run',
                         Mock(return_value=subprocess.CompletedProcess([], 0, stdout='GPU-../../not-a-uuid\n')))
     with pytest.raises(SystemExit) as exc:
-        lab_agent_bootstrap.main(['--state-dir', str(tmp_path), '--init'])
+        lab_agent_bootstrap.main(['--state-dir', str(tmp_path / 'state'), '--init'])
     assert exc.value.code == 2
     assert 'invalid GPU UUID' in capsys.readouterr().err
-    assert not (tmp_path / 'config.json').exists()
-    assert not (tmp_path / 'gpu-locks').exists()
+    assert not (tmp_path / 'state' / 'config.json').exists()
+    assert not shared_locks.exists()
 
 
+@POSIX_ONLY
 def test_missing_nvidia_smi_requires_explicit_cpu_only(tmp_path, monkeypatch, capsys):
+    shared_locks = tmp_path / 'shared-gpu-locks'
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(shared_locks))
     detect = Mock(side_effect=FileNotFoundError('nvidia-smi'))
     monkeypatch.setattr(lab_agent_bootstrap.subprocess, 'run', detect)
     main = lab_agent_bootstrap.main
-    args = ['--state-dir', str(tmp_path)]
+    state = tmp_path / 'state'
+    args = ['--state-dir', str(state)]
 
     with pytest.raises(SystemExit) as exc:
         main(['--init', *args])
     assert exc.value.code == 2
     message = capsys.readouterr().err
     assert 'nvidia-smi' in message and '--cpu-only' in message
-    assert not (tmp_path / 'config.json').exists()
-    assert not (tmp_path / 'gpu-locks').exists()
+    assert not (state / 'config.json').exists()
+    assert not shared_locks.exists()
     assert main(['--init', '--cpu-only', *args]) == 0
-    assert not list((tmp_path / 'gpu-locks').iterdir())
+    assert not list(shared_locks.iterdir())
     assert main(['--check', *args]) == 0
     assert 'CPU-only' in capsys.readouterr().out
     assert detect.call_count == 1

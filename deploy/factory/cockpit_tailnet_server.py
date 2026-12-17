@@ -261,19 +261,23 @@ def create_cockpit_app(
     @app.get('/api/factory/{subpath:path}')
     async def proxy_factory_read(subpath: str, request: Request) -> Response:
         path = request.scope.get('raw_path') or request.url.path.encode()
+        if _UNSAFE_STUDIO_PATH.search(path):
+            raise HTTPException(400, 'Invalid Studio request path')
+        try:
+            decoded_path = path.decode('ascii')
+        except UnicodeDecodeError as exc:
+            raise HTTPException(400, 'Invalid Studio request path') from exc
+        normalized = posixpath.normpath(decoded_path)
+        if path.endswith(b'/') and normalized != '/':
+            normalized += '/'
+        if not normalized.startswith('/api/factory/'):
+            raise HTTPException(400, 'Invalid Studio request path')
         if studio:
-            if _UNSAFE_STUDIO_PATH.search(path):
-                raise HTTPException(400, 'Invalid Studio request path')
-            normalized = posixpath.normpath(path.decode('ascii'))
-            if path.endswith(b'/') and normalized != '/':
-                normalized += '/'
-            if not normalized.startswith('/api/factory/'):
-                raise HTTPException(400, 'Invalid Studio request path')
             raw_path = studio_prefix + normalized
             connection = http.client.HTTPSConnection if studio.scheme == 'https' else http.client.HTTPConnection
             conn = connection(studio.hostname, studio.port, timeout=15)
         elif resolved_socket is not None and resolved_socket.exists():
-            raw_path = path.decode('ascii')
+            raw_path = normalized
             conn = _UnixHTTPConnection(str(resolved_socket))
         else:
             raise HTTPException(404, 'Production Studio is not configured for non-cockpit factory routes')

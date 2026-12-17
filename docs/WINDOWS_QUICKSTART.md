@@ -24,15 +24,14 @@ Launch the executable or override individual config values on the command line.
 .\FactoryCockpit.exe --lab-url http://gpu-lab.example:19220 --studio-url https://studio.example --model-url https://model.example/v1
 ```
 
-Flags take precedence over the JSON file, followed by the `FACTORY_LAB_MANAGER_URL`, `COCKPIT_STUDIO_URL`, and `FACTORY_AGENT_OPENAI_BASE_URL` environment variables. Each endpoint is optional. The desktop uses Cockpit's read-only mode. Launch and manage GPU jobs through the remote Studio or Lab operator interface. Close the native window to stop the server, or press Ctrl+C in the launcher console when using a browser.
+Flags take precedence over the JSON file, followed by the `FACTORY_LAB_MANAGER_URL`, `COCKPIT_STUDIO_URL`, and `FACTORY_AGENT_OPENAI_BASE_URL` environment variables. Each endpoint is optional. The desktop uses Cockpit's read-only mode by default; pass `--allow-writes` to enable authenticated write sessions (guarded by an `HttpOnly` session cookie). Close the native window to stop the server, or press Ctrl+C in the launcher console when using a browser.
 
-## Build the executable from source
+## Install & build the executable from source
 
-On Windows, install Python 3.12, Node.js, Git, and uv. From the repository root, run the commands below in PowerShell.
+On Windows, install Python 3.11+, Node.js, and Git. From the repository root, run the installer in PowerShell (see also `docs/INSTALL_GUIDE.md` for Linux laptop and target GPU machine `scripts/install_lab_agent.sh` setup):
 
 ```powershell
-uv sync --extra dev
-.\deploy\factory\build_windows_exe.ps1 -Python .\.venv\Scripts\python.exe
+.\scripts\install_factory.ps1 -BuildExe
 ```
 
-The script builds the React frontend and bundles it into `dist\FactoryCockpit.exe`. Use `-SkipFrontendBuild` to reuse an existing frontend build. To launch from the checkout after building the frontend, run `uv run python -m deploy.factory.cockpit_desktop` from the repository root.
+The script builds the React frontend, installs the Cockpit runtime into `.venv`, creates `.venv\Scripts\factory-cockpit.cmd`, and bundles `dist\FactoryCockpit.exe`. To rebuild the `.exe` reusing an existing frontend build, run `.\deploy\factory\build_windows_exe.ps1 -Python .\.venv\Scripts\python.exe -SkipFrontendBuild`.

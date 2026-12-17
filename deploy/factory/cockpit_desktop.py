@@ -166,7 +166,8 @@ def _show_window(url: str, thread: threading.Thread) -> None:
             raise SystemExit('Could not open the authenticated Cockpit window or default browser.')
         print(f'Open {url} in your browser.')
     print('Press Ctrl+C to stop the Cockpit server.')
-    thread.join()
+    while thread.is_alive():
+        thread.join(timeout=0.5)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -187,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     import uvicorn
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if os.name != 'nt':
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind(('127.0.0.1', 5175))
         except OSError as exc:

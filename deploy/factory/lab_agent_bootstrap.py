@@ -20,6 +20,38 @@ from jiuwenswarm.factory.gui_wave_isolation import GPU_UUID
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROLES = ('factory', 'lab', 'rsi')
+VALID_TARGET_PROFILES = ('bluezone-sm89', 'spark-gb10', 'cpu-only')
+
+
+def _default_shared_gpu_lock_dir() -> Path:
+    configured = os.environ.get('FACTORY_GPU_LOCK_DIR', '').strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path.home() / '.local' / 'share' / 'lab-loop' / 'gpu-locks').resolve()
+
+
+def _resolve_gpu_lock_dir(state: Path, config: dict) -> Path:
+    raw = str(config.get('gpu_lock_dir') or '').strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    configured = os.environ.get('FACTORY_GPU_LOCK_DIR', '').strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (state / 'gpu-locks').resolve()
+
+
+def _validate_target_profile(profile: str, *, cpu_only: bool) -> str:
+    value = (profile or '').strip()
+    if cpu_only:
+        if value and value != 'cpu-only':
+            raise ValueError('Cannot combine --cpu-only with a GPU target profile')
+        return 'cpu-only'
+    if not value:
+        return 'bluezone-sm89'
+    if value not in VALID_TARGET_PROFILES or value == 'cpu-only':
+        allowed = ', '.join(p for p in VALID_TARGET_PROFILES if p != 'cpu-only')
+        raise ValueError(f'Unsupported target profile {value!r}; expected one of: {allowed}')
+    return value
 
 
 def detect_gpus() -> list[str]:
@@ -43,7 +75,8 @@ def _write_private_file(path: Path, value: str) -> None:
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as temporary:
         staged = Path(temporary.name)
         try:
-            os.fchmod(temporary.fileno(), 0o600)
+            if hasattr(os, 'fchmod'):
+                os.fchmod(temporary.fileno(), 0o600)
             temporary.write(value)
             temporary.close()
             staged.replace(path)
@@ -75,12 +108,14 @@ def _read_tokens(state: Path) -> dict[str, str]:
 
 def provision(state: Path, config: dict) -> None:
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lock_dir = _resolve_gpu_lock_dir(state, config)
     with exclusive_file_lock(state / '.provision.lock'):
-        for directory in ('gpu-locks', 'tokens', 'mailbox'):
+        for directory in ('tokens', 'mailbox'):
             (state / directory).mkdir(mode=0o700, exist_ok=True)
+        lock_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         (state / 'tokens').chmod(0o700)
         for uuid in config['gpu_uuids']:
-            path = state / 'gpu-locks' / f'{uuid}.lock'
+            path = lock_dir / f'{uuid}.lock'
             try:
                 path.touch(mode=0o600, exist_ok=False)
             except FileExistsError:
@@ -102,13 +137,15 @@ def check(state: Path, config: dict) -> dict[str, str]:
         raise ValueError('Invalid Lab config. Run the installer again to regenerate it.')
     _validate_address(config.get('host'), config.get('port'))
     _validate_address(config.get('connect_host'), config['port'])
+    _validate_target_profile(str(config.get('target_profile') or ''), cpu_only=config['cpu_only'])
     detected = [] if config['cpu_only'] else detect_gpus()
     if config.get('gpu_uuids') != detected:
         raise ValueError('The NVIDIA GPU inventory changed. Re-run --init to provision the current UUIDs.')
-    if not stat.S_ISDIR((state / 'gpu-locks').lstat().st_mode):
+    lock_dir = _resolve_gpu_lock_dir(state, config)
+    if not stat.S_ISDIR(lock_dir.lstat().st_mode):
         raise ValueError('The GPU lock directory must be a real directory')
     for uuid in detected:
-        path = state / 'gpu-locks' / f'{uuid}.lock'
+        path = lock_dir / f'{uuid}.lock'
         _regular_file(path)
         with path.open('rb'):
             pass
@@ -135,12 +172,13 @@ def _validate_address(host: str, port: int) -> None:
 def run_agent(state: Path, config: dict, tokens: dict[str, str]) -> int:
     host, port = config['host'], config['port']
     worker_host = '127.0.0.1' if host == '0.0.0.0' else host
+    lock_dir = _resolve_gpu_lock_dir(state, config)
     env = {**os.environ,
            'PYTHONPATH': '.',
-           'FACTORY_GPU_LOCK_DIR': str(state / 'gpu-locks'),
+           'FACTORY_GPU_LOCK_DIR': str(lock_dir),
            'FACTORY_LAB_TOKEN_FILE': str(state / 'tokens' / 'lab.token'),
            'FACTORY_LAB_BLOB_CACHE': str(state / 'mailbox' / 'blobs')}
-    profile = 'cpu-only' if config['cpu_only'] else 'bluezone-sm89'
+    profile = _validate_target_profile(str(config.get('target_profile') or ''), cpu_only=config['cpu_only'])
     worker = [sys.executable, '-u', '-m', 'jiuwenswarm.factory.lab_agent',
               '--mailbox', f'http://{worker_host}:{port}', '--lab', profile,
               '--profile', profile, '--state', str(state / 'agent'), '--cache', str(state / 'agent-cache'),
@@ -182,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--host', help='Mailbox bind address for --init (default: 127.0.0.1).')
     parser.add_argument('--port', type=int, help='Mailbox port for --init (default: 8790).')
     parser.add_argument('--connect-host', help='Address to advertise for --init when it differs from --host.')
+    parser.add_argument('--target-profile', help='Target Lab profile for --init (e.g. bluezone-sm89 or spark-gb10).')
+    parser.add_argument('--gpu-lock-dir', type=Path, help='Shared GPU lock directory for --init (defaults to FACTORY_GPU_LOCK_DIR or ~/.local/share/lab-loop/gpu-locks).')
     parser.add_argument('--cpu-only', action='store_true', help='Initialize without GPU execution.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--init', action='store_true', help='Provision the state directory without starting.')
@@ -189,8 +229,13 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument('--print-connect-cmd', action='store_true', help='Print the laptop launcher command.')
     parser.add_argument('--show-token', action='store_true', help='Also print the Factory bearer token with the connect command.')
     args = parser.parse_args(argv)
-    if not args.init and (args.host is not None or args.port is not None or args.connect_host is not None or args.cpu_only):
-        parser.error('--host, --port, --connect-host and --cpu-only are install settings. Use --init.')
+    if os.name == 'nt':
+        parser.error('lab_agent_bootstrap requires a POSIX/Linux target GPU host.')
+    if not args.init and (
+        args.host is not None or args.port is not None or args.connect_host is not None
+        or args.cpu_only or args.target_profile is not None or args.gpu_lock_dir is not None
+    ):
+        parser.error('--host, --port, --connect-host, --target-profile, --gpu-lock-dir and --cpu-only are install settings. Use --init.')
     if args.show_token and not args.print_connect_cmd:
         parser.error('--show-token requires --print-connect-cmd')
     state = args.state_dir.expanduser().resolve()
@@ -203,8 +248,22 @@ def main(argv: list[str] | None = None) -> int:
             _validate_address(connect_host, port)
             if connect_host == '0.0.0.0':
                 raise ValueError('Supply a laptop-reachable address with --connect-host')
+            target_profile = _validate_target_profile(args.target_profile or '', cpu_only=args.cpu_only)
+            gpu_lock_dir = (
+                args.gpu_lock_dir.expanduser().resolve()
+                if args.gpu_lock_dir is not None
+                else _default_shared_gpu_lock_dir()
+            )
             gpus = [] if args.cpu_only else detect_gpus()
-            config = dict(host=host, port=port, connect_host=connect_host, cpu_only=args.cpu_only, gpu_uuids=gpus)
+            config = dict(
+                host=host,
+                port=port,
+                connect_host=connect_host,
+                cpu_only=args.cpu_only,
+                target_profile=target_profile,
+                gpu_lock_dir=str(gpu_lock_dir),
+                gpu_uuids=gpus,
+            )
             provision(state, config)
             print(f'Lab Agent initialized at {state}')
             start = shlex.join([sys.executable, '-m', 'deploy.factory.lab_agent_bootstrap', '--state-dir', str(state)])
