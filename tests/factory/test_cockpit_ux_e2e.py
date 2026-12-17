@@ -1486,8 +1486,11 @@ def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width
         expect(page.get_by_test_id("optimize-speedup-x")).to_contain_text("1.96×")
         expect(page.get_by_test_id("optimize-parity-badge")).to_contain_text("Parity Verified")
 
-        # 4) Click Start Optimization -> hits /api/factory/cockpit/continuous-runs & updates Step 2 progress
-        page.get_by_test_id("optimize-start-btn").click()
+        # 4) Start Optimization button has visible non-transparent background (--ck-l2 theme token resolved) & submits run
+        start_btn = page.get_by_test_id("optimize-start-btn")
+        start_bg = start_btn.evaluate("el => getComputedStyle(el).backgroundColor")
+        assert start_bg not in ("rgba(0, 0, 0, 0)", "transparent", "rgb(255, 255, 255)"), f"Start Optimization button invisible: {start_bg}"
+        start_btn.click()
         expect(page.get_by_test_id("optimize-launch-status")).to_be_visible()
         expect(page.get_by_test_id("optimize-progress-badge")).to_contain_text("Designing Optimizations")
         assert len(submissions) == 1 and submissions[0]["model_id"] == "model/granite-4.0-h-tiny"
