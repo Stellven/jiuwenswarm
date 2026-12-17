@@ -58,7 +58,7 @@ const QUICK_PROMPTS = [
 ];
 
 export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
-  const { snapshot, refresh } = useCockpitSnapshot();
+  const { snapshot, loading, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
   const [modelInitialized, setModelInitialized] = useState(false);
@@ -252,6 +252,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
 
   return (
     <div
+      className="sf-cockpit"
       data-testid="optimize-my-model-view"
       style={{
         minHeight: '100vh',
@@ -820,7 +821,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
 
           {!bestResult ? (
             <div
-              data-testid="optimize-results-empty"
+              data-testid={loading && !snapshot ? 'optimize-results-loading' : 'optimize-results-empty'}
               style={{
                 padding: '22px 16px',
                 borderRadius: 10,
@@ -831,10 +832,14 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
               }}
             >
               <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a' }}>
-                No verified results for this hardware target yet
+                {loading && !snapshot
+                  ? 'Loading verified GPU results…'
+                  : 'No verified results for this hardware target yet'}
               </div>
               <div style={{ fontSize: 11.8, color: '#64748b', marginTop: 4 }}>
-                Click <strong>Start Optimization</strong> above to measure real Before vs. After token speed and accuracy parity on GPU.
+                {loading && !snapshot
+                  ? 'Reading live benchmark measurements from the GPU Lab.'
+                  : <>Click <strong>Start Optimization</strong> above to measure real Before vs. After token speed and accuracy parity on GPU.</>}
               </div>
             </div>
           ) : (
