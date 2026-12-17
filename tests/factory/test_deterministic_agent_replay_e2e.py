@@ -491,12 +491,17 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             )
             _open_intake(page, origin)
             expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_attribute('data-raw-id', campaign_id)
-            expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_attribute('data-raw-id', digest)
+            # Cockpit abbreviates long IDs on screen and copies the full value from the badge.
+            badge = page.get_by_test_id('factory-runs-lab-report-sha256')
+            expect(badge).to_be_visible()
+            expect(badge).to_have_attribute('data-raw-id', digest)
             page.goto(f'{origin}/software-factory/cockpit?loop=factory&sub=intent')
             page.get_by_test_id('factory-runs-wave-history-toggle').click()
             history = page.locator(f'[data-testid="factory-runs-wave-history-campaign"][data-variant="{campaign_id}"]')
             attempt_id = row['wave_attempts'][0]['attempt_id']
-            expect(history.locator(f'[data-testid="factory-runs-wave-attempt"][data-variant="{attempt_id}"]')).to_be_visible()
+            attempt = history.locator(f'[data-testid="factory-runs-wave-attempt"][data-variant="{attempt_id}"]')
+            expect(attempt).to_be_visible()
+            expect(attempt.locator(f'[data-raw-id="{attempt_id}"]')).to_be_visible()
             expect(history).to_contain_text('Completed')
             return row
 
