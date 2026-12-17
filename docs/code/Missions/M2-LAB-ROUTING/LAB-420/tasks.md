@@ -153,3 +153,20 @@ a verified shared queue receipt and operator confirmation of live notification d
 
 These offline tests used simulated build and measurement data. Live Bluezone
 and Discord evidence remains outstanding.
+
+## Local verification on 2026-12-17
+
+Applied the local CI commit `e6da0d20b` and the staged-report recovery change
+to GitHub's merge candidate `11a20f983` for #435 and M2 `ea39dde5d`.
+
+* AC2, AC3. Two cases failed before the recovery change and passed after it.
+  A transient failure before the mailbox commits the report and a failure
+  that exhausts the retry budget both recover the original request and report
+  digests. Each records one fixture build, eight device visits, and released
+  GPU leases. The terminal-request cases still pass.
+* The expanded Factory workflow passed 510 tests. The Cockpit production
+  build succeeded. Deterministic replay passed four tests with Chromium.
+  The paid Bluezone gate was skipped.
+* Bluezone Cockpit responded to the read-only health check. Its Lab Manager
+  endpoint refused the connection from the test host. The live dual-GPU wave
+  and verification of the deployed Spark submitter remain open.

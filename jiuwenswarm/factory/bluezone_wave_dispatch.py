@@ -361,6 +361,7 @@ class BluezoneWaveAgent(LabAgent):
         if path.stem != digest_of(envelope) or envelope['body']['request_id'] != rid:
             raise ValueError('Bluezone staged report differs from its digest or request')
         self._pin_report(rid, envelope['body'], envelope['files'])
+        return path.stem
 
     def serve_wave(self, wave, status, sealed):
         rid = status['request_id']
@@ -469,9 +470,16 @@ class _WaveRunner:
             if rid != published['request_id']:
                 raise ValueError('Bluezone publication belongs to another request')
             if status['state'] != 'reported':
-                if status['state'] == 'running' and status['lab'] == self.agent.identity:
+                if status['state'] != 'running' or status['lab'] != self.agent.identity:
+                    raise ValueError('Expected the original published Bluezone report')
+                if self.agent.mailbox.package(rid) != sealed:
+                    raise ValueError('Bluezone Agent received a different package or target')
+                digest = self.agent.restore_publication(rid)
+                if digest is None:
                     self.agent.fail(rid, 'Bluezone report publication did not complete')
-                raise ValueError('Expected the original published Bluezone report')
+                    raise ValueError('Expected the original published Bluezone report')
+                # The staged report survived a failure before the mailbox committed it.
+                self.agent.retry_report(rid, digest)
             self.agent.check_publication(rid, sealed)
         else:
             self.agent.serve_wave(self, status, sealed)

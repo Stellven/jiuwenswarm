@@ -561,6 +561,42 @@ def test_published_agent_report_recovers_without_repeating_measurements(wave, mo
     assert default_dispatcher().status()['active_leases'] == {}
 
 
+@pytest.mark.parametrize('failed_posts', [1, 3], ids=['transient', 'retry-budget-exhausted'])
+def test_staged_agent_report_recovers_without_repeating_measurements(wave, monkeypatch, failed_posts):
+    from types import SimpleNamespace
+
+    from jiuwenswarm.factory import bluezone_wave_dispatch
+    from jiuwenswarm.factory.lab_agent import LabAgent
+    from jiuwenswarm.factory.lab_http import RemoteError
+
+    args, calls = wave
+    attempts = []
+    publish = LabAgent._publish_report
+
+    def interrupted(agent, request_id, body, files):
+        attempts.append((request_id, body, files))
+        if len(attempts) <= failed_posts:
+            assert agent.mailbox.thread(request_id)['state'] == 'running'
+            raise RemoteError('Mailbox unavailable before report publication', status=503)
+        return publish(agent, request_id, body, files)
+
+    monkeypatch.setattr(LabAgent, '_publish_report', interrupted)
+    monkeypatch.setattr(bluezone_wave_dispatch, 'time', SimpleNamespace(sleep=lambda _: None))
+    if failed_posts == 3:
+        with pytest.raises(RuntimeError, match='report collection pending'):
+            dispatch_wave(*deepcopy(args))
+        assert default_dispatcher().status()['active_leases'] == {}
+
+    receipt = dispatch_wave(*deepcopy(args))[-1]
+    request_id, body, files = attempts[0]
+    assert attempts == [(request_id, body, files)] * (failed_posts + 1)
+    assert receipt['request_id'] == request_id
+    assert receipt['report_sha256'] == files[0]['sha256']
+    assert receipt['manager_report_sha256'] == hashlib.sha256(canonical(body).encode()).hexdigest()
+    assert calls.count('build') == 1 and len(calls) == 9
+    assert default_dispatcher().status()['active_leases'] == {}
+
+
 @pytest.fixture
 def published_outage(wave, server, monkeypatch, request):
     """Exhaust the runner's read budget after the Agent successfully posts its report."""
