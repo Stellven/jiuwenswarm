@@ -495,6 +495,7 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             badge = page.get_by_test_id('factory-runs-lab-report-sha256')
             expect(badge).to_be_visible()
             expect(badge).to_have_attribute('data-raw-id', digest)
+            expect(badge).to_contain_text(f'{digest[:8]}…{digest[-7:]}')
             page.goto(f'{origin}/software-factory/cockpit?loop=factory&sub=intent')
             page.get_by_test_id('factory-runs-wave-history-toggle').click()
             history = page.locator(f'[data-testid="factory-runs-wave-history-campaign"][data-variant="{campaign_id}"]')
