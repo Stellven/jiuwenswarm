@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 import contextlib
 import contextvars
 import functools
@@ -142,7 +143,7 @@ _RUN_FILE_LOCK = threading.RLock()
 _SCRIPT_IMPORT_LOCK = threading.Lock()
 _SCRIPT_CACHE: dict[Path, Any] = {}
 _DOCTOR_CACHE_LOCK = threading.Lock()
-_DOCTOR_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_DOCTOR_CACHE: dict[tuple[str, str, str], Future[dict[str, Any]]] = {}
 _SYSTEM_PROMPT_CACHE_LOCK = threading.Lock()
 _SYSTEM_PROMPT_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
 _FINGERPRINT_SKIP_DIRS = frozenset({'.git', '__pycache__', 'validation', '.pytest_cache'})
@@ -389,13 +390,33 @@ def doctor(
 ) -> dict[str, Any]:
     """Run ``intent_compile.py doctor`` and return structured readiness (cached by ontology fingerprint)."""
     onto = ontology_root(ontology_dir)
-    cache_key: tuple[str, str, str] | None = None
-    if use_cache:
-        cache_key = (str(onto), target, _ontology_fingerprint(onto))
-        with _DOCTOR_CACHE_LOCK:
-            cached = _DOCTOR_CACHE.get(cache_key)
-            if cached is not None:
-                return dict(cached)
+    if not use_cache:
+        return _run_doctor(onto, target)
+
+    # Parallel batches can hit the same cold key. Only the owner runs the CLI,
+    # and other targets or newer ontology contents need not wait for it.
+    key = (str(onto), target, _ontology_fingerprint(onto))
+    with _DOCTOR_CACHE_LOCK:
+        future = _DOCTOR_CACHE.get(key)
+        owner = future is None
+        if owner:
+            if len(_DOCTOR_CACHE) >= 256:
+                for old in [k for k, entry in _DOCTOR_CACHE.items() if entry.done()]:
+                    del _DOCTOR_CACHE[old]
+            future = _DOCTOR_CACHE[key] = Future()
+    if owner:
+        try:
+            future.set_result(_run_doctor(onto, target))
+        except BaseException as exc:
+            with _DOCTOR_CACHE_LOCK:
+                if _DOCTOR_CACHE.get(key) is future:
+                    del _DOCTOR_CACHE[key]
+            future.set_exception(exc)
+            raise
+    return dict(future.result())
+
+
+def _run_doctor(onto: Path, target: str) -> dict[str, Any]:
     cli_path = compiler_cli(onto)
     if not cli_path.is_file():
         result = {
@@ -419,11 +440,6 @@ def doctor(
             'stderr': (proc.stderr or '').strip(),
             'summary': lines[-1] if lines else ('READY' if ready else 'NOT READY'),
         }
-    if use_cache and cache_key is not None:
-        with _DOCTOR_CACHE_LOCK:
-            if len(_DOCTOR_CACHE) >= 256:
-                _DOCTOR_CACHE.clear()
-            _DOCTOR_CACHE[cache_key] = dict(result)
     return result
 
 
@@ -2087,6 +2103,16 @@ def _append_ground_run_flags(
     ):
         if raw_val is not None and str(raw_val).strip():
             ground_args.extend([flag, str(raw_val).strip()])
+
+
+async def drain_cancelled_workers(work):
+    """Wait for cancelled batches and thread-backed writes even on repeated cancellation."""
+    pending = asyncio.gather(*work, return_exceptions=True)
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            continue
 
 
 async def run_tracked_in_thread(
