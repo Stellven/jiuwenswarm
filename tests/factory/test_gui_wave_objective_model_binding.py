@@ -57,7 +57,7 @@ def test_objective_model_display_matches_so_binding(spec_name, model_id, prompt)
     sys.path.insert(0, str(SO_TOOLS))
     try:
         import so_binding
-        import so_core
+        import so_check
         import yaml
     finally:
         if sys.path and sys.path[0] == str(SO_TOOLS):
@@ -66,7 +66,7 @@ def test_objective_model_display_matches_so_binding(spec_name, model_id, prompt)
     ontology = ROOT / 'system-ontology'
     target_path = ontology / 'examples' / 'specs' / spec_name
     target_doc = yaml.safe_load(target_path.read_text(encoding='utf-8'))
-    ws = so_core.load_workspace(ontology)
+    ws = so_check.Workspace(ontology)
     b_catalog = so_binding.build_binding_catalog(ws)
     display = _objective_model_display({'model_id': model_id}, {'model_meta': {'model_id': model_id}}, target_doc)
     objective = f'{prompt}\n\nOptimize {display} on bluezone-sm89. Keep Q4_K_M and f16 KV.'
