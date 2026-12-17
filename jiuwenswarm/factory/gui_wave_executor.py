@@ -595,7 +595,7 @@ def _lane_offer_history(directory, spec):
     return offers
 
 
-def _campaign_batch_size(store, spec, directory, current, legacy):
+def _campaign_batch_size(store, spec, directory, current, legacy, *, planning_width=1):
     from .cc_scorecard import PROVENANCE
     from .store import NotFound
 
@@ -612,7 +612,11 @@ def _campaign_batch_size(store, spec, directory, current, legacy):
             if first_plan['kind'] != 'cc_wave_plan' or first_plan['host_run'] != PROVENANCE:
                 raise ValueError('Invalid retained wave plan provenance')
             width = legacy
-        record = _campaign_record(store, spec, 'cc_wave_batches', key, dict(width=width))
+            planning_width = 1
+        # Attempt numbers after a TLC split depend on how many siblings were
+        # already planned. Keep that ordering when resuming an older wave.
+        record = _campaign_record(store, spec, 'cc_wave_batches', key,
+                                  dict(width=width, planning_width=planning_width))
     width = record['values']['width']
     if (record['kind'] != 'cc_wave_batches' or record['host_run'] != PROVENANCE
             or type(width) is not int or width < 1):
@@ -1059,8 +1063,42 @@ def scheduler_failure(batch_id, outcome):
     return sanitize(f'Scheduler did not settle {batch_id}: {detail}')[:600]
 
 
+def _planning_concurrency():
+    try:
+        value = int(os.environ.get('FACTORY_BRIDGE_CONCURRENCY', '4'))
+    except ValueError:
+        return 4
+    return value if value > 0 else 4
+
+
+async def _plan_group(plan, attempts, slots):
+    """Plan independent contracts concurrently. Publish only in request order."""
+    from .intent_compiler import drain_cancelled_workers
+
+    async def bounded(item):
+        async with slots:
+            try:
+                return await plan(*item)
+            except Exception as exc:
+                exc.add_note(f'Planning batch {item[0]}')
+                raise
+
+    if len(attempts) == 1:
+        return [await bounded(attempts[0])]
+    jobs = [asyncio.create_task(bounded(item), name=f'plan-batch-{item[0]}') for item in attempts]
+    try:
+        return await asyncio.gather(*jobs)
+    except BaseException:
+        for job in jobs:
+            if not job.done() and not job.cancelling():
+                job.cancel()
+        await drain_cancelled_workers(jobs)
+        raise
+
+
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
-    from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
+    from copy import deepcopy
+    from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, profile_measurements, requirements, scheduler_handoff, taskgraph
     from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
@@ -1068,6 +1106,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     from .profile_gaps import offer_releases, qualified_releases, route_campaign_profiles, source_in_tree
     from .store import Store, encoded
     from .gui_wave_lab import benchmark
+    from .scheduler_direct import WaveInspections
     from .variant_matrix import parse_dimension_shape
 
     directory = Path(directory).resolve()
@@ -1108,15 +1147,25 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     # A later wave may run long after Cockpit admitted the campaign.
     tla_check.preflight(os.environ)
     reviewer_preflight.preflight()
+    model_meta = None
     if measured:
         inputs = fresh.files
     else:
         inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
         model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
-        if isinstance(model_meta, dict) and model_meta.get('quant') and model_meta['quant'] != 'unspecified':
-            quant = str(model_meta['quant'])
-        elif spec.get('weight_quant'):
-            quant = str(spec['weight_quant'])
+        meta_quant = str(model_meta.get('quant') or '').strip() if isinstance(model_meta, dict) else ''
+        spec_quant = str(spec.get('weight_quant') or '').strip()
+        if meta_quant and meta_quant.lower() not in {'unspecified', 'auto'}:
+            quant = meta_quant
+        elif spec_quant and spec_quant.lower() not in {'unspecified', 'auto'}:
+            quant = spec_quant
+        elif not release and isinstance(inputs, dict) and inputs.get('model'):
+            try:
+                header_quant = profile_measurements.model_quant(inputs['model'])
+            except (OSError, TypeError, ValueError):
+                header_quant = None
+            if header_quant:
+                quant = header_quant.upper()
     gpus = _gpu_ids()
     check_isolation()
     with gpu_locks(gpus):
@@ -1146,12 +1195,22 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
     campaign_home = _campaign_home(directory, spec) if managed else None
+    # Release and fresh waves interleave scheduling with numbered custody receipts.
+    concurrency = _planning_concurrency() if managed else 1
+    slots = asyncio.Semaphore(concurrency)
+    planning_width = 1
     if managed:
         legacy_width = min(cc_scorecard.DEFAULT_CAP, (plan_ir.MAX_STEPS - 1) // 2)
         if batch_size > 0:
             with Store(campaign_home) as campaign_store:
                 batch_size = _campaign_batch_size(campaign_store, spec, directory,
-                                                  min(batch_size, legacy_width), legacy_width)
+                                                  min(batch_size, legacy_width), legacy_width,
+                                                  planning_width=concurrency)
+                receipt = campaign_store.read(spec['campaign_id'], f'cc-wave-batches:{directory.name}')
+                planning_width = receipt['values'].get('planning_width')
+                # Legacy or malformed widths must still advance the queue on every iteration.
+                if type(planning_width) is not int or planning_width < 1:
+                    planning_width = 1
     if batch_size < 1:
         raise ValueError('Planner step and Scheduler proof limits must allow at least one Bluezone source lane')
     batches = deque((range(offset + 1, min(offset + batch_size, count) + 1), None)
@@ -1244,8 +1303,16 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     )
+    resolved_model = (
+        (model_meta.get('model_id') if isinstance(model_meta, dict) else None)
+        or spec.get('model_id')
+        or (target_document.get('given') or {}).get('model')
+        or ''
+    )
+    model_name = str(resolved_model).removeprefix('model/')
+    target_profile = spec['target_profile']
     objective = (
-        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
+        f"{spec['prompt']}\n\nOptimize {model_name} on {target_profile}. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
@@ -1272,155 +1339,200 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         request_sha = hashlib.sha256(encoded(dict(
             request=spec, profile_sha256=hashlib.sha256(profile_bytes).hexdigest(), enrollment=enrollment,
         )).encode()).hexdigest()
-    ready = deque()
-    batch_index = 0
-    while batches or ready:
-        if batches:
-            cells, retry_of = batches.popleft()
-            delivery_count = len(cells)
-            batch_index += 1
-            batch_id = f'{directory.name}-batch{batch_index}'
-            retained = None
-            if managed:
-                key = f'cc-wave-plan:{directory.name}:{batch_index}'
-                with Store(campaign_home) as campaign_store:
-                    retained = _retained_wave_plan(campaign_store, spec, directory, key, request_sha)
-            if retained is None:
-                intent_id = intent_compiler.new_intent_id()
-                intent_dir = directory / intent_id
-                plan_dir = directory / ai_planner.new_plan_id()
-            else:
-                intent_dir, plan_dir, planned = retained
-                intent_id = intent_dir.name
-            goal = f'{objective} Candidate batch {batch_index}.'
-            batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id)
-            if retry_of:
-                batch['retry_of'] = retry_of
+    inspections = WaveInspections() if managed else None
+    target_id = str(target_document.get('id') or BLUEZONE)
+    reserved = set()
+
+    def allocate(make_id):
+        # Both APIs create their own directories. Reserve the names before
+        # yielding so simultaneous starts cannot share a not-yet-created path.
+        while True:
+            name = make_id()
+            if name not in reserved and not (directory / name).exists():
+                reserved.add(name)
+                return name
+
+    async def plan_batch(batch_index, cells, retry_of):
+        delivery_count = len(cells)
+        batch_id = f'{directory.name}-batch{batch_index}'
+        retained = None
+        if managed:
+            key = f'cc-wave-plan:{directory.name}:{batch_index}'
+            with Store(campaign_home) as campaign_store:
+                retained = _retained_wave_plan(campaign_store, spec, directory, key, request_sha)
+        if retained is None:
+            intent_id = allocate(intent_compiler.new_intent_id)
+            intent_dir = directory / intent_id
+            plan_dir = directory / allocate(ai_planner.new_plan_id)
+        else:
+            intent_dir, plan_dir, planned = retained
+            intent_id = intent_dir.name
+        goal = f'{objective} Candidate batch {batch_index}.'
+        batch = dict(batch_id=batch_id, requested_size=delivery_count, intent_id=intent_id)
+        if retry_of:
+            batch['retry_of'] = retry_of
+        if measured:
+            goal += ' Original requested C/D/R cells in this batch: ' + json.dumps(cells)
+            batch_path = directory / f'batch-{batch_index}.json'
+            batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
+            write_json(batch_path, batch)
+        if retained is None:
+            on_stage('intent', intent_id)
+            grounding = {
+                'schema': 'intent.task-input/1',
+                'task_id': batch_id,
+                'intent': {'goal': goal, 'kind_hint': 'improve'},
+                'anchors': {'target_spec': target_id, 'engine': {
+                    'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
+                }},
+                'execution_constraints': {'dimension_shape': dict(shape)},
+            }
             if measured:
-                goal += ' Original requested C/D/R cells in this batch: ' + json.dumps(cells)
-                batch_path = directory / f'batch-{batch_index}.json'
-                batch.update(wave_id=directory.name, requested_cells=cells, retry_of=retry_of)
-                write_json(batch_path, batch)
-            if retained is None:
-                on_stage('intent', intent_id)
-                target_id = str(target_document.get('id') or BLUEZONE)
-                grounding = {
-                    'schema': 'intent.task-input/1',
-                    'task_id': batch_id,
-                    'intent': {'goal': goal, 'kind_hint': 'improve'},
-                    'anchors': {'target_spec': target_id, 'engine': {
-                        'repository': fresh_bluezone.SOURCE_REPOSITORY, **({'revision': revision} if revision else {}),
-                    }},
-                    'execution_constraints': {'dimension_shape': shape},
-                }
-                if measured:
-                    grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
+                grounding = fresh_bluezone.intent_input(batch_id, goal, fresh.identity, shape)
+            cancelled = threading.Event()
+            workers = []
+            try:
                 status = await intent_compiler.compile_intent(
                     grounding, intent_dir, target=target_id, ontology_dir=ontology,
                     docs=[{'id': 'cuda-op-profile', 'path': str(profile_doc), 'role': 'benchmark_spec'}],
                     delivery_mode='source_only', delivery_count=delivery_count,
                     parent_run=parent.get('id') if measured else parent.get('wave_id'), parent_commit=parent.get('commit'),
+                    cancel_event=cancelled, _on_worker_future=workers.append,
                     parent_tree=parent.get('head_tree'),
                 )
-                _phase_succeeded(status, 'Intent Compiler')
-            contract_path = intent_dir / 'contract.yaml'
-            if measured:
-                raw_contract = contract_path.read_bytes()
-                contract = requirements.parse_text(raw_contract.decode('utf-8'))
-            else:
-                contract = requirements.load(contract_path)
-            if release or measured:
-                verify_contract(contract, delivery_count)
-            if measured:
-                fresh_bluezone.verify_lineage(contract, fresh.identity)
-            if revision and requirements.engine_info(contract)['revision'] != revision:
-                raise ValueError('Compiled intent changed the pinned source revision')
-            if requirements.target_info(contract)['profile'] != BLUEZONE:
-                raise ValueError('Compiled intent resolved to a different target')
-            on_stage('planner', plan_dir.name)
-            batch['plan_id'] = plan_dir.name
-            if measured:
-                batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
-                write_json(batch_path, batch)
-            else:
-                raw_contract = contract_path.read_bytes()
-            qualified = {}
-            if managed:
-                with Store(campaign_home) as campaign_store:
-                    qualified = qualified_releases(campaign_store, BLUEZONE, revision=revision) if revision else {}
-                    if enrollment and revision:
-                        config = {'parent_source_digest': enrollment['profile_gaps']['parent_source_digest'],
-                                  'targets': enrollment['profile_gaps']['targets']}
-                        for cc, pin in qualified_releases(campaign_store, BLUEZONE, config['parent_source_digest']).items():
-                            # A retained parent may advance the commit while preserving the measured source file.
-                            if source_in_tree(campaign_store, pin['origin_task'], config,
-                                              requirements.engine_info(contract)['repository'], revision,
-                                              mirror=os.environ.get('FACTORY_SOURCE_MIRROR_DIR')):
-                                qualified[cc] = pin
-            if retained is None:
-                planning_options = dict(cc_lifecycle=lifecycle, qualified_capsules=qualified) if managed else {}
-                planned = await ai_planner.synthesize(
-                    contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
-                    raw_contract_yaml=raw_contract, **planning_options,
-                    capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
-                                    for item in capsule_advice],
-                )
-                if managed and (planned.get('state') in ('succeeded', 'awaiting_lifecycle')
-                                or _planner_batch_failure(planned, plan_dir) is not None):
+            except asyncio.CancelledError:
+                cancelled.set()
+                await intent_compiler.drain_cancelled_workers(workers)
+                raise
+            _phase_succeeded(status, 'Intent Compiler')
+        contract_path = intent_dir / 'contract.yaml'
+        if measured:
+            raw_contract = contract_path.read_bytes()
+            contract = requirements.parse_text(raw_contract.decode('utf-8'))
+        else:
+            contract = requirements.load(contract_path)
+        if release or measured:
+            verify_contract(contract, delivery_count)
+        if measured:
+            fresh_bluezone.verify_lineage(contract, fresh.identity)
+        if revision and requirements.engine_info(contract)['revision'] != revision:
+            raise ValueError('Compiled intent changed the pinned source revision')
+        if requirements.target_info(contract)['profile'] != BLUEZONE:
+            raise ValueError('Compiled intent resolved to a different target')
+        on_stage('planner', plan_dir.name)
+        batch['plan_id'] = plan_dir.name
+        if measured:
+            batch['contract_sha256'] = hashlib.sha256(raw_contract).hexdigest()
+            write_json(batch_path, batch)
+        else:
+            raw_contract = contract_path.read_bytes()
+        qualified = {}
+        if managed:
+            with Store(campaign_home) as campaign_store:
+                qualified = qualified_releases(campaign_store, BLUEZONE, revision=revision) if revision else {}
+                if enrollment and revision:
+                    config = {'parent_source_digest': enrollment['profile_gaps']['parent_source_digest'],
+                              'targets': enrollment['profile_gaps']['targets']}
+                    for cc, pin in qualified_releases(campaign_store, BLUEZONE, config['parent_source_digest']).items():
+                        # A retained parent may advance the commit while preserving the measured source file.
+                        if source_in_tree(campaign_store, pin['origin_task'], config,
+                                          requirements.engine_info(contract)['repository'], revision,
+                                          mirror=os.environ.get('FACTORY_SOURCE_MIRROR_DIR')):
+                            qualified[cc] = pin
+        if retained is None:
+            planning_options = dict(cc_lifecycle=deepcopy(lifecycle), qualified_capsules=qualified) if managed else {}
+            planned = await ai_planner.synthesize(
+                contract, plan_dir, cc_root=plan_catalog.CCS, intent_run_id=intent_id,
+                raw_contract_yaml=raw_contract, **planning_options,
+                capsule_advice=[{'cc_id': item, 'why': 'Bluezone CUDA profiling and verification methodology'}
+                                for item in capsule_advice],
+            )
+        elif planned['state'] == 'awaiting_lifecycle':
+            planned = await ai_planner.resume(
+                plan_dir, cc_root=plan_catalog.CCS, cc_lifecycle=deepcopy(lifecycle), qualified_capsules=qualified,
+            )
+        elif planned['state'] == 'succeeded':
+            qualified = read_object(plan_dir / 'plan-record.json').get('qualified_capsules', {})
+
+        return batch, plan_dir, qualified, planned, raw_contract, retained is None
+
+    ready = deque()
+    batch_index = 0
+    while batches or ready:
+        if batches:
+            attempts = []
+            for _ in range(min(planning_width, len(batches))):
+                batch_index += 1
+                attempts.append((batch_index, *batches.popleft()))
+            results = await _plan_group(plan_batch, attempts, slots)
+            # Only this coordinator writes shared campaign state, failures and
+            # lane offers. Every plan in a group saw the same lifecycle snapshot.
+            retries = []
+            parked = None
+            for (index, cells, _), result in zip(attempts, results, strict=True):
+                batch, plan_dir, qualified, planned, raw_contract, is_new = result
+                batch_id, delivery_count = batch['batch_id'], batch['requested_size']
+                intent_id = batch['intent_id']
+                if measured:
+                    batch_path = directory / f'batch-{index}.json'
+                state = planned.get('state')
+                reason = _planner_batch_failure(planned, plan_dir) if state == 'failed' else None
+                if managed and is_new and (state in ('succeeded', 'awaiting_lifecycle') or reason):
+                    key = f'cc-wave-plan:{directory.name}:{index}'
                     with Store(campaign_home) as campaign_store:
                         _campaign_record(campaign_store, spec, 'cc_wave_plan', key, dict(
                             request_sha256=request_sha, intent_id=intent_id, plan_id=plan_dir.name,
                             task_input_sha256=hashlib.sha256(raw_contract).hexdigest()))
-            elif planned['state'] == 'awaiting_lifecycle':
-                planned = await ai_planner.resume(
-                    plan_dir, cc_root=plan_catalog.CCS, cc_lifecycle=lifecycle, qualified_capsules=qualified,
-                )
-            elif planned['state'] == 'succeeded':
-                qualified = read_object(plan_dir / 'plan-record.json').get('qualified_capsules', {})
-
-            if planned.get('state') == 'awaiting_lifecycle':
-                return dict(status='awaiting_lifecycle', wave_id=directory.name, plan_id=plan_dir.name,
-                            lifecycle_blockers=planned['lifecycle_blockers'],
-                            note='All eligible experimental releases are archived or awaiting repair')
-            if planned.get('state') != 'succeeded':
-                reason = _planner_batch_failure(planned, plan_dir)
-                if reason is None:
-                    raise RuntimeError(f'Planner failed to admit {batch_id}; see retained status')
+                if state == 'awaiting_lifecycle':
+                    parked = parked or dict(status=state, wave_id=directory.name, plan_id=plan_dir.name,
+                                            lifecycle_blockers=planned['lifecycle_blockers'],
+                                            note='All eligible experimental releases are archived or awaiting repair')
+                    continue
+                if state != 'succeeded':
+                    if reason is None:
+                        raise RuntimeError(f'Planner failed to admit {batch_id}; see retained status')
+                    if measured:
+                        batch['planner_failure'] = reason
+                        write_json(batch_path, batch)
+                    record_failure(dict(batch, round=planned['round']), 'planner', reason)
+                    if reason == 'tlc_timeout' and delivery_count > 1:
+                        retries.extend((half, batch_id) for half in fresh_bluezone.split(cells))
+                    continue
+                graph_path = plan_dir / 'graph.json'
                 if measured:
-                    batch['planner_failure'] = reason
+                    graph_bytes = graph_path.read_bytes()
+                    graph = json.loads(graph_bytes)
+                    fresh_evidence.verify_planned_intent(graph, read_object(plan_dir / 'plan-record.json'),
+                                                         intent_id, batch['contract_sha256'])
+                    batch['cells'] = fresh_bluezone.bind_cells(graph, cells)
+                    leaves = set(batch['cells'])
+                    batch['graph_sha256'] = hashlib.sha256(graph_bytes).hexdigest()
                     write_json(batch_path, batch)
-                record_failure(dict(batch, round=planned['round']), 'planner', reason)
-                if reason == 'tlc_timeout' and delivery_count > 1:
-                    # Replace only this unadmitted budget, with distinct attempt identities.
-                    left, right = fresh_bluezone.split(cells)
-                    batches.extendleft(((right, batch_id), (left, batch_id)))
-                continue
-            graph_path = plan_dir / 'graph.json'
-            if measured:
-                graph_bytes = graph_path.read_bytes()
-                graph = json.loads(graph_bytes)
-                fresh_evidence.verify_planned_intent(graph, read_object(plan_dir / 'plan-record.json'),
-                                                     intent_id, batch['contract_sha256'])
-                batch['cells'] = fresh_bluezone.bind_cells(graph, cells)
-                leaves = set(batch['cells'])
-                batch['graph_sha256'] = hashlib.sha256(graph_bytes).hexdigest()
-                write_json(batch_path, batch)
-            if release:
-                leaves = verify_plan(read_object(graph_path), delivery_count)
-                batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
-                planned_count += len(leaves)
-                release_pins = {
-                    'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
-                    'graph_sha256': lab_build.sha256_file(graph_path),
-                }
+                if release:
+                    leaves = verify_plan(read_object(graph_path), delivery_count)
+                    batch['cells'] = dict(zip(sorted(leaves), cells, strict=True))
+                    planned_count += len(leaves)
+                    release_pins = {
+                        'contract_sha256': hashlib.sha256(raw_contract).hexdigest(),
+                        'graph_sha256': lab_build.sha256_file(graph_path),
+                    }
+                if managed:
+                    _record_lane_offers(directory, spec, plan_dir)
+                    ready.append((cells.start, batch, graph_path, qualified))
+            if parked:
+                return parked
+            batches.extendleft(reversed(retries))
             if managed:
-                _record_lane_offers(directory, spec, plan_dir)
                 lifecycle['lane_offers'] = _lane_offer_history(directory, spec)
-                ready.append((batch, graph_path, qualified))
+                if not batches:
+                    # Split attempts can finish after later ranges in their group.
+                    ready = deque(sorted(ready, key=lambda row: row[0]))
+                continue
+            if planned.get('state') != 'succeeded':
                 continue
         else:
-            # Every batch must be planned before dispatch so parked waves can resume without replaying work.
-            batch, graph_path, qualified = ready.popleft()
+            # Every managed plan is retained before dispatch so a parked wave can resume.
+            _, batch, graph_path, qualified = ready.popleft()
             intent_id, delivery_count = batch['intent_id'], batch['requested_size']
             batch_id = batch['batch_id']
 
@@ -1490,6 +1602,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 finally:
                     ctrl.store.plan_committed = None
                     batch_deliveries = fresh_evidence.retain_custody(ctrl.store, batch, batch_path)
+            elif managed:
+                scheduled = await inspections.run(ctrl, task_id)
             else:
                 scheduled = await ctrl.run(task_id)
             outcome = scheduled['outcome']
