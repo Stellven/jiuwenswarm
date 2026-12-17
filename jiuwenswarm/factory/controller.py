@@ -719,6 +719,8 @@ class Controller:
                         action = self._stall_action(state, 'node progress') or LoopAction('continue_tick')
                     case LoopAction('dispatch_task_turn', wall_clock_s=budget):
                         action = await self._dispatch_task_turn(task_id, task, state, budget)
+                    case _:
+                        raise RuntimeError(f'Unhandled loop action: {action!r}')
 
     def _prepare_run(self, task_id):
         task = self.store.get_task(task_id)
