@@ -1,6 +1,6 @@
 cc: '2'
 id: backend.build_cuda_decode_optimizer
-version: 1.0.0
+version: 1.0.1
 materials:
   method:
     path: METHOD.md
