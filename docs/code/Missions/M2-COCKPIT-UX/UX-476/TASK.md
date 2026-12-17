@@ -4,7 +4,7 @@
 
 [Issue #476](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/476) owns the read-only laptop walkthrough and both failure cases. The integration uses the Factory Cockpit, the RSI bridge, the existing RSI service, and the desktop launcher supplied by [#465](https://github.com/Stellven/Inferece-Engine-SW-Factory/pull/465). Installer packaging belongs to #465. The issue introduces no new model call or PRD obligation.
 
-Branch `codex/rsi-laptop-476` was planned on M2 `ff5d4c88bcd208dfa940a474e8b015a7003afea8` and integrated on `9062394cc99d2eb8bdd7c4f788d912d15fa2ec06` after the three-step view landed. Its registered directory is `docs/code/Missions/M2-COCKPIT-UX/UX-476/`. [Acceptance](spec.md) · [Build plan](plan.md) · [Work and evidence](tasks.md) · [Browser captures](evidence/)
+Branch `codex/rsi-laptop-476` was planned on M2 `ff5d4c88bcd208dfa940a474e8b015a7003afea8` and integrated on `9062394cc99d2eb8bdd7c4f788d912d15fa2ec06` after the three-step view landed. Its registered directory is `docs/code/Missions/M2-COCKPIT-UX/UX-476/`. [Acceptance](spec.md) · [Build plan](plan.md) · [Work and evidence](tasks.md) · [Browser captures](screenshots/)
 
 ### UX-476-IF-001
 
