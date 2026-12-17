@@ -17,3 +17,7 @@ Build against M2 `ff5d4c88b`. The Windows desktop launcher is supplied by the se
 | V03 · fresh root | Run the actual RSI status producer against an isolated fresh root with zero investigations. Verify the read result and the explicit empty state in the built tab. Preserve the mode and data provenance in the screenshot evidence. |
 
 Use the registered [work matrix](tasks.md) to record exact commands, candidate, dependencies and outcomes. A fixture may diagnose a rendering issue. Live Bluezone acceptance requires a real read. If #465 is still open, check its launcher in an isolated integration build and record that distinction. The checks exercise read-only behavior and leave the shared lab operational.
+
+## Integration update after the first walkthrough
+
+M2 gained the three-step view in #477. Repeat V01–V03 from the installed landing page through **Simple Mode → Open Developer Cockpit → RSI**. The first walkthrough also exposed a Uvicorn formatter error in the launcher console on successful GETs. Use the already-redacted access message in the standalone Cockpit, then check both the browser and the launcher logs on the final candidate. The issue scope and read interface are unchanged.
