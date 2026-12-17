@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, SkipForward } from 'lucide-react';
-import { cockpitHref, type CockpitLoop } from '../softwareFactoryNav';
+import { FileText, Pause, Play, Plug, RefreshCw, RotateCcw, Search, Settings, SkipForward, Sparkles } from 'lucide-react';
+import { cockpitHref, optimizeHref, type CockpitLoop } from '../softwareFactoryNav';
 import { ArtifactModal } from './ArtifactModal';
 import { CcFactoryPanel, type CcFactorySubTab } from './CcFactoryPanel';
 import { CockpitKpiBar } from './CockpitKpiBar';
@@ -494,6 +494,18 @@ export function CockpitShell({
               data-testid="cockpit-refresh-btn"
             >
               <RefreshCw size={11} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="ck-sim-btn"
+              onClick={() => {
+                window.location.hash = optimizeHref();
+              }}
+              title="Switch to Simple 3-Step Optimize My Model view"
+              data-testid="cockpit-simple-mode-btn"
+            >
+              <Sparkles size={11} aria-hidden />
+              <span>Simple Mode</span>
             </button>
             <button
               type="button"

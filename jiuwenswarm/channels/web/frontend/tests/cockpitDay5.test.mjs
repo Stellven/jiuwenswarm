@@ -3,9 +3,16 @@ import test from 'node:test';
 
 import {
   cockpitHref,
+  optimizeHref,
   readFactoryEntry,
   readFactoryLocation,
 } from '../node_modules/.cache/cockpit-day5/softwareFactoryNav.mjs';
+import {
+  defaultSimplePlan,
+  deriveSimpleProgressState,
+  extractBestSimpleResult,
+  parseOptimizeChatMessage,
+} from '../node_modules/.cache/cockpit-day5/cockpit/optimizeModel.mjs';
 import {
   DIMENSION_META,
   DIMENSION_ORDER,
@@ -710,4 +717,64 @@ test('issues #453, #459, #471: human-readable IDs, TaskGraph layout, default pro
   assert.equal(sortedBz[0].model_id, 'model/granite-4.0-h-tiny');
   assert.equal(sortedBz[1].model_id, 'model/lfm2.5-24b-a2b');
   assert.equal(sortedBz.at(-1).model_id, 'model/lfm2.5-350m');
+});
+
+test('issue #477: Simple 3-Step Optimize My Model routes, chat intent intake, clarification, progress, and results', () => {
+  assert.equal(optimizeHref(), '#factory/optimize');
+  assert.deepEqual(readFactoryEntry('#factory/optimize'), { view: 'optimize' });
+  assert.deepEqual(readFactoryLocation('', '/optimize', ''), { view: 'optimize' });
+
+  const catalog = [
+    { model_id: 'model/granite-4.0-h-350m', label: 'Granite 4.0 H 350m', architecture: 'hybrid', source: 'local_gguf', compatible_targets: ['bluezone-sm89'], packs: [] },
+    { model_id: 'model/granite-4.0-h-tiny', label: 'IBM Granite-4.0-H-Tiny', architecture: 'hybrid-moe', source: 'pack_catalog', compatible_targets: ['bluezone-sm89'], packs: [] },
+    { model_id: 'model/lfm2.5-24b-a2b', label: 'LFM2.5-24B-A2B', architecture: 'hybrid-moe', source: 'pack_catalog', compatible_targets: ['bluezone-sm89'], packs: [] },
+  ];
+
+  const initial = defaultSimplePlan(catalog, 'bluezone-sm89');
+  assert.equal(initial.modelId, 'model/granite-4.0-h-tiny');
+  assert.equal(initial.targetProfile, 'bluezone-sm89');
+
+  const clear = parseOptimizeChatMessage('Speed up LFM2.5-24B on Bluezone without losing accuracy, I have 45 minutes', catalog, initial);
+  assert.equal(clear.needsClarification, false);
+  assert.equal(clear.plan.modelId, 'model/lfm2.5-24b-a2b');
+  assert.equal(clear.plan.budgetId, 'balanced');
+
+  const ambiguous = parseOptimizeChatMessage('Optimize with Q4_K_M and Q2_K on Bluezone', catalog, initial);
+  assert.equal(ambiguous.needsClarification, true);
+  assert.ok((ambiguous.clarificationChoices?.length ?? 0) >= 2);
+
+  const testingProg = deriveSimpleProgressState({
+    campaign_id: 'crun-1',
+    status: 'running',
+    current_iteration: 1,
+    iterations_k: 2,
+    batch_progress: { planning_batch_current: 1, planning_batch_total: 2, active_parallel_builders: 0, build_completed: 2, build_total: 4, warm_build_cache_hits: 0, tier1_completed: 3, tier1_total: 8, tier2_completed: 1, tier2_total: 8, stage_label: 'Lab' },
+  });
+  assert.equal(testingProg.stage, 'testing');
+  assert.equal(testingProg.activeStepIndex, 2);
+
+  const res = extractBestSimpleResult(
+    {
+      cdr_waves: {
+        waves: [
+          {
+            wave_id: 'w1',
+            target_profile: 'bluezone-sm89',
+            model: 'IBM Granite-4.0-H-Tiny',
+            stock_baseline_decode: 298.6,
+            best_decode_tok_s: 492.8,
+            best_speedup_x: 1.65,
+            best_candidate_id: 'cand-1',
+            candidates: [{ id: 'cand-1', decode_tok_s: 492.8, parity: true, stage1: true }],
+          },
+        ],
+      },
+    },
+    'bluezone-sm89',
+  );
+  assert.ok(res);
+  assert.equal(res.beforeTokS, 298.6);
+  assert.equal(res.afterTokS, 492.8);
+  assert.equal(res.speedupX, 1.65);
+  assert.equal(res.parityVerified, true);
 });
