@@ -994,8 +994,16 @@ def _quote_yaml11_arms(yaml_text: str) -> str:
     return fixed
 
 
+_THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S | re.I)
+_XML_TOOL_CALL = re.compile(
+    r'<tool_call>\s*<function=([a-zA-Z0-9_]+)>(.*?)</function>\s*</tool_call>',
+    re.S | re.I,
+)
+_XML_TOOL_PARAM = re.compile(r'<parameter=([a-zA-Z0-9_-]+)>(.*?)</parameter>', re.S | re.I)
+
+
 def _reply_body(text: str) -> str:
-    body = (text or '').strip()
+    body = _THINK_BLOCK.sub('', text or '').strip()
     fenced = re.search(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S)
     return fenced.group(1).strip() if fenced else body
 
@@ -1887,17 +1895,79 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
     return f'{rid}:{role}' + (f':{need}' if need else '') + f'={path}'
 
 
+def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
+    """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> tags."""
+    cleaned = _THINK_BLOCK.sub('', reply or '')
+    for match in _XML_TOOL_CALL.finditer(cleaned):
+        kind = match.group(1).strip().lower()
+        if kind not in ('inspect_types', 'read_doc', 'check_digest'):
+            continue
+        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(match.group(2))]
+        if not params:
+            continue
+        if kind == 'read_doc':
+            payload: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key in ('doc_id', 'chunk', 'offset', 'limit') and raw_val:
+                    if key in ('offset', 'limit') and raw_val.isdecimal():
+                        payload[key] = int(raw_val)
+                    else:
+                        payload[key] = raw_val
+            if 'doc_id' not in payload and params:
+                payload['doc_id'] = params[0][1]
+            if payload.get('doc_id'):
+                return 'read_doc', payload, False
+        elif kind == 'inspect_types':
+            items: list[str] = []
+            for _, raw_val in params:
+                if not raw_val:
+                    continue
+                if raw_val.startswith('['):
+                    try:
+                        parsed_list = yaml.safe_load(raw_val)
+                        if isinstance(parsed_list, list):
+                            items.extend(str(x).strip() for x in parsed_list if str(x).strip())
+                            continue
+                    except yaml.YAMLError:
+                        pass
+                items.extend(part.strip() for part in raw_val.split(',') if part.strip())
+            if items:
+                return 'inspect_types', items, False
+        elif kind == 'check_digest':
+            strict = False
+            digests: list[dict[str, Any]] = []
+            flat: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key == 'strict':
+                    strict = raw_val.lower() in ('true', '1', 'yes')
+                    continue
+                try:
+                    parsed_val = yaml.safe_load(raw_val)
+                except yaml.YAMLError:
+                    parsed_val = raw_val
+                if isinstance(parsed_val, dict):
+                    digests.append(parsed_val)
+                elif isinstance(parsed_val, list) and all(isinstance(x, dict) for x in parsed_val):
+                    digests.extend(parsed_val)
+                else:
+                    flat[key] = parsed_val
+            if digests:
+                return 'check_digest', digests, strict
+            if flat:
+                return 'check_digest', flat, strict
+    return None
+
+
 def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     try:
         body = yaml.safe_load(_reply_body(reply))
     except yaml.YAMLError:
-        return None
-    if not isinstance(body, dict) or 'schema' in body:
-        return None
-    for kind in ('inspect_types', 'read_doc', 'check_digest'):
-        if kind in body:
-            return kind, body[kind], body.get('strict', False)
-    return None
+        body = None
+    if isinstance(body, dict) and 'schema' not in body:
+        for kind in ('inspect_types', 'read_doc', 'check_digest'):
+            if kind in body:
+                return kind, body[kind], body.get('strict', False)
+    return _xml_tool_action(reply)
 
 
 def _tool_result(kind, summary, ok, output, *, scrub: Callable[[Any], Any] = public_value):

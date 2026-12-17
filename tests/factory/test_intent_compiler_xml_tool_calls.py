@@ -1,0 +1,71 @@
+"""Tests for XML <tool_call> and <think> compatibility in Intent Compiler."""
+from jiuwenswarm.factory import intent_compiler as ic
+
+
+def test_xml_tool_action_parses_mimo_read_doc_reply():
+    reply = (
+        "I'll start by reading the chunked document and inspecting candidate node types."
+        "<tool_call><function=read_doc><parameter=doc_id>cuda-op-profile</parameter></function></tool_call>"
+        "<tool_call><function=inspect_types><parameter=id1>layer-compute</parameter>"
+        "<parameter=id2>step-execution</parameter><parameter=id3>graph-capture</parameter></function></tool_call>"
+    )
+    action = ic._tool_action(reply)
+    assert action == ('read_doc', {'doc_id': 'cuda-op-profile'}, False)
+
+
+def test_xml_tool_action_parses_mimo_inspect_types_multi_param():
+    reply = (
+        "<think>Need type definitions first.</think>"
+        "<tool_call><function=inspect_types>"
+        "<parameter=id1>layer-compute</parameter>"
+        "<parameter=id2>step-execution</parameter>"
+        "<parameter=id3>graph-capture</parameter>"
+        "</function></tool_call>"
+    )
+    action = ic._tool_action(reply)
+    assert action == ('inspect_types', ['layer-compute', 'step-execution', 'graph-capture'], False)
+
+
+def test_xml_tool_action_parses_inspect_types_json_list_and_read_doc_chunk():
+    reply_types = (
+        '<tool_call><function=inspect_types>'
+        '<parameter=ids>["layer-compute", "graph-capture"]</parameter>'
+        '</function></tool_call>'
+    )
+    assert ic._tool_action(reply_types) == ('inspect_types', ['layer-compute', 'graph-capture'], False)
+
+    reply_doc = (
+        '<tool_call><function=read_doc>'
+        '<parameter=doc_id>cuda-op-profile</parameter>'
+        '<parameter=chunk>C1</parameter>'
+        '<parameter=limit>2000</parameter>'
+        '</function></tool_call>'
+    )
+    assert ic._tool_action(reply_doc) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1', 'limit': 2000}, False)
+
+
+def test_yaml_tool_action_still_preferred_and_unchanged():
+    assert ic._tool_action('read_doc: cuda-op-profile\n') == ('read_doc', 'cuda-op-profile', False)
+    assert ic._tool_action('inspect_types:\n  - layer-compute\n  - graph-capture\n') == (
+        'inspect_types',
+        ['layer-compute', 'graph-capture'],
+        False,
+    )
+
+
+def test_reply_body_strips_think_block_before_fenced_yaml():
+    reply = (
+        "<think>Thinking through the 16 checks...\n"
+        "```yaml\nnot: this\n```\n"
+        "</think>\n"
+        "Here is the compiled decision:\n"
+        "```yaml\n"
+        "schema: intent.decision/1\n"
+        "status: compiled\n"
+        "```\n"
+    )
+    yaml_text, parsed, req_types, err = ic.parse_decision_reply(reply)
+    assert err is None
+    assert req_types is None
+    assert parsed == {'schema': 'intent.decision/1', 'status': 'compiled'}
+    assert 'schema: intent.decision/1' in yaml_text
