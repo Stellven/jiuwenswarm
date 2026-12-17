@@ -1365,3 +1365,137 @@ def test_issue_471_connect_lab_modal_and_default_model_ordering(browser, cockpit
         assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width,height", VIEWPORTS.values())
+def test_issue_477_simple_3step_optimize_my_model(browser, cockpit_client, width, height):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page_errors, console_errors = [], []
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    upstream = cockpit_client.get("/api/factory/cockpit/snapshot").json()
+    upstream["cdr_waves"] = {
+        "waves": [
+            {
+                "wave_id": "wave-simple-1",
+                "label": "Granite Verified",
+                "objective": "Speed up Granite",
+                "dimension_shape": "4x1x2",
+                "target_profile": "bluezone-sm89",
+                "model": "IBM Granite-4.0-H-Tiny",
+                "parent_winner": None,
+                "disjoint": True,
+                "tlc_passed": True,
+                "updated_at": 1797450000,
+                "updated_at_iso": "2026-12-16T12:00:00Z",
+                "files": [],
+                "stock_baseline_decode": 298.6,
+                "best_candidate_id": "cand-win",
+                "best_quant": "Q2_K",
+                "best_decode_tok_s": 586.0,
+                "best_speedup_x": 1.96,
+                "best_vram_mib": 3200,
+                "evaluated_count": 8,
+                "total_candidates": 8,
+                "pruned_count": 0,
+                "candidates": [{"id": "cand-win", "quant": "Q2_K", "control": False, "evaluated": True, "decode_tok_s": 586.0, "ttft_ms": 42.0, "vram_peak_mib": 3200, "speedup_x": 1.96, "ci95": None, "comparison_baseline": None, "comparison_text": "", "parity": True, "stage1": True, "eligible": True, "is_pareto": True, "stack": {"C": "", "D": "", "R": ""}, "source": "lab"}],
+                "pruned_decisions": [],
+            }
+        ],
+        "carryover_progression": [],
+        "active_profile": {"target_profile": "bluezone-sm89", "model": "IBM Granite-4.0-H-Tiny", "source": "cdr_waves"},
+    }
+    upstream["continuous_runs"] = {"active_campaign_id": None, "campaigns": []}
+    submissions = []
+
+    def serve(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.url.startswith(OFFLINE_TRACK_B):
+            route.fulfill(json={"runs": []})
+            return
+        if path == "/api/factory/cockpit/snapshot":
+            route.fulfill(json=upstream)
+            return
+        if path == "/api/factory/cockpit/models":
+            route.fulfill(json={
+                "schema": "factory.model-catalog/1",
+                "targets": [{"target_profile": "bluezone-sm89", "label": "Bluezone sm_89"}],
+                "models": [
+                    {"model_id": "model/granite-4.0-h-tiny", "label": "IBM Granite-4.0-H-Tiny", "architecture": "hybrid-moe", "source": "pack_catalog", "compatible_targets": ["bluezone-sm89"], "packs": []},
+                    {"model_id": "model/lfm2.5-24b-a2b", "label": "LFM2.5-24B-A2B", "architecture": "hybrid-moe", "source": "pack_catalog", "compatible_targets": ["bluezone-sm89"], "packs": []},
+                ],
+            })
+            return
+        if path == "/api/factory/cockpit/continuous-runs" and req.method == "POST":
+            body = req.post_data_json or {}
+            submissions.append(body)
+            camp = {
+                "schema": "factory.continuous-run/1",
+                "campaign_id": "crun-simple-477",
+                "prompt": body.get("prompt", ""),
+                "target_profile": body.get("target_profile", "bluezone-sm89"),
+                "dimension_shape": body.get("dimension_shape", {"C": 4, "D": 1, "R": 2}),
+                "iterations_k": body.get("iterations_k", 1),
+                "deliveries_per_run": body.get("deliveries_per_run", 8),
+                "total_deliveries_budget": 8,
+                "carry_over_best": True,
+                "initial_parent_winner": None,
+                "status": "running",
+                "phase": "Planner",
+                "current_iteration": 1,
+                "completed_iterations": 0,
+                "stop_after_current": False,
+                "created_at": 1797450000,
+                "created_at_iso": "2026-12-16T12:00:00Z",
+                "updated_at": 1797450001,
+                "updated_at_iso": "2026-12-16T12:00:01Z",
+                "iterations": [],
+            }
+            upstream["continuous_runs"] = {"active_campaign_id": camp["campaign_id"], "campaigns": [camp]}
+            route.fulfill(json=camp)
+            return
+        response = cockpit_client.get(path)
+        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers.get("content-type"))
+
+    context.route("**/*", serve)
+    try:
+        # 1) Navigate from Dev Cockpit -> Simple Mode (Optimize My Model)
+        page.goto(OFFLINE_ORIGIN, wait_until="domcontentloaded")
+        page.get_by_test_id("cockpit-simple-mode-btn").click()
+        expect(page.get_by_test_id("optimize-my-model-view")).to_be_visible()
+        expect(page.get_by_test_id("optimize-model-select")).to_have_value("model/granite-4.0-h-tiny")
+        expect(page.get_by_test_id("optimize-target-select")).to_have_value("bluezone-sm89")
+        # Zero C/D/R jargon or mock SVGs
+        body_text = page.locator("body").inner_text()
+        assert "prepare_env" not in body_text and "C × D × R" not in body_text
+
+        # 2) Chat-driven Intent Compiler clarification on conflicting quants -> 1-click resolve
+        page.get_by_test_id("optimize-chat-input").fill("Speed up Granite with Q4_K_M and Q2_K on Bluezone")
+        page.get_by_test_id("optimize-chat-send-btn").click()
+        expect(page.get_by_test_id("optimize-clarification-choices")).to_be_visible()
+        page.get_by_test_id("optimize-clarification-choices").locator("button").first.click()
+
+        # 3) Verified Before vs After results card (Step 3)
+        expect(page.get_by_test_id("optimize-before-toks")).to_contain_text("298.6")
+        expect(page.get_by_test_id("optimize-after-toks")).to_contain_text("586.0")
+        expect(page.get_by_test_id("optimize-speedup-x")).to_contain_text("1.96×")
+        expect(page.get_by_test_id("optimize-parity-badge")).to_contain_text("Parity Verified")
+
+        # 4) Click Start Optimization -> hits /api/factory/cockpit/continuous-runs & updates Step 2 progress
+        page.get_by_test_id("optimize-start-btn").click()
+        expect(page.get_by_test_id("optimize-launch-status")).to_be_visible()
+        expect(page.get_by_test_id("optimize-progress-badge")).to_contain_text("Designing Optimizations")
+        assert len(submissions) == 1 and submissions[0]["model_id"] == "model/granite-4.0-h-tiny"
+
+        # 5) Open Developer Cockpit link navigates cleanly back to Dev Cockpit
+        page.get_by_test_id("optimize-open-dev-cockpit").click()
+        expect(page.get_by_test_id("cockpit-nav-overview")).to_be_visible()
+        assert not page_errors and not console_errors, (page_errors, console_errors)
+        assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    finally:
+        context.close()
