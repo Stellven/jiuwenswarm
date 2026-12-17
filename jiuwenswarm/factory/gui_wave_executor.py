@@ -1094,6 +1094,32 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
     return build, binary
 
 
+_MAX_CDR_CACHE_ENTRIES = 16
+
+
+def _prune_cdr_build_cache(cache_root, keep_names, *, max_entries=_MAX_CDR_CACHE_ENTRIES):
+    """Bound cross-wave .cdr-build-cache entries by evicting oldest inactive directories."""
+    if not cache_root.is_dir():
+        return
+    entries = []
+    for child in cache_root.iterdir():
+        if child.name in keep_names or child.name == 'ccache' or child.suffix == '.lock':
+            continue
+        if not child.is_dir():
+            continue
+        try:
+            entries.append((child.stat().st_mtime, child))
+        except OSError:
+            continue
+    overflow = len(entries) + len(keep_names) - max_entries
+    if overflow <= 0:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, stale in entries[:overflow]:
+        shutil.rmtree(stale, ignore_errors=True)
+        stale.with_suffix('.lock').unlink(missing_ok=True)
+
+
 def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False):
     """Reuse Lab build receipts across waves and stage one app per source in this wave."""
     from functools import partial
@@ -1110,8 +1136,9 @@ def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, 
         f"{cuda.resolve()}\0{lab_build.sha256_file(cuda / 'bin/nvcc')}".encode()
     ).hexdigest()
     cache_root = builds.parent.parent / '.cdr-build-cache' / cuda_signature
-    ccache = warm_cache / 'ccache'
-    ccache.mkdir(mode=0o700)
+    cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    ccache = cache_root / 'ccache'
+    ccache.mkdir(mode=0o700, exist_ok=True)
     workers = min(2, len(owners), os.cpu_count() or 1)
     jobs = min(14, (os.cpu_count() or 1) // workers)
 
@@ -1125,17 +1152,24 @@ def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, 
         return {'receipt': receipt}
 
     sources = {}
+    keep_names = set()
     for (base, tree), row in owners.items():
-        cache = cache_root / f'{tree}-{base}'
+        name = f'{tree}-{base}'
+        keep_names.add(name)
+        cache = cache_root / name
         sources[row['id']] = partial(stage, row, cache)
     results = cdr_fast_build.build_unique_sources_parallel(
         sources, cache_root=cache_root, max_workers=workers,
     )['builds']
+    errors = {}
     for key, row in owners.items():
         result = results[row['id']]
         if result['ok']:
             compiled[key] = row['id'], result['receipt']
-    return {cid: result['error'] for cid, result in results.items() if not result['ok']}
+        else:
+            errors[key] = result['error']
+    _prune_cdr_build_cache(cache_root, keep_names)
+    return errors
 
 
 def _unique_launches(contenders):
@@ -1678,8 +1712,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         _verify_delivery_bundle(row, row['bundle'])
         # A managed screen can share an immutable app, never a measurement receipt.
         try:
-            if row['id'] in prebuild_errors:
-                raise RuntimeError(prebuild_errors[row['id']])
+            source_key = (row['source']['base_commit'], row['source']['head_tree'])
+            if source_key in prebuild_errors:
+                raise RuntimeError(prebuild_errors[source_key])
             mode = 'fresh' if measured else 'managed' if managed_runtime else None
             build, binary = await asyncio.to_thread(
                 _stage_build, row, builds, warm_cache, cuda, mode, compiled, release=release, resident=resident)

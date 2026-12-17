@@ -41,11 +41,18 @@ def run_cdr_filter_pipeline(deliveries, *, wave_id, target_profile, deliveries_b
             patches.add(patch['sha256'])
         runtime = delivery.get('runtime') or {}
         speculation = runtime.get('speculation') or {}
+        spec_k = int(speculation.get('batch') or 1) if speculation.get('mode') else 1
+        spec_al = (
+            float(speculation.get('acceptance_length') or speculation.get('speculative_al') or 1.55)
+            if spec_k > 1
+            else 1.0
+        )
         quant = delivery.get('quant') or pack.get('quant_family')
         prediction = perf_predictor.predict_candidate(
             dict(pack, quant_family=quant),
             target_profile=target_profile,
-            speculative_k=(speculation.get('batch') or 1) if speculation.get('mode') else 1,
+            speculative_k=spec_k,
+            speculative_al=spec_al,
         )
         runtime_choice = delivery.get('cell') or speculation.get('mode') or delivery.get('arm') or 'stock'
         if runtime and not delivery.get('cell'):
@@ -347,8 +354,8 @@ def attach_lab_effectiveness(
             for tier in ('tier2', 'tier1', 'screen'):
                 samples = (lab.get('gpu_results') or {}).get(tier) or ()
                 rates = [sample.get('decode_tok_s') for sample in samples]
-                if len(rates) == 2 and all(type(rate) in (int, float) and math.isfinite(rate) and rate > 0
-                                           for rate in rates):
+                if rates and all(type(rate) in (int, float) and math.isfinite(rate) and rate > 0
+                                 for rate in rates):
                     actual = mean(rates)
                     row['actual_tier'] = tier
                     break

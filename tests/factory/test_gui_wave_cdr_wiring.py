@@ -46,7 +46,7 @@ def test_completed_wave_writes_cdr_artifacts_readable_by_cockpit(tmp_path, exist
     assert [report['funnel'][key] for key in ('after_traits', 'after_ledger', 'selected_top_k')] == [2, 2, 2]
     assert report['effectiveness']['measured_count'] == 2
     rows = report['matrix']
-    assert rows[0]['predicted_tok_s'] > rows[1]['predicted_tok_s'] > 0
+    assert rows[1]['predicted_tok_s'] > rows[0]['predicted_tok_s'] > 0
     assert [row['actual_tok_s'] for row in rows] == [247.5, 212]
     assert rows[1]['actual_tier'] == 'screen'
     assert report['heatmap']['cells'][0]['actual_tok_s'] == 247.5
@@ -86,7 +86,7 @@ def test_shared_tree_builds_once_and_keeps_distinct_runtime_arms(tmp_path, monke
         assert bundle != row['bundle'] and readonly == (bundle, cuda) and toolkit == cuda
         assert cache.parent.parent == tmp_path / '.cdr-build-cache'
         assert cache.name == f"{row['source']['head_tree']}-{base}"
-        assert ccache.name == 'ccache' and writable == (cache, ccache)
+        assert ccache == cache.parent / 'ccache' and writable == (cache, ccache)
         app = cache / 'app'
         binary = app / 'llama-server'
         # Model the isolated Lab's receipt-backed cache using its on-disk app.
@@ -132,3 +132,34 @@ def test_managed_build_rejects_changed_bundle_before_calling_builder(tmp_path, m
     monkeypatch.setattr(executor, 'lab_python', lambda *args, **kw: pytest.fail('Called builder with a changed bundle'))
     with pytest.raises(ValueError, match='changed after batch admission'):
         executor._stage_build(row, builds, warm, tmp_path, 'managed', {})
+
+
+def test_failed_shared_source_prebuild_is_keyed_by_source_tree(tmp_path, monkeypatch):
+    cuda = tmp_path / 'cuda'
+    nvcc = cuda / 'bin/nvcc'
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_bytes(b'cuda-toolchain')
+    base, broken = '1' * 40, '9' * 40
+    deliveries = [
+        {'id': cid, 'source': {'base_commit': base, 'head_tree': broken}, 'bundle': tmp_path / cid, 'runtime': rt}
+        for cid, rt in [('arm-a', {}), ('arm-b', {'launch': {'--ubatch-size': '256'}})]
+    ]
+    for row in deliveries:
+        row['bundle'].write_text(row['id'])
+        row['bundle_sha256'] = lab_build.sha256_file(row['bundle'])
+    calls = []
+
+    def failing_builder(*args, **kwargs):
+        calls.append(args)
+        raise RuntimeError('nvcc compile failed')
+
+    monkeypatch.setattr(executor, 'lab_python', failing_builder)
+    builds = tmp_path / 'wave-fail' / 'builds'
+    warm = builds / '.warm-cache'
+    warm.mkdir(parents=True)
+    compiled = {}
+    errors = executor._prebuild_shared_sources(deliveries, builds, warm, cuda, compiled)
+    assert (base, broken) in errors
+    assert 'nvcc compile failed' in errors[(base, broken)]
+    assert len(calls) == 1
+    assert compiled == {}
