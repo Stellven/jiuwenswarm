@@ -238,3 +238,98 @@ def test_desktop_requires_launch_session_for_lab_reads(tmp_path, monkeypatch):
         assert reads == [True]
 
     asyncio.run(check())
+
+
+def test_thin_desktop_proxies_cockpit_get_and_post_to_studio(tmp_path, monkeypatch):
+    monkeypatch.setenv('JIUWENSWARM_HOME', str(tmp_path / 'home'))
+    from deploy.factory import cockpit_tailnet_server
+
+    (tmp_path / 'index.html').write_text('<html><head></head></html>', encoding='utf-8')
+    seen: list[tuple[str, str, bytes | None]] = []
+
+    class UpstreamConnection:
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ('bluezone.test', 19210)
+
+        def request(self, method, path, body=None, headers=None):
+            seen.append((method, path, body))
+            assert 'host' not in (headers or {})
+            assert 'cookie' not in (headers or {})
+
+        def getresponse(self):
+            resp = BytesIO(b'{"ok":true,"source":"remote-linux"}')
+            resp.status = 200
+            resp.getheaders = lambda: [('content-type', 'application/json')]
+            return resp
+
+        def close(self):
+            pass
+
+    async def call_inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(cockpit_tailnet_server.http.client, 'HTTPConnection', UpstreamConnection)
+    monkeypatch.setattr(cockpit_tailnet_server, 'asyncio', SimpleNamespace(to_thread=call_inline))
+    app = cockpit_desktop.create_desktop_app(
+        dist_dir=tmp_path, studio_url='http://bluezone.test:19210', allow_writes=True,
+    )
+    token = app.state.desktop_launch_token
+    assert token
+
+    async def check():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1', follow_redirects=True,
+        ) as client:
+            health = (await client.get('/healthz')).json()
+            assert health['remote_cockpit_proxy'] is True
+            assert (await client.get('/', params={'launch_token': token})).status_code == 200
+            r_get = await client.get('/api/factory/cockpit/overview')
+            assert r_get.status_code == 200
+            assert r_get.json() == {'ok': True, 'source': 'remote-linux'}
+            r_post = await client.post(
+                '/api/factory/cockpit/waves/launch',
+                content=b'{"model_id":"lfm2.5-24b-a2b"}',
+                headers={'content-type': 'application/json', 'origin': 'http://127.0.0.1'},
+            )
+            assert r_post.status_code == 200
+            assert r_post.json() == {'ok': True, 'source': 'remote-linux'}
+
+    asyncio.run(check())
+    assert seen == [
+        ('GET', '/api/factory/cockpit/overview', None),
+        ('POST', '/api/factory/cockpit/waves/launch', b'{"model_id":"lfm2.5-24b-a2b"}'),
+    ]
+
+
+def test_thin_desktop_returns_502_when_remote_studio_unreachable(tmp_path, monkeypatch):
+    monkeypatch.setenv('JIUWENSWARM_HOME', str(tmp_path / 'home'))
+    from deploy.factory import cockpit_tailnet_server
+
+    (tmp_path / 'index.html').write_text('<html><head></head></html>', encoding='utf-8')
+
+    class BrokenConnection:
+        def __init__(self, host, port, timeout):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            raise ConnectionRefusedError('refused')
+
+        def close(self):
+            pass
+
+    async def call_inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(cockpit_tailnet_server.http.client, 'HTTPConnection', BrokenConnection)
+    monkeypatch.setattr(cockpit_tailnet_server, 'asyncio', SimpleNamespace(to_thread=call_inline))
+    app = cockpit_desktop.create_desktop_app(
+        dist_dir=tmp_path, studio_url='http://bluezone.test:19210',
+    )
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://127.0.0.1') as client:
+            resp = await client.get('/api/factory/cockpit/overview')
+            assert resp.status_code == 502
+            assert 'ConnectionRefusedError' in resp.json()['detail']
+
+    asyncio.run(check())

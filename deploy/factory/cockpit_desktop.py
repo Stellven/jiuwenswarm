@@ -85,6 +85,7 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
         dist_dir=dist, studio_url=studio_url, lab_url=lab_url or '',
         use_lab_credentials=bool(lab_url), rsi_url='', read_only=not allow_writes,
         session_operator=allow_writes,
+        remote_cockpit_proxy=bool(studio_url and not lab_url),
     )
     launch_token = secrets.token_urlsafe(24) if lab_url or allow_writes else None
     app.state.desktop_launch_token = launch_token

@@ -76,22 +76,36 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def _proxy_get(conn: http.client.HTTPConnection, path_with_query: str, headers: dict[str, str]) -> tuple[int, list[tuple[str, str]], bytes]:
+def _proxy_request(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path_with_query: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+) -> tuple[int, list[tuple[str, str]], bytes]:
     try:
         fwd = {
             k: v for k, v in headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != 'host'
+            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() not in {'host', 'content-length'}
         }
-        conn.request('GET', path_with_query, headers=fwd)
+        if body is not None:
+            fwd['content-length'] = str(len(body))
+            conn.request(method, path_with_query, body=body, headers=fwd)
+        else:
+            conn.request(method, path_with_query, headers=fwd)
         resp = conn.getresponse()
-        body = resp.read()
+        resp_body = resp.read()
         resp_headers = [
             (k, v) for k, v in resp.getheaders()
             if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != 'content-length'
         ]
-        return resp.status, resp_headers, body
+        return resp.status, resp_headers, resp_body
     finally:
         conn.close()
+
+
+def _proxy_get(conn: http.client.HTTPConnection, path_with_query: str, headers: dict[str, str]) -> tuple[int, list[tuple[str, str]], bytes]:
+    return _proxy_request(conn, 'GET', path_with_query, headers)
 
 
 def default_dist_dir() -> Path:
@@ -143,6 +157,7 @@ def create_cockpit_app(
     read_only: bool = True,
     release_gate: bool = False,
     session_operator: bool = False,
+    remote_cockpit_proxy: bool = False,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
@@ -164,7 +179,8 @@ def create_cockpit_app(
     ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
-    wave_executor = None if read_only else WaveExecutor()
+    thin_remote_proxy = bool(remote_cockpit_proxy and studio)
+    wave_executor = None if (read_only or thin_remote_proxy) else WaveExecutor()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -208,57 +224,63 @@ def create_cockpit_app(
     if extra_roots:
         os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
 
-    # Pure service instances read configured FACTORY_*_ROOT directories without invoking
-    # production_studio.attach(app), so they never conflict with factory-production-studio.service.
-    factory_service = FactoryHttpService()
-    intent_service = FactoryIntentService()
-    planner_service = FactoryPlannerService()
-    scheduler_service = FactorySchedulerService(factory_service=factory_service)
-    scheduler_service.bind_factory_service(factory_service)
+    if not thin_remote_proxy:
+        # Pure service instances read configured FACTORY_*_ROOT directories without invoking
+        # production_studio.attach(app), so they never conflict with factory-production-studio.service.
+        factory_service = FactoryHttpService()
+        intent_service = FactoryIntentService()
+        planner_service = FactoryPlannerService()
+        scheduler_service = FactorySchedulerService(factory_service=factory_service)
+        scheduler_service.bind_factory_service(factory_service)
 
-    lab_adapter = LabBridgeAdapter(
-        manager_url=lab_url if lab_url is not None else (os.environ.get('FACTORY_LAB_MANAGER_URL') or None),
-        token='' if read_only and not use_lab_credentials else None,
-    )
-    rsi_adapter = RsiBridgeAdapter(
-        cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
-        operations_dir=rsi_ops_dir,
-        operator_token='' if read_only else None,
-    )
-
-    cockpit_service = attach_cockpit_routes(
-        app,
-        intent_service=intent_service,
-        planner_service=planner_service,
-        scheduler_service=scheduler_service,
-        factory_service=factory_service,
-        lab_adapter=lab_adapter,
-        rsi_adapter=rsi_adapter,
-        wave_executor=wave_executor,
-    )
-    if release_gate:
-        from jiuwenswarm.factory.release_gate.http import attach_release
-
-        attach_release(
-            app, controller=cockpit_service.continuous_controller, wave_root=wave_executor.root,
-            dist=resolved_dist, token=os.environ.get('COCKPIT_RELEASE_TOKEN', '').encode(),
-            rsi_ops_dir=rsi_ops_dir,
+        lab_adapter = LabBridgeAdapter(
+            manager_url=lab_url if lab_url is not None else (os.environ.get('FACTORY_LAB_MANAGER_URL') or None),
+            token='' if read_only and not use_lab_credentials else None,
         )
+        rsi_adapter = RsiBridgeAdapter(
+            cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
+            operations_dir=rsi_ops_dir,
+            operator_token='' if read_only else None,
+        )
+
+        cockpit_service = attach_cockpit_routes(
+            app,
+            intent_service=intent_service,
+            planner_service=planner_service,
+            scheduler_service=scheduler_service,
+            factory_service=factory_service,
+            lab_adapter=lab_adapter,
+            rsi_adapter=rsi_adapter,
+            wave_executor=wave_executor,
+        )
+        if release_gate:
+            from jiuwenswarm.factory.release_gate.http import attach_release
+
+            attach_release(
+                app, controller=cockpit_service.continuous_controller, wave_root=wave_executor.root,
+                dist=resolved_dist, token=os.environ.get('COCKPIT_RELEASE_TOKEN', '').encode(),
+                rsi_ops_dir=rsi_ops_dir,
+            )
 
     @app.get('/healthz')
     async def healthz() -> dict[str, Any]:
         return {
             'status': 'ok',
             'read_only': read_only,
+            'remote_cockpit_proxy': thin_remote_proxy,
             'dist_available': index_html.is_file(),
             'studio_socket_available': bool(resolved_socket and resolved_socket.exists()),
         }
 
-    # The target catalog is local to this checkout and does not require Studio's socket.
-    app.get('/api/factory/intent/targets')(intent_service.targets)
+    if not thin_remote_proxy:
+        # The target catalog is local to this checkout and does not require Studio's socket.
+        app.get('/api/factory/intent/targets')(intent_service.targets)
 
-    # Embedded Intent / Planner / Scheduler / Runs / Capsules use Studio reads.
-    @app.get('/api/factory/{subpath:path}')
+    # Embedded Intent / Planner / Scheduler / Runs / Capsules use Studio reads,
+    # and thin-client desktop mode proxies all /api/factory/* (including /cockpit/*) to studio_url.
+    proxy_methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] if thin_remote_proxy else ['GET']
+
+    @app.api_route('/api/factory/{subpath:path}', methods=proxy_methods)
     async def proxy_factory_read(subpath: str, request: Request) -> Response:
         path = request.scope.get('raw_path') or request.url.path.encode()
         if _UNSAFE_STUDIO_PATH.search(path):
@@ -275,7 +297,7 @@ def create_cockpit_app(
         if studio:
             raw_path = studio_prefix + normalized
             connection = http.client.HTTPSConnection if studio.scheme == 'https' else http.client.HTTPConnection
-            conn = connection(studio.hostname, studio.port, timeout=15)
+            conn = connection(studio.hostname, studio.port, timeout=30 if thin_remote_proxy else 15)
         elif resolved_socket is not None and resolved_socket.exists():
             raw_path = normalized
             conn = _UnixHTTPConnection(str(resolved_socket))
@@ -283,14 +305,28 @@ def create_cockpit_app(
             raise HTTPException(404, 'Production Studio is not configured for non-cockpit factory routes')
         if request.url.query:
             raw_path = f'{raw_path}?{request.url.query}'
+        fwd_headers = {
+            key: value for key, value in request.headers.items()
+            if read_only or key.lower() != 'authorization'
+        }
         try:
-            status_code, resp_headers, body = await asyncio.to_thread(
-                _proxy_get,
-                conn,
-                raw_path,
-                {key: value for key, value in request.headers.items()
-                 if read_only or key != 'authorization'},
-            )
+            if request.method.upper() == 'GET':
+                status_code, resp_headers, body = await asyncio.to_thread(
+                    _proxy_get,
+                    conn,
+                    raw_path,
+                    fwd_headers,
+                )
+            else:
+                req_body = await request.body()
+                status_code, resp_headers, body = await asyncio.to_thread(
+                    _proxy_request,
+                    conn,
+                    request.method.upper(),
+                    raw_path,
+                    fwd_headers,
+                    req_body,
+                )
         except (OSError, http.client.HTTPException) as exc:
             raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
         response = Response(content=body, status_code=status_code)
