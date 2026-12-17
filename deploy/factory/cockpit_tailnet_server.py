@@ -142,6 +142,7 @@ def create_cockpit_app(
     extra_stores: list[Path] | None = None,
     read_only: bool = True,
     release_gate: bool = False,
+    session_operator: bool = False,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
@@ -158,7 +159,9 @@ def create_cockpit_app(
         raise ValueError('Release Cockpit needs --allow-writes and an explicit campaign root')
 
     operator_token = ''
-    if not read_only and (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')):
+    if not read_only and not session_operator and (
+        os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')
+    ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
     wave_executor = None if read_only else WaveExecutor()
@@ -185,11 +188,15 @@ def create_cockpit_app(
                 )
             return await call_next(request)
 
-    elif expected_auth is not None and not release_gate:
+    elif (expected_auth is not None or session_operator) and not release_gate:
         @app.middleware('http')
         async def _authenticate_operator(request: Request, call_next: Any) -> Response:
             if request.url.path == '/healthz':
                 return await call_next(request)
+            if session_operator:
+                if getattr(request.state, 'cockpit_operator_authenticated', False):
+                    return await call_next(request)
+                return JSONResponse(status_code=401, content={'detail': 'Cockpit desktop session required.'})
             scheme, _, credential = request.headers.get('authorization', '').partition(' ')
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
@@ -308,7 +315,9 @@ def create_cockpit_app(
                 cache_control = 'public, max-age=31536000, immutable' if rel.startswith('assets/') else 'no-cache'
                 return FileResponse(candidate, media_type=media_type, headers={'Cache-Control': cache_control})
         html = await asyncio.to_thread(index_html.read_text, encoding='utf-8')
-        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if expected_auth and not release_gate else '')
+        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if (
+            expected_auth or session_operator
+        ) and not release_gate else '')
         html = html.replace('<head>', f'<head>{meta}', 1)
         return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
 

@@ -66,7 +66,8 @@ def resolve_urls(
 
 
 def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = None,
-                       studio_url: str | None = None, model_url: str | None = None):
+                       studio_url: str | None = None, model_url: str | None = None,
+                       allow_writes: bool = False):
     from starlette.datastructures import MutableHeaders
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import Request
@@ -81,10 +82,11 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
     if not (dist / 'index.html').is_file():
         raise ValueError(f'Frontend build missing at {dist}. Run npm run build in the frontend directory.')
     app = create_cockpit_app(
-        dist_dir=dist, studio_url=studio_url, lab_url=lab_url,
-        use_lab_credentials=lab_url is not None, rsi_url='',
+        dist_dir=dist, studio_url=studio_url, lab_url=lab_url or '',
+        use_lab_credentials=bool(lab_url), rsi_url='', read_only=not allow_writes,
+        session_operator=allow_writes,
     )
-    launch_token = secrets.token_urlsafe(24) if lab_url is not None else None
+    launch_token = secrets.token_urlsafe(24) if lab_url or allow_writes else None
     app.state.desktop_launch_token = launch_token
     if launch_token is not None:
         expected = launch_token.encode()
@@ -106,6 +108,17 @@ def create_desktop_app(*, dist_dir: Path | None = None, lab_url: str | None = No
                         await response(scope, receive, send)
                         return
                 elif secrets.compare_digest(request.cookies.get(cookie_name, '').encode(), expected):
+                    if allow_writes and request.method not in {'GET', 'HEAD', 'OPTIONS'}:
+                        origin = request.headers.get('origin')
+                        expected_origin = f'{request.url.scheme}://{request.url.netloc}'
+                        if (origin is not None and origin != expected_origin
+                                or request.headers.get('sec-fetch-site') not in {None, 'same-origin', 'none'}):
+                            response = JSONResponse({'detail': 'Writes require the Cockpit origin.'},
+                                                    status_code=403, headers=private_headers)
+                            await response(scope, receive, send)
+                            return
+                    if allow_writes:
+                        request.state.cockpit_operator_authenticated = True
                     # Keep desktop session credentials out of Studio proxy requests.
                     cookies = [part.strip() for header in request.headers.getlist('cookie') for part in header.split(';')
                                if not part.strip().startswith(_SESSION_COOKIE_PREFIX)]
@@ -161,16 +174,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--dist', type=Path, help='Path to the built frontend dist directory.')
     for name in _URL_ENV:
         parser.add_argument('--' + name.replace('_', '-'))
+    parser.add_argument('--allow-writes', action='store_true', help='Enable writes for this desktop session.')
     args = parser.parse_args(argv)
     try:
-        app = create_desktop_app(dist_dir=args.dist, **resolve_urls(args, load_config()))
+        urls = resolve_urls(args, load_config())
+        if urls['lab_url']:
+            os.environ[_URL_ENV['lab_url']] = urls['lab_url']
+        app = create_desktop_app(dist_dir=args.dist, allow_writes=args.allow_writes, **urls)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
     import uvicorn
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(('127.0.0.1', 0))
+        try:
+            listener.bind(('127.0.0.1', 5175))
+        except OSError as exc:
+            parser.error(f'Cannot listen on 127.0.0.1:5175 ({exc})')
         listener.listen()
         port = listener.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(
