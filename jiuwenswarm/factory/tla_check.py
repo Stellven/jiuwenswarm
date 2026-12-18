@@ -342,6 +342,7 @@ def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
     java, jar = tools()
     started = time.time()
     effective_timeout = TIMEOUT_S if timeout is None else timeout
+    metadir = Path(directory) / ('states-' + cfg_name)
     try:
         result = subprocess.run(
             _tlc_command(java, jar, directory, cfg_name, module, workers='auto'),
@@ -350,7 +351,9 @@ def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
     except subprocess.TimeoutExpired as exc:
         parts = [p.decode('utf-8', 'replace') if isinstance(p, bytes) else (p or '') for p in (exc.stdout, exc.stderr)]
         output, timed_out = ''.join(parts), True
-    (directory / (cfg_name + '.out')).write_text(output, encoding='utf-8')
+    finally:
+        shutil.rmtree(metadir, ignore_errors=True)
+    (Path(directory) / (cfg_name + '.out')).write_text(output, encoding='utf-8')
     return output, timed_out, round(time.time() - started, 2)
 
 

@@ -25,13 +25,23 @@ def test_parse_dimension_shape(spec, expected):
 
 
 @pytest.mark.parametrize('spec', [
-    None, [], '4x4', '4x4 1', '4x-4x1', '4x0x1', {'C': 4, 'D': 4},
+    None, [], {}, '4x4 1', '4x-4x1', '4x0x1', '100x100x100',
     {'C': 4, 'compute': 4, 'R': 1}, {'C': 4, 'D': 4, 'R': True},
-    {'C': 4, 'D': 4.0, 'R': 1}, {'C': 4, 'D': 4, 'R': 1, 'X': 2},
+    {'C': 4, 'D': 4.0, 'R': 1}, {'C': 100, 'D': 100, 'R': 100},
 ])
 def test_reject_invalid_dimension_shape(spec):
     with pytest.raises(ValueError, match='dimension_shape'):
         scheduler.parse_dimension_shape(spec)
+
+
+@pytest.mark.parametrize(('spec', 'expected'), [
+    ('4x4', {'axis_0': 4, 'axis_1': 4}),
+    ('2x4x4x2', {'axis_0': 2, 'axis_1': 4, 'axis_2': 4, 'axis_3': 2}),
+    ({'C': 4, 'D': 4}, {'C': 4, 'D': 4}),
+    ({'C': 4, 'D': 4, 'R': 1, 'X': 2}, {'C': 4, 'D': 4, 'R': 1, 'X': 2}),
+])
+def test_parse_dimension_shape_n_axis(spec, expected):
+    assert scheduler.parse_dimension_shape(spec) == expected
 
 
 def slot(name, *options, dimension=None):

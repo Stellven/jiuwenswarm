@@ -10,9 +10,8 @@ Architecture:
   standalone Cockpit mode, with SPA fallback for Factory deep links.
 - Mounts ``/api/factory/cockpit/*`` directly via ``attach_cockpit_routes`` reading live Loop 1
   Factory roots, Loop 2 Lab Manager (``:19220``), and Loop 3 RSI Cockpit (``:19207``).
-- Proxies other ``/api/factory/*`` reads to the existing production Studio Unix socket (when
-  configured via ``--studio-socket``) so embedded Intent / Planner / Scheduler views also show
-  live production state.
+- Proxies other ``/api/factory/*`` reads to Studio over HTTP or a local Unix socket so embedded
+  Intent / Planner / Scheduler views also show live production state.
 - Enforces read-only mode by default (blocking mutating ``POST``/``PUT``/``PATCH``/``DELETE``
   requests to ``/api/*``) so team viewers on Tailscale cannot trigger unintended mutations.
 """
@@ -27,9 +26,12 @@ import hmac
 import logging
 import mimetypes
 import os
+import posixpath
+import re
 import socket
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -55,6 +57,9 @@ _HOP_BY_HOP_HEADERS = {
 }
 _FRESH_BLUEZONE_META = '<meta name="jiuwen-cockpit-fresh-bluezone" content="enabled">'
 _COCKPIT_MODE_META = '<meta name="jiuwen-app-mode" content="tailnet-cockpit">'
+_FRONTEND_MEDIA_TYPES = {'.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript'}
+# Reject encoded percent signs as well, so a downstream decode cannot reveal another escape.
+_UNSAFE_STUDIO_PATH = re.compile(rb'\.\.|[\\?#\x00-\x20\x7f-\xff]|%(?:2e|2f|5c|25)', re.IGNORECASE)
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -71,24 +76,36 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def _proxy_unix_get(socket_path: Path, path_with_query: str, headers: dict[str, str], *, timeout: float = 15.0) -> tuple[int, list[tuple[str, str]], bytes]:
-    conn = _UnixHTTPConnection(str(socket_path), timeout=timeout)
+def _proxy_request(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path_with_query: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+) -> tuple[int, list[tuple[str, str]], bytes]:
     try:
         fwd = {
             k: v for k, v in headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != 'host'
+            if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() not in {'host', 'content-length'}
         }
-        fwd['Host'] = 'localhost'
-        conn.request('GET', path_with_query, headers=fwd)
+        if body is not None:
+            fwd['content-length'] = str(len(body))
+            conn.request(method, path_with_query, body=body, headers=fwd)
+        else:
+            conn.request(method, path_with_query, headers=fwd)
         resp = conn.getresponse()
-        body = resp.read()
+        resp_body = resp.read()
         resp_headers = [
             (k, v) for k, v in resp.getheaders()
             if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != 'content-length'
         ]
-        return resp.status, resp_headers, body
+        return resp.status, resp_headers, resp_body
     finally:
         conn.close()
+
+
+def _proxy_get(conn: http.client.HTTPConnection, path_with_query: str, headers: dict[str, str]) -> tuple[int, list[tuple[str, str]], bytes]:
+    return _proxy_request(conn, 'GET', path_with_query, headers)
 
 
 def default_dist_dir() -> Path:
@@ -131,25 +148,39 @@ def create_cockpit_app(
     *,
     dist_dir: Path | None = None,
     studio_socket: Path | None = None,
+    studio_url: str | None = None,
     lab_url: str | None = None,
+    use_lab_credentials: bool = False,
     rsi_url: str | None = None,
     rsi_ops_dir: Path | None = None,
     extra_stores: list[Path] | None = None,
     read_only: bool = True,
     release_gate: bool = False,
+    session_operator: bool = False,
+    remote_cockpit_proxy: bool = False,
 ) -> FastAPI:
     """Build the isolated OpenJiuwenSwarm Web + 3-Loop Cockpit ASGI application."""
     resolved_dist = (dist_dir or default_dist_dir()).resolve()
     index_html = resolved_dist / 'index.html'
-    resolved_socket = studio_socket.expanduser() if studio_socket else None
+    resolved_socket = studio_socket.expanduser() if os.name != 'nt' and studio_socket else None
+    studio = urlsplit(studio_url) if studio_url else None
+    if studio and (studio.scheme not in {'http', 'https'} or not studio.hostname
+                   or studio.port == 0 or studio.username is not None or studio.password is not None
+                   or studio.query or studio.fragment or any(char.isspace() for char in studio_url)
+                   or _UNSAFE_STUDIO_PATH.search(studio.path.encode())):
+        raise ValueError('Studio URL must be an HTTP(S) base URL with a safe path and no credentials, query, or fragment')
+    studio_prefix = posixpath.normpath('/' + studio.path.lstrip('/')).rstrip('/') if studio else ''
     if release_gate and (read_only or not os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT')):
         raise ValueError('Release Cockpit needs --allow-writes and an explicit campaign root')
 
     operator_token = ''
-    if not read_only and (os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')):
+    if not read_only and not session_operator and (
+        os.environ.get('COCKPIT_OPERATOR_TOKEN_FILE') or os.environ.get('COCKPIT_OPERATOR_TOKEN')
+    ):
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
-    wave_executor = None if read_only else WaveExecutor()
+    thin_remote_proxy = bool(remote_cockpit_proxy and studio)
+    wave_executor = None if (read_only or thin_remote_proxy) else WaveExecutor()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -173,11 +204,15 @@ def create_cockpit_app(
                 )
             return await call_next(request)
 
-    elif expected_auth is not None and not release_gate:
+    elif (expected_auth is not None or session_operator) and not release_gate:
         @app.middleware('http')
         async def _authenticate_operator(request: Request, call_next: Any) -> Response:
             if request.url.path == '/healthz':
                 return await call_next(request)
+            if session_operator:
+                if getattr(request.state, 'cockpit_operator_authenticated', False):
+                    return await call_next(request)
+                return JSONResponse(status_code=401, content={'detail': 'Cockpit desktop session required.'})
             scheme, _, credential = request.headers.get('authorization', '').partition(' ')
             if scheme.lower() != 'basic' or not hmac.compare_digest(credential.encode(), expected_auth):
                 return JSONResponse(status_code=401, content={'detail': 'Cockpit operator authentication required.'},
@@ -189,74 +224,118 @@ def create_cockpit_app(
     if extra_roots:
         os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
 
-    # Pure service instances read configured FACTORY_*_ROOT directories without invoking
-    # production_studio.attach(app), so they never conflict with factory-production-studio.service.
-    factory_service = FactoryHttpService()
-    intent_service = FactoryIntentService()
-    planner_service = FactoryPlannerService()
-    scheduler_service = FactorySchedulerService(factory_service=factory_service)
-    scheduler_service.bind_factory_service(factory_service)
+    if not thin_remote_proxy:
+        # Pure service instances read configured FACTORY_*_ROOT directories without invoking
+        # production_studio.attach(app), so they never conflict with factory-production-studio.service.
+        factory_service = FactoryHttpService()
+        intent_service = FactoryIntentService()
+        planner_service = FactoryPlannerService()
+        scheduler_service = FactorySchedulerService(factory_service=factory_service)
+        scheduler_service.bind_factory_service(factory_service)
 
-    lab_adapter = LabBridgeAdapter(
-        manager_url=lab_url if lab_url is not None else (os.environ.get('FACTORY_LAB_MANAGER_URL') or None),
-        token='' if read_only else None,
-    )
-    rsi_adapter = RsiBridgeAdapter(
-        cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
-        operations_dir=rsi_ops_dir,
-        operator_token='' if read_only else None,
-    )
-
-    cockpit_service = attach_cockpit_routes(
-        app,
-        intent_service=intent_service,
-        planner_service=planner_service,
-        scheduler_service=scheduler_service,
-        factory_service=factory_service,
-        lab_adapter=lab_adapter,
-        rsi_adapter=rsi_adapter,
-        wave_executor=wave_executor,
-    )
-    if release_gate:
-        from jiuwenswarm.factory.release_gate.http import attach_release
-
-        attach_release(
-            app, controller=cockpit_service.continuous_controller, wave_root=wave_executor.root,
-            dist=resolved_dist, token=os.environ.get('COCKPIT_RELEASE_TOKEN', '').encode(),
-            rsi_ops_dir=rsi_ops_dir,
+        lab_adapter = LabBridgeAdapter(
+            manager_url=lab_url if lab_url is not None else (os.environ.get('FACTORY_LAB_MANAGER_URL') or None),
+            token='' if read_only and not use_lab_credentials else None,
         )
+        rsi_adapter = RsiBridgeAdapter(
+            cockpit_url=rsi_url if rsi_url is not None else (os.environ.get('RSI_COCKPIT_URL') or 'http://127.0.0.1:19207'),
+            operations_dir=rsi_ops_dir,
+            operator_token='' if read_only else None,
+        )
+
+        cockpit_service = attach_cockpit_routes(
+            app,
+            intent_service=intent_service,
+            planner_service=planner_service,
+            scheduler_service=scheduler_service,
+            factory_service=factory_service,
+            lab_adapter=lab_adapter,
+            rsi_adapter=rsi_adapter,
+            wave_executor=wave_executor,
+        )
+        if release_gate:
+            from jiuwenswarm.factory.release_gate.http import attach_release
+
+            attach_release(
+                app, controller=cockpit_service.continuous_controller, wave_root=wave_executor.root,
+                dist=resolved_dist, token=os.environ.get('COCKPIT_RELEASE_TOKEN', '').encode(),
+                rsi_ops_dir=rsi_ops_dir,
+            )
 
     @app.get('/healthz')
     async def healthz() -> dict[str, Any]:
         return {
             'status': 'ok',
             'read_only': read_only,
+            'remote_cockpit_proxy': thin_remote_proxy,
             'dist_available': index_html.is_file(),
             'studio_socket_available': bool(resolved_socket and resolved_socket.exists()),
         }
 
-    # The target catalog is local to this checkout and does not require Studio's socket.
-    app.get('/api/factory/intent/targets')(intent_service.targets)
+    if not thin_remote_proxy:
+        # The target catalog is local to this checkout and does not require Studio's socket.
+        app.get('/api/factory/intent/targets')(intent_service.targets)
 
-    # Proxy other read-only /api/factory/* routes (Intent / Planner / Scheduler / Runs / Capsules)
-    # to the live production Studio Unix socket so switching tabs inside OpenJiuwenSwarm works seamlessly.
-    @app.get('/api/factory/{subpath:path}')
+    # Embedded Intent / Planner / Scheduler / Runs / Capsules use Studio reads,
+    # and thin-client desktop mode proxies all /api/factory/* (including /cockpit/*) to studio_url.
+    proxy_methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] if thin_remote_proxy else ['GET']
+
+    @app.api_route('/api/factory/{subpath:path}', methods=proxy_methods)
     async def proxy_factory_read(subpath: str, request: Request) -> Response:
-        if resolved_socket is None or not resolved_socket.exists():
-            raise HTTPException(404, 'Production Studio socket is not configured for non-cockpit factory routes')
-        raw_path = request.url.path
+        path = request.scope.get('raw_path') or request.url.path.encode()
+        if _UNSAFE_STUDIO_PATH.search(path):
+            raise HTTPException(400, 'Invalid Studio request path')
+        try:
+            decoded_path = path.decode('ascii')
+        except UnicodeDecodeError as exc:
+            raise HTTPException(400, 'Invalid Studio request path') from exc
+        normalized = posixpath.normpath(decoded_path)
+        if path.endswith(b'/') and normalized != '/':
+            normalized += '/'
+        if not normalized.startswith('/api/factory/'):
+            raise HTTPException(400, 'Invalid Studio request path')
+        if studio:
+            raw_path = studio_prefix + normalized
+            connection = http.client.HTTPSConnection if studio.scheme == 'https' else http.client.HTTPConnection
+            conn = connection(studio.hostname, studio.port, timeout=30 if thin_remote_proxy else 15)
+        elif resolved_socket is not None and resolved_socket.exists():
+            raw_path = normalized
+            conn = _UnixHTTPConnection(str(resolved_socket))
+        else:
+            raise HTTPException(404, 'Production Studio is not configured for non-cockpit factory routes')
         if request.url.query:
             raw_path = f'{raw_path}?{request.url.query}'
+        fwd_headers = {
+            key: value for key, value in request.headers.items()
+            if read_only or key.lower() != 'authorization'
+        }
+        if thin_remote_proxy and studio:
+            upstream_origin = f'{studio.scheme}://{studio.netloc}'
+            fwd_headers = {
+                key: value for key, value in fwd_headers.items()
+                if key.lower() not in {'origin', 'referer'}
+            }
+            fwd_headers['origin'] = upstream_origin
         try:
-            status_code, resp_headers, body = await asyncio.to_thread(
-                _proxy_unix_get,
-                resolved_socket,
-                raw_path,
-                {key: value for key, value in request.headers.items()
-                 if read_only or key != 'authorization'},
-            )
-        except OSError as exc:
-            raise HTTPException(502, f'Production Studio socket unreachable: {type(exc).__name__}') from None
+            if request.method.upper() == 'GET':
+                status_code, resp_headers, body = await asyncio.to_thread(
+                    _proxy_get,
+                    conn,
+                    raw_path,
+                    fwd_headers,
+                )
+            else:
+                req_body = await request.body()
+                status_code, resp_headers, body = await asyncio.to_thread(
+                    _proxy_request,
+                    conn,
+                    request.method.upper(),
+                    raw_path,
+                    fwd_headers,
+                    req_body,
+                )
+        except (OSError, http.client.HTTPException) as exc:
+            raise HTTPException(502, f'Production Studio unreachable: {type(exc).__name__}') from None
         response = Response(content=body, status_code=status_code)
         for key, value in resp_headers:
             response.headers.append(key, value)
@@ -279,11 +358,13 @@ def create_cockpit_app(
             except ValueError:
                 raise HTTPException(404, 'Not found') from None
             if candidate != index_html and candidate.is_file():
-                media_type, _ = mimetypes.guess_type(str(candidate))
+                media_type = _FRONTEND_MEDIA_TYPES.get(candidate.suffix) or mimetypes.guess_type(str(candidate))[0]
                 cache_control = 'public, max-age=31536000, immutable' if rel.startswith('assets/') else 'no-cache'
                 return FileResponse(candidate, media_type=media_type, headers={'Cache-Control': cache_control})
         html = await asyncio.to_thread(index_html.read_text, encoding='utf-8')
-        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if expected_auth and not release_gate else '')
+        meta = _COCKPIT_MODE_META + (_FRESH_BLUEZONE_META if (
+            expected_auth or session_operator
+        ) and not release_gate else '')
         html = html.replace('<head>', f'<head>{meta}', 1)
         return HTMLResponse(html, headers={'Cache-Control': 'no-cache'})
 
@@ -297,6 +378,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument('--host', default=os.environ.get('COCKPIT_HOST', '127.0.0.1'), help='Bind IP (use Tailscale IPv4 on Bluezone).')
     parser.add_argument('--port', type=int, default=int(os.environ.get('COCKPIT_PORT', '19210')), help='Dedicated TCP port.')
     parser.add_argument('--dist', default=os.environ.get('COCKPIT_DIST_DIR', ''), help='Path to built frontend dist directory.')
+    parser.add_argument(
+        '--studio-url',
+        default=os.environ.get('COCKPIT_STUDIO_URL', ''),
+        help='Optional Studio HTTP(S) base URL for read-only /api/factory/* forwarding.',
+    )
     parser.add_argument(
         '--studio-socket',
         default=os.environ.get('COCKPIT_STUDIO_SOCKET', ''),
@@ -344,6 +430,7 @@ def main() -> None:
     app = create_cockpit_app(
         dist_dir=Path(args.dist) if args.dist else None,
         studio_socket=Path(args.studio_socket) if args.studio_socket else None,
+        studio_url=args.studio_url or None,
         lab_url=args.lab_url or None,
         rsi_url=args.rsi_url or None,
         rsi_ops_dir=Path(args.rsi_ops_dir) if args.rsi_ops_dir else None,

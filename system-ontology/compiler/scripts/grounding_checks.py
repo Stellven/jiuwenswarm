@@ -44,10 +44,14 @@ RELATION_BASIS = {
     'below_ref': 'relative_to_ref',
     'above_ref': 'relative_to_ref',
 }
+_DIM_AUTO_RE = re.compile(r'^\s*auto\s*$', re.IGNORECASE)
+_DIM_X_RE = re.compile(r'^\s*[1-9][0-9]*(?:\s*[xX' '\u00d7' r']\s*[1-9][0-9]*)+\s*$')
+_DIM_SPACE_RE = re.compile(r'^\s*[1-9][0-9]*(?:\s+[1-9][0-9]*)+\s*$')
 DIMENSION_SHAPE_RE = re.compile(
-    r'^\s*([1-9][0-9]*\s*[xX]\s*[1-9][0-9]*\s*[xX]\s*[1-9][0-9]*|[1-9][0-9]*\s+[1-9][0-9]*\s+[1-9][0-9]*)\s*$'
+    r'^\s*(?:[Aa][Uu][Tt][Oo]|[1-9][0-9]*(?:\s*[xX' '\u00d7' r']\s*[1-9][0-9]*)+|[1-9][0-9]*(?:\s+[1-9][0-9]*)+)\s*$'
 )
 _DIM_AXIS_MAP = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
+_DIM_AXIS_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_.-]{0,63}$')
 
 
 def _axis_repr(value):
@@ -58,36 +62,54 @@ def _axis_repr(value):
 
 
 def dimension_shape_error(val):
-    """Validate dimension_shape as CxDxR / 'C D R' string or {C, D, R} positive-int mapping."""
+    """Validate dimension_shape as 'auto', an N-axis string ('2x8', '4x4x4', '2x4x4x2'), or an {axis: width} map (prod <= 4096)."""
     if isinstance(val, str):
-        if not DIMENSION_SHAPE_RE.fullmatch(val):
-            return f'invalid dimension_shape {val!r}; expected positive integer triplet like "4x4x4" or "4 4 4"'
+        if _DIM_AUTO_RE.fullmatch(val):
+            return None
+        if not (_DIM_X_RE.fullmatch(val) or _DIM_SPACE_RE.fullmatch(val)):
+            return f'invalid dimension_shape {val!r}; expected "auto" or positive integer axes like "4x4x4", "2x8", or "4 4 4"'
+        tokens = re.findall(r'[0-9]+', val)
+        max_digits = len(str(MAX_DELIVERIES))
+        prod = 1
+        for tok in tokens:
+            if len(tok) > max_digits:
+                return f'dimension_shape product exceeds maximum {MAX_DELIVERIES}'
+            width = int(tok)
+            if width > MAX_DELIVERIES or prod * width > MAX_DELIVERIES:
+                return f'dimension_shape product exceeds maximum {MAX_DELIVERIES}'
+            prod *= width
         return None
     if isinstance(val, dict):
-        if len(val) != 3:
-            return 'dimension_shape object must specify exactly 3 axes (C, D, R)'
-        axes = set()
+        if not val:
+            return 'dimension_shape object must specify at least 1 axis'
+        seen_lower = set()
+        prod = 1
         for k, v in val.items():
-            if not isinstance(k, str) or k.lower() not in _DIM_AXIS_MAP:
-                return f'invalid dimension_shape axis {_axis_repr(k)}; expected C/D/R or compute/data/runtime'
-            axis = _DIM_AXIS_MAP[k.lower()]
-            if axis in axes:
+            if not isinstance(k, str):
+                return f'invalid dimension_shape axis {_axis_repr(k)}; expected a non-empty axis identifier'
+            if not _DIM_AXIS_NAME_RE.fullmatch(k):
+                return f'invalid dimension_shape axis {_axis_repr(k)}'
+            axis = _DIM_AXIS_MAP.get(k.lower(), k)
+            if axis.lower() in seen_lower:
                 return f'duplicate dimension_shape axis {axis} ({k!r})'
-            axes.add(axis)
+            seen_lower.add(axis.lower())
             if type(v) is not int or v < 1:
                 return f'dimension_shape[{k!r}] must be an integer >= 1, got {_axis_repr(v)}'
-        if axes != {'C', 'D', 'R'}:
-            return 'dimension_shape object must cover all three axes (C, D, R)'
+            if v > MAX_DELIVERIES or prod * v > MAX_DELIVERIES:
+                return f'dimension_shape product exceeds maximum {MAX_DELIVERIES}'
+            prod *= v
         return None
-    return f'dimension_shape must be a string or object, got {type(val).__name__}'
+    return f'dimension_shape must be "auto", an N-axis string, or an object, got {type(val).__name__}'
 
 
 def _matrix_covers_minimum(contract, minimum):
-    """A candidate arm can generate an entire C/D/R wave at dispatch."""
+    """A candidate arm can generate an entire N-axis or 'auto' wave at dispatch."""
     ec = contract.get('execution_constraints')
     shape = ec.get('dimension_shape') if isinstance(ec, dict) else None
     if shape is None or dimension_shape_error(shape):
         return False
+    if isinstance(shape, str) and _DIM_AUTO_RE.fullmatch(shape):
+        return type(minimum) is int and 1 <= minimum <= MAX_DELIVERIES
     try:
         widths = shape.values() if isinstance(shape, dict) else map(int, re.findall(r'[0-9]+', shape))
         return math.prod(widths) >= minimum

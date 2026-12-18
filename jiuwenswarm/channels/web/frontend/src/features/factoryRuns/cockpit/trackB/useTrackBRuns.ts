@@ -168,12 +168,7 @@ export function useTrackBRuns(isTabVisible: boolean): UseTrackBRunsResult {
     [client],
   );
 
-  // Initial lightweight discovery so top-nav badge shows active runs immediately
-  useEffect(() => {
-    void refreshRuns();
-  }, [refreshRuns]);
-
-  // Run SSH preflight automatically the first time Track B tab is opened
+  // Run SSH preflight and runs discovery when Track B tab is opened (avoid ERR_CONNECTION_REFUSED on Track A tabs)
   useEffect(() => {
     if (isTabVisible && !preflightLoadedRef.current) {
       void refreshPreflight();

@@ -299,7 +299,15 @@ def _model_family_from_id(model_id: str) -> str:
     parts = [p for p in re.split(r"[-_]", stem) if p]
     if not parts:
         return ""
-    first = (parts[1:] if len(parts) > 1 and parts[0] in _VENDOR_PREFIXES else parts)[0]
+    trimmed = parts[1:] if len(parts) > 1 and parts[0] in _VENDOR_PREFIXES else parts
+    first = trimmed[0]
+    if len(trimmed) > 1 and (len(first) < 3 or first in GENERIC_ALIAS_STOP):
+        for cand in trimmed[1:]:
+            if m_cand := re.match(r"^([a-z]{3,})[0-9]", cand):
+                if m_cand.group(1) not in GENERIC_ALIAS_STOP:
+                    return m_cand.group(1)
+            elif len(cand) >= 3 and cand[0].isalpha() and cand not in GENERIC_ALIAS_STOP and not _SIZE_ONLY_RE.fullmatch(cand):
+                return cand
     m_fam = re.match(r"^([a-z]{3,})[0-9]", first)
     return m_fam.group(1) if m_fam else first
 
@@ -509,19 +517,26 @@ def _target_identity(target: dict[str, Any]) -> dict[str, Any]:
     return ident if isinstance(ident, dict) and "family" in ident and "hw_key" in ident else compute_target_identity(target)
 
 
-def build_binding_catalog(ws: Any) -> dict[str, Any]:
+def build_binding_catalog(ws: Any, *, dynamic_models: Any = None) -> dict[str, Any]:
     """Build a lightweight target-binding catalog directly from ``ws`` with zero ``check_spec`` overhead."""
-    models_by_id = {m["id"]: m for m in ws.of_kind("model")}
+    eff_ws = ws
+    dynamic_meta: dict[str, dict[str, Any]] = {}
+    if dynamic_models:
+        sanitized = sanitize_dynamic_model_entries(dynamic_models)
+        if sanitized:
+            eff_ws = copy.deepcopy(ws)
+            dynamic_meta = merge_dynamic_models_into_workspace(eff_ws, sanitized)
+    models_by_id = {m["id"]: m for m in eff_ws.of_kind("model")}
     hardwares = {
         h["id"]: {
             "id": h["id"],
             "title": h.get("title") or h["id"],
             "aliases": extract_hardware_aliases(h),
         }
-        for h in ws.of_kind("hardware")
+        for h in eff_ws.of_kind("hardware")
     }
     targets: list[dict[str, Any]] = []
-    for sp in sorted(ws.of_kind("engine_spec"), key=lambda x: x["id"]):
+    for sp in sorted(eff_ws.of_kind("engine_spec"), key=lambda x: x["id"]):
         if sp.get("spec_level") != "target":
             continue
         given = sp["given"]
@@ -529,12 +544,25 @@ def build_binding_catalog(ws: Any) -> dict[str, Any]:
         h_doc = hardwares.get(given["hardware"])
         raw_ckpt = _raw_val((sp.get("delivery") or {}).get("model_checkpoint")) if isinstance(sp.get("delivery"), dict) else ""
         ckpt = raw_ckpt if isinstance(raw_ckpt, str) else ""
+        dyn = dynamic_meta.get(sp["id"])
+        aliases = (
+            dynamic_target_aliases(
+                sp["id"],
+                given["model"],
+                label=str(dyn.get("label") or ""),
+                pack_id=str(dyn.get("pack_id") or ""),
+                checkpoint=ckpt,
+            )
+            if dyn is not None
+            else (extract_aliases(sp["id"], checkpoint=ckpt) | extract_aliases(given["model"]))
+        )
         entry: dict[str, Any] = {
             "id": sp["id"], "model": given["model"],
             "model_title": (m_doc.get("title") or given["model"]) if m_doc else given["model"],
             "checkpoint": ckpt, "hardware": given["hardware"],
             "hardware_title": h_doc["title"] if h_doc else given["hardware"],
-            "aliases": extract_aliases(sp["id"], checkpoint=ckpt) | extract_aliases(given["model"]),
+            "aliases": aliases,
+            **({"dynamic": True, "dynamic_pack_id": dyn.get("pack_id"), "dynamic_quant": dyn.get("quant"), "dynamic_source": dyn.get("source")} if dyn is not None else {}),
         }
         entry["identity"] = compute_target_identity(entry)
         targets.append(entry)
@@ -708,7 +736,7 @@ def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) ->
             first_raw = disp.split()[0]
             if not any(ch in first_raw for ch in "-_.") and (parts[0] in _PROSE_PREFIX_STOP or not first_raw[0].isupper()):
                 return
-        if low in target_aliases or (set(parts) & families):
+        if low in target_aliases or "-".join(parts) in target_aliases or (set(parts) & families):
             return
         accepted_raw.add(raw_disp)
         pass_added.append((s, e))
@@ -1129,3 +1157,817 @@ def resolve_target_binding(
             return TargetResolution(status="mismatch", mismatch=mm, requested_packs=req_packs)
         return TargetResolution(status="default_ok", target=default_entry, requested_packs=req_packs)
     return make_unknown([])
+
+
+# ---------------------------------------------------------------------------
+# Dynamic model_catalog -> ontology logical synthesis (stdlib-only, zero host paths)
+# ---------------------------------------------------------------------------
+
+_DYNAMIC_HOST_PATH_RE = re.compile(
+    r"""(?<![\w./+-])(?:"""
+    r"""(?i:file:/{1,3})[^\s"'\x60<>|]+"""
+    r"""|(?:~[/\\]|/(?:home|Users|root|srv|data|mnt|usr|tmp|var|opt|etc|proc|Volumes|media|run|sys|dev|private/(?:tmp|var))[/\\])[^\s"'\x60<>|]*"""
+    r"""|(?<![A-Za-z0-9_])[A-Za-z]:(?:[/\\][^\s"'\x60<>|]*|[A-Za-z0-9_.-]+\\[^\s"'\x60<>|]*)"""
+    r"""|(?<![A-Za-z0-9_])[C-Zc-z]:(?!/)[A-Za-z0-9_.-]{3,}/[A-Za-z0-9_.~/-]+"""
+    r"""|\\\\(?:(?:\?\\UNC\\)?[\w.-]+)\\[^\s"'\x60<>|]+"""
+    r""")"""
+)
+_DYNAMIC_HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,96}/[A-Za-z0-9][A-Za-z0-9._-]{0,128}$")
+_DYNAMIC_ARCHS = frozenset({"dense", "moe", "hybrid", "hybrid-moe"})
+_DYNAMIC_GGUF_EXT_RE = re.compile(r"\.gguf$", re.IGNORECASE)
+_DYNAMIC_ENGINE_REPO = "https://github.com/ggml-org/llama.cpp"
+_DYNAMIC_ENGINE_REV = "9048bad8d6e3a0f9f1726e238e451181c7e02613"
+
+
+def _has_dynamic_host_path(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(_DYNAMIC_HOST_PATH_RE.search(value))
+    if isinstance(value, dict):
+        return any(_has_dynamic_host_path(k) or _has_dynamic_host_path(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_has_dynamic_host_path(v) for v in value)
+    return False
+
+
+def _dynamic_slug(text: str, fallback: str = "custom-model") -> str:
+    cleaned = _DYNAMIC_GGUF_EXT_RE.sub("", str(text or "").strip())
+    slug = re.sub(r"[^a-z0-9.-]+", "-", cleaned.lower()).strip("-.")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return slug[:64].strip("-.") or fallback
+
+
+def _safe_logical_str(raw: Any, *, max_len: int = 160) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = " ".join(raw.split()).strip()
+    if not val or _DYNAMIC_HOST_PATH_RE.search(val):
+        return None
+    if "\\" in val or "/" in val:
+        return None
+    val = _DYNAMIC_GGUF_EXT_RE.sub("", val).strip()
+    return val[:max_len] if val else None
+
+
+def _safe_model_id(raw: Any, fallback_label: str = "") -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if _DYNAMIC_HOST_PATH_RE.search(s) or "\\" in s:
+            return None
+        stem = s[6:] if s.lower().startswith("model/") else s
+        if "/" in stem:
+            stem = stem.replace("/", "-")
+        slug = _dynamic_slug(stem, "")
+        return f"model/{slug}" if slug else None
+    if fallback_label:
+        slug = _dynamic_slug(fallback_label, "")
+        return f"model/{slug}" if slug else None
+    return None
+
+
+def _safe_pos_int(raw: Any) -> int | None:
+    if type(raw) is int and raw > 0:
+        return raw
+    return None
+
+
+def _safe_pos_float(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        fval = float(raw)
+        if fval > 0 and fval == fval and fval < 1e18:
+            return fval
+    return None
+
+
+def _safe_targets_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        s = item.strip()
+        if not s or _DYNAMIC_HOST_PATH_RE.search(s) or "\\" in s:
+            continue
+        if "/" in s and not s.lower().startswith("hw/"):
+            continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def _safe_quant(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "unspecified"
+    s = raw.strip()
+    if not s or _DYNAMIC_HOST_PATH_RE.search(s) or "/" in s or "\\" in s:
+        return "unspecified"
+    if s.lower() in ("unspecified", "auto", "unknown", "none"):
+        return "unspecified"
+    return re.sub(r"[^A-Za-z0-9._-]+", "", s).upper() or "unspecified"
+
+
+def _sanitize_single_pack(raw_pack: dict[str, Any], default_targets: list[str], fallback_label: str) -> dict[str, Any] | None:
+    source = _safe_logical_str(raw_pack.get("source"), max_len=48) or "registered_gguf"
+    if source == "pack_catalog":
+        return None
+    quant = _safe_quant(raw_pack.get("quant"))
+    pack_id_raw = _safe_logical_str(raw_pack.get("pack_id"), max_len=96)
+    pack_id = _dynamic_slug(pack_id_raw or f"{fallback_label}-{quant if quant != 'unspecified' else 'pack'}", "custom-pack")
+    label = _safe_logical_str(raw_pack.get("label"), max_len=140) or fallback_label
+    compat = _safe_targets_list(raw_pack.get("compatible_targets"))
+    if not compat:
+        tp = raw_pack.get("target_profile")
+        if isinstance(tp, str) and tp.strip():
+            compat = _safe_targets_list([tp])
+    if not compat:
+        compat = list(default_targets)
+
+    gguf_insp = raw_pack.get("gguf_inspection") if isinstance(raw_pack.get("gguf_inspection"), dict) else {}
+    size_bytes = _safe_pos_int(raw_pack.get("size_bytes")) or _safe_pos_int(gguf_insp.get("size_bytes"))
+    size_gb = _safe_pos_float(raw_pack.get("size_gb")) or _safe_pos_float(gguf_insp.get("size_gb"))
+    vram_gb = _safe_pos_float(raw_pack.get("vram_gb")) or _safe_pos_float(gguf_insp.get("estimated_vram_gb"))
+    ver_status = _safe_logical_str(raw_pack.get("verification_status"), max_len=64) or "registered"
+    return {
+        "pack_id": pack_id,
+        "label": label,
+        "quant": quant,
+        "compatible_targets": compat,
+        "size_bytes": size_bytes,
+        "size_gb": round(size_gb, 3) if size_gb is not None else None,
+        "vram_gb": round(vram_gb, 2) if vram_gb is not None else None,
+        "source": source,
+        "verification_status": ver_status,
+        "gguf_architecture": _safe_logical_str(gguf_insp.get("gguf_architecture") or raw_pack.get("gguf_architecture"), max_len=64),
+        "expert_count": _safe_pos_int(gguf_insp.get("expert_count") or raw_pack.get("expert_count")),
+        "is_moe": bool(gguf_insp.get("is_moe")) if isinstance(gguf_insp.get("is_moe"), bool) else (bool(raw_pack.get("is_moe")) if isinstance(raw_pack.get("is_moe"), bool) else None),
+        "is_hybrid": bool(gguf_insp.get("is_hybrid")) if isinstance(gguf_insp.get("is_hybrid"), bool) else (bool(raw_pack.get("is_hybrid")) if isinstance(raw_pack.get("is_hybrid"), bool) else None),
+    }
+
+
+def sanitize_dynamic_model_entries(dynamic_models: Any) -> list[dict[str, Any]]:
+    """Project arbitrary model-catalog or registry dicts into strictly host-path-free logical descriptors."""
+    if not dynamic_models:
+        return []
+    if isinstance(dynamic_models, dict):
+        if isinstance(dynamic_models.get("models"), list):
+            raw_list = dynamic_models["models"]
+        elif isinstance(dynamic_models.get("entries"), list):
+            raw_list = dynamic_models["entries"]
+        else:
+            raw_list = [dynamic_models]
+    elif isinstance(dynamic_models, (list, tuple)):
+        raw_list = list(dynamic_models)
+    else:
+        return []
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        raw_label = _safe_logical_str(item.get("label"), max_len=140)
+        model_id = _safe_model_id(item.get("model_id"), raw_label or "")
+        if not model_id:
+            continue
+        label = raw_label or model_id.removeprefix("model/")
+        model_source = _safe_logical_str(item.get("source"), max_len=48) or "registered_gguf"
+        default_targets = _safe_targets_list(item.get("compatible_targets"))
+        raw_packs = item.get("packs") if isinstance(item.get("packs"), list) else None
+
+        packs: list[dict[str, Any]] = []
+        if raw_packs is not None:
+            for rp in raw_packs:
+                if isinstance(rp, dict):
+                    sp = _sanitize_single_pack(rp, default_targets, label)
+                    if sp is not None:
+                        packs.append(sp)
+        elif model_source != "pack_catalog":
+            sp = _sanitize_single_pack(item, default_targets, label)
+            if sp is not None:
+                packs.append(sp)
+
+        if not packs:
+            continue
+
+        gguf_insp = item.get("gguf_inspection") if isinstance(item.get("gguf_inspection"), dict) else {}
+        arch_raw = str(item.get("architecture") or "").strip().lower()
+        arch = arch_raw if arch_raw in _DYNAMIC_ARCHS else "dense"
+        is_moe = (
+            bool(item["is_moe"]) if isinstance(item.get("is_moe"), bool)
+            else (bool(gguf_insp["is_moe"]) if isinstance(gguf_insp.get("is_moe"), bool)
+                  else any(p.get("is_moe") is True for p in packs) or ("moe" in arch))
+        )
+        is_hybrid = (
+            bool(item["is_hybrid"]) if isinstance(item.get("is_hybrid"), bool)
+            else (bool(gguf_insp["is_hybrid"]) if isinstance(gguf_insp.get("is_hybrid"), bool)
+                  else any(p.get("is_hybrid") is True for p in packs) or ("hybrid" in arch))
+        )
+        if arch == "dense":
+            if is_hybrid and is_moe:
+                arch = "hybrid-moe"
+            elif is_hybrid:
+                arch = "hybrid"
+            elif is_moe:
+                arch = "moe"
+
+        gguf_arch = (
+            _safe_logical_str(item.get("gguf_architecture") or gguf_insp.get("gguf_architecture"), max_len=64)
+            or next((p["gguf_architecture"] for p in packs if p.get("gguf_architecture")), None)
+        )
+        expert_count = (
+            _safe_pos_int(item.get("expert_count") or gguf_insp.get("expert_count"))
+            or next((p["expert_count"] for p in packs if p.get("expert_count")), None)
+        )
+        raw_hf = item.get("hf_repo")
+        hf_repo = raw_hf.strip() if (isinstance(raw_hf, str) and _DYNAMIC_HF_REPO_RE.fullmatch(raw_hf.strip()) and not _DYNAMIC_HOST_PATH_RE.search(raw_hf)) else None
+
+        existing = by_id.get(model_id)
+        if existing is None:
+            merged_targets: list[str] = []
+            for t in [*default_targets, *(tg for p in packs for tg in p["compatible_targets"])]:
+                if t not in merged_targets:
+                    merged_targets.append(t)
+            by_id[model_id] = {
+                "model_id": model_id,
+                "label": label,
+                "architecture": arch,
+                "gguf_architecture": gguf_arch,
+                "expert_count": expert_count,
+                "is_moe": is_moe,
+                "is_hybrid": is_hybrid,
+                "hf_repo": hf_repo,
+                "source": model_source if model_source != "pack_catalog" else packs[0]["source"],
+                "compatible_targets": merged_targets,
+                "packs": [
+                    {k: v for k, v in p.items() if k not in ("gguf_architecture", "expert_count", "is_moe", "is_hybrid")}
+                    for p in packs
+                ],
+            }
+        else:
+            seen_keys = {(p["pack_id"], p["quant"]) for p in existing["packs"]}
+            for p in packs:
+                pkey = (p["pack_id"], p["quant"])
+                if pkey not in seen_keys:
+                    seen_keys.add(pkey)
+                    existing["packs"].append(
+                        {k: v for k, v in p.items() if k not in ("gguf_architecture", "expert_count", "is_moe", "is_hybrid")}
+                    )
+                for t in p["compatible_targets"]:
+                    if t not in existing["compatible_targets"]:
+                        existing["compatible_targets"].append(t)
+
+    cleaned = list(by_id.values())
+    return [entry for entry in cleaned if not _has_dynamic_host_path(entry)]
+
+
+def dynamic_target_aliases(
+    target_id: str,
+    model_id: str,
+    *,
+    label: str = "",
+    pack_id: str = "",
+    checkpoint: str = "",
+) -> set[str]:
+    """Derive clean binding aliases for a synthesized dynamic target without bare quant-only tokens."""
+    aliases = extract_aliases(target_id) | extract_aliases(model_id)
+    if pack_id:
+        pid_low = pack_id.strip().lower()
+        if len(pid_low) >= 4 and pid_low not in GENERIC_ALIAS_STOP and not _PACK_FORMAT_RE.fullmatch(pid_low):
+            aliases.add(pid_low)
+    if label:
+        lbl_low = " ".join(label.strip().lower().split())
+        if len(lbl_low) >= 4 and lbl_low not in GENERIC_ALIAS_STOP and not _PACK_FORMAT_RE.fullmatch(lbl_low):
+            aliases.add(lbl_low)
+            hyphen_lbl = re.sub(r"[\s_]+", "-", lbl_low).strip("-")
+            if len(hyphen_lbl) >= 4 and hyphen_lbl not in GENERIC_ALIAS_STOP:
+                aliases.add(hyphen_lbl)
+    if checkpoint:
+        for tok in extract_aliases(target_id, checkpoint=checkpoint):
+            if not _PACK_FORMAT_RE.fullmatch(tok):
+                aliases.add(tok)
+    return {a for a in aliases if not _PACK_FORMAT_RE.fullmatch(a)}
+
+
+def synthesize_dynamic_model_doc(
+    model_entry: dict[str, Any],
+    *,
+    pack: dict[str, Any] | None = None,
+    model_id_override: str | None = None,
+) -> dict[str, Any]:
+    """Synthesize a schema-valid v0.6.1 ``kind: model`` ontology doc from a sanitized dynamic catalog entry."""
+    mid = model_id_override or str(model_entry["model_id"])
+    label = str(model_entry.get("label") or mid.removeprefix("model/"))
+    arch = str(model_entry.get("architecture") or "dense")
+    is_moe = bool(model_entry.get("is_moe") or ("moe" in arch))
+    is_hybrid = bool(model_entry.get("is_hybrid") or ("hybrid" in arch))
+    expert_count = _safe_pos_int(model_entry.get("expert_count"))
+    gguf_arch = model_entry.get("gguf_architecture")
+    pack_id = str(pack.get("pack_id") or "") if isinstance(pack, dict) else ""
+    quant = str(pack.get("quant") or "unspecified") if isinstance(pack, dict) else "unspecified"
+    size_bytes = _safe_pos_int(pack.get("size_bytes")) if isinstance(pack, dict) else None
+    size_gb = _safe_pos_float(pack.get("size_gb")) if isinstance(pack, dict) else None
+    source = str((pack or {}).get("source") or model_entry.get("source") or "dynamic_model_catalog")
+
+    weight_size_cell: dict[str, Any] | None = None
+    if size_bytes is not None:
+        weight_size_cell = {
+            "value": size_bytes,
+            "unit": "B",
+            "unit_basis": "binary",
+            "status": "reported",
+            "source": f"dynamic_model_catalog ({source})",
+        }
+    elif size_gb is not None:
+        weight_size_cell = {
+            "value": round(size_gb, 3),
+            "unit": "GiB",
+            "unit_basis": "binary",
+            "status": "reported",
+            "source": f"dynamic_model_catalog ({source})",
+        }
+
+    operations: list[dict[str, Any]] = []
+    data: list[dict[str, Any]] = []
+
+    if is_moe:
+        out_of = expert_count if (expert_count is not None and expert_count >= 2) else 8
+        pick = min(2, out_of)
+        operations.append({
+            "id": "expert_router",
+            "kind": "selection",
+            "selects": {"operation": "expert_ffn", "out_of": out_of, "pick": pick, "per": "token per layer"},
+        })
+        operations.append({"id": "expert_ffn", "kind": "compute", "reads": ["moe_weights"]})
+        moe_data: dict[str, Any] = {"id": "moe_weights", "kind": "weight", "partitioned_by": ["layer", "expert"]}
+        if weight_size_cell is not None:
+            moe_data["size"] = weight_size_cell
+        data.append(moe_data)
+    else:
+        operations.append({"id": "ffn_blocks", "kind": "compute", "reads": ["ffn_weights"]})
+        ffn_data: dict[str, Any] = {"id": "ffn_weights", "kind": "weight", "partitioned_by": ["layer"]}
+        if weight_size_cell is not None:
+            ffn_data["size"] = weight_size_cell
+        data.append(ffn_data)
+
+    if is_hybrid:
+        operations.append({
+            "id": "hybrid_recurrent_blocks",
+            "kind": "compute",
+            "reads": ["recurrent_weights"],
+            "writes": ["recurrent_state"],
+        })
+        data.append({"id": "recurrent_weights", "kind": "weight", "partitioned_by": ["layer"]})
+        data.append({"id": "recurrent_state", "kind": "model_state"})
+
+    operations.append({
+        "id": "attention_blocks",
+        "kind": "compute",
+        "reads": ["attention_weights", "token_embedding"],
+        "writes": ["attention_kv"],
+    })
+    operations.append({
+        "id": "output_projection",
+        "kind": "compute",
+        "reads": ["output_head_weights"],
+        "serves_modality": ["text"],
+    })
+    data.extend([
+        {"id": "attention_weights", "kind": "weight", "partitioned_by": ["layer"]},
+        {"id": "token_embedding", "kind": "weight"},
+        {"id": "output_head_weights", "kind": "weight"},
+        {"id": "attention_kv", "kind": "model_state"},
+    ])
+
+    arch_desc = f"{arch} ({gguf_arch})" if gguf_arch else arch
+    src_note = f"dynamic_model_catalog ({source})"
+    statements: list[dict[str, Any]] = [
+        {"subject": mid, "property": "architecture", "value": arch_desc, "status": "reported", "source": src_note},
+        {"subject": mid, "property": "modality_in", "value": "text", "status": "reported", "source": src_note},
+        {"subject": mid, "property": "modality_out", "value": "text", "status": "reported", "source": src_note},
+        {"subject": mid, "property": "checkpoint_format", "value": "GGUF", "status": "reported", "source": src_note},
+        {
+            "subject": mid,
+            "property": "checkpoint_digest_status",
+            "value": "unverified_pending_staged_pack_manifest",
+            "status": "reported",
+            "source": "dynamic model catalog logical binding (zero fabricated SHA-256 digests)",
+        },
+    ]
+    if quant and quant != "unspecified":
+        statements.append({"subject": mid, "property": "weight_quant", "value": quant, "status": "reported", "source": src_note})
+    if pack_id:
+        statements.append({"subject": mid, "property": "dynamic_pack_id", "value": pack_id, "status": "reported", "source": src_note})
+    if model_entry.get("hf_repo"):
+        statements.append({"subject": mid, "property": "hf_repo", "value": str(model_entry["hf_repo"]), "status": "reported", "source": src_note})
+
+    quant_suffix = f" {quant}" if (quant and quant != "unspecified" and quant.lower() not in label.lower()) else ""
+    note = (
+        f"Synthesized logical ontology description for {label}{quant_suffix} from dynamic model catalog ({source}). "
+        "Host filesystem paths and unverified SHA-256 digests are intentionally omitted."
+    )
+    return {
+        "kind": "model",
+        "id": mid,
+        "title": label,
+        "default_status": "reported",
+        "note": note,
+        "operations": operations,
+        "data": data,
+        "statements": statements,
+    }
+
+
+def _select_hw_pool_and_budget(
+    hw_doc: dict[str, Any],
+    env_doc: dict[str, Any] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    pools = [p for p in (hw_doc.get("memory_pools") or []) if isinstance(p, dict) and p.get("id")]
+    direct_pool_ids = {
+        str(ap["pool"])
+        for ap in (hw_doc.get("access_paths") or [])
+        if isinstance(ap, dict) and ap.get("kind") == "direct" and ap.get("pool")
+    }
+    preferred = (
+        next((p for p in pools if p.get("kind") == "device_ram" and p["id"] in direct_pool_ids), None)
+        or next((p for p in pools if p.get("kind") == "unified_ram" and p["id"] in direct_pool_ids), None)
+        or next((p for p in pools if p["id"] in direct_pool_ids), None)
+        or (pools[0] if pools else {"id": "mem0", "kind": "unified_ram", "capacity_nominal": {"value": 16, "unit": "GiB", "unit_basis": "binary"}})
+    )
+    pool_id = str(preferred["id"])
+    pool_kind = str(preferred.get("kind") or "unified_ram")
+
+    env_cell = None
+    if isinstance(env_doc, dict):
+        for cell in env_doc.get("allocatable") or []:
+            if isinstance(cell, dict) and cell.get("pool") == pool_id and isinstance(cell.get("value"), (int, float)):
+                env_cell = cell
+                break
+
+    src_cell = env_cell or (preferred.get("allocatable") if isinstance(preferred.get("allocatable"), dict) else None) or preferred.get("capacity_nominal")
+    val = _raw_val(src_cell) if not isinstance(src_cell, dict) else src_cell.get("value")
+    unit = str(src_cell.get("unit") or "GiB") if isinstance(src_cell, dict) else "GiB"
+    basis = src_cell.get("unit_basis") if isinstance(src_cell, dict) else None
+    if basis not in ("binary", "decimal"):
+        basis = "binary" if unit in ("B", "KiB", "MiB", "GiB", "TiB") else "decimal"
+    if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
+        val, unit, basis = 16, "GiB", "binary"
+    return pool_id, pool_kind, {"value": val, "unit": unit, "unit_basis": basis}
+
+
+def synthesize_dynamic_target_doc(
+    model_doc: dict[str, Any],
+    hw_doc: dict[str, Any],
+    env_doc: dict[str, Any] | None,
+    *,
+    target_id: str,
+    quant: str | None = None,
+    pack_id: str | None = None,
+) -> dict[str, Any]:
+    """Synthesize a schema-valid v0.6.1 ``engine_spec`` (``spec_level: target``) for a dynamic model on ``hw_doc``."""
+    model_title = str(model_doc.get("title") or model_doc["id"].removeprefix("model/"))
+    hw_id = str(hw_doc["id"])
+    hw_title = str(hw_doc.get("title") or hw_id)
+    hw_short = hw_title.split("(")[0].strip() or hw_id.removeprefix("hw/")
+    env_id = str(env_doc["id"]) if isinstance(env_doc, dict) and env_doc.get("id") else "UNSET"
+    pool_id, pool_kind, mem_cell = _select_hw_pool_and_budget(hw_doc, env_doc)
+    is_discrete = pool_kind.lower() == "device_ram"
+    q_clean = _safe_quant(quant)
+    q_label = f" {q_clean}" if q_clean != "unspecified" else ""
+    src = f"dynamic_model_catalog ({hw_id.removeprefix('hw/')} {model_doc['id'].removeprefix('model/')})"
+
+    if is_discrete:
+        packaging = "native_binary"
+        acct_bound = (
+            f"Per-GPU discrete VRAM on {hw_short} ({pool_id}) sampled via process VRAM telemetry; excludes host RAM."
+        )
+        deliverables = [
+            {"item": "native_x86_64_runtime_build", "resolution": "required"},
+            {"item": "benchmark_report", "resolution": "required"},
+            {"item": "replayable_run_artifacts", "resolution": "required"},
+        ]
+    else:
+        packaging = "container"
+        acct_bound = f"Engine memory boundary on {hw_short} ({pool_id}), including charged file cache, with swap disabled."
+        deliverables = [
+            {"item": "reproducible_container", "resolution": "required"},
+            {"item": "benchmark_report", "resolution": "required"},
+            {"item": "replayable_run_artifacts", "resolution": "required"},
+        ]
+
+    pack_note = f"logical pack {pack_id}" if pack_id else "logical dynamic catalog entry"
+    ckpt_val = f"{model_title}{q_label} ({pack_note}; digest unverified pending staged pack manifest)"
+
+    reqs: list[dict[str, Any]] = [
+        {
+            "id": "c-mem",
+            "quantity": "memory_budget",
+            "kind": "pass_fail",
+            "value": mem_cell["value"],
+            "unit": mem_cell["unit"],
+            "unit_basis": mem_cell["unit_basis"],
+            "pool": pool_id,
+            "accounting_boundary": acct_bound,
+            "status": "proposed",
+            "source": src,
+        },
+        {
+            "id": "c-context",
+            "quantity": "context_length",
+            "kind": "pass_fail",
+            "value": 4096,
+            "unit": "tokens",
+            "status": "proposed",
+            "source": src,
+        },
+        {
+            "id": "c-decode",
+            "quantity": "decode_rate",
+            "kind": "objective",
+            "status": "proposed",
+            "source": src,
+            "includes_first_token": False,
+            "workload": (
+                f"Paired greedy decode requests on {hw_short} with matched staged {model_title}{q_label} GGUF weights, "
+                "ctx=4096, seed 1234, up to 64 generated tokens across >=3 warm repetitions per measured arm."
+            ),
+            "note": "Primary throughput objective: maximize decode tokens/s relative to baseline llama.cpp 9048bad8.",
+        },
+        {
+            "id": "c-peak",
+            "quantity": "peak_memory",
+            "kind": "objective",
+            "status": "proposed",
+            "source": src,
+            "pool": pool_id,
+            "accounting_boundary": f"Same memory accounting boundary as c-mem on {hw_short} ({pool_id}).",
+            "workload": f"Whole {hw_short} inference run including model load, warmup, and paired repetitions.",
+            "note": f"Primary memory objective: stay within c-mem ({mem_cell['value']} {mem_cell['unit']}) on {pool_id}.",
+        },
+        {
+            "id": "c-ttft",
+            "quantity": "ttft",
+            "kind": "report",
+            "status": "proposed",
+            "source": src,
+            "timing_start": "Inference request submission after model load and warmup.",
+            "timing_end": "First non-empty generated token arrives.",
+            "workload": f"Paired identical prompts on {hw_short} with matched staged {model_title}{q_label} GGUF weights and >=3 warm repetitions.",
+        },
+        {
+            "id": "c-quality",
+            "quantity": "quality_score",
+            "kind": "pass_fail",
+            "status": "proposed",
+            "source": src,
+            "baseline": (
+                f"Baseline llama.cpp 9048bad8 on {hw_short} with matched staged {model_title}{q_label} GGUF weights, "
+                "greedy decoding (temperature=0), seed 1234."
+            ),
+            "taskset": "Paired greedy parity prompt suite.",
+            "comparison": "Token-by-token greedy output parity (bit_exact) against baseline llama.cpp 9048bad8.",
+            "threshold": "100% greedy token identity on baseline KV cache",
+        },
+        {
+            "id": "opt_in_default_off",
+            "kind": "behavior",
+            "text": "Every optimization must remain off by default behind an explicit opt-in switch; with all optimization switches off, behavior matches baseline llama.cpp 9048bad8.",
+            "status": "proposed",
+            "source": src,
+        },
+    ]
+
+    return {
+        "kind": "engine_spec",
+        "id": target_id,
+        "title": f"Optimize llama.cpp inference for {model_title}{q_label} on {hw_short}",
+        "spec_level": "target",
+        "ontology_version": "0.6.1",
+        "given": {
+            "model": model_doc["id"],
+            "hardware": hw_id,
+            "environment": env_id,
+        },
+        "boundary": {
+            "form": {"value": "service", "status": "proposed", "source": src},
+            "packaging": {"value": packaging, "resolution": "required", "source": src},
+            "base": {
+                "upstream": _DYNAMIC_ENGINE_REPO,
+                "version": _DYNAMIC_ENGINE_REV,
+            },
+        },
+        "interface": {
+            "input": {"modality": "text", "resolution": "required"},
+            "output": {"modality": "text", "resolution": "required"},
+            "streaming": {"value": True, "status": "proposed", "resolution": "required", "source": src},
+        },
+        "execution": "open",
+        "state": "open",
+        "composition": "open",
+        "policy": "open",
+        "binding": "open",
+        "contract": {
+            "requirements": reqs,
+            "allowed_transformations": {
+                "value": ["placement", "caching", "scheduling", "numeric"],
+                "status": "proposed",
+                "resolution": "required",
+                "source": src,
+            },
+            "workload": {
+                "value": (
+                    f"{hw_short}, matched staged {model_title}{q_label} GGUF weights, ctx=4096, seed 1234, "
+                    "greedy decoding, paired A/B arms across >=3 warm repetitions."
+                ),
+                "status": "proposed",
+                "resolution": "required",
+                "source": src,
+            },
+        },
+        "delivery": {
+            "model_checkpoint": {
+                "value": ckpt_val,
+                "status": "reported",
+                "resolution": "required",
+                "source": src,
+            },
+            "deliverables": deliverables,
+        },
+    }
+
+
+def _resolve_workspace_hw_and_env(
+    target_profile: str,
+    hw_docs: dict[str, dict[str, Any]],
+    env_docs: dict[str, dict[str, Any]],
+    preferred_env_by_hw: dict[str, str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    raw_tp = str(target_profile or "").strip()
+    if not raw_tp:
+        return None, None
+    hw_doc = hw_docs.get(raw_tp)
+    if hw_doc is None:
+        want_key = canonical_hardware_key(raw_tp)
+        for cand in hw_docs.values():
+            if canonical_hardware_key(cand["id"], cand.get("title", "")) == want_key:
+                hw_doc = cand
+                break
+    if hw_doc is None:
+        low_tp = raw_tp.lower()
+        for cand in hw_docs.values():
+            if low_tp in extract_hardware_aliases(cand):
+                hw_doc = cand
+                break
+    if hw_doc is None:
+        return None, None
+
+    hw_id = hw_doc["id"]
+    pref_env_id = preferred_env_by_hw.get(hw_id)
+    if pref_env_id and pref_env_id in env_docs:
+        return hw_doc, env_docs[pref_env_id]
+    matching_envs = sorted(
+        (e for e in env_docs.values() if e.get("hardware") == hw_id),
+        key=lambda e: e["id"],
+    )
+    return hw_doc, (matching_envs[0] if matching_envs else None)
+
+
+def merge_dynamic_models_into_workspace(ws: Any, dynamic_models: Any) -> dict[str, dict[str, Any]]:
+    """Synthesize and inject logical dynamic ``model`` and ``engine_spec`` objects into ``ws.objects``.
+
+    Skips any ``(model, hardware, quant)`` already covered by an existing static target so static
+    models (Granite, LFM2.5, MiMo, Muse, Qwen-Flash) never become ambiguous.
+    """
+    sanitized = sanitize_dynamic_model_entries(dynamic_models)
+    if not sanitized:
+        return {}
+
+    hw_docs = {h["id"]: h for h in ws.of_kind("hardware")}
+    env_docs = {e["id"]: e for e in ws.of_kind("environment")}
+    static_models = {m["id"]: m for m in ws.of_kind("model")}
+    static_targets = [
+        sp for sp in ws.of_kind("engine_spec")
+        if sp.get("spec_level") == "target"
+    ]
+    preferred_env_by_hw: dict[str, str] = {}
+    static_coverage: list[tuple[str, str, dict[str, Any]]] = []
+    for sp in sorted(static_targets, key=lambda x: x["id"]):
+        given = sp.get("given") or {}
+        hw_id = str(given.get("hardware") or "")
+        env_id = str(given.get("environment") or "")
+        if hw_id and env_id and env_id != "UNSET" and hw_id not in preferred_env_by_hw:
+            preferred_env_by_hw[hw_id] = env_id
+        m_doc = static_models.get(str(given.get("model") or ""))
+        raw_ckpt = _raw_val((sp.get("delivery") or {}).get("model_checkpoint")) if isinstance(sp.get("delivery"), dict) else ""
+        ident = compute_target_identity({
+            "id": sp["id"],
+            "model": str(given.get("model") or ""),
+            "model_title": str((m_doc or {}).get("title") or given.get("model") or ""),
+            "checkpoint": raw_ckpt if isinstance(raw_ckpt, str) else "",
+            "hardware": hw_id,
+            "hardware_title": str((hw_docs.get(hw_id) or {}).get("title") or hw_id),
+        })
+        static_coverage.append((str(given.get("model") or ""), hw_id, ident))
+
+    def _already_covered_by_static(model_id: str, hw_id: str, quant_norm: str) -> bool:
+        m_stem = model_id.removeprefix("model/").lower()
+        for s_mid, s_hw, s_ident in static_coverage:
+            if s_hw != hw_id:
+                continue
+            s_stem = s_mid.removeprefix("model/").lower()
+            same_model = (s_mid == model_id) or (s_stem == m_stem) or (
+                quant_norm and s_stem == f"{m_stem}-{quant_norm}"
+            )
+            if not same_model:
+                continue
+            s_packs = s_ident["pack_norms"]
+            if not s_packs or not quant_norm or any(_pack_compatible(quant_norm, sp_norm) for sp_norm in s_packs):
+                return True
+        return False
+
+    dyn_ids: set[str] = set(getattr(ws, "_dynamic_object_ids", None) or ())
+    created_model_pack_key: dict[str, tuple[str, str]] = {}
+    dynamic_target_meta: dict[str, dict[str, Any]] = {}
+
+    for m_entry in sanitized:
+        base_mid = m_entry["model_id"]
+        model_slug = _dynamic_slug(base_mid.removeprefix("model/"), "custom-model")
+        # Group packs per resolved hardware so single-quant models get clean spec/<model>-on-<hw>/target IDs.
+        packs_by_hw: dict[str, tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]] = {}
+        for pack in m_entry["packs"]:
+            for tp in pack.get("compatible_targets") or m_entry.get("compatible_targets") or []:
+                hw_doc, env_doc = _resolve_workspace_hw_and_env(tp, hw_docs, env_docs, preferred_env_by_hw)
+                if hw_doc is None:
+                    continue
+                q_norm = _norm_pack_token(pack["quant"]) if pack["quant"] != "unspecified" else ""
+                if _already_covered_by_static(base_mid, hw_doc["id"], q_norm):
+                    continue
+                bucket = packs_by_hw.setdefault(hw_doc["id"], (hw_doc, env_doc, []))
+                if not any(
+                    (_norm_pack_token(p["quant"]) if p["quant"] != "unspecified" else "") == q_norm
+                    and p["pack_id"] == pack["pack_id"]
+                    for p in bucket[2]
+                ):
+                    bucket[2].append(pack)
+
+        for hw_id, (hw_doc, env_doc, hw_packs) in packs_by_hw.items():
+            hw_slug = _dynamic_slug(hw_id.removeprefix("hw/"), "target")
+            distinct_quants = {
+                (_norm_pack_token(p["quant"]) if p["quant"] != "unspecified" else "")
+                for p in hw_packs
+            }
+            multi_quant = len(distinct_quants) > 1 or len(hw_packs) > 1
+            for pack in hw_packs:
+                q_raw = pack["quant"]
+                q_slug = _dynamic_slug(q_raw, "") if q_raw != "unspecified" else ""
+                base_spec_id = f"spec/{model_slug}-on-{hw_slug}/target"
+                if multi_quant and q_slug:
+                    spec_id = f"spec/{model_slug}-{q_slug}-on-{hw_slug}/target"
+                elif base_spec_id in ws.objects:
+                    suffix = q_slug or _dynamic_slug(pack["pack_id"], "pack")
+                    spec_id = f"spec/{model_slug}-{suffix}-on-{hw_slug}/target"
+                else:
+                    spec_id = base_spec_id
+                if spec_id in ws.objects:
+                    continue
+
+                pack_key = (pack["pack_id"], q_raw)
+                if base_mid not in ws.objects:
+                    eff_mid = base_mid
+                    model_doc = synthesize_dynamic_model_doc(m_entry, pack=pack, model_id_override=eff_mid)
+                    ws.objects[eff_mid] = model_doc
+                    dyn_ids.add(eff_mid)
+                    created_model_pack_key[eff_mid] = pack_key
+                elif base_mid in dyn_ids and created_model_pack_key.get(base_mid) == pack_key:
+                    eff_mid = base_mid
+                    model_doc = ws.objects[eff_mid]
+                else:
+                    suffix = q_slug or _dynamic_slug(pack["pack_id"], "pack")
+                    eff_mid = f"{base_mid}-{suffix}" if not base_mid.endswith(f"-{suffix}") else base_mid
+                    if eff_mid not in ws.objects:
+                        model_doc = synthesize_dynamic_model_doc(m_entry, pack=pack, model_id_override=eff_mid)
+                        ws.objects[eff_mid] = model_doc
+                        dyn_ids.add(eff_mid)
+                        created_model_pack_key[eff_mid] = pack_key
+                    else:
+                        model_doc = ws.objects[eff_mid]
+
+                target_doc = synthesize_dynamic_target_doc(
+                    model_doc,
+                    hw_doc,
+                    env_doc,
+                    target_id=spec_id,
+                    quant=q_raw,
+                    pack_id=pack["pack_id"],
+                )
+                ws.objects[spec_id] = target_doc
+                dyn_ids.add(spec_id)
+                dynamic_target_meta[spec_id] = {
+                    "dynamic": True,
+                    "model_id": eff_mid,
+                    "label": m_entry["label"],
+                    "pack_id": pack["pack_id"],
+                    "quant": q_raw,
+                    "source": pack["source"],
+                }
+
+    ws._dynamic_object_ids = dyn_ids
+    return dynamic_target_meta

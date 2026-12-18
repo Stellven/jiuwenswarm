@@ -108,13 +108,70 @@ def sample(profile, owner):
     return result
 
 
-def _request_body(thread):
-    return next((m['body'] for m in thread['messages'] if m['type'] == 'request'), {})
+_PAIRED_VERIFICATION_EXTENSION = 'factory.activation-parity-prefix'
 
 
-def dispatch_problem(profile, thread):
+def _is_compiled_delivery(package):
+    if not isinstance(package, dict):
+        return False
+    origin = package.get('origin')
+    if isinstance(origin, dict) and origin.get('v2_request_id'):
+        return True
+    lab_task = package.get('lab_task')
+    task_extensions = lab_task.get('extensions') if isinstance(lab_task, dict) else None
+    return isinstance(task_extensions, dict) and 'factory.lab-package-v2' in task_extensions
+
+
+def is_bluezone_report_only_import(package):
+    """Return True only for direct Bluezone IFBench evidence-bundle imports that need no GPU."""
+    if not isinstance(package, dict):
+        return False
+    contract = package.get('contract')
+    document = contract.get('document') if isinstance(contract, dict) else None
+    extensions = document.get('extensions') if isinstance(document, dict) else None
+    if not isinstance(extensions, dict):
+        return False
+    if _PAIRED_VERIFICATION_EXTENSION in extensions:
+        return False
+    if extensions.get('factory.sol-execbench') is not None:
+        return False
+    if _is_compiled_delivery(package):
+        return False
+    lab_task = package.get('lab_task')
+    task_extensions = lab_task.get('extensions') if isinstance(lab_task, dict) else None
+    if isinstance(task_extensions, dict) and 'factory.kernel-profile' in task_extensions:
+        return False
+    release = package.get('release')
+    release_doc = release.get('document') if isinstance(release, dict) else None
+    engine = release_doc.get('engine') if isinstance(release_doc, dict) else None
+    requires = engine.get('requires') if isinstance(engine, dict) else None
+    if isinstance(requires, dict) and requires.get('native_cuda_series') is not None:
+        return False
+    ifbench = extensions.get('factory.ifbench')
+    if not isinstance(ifbench, dict):
+        return False
+    if ifbench.get('config') or ifbench.get('profile_set'):
+        return False
+    bundle = ifbench.get('bundle')
+    return isinstance(bundle, str) and bool(bundle.strip())
+
+
+def _dispatch_body(profile, thread, package=None):
+    body = next((m['body'] for m in thread['messages'] if m['type'] == 'request'), {})
+    # Direct mailbox deliveries have no Manager assignment. Use the same
+    # physical pin as the native child for both readiness and the final lease,
+    # except for verified report-only IFBench evidence imports that need no GPU.
+    if profile == 'bluezone-sm89' and 'dispatch_gpu_uuid' not in body and 'dispatch_min_free_vram_bytes' not in body:
+        if is_bluezone_report_only_import(package):
+            return body
+        if device := os.environ.get('FACTORY_LAB_NATIVE_GPU_DEVICE'):
+            return dict(body, dispatch_gpu_uuid=device)
+    return body
+
+
+def dispatch_problem(profile, thread, package=None):
     """Recheck a Manager assignment locally, including after a worker restart."""
-    body = _request_body(thread)
+    body = _dispatch_body(profile, thread, package)
     if 'dispatch_gpu_uuid' not in body and 'dispatch_min_free_vram_bytes' not in body:
         return None
     assigned = body.get('dispatch_gpu_uuid')
@@ -137,9 +194,9 @@ def dispatch_problem(profile, thread):
 
 
 @contextmanager
-def command_lease(profile, thread):
+def command_lease(profile, thread, package=None):
     """Reserve a queued command's GPU before launch. Bluezone's adapter reuses this lock."""
-    assigned = _request_body(thread).get('dispatch_gpu_uuid')
+    assigned = _dispatch_body(profile, thread, package).get('dispatch_gpu_uuid')
     if not assigned or (profile == 'spark-gb10' and not os.environ.get('FACTORY_GPU_LOCK_DIR')):
         yield None, {}
         return

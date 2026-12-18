@@ -17,11 +17,22 @@ _REMEDIES = {
     'invalid_path_input': 'Setup received a list where a single path was required. Check the wave inputs.',
     'intent_failed': 'Intent compilation failed. Check the target and input requirements.',
     'intent_rejected': 'Intent was rejected. Check the submitted requirements.',
+    'intent_clarification_required': 'Intent Compiler required clarification: prompt wording or selected quant/pack conflicts with the target profile. Align prompt with the selected Model/Quant (or leave Advanced Quant on Auto) and retry.',
+    'intent_ontology_not_ready': 'Intent Compiler target spec or ontology is not ready on this worker. Check the target profile and workspace ontology directory.',
     'planner_rejected': 'Planner rejected the plan. Check the graph requirements and delivery budget.',
     'planner_failed': 'Planning failed. Check the retained Planner status and proof setup.',
     'planner_java_unavailable': 'Check the worker Java runtime and FACTORY_JAVA.',
     'planner_tlc_unavailable': 'Check FACTORY_TLA2TOOLS and the worker temporary directory.',
     'model_endpoint_unavailable': 'Configure FACTORY_AGENT_OPENAI_BASE_URL for the worker.',
+    'reviewer_model_unavailable': 'Configure FACTORY_REVIEW_MODEL and FACTORY_REVIEW_OPENAI_BASE_URL for the shared Factory reviewer.',
+    'model_bridge_quota_depleted': 'Model bridge reported quota depletion or TURN_FAILED. Replenish credits or switch the active model route.',
+    'model_api_bad_request': 'Model endpoint rejected the request (HTTP 400). Verify the configured model name and context size match the active OpenAI-compatible server.',
+    'model_api_auth_failed': 'Model endpoint rejected authentication (HTTP 401/403). Check FACTORY_AGENT_API_KEY / API key file.',
+    'model_api_unreachable': 'Model endpoint could not be reached or timed out (HTTP 502/503/504 or connection error). Verify the model server is running and reachable.',
+    'model_file_missing': 'Pinned GGUF model file is missing on the worker. Check FACTORY_BLUEZONE_MODEL or register a local GGUF.',
+    'stock_binary_missing': 'Stock inference binary is missing on the worker. Check FACTORY_BLUEZONE_STOCK_BINARY.',
+    'gpu_lock_unavailable': 'Worker GPU lock is busy or FACTORY_GPU_LOCK_DIR is not provisioned. Wait for active GPU runs to finish or provision locks.',
+    'lab_mailbox_unavailable': 'Lab mailbox could not be reached. Check FACTORY_LAB_MAILBOX and Lab Manager status.',
     'iteration_exhausted': 'Scheduler stopped with iteration_exhausted. Check the paused node and its budget.',
     'report_mismatch': 'Lab report does not match the submitted campaign',
     'worker_exited': 'The worker stopped without a wave result. Check the last recorded stage.',
@@ -54,9 +65,36 @@ def failure_details(error: str, *, stage='worker', exit_code=None) -> dict:
     if 'list' in text and ('pathlike' in text or 'expected a path' in text):
         return diagnostic('invalid_path_input', 'setup')
     for setting, code in (('factory_tla2tools', 'planner_tlc_unavailable'), ('factory_java', 'planner_java_unavailable'),
-                          ('factory_agent_openai_base_url', 'model_endpoint_unavailable')):
+                          ('factory_agent_openai_base_url', 'model_endpoint_unavailable'),
+                          ('factory_review_model', 'reviewer_model_unavailable'),
+                          ('factory_review_openai_base_url', 'reviewer_model_unavailable'),
+                          ('factory_bluezone_model', 'model_file_missing'),
+                          ('factory_bluezone_stock_binary', 'stock_binary_missing'),
+                          ('factory_gpu_lock_dir', 'gpu_lock_unavailable'),
+                          ('factory_lab_mailbox', 'lab_mailbox_unavailable')):
         if setting in text:
             return diagnostic(code, 'planner' if stage == 'planner' else 'setup')
+    if 'clarification_required' in text or 'clarification is required' in text or 'mismatches target' in text:
+        return diagnostic('intent_clarification_required', 'intent', exit_code)
+    if 'ontology not ready' in text or 'not found in workspace' in text:
+        return diagnostic('intent_ontology_not_ready', 'intent', exit_code)
+    if 'no staged local gguf' in text:
+        return diagnostic('model_file_missing', 'setup', exit_code)
+    if 'already reserved' in text or 'provisioned lock' in text:
+        return diagnostic('gpu_lock_unavailable', 'setup', exit_code)
+    if 'turn_failed' in text or 'quota' in text or 'insufficient_quota' in text or 'credit' in text:
+        return diagnostic('model_bridge_quota_depleted', stage if stage in STAGES else 'worker', exit_code)
+    if ('badrequesterror' in text or 'error code: 400' in text or 'invalid_completion_request' in text
+            or 'exceeds the available context size' in text or 'context_length_exceeded' in text):
+        return diagnostic('model_api_bad_request', stage if stage in STAGES else 'worker', exit_code)
+    if 'authenticationerror' in text or 'error code: 401' in text or 'error code: 403' in text:
+        return diagnostic('model_api_auth_failed', stage if stage in STAGES else 'worker', exit_code)
+    if ('apiconnectionerror' in text or 'apitimeouterror' in text or 'readtimeout' in text
+            or 'connecterror' in text or 'error code: 502' in text or 'error code: 503' in text
+            or 'error code: 504' in text or 'bad gateway' in text):
+        return diagnostic('model_api_unreachable', stage if stage in STAGES else 'worker', exit_code)
+    if 'lab mailbox' in text or ('19225' in text and 'refused' in text):
+        return diagnostic('lab_mailbox_unavailable', 'lab', exit_code)
     for name in ('planner', 'intent'):
         if text.startswith(name) or stage == name:
             if 'reject' in text or 'unrealizable_requirement' in text:

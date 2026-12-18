@@ -40,7 +40,7 @@ from .cockpit_schema import (
     parse_timestamp,
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
-from .lab_manager import LabManager, package_run_id
+from .lab_manager import PAIRED_VERIFICATION_EXTENSION, LabManager, package_run_id, paired_stock_arm
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
@@ -149,6 +149,31 @@ def _source_candidate(package):
             if isinstance(identity, dict) and isinstance(identity.get('head_tree'), str) and identity['head_tree']:
                 trees.add(identity['head_tree'])
     return trees.pop() if len(trees) == 1 else None
+
+
+def _paired_benchmark_scope(package, report):
+    """Bind the paired runner's warm request and candidate to the sealed delivery."""
+    wrapper = engineering_report._object(package.get('contract'))
+    contract = engineering_report._object(wrapper.get('document'))
+    extension = engineering_report._object(contract.get('extensions')).get(PAIRED_VERIFICATION_EXTENSION)
+    if not report or not isinstance(extension, dict) or 'baseline_image_id' not in extension:
+        return {}
+    try:
+        task, subjects = package['lab_task'], package['subjects']
+        candidate, = (arm['id'] for arm in contract['arms'] if arm['role'] == 'candidate')
+        subject = subjects[task['arms'][candidate]['subject']]
+        engine = package['release']['document']['engine']
+        workload = contract['workload']
+        fresh, warm = workload['requests']
+        if (report['contract']['sha256'] == wrapper['sha256'] and candidate
+                and paired_stock_arm(contract, task, subjects)
+                and subject['kind'] == 'container_image' and subject['identity']['id']
+                and subject['identity']['id'] in (engine['config']['digest'], engine.get('manifest', {}).get('digest'))
+                and workload['tool'] == 'llama-server' and fresh['id'] != warm['id']):
+            return {'paired_candidate_arm': candidate, 'benchmark_workload': 'llama-server:' + warm['id']}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {'measurement_status': 'unavailable'}
 
 
 def _bound_terminal_state(request_id, receipt, terminal):
@@ -393,6 +418,10 @@ def _last_evidence_rejection(store: Store, task_id: str) -> dict[str, Any] | Non
                 omitted_count=len(unlinked) + len(stale) - len(visible) - len(expired))
 
 
+def _is_cc_factory_run(run_id: str, task_id: str) -> bool:
+    return run_id.partition(':')[0] == '.cc-factory' or task_id.startswith('ccingest-')
+
+
 class FactoryLoopAdapter:
     """Aggregates Stage 1 Intent, Stage 2 Planner, Stage 3 Scheduler, and Factory Store runs."""
 
@@ -489,17 +518,31 @@ class FactoryLoopAdapter:
             if not tid:
                 continue
             run_id = f'{folder.name}:{tid}'
-            is_active = bool(recently_active and idx == 0)
+            is_active = recently_active and idx == 0 and not _is_cc_factory_run(run_id, tid)
             if is_active:
                 active_count += 1
             created_ts = parse_timestamp(row['created'])
+            raw_target = row['target']
+            parsed_target: Any = raw_target
+            if isinstance(raw_target, str):
+                stripped = raw_target.strip()
+                if stripped:
+                    try:
+                        parsed_target = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed_target = stripped.strip('"')
+                else:
+                    parsed_target = None
+            resolved_target = target_name(parsed_target)
+            if resolved_target == '{}':
+                resolved_target = None
             runs.append({
                 'run_id': run_id,
                 'task_id': tid,
                 'state': 'running' if is_active else 'completed',
                 'created_at': created_ts,
                 'created_at_iso': iso_utc(created_ts),
-                'target': str(row['target'] or '').strip('"'),
+                'target': resolved_target,
                 'objective': str(row['objective'] or '')[:180],
                 'revision': row['revision'],
                 'evidence_cursor': row['evidence_cursor'],
@@ -546,6 +589,12 @@ class FactoryLoopAdapter:
                 for node in (graph_doc or {}).get('nodes') or []:
                     if node.get('kind') == 'deliver' or str(node.get('node_id') or '').startswith('deliver'):
                         deliver_nodes.append(node)
+                if scheduler_run is not None and isinstance(graph_doc, dict):
+                    compact = self._compact_graph_nodes(graph_doc)
+                    if compact:
+                        scheduler_run['graph_nodes'] = compact
+                        scheduler_run['graph_schema'] = str(graph_doc.get('schema') or 'factory.taskgraph/1')
+                        scheduler_run['graph_node_count'] = len(graph_doc.get('nodes') or [])
             except Exception:  # noqa: BLE001
                 pass
 
@@ -759,6 +808,258 @@ class FactoryLoopAdapter:
                 store.close()
         return owner
 
+    @staticmethod
+    def _compact_graph_nodes(graph_doc: Any, *, limit: int = 24) -> list[dict[str, Any]]:
+        if not isinstance(graph_doc, dict):
+            return []
+        raw_nodes = graph_doc.get('nodes')
+        if not isinstance(raw_nodes, list):
+            return []
+        nodes: list[dict[str, Any]] = []
+        for raw in raw_nodes[:limit]:
+            if not isinstance(raw, dict):
+                continue
+            node_id = str(raw.get('node_id') or raw.get('id') or '').strip()
+            if not node_id:
+                continue
+            deps = [
+                str(dep).strip()
+                for dep in (raw.get('depends_on') or [])
+                if str(dep).strip()
+            ][:12]
+            nodes.append({
+                'node_id': node_id,
+                'kind': str(raw.get('kind') or 'task').strip(),
+                'title': str(raw.get('title') or raw.get('node_contract') or node_id).strip()[:140],
+                'state': str(raw.get('state') or 'proposed').strip(),
+                'depends_on': deps,
+                'node_contract': str(raw.get('node_contract') or '').strip() or None,
+            })
+        return nodes
+
+    @staticmethod
+    def _classify_workspace_file_role(name: str) -> str:
+        low = name.lower()
+        if low.endswith(('contract.yaml', 'contract.json', 'task_input.yaml')):
+            return 'intent.contract/2'
+        if low.endswith('graph.json'):
+            return 'factory.taskgraph/1'
+        if low.endswith(('plan.json', 'selection.json', 'handoff.json')):
+            return 'planner_handoff'
+        if low.endswith('intent.json'):
+            return 'intent_envelope'
+        if low.endswith('leaderboard.json') or low.endswith('lab-report.json'):
+            return 'lab_evidence'
+        if low.endswith(('.html', '.md')):
+            return 'engineering_report'
+        if low.endswith('verification.json'):
+            return 'tlc_verification'
+        return 'workspace_artifact'
+
+    @classmethod
+    def _list_dir_files(cls, directory: Path, *, limit: int = 12, wave_id: str | None = None) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        try:
+            for item in sorted(directory.iterdir(), key=lambda p: p.name):
+                if item.name.startswith('.') or item.is_symlink() or not item.is_file():
+                    continue
+                try:
+                    size_bytes = item.stat().st_size
+                except OSError:
+                    size_bytes = None
+                entry: dict[str, Any] = {
+                    'name': item.name,
+                    'role': cls._classify_workspace_file_role(item.name),
+                    'size_bytes': size_bytes,
+                }
+                if wave_id:
+                    entry['wave_id'] = wave_id
+                entries.append(entry)
+                if len(entries) >= limit:
+                    break
+        except OSError:
+            return []
+        return entries
+
+    @staticmethod
+    def _read_bounded_text(path: Path, *, max_chars: int = 6000) -> str | None:
+        try:
+            if not path.is_file() or path.is_symlink():
+                return None
+            raw = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        if len(raw) > max_chars:
+            return raw[:max_chars].rstrip() + '\n# ... (truncated for preview)'
+        return raw
+
+    def _scan_latest_planner_handoff(self, store_dirs: list[Path]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Inspect newest real planner_handoff/<plan>/ directory across discovered stores."""
+        candidates: list[tuple[float, Path]] = []
+        for folder in store_dirs:
+            handoff_root = folder / 'planner_handoff'
+            if not handoff_root.is_dir() or handoff_root.is_symlink():
+                continue
+            try:
+                for child in handoff_root.iterdir():
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    graph_file = child / 'graph.json'
+                    if not graph_file.is_file() or graph_file.is_symlink():
+                        continue
+                    try:
+                        mtime = graph_file.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, child))
+            except OSError:
+                continue
+        if not candidates:
+            return None, None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for mtime, handoff_dir in candidates[:6]:
+            graph_doc = _read_json_file(handoff_dir / 'graph.json')
+            nodes = self._compact_graph_nodes(graph_doc)
+            if not nodes:
+                continue
+            verif = graph_doc.get('verification') if isinstance(graph_doc, dict) else None
+            tlc_verified = verif.get('passed') if isinstance(verif, dict) and isinstance(verif.get('passed'), bool) else None
+            plan_id = str((graph_doc or {}).get('planner_run_id') or (graph_doc or {}).get('graph_id') or handoff_dir.name)
+            task_id = str((graph_doc or {}).get('task_id') or handoff_dir.name)
+            intent_run_id = str((graph_doc or {}).get('intent_run_id') or '').strip() or None
+            active_graph: dict[str, Any] = {
+                'source': 'planner_handoff',
+                'plan_id': plan_id,
+                'task_id': task_id,
+                'intent_run_id': intent_run_id,
+                'schema': str((graph_doc or {}).get('schema') or 'factory.taskgraph/1'),
+                'tlc_verified': tlc_verified,
+                'node_count': len((graph_doc or {}).get('nodes') or []),
+                'nodes': nodes,
+                'updated_at': mtime or None,
+                'updated_at_iso': iso_utc(mtime) if mtime else None,
+            }
+            active_contract: dict[str, Any] | None = None
+            task_yaml = self._read_bounded_text(handoff_dir / 'task_input.yaml')
+            if task_yaml:
+                active_contract = {
+                    'source': 'planner_handoff',
+                    'intent_id': intent_run_id or task_id,
+                    'task_id': task_id,
+                    'wave_id': None,
+                    'filename': 'task_input.yaml',
+                    'schema': str((graph_doc or {}).get('contract_schema') or 'intent.contract/2'),
+                    'content': task_yaml,
+                    'files': self._list_dir_files(handoff_dir),
+                }
+            else:
+                contract_json = _read_json_file(handoff_dir / 'contract.json')
+                if isinstance(contract_json, dict):
+                    formatted = json.dumps(contract_json, indent=2)
+                    if len(formatted) > 6000:
+                        formatted = formatted[:6000].rstrip() + '\n... (truncated for preview)'
+                    active_contract = {
+                        'source': 'planner_handoff',
+                        'intent_id': intent_run_id or task_id,
+                        'task_id': task_id,
+                        'wave_id': None,
+                        'filename': 'contract.json',
+                        'schema': str(contract_json.get('schema') or 'intent.contract/2'),
+                        'content': formatted,
+                        'files': self._list_dir_files(handoff_dir),
+                    }
+            return active_graph, active_contract
+        return None, None
+
+    def _enrich_studio_runs(self, intents: list[dict[str, Any]], plans: list[dict[str, Any]]) -> None:
+        intent_root = getattr(self.intent_service, 'root', None) if self.intent_service is not None else None
+        if isinstance(intent_root, Path) and intent_root.is_dir():
+            for row in intents[:5]:
+                iid = str(row.get('id') or '').strip()
+                if not iid or '/' in iid or '\\' in iid:
+                    continue
+                folder = intent_root / iid
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                yaml_text = self._read_bounded_text(folder / 'contract.yaml')
+                if yaml_text:
+                    row['contract_yaml'] = yaml_text
+                files = self._list_dir_files(folder)
+                if files:
+                    row['workspace_files'] = files
+
+        planner_root = getattr(self.planner_service, 'root', None) if self.planner_service is not None else None
+        if isinstance(planner_root, Path) and planner_root.is_dir():
+            for row in plans[:5]:
+                pid = str(row.get('id') or '').strip()
+                if not pid or '/' in pid or '\\' in pid:
+                    continue
+                folder = planner_root / pid
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                graph_doc = _read_json_file(folder / 'graph.json')
+                nodes = self._compact_graph_nodes(graph_doc)
+                if nodes:
+                    row['graph_nodes'] = nodes
+                    row['graph_schema'] = str((graph_doc or {}).get('schema') or 'factory.taskgraph/1')
+                    row['graph_node_count'] = len((graph_doc or {}).get('nodes') or [])
+                verif = _read_json_file(folder / 'verification.json')
+                if isinstance(verif, dict) and isinstance(verif.get('passed'), bool):
+                    row['tlc_verified'] = verif['passed']
+
+    def _extract_wave_contract(self, cdr_waves: dict[str, Any]) -> dict[str, Any] | None:
+        waves = cdr_waves.get('waves') if isinstance(cdr_waves, dict) else None
+        if not isinstance(waves, list) or not waves:
+            return None
+        for wave in reversed(waves):
+            wid = str(wave.get('wave_id') or '').strip()
+            wave_dir = self._wave_dir_index.get(wid)
+            if not wid or wave_dir is None or not wave_dir.is_dir() or wave_dir.is_symlink():
+                continue
+            contract_content: str | None = None
+            contract_filename: str | None = None
+            contract_schema = 'intent.contract/2'
+            try:
+                intent_yamls = sorted(wave_dir.glob('intent-*/contract.yaml'), reverse=True)
+            except OSError:
+                intent_yamls = []
+            for yaml_path in intent_yamls[:2]:
+                text = self._read_bounded_text(yaml_path)
+                if text:
+                    contract_content = text
+                    contract_filename = f'{yaml_path.parent.name}/contract.yaml'
+                    break
+            if not contract_content:
+                intent_doc = _read_json_file(wave_dir / 'intent.json')
+                if isinstance(intent_doc, dict):
+                    formatted = json.dumps(intent_doc, indent=2)
+                    if len(formatted) > 6000:
+                        formatted = formatted[:6000].rstrip() + '\n... (truncated for preview)'
+                    contract_content = formatted
+                    contract_filename = 'intent.json'
+                    contract_schema = str(intent_doc.get('schema') or 'factory.wave-intent/1')
+            wave_files = [
+                {
+                    'name': str(fname),
+                    'role': self._classify_workspace_file_role(str(fname)),
+                    'wave_id': wid,
+                }
+                for fname in (wave.get('files') or [])[:12]
+                if str(fname).strip()
+            ]
+            if contract_content or wave_files:
+                return {
+                    'source': 'cdr_wave',
+                    'intent_id': wid,
+                    'task_id': wid,
+                    'wave_id': wid,
+                    'filename': contract_filename or 'intent.json',
+                    'schema': contract_schema,
+                    'content': contract_content,
+                    'files': wave_files,
+                }
+        return None
+
     def collect(self) -> dict[str, Any]:
         intents: list[dict[str, Any]] = []
         plans: list[dict[str, Any]] = []
@@ -776,7 +1077,7 @@ class FactoryLoopAdapter:
         if self.intent_service is not None:
             try:
                 res = self.intent_service.listing()
-                intents = list(res.get('runs') or [])
+                intents = [dict(r) for r in (res.get('runs') or []) if isinstance(r, dict)]
                 active_intents = len(res.get('busy') or [])
             except Exception:  # noqa: BLE001
                 intents = []
@@ -784,10 +1085,12 @@ class FactoryLoopAdapter:
         if self.planner_service is not None:
             try:
                 res = self.planner_service.listing()
-                plans = list(res.get('runs') or [])
+                plans = [dict(r) for r in (res.get('runs') or []) if isinstance(r, dict)]
                 active_plans = len(res.get('busy') or [])
             except Exception:  # noqa: BLE001
                 plans = []
+
+        self._enrich_studio_runs(intents, plans)
 
         seen_folders: set[Path] = set()
         if self.scheduler_service is not None:
@@ -810,8 +1113,8 @@ class FactoryLoopAdapter:
                 deliveries.extend(run_deliveries)
                 stored_lab_requests.extend(run_lab)
 
-        # Also read-only scan any active external CLI Factory stores (e.g., ~/studio-runs, ~/lab-loop-m2/factory-home)
-        for ext_folder in self._resolved_extra_store_dirs():
+        extra_store_dirs = self._resolved_extra_store_dirs()
+        for ext_folder in extra_store_dirs:
             if ext_folder in seen_folders:
                 continue
             seen_folders.add(ext_folder)
@@ -827,7 +1130,78 @@ class FactoryLoopAdapter:
         if cdr_waves.get('waves'):
             has_any_service = True
 
-        scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
+        handoff_graph, handoff_contract = self._scan_latest_planner_handoff(extra_store_dirs)
+
+        def maintenance_run(run):
+            return _is_cc_factory_run(str(run.get('run_id') or ''), str(run.get('task_id') or ''))
+
+        def scheduler_run_order(run):
+            active = run.get('controller_running') or run.get('state') == 'running'
+            return bool(active), not maintenance_run(run), parse_timestamp(run.get('created_at')) or 0.0
+
+        scheduler_runs.sort(key=scheduler_run_order, reverse=True)
+        for run in scheduler_runs:
+            if maintenance_run(run):
+                run['target'] = 'cc-factory'
+            elif run.get('target') in ({}, '{}', None, ''):
+                profile = target_name(run.get('target_profile'))
+                run['target'] = None if profile == '{}' else profile
+
+        active_graph: dict[str, Any] | None = handoff_graph
+        if active_graph is None:
+            plan_with_graph = next((p for p in plans if p.get('graph_nodes')), None)
+            if plan_with_graph is not None:
+                active_graph = {
+                    'source': 'planner_service',
+                    'plan_id': str(plan_with_graph.get('id') or ''),
+                    'task_id': str(plan_with_graph.get('requirements_id') or plan_with_graph.get('id') or ''),
+                    'intent_run_id': str(plan_with_graph.get('intent_run_id') or '').strip() or None,
+                    'schema': str(plan_with_graph.get('graph_schema') or 'factory.taskgraph/1'),
+                    'tlc_verified': plan_with_graph.get('tlc_verified'),
+                    'node_count': int(plan_with_graph.get('graph_node_count') or len(plan_with_graph.get('graph_nodes') or [])),
+                    'nodes': plan_with_graph['graph_nodes'],
+                    'updated_at': parse_timestamp(plan_with_graph.get('finished') or plan_with_graph.get('updated')),
+                    'updated_at_iso': iso_utc(parse_timestamp(plan_with_graph.get('finished') or plan_with_graph.get('updated'))),
+                }
+        if active_graph is None:
+            non_cc_sched = next(
+                (
+                    sr for sr in scheduler_runs
+                    if sr.get('graph_nodes') and not str(sr.get('task_id') or '').startswith('ccingest-')
+                ),
+                None,
+            )
+            sched_with_graph = non_cc_sched or next((sr for sr in scheduler_runs if sr.get('graph_nodes')), None)
+            if sched_with_graph is not None:
+                active_graph = {
+                    'source': 'scheduler_store',
+                    'plan_id': str(sched_with_graph.get('run_id') or ''),
+                    'task_id': str(sched_with_graph.get('task_id') or ''),
+                    'intent_run_id': str(sched_with_graph.get('contract_id') or '').strip() or None,
+                    'schema': str(sched_with_graph.get('graph_schema') or 'factory.taskgraph/1'),
+                    'tlc_verified': None,
+                    'node_count': int(sched_with_graph.get('graph_node_count') or len(sched_with_graph.get('graph_nodes') or [])),
+                    'nodes': sched_with_graph['graph_nodes'],
+                    'updated_at': parse_timestamp(sched_with_graph.get('created_at')),
+                    'updated_at_iso': sched_with_graph.get('created_at_iso'),
+                }
+
+        active_contract: dict[str, Any] | None = handoff_contract
+        if active_contract is None:
+            intent_with_yaml = next((it for it in intents if it.get('contract_yaml')), None)
+            if intent_with_yaml is not None:
+                active_contract = {
+                    'source': 'intent_service',
+                    'intent_id': str(intent_with_yaml.get('id') or ''),
+                    'task_id': str(intent_with_yaml.get('contract_id') or intent_with_yaml.get('id') or ''),
+                    'wave_id': None,
+                    'filename': 'contract.yaml',
+                    'schema': 'intent.contract/2',
+                    'content': intent_with_yaml['contract_yaml'],
+                    'files': list(intent_with_yaml.get('workspace_files') or []),
+                }
+            else:
+                active_contract = self._extract_wave_contract(cdr_waves)
 
         finished_plans = [p for p in plans if p.get('state') in {'succeeded', 'failed', 'rejected', 'awaiting_cc'}]
         succeeded_plans = [p for p in finished_plans if p.get('state') == 'succeeded']
@@ -852,6 +1226,8 @@ class FactoryLoopAdapter:
             'intents': intents[:30],
             'plans': plans[:30],
             'scheduler_runs': scheduler_runs[:30],
+            'active_graph': active_graph,
+            'active_contract': active_contract,
             'deliveries': deliveries,
             'stored_lab_requests': stored_lab_requests,
             'cdr_waves': cdr_waves,
@@ -1933,9 +2309,14 @@ class FactoryLoopAdapter:
         best_tok: float | None = None
         for idx, cand in enumerate(candidates):
             cid = str(cand.get('candidate_id') or cand.get('id') or f'candidate-{idx + 1}')
-            c_val = str(cand.get('compute_cc') or cand.get('compute') or 'base')
-            d_val = str(cand.get('data_cc') or cand.get('quant') or 'default')
-            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or 'default')
+            stack = cand.get('stack') if isinstance(cand.get('stack'), dict) else {}
+            choices = cand.get('choices') if isinstance(cand.get('choices'), dict) else {}
+            c_raw = cand.get('compute_cc') or cand.get('compute') or choices.get('C_compute') or stack.get('C')
+            c_val = str(c_raw) if c_raw and str(c_raw) != '—' else cid
+            d_raw = cand.get('data_cc') or choices.get('D_data') or stack.get('D') or cand.get('quant')
+            d_val = str(d_raw) if d_raw and str(d_raw) != '—' else 'default'
+            r_raw = cand.get('runtime_cc') or cand.get('runtime') or choices.get('R_runtime') or stack.get('R')
+            r_val = str(r_raw) if r_raw and str(r_raw) != '—' else 'default'
             if c_val not in c_opts:
                 c_opts.append(c_val)
             if d_val not in d_opts:
@@ -2237,6 +2618,7 @@ class LabBridgeAdapter:
             'report_sha256': report_sha256,
             'reported_at_iso': iso_utc(parse_timestamp(report_msg.get('at'))) if report_msg else None,
             'metrics': _extract_metrics_from_report(report_body),
+            **_paired_benchmark_scope(pkg, report_body),
             'updated_at': latest_ts,
             'updated_at_iso': iso_utc(latest_ts),
             'source': source,

@@ -1519,7 +1519,8 @@ def _checked_role_reply(raw, role, packet):
     failed_rows = any(row['status'] == 'fail' for row in rows)
     if reply['verdict'] == 'fail' and not (failed_rows or findings):
         raise ValueError(f'{role} reported failure without evidence of what failed')
-    failed = reply['verdict'] == 'fail' or failed_rows or any(f['severity'] == 'blocker' for f in findings)
+    failed = reply['verdict'] == 'fail' or failed_rows or (
+        reply['verdict'] != 'cant_tell' and any(f['severity'] == 'blocker' for f in findings))
     if failed:
         return reply, False
     if reply['verdict'] == 'cant_tell' or any(r['status'] == 'cant_tell' for r in rows):
@@ -1942,6 +1943,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     args = tool.get('arguments', {})
                     if isinstance(args, str):
                         args = json.loads(args)
+                    if not isinstance(args, dict):
+                        args = {}
                     owner, capability = args.get('cc'), args.get('capability')
                     if tool['name'] == 'cc.cc_source_edit':
                         owner, capability = 'factory.source_workbench', 'edit'
@@ -1958,7 +1961,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if inspector_scope is not None and (active.get(turn) != node_id or
                             tool['name'] not in ('cc.cc_call', 'cc_call')):
                         continue
-                    addressed = args.get('inputs', args)
+                    raw_inputs = args.get('inputs')
+                    addressed = raw_inputs if isinstance(raw_inputs, dict) else args
                     if event['t'] < since:
                         continue
                     target = addressed.get('node_id')
@@ -1999,7 +2003,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 if not visible(event.get('capsule'), event.get('capability')):
                     continue
                 turn = event.get('turn')
-                addressed = event.get('inputs', {}).get('node_id')
+                raw_tel_inputs = event.get('inputs')
+                addressed = raw_tel_inputs.get('node_id') if isinstance(raw_tel_inputs, dict) else None
                 if inspector_scope is not None and (
                         event.get('replay') or turn not in started_turns
                         or not started_turns[turn] <= event['ts'] <= ended_turns.get(turn, float('inf'))
@@ -2018,7 +2023,10 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 if not in_scope:
                     row['shared_checkout_mutation'] = True
                 if source_audit and event.get('capsule') == source_check_evidence.CC:
-                    row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
+                    row['source_inputs'] = _trace_fields(
+                        raw_tel_inputs if isinstance(raw_tel_inputs, dict) else {},
+                        ('path', 'prefix', 'offset', 'limit'),
+                    )
                 calls.append(row)
     if inspector_scope is not None:
         return dict(calls=calls, tool_results=tool_results, started_turns=started_turns)

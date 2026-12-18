@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
-import fcntl
 import hashlib
 import json
 import math
@@ -255,6 +254,10 @@ class WaveExecutor:
         return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
 
     def run(self, campaign, iteration, spec, command):
+        if os.name == 'nt':
+            raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
+        import fcntl
+
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
@@ -487,6 +490,44 @@ def _winner(handoff, board):
 
 def _speed(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _ensure_wave_cdr_report(directory, spec, shape, deliveries, board):
+    from . import cdr_pipeline
+
+    try:
+        report = read_object(directory / 'cdr-filter-report.json')
+    except (FileNotFoundError, ValueError):
+        report = {}
+    rows = report.get('matrix')
+    funnel = report.get('funnel')
+    matching_report = (
+        report.get('schema') == cdr_pipeline.CDR_REPORT_SCHEMA
+        and report.get('wave_id') == directory.name
+        and isinstance(funnel, dict)
+        and all(type(funnel.get(key)) is int for key in cdr_pipeline.FUNNEL_COUNTS)
+        and isinstance(rows, list)
+        and len(rows) == len(deliveries)
+        and all(isinstance(row, dict) and isinstance(row.get('combo_id'), str)
+                and isinstance(row.get('choices'), dict) for row in rows)
+        and {row['combo_id'] for row in rows} == {row['id'] for row in deliveries}
+    )
+    if not matching_report or any(not _speed(row.get('predicted_tok_s')) for row in rows):
+        fallback = cdr_pipeline.run_cdr_filter_pipeline(
+            deliveries, wave_id=directory.name, target_profile=spec['target_profile'],
+            deliveries_budget=spec['deliveries_per_run'], dimension_shape=shape,
+            pack=spec.get('prediction_pack') or {'quant_family': spec.get('weight_quant')},
+        )
+        if matching_report:
+            predictions = {row['combo_id']: row['predicted_tok_s'] for row in fallback['matrix']}
+            for row in rows:
+                if not _speed(row.get('predicted_tok_s')):
+                    row['predicted_tok_s'] = predictions[row['combo_id']]
+        else:
+            report = fallback
+    report = cdr_pipeline.attach_lab_effectiveness(report, board['results'])
+    cdr_pipeline.write_cdr_artifacts(directory, report)
+    return report
 
 
 def _source_quality_required(package):
@@ -993,23 +1034,42 @@ def _retain_winner_source(directory, contender):
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
 
-def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False):
+def _verify_delivery_bundle(row, bundle):
+    from . import lab_build
+
+    if lab_build.sha256_file(bundle) != row['bundle_sha256']:
+        raise ValueError('Lab source bundle changed after batch admission')
+
+
+def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False,
+                 shared_ccache=None, jobs=None):
     """Only an admitted, identical source can share a staged read-only application."""
     from . import lab_build
 
     key = row['source']['base_commit'], row['source']['head_tree']
     if mode == 'managed' and key in compiled:
         owner, original = compiled[key]
-        build = dict(original, reused_from=owner)
+        build = dict(original)
+        if owner != row['id']:
+            build['reused_from'] = owner
     else:
         owner = row['id']
         cache = builds / f'.{owner}'
         cache.mkdir(mode=0o700)
-        build = lab_python(
-            'jiuwenswarm.factory.gui_wave_lab',
-            ('build', row['bundle'], warm_cache, cuda, *([mode] if mode else [])),
-            readonly=(row['bundle'], cuda), writable=(warm_cache,), timeout=7200,
-        )
+        parallel_args = [shared_ccache, jobs] if shared_ccache else []
+        snapshot = tempfile.TemporaryDirectory(dir=cache) if mode == 'managed' else nullcontext()
+        with snapshot as scratch:
+            bundle = row['bundle']
+            if scratch is not None:
+                bundle = Path(scratch) / 'source.bundle'
+                shutil.copyfile(row['bundle'], bundle)
+                _verify_delivery_bundle(row, bundle)
+            build = lab_python(
+                'jiuwenswarm.factory.gui_wave_lab',
+                ('build', bundle, warm_cache, cuda, *([mode] if mode else []), *parallel_args),
+                readonly=(bundle, cuda),
+                writable=(warm_cache, shared_ccache) if shared_ccache else (warm_cache,), timeout=7200,
+            )
         built_app = Path(build['app']).resolve(strict=True)
         if not built_app.is_relative_to(warm_cache.resolve()):
             raise ValueError('Isolated build returned an invalid app directory')
@@ -1037,6 +1097,84 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
     return build, binary
 
 
+_MAX_CDR_CACHE_ENTRIES = 16
+
+
+def _prune_cdr_build_cache(cache_root, keep_names, *, max_entries=_MAX_CDR_CACHE_ENTRIES):
+    """Bound cross-wave .cdr-build-cache entries by evicting oldest inactive directories."""
+    if not cache_root.is_dir():
+        return
+    entries = []
+    for child in cache_root.iterdir():
+        if child.name in keep_names or child.name == 'ccache' or child.suffix == '.lock':
+            continue
+        if not child.is_dir():
+            continue
+        try:
+            entries.append((child.stat().st_mtime, child))
+        except OSError:
+            continue
+    overflow = len(entries) + len(keep_names) - max_entries
+    if overflow <= 0:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, stale in entries[:overflow]:
+        shutil.rmtree(stale, ignore_errors=True)
+        stale.with_suffix('.lock').unlink(missing_ok=True)
+
+
+def _prebuild_shared_sources(deliveries, builds, warm_cache, cuda, compiled, *, resident=False):
+    """Reuse Lab build receipts across waves and stage one app per source in this wave."""
+    from functools import partial
+    from . import cdr_fast_build, lab_build
+
+    owners = {}
+    for row in deliveries:
+        key = row['source']['base_commit'], row['source']['head_tree']
+        owners.setdefault(key, row)
+    if not owners:
+        return {}
+
+    cuda_signature = hashlib.sha256(
+        f"{cuda.resolve()}\0{lab_build.sha256_file(cuda / 'bin/nvcc')}".encode()
+    ).hexdigest()
+    cache_root = builds.parent.parent / '.cdr-build-cache' / cuda_signature
+    cache_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    ccache = cache_root / 'ccache'
+    ccache.mkdir(mode=0o700, exist_ok=True)
+    workers = min(2, len(owners), os.cpu_count() or 1)
+    jobs = min(14, (os.cpu_count() or 1) // workers)
+
+    def stage(row, cache):
+        # Hold the lock across receipt lookup, compilation, and the copy into this wave.
+        # The builder can write its own cache entry, while the lock lives outside that mount.
+        with lab_build._locked(cache.with_suffix('.lock')):
+            cache.mkdir(mode=0o700, exist_ok=True)
+            receipt, _ = _stage_build(row, builds, cache, cuda, 'managed', {},
+                                      resident=resident, shared_ccache=ccache, jobs=jobs)
+        return {'receipt': receipt}
+
+    sources = {}
+    keep_names = set()
+    for (base, tree), row in owners.items():
+        name = f'{tree}-{base}'
+        keep_names.add(name)
+        cache = cache_root / name
+        sources[row['id']] = partial(stage, row, cache)
+    results = cdr_fast_build.build_unique_sources_parallel(
+        sources, cache_root=cache_root, max_workers=workers,
+    )['builds']
+    errors = {}
+    for key, row in owners.items():
+        result = results[row['id']]
+        if result['ok']:
+            compiled[key] = row['id'], result['receipt']
+        else:
+            errors[key] = result['error']
+    _prune_cdr_build_cache(cache_root, keep_names)
+    return errors
+
+
 def _unique_launches(contenders):
     """Keep the first equivalent launch and retain the other delivery IDs for audit."""
     owners, unique, duplicates = {}, [], []
@@ -1057,6 +1195,23 @@ def scheduler_failure(batch_id, outcome):
     reason = pause.get('reason') or outcome.get('stop_reason') or outcome['outcome']
     detail = f'{classification}: {reason}' if classification else reason
     return sanitize(f'Scheduler did not settle {batch_id}: {detail}')[:600]
+
+
+def _objective_model_display(spec, inputs, target_document=None) -> str:
+    """Derive a target-consistent model identifier for the compiled wave objective."""
+    subject_model = ''
+    if isinstance(target_document, dict):
+        subject = target_document.get('subject')
+        if isinstance(subject, dict):
+            subject_model = str(subject.get('model') or '').strip()
+    model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
+    meta_label = str(model_meta.get('label') or '').strip() if isinstance(model_meta, dict) else ''
+    meta_id = str(model_meta.get('model_id') or '').strip() if isinstance(model_meta, dict) else ''
+    spec_id = str(spec.get('model_id') or '').strip() if isinstance(spec, dict) else ''
+    raw = subject_model or meta_label or meta_id or spec_id
+    if not raw:
+        return 'Granite 4.0 H Tiny'
+    return raw.removeprefix('model/')
 
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
@@ -1244,8 +1399,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
     )
+    model_display = _objective_model_display(spec, inputs, target_document)
     objective = (
-        f"{spec['prompt']}\n\nOptimize Granite 4.0 H Tiny on bluezone-sm89. Keep {quant} and f16 KV. "
+        f"{spec['prompt']}\n\nOptimize {model_display} on bluezone-sm89. Keep {quant} and f16 KV. "
         "Produce distinct, guarded llama.cpp source changes with exact greedy parity. "
         f"{source_basis} "
         "Read the gui-cuda-op-profile task evidence and use the cuda-op-profile resource. "
@@ -1557,6 +1713,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     warm_cache = builds / '.warm-cache'
     warm_cache.mkdir(mode=0o700)
     compiled = {}
+    prebuild_errors = {}
+    if managed_runtime:
+        for row in deliveries:
+            _verify_delivery_bundle(row, row['bundle'])
+        prebuild_errors = await asyncio.to_thread(
+            _prebuild_shared_sources, deliveries, builds, warm_cache, cuda, compiled, resident=resident,
+        )
     for row in deliveries:
         if measured:
             tree = row['source']['head_tree']
@@ -1567,10 +1730,12 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 failures.append(failure)
                 continue
             head_trees.add(tree)
-        if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
-            raise ValueError('Lab source bundle changed after batch admission')
+        _verify_delivery_bundle(row, row['bundle'])
         # A managed screen can share an immutable app, never a measurement receipt.
         try:
+            source_key = (row['source']['base_commit'], row['source']['head_tree'])
+            if source_key in prebuild_errors:
+                raise RuntimeError(prebuild_errors[source_key])
             mode = 'fresh' if measured else 'managed' if managed_runtime else None
             build, binary = await asyncio.to_thread(
                 _stage_build, row, builds, warm_cache, cuda, mode, compiled, release=release, resident=resident)
@@ -1603,7 +1768,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             if resident:
                 candidate['resident'] = row['resident'] = build['resident']
         if measured:
-            candidate['runtime'] = build['runtime']
+            candidate['runtime'] = row['runtime'] = build['runtime']
             candidate['runtime_libraries'] = build['runtime_libraries']
             candidate['measurement_delivery'] = dict(row['measurement_delivery'],
                                                      build_sha256=lab_build.sha256_file(build_path))
@@ -1660,6 +1825,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     else:
         results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     board = leaderboard(results)
+    pack = dict(inputs.get('model_meta') or {}, quant_family=quant)
+    pack['size_gb'] = pack.get('size_gb') or inputs['model'].stat().st_size / (1024 ** 3)
+    prediction_spec = dict(spec, prediction_pack=pack)
     if release:
         handoff['release_gate'] = release
         handoff['scope'] = board['scope'] = scope
@@ -1671,6 +1839,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         }
         write_json(directory / f'{directory.name}-leaderboard.json', board)
         write_json(directory / 'wave-handoff.json', handoff)
+        _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
         return {'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id']}
     if measured:
         write_json(board_path, board)
@@ -1698,14 +1867,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
     write_json(directory / f'{directory.name}-leaderboard.json', board)
     write_json(directory / 'wave-handoff.json', handoff)
-    try:
-        from . import cdr_pipeline
-        cdr_path = directory / 'cdr-filter-report.json'
-        if cdr_path.is_file():
-            updated_cdr = cdr_pipeline.attach_lab_effectiveness(read_object(cdr_path), board['results'])
-            cdr_pipeline.write_cdr_artifacts(directory, updated_cdr)
-    except Exception:
-        pass
+    _ensure_wave_cdr_report(directory, prediction_spec, shape, deliveries, board)
     if managed:
         _update_cc_scorecard(directory, spec, deliveries, board['results'],
                              certified=True, handoff=handoff, board=board)

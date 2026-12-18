@@ -450,14 +450,27 @@ def _verified_benchmark_metrics(delivery, request, report_sha):
     target_profile = target_profile or receipt_target(metrics)
     model = model or receipt_model(metrics)
     legacy_metrics = metrics.get('benchmark_legacy_metrics', {} if rows else metrics)
-    report_rows = {row['report_pointer']: row for row in rows
-                   if row.get('receipt') == 'lab_report' and row.get('report_pointer')}
     picked = {}
     provenance = {}
     candidate_id = delivery.get('candidate_id') or request.get('candidate_id')
+    paired_arm = request.get('paired_candidate_arm')
+    if paired_arm:
+        # The index prefixes the tool, while the raw report names only the request.
+        scope = request['benchmark_workload']
+        warm_id = scope.removeprefix('llama-server:')
+        rows = [
+            dict(row, role='candidate', workload=scope) for row in rows
+            if row.get('arm') == paired_arm and row.get('role') in (None, 'candidate')
+            and (row.get('request') or row.get('workload'))
+            and row.get('request', warm_id) == warm_id and row.get('workload', scope) == scope
+        ]
+    report_rows = {row['report_pointer']: row for row in rows
+                   if row.get('receipt') == 'lab_report' and row.get('report_pointer')}
     expected_workload = delivery.get('benchmark_workload') or request.get('benchmark_workload')
     selected_workload = expected_workload
     for dimension, (names, units) in _BENCHMARK_OBSERVATIONS.items():
+        if paired_arm and dimension == 'decode':
+            names = (*names, 'warm_decode_tok_s')
         observations = [row for row in rows if (row.get('original_metric') or row.get('metric')) in names]
         if observations:
             valid = []
@@ -467,6 +480,15 @@ def _verified_benchmark_metrics(delivery, request, report_sha):
                 matched_metric = matched.get('original_metric') or matched.get('metric')
                 arm = str(row.get('arm') or '').lower()
                 workload = row.get('workload') or row.get('request')
+                if paired_arm and row.get('receipt') == 'lab_measurement_index' and matched_metric != metric:
+                    continue
+                if metric == 'warm_decode_tok_s':
+                    if any(r.get('stream', True) is not True
+                           or r.get('timing_source') not in (None, 'client_stream_token_arrivals')
+                           or r.get('boundary') not in (None, 'first_to_last_token')
+                           for r in (request, metrics, row, matched)):
+                        continue
+                    row = dict(row, timing_source='client_stream_token_arrivals', boundary='first_to_last_token')
                 value = row.get('value')
                 if (not observed(row, matched)
                         or (matched and (matched_metric not in names or matched.get('unit') != row.get('unit')))
@@ -474,7 +496,7 @@ def _verified_benchmark_metrics(delivery, request, report_sha):
                         or (model and receipt_model(row) not in (None, model))
                         or (request.get('target_id') and row.get('target_id') not in (None, request['target_id']))
                         or row.get('unit') not in units
-                        or arm not in {*_CANDIDATE_ARMS, '', str(candidate_id or '').lower()}
+                        or (not paired_arm and arm not in {*_CANDIDATE_ARMS, '', str(candidate_id or '').lower()})
                         or row.get('role') in {'stock', 'control', 'baseline'}
                         or (row.get('candidate_id') and candidate_id and row['candidate_id'] != candidate_id)
                         or (selected_workload and workload and workload != selected_workload)
@@ -520,6 +542,8 @@ def _verified_benchmark_metrics(delivery, request, report_sha):
                 selected_workload = workload
             unit = obs['unit']
             value = obs['value']
+        elif paired_arm:
+            continue
         else:
             # Retained reports predate structured measurements. Named fields
             # with a defined unit can still attest those dimensions. Legacy TTFT

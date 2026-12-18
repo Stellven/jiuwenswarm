@@ -6,8 +6,7 @@ simulation mode exposed to operators. Host progress is separate from evidence.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-import fcntl
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -18,6 +17,7 @@ import subprocess
 import time
 import uuid
 
+from .file_lock import exclusive_file_lock
 from .run_pause import unworked_turns
 from .jobs import Jobs
 from .store import ScopeDenied, Store, TASK_INPUTS
@@ -369,9 +369,9 @@ class Controller:
     def _lock(self):
         # Reconciliation and the task-level tool profile share FACTORY_HOME.
         # Cancellation remains independently available.
-        with (self.home / 'controller.lock').open('a') as handle:
+        with ExitStack() as stack:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                stack.enter_context(exclusive_file_lock(self.home / 'controller.lock', blocking=False))
             except BlockingIOError:
                 raise ValueError('A controller is already running in FACTORY_HOME') from None
             yield
@@ -717,7 +717,7 @@ class Controller:
                     state['idle_turns'] = 0
                     continue
                 work = _sched.next_work(self.store, task_id)
-                if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
+                if self._auto_finalize_enabled(task) and _sched.auto_finalize_ready(
                         self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
                     work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
@@ -1155,6 +1155,9 @@ class Controller:
         self._save(task_id, state)
         return ran
 
+    def _auto_finalize_enabled(self, task):
+        return (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None)
+
     def _finalize_pending(self, task_id, state):
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
         from concurrent.futures import ThreadPoolExecutor
@@ -1162,7 +1165,7 @@ class Controller:
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
         work = sched.next_work(self.store, task_id)
-        if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+        if self._auto_finalize_enabled(task) and sched.auto_finalize_ready(
                 self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
             work = sched.next_work(self.store, task_id)
         all_pending = work['to_finalize']

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
+import importlib.util
 import math
 import os
 import pathlib
@@ -24,8 +25,11 @@ import so_security  # noqa: E402
 from so_binding import (  # noqa: E402
     GENERIC_ALIAS_STOP,
     compute_target_identity,
+    dynamic_target_aliases,
     extract_aliases,
     extract_hardware_aliases,
+    merge_dynamic_models_into_workspace,
+    sanitize_dynamic_model_entries,
 )
 
 GIB = float(so_check.UNIT_BYTES["GiB"])
@@ -72,14 +76,28 @@ _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _STRICT_MEM_RE = re.compile(r"^\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$")
-_DIM_SHAPE_STR_RE = re.compile(
-    r"^\s*(?:([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)|([1-9][0-9]*)\s+([1-9][0-9]*)\s+([1-9][0-9]*))\s*$"
-)
-_DIM_SHAPE_KEY_MAP = {
-    "c": "C", "compute": "C",
-    "d": "D", "data": "D",
-    "r": "R", "runtime": "R",
-}
+_GROUNDING_CHECKS: Any = None
+_GROUNDING_CHECKS_LOCK = threading.Lock()
+
+
+def _get_grounding_checks() -> Any:
+    """Lazily load sibling ``compiler/scripts/grounding_checks.py`` without touching ``sys.path`` or ``sys.modules``."""
+    global _GROUNDING_CHECKS
+    if _GROUNDING_CHECKS is not None:
+        return _GROUNDING_CHECKS
+    with _GROUNDING_CHECKS_LOCK:
+        if _GROUNDING_CHECKS is not None:
+            return _GROUNDING_CHECKS
+        checks_path = TOOLS_DIR.parent / "compiler" / "scripts" / "grounding_checks.py"
+        if not checks_path.is_file():
+            raise RuntimeError("Unable to load sibling compiler/scripts/grounding_checks.py")
+        spec = importlib.util.spec_from_file_location("_so_catalog_grounding_checks", checks_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Unable to load sibling compiler/scripts/grounding_checks.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _GROUNDING_CHECKS = mod
+        return mod
 
 
 def validate_compile_options(raw_options: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -132,35 +150,9 @@ def validate_compile_options(raw_options: dict[str, Any] | None) -> dict[str, An
 
     if "dimension_shape" in opts and opts["dimension_shape"] is not None:
         shape = opts["dimension_shape"]
-        if isinstance(shape, str):
-            if not _DIM_SHAPE_STR_RE.fullmatch(shape):
-                raise Stage0ValidationError(
-                    f"invalid dimension_shape {shape!r} (expected 'CxDxR' positive integers)",
-                    path="compile_options.dimension_shape", code="invalid_compile_options",
-                )
-        elif isinstance(shape, dict):
-            if len(shape) != 3:
-                raise Stage0ValidationError(
-                    "dimension_shape object must specify exactly 3 axes (C, D, R)",
-                    path="compile_options.dimension_shape", code="invalid_compile_options",
-                )
-            seen_axes: set[str] = set()
-            for k, v in shape.items():
-                axis = _DIM_SHAPE_KEY_MAP.get(str(k).strip().lower()) if isinstance(k, str) else None
-                if axis is None or axis in seen_axes:
-                    raise Stage0ValidationError(
-                        f"invalid or duplicate dimension_shape axis {k!r}",
-                        path="compile_options.dimension_shape", code="invalid_compile_options",
-                    )
-                if type(v) is not int or v < 1:
-                    raise Stage0ValidationError(
-                        f"dimension_shape.{k} must be a positive integer (got {v!r})",
-                        path=f"compile_options.dimension_shape.{k}", code="invalid_compile_options",
-                    )
-                seen_axes.add(axis)
-        else:
+        if ds_err := _get_grounding_checks().dimension_shape_error(shape):
             raise Stage0ValidationError(
-                "dimension_shape must be a 'CxDxR' string or {C, D, R} object",
+                ds_err,
                 path="compile_options.dimension_shape", code="invalid_compile_options",
             )
 
@@ -536,11 +528,18 @@ def build_catalog_index(
     *,
     ws: so_check.Workspace | None = None,
     harnesses: list[dict[str, Any]] | None = None,
+    dynamic_models: Any = None,
 ) -> dict[str, Any]:
     """Index local catalog targets, models, hardware, environments, and IFBench configs with one Workspace load."""
     onto_dir = pathlib.Path(onto_dir).resolve()
+    sanitized_dynamic = sanitize_dynamic_model_entries(dynamic_models) if dynamic_models else []
+    if sanitized_dynamic:
+        sanitized_dynamic = [
+            entry for entry in sanitized_dynamic
+            if not so_security.contains_host_path(entry)
+        ]
     cache_key: tuple[Any, ...] | None = None
-    if ws is None and harnesses is None:
+    if ws is None and harnesses is None and not sanitized_dynamic:
         cache_key = (
             str(onto_dir),
             _scan_yaml_stats(onto_dir),
@@ -553,7 +552,13 @@ def build_catalog_index(
                 _CATALOG_CACHE.move_to_end(cache_key)
         if cached is not None:
             return copy.deepcopy(cached)
-    workspace = ws if ws is not None else so_check.Workspace(onto_dir)
+    if sanitized_dynamic:
+        base_ws = copy.deepcopy(ws) if ws is not None else (get_cached_workspace(onto_dir) or so_check.Workspace(onto_dir))
+        dynamic_target_meta = merge_dynamic_models_into_workspace(base_ws, sanitized_dynamic)
+        workspace = base_ws
+    else:
+        workspace = ws if ws is not None else so_check.Workspace(onto_dir)
+        dynamic_target_meta = {}
     h_list = harnesses if harnesses is not None else so_probe_harness.discover_ifbench_configs(onto_dir)
 
     models: dict[str, dict[str, Any]] = {}
@@ -625,6 +630,18 @@ def build_catalog_index(
         hw_obj = so_check.Hardware(hw_doc, exact_alloc) if hw_doc else None
         pool_cap_b = hw_obj.capacity(default_pool) if (hw_obj and default_pool in hw_obj.pools) else pool_alloc_b
         seam = h_info["seam"] if h_info else assess_planner_seam(given["hardware"])
+        dyn_meta = dynamic_target_meta.get(sp["id"])
+        target_aliases = (
+            dynamic_target_aliases(
+                sp["id"],
+                given["model"],
+                label=str(dyn_meta.get("label") or ""),
+                pack_id=str(dyn_meta.get("pack_id") or ""),
+                checkpoint=str(ckpt or ""),
+            )
+            if dyn_meta is not None
+            else (extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases)
+        )
         target_entry: dict[str, Any] = {
             "id": sp["id"], "title": sp.get("title") or sp["id"],
             "model": given["model"], "model_title": m_info["title"] if m_info else given["model"],
@@ -643,7 +660,13 @@ def build_catalog_index(
             "checkpoint": str(ckpt) if isinstance(ckpt, str) else "",
             "profile": seam["profile"], "planner_compatible": seam["planner_compatible"], "planner_seam": seam,
             "matching_harnesses": matched_h,
-            "aliases": extract_aliases(sp["id"], checkpoint=str(ckpt or "")) | m_aliases,
+            "aliases": target_aliases,
+            **({
+                "dynamic": True,
+                "dynamic_pack_id": dyn_meta.get("pack_id"),
+                "dynamic_quant": dyn_meta.get("quant"),
+                "dynamic_source": dyn_meta.get("source"),
+            } if dyn_meta is not None else {}),
             "doc": sp, "diag": diag,
         }
         target_entry["identity"] = compute_target_identity(target_entry)

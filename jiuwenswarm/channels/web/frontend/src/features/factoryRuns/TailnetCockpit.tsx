@@ -3,7 +3,7 @@ import { CapsulesWorkspace } from './CapsulesWorkspace';
 import { SoftwareFactoryPage } from './SoftwareFactoryPage';
 import { navigationSection, readFactoryLocation, type FactoryEntry } from './softwareFactoryNav';
 
-const defaultEntry: FactoryEntry = { view: 'cockpit', loop: 'overview' };
+const defaultEntry: FactoryEntry = { view: 'optimize' };
 
 function currentEntry(): FactoryEntry {
   const { hash, pathname, search } = window.location;

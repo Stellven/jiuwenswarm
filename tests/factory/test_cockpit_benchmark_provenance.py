@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 import test_cockpit_ux_e2e as ux
 from deploy.factory.cockpit_tailnet_server import create_cockpit_app
-from jiuwenswarm.factory.cockpit_adapters import _extract_metrics_from_report
+from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, _extract_metrics_from_report
 from jiuwenswarm.factory.cockpit_schema import build_live_benchmark_series
 from test_cockpit_ux_e2e import browser  # noqa: F401
 
@@ -287,6 +287,51 @@ def test_report_and_index_precedence_keeps_unit_scope_and_receipt():
 
 
 
+def test_paired_report_uses_bound_candidate_and_extended_request():
+    stock, engine = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
+    contract = {
+        'extensions': {'factory.activation-parity-prefix': {'baseline_image_id': stock}},
+        'arms': [{'id': 'stock', 'role': 'baseline'}, {'id': 'variant', 'role': 'candidate'}],
+        'workload': {'tool': 'llama-server', 'requests': [{'id': 'uncached'}, {'id': 'extended'}]},
+    }
+    package = {
+        'contract': {'document': contract, 'sha256': REPORT},
+        'lab_task': {'arms': {'stock': {'subject': 'base'}, 'variant': {'subject': 'build'}}},
+        'subjects': {'base': {'kind': 'stock', 'identity': {'id': stock}},
+                     'build': {'kind': 'container_image', 'identity': {'id': engine}}},
+        'release': {'document': {'engine': {'config': {'digest': engine}}}},
+    }
+    warm = {'arm': 'variant', 'request': 'extended', 'metric': 'warm_decode_tok_s', 'unit': 'tokens/s', 'value': 291.23}
+    rows = [dict(warm, arm='stock', value=280), warm,
+            _metric(arm='variant', request='uncached', value=83), _metric(arm='variant', request='extended', value=58.67),
+            {'arm': 'variant', 'request': 'extended', 'metric': 'bit_exact_parity', 'unit': 'ratio', 'value': 1}]
+    report = {'contract': {'sha256': REPORT}, 'outcome': 'completed', 'results': rows}
+    thread = {'state': 'reported', 'ignored': [],
+              'messages': [{'id': 'm', 'sender': 'lab', 'type': 'report', 'body': report}]}
+
+    def dimensions(index=None):
+        request = LabBridgeAdapter()._summarize_thread('r', package, thread, [], source='lab_http')
+        if index:
+            request['metrics']['benchmark_observations'].append(index)
+        point, = build_live_benchmark_series(deliveries=[{'lab_request_id': 'r'}], lab_requests=[request])['series']
+        return point['dimensions']
+
+    dims = dimensions()
+    assert [dims[k]['raw_value'] for k in ('decode', 'ttft', 'quality', 'mem', 'p99')] == [291.23, 58.67, 1, None, None]
+    source = dims['decode']['provenance']
+    assert (source['arm'], source['report_pointer']) == ('variant', '/body/results/1')
+    assert (source['timing_source'], source['boundary']) == ('client_stream_token_arrivals', 'first_to_last_token')
+    assert 'timing_source' not in warm
+    index = dict(warm, receipt='lab_measurement_index', workload='llama-server:extended', report_pointer='/body/results/1')
+    del index['request']
+    assert dimensions(index)['decode']['provenance']['receipt'] == 'lab_measurement_index'
+    warm['timing_source'] = 'server_timings'
+    assert not dimensions()['decode']['measured']
+    del warm['timing_source']
+    package['lab_task']['arms']['variant']['subject'] = 'base'
+    assert not any(d['measured'] for d in dimensions().values())
+
+
 def test_completed_without_observations_is_terminal():
     simulated = {'measurement_status': 'simulated', 'metrics': {'decode_tok_s': 600, 'client_ttft_ms': 52}}
     nonstream = {'stream': False, 'results': [dict(_metric(), samples=[{'value': 52, 'stream': True}])]}
@@ -367,7 +412,7 @@ def test_built_cockpit_benchmark_source_filters_tooltip_and_stale_state(browser,
 
     context.route('**/*', serve)
     try:
-        page.goto(ORIGIN)
+        page.goto(f'{ORIGIN}/?view=cockpit')
         overview = page.get_by_test_id('kpi-card-roofline')
         expect(overview).to_contain_text('492.42 tok/s')
         expect(overview).to_contain_text('Client TTFT 95.87 ms')

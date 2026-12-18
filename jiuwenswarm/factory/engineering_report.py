@@ -863,7 +863,8 @@ def _supplement_result_boards(directory, boards):
                 continue
             gpu = identity[1]
             quant = _text(row.get("quant"))
-            if not _known_gpu_id(gpu) or quant.casefold() in ("", "unknown", "unavailable", "unreported"):
+            paired_dual = not gpu and bool(board.get("paired") or row.get("gpus") or row.get("per_gpu"))
+            if (not _known_gpu_id(gpu) and not paired_dual) or quant.casefold() in ("", "unknown", "unavailable", "unreported"):
                 continue
             # A same-precision comparison uses the stock row in the same receipt.
             matches = []

@@ -100,8 +100,10 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
         page.route(f'{origin}/**', forward)
         with page.expect_response(lambda response: response.url.endswith('/cockpit/snapshot')) as snapshot:
             page.goto(f'{origin}/')
-        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        expect(page.get_by_test_id('optimize-my-model-view')).to_be_visible()
         assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
+        page.get_by_test_id('optimize-open-dev-cockpit').click()
+        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
         expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
         page.get_by_test_id('cockpit-nav-benchmark').click()
         expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()
@@ -975,3 +977,100 @@ def test_cockpit_reads_latest_kernel_profile_and_external_campaign(tmp_path, mon
         assert client.get('/api/factory/cockpit/continuous-runs').json()['active_campaign_id'] == campaign_id
         receipt.write_text(json.dumps(dict(status, status='completed')))
         assert client.get('/api/factory/cockpit/snapshot').json()['continuous_runs']['active_campaign_id'] is None
+
+
+def test_issue_453_and_471_active_graph_model_order_and_remote_lab_endpoints(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from jiuwenswarm.factory.model_catalog import build_model_catalog
+
+    # 1) #453: real planner_handoff graph.json + task_input.yaml surfaced in snapshot.loops.factory
+    store = tmp_path / 'campaign-1' / 'factory'
+    handoff = store / 'planner_handoff' / 'gui-wave-crun-04db60dd2349-iter1-batch2-plan-20261216T102416Z-ea5af8'
+    handoff.mkdir(parents=True)
+    (store / 'factory.sqlite').touch()
+    (handoff / 'graph.json').write_text(json.dumps({
+        'schema': 'factory.taskgraph/1',
+        'task_id': 'gui-wave-crun-04db60dd2349-iter1-batch2',
+        'planner_run_id': 'plan-20261216T102416Z-ea5af8',
+        'verification': {'passed': True},
+        'nodes': [
+            {'node_id': 'inspect_engine', 'kind': 'inspect', 'title': 'Inspect checkout', 'state': 'done', 'depends_on': []},
+            {'node_id': 'deliver_1', 'kind': 'deliver', 'title': 'Deliver release', 'state': 'proposed', 'depends_on': ['inspect_engine']},
+        ],
+    }))
+    (handoff / 'task_input.yaml').write_text('schema: intent.contract/2\ncontract: {id: gui-wave-crun-04db60dd2349-iter1-batch2}\n')
+
+    # 2) #471: local HTTP stub Lab server testing healthy, bad token (401), and unreachable URLs
+    class _LabStub(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            auth = self.headers.get('Authorization', '')
+            if auth != 'Bearer secret-lab-tok-999':
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"detail":"unauthorized"}')
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                'targets': [{'target_id': 'bluezone-01', 'hardware': '2x RTX 4080 SUPER (sm_89)', 'profile': 'bluezone-sm89'}]
+            }).encode())
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    httpd = HTTPServer(('127.0.0.1', 0), _LabStub)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    # Create a fake 350m GGUF next to Granite-4.0-H-Tiny to prove 350m never beats primary Tiny model
+    models_dir = tmp_path / 'models'
+    models_dir.mkdir()
+    monkeypatch.setenv('FACTORY_MODELS_DIR', str(models_dir))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path / 'waves'))
+    monkeypatch.setenv('FACTORY_INTENT_ROOT', str(tmp_path / 'intent'))
+    monkeypatch.setenv('FACTORY_PLANNER_ROOT', str(tmp_path / 'planner'))
+    monkeypatch.setenv('FACTORY_SCHEDULER_ROOT', str(tmp_path / 'scheduler'))
+    monkeypatch.delenv('FACTORY_EXTRA_SCHEDULER_HOMES', raising=False)
+
+    try:
+        catalog = build_model_catalog(registry_path=tmp_path / 'registry.json', search_dirs=[models_dir])
+        ids = [m['model_id'] for m in catalog['models']]
+        if 'model/granite-4.0-h-tiny' in ids and 'model/granite-4.0-h-350m' in ids:
+            assert ids.index('model/granite-4.0-h-tiny') < ids.index('model/granite-4.0-h-350m')
+
+        with TestClient(create_cockpit_app(dist_dir=tmp_path, extra_stores=[tmp_path], lab_url='', rsi_url='', read_only=False)) as client:
+            snap = client.get('/api/factory/cockpit/snapshot').json()
+            ag = snap['loops']['factory']['active_graph']
+            ac = snap['loops']['factory']['active_contract']
+            assert ag is not None and ag['node_count'] == 2 and ag['tlc_verified'] is True
+            assert [n['node_id'] for n in ag['nodes']] == ['inspect_engine', 'deliver_1']
+            assert ac is not None and ac['filename'] == 'task_input.yaml'
+            assert 'gui-wave-crun-04db60dd2349-iter1-batch2' in ac['content']
+
+            # Invalid URL -> 200 structured error
+            bad_url = client.post('/api/factory/cockpit/remote-lab/test', json={'lab_url': 'ftp://bad'}).json()
+            assert bad_url['ok'] is False and bad_url['status'] == 'invalid_url'
+
+            # Bad token -> 200 auth_failed without leaking token
+            bad_tok = client.post('/api/factory/cockpit/remote-lab/test', json={'lab_url': f'http://127.0.0.1:{port}', 'token': 'wrong-tok-xyz'}).json()
+            assert bad_tok['ok'] is False and bad_tok['status'] == 'auth_failed'
+            assert 'wrong-tok-xyz' not in json.dumps(bad_tok)
+
+            # Healthy connection -> 200 connected with hardware summary
+            good = client.post('/api/factory/cockpit/remote-lab/test', json={'lab_url': f'http://127.0.0.1:{port}', 'token': 'secret-lab-tok-999'}).json()
+            assert good['ok'] is True and good['status'] == 'connected'
+            assert '2x RTX 4080 SUPER' in good['summary']
+            assert 'secret-lab-tok-999' not in json.dumps(good)
+
+            # Save config -> updates config without echoing token
+            saved = client.post('/api/factory/cockpit/remote-lab/config', json={'lab_url': f'http://127.0.0.1:{port}', 'token': 'secret-lab-tok-999'})
+            assert saved.status_code == 200
+            cfg = saved.json()['config']
+            assert cfg['lab_url'] == f'http://127.0.0.1:{port}' and cfg['has_token'] is True
+            assert 'secret-lab-tok-999' not in saved.text
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

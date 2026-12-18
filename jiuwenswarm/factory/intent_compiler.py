@@ -35,8 +35,8 @@ import uuid
 import yaml
 
 from .redact import sanitize
-from . import ai_planner, footage, requirements as req
-from .variant_matrix import parse_dimension_shape
+from . import ai_planner, footage, model_catalog, requirements as req
+from .variant_matrix import parse_dimension_shape, parse_dimension_spec
 
 ROUNDS = 3
 MAX_DELIVERIES = 4096
@@ -697,14 +697,13 @@ _DIMENSION_SHAPE_SCHEMA = {
     'oneOf': [
         {
             'type': 'string',
-            'pattern': r'^\s*([1-9][0-9]*\s*[xX]\s*[1-9][0-9]*\s*[xX]\s*[1-9][0-9]*|[1-9][0-9]*\s+[1-9][0-9]*\s+[1-9][0-9]*)\s*$',
+            'pattern': r'^\s*(?:[Aa][Uu][Tt][Oo]|[1-9][0-9]*(?:\s*[xX' '\u00d7' r']\s*[1-9][0-9]*)+|[1-9][0-9]*(?:\s+[1-9][0-9]*)+)\s*$',
         },
         {
             'type': 'object',
-            'minProperties': 3,
-            'maxProperties': 3,
-            'propertyNames': {'enum': ['C', 'D', 'R', 'c', 'd', 'r', 'compute', 'data', 'runtime']},
-            'additionalProperties': {'type': 'integer', 'minimum': 1},
+            'minProperties': 1,
+            'propertyNames': {'pattern': r'^[A-Za-z][A-Za-z0-9_.-]{0,63}$'},
+            'additionalProperties': {'type': 'integer', 'minimum': 1, 'maximum': MAX_DELIVERIES},
         },
     ],
 }
@@ -748,7 +747,7 @@ def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
             f"max_deliveries ({options['max_deliveries']})"
         )
     if 'dimension_shape' in options:
-        parse_dimension_shape(options['dimension_shape'])
+        parse_dimension_spec(options['dimension_shape'])
     if 'parent_winner' in options:
         pw = options['parent_winner']
         if not isinstance(pw, dict) or any(
@@ -994,10 +993,24 @@ def _quote_yaml11_arms(yaml_text: str) -> str:
     return fixed
 
 
+_THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S | re.I)
+_XML_TOOL_CALL = re.compile(
+    r'<tool_call>\s*<function=([a-zA-Z0-9_]+)>(.*?)</function>\s*</tool_call>',
+    re.S | re.I,
+)
+_XML_TOOL_PARAM = re.compile(r'<parameter=([a-zA-Z0-9_-]+)>(.*?)</parameter>', re.S | re.I)
+_XML_TOOL_JSON = re.compile(r'<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>', re.S | re.I)
+
+
 def _reply_body(text: str) -> str:
-    body = (text or '').strip()
-    fenced = re.search(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S)
-    return fenced.group(1).strip() if fenced else body
+    body = _THINK_BLOCK.sub('', text or '').strip()
+    blocks = [m.group(1).strip() for m in re.finditer(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S) if m.group(1).strip()]
+    if blocks:
+        for blk in reversed(blocks):
+            if 'intent.decision/1' in blk or 'schema:' in blk:
+                return blk
+        return max(blocks, key=len)
+    return body
 
 
 def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
@@ -1887,17 +1900,118 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
     return f'{rid}:{role}' + (f':{need}' if need else '') + f'={path}'
 
 
+def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
+    """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> or <tool> tags."""
+    cleaned = _THINK_BLOCK.sub('', reply or '')
+    if 'intent.decision/1' not in cleaned:
+        for obj_match in re.finditer(r'\{[^{}]*"(?:inspect_types|read_doc|check_digest)"[^{}]*\}', cleaned, re.S):
+            try:
+                body = yaml.safe_load(obj_match.group(0))
+            except yaml.YAMLError:
+                continue
+            if isinstance(body, dict) and 'schema' not in body:
+                for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                    if kind in body:
+                        return kind, body[kind], body.get('strict', False)
+    for json_match in _XML_TOOL_JSON.finditer(cleaned):
+        try:
+            body = yaml.safe_load(json_match.group(1))
+        except yaml.YAMLError:
+            continue
+        if isinstance(body, dict) and 'schema' not in body:
+            for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                if kind in body:
+                    return kind, body[kind], body.get('strict', False)
+    for match in _XML_TOOL_CALL.finditer(cleaned):
+        kind = match.group(1).strip().lower()
+        body_text = match.group(2).strip()
+        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
+        if not params and body_text:
+            json_body = re.search(r'\{.*\}', body_text, re.S)
+            inner = json_body.group(0).strip() if json_body else re.sub(r'</?parameter(?:=|\b[^>]*>)', '', body_text, flags=re.I).strip()
+            try:
+                parsed_inner = yaml.safe_load(inner)
+            except yaml.YAMLError:
+                parsed_inner = None
+            if isinstance(parsed_inner, dict):
+                params = [(str(k).strip(), json.dumps(v) if isinstance(v, (dict, list)) else str(v).strip())
+                          for k, v in parsed_inner.items()]
+            elif isinstance(parsed_inner, list):
+                params = [('items', json.dumps(parsed_inner))]
+            elif isinstance(parsed_inner, str) and parsed_inner.strip():
+                params = [('value', parsed_inner.strip())]
+        if kind not in ('inspect_types', 'read_doc', 'check_digest'):
+            action_param = next((v.lower() for k, v in params if k.lower() == 'action'), None)
+            if action_param in ('inspect_types', 'read_doc', 'check_digest'):
+                kind = action_param
+                params = [(k, v) for k, v in params if k.lower() != 'action']
+            else:
+                continue
+        if not params:
+            continue
+        if kind == 'read_doc':
+            payload: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key in ('doc_id', 'chunk', 'offset', 'limit') and raw_val:
+                    if key in ('offset', 'limit') and raw_val.isdecimal():
+                        payload[key] = int(raw_val)
+                    else:
+                        payload[key] = raw_val
+            if 'doc_id' not in payload and params:
+                payload['doc_id'] = params[0][1]
+            if payload.get('doc_id'):
+                return 'read_doc', payload, False
+        elif kind == 'inspect_types':
+            items: list[str] = []
+            for _, raw_val in params:
+                if not raw_val:
+                    continue
+                if raw_val.startswith('['):
+                    try:
+                        parsed_list = yaml.safe_load(raw_val)
+                        if isinstance(parsed_list, list):
+                            items.extend(str(x).strip() for x in parsed_list if str(x).strip())
+                            continue
+                    except yaml.YAMLError:
+                        pass
+                items.extend(part.strip() for part in raw_val.split(',') if part.strip())
+            if items:
+                return 'inspect_types', items, False
+        elif kind == 'check_digest':
+            strict = False
+            digests: list[dict[str, Any]] = []
+            flat: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key == 'strict':
+                    strict = raw_val.lower() in ('true', '1', 'yes')
+                    continue
+                try:
+                    parsed_val = yaml.safe_load(raw_val)
+                except yaml.YAMLError:
+                    parsed_val = raw_val
+                if isinstance(parsed_val, dict):
+                    digests.append(parsed_val)
+                elif isinstance(parsed_val, list) and all(isinstance(x, dict) for x in parsed_val):
+                    digests.extend(parsed_val)
+                else:
+                    flat[key] = parsed_val
+            if digests:
+                return 'check_digest', digests, strict
+            if flat:
+                return 'check_digest', flat, strict
+    return None
+
+
 def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     try:
         body = yaml.safe_load(_reply_body(reply))
     except yaml.YAMLError:
-        return None
-    if not isinstance(body, dict) or 'schema' in body:
-        return None
-    for kind in ('inspect_types', 'read_doc', 'check_digest'):
-        if kind in body:
-            return kind, body[kind], body.get('strict', False)
-    return None
+        body = None
+    if isinstance(body, dict) and 'schema' not in body:
+        for kind in ('inspect_types', 'read_doc', 'check_digest'):
+            if kind in body:
+                return kind, body[kind], body.get('strict', False)
+    return _xml_tool_action(reply)
 
 
 def _tool_result(kind, summary, ok, output, *, scrub: Callable[[Any], Any] = public_value):
@@ -2176,6 +2290,179 @@ async def run_tracked_in_thread(
         raise
 
 
+def _load_ontology_tools(onto: Path):
+    tools_dir = (onto / 'tools').resolve()
+    if not (tools_dir / 'so_catalog.py').is_file():
+        tools_dir = (_bundled_ontology_root() / 'tools').resolve()
+    sdir = str(tools_dir)
+    if sdir not in sys.path:
+        sys.path.insert(0, sdir)
+    import so_binding  # type: ignore[import-not-found]
+    import so_catalog  # type: ignore[import-not-found]
+    import so_lower  # type: ignore[import-not-found]
+    import so_security  # type: ignore[import-not-found]
+    return so_binding, so_catalog, so_lower, so_security
+
+
+def logical_dynamic_models(
+    *,
+    catalog_path: str | Path | None = None,
+    registry_path: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+    raw_catalog: Any = None,
+    ontology_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Build sanitized, host-path-free logical model descriptors from ``model_catalog`` for Stage-0/ontology."""
+    onto = ontology_root(ontology_dir)
+    so_binding, _, _, so_security = _load_ontology_tools(onto)
+    if raw_catalog is None:
+        reg_p = Path(registry_path).expanduser().resolve() if registry_path is not None else None
+        dirs = [Path(d).expanduser() for d in search_dirs] if search_dirs is not None else None
+        raw_catalog = model_catalog.build_model_catalog(
+            catalog_path=catalog_path,
+            registry_path=reg_p,
+            search_dirs=dirs,
+        )
+    sanitized = so_binding.sanitize_dynamic_model_entries(raw_catalog)
+    return [entry for entry in sanitized if not so_security.contains_host_path(entry)]
+
+
+def _extract_dynamic_binding_query(text_or_input: str | dict[str, Any]) -> tuple[str, str]:
+    if isinstance(text_or_input, str):
+        return text_or_input.strip(), ''
+    if not isinstance(text_or_input, dict):
+        return '', ''
+    parts: list[str] = []
+    intent = text_or_input.get('intent')
+    if isinstance(intent, dict):
+        if isinstance(intent.get('goal'), str) and intent['goal'].strip():
+            parts.append(intent['goal'].strip())
+        if isinstance(intent.get('desired_outcomes'), list):
+            parts.extend(o.strip() for o in intent['desired_outcomes'] if isinstance(o, str) and o.strip())
+    for key in ('description', 'objective'):
+        val = text_or_input.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    model_hint = ''
+    for parent_key in ('subject', 'target'):
+        parent = text_or_input.get(parent_key)
+        if not isinstance(parent, dict):
+            continue
+        m_val = parent.get('model')
+        if isinstance(m_val, str) and m_val.strip():
+            parts.append(m_val.strip())
+            model_hint = model_hint or m_val.strip()
+        elif isinstance(m_val, dict):
+            for k in ('name', 'checkpoint', 'pack', 'id'):
+                if isinstance(m_val.get(k), str) and m_val[k].strip():
+                    parts.append(m_val[k].strip())
+                    if not model_hint and k in ('name', 'id'):
+                        model_hint = m_val[k].strip()
+        for hw_key in ('machine', 'hardware'):
+            h_val = parent.get(hw_key)
+            if isinstance(h_val, str) and h_val.strip():
+                parts.append(h_val.strip())
+            elif isinstance(h_val, dict):
+                for k in ('name', 'id'):
+                    if isinstance(h_val.get(k), str) and h_val[k].strip():
+                        parts.append(h_val[k].strip())
+    return '; '.join(parts), model_hint
+
+
+def _resolve_dynamic_models_for_run(
+    *,
+    ontology_dir: Path,
+    dynamic_models: Any = None,
+    registry_path: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+) -> list[dict[str, Any]]:
+    if dynamic_models is not None:
+        return logical_dynamic_models(raw_catalog=dynamic_models, ontology_dir=ontology_dir)
+    env_reg = os.environ.get('FACTORY_MODEL_REGISTRY_PATH', '').strip()
+    env_dirs = os.environ.get('FACTORY_MODELS_DIR', '').strip()
+    default_reg = model_catalog.default_registry_path()
+    has_reg = (registry_path is not None) or bool(env_reg) or default_reg.is_file()
+    has_dirs = (search_dirs is not None) or bool(env_dirs)
+    if not has_reg and not has_dirs:
+        return []
+    eff_reg = Path(registry_path).expanduser().resolve() if registry_path is not None else default_reg
+    if search_dirs is not None:
+        eff_dirs: list[Path] | None = [Path(d).expanduser() for d in search_dirs]
+    elif env_dirs:
+        eff_dirs = None
+    else:
+        eff_dirs = []
+    return logical_dynamic_models(
+        registry_path=eff_reg,
+        search_dirs=eff_dirs,
+        ontology_dir=ontology_dir,
+    )
+
+
+def prepare_dynamic_ontology(
+    text_or_input: str | dict[str, Any],
+    *,
+    target: str | None = None,
+    ontology_dir: str | Path | None = None,
+    overlay_dir: str | Path | None = None,
+    dynamic_models: Any = None,
+    registry_path: str | Path | None = None,
+    search_dirs: Iterable[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Bind a prompt/request against dynamic ``model_catalog`` entries and materialize an ephemeral overlay when matched."""
+    base_onto = ontology_root(ontology_dir)
+    dyn_models = _resolve_dynamic_models_for_run(
+        ontology_dir=base_onto,
+        dynamic_models=dynamic_models,
+        registry_path=registry_path,
+        search_dirs=search_dirs,
+    )
+    if not dyn_models:
+        return {
+            'used_dynamic': False,
+            'ontology_dir': base_onto,
+            'target': target,
+            'resolved_model': None,
+            'dynamic_models': [],
+        }
+
+    so_binding, so_catalog, so_lower, _ = _load_ontology_tools(base_onto)
+    catalog = so_catalog.build_catalog_index(base_onto, dynamic_models=dyn_models)
+    query_text, model_hint = _extract_dynamic_binding_query(text_or_input)
+    hints: dict[str, Any] = {}
+    if target:
+        hints['target'] = target
+    if model_hint:
+        hints['model'] = model_hint
+    resolution = so_binding.resolve_target_binding(query_text, hints, {}, catalog)
+    if resolution.status != 'resolved' or resolution.target is None or not resolution.target.get('dynamic'):
+        return {
+            'used_dynamic': False,
+            'ontology_dir': base_onto,
+            'target': target,
+            'resolved_model': None,
+            'resolution': resolution,
+            'dynamic_models': dyn_models,
+        }
+
+    eff_onto = base_onto
+    if overlay_dir is not None:
+        ov_path = Path(overlay_dir).expanduser().resolve()
+        so_lower.materialize_overlay(base_onto, ov_path, resolution.target['doc'], ws=catalog['workspace'])
+        eff_onto = ov_path
+    return {
+        'used_dynamic': True,
+        'ontology_dir': eff_onto,
+        'target': resolution.target['id'],
+        'resolved_target': resolution.target,
+        'resolved_model': resolution.target['model'],
+        'pack_id': resolution.target.get('dynamic_pack_id'),
+        'quant': resolution.target.get('dynamic_quant'),
+        'resolution': resolution,
+        'dynamic_models': dyn_models,
+    }
+
+
 async def compile_intent(
     text_or_input: str | dict[str, Any] | None = None,
     directory: str | Path | None = None,
@@ -2217,6 +2504,9 @@ async def compile_intent(
     retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
     cancel_event: threading.Event | None = None,
     _on_worker_future: Callable[[asyncio.Future[Any]], None] | None = None,
+    dynamic_models: Any = None,
+    model_registry_path: str | Path | None = None,
+    model_search_dirs: Iterable[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     if directory is None:
@@ -2338,7 +2628,7 @@ async def compile_intent(
         raise RuntimeError('Transient retry loop exhausted unexpectedly')
 
     async def _compile_body() -> dict[str, Any]:
-        nonlocal record, current_task_id, target, invoke
+        nonlocal record, current_task_id, target, invoke, onto
 
         _check_cancelled()
         run.update(state='running', phase='grounding', rounds=rounds, started=time.time(), **options)
@@ -2379,6 +2669,21 @@ async def compile_intent(
             ontology_dir=onto.name,
             max_rounds=rounds,
         )
+
+        if task_dir is None and text_or_input is not None:
+            dyn_prep = await _run_in_thread(
+                prepare_dynamic_ontology,
+                text_or_input,
+                target=target,
+                ontology_dir=onto,
+                overlay_dir=run.directory / 'dynamic_overlay',
+                dynamic_models=dynamic_models,
+                registry_path=model_registry_path,
+                search_dirs=model_search_dirs,
+            )
+            if dyn_prep['used_dynamic']:
+                onto = Path(dyn_prep['ontology_dir'])
+                target = str(dyn_prep['target'])
 
         doc_check = await _run_in_thread(doctor, ontology_dir=onto, target=target or DEFAULT_TARGET)
         if not doc_check['ready']:

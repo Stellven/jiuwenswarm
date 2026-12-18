@@ -1,4 +1,6 @@
 import type { ContinuousRunsPayload, WaveAttempt } from './cockpitApi';
+import { describeWaveErrorRemediation, formatHumanCampaignLabel } from './cockpitModel';
+import { CopyableIdBadge } from './CopyableIdBadge';
 
 function AttemptOutcome({ attempt }: { attempt: WaveAttempt }) {
   if (attempt.terminal && attempt.status === 'failed') return <span className="ck-pill ck-pill-danger">Failed</span>;
@@ -45,9 +47,11 @@ export function WaveAttemptHistory({ runs }: { runs?: ContinuousRunsPayload }) {
             data-variant={campaign.campaign_id}
           >
             <caption style={{ textAlign: 'left', padding: '12px 0 6px', fontWeight: 700 }}>
-              {campaign.campaign_id}
-              {campaign.target_profile && ` · ${campaign.target_profile}`}
-              {active && ' · Active campaign'}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>{formatHumanCampaignLabel(campaign)}</span>
+                {active && <span className="ck-pill ck-pill-l1" style={{ fontSize: 9.5 }}>Active campaign</span>}
+                <CopyableIdBadge value={campaign.campaign_id} maxChars={18} />
+              </span>
             </caption>
             <thead>
               <tr>
@@ -67,8 +71,12 @@ export function WaveAttemptHistory({ runs }: { runs?: ContinuousRunsPayload }) {
                   style={{ overflowWrap: 'anywhere' }}
                 >
                   <td>
-                    Iteration {attempt.iteration} · {attempt.source === 'archive' ? 'Archive' : 'Recorded'}
-                    <div className="ck-mono">{attempt.attempt_id}</div>
+                    <div style={{ fontWeight: 600, color: '#0f172a' }}>
+                      Iteration {attempt.iteration} · {attempt.source === 'archive' ? 'Archive' : 'Recorded'}
+                    </div>
+                    <div style={{ marginTop: 3 }}>
+                      <CopyableIdBadge value={attempt.attempt_id} maxChars={18} />
+                    </div>
                   </td>
                   <td>
                     <div style={{ textTransform: 'capitalize' }}>{attempt.stage}</div>
@@ -79,9 +87,22 @@ export function WaveAttemptHistory({ runs }: { runs?: ContinuousRunsPayload }) {
                   </td>
                   <td>
                     {!attempt.reason && attempt.exit_code == null && !attempt.error_id && '—'}
-                    {attempt.reason}
-                    {attempt.exit_code != null && <div>Exit code {attempt.exit_code}</div>}
-                    {attempt.error_id && <div className="ck-mono">Error ID {attempt.error_id}</div>}
+                    {attempt.reason && <div>{attempt.reason}</div>}
+                    {(() => {
+                      const hint = describeWaveErrorRemediation({
+                        stage: attempt.stage,
+                        errorId: attempt.error_id,
+                        reason: attempt.reason,
+                        exitCode: attempt.exit_code,
+                      });
+                      return hint ? (
+                        <div style={{ fontSize: 10.8, color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 6, padding: '4px 7px', marginTop: 4 }}>
+                          {hint}
+                        </div>
+                      ) : null;
+                    })()}
+                    {attempt.exit_code != null && <div className="ck-mono" style={{ fontSize: 10.2, color: '#64748b', marginTop: 2 }}>Exit code {attempt.exit_code}</div>}
+                    {attempt.error_id && <div style={{ marginTop: 3 }}><CopyableIdBadge value={attempt.error_id} prefix="err" maxChars={20} /></div>}
                   </td>
                   <td>
                     {attempt.started_at == null && attempt.finished_at == null && '—'}

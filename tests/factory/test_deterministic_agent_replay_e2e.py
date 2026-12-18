@@ -379,7 +379,7 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
 
 
 def _open_intake(page, origin):
-    page.goto(origin + '/')
+    page.goto(origin + '/?view=cockpit')
     page.get_by_test_id('unified-cockpit-shell').wait_for()
     if page.get_by_test_id('factory-runs-open-run-launcher').is_visible():
         page.get_by_test_id('factory-runs-open-run-launcher').click()
@@ -469,12 +469,13 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             row = _campaign(client, campaign_id)
             digest = _assert_report(client, row, root)
             _open_intake(page, origin)
-            expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_text(campaign_id)
-            expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_text(digest)
+            expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_attribute('data-raw-id', campaign_id)
+            expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_attribute('data-raw-id', digest)
             page.goto(f'{origin}/software-factory/cockpit?loop=factory&sub=intent')
             page.get_by_test_id('factory-runs-wave-history-toggle').click()
-            history = page.get_by_test_id('factory-runs-wave-history-campaign').filter(has_text=campaign_id)
-            expect(history).to_contain_text(row['wave_attempts'][0]['attempt_id'])
+            history = page.locator(f'[data-testid="factory-runs-wave-history-campaign"][data-variant="{campaign_id}"]')
+            attempt_id = row['wave_attempts'][0]['attempt_id']
+            expect(history.locator(f'[data-testid="factory-runs-wave-attempt"][data-variant="{attempt_id}"]')).to_be_visible()
             expect(history).to_contain_text('Completed')
             return row
 
