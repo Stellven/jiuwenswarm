@@ -122,3 +122,14 @@ def test_xml_tool_action_parses_embedded_json_and_prefers_schema_fenced_block():
     assert err is None
     assert parsed == {'schema': 'intent.decision/1', 'status': 'compiled'}
     assert 'schema: intent.decision/1' in yaml_text
+
+
+def test_xml_tool_action_handles_capitalized_aliases_and_nested_parameter_tags():
+    r1 = '<tool_call><function=Inspect><parameter=type>directory</parameter></function></tool_call>'
+    assert ic._tool_action(r1) == ('inspect_types', ['directory'], False)
+
+    r2 = '<tool_call><function=Inspect><parameter><parameter>Type>layer-compute</parameter></function></tool_call>'
+    assert ic._tool_action(r2) == ('inspect_types', ['layer-compute'], False)
+
+    r3 = '<tool_call><function=Inspect><parameter><parameter=Type>layer-compute</parameter></function></tool_call>'
+    assert ic._tool_action(r3) == ('inspect_types', ['layer-compute'], False)
