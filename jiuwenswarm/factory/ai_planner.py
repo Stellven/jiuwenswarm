@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 import copy
 import hashlib
 import inspect
@@ -257,6 +258,21 @@ class PlanningRun:
         self.status.update(changes, updated=time.time())
         _write(self.directory / 'status.json', self.status)
 
+    @contextmanager
+    def planning(self, record):
+        # A managed wave may resume this same parked run after a sibling stops.
+        parked = self.status.copy() if self.status.get('state') == 'awaiting_lifecycle' else None
+        try:
+            yield
+        except asyncio.CancelledError:
+            _write(self.directory / 'plan-record.json', record)
+            if parked is not None:
+                self.status = parked
+                self.update()
+            else:
+                self.update(state='interrupted', phase=None)
+            raise
+
     def round_dir(self, number):
         return self.directory / 'rounds' / str(number)
 
@@ -459,6 +475,19 @@ async def _handle_capability_gaps(
     return new_catalog, new_selection, False
 
 
+async def _evaluate_in_thread(*args, **kwargs):
+    # A running TLC worker can still write into the plan directory after
+    # coroutine cancellation. Drain it before making the directory resumable.
+    from .intent_compiler import drain_cancelled_workers, run_tracked_in_thread
+
+    workers = []
+    try:
+        return await run_tracked_in_thread(evaluate, *args, on_worker_future=workers.append, **kwargs)
+    except asyncio.CancelledError:
+        await drain_cancelled_workers(workers)
+        raise
+
+
 async def _run_synthesis_rounds(
     run: PlanningRun,
     task_input: dict,
@@ -629,8 +658,8 @@ async def _run_synthesis_rounds(
             run.update(phase='checking')
             try:
                 compiler = planner_versions.pinned(record.get('compiler_version', planner_versions.BUILTIN))
-                layer, problems, warnings, verification, compiled = await asyncio.to_thread(
-                    evaluate, ir, task_input, selection, catalog, folder / 'tla',
+                layer, problems, warnings, verification, compiled = await _evaluate_in_thread(
+                    ir, task_input, selection, catalog, folder / 'tla',
                     **({'compiler_source': compiler} if compiler is not None else {}))
             except tla_check.TlaUnavailable as exc:
                 footage.append_event(
@@ -1188,10 +1217,11 @@ async def synthesize(
         return run.status
 
     if selection.get('missing_capabilities'):
-        catalog, selection, parked = await _handle_capability_gaps(
-            run, task_input, selection, catalog, record,
-            request_cc=request_cc, cc_root=cc_root,
-        )
+        with run.planning(record):
+            catalog, selection, parked = await _handle_capability_gaps(
+                run, task_input, selection, catalog, record,
+                request_cc=request_cc, cc_root=cc_root,
+            )
         if parked:
             blocked_handoff = {
                 'format': 'factory.planner-handoff-report/1',
@@ -1228,12 +1258,13 @@ async def synthesize(
             )
             return run.status
 
-    return await _run_synthesis_rounds(
-        run, task_input, selection, catalog, record,
-        invoke=invoke or default_model_invoke(), request_cc=request_cc,
-        cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
-        initial_feedback=initial_feedback,
-    )
+    with run.planning(record):
+        return await _run_synthesis_rounds(
+            run, task_input, selection, catalog, record,
+            invoke=invoke or default_model_invoke(), request_cc=request_cc,
+            cc_root=record.get('cc_root') or cc_root, rounds=rounds, start_round=1,
+            initial_feedback=initial_feedback,
+        )
 
 
 async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, rounds=ROUNDS,
@@ -1409,10 +1440,11 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
                 blocked_obligations=list(cc_req['blocked_obligations']),
             )
             return run.status
-        catalog, selection, parked = await _handle_capability_gaps(
-            run, task_input, selection, catalog, record,
-            request_cc=request_cc, cc_root=effective_cc_root,
-        )
+        with run.planning(record):
+            catalog, selection, parked = await _handle_capability_gaps(
+                run, task_input, selection, catalog, record,
+                request_cc=request_cc, cc_root=effective_cc_root,
+            )
         if parked:
             return run.status
         effective_cc_root = record.get('cc_root') or effective_cc_root
@@ -1438,13 +1470,14 @@ async def resume(directory, *, invoke=None, request_cc=None, cc_root=None, round
     _write(run.directory / 'plan-record.json', record)
     start_round = max([int(r.get('round', 0)) for r in (record.get('rounds') or []) if isinstance(r, dict)], default=0) + 1
     end_round = max(start_round + rounds - 1, rounds)
-    run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[],
-               lifecycle_blockers=[], rounds=end_round)
-    return await _run_synthesis_rounds(
-        run, task_input, selection, catalog, record,
-        invoke=invoke or default_model_invoke(), request_cc=request_cc, cc_root=effective_cc_root,
-        rounds=end_round, start_round=start_round,
-    )
+    with run.planning(record):
+        run.update(state='running', error=None, missing_capabilities=[], blocked_obligations=[],
+                   lifecycle_blockers=[], rounds=end_round)
+        return await _run_synthesis_rounds(
+            run, task_input, selection, catalog, record,
+            invoke=invoke or default_model_invoke(), request_cc=request_cc, cc_root=effective_cc_root,
+            rounds=end_round, start_round=start_round,
+        )
 
 
 def _source_commit_info(engine: dict) -> tuple[str, bool]:

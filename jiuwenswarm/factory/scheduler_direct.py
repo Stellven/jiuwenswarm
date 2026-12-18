@@ -1,12 +1,14 @@
-"""Host-direct zero-LLM execution for deterministic non-agent CCs and custody delivery nodes.
+"""Host-direct execution for deterministic non-agent CCs and custody delivery nodes.
 
 Not all CCs need an agent turn: coding/research CCs benefit from agent builders, while
 deterministic operations (cross-run read-only inspect reuse, verified source-diff delivery
-to Lab Manager) execute directly in host Python in milliseconds with zero model calls.
+to Lab Manager) execute directly in host Python. Reused map candidates retain the task's contracted reviews.
 """
 from __future__ import annotations
 
+import asyncio
 import tempfile
+from contextvars import ContextVar
 from pathlib import Path
 
 
@@ -190,13 +192,286 @@ def _materialized_delivery_source(host, task, node):
     return dict(checkout=str(path), base_commit=base, head_tree=tree, diff_sha256=hashlib.sha256(diff).hexdigest())
 
 
+# Only the controller for the current managed wave can offer a prior map. This
+# context also follows asyncio.to_thread into the parallel scheduler's Store.
+_wave_inspect = ContextVar('wave_inspect', default=None)
+
+
+def _inspect_key(task, binding):
+    from .reuse import operation_compat_key
+
+    # An isolated batch prepends its task ID to the checkout. Neither that
+    # directory nor the batch-specific contract hash identifies source bytes.
+    source = dict(task['source'])
+    base = source.pop('pre_integration_commit')
+    source['subpath'] = source['subpath'].removeprefix(task['task_id'] + '/')
+    repo = (task.get('operator_labels') or {}).get('source_repository')
+    inputs = {name: item for name, item in binding['inputs'].items() if item['source'] != 'task:source'}
+    return operation_compat_key('inspect', source_digest=base,
+                                 input_digests=dict(source=source, repo=repo, inputs=inputs),
+                                 cc_releases={cc: pin['release'] for cc, pin in binding['releases'].items()})
+
+
+def _accepted_map(host, task_id):
+    from .final_binding import frozen_binding, require_binding_current
+    from .node_check import accepted_output
+    from .taskgraph import plan_get
+
+    node = next((n for n in plan_get(host, task_id)['nodes'] if n['node_id'] == 'inspect_engine'), None)
+    if not node or node['state'] != 'done' or node['kind'] != 'inspect' or node['depends_on']:
+        return None
+    receipt = accepted_output(host, task_id, node, 'engine_map')
+    rows = [host.read(task_id, ref) for ref in receipt['found']['evidence_ids']]
+    task = host.get_task(task_id)
+    base = task['source']['pre_integration_commit']
+    if not any(row.get('kind') == 'engine_map' for row in rows):
+        return None
+    for row in rows:
+        if row.get('obs_id') == 'gui-cuda-op-profile':
+            continue
+        values = row.get('values') or {}
+        if (row.get('kind') not in {'engine_map', 'inspector.inspect'} or row['error']
+                or values.get('node_id') != 'inspect_engine' or values.get('attempt_id')):
+            return None
+        if row['kind'] == 'inspector.inspect':
+            source = values.get('source') or {}
+            if source.get('commit') != base or source.get('dirty') or 'image' in values:
+                return None
+    binding = frozen_binding(host, task_id, 'inspect_engine')
+    require_binding_current(host, task_id, 'inspect_engine', binding)
+    return _inspect_key(task, binding), receipt, rows
+
+
+class _InspectionObserver:
+    """Share one Store callback across overlapping runs, regardless of exit order."""
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.by_task = {}
+
+    def __call__(self, task_id):
+        for publish in self.by_task.get(task_id, ()):
+            publish()
+        if self.previous is not None:
+            self.previous(task_id)
+
+
+class WaveInspections:
+    """Single flight until inspect_engine commits, independent of later work."""
+
+    def __init__(self):
+        self._locks = {}
+        self._producers = {}
+
+    async def run(self, ctrl, task_id):
+        from .requirements import is_pinned_commit_sha
+        from .reuse import record_reusable_outcome
+        from .store import Store
+
+        host = getattr(ctrl, 'store', None)
+        if not isinstance(host, Store):
+            return await ctrl.run(task_id)
+        base = (host.get_task(task_id).get('source') or {}).get('pre_integration_commit')
+        if not is_pinned_commit_sha(base):
+            return await ctrl.run(task_id)
+
+        lane = host.home, base
+        lock = self._locks.setdefault(lane, asyncio.Lock())
+        await lock.acquire()
+        producers = self._producers.setdefault(lane, {})
+        loop = asyncio.get_running_loop()
+        waiting = True
+
+        def release():
+            nonlocal waiting
+            if waiting:
+                waiting = False
+                lock.release()
+
+        def publish():
+            if not waiting or scope['submitted']:
+                return
+            try:
+                result = _accepted_map(host, task_id)
+                if result:
+                    key, receipt, _ = result
+                    record_reusable_outcome(host, key, 'inspect', task_id, 'inspect_engine',
+                                            receipt['node_verdict'], 'succeeded',
+                                            metadata=dict(evidence_ids=receipt['found']['evidence_ids']))
+                    producers[key] = task_id
+                    release()
+            except Exception:
+                # Caching must never change the result of a committed patch.
+                release()
+
+        # Keep the reservation through dispatch discovery. A miss for a changed
+        # release or reopened node elects this batch as the replacement producer.
+        # Only the loop mutates the lock, including hits reported by worker threads.
+        scope = dict(home=host.home, task_id=task_id, producers=producers.copy(),
+                     grants=getattr(ctrl, 'grants', ()), submitted=set(),
+                     hit=lambda: loop.call_soon_threadsafe(release))
+        observer = getattr(host, 'plan_committed', None)
+        if not isinstance(observer, _InspectionObserver):
+            host.plan_committed = observer = _InspectionObserver(observer)
+        listeners = observer.by_task.setdefault(task_id, [])
+        listeners.append(publish)
+        token = _wave_inspect.set(scope)
+        try:
+            result = await ctrl.run(task_id)
+            publish()  # A worker may have committed the closure through its own Store.
+            return result
+        finally:
+            _wave_inspect.reset(token)
+            listeners.remove(publish)
+            if not listeners:
+                del observer.by_task[task_id]
+            if not observer.by_task and host.plan_committed is observer:
+                host.plan_committed = observer.previous
+            release()
+
+
+def _current_claim(host, task, binding, origin, claim, grants):
+    """Replay only the ranges of a task-scoped Workbench proof, never its authority."""
+    import hashlib
+    import json
+
+    from . import source_claim
+    from .actor_source_tools import _recheck_ranges
+    from .node_check import capsule_folder
+    from .node_worker import actor_catalog
+    from .parallel import node_worktree, settings
+    from .source_workbench import Workbench
+
+    ref = claim['ref']
+    if not source_claim.HEX.fullmatch(ref):
+        raise ValueError('Missing source proof')
+    data = source_claim._read(host.home / 'source-claims' / ref, source_claim.MAX_PROOF_BYTES)
+    proof = json.loads(data)
+    if hashlib.sha256(data).hexdigest() != ref or proof['consumer']['task_id'] != origin:
+        raise ValueError('Source proof no longer addresses the original task')
+    ranges = [{k: row[k] for k in source_claim.RANGE_FIELDS} for row in proof['result']['ranges']]
+    task_id, node_id = task['task_id'], binding['node_id']
+    base = task['source']['pre_integration_commit']
+    checkout = None
+    cap, _, worktrees = settings(task)
+    if cap > 1 and worktrees:
+        owned = host.home / 'agent-workspace' / task['source']['subpath']
+        checkout, failure = node_worktree(host, task_id, node_id, owned, base)
+        if failure:
+            raise ValueError('Source checkout unavailable')
+    workbench = Workbench(host, task_id, bound_node=node_id, checkout=checkout)
+    catalog = actor_catalog([capsule_folder(source_claim.CC).parent], host.home / 'ccstore',
+                            grants, workbench.actor_workspace, host.home, task_id, node_id)
+    # Give this catalog's child processes exactly their own actor context. No
+    # process-wide environment mutation when several batches are in flight.
+    environment = catalog.host.native_environment
+    catalog.host.native_environment = lambda cc, cap: dict(
+        environment(cc, cap), FACTORY_HOME=str(host.home), FACTORY_TASK_ID=task_id,
+        FACTORY_AGENT_ROLE='actor', FACTORY_NODE_ID=node_id, FACTORY_ACTOR_DISPATCH_DIGEST=binding['digest'],
+        FACTORY_WORKSPACE=str(workbench.actor_workspace), FACTORY_READ_TASKS='')
+    release = binding['releases'][source_claim.CC]['release']
+    return _recheck_ranges(catalog.host, release, binding['digest'], base, ranges, workbench=workbench)['workbench']
+
+
+def _cached_map_candidate(host, task_id, node, scope):
+    from . import reuse, scheduler
+
+    task = host.get_task(task_id)
+    binding = scheduler.bind_dispatch(host, task_id, node)
+    key = _inspect_key(task, binding)
+    if key not in scope['producers']:
+        return None
+    decision = reuse.lookup_reusable(host, key, 'inspect', exclude_task_id=task_id,
+                                     readable_task_ids={scope['producers'][key]})
+    if decision['action'] != 'reuse_receipt':
+        return None
+    record = decision['record']
+    origin = record['task_id']
+    # A previously accepted node may have been reopened since publication.
+    original = _accepted_map(host, origin)
+    if not original or original[0] != key or original[1]['node_verdict'] != record['record_id']:
+        return None
+    # Resolve portable inputs before exposing any records to the receiving task.
+    rows = original[2]
+    for row in rows:
+        if row['obs_id'] == 'gui-cuda-op-profile':
+            if host.read(task_id, row['obs_id'])['values'] != row['values']:
+                return None
+        elif 'workbench' in row['values']:
+            claim = row['values']['workbench']
+            row['values']['workbench'] = _current_claim(host, task, binding, origin, claim, scope['grants'])
+    evidence = []
+    for row in rows:
+        if row['obs_id'] == 'gui-cuda-op-profile':
+            evidence.append(row['obs_id'])
+            continue
+        artifacts = []
+        for ref in row['source_artifacts']:
+            artifact = host.read_artifact(origin, ref)
+            artifacts.append(host.put_artifact(task_id, None, host.artifact_bytes(origin, ref),
+                                               artifact['media_type'], None)['artifact_id'])
+        local = host.append_observation(task_id, dict(
+            kind=row['kind'], values=row['values'], source_artifacts=artifacts,
+            limitations=row['limitations'], confidence=row['confidence'],
+            host_run=dict(by='scheduler-reuse', node_id=node['node_id'], dispatch_digest=binding['digest'],
+                          lineage=record['lineage'], source_observation=row['obs_id'])))
+        evidence.append(local['obs_id'])
+    return record, dict(engine_map=dict(refs=dict(evidence_ids=evidence)))
+
+
+def _try_wave_map(host, task_id, node, scope):
+    from .node_check import NodeChecks, _decision_state, _is_deterministic_only
+
+    spec = node.get('check') or {}
+    if (scope['task_id'] != task_id or scope['home'] != host.home or not scope['producers']
+            or node['node_id'] != 'inspect_engine' or not node.get('final_contract')
+            or node.get('checks_after') or node['depends_on'] or not spec.get('ccs')
+            or [(o['name'], o['kind']) for o in spec['outputs']] != [('engine_map', 'evidence')]):
+        return None
+    parts, verdict, running = _decision_state(host, task_id, node)
+    if running or verdict or any(not p['passed'] for p in parts.values()):
+        return None
+    if 'candidate' not in scope:
+        if parts:
+            return None
+        scope['candidate'] = _cached_map_candidate(host, task_id, node, scope)
+        scope['final'] = node['final_contract']
+    if not scope['candidate'] or scope['final'] != node['final_contract']:
+        return None
+
+    # Reuse data, never another task's judgment. Submit only the already
+    # contracted checks. The scheduler waits on pending_decisions as usual.
+    record, candidates = scope['candidate']
+    selector = 'node'
+    if not _is_deterministic_only(spec):
+        selector = next(('cc:' + cc['cc'] for cc in spec['ccs'] if cc['cc'] not in parts), 'node')
+    if selector in scope['submitted']:
+        return None
+    scope['submitted'].add(selector)
+    NodeChecks(host).start(task_id, node['node_id'], selector, candidates=candidates,
+                           step_claim='Reuse the accepted engine map for this pinned source revision.')
+    scope['hit']()
+    return dict(mode='direct_reuse_inspect', node_id=node['node_id'], reused_from=record,
+                evidence_id=candidates['engine_map']['refs']['evidence_ids'][0])
+
+
 def try_direct_reuse_inspect(host, task_id, node):
-    """SC-07: Auto-complete a read-only inspect node from a compatible cross-run receipt (0 LLM turns)."""
+    """SC-07: Offer a compatible inspection to the current task without an actor turn."""
     if node.get('kind') != 'inspect' or node.get('state') not in {'proposed', 'ready', 'running'}:
         return None
     from .scheduler import check_cross_run_reuse
     from .taskgraph import plan_get, _apply_patch
 
+    scope = _wave_inspect.get()
+    if scope is not None:
+        try:
+            if result := _try_wave_map(host, task_id, node, scope):
+                return result
+        except Exception:
+            # A stale or unavailable candidate is a cache miss. Leave the
+            # ordinary scheduler, actor and existing check policy in control.
+            scope['candidate'] = None
+            scope['submitted'].clear()
     decision = check_cross_run_reuse(host, task_id, node['node_id'])
     if decision['action'] != 'reuse_receipt':
         return None
@@ -565,7 +840,7 @@ def try_direct_combine_cdr(
 
 
 def execute_direct_node(host, task_id, node, *, manager=None):
-    """Run any eligible non-agent node deterministically in host Python (0 LLM turns)."""
+    """Run an eligible node through the host, preserving its contracted reviews."""
     if node.get('kind') == 'inspect':
         return try_direct_reuse_inspect(host, task_id, node)
     if node.get('kind') == 'merge' and (
