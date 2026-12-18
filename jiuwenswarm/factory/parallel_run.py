@@ -595,7 +595,10 @@ async def run_parallel(c, task_id, task, state, cap, per_node, worktrees):
                     held.update({r: key for r in hold(graph_nodes[key])})
                     busy.add(key)
                     dispatch = (item['final_contract'], item.get('generation'))
-                    if (graph_nodes[key]['kind'] in {'inspect', 'deliver'} and direct_fallbacks.get(key) != dispatch
+                    from .scheduler_direct import is_direct_combine_cdr_node
+                    if ((graph_nodes[key]['kind'] in {'inspect', 'deliver'}
+                         or is_direct_combine_cdr_node(host, task_id, graph_nodes[key]))
+                            and direct_fallbacks.get(key) != dispatch
                             and not any(item.get('capsule_repairs', {}).get(kind)
                                         for kind in ('scheduler_exhaustion', 'host_preflight'))):
                         direct_dispatches[key] = dispatch

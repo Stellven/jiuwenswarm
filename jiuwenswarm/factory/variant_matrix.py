@@ -9,7 +9,8 @@ from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import hashlib
-from itertools import product
+from heapq import heapify, heappop, heappush, heapreplace
+from itertools import islice, product
 import json
 import math
 import os
@@ -26,6 +27,344 @@ from .release import digest_of
 
 EXPERT_OFFLOAD = 'expert_offload'
 SCREENING_CONTEXT_FIELDS = ('base_commit', 'pack_manifest_sha256', 'target_profile')
+_DEFAULT_SELECT_DIVERSE = post_cartesian_predictor.select_diverse
+
+
+def _select_diverse_fast(
+    ranked: Sequence[VariantCombo],
+    groups: Mapping[str, tuple[str, ...]],
+    budget: int,
+    *,
+    _canonical_layout: bool = False,
+) -> list[VariantCombo]:
+    """Exact O(N + B log N) two-level bucketed lazy-heap equivalent of post_cartesian_predictor.select_diverse.
+
+    Maintains identical lexicographical key:
+      (uses[compute], rank + sum(uses[k] for k in keys if k != compute), rank)
+    exploiting monotonicity of uses[k] (non-decreasing +1 per selection).
+    """
+    n = len(ranked)
+    if budget <= 0 or n == 0:
+        return []
+    if budget >= n or not groups:
+        return list(ranked[:budget])
+
+    group_items = list(groups.items())
+    has_compute = group_items[0][0] == 'C'
+    compute_names = group_items[0][1] if has_compute else ()
+    sec_group_names = [names for _, names in (group_items[1:] if has_compute else group_items)]
+    n_sec_dims = len(sec_group_names)
+
+    # Map slot names -> positional index in selections when all combos share canonical slot order.
+    first_sel = ranked[0].selections
+    slot_pos = {slot.name: idx for idx, (slot, _) in enumerate(first_sel)}
+    if _canonical_layout:
+        same_layout = True
+    else:
+        canonical_slots = tuple([slot.name for slot, _ in first_sel])
+        n_canon = len(canonical_slots)
+        same_layout = True
+        for c in ranked:
+            s = c.selections
+            if len(s) != n_canon:
+                same_layout = False
+                break
+            for i in range(n_canon):
+                if s[i][0].name != canonical_slots[i]:
+                    same_layout = False
+                    break
+            if not same_layout:
+                break
+
+    c_id_map: dict[tuple[str, ...], int] = {}
+    sub_heaps: list[list[tuple[int, int]]] = []
+    sec_maps: list[dict[tuple[str, ...], int]] = [{} for _ in range(n_sec_dims)]
+    next_sec_id = 0
+
+    if same_layout:
+        c_idx = tuple(slot_pos[name] for name in compute_names)
+        c_single = c_idx[0] if len(c_idx) == 1 else -1
+        sec_idxs = [tuple(slot_pos[name] for name in names) for names in sec_group_names]
+        sec_singles = [idxs[0] if len(idxs) == 1 else -1 for idxs in sec_idxs]
+    else:
+        c_idx = ()
+        c_single = -1
+        sec_idxs = []
+        sec_singles = []
+
+    if n_sec_dims == 0:
+        sec_s0: list[int] = []
+        sec_s1: list[int] = []
+        sec_tuples: list[tuple[int, ...]] = []
+    elif n_sec_dims == 1:
+        sec_s0 = [0] * n
+        sec_s1 = []
+        sec_tuples = []
+    elif n_sec_dims == 2:
+        sec_s0 = [0] * n
+        sec_s1 = [0] * n
+        sec_tuples = []
+    else:
+        sec_s0 = []
+        sec_s1 = []
+        sec_tuples = [()] * n
+
+    if not has_compute:
+        sub_heaps.append([])
+
+    for rank, combo in enumerate(ranked):
+        if same_layout:
+            sel = combo.selections
+            if has_compute:
+                c_val = sel[c_single][1].name if c_single >= 0 else tuple(sel[i][1].name for i in c_idx)
+                cid = c_id_map.get(c_val)  # type: ignore[arg-type]
+                if cid is None:
+                    cid = len(sub_heaps)
+                    c_id_map[c_val] = cid  # type: ignore[index]
+                    sub_heaps.append([])
+            else:
+                cid = 0
+            sub_heaps[cid].append((rank, rank))
+            if n_sec_dims == 1:
+                si = sec_singles[0]
+                sv = sel[si][1].name if si >= 0 else tuple(sel[i][1].name for i in sec_idxs[0])
+                smap = sec_maps[0]
+                sid = smap.get(sv)  # type: ignore[arg-type]
+                if sid is None:
+                    sid = next_sec_id
+                    next_sec_id += 1
+                    smap[sv] = sid  # type: ignore[index]
+                sec_s0[rank] = sid
+            elif n_sec_dims == 2:
+                si0, si1 = sec_singles[0], sec_singles[1]
+                sv0 = sel[si0][1].name if si0 >= 0 else tuple(sel[i][1].name for i in sec_idxs[0])
+                smap0 = sec_maps[0]
+                sid0 = smap0.get(sv0)  # type: ignore[arg-type]
+                if sid0 is None:
+                    sid0 = next_sec_id
+                    next_sec_id += 1
+                    smap0[sv0] = sid0  # type: ignore[index]
+                sec_s0[rank] = sid0
+                sv1 = sel[si1][1].name if si1 >= 0 else tuple(sel[i][1].name for i in sec_idxs[1])
+                smap1 = sec_maps[1]
+                sid1 = smap1.get(sv1)  # type: ignore[arg-type]
+                if sid1 is None:
+                    sid1 = next_sec_id
+                    next_sec_id += 1
+                    smap1[sv1] = sid1  # type: ignore[index]
+                sec_s1[rank] = sid1
+            elif n_sec_dims > 2:
+                row = []
+                for d_i in range(n_sec_dims):
+                    si = sec_singles[d_i]
+                    sv = sel[si][1].name if si >= 0 else tuple(sel[i][1].name for i in sec_idxs[d_i])
+                    smap = sec_maps[d_i]
+                    sid = smap.get(sv)  # type: ignore[arg-type]
+                    if sid is None:
+                        sid = next_sec_id
+                        next_sec_id += 1
+                        smap[sv] = sid  # type: ignore[index]
+                    row.append(sid)
+                sec_tuples[rank] = tuple(row)
+        else:
+            choices = combo.choices
+            if has_compute:
+                c_val_t = tuple(choices[name] for name in compute_names)
+                cid = c_id_map.get(c_val_t)
+                if cid is None:
+                    cid = len(sub_heaps)
+                    c_id_map[c_val_t] = cid
+                    sub_heaps.append([])
+            else:
+                cid = 0
+            sub_heaps[cid].append((rank, rank))
+            if n_sec_dims == 1:
+                sv_t = tuple(choices[name] for name in sec_group_names[0])
+                smap = sec_maps[0]
+                sid = smap.get(sv_t)
+                if sid is None:
+                    sid = next_sec_id
+                    next_sec_id += 1
+                    smap[sv_t] = sid
+                sec_s0[rank] = sid
+            elif n_sec_dims == 2:
+                sv0_t = tuple(choices[name] for name in sec_group_names[0])
+                smap0 = sec_maps[0]
+                sid0 = smap0.get(sv0_t)
+                if sid0 is None:
+                    sid0 = next_sec_id
+                    next_sec_id += 1
+                    smap0[sv0_t] = sid0
+                sec_s0[rank] = sid0
+                sv1_t = tuple(choices[name] for name in sec_group_names[1])
+                smap1 = sec_maps[1]
+                sid1 = smap1.get(sv1_t)
+                if sid1 is None:
+                    sid1 = next_sec_id
+                    next_sec_id += 1
+                    smap1[sv1_t] = sid1
+                sec_s1[rank] = sid1
+            elif n_sec_dims > 2:
+                row = []
+                for d_i, names in enumerate(sec_group_names):
+                    sv_t = tuple(choices[name] for name in names)
+                    smap = sec_maps[d_i]
+                    sid = smap.get(sv_t)
+                    if sid is None:
+                        sid = next_sec_id
+                        next_sec_id += 1
+                        smap[sv_t] = sid
+                    row.append(sid)
+                sec_tuples[rank] = tuple(row)
+
+    # Every sub_heaps[c] was appended in strictly ascending rank order, so it is already a valid min-heap!
+    c_uses = [0] * len(sub_heaps)
+    sec_uses = [0] * next_sec_id
+    outer_heap: list[tuple[int, int, int, int]] = [
+        (0, sh[0][0], sh[0][1], cid) for cid, sh in enumerate(sub_heaps) if sh
+    ]
+    heapify(outer_heap)
+    selected: list[VariantCombo] = []
+
+    if n_sec_dims == 0:
+        # Pure compute rotation (zero secondary penalty): sub_heaps[c] is FIFO in rank order!
+        cursors = [0] * len(sub_heaps)
+        for _ in range(budget):
+            o_c_use, _, r, cid = heappop(outer_heap)
+            selected.append(ranked[r])
+            if has_compute:
+                c_uses[cid] = o_c_use + 1
+            nxt_idx = cursors[cid] + 1
+            cursors[cid] = nxt_idx
+            sh = sub_heaps[cid]
+            if nxt_idx < len(sh):
+                nxt_r = sh[nxt_idx][1]
+                heappush(outer_heap, (c_uses[cid], nxt_r, nxt_r, cid))
+        return selected
+
+    if n_sec_dims == 1:
+        for _ in range(budget):
+            while True:
+                o_c_use, o_sec, o_rank, cid = heappop(outer_heap)
+                sh = sub_heaps[cid]
+                while True:
+                    h_sec, r = sh[0]
+                    cur_sec = r + sec_uses[sec_s0[r]]
+                    if cur_sec == h_sec:
+                        break
+                    heapreplace(sh, (cur_sec, r))
+                cur_c_use = c_uses[cid]
+                if cur_c_use == o_c_use and h_sec == o_sec and r == o_rank:
+                    heappop(sh)
+                    selected.append(ranked[r])
+                    if has_compute:
+                        c_uses[cid] = cur_c_use + 1
+                    sec_uses[sec_s0[r]] += 1
+                    if sh:
+                        nxt_sec, nxt_r = sh[0]
+                        heappush(outer_heap, (c_uses[cid], nxt_sec, nxt_r, cid))
+                    break
+                heappush(outer_heap, (cur_c_use, h_sec, r, cid))
+        return selected
+
+    if n_sec_dims == 2:
+        for _ in range(budget):
+            while True:
+                o_c_use, o_sec, o_rank, cid = heappop(outer_heap)
+                sh = sub_heaps[cid]
+                while True:
+                    h_sec, r = sh[0]
+                    cur_sec = r + sec_uses[sec_s0[r]] + sec_uses[sec_s1[r]]
+                    if cur_sec == h_sec:
+                        break
+                    heapreplace(sh, (cur_sec, r))
+                cur_c_use = c_uses[cid]
+                if cur_c_use == o_c_use and h_sec == o_sec and r == o_rank:
+                    heappop(sh)
+                    selected.append(ranked[r])
+                    if has_compute:
+                        c_uses[cid] = cur_c_use + 1
+                    sec_uses[sec_s0[r]] += 1
+                    sec_uses[sec_s1[r]] += 1
+                    if sh:
+                        nxt_sec, nxt_r = sh[0]
+                        heappush(outer_heap, (c_uses[cid], nxt_sec, nxt_r, cid))
+                    break
+                heappush(outer_heap, (cur_c_use, h_sec, r, cid))
+        return selected
+
+    for _ in range(budget):
+        while True:
+            o_c_use, o_sec, o_rank, cid = heappop(outer_heap)
+            sh = sub_heaps[cid]
+            while True:
+                h_sec, r = sh[0]
+                sids = sec_tuples[r]
+                cur_sec = r + sum(sec_uses[s] for s in sids)
+                if cur_sec == h_sec:
+                    break
+                heapreplace(sh, (cur_sec, r))
+            cur_c_use = c_uses[cid]
+            if cur_c_use == o_c_use and h_sec == o_sec and r == o_rank:
+                heappop(sh)
+                selected.append(ranked[r])
+                if has_compute:
+                    c_uses[cid] = cur_c_use + 1
+                for s in sec_tuples[r]:
+                    sec_uses[s] += 1
+                if sh:
+                    nxt_sec, nxt_r = sh[0]
+                    heappush(outer_heap, (c_uses[cid], nxt_sec, nxt_r, cid))
+                break
+            heappush(outer_heap, (cur_c_use, h_sec, r, cid))
+    return selected
+
+
+def _field_conflict_possible(slots: Sequence[SlotSpec], field_name: str) -> bool:
+    seen_keys: set[str] = set()
+    for slot in slots:
+        slot_keys: set[str] = set()
+        for opt in slot.options:
+            slot_keys.update(getattr(opt, field_name).keys())
+        if seen_keys & slot_keys:
+            return True
+        seen_keys.update(slot_keys)
+    return False
+
+
+def _prediction_conflict_possible(slots: Sequence[SlotSpec]) -> bool:
+    seen_inputs: set[str] = set()
+    seen_pack: set[str] = set()
+    for slot in slots:
+        slot_inputs: set[str] = set()
+        slot_pack: set[str] = set()
+        for opt in slot.options:
+            for key, value in opt.prediction_inputs.items():
+                if key == 'target_bottleneck':
+                    continue
+                if key == 'pack':
+                    if isinstance(value, Mapping):
+                        slot_pack.update(value.keys())
+                else:
+                    slot_inputs.add(key)
+        if (seen_inputs & slot_inputs) or (seen_pack & slot_pack):
+            return True
+        seen_inputs.update(slot_inputs)
+        seen_pack.update(slot_pack)
+    return False
+
+
+def _has_field_conflict(selections: Sequence[tuple[SlotSpec, SlotOption]], field_name: str) -> bool:
+    merged: dict = {}
+    for _, option in selections:
+        flags = getattr(option, field_name)
+        if not flags:
+            continue
+        for key, value in flags.items():
+            if key in merged and merged[key] != value:
+                return True
+            merged[key] = value
+    return False
 
 
 @dataclass(frozen=True)
@@ -551,9 +890,10 @@ def plan_exploration_batch(
     and explicit parity_passed, ttft_passed and memory_passed gate results.
     Supply model_fully_resident only for the declared pack on the execution target.
     """
-    from .profile_measurements import load_profile
-
-    profile = load_profile(kernel_profile, path=kernel_profile_path)
+    profile = None
+    if kernel_profile is not None or kernel_profile_path is not None:
+        from .profile_measurements import load_profile
+        profile = load_profile(kernel_profile, path=kernel_profile_path)
     if profile:
         from .profile_bindings import release_bindings
 
@@ -1134,9 +1474,10 @@ def plan_dimensional_wave(
     within a dimension, with larger scores preferred.
     A fully resident wave requires verified residency of all its packs on the target.
     """
-    from .profile_measurements import load_profile
-
-    profile = load_profile(kernel_profile, path=kernel_profile_path)
+    profile = None
+    if kernel_profile is not None or kernel_profile_path is not None:
+        from .profile_measurements import load_profile
+        profile = load_profile(kernel_profile, path=kernel_profile_path)
     if profile:
         from .profile_bindings import release_bindings
 
@@ -1265,6 +1606,55 @@ def plan_dimensional_wave(
     if ranking_mode not in ('per_dimension', 'post_cartesian'):
         raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
 
+    # Precompute static cross-slot conflict flags once per wave (zero behavioral change).
+    slot_names = tuple(slot.name for slot in ordered)
+    n_slots = len(slot_names)
+    has_trait_constraints = any(
+        (opt.requires_traits or opt.conflicts_with_traits)
+        for slot in ordered for opt in slot.options if opt.name != 'stock'
+    )
+    env_conflict_possible = _field_conflict_possible(ordered, 'env_flags')
+    launch_conflict_possible = _field_conflict_possible(ordered, 'launch_flags')
+    pred_conflict_possible = _prediction_conflict_possible(ordered)
+    pack_slot_indices = tuple(
+        idx for idx, slot in enumerate(ordered)
+        if any('pack' in opt.prediction_inputs for opt in slot.options)
+    )
+    has_rules = bool(rules)
+
+    def _fast_admissible_pack(combo: VariantCombo) -> tuple[bool, str | None, object]:
+        """Fast check equivalent to _admissible_inputs after traits are already verified.
+
+        Returns (ok, pack_id, pack_size_gb).
+        """
+        sel = combo.selections
+        if env_conflict_possible and _has_field_conflict(sel, 'env_flags'):
+            return False, None, None
+        if launch_conflict_possible and _has_field_conflict(sel, 'launch_flags'):
+            return False, None, None
+        if pred_conflict_possible:
+            inputs = _prediction_inputs(combo)
+            if inputs is None:
+                return False, None, None
+            pack = inputs['pack']
+            pack_id = pack.get('id')
+            pack_size = pack.get('size_gb')
+        else:
+            pack_id = None
+            pack_size = None
+            for idx in pack_slot_indices:
+                pack = sel[idx][1].prediction_inputs.get('pack')
+                if pack:
+                    if 'id' in pack:
+                        pack_id = pack['id']
+                    if 'size_gb' in pack:
+                        pack_size = pack['size_gb']
+        if has_rules:
+            links = {tactic for _, option in sel for tactic in option.tactic_ids}
+            if ledger.matrix_blocked(rules, combo.choices, pack_id, links):
+                return False, None, None
+        return True, pack_id, pack_size
+
     if ranking_mode == 'post_cartesian' or priority:
         # Profile-aware ranking compares candidates across dimensions before
         # spending the wave budget. The same bounded Cartesian guard applies.
@@ -1282,18 +1672,31 @@ def plan_dimensional_wave(
 
         binding_affinity = (_kernel_priority(profile, profile_bindings, allow_fallback=False)
                             if history is not None and profile else None)
+        slot_name_set = set(slot_names)
+        attempt_opt_tuples: set[tuple[str, ...]] = set()
+        if history is not None and history.attempts:
+            for ckey in history.attempts:
+                if all(sname in slot_name_set for sname, _ in ckey):
+                    kmap = dict(ckey)
+                    attempt_opt_tuples.add(tuple([kmap.get(sn, 'stock') for sn in slot_names]))
 
-        def history_rank(combo, pack_id):
+        def history_rank(combo, pack_id, opt_names=None):
             affinity = priority(combo) if priority else 0.0
             if history is None:
                 return affinity, None
             alignment = post_cartesian_predictor.bottleneck_alignment(combo, profile['bottleneck_class']) if profile else 0
+            if not attempt_opt_tuples:
+                return affinity + alignment, None
+            if opt_names is not None:
+                if opt_names not in attempt_opt_tuples:
+                    return affinity + alignment, None
             evidence = max(alignment, binding_affinity(combo)) if binding_affinity else 0.0
             return affinity + alignment, history.decision(combo.choices, pack_id, profile=profile, affinity=evidence)
 
-        from itertools import islice
+        sel_already_sorted = False
         if raw_total <= cartesian_cap and (not priority or ranking_mode == 'post_cartesian'):
             raw_iter = product(*per_slot_opts)
+            sel_already_sorted = True
         else:
             caps = _axis_caps({key: shape[key] for key in dimensions}, cartesian_cap)
             pools = []
@@ -1314,13 +1717,24 @@ def plan_dimensional_wave(
                 soft_w = caps[key] if shape[key] > 1 else 1
                 pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor,
                                              beam_priority if history is not None else priority))
-            raw_iter = islice(
-                (
-                    tuple(sorted((*pinned, *(pair for dim_sel in sel for pair in dim_sel)), key=lambda p: p[0].name))
-                    for sel in product(*pools)
-                ),
-                cartesian_cap,
-            )
+            # Precompute canonical sort permutation once for all combinations yielded by product(*pools).
+            flat_slots = [slot.name for slot, _ in pinned]
+            for pool in pools:
+                if pool:
+                    flat_slots.extend(slot.name for slot, _ in pool[0])
+            perm = tuple(sorted(range(len(flat_slots)), key=flat_slots.__getitem__))
+            if pinned:
+                def _ordered_pool_iter():
+                    for sel in product(*pools):
+                        flat = (*pinned, *(pair for dim_sel in sel for pair in dim_sel))
+                        yield tuple(flat[i] for i in perm)
+            else:
+                def _ordered_pool_iter():
+                    for sel in product(*pools):
+                        flat = tuple(pair for dim_sel in sel for pair in dim_sel)
+                        yield tuple(flat[i] for i in perm)
+            raw_iter = islice(_ordered_pool_iter(), cartesian_cap)
+            sel_already_sorted = True
 
         admissible_combos = []
         memory_pruned_count = 0
@@ -1328,19 +1742,20 @@ def plan_dimensional_wave(
         ledger_rule_pruned_count = 0
         rejection_samples: list[dict] = []
         for sel in raw_iter:
-            combo = VariantCombo(tuple(sorted(sel, key=lambda pair: pair[0].name)))
-            ok_traits, trait_problems = validate_combo_traits(combo)
-            if not ok_traits:
-                trait_pruned_count += 1
-                if len(rejection_samples) < 24:
-                    rejection_samples.append({
-                        'stage': 'trait_admissibility',
-                        'choices': combo.choices,
-                        'reason': '; '.join(trait_problems[:3]),
-                    })
-                continue
-            inputs = _admissible_inputs(combo, rules)
-            if inputs is None:
+            combo = VariantCombo(sel if sel_already_sorted else tuple(sorted(sel, key=lambda pair: pair[0].name)))
+            if has_trait_constraints:
+                ok_traits, trait_problems = validate_combo_traits(combo)
+                if not ok_traits:
+                    trait_pruned_count += 1
+                    if len(rejection_samples) < 24:
+                        rejection_samples.append({
+                            'stage': 'trait_admissibility',
+                            'choices': combo.choices,
+                            'reason': '; '.join(trait_problems[:3]),
+                        })
+                    continue
+            ok_adm, pack_id, pack_size = _fast_admissible_pack(combo)
+            if not ok_adm:
                 ledger_rule_pruned_count += 1
                 if len(rejection_samples) < 24:
                     rejection_samples.append({
@@ -1349,65 +1764,79 @@ def plan_dimensional_wave(
                         'reason': 'blocked by tactics ledger rule',
                     })
                 continue
-            if not fits_resident_budget(inputs):
+            if memory_budget is not None and type(pack_size) in (int, float) and pack_size > memory_budget:
                 memory_pruned_count += 1
                 if len(rejection_samples) < 24:
                     rejection_samples.append({
                         'stage': 'memory_budget',
                         'choices': combo.choices,
-                        'reason': f"pack size {inputs['pack'].get('size_gb')} GB exceeds resident budget {memory_budget} GB",
+                        'reason': f'pack size {pack_size} GB exceeds resident budget {memory_budget} GB',
                     })
                 continue
-            admissible_combos.append((combo, inputs['pack'].get('id')))
+            admissible_combos.append((combo, pack_id, tuple([pair[1].name for pair in combo.selections])))
         pruned_count = trait_pruned_count + ledger_rule_pruned_count
 
-        anchor_choices = {name: opt.name for name, opt in baseline.items()}
-        stock_choices = {name: 'stock' for name in options}
+        anchor_names = tuple([baseline[name].name for name in slot_names])
+        stock_names = ('stock',) * n_slots
+        anchor_differs_stock = anchor_names != stock_names
         anchor, candidates = None, []
-        for combo, pack_id in admissible_combos:
-            if combo.choices == anchor_choices:
+        for combo, pack_id, opt_names in admissible_combos:
+            if opt_names == anchor_names:
                 anchor = combo
-            elif combo.choices == stock_choices and anchor_choices != stock_choices:
+            elif anchor_differs_stock and opt_names == stock_names:
                 stock_control = combo
             else:
-                candidates.append((combo, pack_id))
+                candidates.append((combo, pack_id, opt_names))
         anchors = [anchor] if anchor is not None else []
         if stock_control is not None and (include_stock_control or not anchors):
             anchors.append(stock_control)
 
         scored = []
         history_pruned_count = revisited_count = 0
-        for combo, pack_id in candidates:
-            affinity, decision = history_rank(combo, pack_id)
+        baseline_opts = tuple([baseline[name] for name in slot_names])
+        simple_rank = (priority is None and profile is None)
+        for combo, pack_id, opt_names in candidates:
+            if simple_rank:
+                affinity = 0.0
+                if attempt_opt_tuples and opt_names in attempt_opt_tuples:
+                    decision = history.decision(combo.choices, pack_id, profile=None, affinity=0.0)
+                else:
+                    decision = None
+            else:
+                affinity, decision = history_rank(combo, pack_id, opt_names)
             if decision == 'blocked':
                 history_pruned_count += 1
                 continue
-            revisited_count += decision == 'revisited'
+            if decision == 'revisited':
+                revisited_count += 1
             sc = float(predictor(combo)) if predictor is not None else 0.0
-            scored.append((affinity, sc, combo))
-        scored.sort(key=lambda item: (
-            -item[0],
-            -item[1] if math.isfinite(item[1]) else math.inf,
-            sum(option is not baseline[slot.name] for slot, option in item[2].selections) if priority else 0,
-            tuple(item[2].choices.items()),
-        ))
+            neg_sc = -sc if math.isfinite(sc) else math.inf
+            if priority:
+                n_diff = sum([combo.selections[i][1] is not baseline_opts[i] for i in range(n_slots)])
+                scored.append((-affinity, neg_sc, n_diff, opt_names, sc, combo))
+            else:
+                scored.append((-affinity, neg_sc, opt_names, sc, combo))
+        scored.sort()
 
         limit = max_combos if max_combos is not None else math.prod(shape.values())
         selected = list(anchors[:limit])
         anchor_count = len(selected)
         budget = limit - anchor_count
-        ranked = [combo for _, _, combo in scored]
+        ranked = [item[-1] for item in scored]
         if history is not None:
-            groups = {dim: tuple(slot.name for slot in group) for dim, group in dimensions.items()
+            groups = {dim: tuple([slot.name for slot in group]) for dim, group in dimensions.items()
                       if shape[dim] > 1 and any(len(slot.options) > 1 for slot in group)}
-            selected.extend(post_cartesian_predictor.select_diverse(ranked, groups, budget))
+            if post_cartesian_predictor.select_diverse is _DEFAULT_SELECT_DIVERSE:
+                selected.extend(_select_diverse_fast(ranked, groups, budget, _canonical_layout=True))
+            else:
+                selected.extend(post_cartesian_predictor.select_diverse(ranked, groups, budget))
         else:
             selected.extend(ranked[:budget])
 
         if telemetry_out is not None:
-            score_by_choices = {
-                tuple(sorted(c.choices.items())): (round(s, 4) if math.isfinite(s) else None)
-                for _, s, c in scored
+            score_by_opt_names = {
+                item[-3]: (round(item[-2], 4) if math.isfinite(item[-2]) else None)
+                for item in scored
             }
             telemetry_out.update({
                 'ranking_mode': ranking_mode,
@@ -1424,7 +1853,7 @@ def plan_dimensional_wave(
                 'selected_scores': [
                     {
                         'choices': c.choices,
-                        'score': score_by_choices.get(tuple(sorted(c.choices.items()))),
+                        'score': score_by_opt_names.get(tuple([pair[1].name for pair in c.selections])),
                         'is_anchor': idx < anchor_count,
                     }
                     for idx, c in enumerate(selected)
@@ -1432,8 +1861,8 @@ def plan_dimensional_wave(
                 **(dict(history_pruned_count=history_pruned_count, memory_pruned_count=memory_pruned_count,
                         history_revisited_count=revisited_count) if history is not None else {}),
                 'top_scored': [
-                    {'choices': c.choices, 'score': round(s, 4) if math.isfinite(s) else None}
-                    for _, s, c in scored[:12]
+                    {'choices': item[-1].choices, 'score': round(item[-2], 4) if math.isfinite(item[-2]) else None}
+                    for item in scored[:12]
                 ],
             })
         return selected
@@ -1443,18 +1872,30 @@ def plan_dimensional_wave(
         future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
         pools.append(_dimension_pool(group, baseline, shape[key], fixed, future, rules, predictor))
 
+    flat_slots = [slot.name for slot, _ in pinned]
+    for pool in pools:
+        if pool:
+            flat_slots.extend(slot.name for slot, _ in pool[0])
+    perm = tuple(sorted(range(len(flat_slots)), key=flat_slots.__getitem__))
+    need_perm = perm != tuple(range(len(perm)))
+
     batch = []
     for selections in product(*pools):
-        combo = VariantCombo(tuple(sorted((*pinned, *(pair for dimension in selections for pair in dimension)),
-                                          key=lambda pair: pair[0].name)))
-        if _admissible_inputs(combo, rules) is not None:
+        flat = (*pinned, *(pair for dimension in selections for pair in dimension)) if pinned else tuple(pair for dimension in selections for pair in dimension)
+        combo = VariantCombo(tuple(flat[i] for i in perm) if need_perm else flat)
+        if has_trait_constraints and not validate_combo_traits(combo)[0]:
+            continue
+        ok_adm, _, _ = _fast_admissible_pack(combo)
+        if ok_adm:
             batch.append(combo)
             if len(batch) == max_combos:
                 break
-    if stock_control is not None and not any(combo.choices == stock_control.choices for combo in batch):
-        batch.insert(1, stock_control)
-        if max_combos is not None:
-            batch = batch[:max_combos]
+    if stock_control is not None:
+        stock_names = tuple(opt.name for _, opt in stock_control.selections)
+        if not any(tuple(opt.name for _, opt in combo.selections) == stock_names for combo in batch):
+            batch.insert(1, stock_control)
+            if max_combos is not None:
+                batch = batch[:max_combos]
     if telemetry_out is not None:
         telemetry_out.update({
             'ranking_mode': 'per_dimension',

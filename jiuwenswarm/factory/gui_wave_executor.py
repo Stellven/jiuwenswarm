@@ -1340,8 +1340,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         on_stage('source')
         revision = _source_revision(spec, directory)
         on_stage('setup')
-    shape = parse_dimension_shape(spec['dimension_shape'])
+    from .variant_matrix import infer_dimension_shape, parse_dimension_spec
     count = spec['deliveries_per_run']
+    dim_spec = parse_dimension_spec(spec.get('dimension_shape'))
+    shape = infer_dimension_shape(count, fixed_axes=spec.get('fixed_axes')) if dim_spec.is_auto else dict(dim_spec.axes)
     managed = not (release or measured)
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
     resident = managed and os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1'
