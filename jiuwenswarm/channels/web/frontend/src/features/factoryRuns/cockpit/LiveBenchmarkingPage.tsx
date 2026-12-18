@@ -1699,11 +1699,17 @@ export function LiveBenchmarkingPage({
                           </span>
                         )}
                       </td>
-                      <td className="ck-mono" style={{ fontWeight: 700, color: '#991b1b' }}>
-                        {dp?.decodeRawTokS != null ? `${dp.decodeRawDisplay} (${dp.decodeNormThr.toFixed(2)}×)` : 'Unavailable'}
+                      <td className="ck-mono" style={{ fontWeight: 700, color: '#991b1b' }}
+                        data-testid="factory-runs-benchmark-ledger-decode" data-variant={item.delivery_id ?? item.cycle}>
+                        {dp?.decodeRawTokS != null
+                          ? `${dp.decodeRawDisplay} (${dp.decodeNormThr.toFixed(2)}×)`
+                          : item.dimensions.decode.measured ? item.dimensions.decode.raw_display : 'Unavailable'}
                       </td>
-                      <td className="ck-mono" style={{ fontWeight: 700, color: '#1e40af' }}>
-                        {dp?.ttftNormLatency != null ? `${dp.ttftRawDisplay} (${dp.ttftNormLatency.toFixed(2)}×)` : 'Unavailable'}
+                      <td className="ck-mono" style={{ fontWeight: 700, color: '#1e40af' }}
+                        data-testid="factory-runs-benchmark-ledger-ttft" data-variant={item.delivery_id ?? item.cycle}>
+                        {dp?.ttftNormLatency != null
+                          ? `${dp.ttftRawDisplay} (${dp.ttftNormLatency.toFixed(2)}×)`
+                          : item.dimensions.ttft.measured ? item.dimensions.ttft.raw_display : 'Unavailable'}
                       </td>
                       <td className="ck-mono" style={{ color: '#64748b', fontSize: 10.8 }}>
                         {dp?.decodeRawTokS != null ? `Decode ${dp.decodeNormI.toPrecision(3)} (${dp.decodeIntensitySource})` : ''}

@@ -339,7 +339,9 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
     }
     snapshot["loops"]["lab"]["requests"] = [blocked_request]
     series = build_live_benchmark_series(deliveries=[
-        {"delivery_id": "bluezone-fixture"}, {"delivery_id": "spark-fixture"},
+        {"delivery_id": "bluezone-fixture", "lab_state": "reported", "report_sha256": "a" * 64,
+         "metrics": {"decode_tok_s": 291.23, "client_ttft_ms": 58.67}},
+        {"delivery_id": "spark-fixture"},
     ])["series"]
     series[0].update(target_profile="bluezone-sm89", model="Granite-4.0-H-Tiny", generation_label="Bluezone fixture row")
     series[1].update(target_profile="spark-gb10", model="MiMo", generation_label="Spark fixture row")
@@ -382,6 +384,8 @@ def test_issue_281_audit_fixes(browser, cockpit_client, width, height):
         scope = ledger.get_by_test_id("factory-runs-benchmark-ledger-scope")
         expect(scope).to_contain_text("BLUEZONE sm_89")
         expect(ledger).to_contain_text("Bluezone fixture row")
+        expect(ledger).to_contain_text("291.2 tok/s")
+        expect(ledger).to_contain_text("58.67 ms")
         expect(ledger).not_to_contain_text("Spark fixture row")
         page.get_by_role("button", name=re.compile("^SPARK GB10")).click()
         expect(scope).to_contain_text("SPARK GB10")
