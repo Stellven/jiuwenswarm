@@ -167,7 +167,7 @@ def test_gui_wave_executor_resolves_campaign_model_without_env_hardcode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from jiuwenswarm.factory import gui_wave_executor
+    from jiuwenswarm.factory import gui_wave_executor, intent_compiler
 
     root = tmp_path / 'wave-root'
     root.mkdir()
@@ -212,6 +212,16 @@ def test_gui_wave_executor_resolves_campaign_model_without_env_hardcode(
     })
     assert dynamic_inputs['model'] == custom_model.resolve()
     assert dynamic_inputs['model_meta']['quant'] == 'Q4_K_M'
+
+    # The same file via the environment must not inherit the default Granite target or prompt.
+    monkeypatch.setenv('FACTORY_BLUEZONE_MODEL', str(custom_model))
+    monkeypatch.delenv('FACTORY_TARGET_SPEC_ROOT', raising=False)
+    env_inputs = gui_wave_executor._inputs(root)
+    model_id = env_inputs['model_meta']['model_id']
+    target = gui_wave_executor.resolve_target_spec('bluezone-sm89', intent_compiler.ontology_root(), model_id=model_id)
+    assert target.name == 'lfm2.5-24b-a2b-on-bluezone-sm89.target.yaml'
+    assert gui_wave_executor._objective_model_display({}, env_inputs) == 'lfm2.5-24b-a2b'
+    assert gui_wave_executor._objective_model_display({}, {}, {'given': {'model': 'model/lfm2.5-24b-a2b'}}) == 'lfm2.5-24b-a2b'
 
 
 def test_continuous_run_controller_propagates_model_and_pack_id() -> None:

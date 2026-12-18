@@ -104,8 +104,9 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     name = prior.name + '-1'
     contender = dict(id=name, binary=tmp_path / 'server')
     options = kp.policy(dict(profile_tier='tier3a'))
+    runtime = {'switches': {'LLAMA_MAMBA_BLOCK_FUSE': True}}
     handoff = dict(campaign_id=prior.name, target_profile='bluezone-sm89', gpu_ids=list(gpus), vram_limit_mib=16000,
-                   deliveries=[dict(combo_id=name, executable_sha256='b'*64)], profiling=options)
+                   deliveries=[dict(combo_id=name, executable_sha256='b'*64, runtime=runtime)], profiling=options)
     samples = [dict(gpu=g, decode_tok_s=42, parity=True, vram_peak_mib=14000, ttft_p95_ms=10, itl_p95_ms=3)
                for g in gpus]
     winner = dict(id=name, stage1_ok=True, parity=True, decode_tok_s=42, gpu_results=dict(tier1=samples, tier2=samples))
@@ -116,13 +117,15 @@ def test_gui_winner_feedback_and_rsi_artifact(tmp_path, monkeypatch, report):
     ex.write_json(prior / (prior.name+'-leaderboard.json'), board)
     ex.write_json(lab / 'inputs.json', dict(gpu_ids=list(gpus), sha256={'model': 'a'*64}))
     tokens = [4, 2, 1]
-    ex.write_json(lab / (name + '-tier2.json'), dict(samples={gpu: {gui._workload()[0]: [dict(tokens=tokens)]}}))
+    ex.write_json(lab / (name + '-tier2.json'),
+                  dict(runtime=runtime, samples={gpu: {gui._workload()[0]: [dict(tokens=tokens)]}}))
     calls = []
 
     def capture(module, args, **kwargs):
         calls.append(args[0])
         assert args[0] == 'profile' and kwargs['devices'][0] == '/dev/nvidia0'
         job = json.loads(args[-1])
+        assert job['runtime'] == runtime
         report['tier3a']['token_sha256'] = kp.digest(tokens)
         return dict(report, context=job['context'])
 
