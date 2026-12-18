@@ -2002,7 +2002,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 if not visible(event.get('capsule'), event.get('capability')):
                     continue
                 turn = event.get('turn')
-                addressed = event.get('inputs', {}).get('node_id')
+                raw_tel_inputs = event.get('inputs')
+                addressed = raw_tel_inputs.get('node_id') if isinstance(raw_tel_inputs, dict) else None
                 if inspector_scope is not None and (
                         event.get('replay') or turn not in started_turns
                         or not started_turns[turn] <= event['ts'] <= ended_turns.get(turn, float('inf'))
