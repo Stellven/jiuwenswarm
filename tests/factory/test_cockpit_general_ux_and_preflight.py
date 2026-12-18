@@ -740,3 +740,34 @@ def test_historical_root_discovery_cache_hits_and_invalidates_on_new_wave(tmp_pa
     res3 = adapter._scan_cdr_waves()
     ids3 = {w['wave_id'] for w in res3['waves']}
     assert {'wave-hist-01', 'wave-hist-02'} <= ids3
+
+
+def test_continuous_run_http_rejects_oversized_dimension_shape_above_4096(tmp_path: Path, monkeypatch) -> None:
+    """POST /api/factory/cockpit/continuous-runs must fail closed on dimension_shape > 4096 before creating a campaign."""
+    monkeypatch.setenv('FACTORY_CONTINUOUS_RUN_ROOT', str(tmp_path))
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'test-reviewer')
+    monkeypatch.setenv('FACTORY_REVIEW_OPENAI_BASE_URL', 'http://127.0.0.1:18769/v1')
+    monkeypatch.setenv('FACTORY_REVIEW_API_KEY', 'test-token')
+    app = FastAPI()
+    attach_cockpit_routes(app, service=FactoryCockpitService(live_run_root=tmp_path))
+    client = TestClient(app)
+
+    resp_bad = client.post('/api/factory/cockpit/continuous-runs', json={
+        'prompt': 'Optimize Granite 4.0 H Tiny',
+        'model_id': 'granite-4.0-h-tiny',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': '100x100x100',
+    })
+    assert resp_bad.status_code == 400
+    assert '4096' in resp_bad.text
+    # No stray campaign created by the rejected request
+    assert client.get('/api/factory/cockpit/continuous-runs').json().get('campaigns') == []
+
+    resp_garbage = client.post('/api/factory/cockpit/continuous-runs', json={
+        'prompt': 'Optimize Granite 4.0 H Tiny',
+        'model_id': 'granite-4.0-h-tiny',
+        'target_profile': 'bluezone-sm89',
+        'dimension_shape': 'not-a-shape',
+    })
+    assert resp_garbage.status_code == 400
+    assert client.get('/api/factory/cockpit/continuous-runs').json().get('campaigns') == []

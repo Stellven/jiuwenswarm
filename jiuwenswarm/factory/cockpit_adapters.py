@@ -4989,6 +4989,8 @@ class ContinuousRunController:
             dimension_shape = 'auto' if cleaned_shape.lower() == 'auto' else cleaned_shape
         else:
             dimension_shape = raw_shape
+        from .variant_matrix import parse_dimension_spec
+        parse_dimension_spec(dimension_shape)
         from .kernel_profile import policy
         profile_options = {key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
                            if key in payload}
