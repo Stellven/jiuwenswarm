@@ -35,6 +35,7 @@ export function HillClimbTrajectoryPanel({
 }: HillClimbTrajectoryPanelProps) {
   const [xAxisMode, setXAxisMode] = useState<XAxisMode>('iteration');
   const [selectedWaveId, setSelectedWaveId] = useState<string | null>(null);
+  const [showUnmeasuredRuns, setShowUnmeasuredRuns] = useState(false);
   const [artifactModal, setArtifactModal] = useState<{
     waveId: string;
     filename: string;
@@ -393,6 +394,21 @@ export function HillClimbTrajectoryPanel({
 
       {/* Cross-Run CC Selection (create / replace / upgrade), Delta & Clickable IR / Engineering Report Table */}
       <div style={{ marginTop: 10, overflowX: 'auto' }}>
+        {allPoints.length > measuredPoints.length && measuredPoints.length > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
+            <button
+              type="button"
+              className="ck-pill ck-pill-muted"
+              data-testid="hill-climb-toggle-unmeasured"
+              onClick={() => setShowUnmeasuredRuns((prev) => !prev)}
+              style={{ cursor: 'pointer', fontSize: 10.5 }}
+            >
+              {showUnmeasuredRuns
+                ? `Hide ${allPoints.length - measuredPoints.length} pending / unmeasured`
+                : `Show ${allPoints.length - measuredPoints.length} pending / unmeasured`}
+            </button>
+          </div>
+        )}
         <table className="ck-table" data-testid="hill-climb-runs-table">
           <thead>
             <tr>
@@ -406,7 +422,7 @@ export function HillClimbTrajectoryPanel({
             </tr>
           </thead>
           <tbody>
-            {allPoints.slice().reverse().map((pt) => {
+            {(showUnmeasuredRuns || measuredPoints.length === 0 ? allPoints : measuredPoints).slice().reverse().map((pt) => {
               const isSelected = selectedPoint?.waveId === pt.waveId;
               return (
                 <tr
