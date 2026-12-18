@@ -1942,6 +1942,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     args = tool.get('arguments', {})
                     if isinstance(args, str):
                         args = json.loads(args)
+                    if not isinstance(args, dict):
+                        args = {}
                     owner, capability = args.get('cc'), args.get('capability')
                     if tool['name'] == 'cc.cc_source_edit':
                         owner, capability = 'factory.source_workbench', 'edit'
@@ -1958,7 +1960,8 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                     if inspector_scope is not None and (active.get(turn) != node_id or
                             tool['name'] not in ('cc.cc_call', 'cc_call')):
                         continue
-                    addressed = args.get('inputs', args)
+                    raw_inputs = args.get('inputs')
+                    addressed = raw_inputs if isinstance(raw_inputs, dict) else args
                     if event['t'] < since:
                         continue
                     target = addressed.get('node_id')
