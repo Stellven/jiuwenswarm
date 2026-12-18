@@ -1574,16 +1574,20 @@ export function LiveBenchmarkingPage({
                         {cand.decode_tok_s != null ? `${cand.decode_tok_s.toFixed(1)} tok/s` : '—'}
                       </td>
                       <td className="ck-mono">
-                        {cand.ttft_ms != null ? `${cand.ttft_ms.toFixed(2)} ms` : '—'}
+                        {wp.ttftNormLatency !== null && cand.ttft_ms != null ? `${cand.ttft_ms.toFixed(2)} ms` : '—'}
                       </td>
                       <td className="ck-mono">—</td>
                       <td className="ck-mono">
                         {cand.vram_peak_mib != null ? `${Math.round(cand.vram_peak_mib).toLocaleString()} MiB` : '—'}
                       </td>
                       <td>
-                        <span className={`ck-pill ${cand.parity === false ? 'ck-pill-red' : 'ck-pill-l2'}`}>
-                          {cand.parity === false ? 'FAIL' : 'PASS'}
-                        </span>
+                        {(() => {
+                          const failed = cand.parity === false || cand.stage1 === false;
+                          const passed = !failed && cand.parity === true;
+                          const cls = failed ? 'ck-pill-red' : passed ? 'ck-pill-l2' : 'ck-pill-amber';
+                          const label = failed ? 'FAIL' : passed ? 'PASS' : 'UNMEASURED';
+                          return <span className={`ck-pill ${cls}`}>{label}</span>;
+                        })()}
                       </td>
                       <td className="ck-mono">{wp.wave.wave_id}</td>
                     </tr>
