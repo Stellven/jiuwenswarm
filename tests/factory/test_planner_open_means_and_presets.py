@@ -307,3 +307,111 @@ def test_all_five_official_presets_prompt_and_boundary_enforce_build_then_delive
         offered_json = json.loads(sel_block)
         assert not (set(offered_json['defaults']) & plan_ir.LAB_OWNED_STEP_KINDS), (item['id'], offered_json['defaults'])
         assert not (set(offered_json['cc_resolution']['helper_ccs_by_kind']) & plan_ir.LAB_OWNED_STEP_KINDS), item['id']
+
+
+def _bluezone_contract(*, model_name: str, checkpoint: str, request: str, revision: str = 'HEAD', changed_parts=None):
+    return {
+        'schema': 'intent.contract/2',
+        'id': f'test-{model_name.lower().replace("/", "-").replace(" ", "-")}',
+        'objective': {'kind': 'improve', 'request': request},
+        'subject': {
+            'engine': {'name': 'llama.cpp', 'repository': 'https://github.com/ggml-org/llama.cpp', 'revision': revision},
+            'model': {'name': model_name, 'checkpoint': checkpoint, 'format': 'gguf'},
+            'machine': {'profile': 'bluezone-sm89', 'arch': 'amd64', 'sm': 89},
+        },
+        'scope': {'parts': list(changed_parts or [])},
+        'execution_constraints': {'allowed_effects': ['workspace.read', 'workspace.write', 'process.exec']},
+        'measurement': {'arms': [{'id': 'stock'}, {'id': 'candidate'}], 'observed': {}},
+        'obligations': [],
+    }
+
+
+def test_lfm25_excludes_granite_rust_and_mimo_specific_ccs():
+    """LFM2.5 runs (open-means and layer-compute) must never select Granite-specific Rust/hook CCs or MiMo specialist."""
+    cat = plan_catalog.load()
+    lfm_prompt = (
+        'Improve LiquidAI LFM2.5-24B-A2B useful decode throughput on Bluezone 2x RTX 4080 SUPER '
+        'while keeping exact greedy output parity via MoE + hybrid Mamba2 decode kernel optimizations.'
+    )
+
+    for rev in ('HEAD', '9048bad8d6e3a0f9f1726e238e451181c7e02613', 'cae06799b961661097ed3e254a68d39ad52f9f58'):
+        sel_open = plan_select.context(
+            _bluezone_contract(
+                model_name='LiquidAI/LFM2.5-24B-A2B',
+                checkpoint='lfm2.5-24b-a2b-Q4_K_M.gguf',
+                request=lfm_prompt,
+                revision=rev,
+            ),
+            cat,
+        )
+        cand_ids = {c['capsule'] for c in sel_open['candidates']}
+        open_ids = {c['capsule'] for c in sel_open['cc_resolution']['open_means_candidates']}
+        rejected = {r['capsule']: r for r in sel_open['rejected']}
+
+        assert 'engine.rust_custom_engine_workbench' not in cand_ids
+        assert 'engine.rust_custom_engine_workbench' not in open_ids
+        assert rejected['engine.rust_custom_engine_workbench']['rule'] == 'H6'
+        assert 'backend.build_between_kernel_fuser' not in cand_ids
+        assert 'backend.build_between_kernel_fuser' not in open_ids
+        assert rejected['backend.build_between_kernel_fuser']['rule'] == 'H6'
+        assert 'mimo.moe_specialist' not in cand_ids
+        assert 'mimo.moe_specialist' not in open_ids
+        assert rejected['mimo.moe_specialist']['rule'] == 'H6'
+        # Generic CUDA decode / block fusers remain eligible on LFM2.5
+        assert 'backend.build_cuda_decode_optimizer' in cand_ids
+
+    # Even if an LFM2.5 contract has changed_parts=[layer-compute] mentioning Mamba2/Rust, Granite Rust CC stays rejected
+    sel_lc = plan_select.context(
+        _bluezone_contract(
+            model_name='LiquidAI/LFM2.5-24B-A2B',
+            checkpoint='lfm2.5-24b-a2b-Q4_K_M.gguf',
+            request='Optimize LFM2.5-24B-A2B Mamba2 decode kernels on Bluezone (even if rust is mentioned)',
+            revision='9048bad8d6e3a0f9f1726e238e451181c7e02613',
+            changed_parts=[{'node_type': 'layer-compute', 'role': 'changed', 'why': 'Custom Mamba2 + RMSNorm kernel'}],
+        ),
+        cat,
+    )
+    assert sel_lc['cc_resolution']['part_to_capsule'].get('layer-compute') != 'engine.rust_custom_engine_workbench'
+    assert all(c['capsule'] != 'engine.rust_custom_engine_workbench' for c in sel_lc['candidates'])
+
+
+def test_granite_cuda_excludes_rust_cpu_workbench_unless_explicitly_requested():
+    """Granite CUDA runs admit Granite hooks but skip Rust ggml-cpu workbench unless Rust is explicitly requested."""
+    cat = plan_catalog.load()
+
+    # 1) Normal Granite CUDA GPU run -> Granite hooks eligible, Rust CPU workbench excluded by H6
+    sel_cuda = plan_select.context(
+        _bluezone_contract(
+            model_name='IBM Granite-4.0-H-Tiny',
+            checkpoint='granite-4.0-h-tiny-Q4_K_M.gguf',
+            request='Improve IBM Granite-4.0-H-Tiny CUDA decode throughput on Bluezone 2x RTX 4080 SUPER',
+            revision='HEAD',
+        ),
+        cat,
+    )
+    cuda_cands = {c['capsule'] for c in sel_cuda['candidates']}
+    cuda_open = {c['capsule'] for c in sel_cuda['cc_resolution']['open_means_candidates']}
+    cuda_rejected = {r['capsule']: r for r in sel_cuda['rejected']}
+    assert cuda_rejected.get('backend.build_between_kernel_fuser', {}).get('rule') != 'H6'
+    assert 'backend.build_cuda_decode_optimizer' in cuda_cands
+    assert 'engine.rust_custom_engine_workbench' not in cuda_cands
+    assert 'engine.rust_custom_engine_workbench' not in cuda_open
+    assert cuda_rejected['engine.rust_custom_engine_workbench']['rule'] == 'H6'
+    assert 'mimo.moe_specialist' not in cuda_cands
+    assert cuda_rejected['mimo.moe_specialist']['rule'] == 'H6'
+
+    # 2) Explicit Granite Rust run -> engine.rust_custom_engine_workbench admitted and ranks #1 in open_means
+    sel_rust = plan_select.context(
+        _bluezone_contract(
+            model_name='IBM Granite-4.0-H-Tiny',
+            checkpoint='granite-4.0-h-tiny-Q4_K_M.gguf',
+            request='Build Rust Mamba2 SSM and RMSNorm kernels via AI4R_RUST_ENGINE for Granite-4.0-H-Tiny',
+            revision='9048bad8d6e3a0f9f1726e238e451181c7e02613',
+        ),
+        cat,
+    )
+    rust_cands = {c['capsule'] for c in sel_rust['candidates']}
+    rust_open = [c['capsule'] for c in sel_rust['cc_resolution']['open_means_candidates']]
+    assert 'engine.rust_custom_engine_workbench' in rust_cands
+    assert rust_open and rust_open[0] == 'engine.rust_custom_engine_workbench'
+

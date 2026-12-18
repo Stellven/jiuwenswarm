@@ -421,6 +421,51 @@ def _nearest_insufficiency(
     return f"Domain/capability does not cover requested {part_name} behavior."
 
 
+def _capsule_scope_incompatibility(
+    capsule: dict,
+    spec: dict,
+    task_input: dict,
+    query_text: str = '',
+) -> str | None:
+    """Reject model-family- or toolchain-specific builder CCs that do not match the task's model/request."""
+    cid = str(capsule.get('id') or '')
+    comp = capsule.get('component') or {}
+    comp_name = str(comp.get('name') or '').lower()
+    touches = [str(t).lower() for t in (comp.get('touches') or [])]
+    model = req.model_info(task_input)
+    model_blob = ' '.join([
+        model['name'],
+        model['description'],
+        model['checkpoint'],
+        req.objective_text(task_input),
+    ]).lower()
+    task_blob = ' '.join([model_blob, query_text or '']).lower()
+
+    is_rust_workbench = (
+        cid == 'engine.rust_custom_engine_workbench'
+        or any(t.startswith('rust/') or t.endswith('.rs') or t.endswith('cargo.toml') for t in touches)
+    )
+    is_granite_only = (
+        'granite' in comp_name
+        or (bool(touches) and all('granite' in t for t in touches))
+        or (is_rust_workbench and any('granite' in t for t in touches))
+    )
+    if is_granite_only and 'granite' not in model_blob:
+        return (
+            f"{cid} targets Granite-specific source paths ({comp_name or ', '.join(touches[:2])}); "
+            f"task model is {model['name'] or 'non-Granite'}"
+        )
+    if is_rust_workbench and not any(
+        tok in task_blob for tok in ('rust', 'cargo', 'ai4r_rust_engine', 'rust_custom_engine_workbench')
+    ):
+        return (
+            f"{cid} builds a Rust ggml-cpu staticlib (AI4R_RUST_ENGINE) and requires an explicit Rust request"
+        )
+    if cid.startswith('mimo.') and 'mimo' not in model_blob:
+        return f"{cid} targets MiMo checkpoints; task model is {model['name'] or 'non-MiMo'}"
+    return None
+
+
 def _rank_open_means_candidates(
     task_input: dict,
     candidates: list[dict],
@@ -491,6 +536,15 @@ def _rank_open_means_candidates(
         ):
             continue
         if prompt_cache_off and cid == 'memory.build_prefix_state_cache':
+            continue
+        if cid == 'engine.rust_custom_engine_workbench' and not (
+            'granite' in model_blob
+            and any(k in model_blob for k in ('rust', 'cargo', 'ai4r_rust_engine', 'rust_custom_engine_workbench'))
+        ):
+            continue
+        if cid == 'backend.build_between_kernel_fuser' and 'granite' not in model_blob:
+            continue
+        if cid.startswith('mimo.') and 'mimo' not in model_blob:
             continue
 
         id_toks = prof.get('identity_tokens') or head_toks
@@ -850,6 +904,12 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
         if profiles[cid]['offline_preload'] and not task_mentions_preload:
             rej = dict(capsule=cid, rule='H5',
                        reason='requires offline N-ranking calibration input not present in task')
+            rejected.append(rej)
+            rejected_by_cap[cid] = rej
+            continue
+        scope_mismatch = _capsule_scope_incompatibility(capsule, spec, task_input, query_text)
+        if scope_mismatch:
+            rej = dict(capsule=cid, rule='H6', reason=scope_mismatch)
             rejected.append(rej)
             rejected_by_cap[cid] = rej
             continue
