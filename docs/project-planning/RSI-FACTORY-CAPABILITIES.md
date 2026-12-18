@@ -12,6 +12,8 @@ Recursive self-improvement (RSI) gives the Factory a place to answer that questi
 
 In an isolated Bluezone study on 17–18 December, Jiuwen DeepAgent created a prediction CC that the Factory Scheduler used to rank complete Granite recipes. After human approval for a private trial, the Scheduler chose a different engine build, weight pack and runtime from the native Roofline recommendation. The Lab measured **983.28 tok/s** on repeated prompts and **507.28 tok/s** on first-seen prompts. The next scheduling decision used that report. [12–14]
 
+In a separate [standard two-GPU Lab measurement](#standard-two-gpu-lab-confirmation), the RSI-selected Level 7 recipe delivered a **3.01× speedup over stock**. With the same Granite Q2_K weights, it averaged **922.18 tok/s** per GPU across four workloads. The stock engine averaged **306.43 tok/s**. All 20 timed outputs matched stock exactly. [15]
+
 The new study builds on two earlier results. In a 32-configuration replay, adaptive prediction found the fastest correct recipe 8 to 12 picks earlier than queue order in three starting orders. In two others, the winner appeared during warm-up. In 30 live Level 7 waves, prediction ranked runtime settings for one build and one Q4_K_M pack, reaching **849.22 tok/s**. The new peak used Q2_K. Each pack had its own reference outputs.
 
 ### Main finding
@@ -351,9 +353,9 @@ Across the study, **seven measured selections differed from Roofline**. Additive
 
 ## What the new Bluezone runs measured
 
-The private Lab Manager and Lab Agent ran the Factory's `factory.engine-experiment` workload on one leased Bluezone RTX 4080 SUPER. Each measured job used the same four standard Tier 2 prompts as the Lab benchmark, with separate repeated and first-seen streams. The full paired-GPU Tier 1 and Tier 2 benchmark remains separate. [13, 14]
+The private Lab Manager and Lab Agent ran the Factory's `factory.engine-experiment` workload on one leased Bluezone RTX 4080 SUPER. Each measured job used the same four standard Tier 2 prompts as the Lab benchmark, with separate repeated and first-seen streams. [13, 14] The subsequent two-GPU confirmation used the standard Tier 1 and Tier 2 benchmark. [15]
 
-The tables below cover requests 1–22. A [six-request continuation](../../packages/software-factory-rsi/specs/rsi-m2-reproduction/tasks.md#ac6-and-ac7--continuing-the-approved-q2-search-december-18) used the same Q2_K menu and predictor. All six passed output parity, repeat stability and UC6. The combined record contains **27 measured jobs from 28 requests**. The first three continuation jobs coincided with high CPU contention, which limits comparisons across the six.
+The single-GPU tables below cover requests 1–22. A [six-request continuation](../../packages/software-factory-rsi/specs/rsi-m2-reproduction/tasks.md#ac6-and-ac7--continuing-the-approved-q2-search-december-18) used the same Q2_K menu and predictor. All six passed output parity, repeat stability and UC6. The combined record contains **27 measured jobs from 28 requests**. The first three continuation jobs coincided with high CPU contention, which limits comparisons across the six.
 
 ### Controls and search
 
@@ -370,7 +372,7 @@ The fresh Q4_K_M controls averaged **821.50 tok/s** on repeated prompts and **38
 
 Request 6 stopped before measurement because its case wave number was already in use. Request 7 reused the frozen decision under a fresh wave number. Both consumed a request slot. Requests 13–16 repeated fixed selections as shown below.
 
-In the final three requests the Factory selected Level 10 with lookup length 24, minimum draft length 3 and CUDA graph optimization respectively. **The two panels favored different recipes.** Request 20 led the first-seen panel at 512.58 tok/s. Request 11 led the repeated panel at 983.28 tok/s.
+In requests 20–22 the Factory selected Level 10 with lookup length 24, minimum draft length 3 and CUDA graph optimization respectively. **The two panels favored different recipes.** Request 20 led the first-seen panel at 512.58 tok/s. Request 11 led the repeated panel at 983.28 tok/s.
 
 ### Confirming the two selected Q2_K recipes
 
@@ -383,11 +385,27 @@ The operator approved four same-pack runs on the same GPU and workloads. The Lab
 
 The observed difference was **+5.58 tok/s (+0.58%)** on repeated prompts. Means and differences use the unrounded samples. Both recipes passed parity and stability. With two repeats each, these measurements describe two selected configurations on one GPU. A comparison of search policies would give each policy its own campaign and equal budget.
 
-### What the autonomous loop demonstrated
+### Standard two-GPU Lab confirmation
+
+On 18 December, the Lab ran the recipe from request 11 and the stock engine on each of two Bluezone RTX 4080 SUPER GPUs. Both used the same Granite Q2_K weights and f16 KV cache. The Level 7 recipe averaged **922.18 tok/s** per GPU across Tier 2, a **3.01× speedup over stock** (306.43 tok/s). The table reports client-stream throughput in tok/s. [15]
+
+| Tier 2 workload | Level 7 GPU 0 | Level 7 GPU 1 | Level 7 mean | Stock mean |
+| --- | ---: | ---: | ---: | ---: |
+| Code generation | 974.44 | 937.97 | 956.20 | 305.74 |
+| Long-context retrieval | 868.04 | 852.63 | 860.33 | 305.61 |
+| Systems reasoning | 962.70 | 907.96 | 935.33 | 307.56 |
+| Structured JSON | 934.93 | 938.75 | 936.84 | 306.81 |
+| **All four workloads** | **935.03** | **909.33** | **922.18** | **306.43** |
+
+The stock engine averaged 310.19 tok/s on GPU 0 and 302.67 tok/s on GPU 1. Both GPUs passed Tier 1 and Tier 2. All 20 timed Level 7 outputs matched both the stock output on the same GPU and the archived request 11 output in token IDs, text and stop reason. The paired mean was 6.21% below the single-GPU search peak of 983.28 tok/s.
+
+**Which baseline matters?** The 3.01× ratio compares the complete Level 7 configuration with the Lab's stock engine. In request 11, `stock` names a runtime option on the Level 7 build. The earlier 0.58% difference compares the two recipes that the Factory Scheduler selected under its default and RSI policies on one GPU. Neither comparison isolates the predictor's contribution.
+
+### What the autonomous loop demonstrated through request 22
 
 - **Lab and Cockpit.** Of 22 physical requests, 21 produced measurements across 16 distinct recipes. All 21 passed output parity, repeat stability and a fresh UC6 check linking the Lab report to RSI and Cockpit. [13]
 - **Evidence and QA.** Jiuwen retrieved seven verified case records. Factory QA returned six replies and Lab QA returned five. A stored Factory question survived a daemon restart and resumed the same case. A separate instruction-file encoding fault required a repair before QA could answer the pending question. [14]
-- **Learning and source investigation.** Later rounds reused the case history. The final three decisions used 16, 17 and 18 released observations. Jiuwen traced a timed CUDA matrix multiplication to four possible source locations. The timer identified the operation and shape but left the executed kernel unresolved. No new engine build qualified from that investigation.
+- **Learning and source investigation.** Later rounds reused the case history. Requests 20–22 used 16, 17 and 18 released observations. Jiuwen traced a timed CUDA matrix multiplication to four possible source locations. The timer identified the operation and shape but left the executed kernel unresolved. No new engine build qualified from that investigation.
 - **Model accounting.** Jiuwen used the PC's authenticated Codex adapter with `gpt-6.1-sol`. The controller reconciled all 85 provider calls across 72 logical invocations. Input totaled 1,975,975 tokens, including 379,008 cached tokens. Output totaled 52,499, bringing the study to **2,028,474 tokens**. An earlier call with unknown usage remains recorded under its separately retired allowance. [14]
 
 ### What remains open in the M2 build plan
@@ -478,7 +496,9 @@ Set the minimum useful benefit, overhead limit, confirmation rule and campaign c
 
 ### Metric definitions
 
-**Live client throughput.** For each streaming sample, divide the number of inter-token intervals by the elapsed seconds from the first token to the last. Average sample rates within each workload and then average the four workload rates equally. The standard panel used two repetitions per workload. This rate excludes time to first token. A median across waves describes the campaign, while the maximum identifies one selected recipe.
+**Single-GPU study throughput.** For each streaming sample, divide the number of inter-token intervals by the elapsed seconds from the first token to the last. Average sample rates within each workload and then average the four workload rates equally. The standard panel used two repetitions per workload. This rate excludes time to first token. A median across waves describes the campaign, while the maximum identifies one selected recipe.
+
+**Paired Lab throughput.** Each GPU runs both configurations independently. Tier 1 checks two workloads once each. Tier 2 measures all four workloads twice. Across both GPUs, that gives 4 Tier 1 and 16 Tier 2 timed outputs per configuration. The client counts tokens arriving after the first streamed chunk and divides by the elapsed time from the first to the last chunk. For each GPU, the Lab takes the median of the two rates for each workload and averages the four medians equally. The paired score is the mean of the two GPU scores. The speedup divides the unrounded Level 7 score by the unrounded stock score. [15]
 
 **Archive objectives.** Run 6 used a three-prompt fresh-decode mean with same-format output parity. Its first eight releases came from Run 5. Run 6 entries became eligible at pick 9. The historical replay interleaved GPU queues, with Q4_K_M on one GPU and Q2_K on the other. Quantization and device are confounded. The separate Q2_K matrix used pooled observations. Comparing absolute rates across these protocols would conflate engine, data and measurement changes.
 
@@ -549,5 +569,9 @@ The references identify the implementation and contemporaneous evidence. Reposit
 | `threshold-final-results.json` · cumulative ledger | `14cc1fecf4fef8658ddf43043f8909dfc1e705da13a63f436f6eb31333829b56` |
 | `native-threshold-job-proofs.zip` · Factory, Lab and UC6 evidence | `0df799864de0e4c5ddd8110e60fc400a4ed7dae3ed5db00183b8435de819e0d5` |
 | `threshold-final-source.zip` · isolated source and manifests | `ab83585589aaa2ffab4ef4d71bb2fd799e3c2c3b91c3b6fb79541ed0e9f36c53` |
+
+**[15] Standard paired Lab measurement.** This standalone confirmation ran outside the single-GPU study. It called the [paired benchmark](https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/9062394cc99d2eb8bdd7c4f788d912d15fa2ec06/jiuwenswarm/factory/gui_wave_lab.py#L307-L548) directly in the isolated study checkout. A private launcher reproduced the tuning settings that the standard runtime parser could not express. The executable, libraries, model and workloads matched request 11. The Lab controlled GPU leases, isolation, warmup, [client timing](https://github.com/Stellven/Inferece-Engine-SW-Factory/blob/9062394cc99d2eb8bdd7c4f788d912d15fa2ec06/jiuwenswarm/factory/bluezone_screen.py#L145-L195), parity and scoring.
+
+To verify the result, compare each GPU's Tier 1 and Tier 2 samples against its stock control, then recompute the Tier 2 means and compare them with `leaderboard.json`. The restricted archive `paired-lab-evidence.tar.gz` has SHA-256 `79b153ad117fcb70340a3b21192db8f7f595bb726949c48a655305911b043b39`.
 
 **Publication scope.** The evidence supports an isolated implementation and a reproducible policy decision. Claims of improved time to target on live hardware or broad gains across models require the prospective evaluation.
