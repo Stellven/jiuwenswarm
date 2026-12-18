@@ -470,6 +470,29 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
     assert '+45.8%' in st['diagnoses'][0]['summary']
 
 
+def test_rsi_bridge_recovers_only_legacy_receipt_digests_from_sqlite_ids(tmp_path):
+    import sqlite3
+
+    (tmp_path / 'orchestrator').mkdir()
+    rows = [
+        ('report/' + 'a' * 64, {}, 'a' * 64),
+        ('b' * 64, {}, 'b' * 64),
+        ('report/' + 'c' * 64, {'receipt_sha256': 'd' * 64}, 'd' * 64),
+        ('report/' + 'e' * 64, {'receiptSha256': 'f' * 64}, 'f' * 64),
+        ('request/' + '1' * 64, {}, None),
+        ('gap/' + '2' * 64 + '/7', {}, None),
+        ('report/unverified', {}, None),
+    ]
+    with sqlite3.connect(tmp_path / 'orchestrator' / 'report-handoff.sqlite') as db:
+        db.execute('CREATE TABLE items (id TEXT PRIMARY KEY, state TEXT, details TEXT, changed INTEGER)')
+        db.executemany('INSERT INTO items VALUES (?, ?, ?, ?)', [
+            (item_id, 'observed', json.dumps(details), 1796796447734) for item_id, details, _ in rows
+        ])
+    db.close()
+    items = RsiBridgeAdapter(cockpit_url='', operations_dir=tmp_path)._read_handoff_items(tmp_path)
+    assert {item['id']: item['receipt_sha256'] for item in items} == {key: digest for key, _, digest in rows}
+
+
 def test_factory_adapter_scans_cdr_waves_and_detects_bluezone_sm89_profile(tmp_path: Path):
     """Scan the legacy wave and keep observations when stock GPU identity is missing."""
     runs_root = tmp_path / 'studio-runs'
