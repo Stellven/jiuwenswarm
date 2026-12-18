@@ -895,6 +895,7 @@ def test_scheduler_replan_pause_retains_stage_without_exposing_private_details()
 @pytest.mark.parametrize('stage,reason', [
     ('factory', 'Scheduler did not settle wave: Actor model bridge retries exhausted on turn 15'),
     ('intent', 'Intent Compiler failed: Model bridge unavailable after 5 call(s)'),
+    ('intent', 'Intent Compiler failed: Intent Compiler model API failed: Error code: 502 - model_transport_failed'),
 ])
 def test_model_bridge_outage_preserves_stage_and_redacts_worker_text(stage, reason):
     from jiuwenswarm.factory import gui_wave_attempts
@@ -902,6 +903,33 @@ def test_model_bridge_outage_preserves_stage_and_redacts_worker_text(stage, reas
     detail = gui_wave_attempts.failure_details(reason + ': private route /private/engine', stage=stage)
     assert detail['stage'] == stage and detail['error_id'] == 'model_bridge_unavailable'
     assert 'private' not in detail['reason']
+
+
+@pytest.mark.parametrize('stage,run_id', [
+    ('intent', 'intent-20261217T000044Z-cfea09'),
+    ('planner', 'plan-20261217T000044Z-abcdef'),
+])
+def test_failed_stage_receipt_keeps_specific_model_diagnostic(tmp_path, monkeypatch, stage, run_id):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    async def failed_stage(spec, directory, *, on_stage):
+        on_stage(stage, run_id)
+        run = directory / run_id
+        run.mkdir()
+        status = dict(state='failed', error='Error code: 502 - model_transport_failed /private/route')
+        executor.write_json(run / 'status.json', status)
+        executor._phase_succeeded(status, stage.title())
+
+    request, output = tmp_path / 'wave-request.json', tmp_path / 'wave-result.json'
+    executor.write_json(request, dict(wave_id='wave', campaign_id='campaign', iteration=1, attempt_id='attempt'))
+    monkeypatch.setattr(executor, 'execute_wave', failed_stage)
+    monkeypatch.setattr(sys, 'argv', ['worker', str(request), str(output)])
+    assert executor.main() == 1
+    result = executor.read_object(output)
+    assert result['status'] == 'failed' and result['stage'] == stage
+    assert result['error_id'] == 'model_bridge_unavailable'
+    assert result['error'] == gui_wave_attempts.failed_result(result)['reason']
+    assert 'private' not in output.read_text()
 
 
 def test_managed_resident_campaign_propagates_only_on_bluezone():

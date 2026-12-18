@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 
-from .gui_wave_attempts import STAGES, diagnostic, failure_details, failed_result, valid_time
+from .gui_wave_attempts import STAGES, diagnostic, failure_details, failed_result, model_bridge_failed, valid_time
 
 
 # Only archive containers and attempt directories are eligible. In particular,
@@ -87,11 +87,13 @@ def _stage_status(directory, identity, stage, folder):
             reason='Planner awaiting missing capability capsules',
             error_id='planner_awaiting_cc',
         )
-    if stage == 'planner' and state == 'failed':
+    if state == 'failed':
         error = status.get('error')
-        if isinstance(error, str) and error.startswith('TLC unavailable:'):
+        if stage == 'planner' and isinstance(error, str) and error.startswith('TLC unavailable:'):
             tool = 'planner_java_unavailable' if 'FACTORY_JAVA' in error else 'planner_tlc_unavailable'
             details = diagnostic(tool, stage)
+        elif model_bridge_failed(error):
+            details = diagnostic('model_bridge_unavailable', stage)
     if state in ('running', 'succeeded', 'failed', 'rejected', 'awaiting_cc'):
         details['stage_status'] = state
     return details

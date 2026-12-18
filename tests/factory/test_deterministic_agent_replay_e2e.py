@@ -458,6 +458,23 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             page.get_by_test_id('wave-intake-profile').select_option('bluezone-sm89')
             page.get_by_test_id('factory-runs-wave-intake-prompt').fill(PROMPT)
             page.get_by_test_id('cdr-advanced-overrides-toggle').click()
+            # Preview the managed 8-delivery recipe without launching it.
+            page.get_by_test_id('intake-mode-continuous').click()
+            page.get_by_role('button', name='N=8', exact=True).click()
+            page.get_by_test_id('wave-shape-4x1x2').click()
+            page.get_by_test_id('bluezone-resident').check()
+            preview = page.get_by_test_id('factory-runs-wave-request-preview')
+            preview.click()
+            request = json.loads(preview.locator('..').locator('pre').inner_text())
+            assert request['dimension_shape'] == dict(C=4, D=1, R=2)
+            assert request['continuous_run']['deliveries_per_run'] == 8
+            assert request['continuous_run']['bluezone_resident'] is True
+            page.get_by_test_id('cdr-kv-cache-select').select_option('f16')
+            expect(page.get_by_test_id('bluezone-resident')).not_to_be_visible()
+            assert 'bluezone_resident' not in json.loads(preview.locator('..').locator('pre').inner_text())['continuous_run']
+            page.get_by_test_id('cdr-kv-cache-select').select_option('auto')
+            page.get_by_test_id('bluezone-resident').uncheck()
+            preview.click()
             page.get_by_test_id('wave-shape-input').fill('2x1x1')
             page.get_by_test_id('intake-mode-single').click()
             with page.expect_response(lambda result: result.request.method == 'POST' and result.url.endswith(RUNS)) as post:
@@ -468,6 +485,10 @@ def test_replays_agent_tool_calls_through_cockpit(replay_cockpit):
             campaign_id = response.json()['campaign_id']
             row = _campaign(client, campaign_id)
             digest = _assert_report(client, row, root)
+            # After the terminal snapshot arrives, the start acknowledgement must not contradict it.
+            expect(page.get_by_test_id('factory-runs-wave-intake-feedback')).not_to_contain_text(
+                '(running)', timeout=15_000,
+            )
             _open_intake(page, origin)
             expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_attribute('data-raw-id', campaign_id)
             expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_attribute('data-raw-id', digest)

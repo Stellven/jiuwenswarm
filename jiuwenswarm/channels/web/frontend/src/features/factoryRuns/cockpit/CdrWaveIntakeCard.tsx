@@ -28,6 +28,7 @@ interface CdrWaveIntakeCardProps {
 }
 
 const PRESET_SHAPES = ['4x2x2', '8x2x4', '1x2x8'] as const;
+const BLUEZONE_SHAPES = ['4x1x2', ...PRESET_SHAPES] as const;
 const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
 const FRESH_BLUEZONE_PROMPT =
   'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
@@ -102,7 +103,11 @@ export function CdrWaveIntakeCard({
   const [stopping, setStopping] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const [submitState, setSubmitState] = useState<{ tone: 'idle' | 'ok' | 'info' | 'err'; message: string }>({
+  const [submitState, setSubmitState] = useState<{
+    tone: 'idle' | 'ok' | 'info' | 'err';
+    message: string;
+    startedCampaignId?: string;
+  }>({
     tone: 'idle',
     message: '',
   });
@@ -537,7 +542,8 @@ export function CdrWaveIntakeCard({
         setLocalCampaign(res.campaign);
         setSubmitState({
           tone: 'ok',
-          message: `Continuous Run ${res.campaign.campaign_id} started: Iteration ${res.campaign.current_iteration} / ${res.campaign.iterations_k} (${res.campaign.status}).`,
+          startedCampaignId: res.campaign.campaign_id,
+          message: '',
         });
         return;
       }
@@ -1386,9 +1392,11 @@ export function CdrWaveIntakeCard({
               </div>
 
               <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-                Dimension Shape Override (C × D × R) <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
+                Dimension Shape Override (C × D × R) {continuousMode && (
+                  <span style={{ fontWeight: 500, color: '#64748b' }}>(set separately from N)</span>
+                )}
                 <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {PRESET_SHAPES.map((s) => (
+                  {(managedBluezone ? BLUEZONE_SHAPES : PRESET_SHAPES).map((s) => (
                     <button
                       key={s}
                       type="button"
@@ -1593,7 +1601,10 @@ export function CdrWaveIntakeCard({
                       : 'var(--ck-amber)',
               }}
             >
-              {submitState.message}
+              {submitState.startedCampaignId && activeCampaign?.campaign_id === submitState.startedCampaignId
+                && activeCampaign.status === 'running'
+                ? `Continuous Run ${activeCampaign.campaign_id} started: Iteration ${activeCampaign.current_iteration} / ${activeCampaign.iterations_k} (${activeCampaign.status}).`
+                : submitState.message}
             </span>
           </div>
         </div>
