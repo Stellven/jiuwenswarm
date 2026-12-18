@@ -22,6 +22,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 
 import jsonschema
 import yaml
@@ -966,12 +967,15 @@ def load_so_check(onto_dir):
     return so_check
 
 
+_STDIO_LOCK = threading.RLock()
+
+
 def run_so_check(onto_dir, target_id, ws=None):
     so_check = load_so_check(onto_dir)
     if ws is None:
         ws = so_check.Workspace(pathlib.Path(onto_dir).resolve())
     output = io.StringIO()
-    with redirect_stdout(output):
+    with _STDIO_LOCK, redirect_stdout(output):
         so_check.cmd_check(ws, argparse.Namespace(spec=target_id))
     return output.getvalue()
 

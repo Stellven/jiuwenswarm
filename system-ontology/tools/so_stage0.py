@@ -398,7 +398,7 @@ def build_binding_mismatch_question(mismatch: dict[str, Any], *, zh: bool = Fals
         "requested_model": ", ".join(mismatch["requested_models"]) or None, "requested_pack": ", ".join(mismatch["requested_packs"]) or None,
         "requested_models": list(mismatch["requested_models"]), "requested_packs": list(mismatch["requested_packs"]),
         "mismatched_target_id": mismatch["target_id"], "target_model": mismatch["target_model"], "target_packs": list(mismatch["target_packs"]),
-        "possible_bindings": copy.deepcopy(mismatch["possible_bindings"]), "options": exact_opts,
+        "possible_bindings": so_catalog._clone_plain(mismatch["possible_bindings"]), "options": exact_opts,
     }
     if mismatch.get("requested_hardware"):
         out["requested_hardware"] = list(mismatch["requested_hardware"])
@@ -861,7 +861,7 @@ def build_stage0_plan(
     else:
         folded_acct_entry = {"field": "accounting_boundary", "value": "Engine cgroup including charged file cache, swap disabled", "reason": "Standard isolated memory boundary prose", "provenance_class": "policy_default"}
     plan = {
-        **({"compile_options": copy.deepcopy(compile_options)} if compile_options else {}),
+        **({"compile_options": so_catalog._clone_plain(compile_options)} if compile_options else {}),
         "schema": "stage0.plan/1", "plan_id": pid, "slug": eff_slug, "raw_text": raw_text.strip(),
         "state": state, "state_history": history, "blocked_reason": blocked_reason,
         "system_facts": {
@@ -883,7 +883,7 @@ def build_stage0_plan(
             "harness": harness, "harness_applied": use_harness,
             "unknown_model_tokens": resolution.unknown_models,
             "binding_mismatch": resolution.mismatch,
-            "misfits": copy.deepcopy(chosen_target["misfits"]) if chosen_target else [],
+            "misfits": so_catalog._clone_plain(chosen_target["misfits"]) if chosen_target else [],
             "probed_facts": probed_facts, "planner_seam": seam,
         },
         "intent_choices": {
@@ -946,7 +946,7 @@ def lock_and_materialize(
     dynamic_models: Any = None,
 ) -> dict[str, Any]:
     """Enforce hard gate, write locked ``stage0_plan.json`` + ephemeral ``v0.6.1`` overlay + ``task.json``."""
-    locked_plan = copy.deepcopy(plan)
+    locked_plan = so_catalog._clone_plain(plan)
     blocking_qs = [q for q in (locked_plan.get("questions") or []) if isinstance(q, dict) and q.get("blocking")]
     if locked_plan.get("state") != "READY_TO_LOCK" or blocking_qs or (locked_plan.get("total_blocking_questions") or 0) > 0:
         raise Stage0ValidationError(
@@ -983,7 +983,7 @@ def lock_and_materialize(
 
     # Scrub caller-supplied plan once; attach diag directly (already scrubbed by check_spec_json).
     locked_plan = so_security.scrub_host_info(locked_plan)
-    locked_plan["overlay_check"] = copy.deepcopy(diag)
+    locked_plan["overlay_check"] = so_catalog._clone_plain(diag)
     digests = {
         "spec_id": spec["id"],
         "plan_sha256": compute_plan_sha256(locked_plan),

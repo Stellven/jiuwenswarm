@@ -6,14 +6,18 @@ target boundary, node-type meanings, workload, operational metric definitions, v
 execution_constraints, misfits, target defects, canonical U-*/N-* items, and verbatim must-rules)
 at zero LLM cost, and self-validates against contract.schema.json before writing.
 """
+import hashlib
 import json
+import os
 import pathlib
 import re
+import threading
 
 import jsonschema
 import yaml
 
 from grounding_checks import (
+    _req_id_re,
     baseline_arm_ids,
     build_polarity_map,
     delivery_problems,
@@ -32,10 +36,166 @@ from grounding_checks import (
 )
 import ground_core as ground
 
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+_BASE_DUMPER = getattr(yaml, 'CSafeDumper', yaml.SafeDumper)
+
+
+class _FastPlainDumper(_BASE_DUMPER):
+    def ignore_aliases(self, data):
+        return True
+
+
+def _fast_dump_yaml(data):
+    return yaml.dump(data, Dumper=_FastPlainDumper, sort_keys=False, default_flow_style=None, width=100000, allow_unicode=True)
+_N_INST_RE = re.compile(r'\bN-inst-[a-z0-9-]+\b')
+_U_ID_RE = re.compile(r'\bU-[a-z0-9-]+\b')
+
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 REFS_DIR = SKILL_ROOT / 'references'
-CHECKS = yaml.safe_load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'))
+CHECKS = yaml.load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
+
+_CACHE_LOCK = threading.Lock()
+_SCHEMA_VALIDATOR_CACHE: dict[tuple[str, str], jsonschema.Draft202012Validator] = {}
+_CHECKS_CACHE: dict[tuple[str, str], dict] = {}
+_ONTO_TARGET_CACHE: dict[tuple[str, str, str], dict] = {}
+_INV_CACHE: dict[tuple[str, str, str, str], tuple] = {}
+
+
+def _get_checks():
+    p = REFS_DIR / 'checks.yaml'
+    raw = p.read_bytes()
+    key = (str(p), hashlib.sha256(raw).hexdigest())
+    with _CACHE_LOCK:
+        cached = _CHECKS_CACHE.get(key)
+        if cached is not None:
+            return cached
+    loaded = yaml.load(raw.decode('utf-8'), Loader=_YAML_LOADER)
+    with _CACHE_LOCK:
+        if len(_CHECKS_CACHE) >= 16:
+            _CHECKS_CACHE.clear()
+        _CHECKS_CACHE[key] = loaded
+    return loaded
+
+
+def _get_validator(schema_path: pathlib.Path) -> jsonschema.Draft202012Validator:
+    raw = schema_path.read_bytes()
+    key = (str(schema_path), hashlib.sha256(raw).hexdigest())
+    with _CACHE_LOCK:
+        cached = _SCHEMA_VALIDATOR_CACHE.get(key)
+        if cached is not None:
+            return cached
+    validator = jsonschema.Draft202012Validator(json.loads(raw.decode('utf-8')))
+    with _CACHE_LOCK:
+        if len(_SCHEMA_VALIDATOR_CACHE) >= 32:
+            _SCHEMA_VALIDATOR_CACHE.clear()
+        _SCHEMA_VALIDATOR_CACHE[key] = validator
+    return validator
+
+
+def _ontology_content_fp(onto: pathlib.Path) -> str:
+    """Content SHA-256 fingerprint of all ontology/example YAML files read by Workspace + node-types."""
+    entries: list[tuple[str, str]] = []
+    stack: list[tuple[str, str, bool]] = [(str(onto), '', False)]
+    while stack:
+        cur_dir, rel_prefix, in_onto = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    rel = f'{rel_prefix}/{name}' if rel_prefix else name
+                    is_top_onto = (not rel_prefix) and name == 'ontology'
+                    if de.is_dir(follow_symlinks=is_top_onto):
+                        if in_onto or is_top_onto:
+                            stack.append((de.path, rel, True))
+                        elif name not in ('validation', 'compiler', '_parts', '__pycache__'):
+                            stack.append((de.path, rel, False))
+                    elif name.lower().endswith('.yaml') and de.is_file(follow_symlinks=True):
+                        if in_onto or not name.startswith('_'):
+                            with open(de.path, 'rb') as fh:
+                                entries.append((rel, hashlib.file_digest(fh, 'sha256').hexdigest()))
+        except OSError:
+            entries.append((rel_prefix or '.', 'err'))
+    so_check_p = onto / 'tools' / 'so_check.py'
+    if so_check_p.is_file():
+        with open(so_check_p, 'rb') as fh:
+            entries.append(('tools/so_check.py', hashlib.file_digest(fh, 'sha256').hexdigest()))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel, dig in entries:
+        h.update(f'{rel}\0{dig}\0'.encode('utf-8'))
+    return h.hexdigest()
+
+
+def _validation_engines_fp(onto: pathlib.Path) -> str:
+    entries: list[tuple[str, str]] = []
+    for sub in ('validation/engines', 'validation/held-out'):
+        d = onto / sub
+        if not d.is_dir():
+            continue
+        with os.scandir(d) as it:
+            for de in it:
+                if de.name.lower().endswith('.yaml') and de.is_file(follow_symlinks=True):
+                    with open(de.path, 'rb') as fh:
+                        entries.append((f'{sub}/{de.name}', hashlib.file_digest(fh, 'sha256').hexdigest()))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel, dig in entries:
+        h.update(f'{rel}\0{dig}\0'.encode('utf-8'))
+    return h.hexdigest()
+
+
+def _cached_onto_bundle(onto: pathlib.Path, target_id: str) -> dict:
+    fp = _ontology_content_fp(onto)
+    key = (str(onto), fp, target_id)
+    with _CACHE_LOCK:
+        cached = _ONTO_TARGET_CACHE.get(key)
+        if cached is not None:
+            return cached
+    so_check = ground.load_so_check(onto)
+    ws = so_check.Workspace(onto)
+    target = ws.objects[target_id]
+    nt_doc = ground.load_node_types(onto)
+    types_map = {t['id']: t for t in nt_doc['types']}
+    so_text = ground.run_so_check(onto, target_id, ws=ws)
+    target.pop('_derived_budgets', None)
+    concl, findings, mechs = ground.parse_so_check(so_text)
+    u_map = ground.canonical_u_map(findings)
+    auto_defects = ground.detect_target_defects(ws, target)
+    misfits = ground.compute_misfits(ws, target)
+    bundle = {
+        'ws': ws,
+        'target': target,
+        'nt_doc': nt_doc,
+        'types': types_map,
+        'concl': concl,
+        'findings': findings,
+        'mechs': mechs,
+        'u_map': u_map,
+        'auto_defects': auto_defects,
+        'misfits': misfits,
+        'target_sha': ground.sha256_norm(ws.files[target_id]),
+        'nt_sha': ground.sha256_norm(onto / 'ontology/node-types.draft.yaml'),
+    }
+    with _CACHE_LOCK:
+        if len(_ONTO_TARGET_CACHE) >= 32:
+            _ONTO_TARGET_CACHE.clear()
+        _ONTO_TARGET_CACHE[key] = bundle
+    return bundle
+
+
+def _cached_engine_inventory(onto: pathlib.Path, engine_name: str, revision: str):
+    key = (str(onto), _validation_engines_fp(onto), engine_name, revision)
+    with _CACHE_LOCK:
+        cached = _INV_CACHE.get(key)
+        if cached is not None:
+            return cached
+    res = ground.load_engine_inventory(onto, engine_name, revision)
+    with _CACHE_LOCK:
+        if len(_INV_CACHE) >= 64:
+            _INV_CACHE.clear()
+        _INV_CACHE[key] = res
+    return res
 
 
 def held_ids(verdict):
@@ -172,11 +332,12 @@ def _delivery_pin_errors(req_delivery, dec_delivery):
     return issues
 
 
-def arm_is_text(arm_id, arm=None):
+def arm_is_text(arm_id, arm=None, *, checks=None):
+    eff_checks = checks if checks is not None else CHECKS
     if isinstance(arm, dict) and arm.get('role') and arm.get('is'):
         return arm['is']
-    if arm_id in CHECKS['arm_texts']:
-        return CHECKS['arm_texts'][arm_id]
+    if arm_id in eff_checks['arm_texts']:
+        return eff_checks['arm_texts'][arm_id]
     if arm_id.startswith('on-'):
         return f'the engine with the changes built in and only the {arm_id[3:]} feature switched on'
     if isinstance(arm, dict) and arm.get('role'):
@@ -189,7 +350,7 @@ def arm_is_text(arm_id, arm=None):
 def _load_ground_yaml(out_p, req_path):
     for cand in (out_p.parent / 'ground.yaml', req_path.parent / 'ground.yaml'):
         if cand.is_file():
-            doc = yaml.safe_load(cand.read_text(encoding='utf-8'))
+            doc = yaml.load(cand.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
             if isinstance(doc, dict):
                 return doc
     return None
@@ -201,11 +362,13 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     dec_path = pathlib.Path(decision_path).resolve()
     out_p = pathlib.Path(out_path).resolve()
 
-    req = json.loads(req_path.read_text(encoding='utf-8'))
-    dec = yaml.safe_load(dec_path.read_text(encoding='utf-8'))
+    req_raw = req_path.read_bytes()
+    req = json.loads(req_raw.decode('utf-8'))
+    dec_text = dec_path.read_text(encoding='utf-8')
+    dec = yaml.load(dec_text, Loader=_YAML_LOADER)
+    checks = _get_checks()
 
-    dec_schema = json.loads((REFS_DIR / 'decision.schema.json').read_text(encoding='utf-8'))
-    errs = list(jsonschema.Draft202012Validator(dec_schema).iter_errors(dec))
+    errs = list(_get_validator(REFS_DIR / 'decision.schema.json').iter_errors(dec))
     if errs:
         return False, [f'[DECISION-SHAPE] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in errs]
     if 'delivery' in dec:
@@ -213,26 +376,26 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         if d_errs:
             return False, [f'[DELIVERY] {path}: {msg}' for path, msg in d_errs]
 
-    so_check = ground.load_so_check(onto)
-    ws = so_check.Workspace(onto)
-    target = ws.objects[target_id]
-    nt_doc = ground.load_node_types(onto)
-    TYPES = {t['id']: t for t in nt_doc['types']}
-    so_text = ground.run_so_check(onto, target_id, ws=ws)
-    concl, findings, mechs = ground.parse_so_check(so_text)
-    u_map = ground.canonical_u_map(findings)
-    auto_defects = ground.detect_target_defects(ws, target)
-    misfits = ground.compute_misfits(ws, target)
+    bundle = _cached_onto_bundle(onto, target_id)
+    ws = bundle['ws']
+    target = bundle['target']
+    nt_doc = bundle['nt_doc']
+    TYPES = bundle['types']
+    concl = bundle['concl']
+    mechs = bundle['mechs']
+    u_map = bundle['u_map']
+    auto_defects = bundle['auto_defects']
+    misfits = bundle['misfits']
 
     engine_name = req['source']['repository'].rstrip('/').split('/')[-1]
     revision = req['source']['revision']
-    inv, mapping = ground.load_engine_inventory(onto, engine_name, revision)
+    inv, mapping = _cached_engine_inventory(onto, engine_name, revision)
     inv_rev = str(inv['revision']).split()[0] if inv and inv.get('revision') else None
     inv_fresh = bool(inv and mapping and ground.rev_matches(revision, inv_rev))
 
     req_id = dec['request_id']
     kind = dec['objective']['kind']
-    kind_cfg = CHECKS['kinds'][kind]
+    kind_cfg = checks['kinds'][kind]
 
     rev_p = pathlib.Path(review_path) if review_path else (out_p.parent / 'review.yaml')
     if not rev_p.exists():
@@ -244,17 +407,17 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     wb = dec.get('written_by') or {}
     basis = {
         'request': {
-            'sha256': ground.sha256_norm(req_path),
+            'sha256': hashlib.sha256(req_raw.replace(b'\r\n', b'\n')).hexdigest(),
             'origin': req.get('origin', 'team/planner request (no origin field in request JSON)'),
         },
         'target': {
             'spec': target_id,
-            'sha256': ground.sha256_norm(ws.files[target_id]),
+            'sha256': bundle['target_sha'],
             'checked': concl,
         },
         'node_types': {
             'draft': nt_doc['draft_version'],
-            'sha256': ground.sha256_norm(onto / 'ontology/node-types.draft.yaml'),
+            'sha256': bundle['nt_sha'],
         },
         'written_by': {
             'agent': wb.get('agent', 'intent-compiler skill agent'),
@@ -516,7 +679,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             used_reqs.add(o['from']['requirement'])
         watched = o.get('observe', '') + ' ' + str((o.get('bound') or {}).get('against', ''))
         for rid in REQS:
-            if re.search(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])', watched):
+            if rid in watched and _req_id_re(rid).search(watched):
                 used_reqs.add(rid)
         for rid in (o.get('deliverable') or {}).get('verifies', []):
             if rid in REQS:
@@ -555,7 +718,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
 
     arms = []
     for a in dec['arms']['list']:
-        a_out = {'id': a['id'], 'is': arm_is_text(a['id'], a), 'settings': a['settings']}
+        a_out = {'id': a['id'], 'is': arm_is_text(a['id'], a, checks=checks), 'settings': a['settings']}
         for ak in ('role', 'from', 'pack', 'pack_id'):
             if ak in a and a[ak]:
                 a_out[ak] = a[ak]
@@ -659,7 +822,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     base_arms = baseline_arm_ids(arms)
     has_stock_policy = bool(srr is not None and ssp is not None)
     needs_base_attach = (not isinstance(reference_evidence, list)) and (not has_stock_policy)
-    polarity_map = build_polarity_map(CHECKS, ws.quantities)
+    polarity_map = build_polarity_map(checks, ws.quantities)
     linked_uncomp = linked_uncomputed_reqs(target, polarity_map)
     inst_need_by_req = {
         n['for_requirement']: nid
@@ -698,7 +861,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
             if nid and nid not in deps and not _settled_by_ob(nid, o['id']):
                 deps.append(nid)
                 changed_deps = True
-        for ri in re.findall(r'\bN-inst-[a-z0-9-]+\b', str((o.get('verdict') or {}).get('instrument', ''))):
+        for ri in _N_INST_RE.findall(str((o.get('verdict') or {}).get('instrument', ''))):
             if ri in auto_needs and ri not in deps and not _settled_by_ob(ri, o['id']):
                 deps.append(ri)
                 changed_deps = True
@@ -711,7 +874,7 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     if 'means_bounded_by' in scope:
         ref_u.add(scope['means_bounded_by'])
     for a in arms:
-        ref_u.update(re.findall(r'\bU-[a-z0-9-]+\b', a['settings']))
+        ref_u.update(_U_ID_RE.findall(a['settings']))
     for o in obligations:
         ref_u.update(held_ids(o['verdict']))
         for d in o.get('depends_on', []):
@@ -728,9 +891,9 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
     unresolved, final_u = [], []
     for uid in sorted(ref_u):
         if uid in u_map:
-            final_u.append(u_map[uid])
+            final_u.append(dict(u_map[uid]))
         elif uid in extra_u:
-            final_u.append(extra_u[uid])
+            final_u.append(dict(extra_u[uid]))
         else:
             unresolved.append(f'undecided item {uid}')
 
@@ -856,13 +1019,12 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         'open': open_sec,
     }
 
-    c_schema = json.loads((REFS_DIR / 'contract.schema.json').read_text(encoding='utf-8'))
-    c_errs = list(jsonschema.Draft202012Validator(c_schema).iter_errors(contract))
+    c_errs = list(_get_validator(REFS_DIR / 'contract.schema.json').iter_errors(contract))
     if c_errs:
         return False, [f'[ASSEMBLE-SCHEMA] /{"/".join(map(str, e.absolute_path))}: {e.message}' for e in c_errs]
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    text = ground.dump_yaml(contract)
+    text = _fast_dump_yaml(contract)
     out_p.write_text(text, encoding='utf-8', newline='\n')
-    dec_lines = len(dec_path.read_text(encoding='utf-8').splitlines())
+    dec_lines = len(dec_text.splitlines())
     return True, f'assembled {out_p.name}: {len(text.splitlines())} lines (from {dec_path.name}: {dec_lines} lines)'

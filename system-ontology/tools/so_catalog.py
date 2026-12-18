@@ -76,8 +76,84 @@ _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
 _STRICT_MEM_RE = re.compile(r"^\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$")
+_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+_HARNESS_TOKEN_SPLIT_RE = re.compile(r"[-_./]")
+_OUT_TOK_RE = re.compile(r"\b\d+[\s-]+(?:generated|output)[\s-]+tokens?\b", re.IGNORECASE)
+_PROMPT_TOK_RE = re.compile(
+    r"(\d+(?:\s*(?:,\s*(?:or|and)\b|,|/|\bor\b|\band\b)\s*\d+)*)[\s-]*(?:prompt[\s-]+)?tokens?\b",
+    re.IGNORECASE,
+)
+_DIGITS_RE = re.compile(r"\d+")
+_GEN_TOK_RE = re.compile(r"(\d+)\s+(?:generated|output)\s+tokens?", re.IGNORECASE)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+_PLAIN_IMMUTABLE_TYPES = (str, int, float, bool, type(None), frozenset, bytes)
 _GROUNDING_CHECKS: Any = None
 _GROUNDING_CHECKS_LOCK = threading.Lock()
+
+
+def _clone_plain(obj: Any) -> Any:
+    """Fast deep clone for plain JSON/YAML-like nested containers with full mutation isolation."""
+    t = type(obj)
+    if t is str or t is int or t is bool or t is float or obj is None or t is frozenset or t is bytes:
+        return obj
+    if t is dict:
+        return {k: _clone_plain(v) for k, v in obj.items()}
+    if t is list:
+        return [_clone_plain(v) for v in obj]
+    if t is set:
+        return set(obj)
+    if t is tuple:
+        return tuple(_clone_plain(v) for v in obj)
+    if isinstance(obj, pathlib.PurePath):
+        return obj
+    return copy.deepcopy(obj)
+
+
+def _clone_workspace(ws: so_check.Workspace) -> so_check.Workspace:
+    """Fast exact clone of ``so_check.Workspace`` preserving complete mutation isolation."""
+    if type(ws) is not so_check.Workspace:
+        return copy.deepcopy(ws)
+    cloned = so_check.Workspace.__new__(so_check.Workspace)
+    cloned.root = ws.root
+    cloned.schema = _clone_plain(ws.schema)
+    cloned.quantities = _clone_plain(ws.quantities)
+    cloned.rules = _clone_plain(ws.rules)
+    cloned.predicates = _clone_plain(ws.predicates)
+    cloned.objects = {k: _clone_plain(v) for k, v in ws.objects.items()}
+    cloned.files = dict(ws.files)
+    cloned.load_errors = [
+        so_check.Issue(i.kind, i.blocking, i.about, i.message, i.owner)
+        for i in ws.load_errors
+    ]
+    for extra_k, extra_v in ws.__dict__.items():
+        if extra_k not in ("root", "schema", "quantities", "rules", "predicates", "objects", "files", "load_errors"):
+            setattr(cloned, extra_k, _clone_plain(extra_v))
+    return cloned
+
+
+def _clone_catalog(entry: dict[str, Any]) -> dict[str, Any]:
+    """Fast exact clone of a cached catalog index preserving ``doc is workspace.objects[id]``."""
+    orig_ws = entry["workspace"]
+    ws_clone = _clone_workspace(orig_ws)
+    targets_clone: list[dict[str, Any]] = []
+    for t in entry["targets"]:
+        tc: dict[str, Any] = {}
+        tid = t["id"]
+        orig_doc = t.get("doc")
+        for k, v in t.items():
+            if k == "doc" and orig_doc is orig_ws.objects.get(tid):
+                tc[k] = ws_clone.objects[tid]
+            else:
+                tc[k] = _clone_plain(v)
+        targets_clone.append(tc)
+    return {
+        "targets": targets_clone,
+        "targets_by_id": {t["id"]: t for t in targets_clone},
+        "models": _clone_plain(entry["models"]),
+        "hardwares": _clone_plain(entry["hardwares"]),
+        "harnesses": _clone_plain(entry["harnesses"]),
+        "workspace": ws_clone,
+    }
 
 
 def _get_grounding_checks() -> Any:
@@ -108,7 +184,7 @@ def validate_compile_options(raw_options: dict[str, Any] | None) -> dict[str, An
         raise Stage0ValidationError("compile_options must be an object", path="compile_options", code="invalid_compile_options")
     if not raw_options:
         return {}
-    opts = copy.deepcopy(raw_options)
+    opts = _clone_plain(raw_options)
     if so_security.contains_host_path(opts):
         raise Stage0ValidationError("compile_options contains a local host path", path="compile_options", code="host_path")
 
@@ -194,12 +270,12 @@ def default_ontology_root() -> pathlib.Path:
 
 
 def slugify(text: str, fallback: str = "stage0-task") -> str:
-    s = re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")
+    s = _SLUG_RE.sub("-", text.lower()).strip("-")
     return s[:48].strip("-") or fallback
 
 
 def dump_yaml(doc: Any) -> str:
-    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=4096)
+    return yaml.dump(doc, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True, width=4096)
 
 
 def load_yaml_strict(text: str, *, label: str = "<yaml>") -> Any:
@@ -386,7 +462,7 @@ def check_spec_json(
             "nonblocking_issues": [], "left_open": [], "mechanisms": {}, "misfits": [],
         })
 
-    spec_copy = copy.deepcopy(orig)
+    spec_copy = _clone_plain(orig)
     issues, hw, model, budgets = so_check.check_spec(workspace, spec_copy)
     spec_copy.pop("_derived_budgets", None)
     opens = list(so_check.open_fields(spec_copy))
@@ -520,7 +596,7 @@ def get_cached_workspace(onto_dir: pathlib.Path) -> so_check.Workspace | None:
                 break
         else:
             return None
-    return copy.deepcopy(ws)
+    return _clone_workspace(ws)
 
 
 def build_catalog_index(
@@ -551,9 +627,9 @@ def build_catalog_index(
             if cached is not None:
                 _CATALOG_CACHE.move_to_end(cache_key)
         if cached is not None:
-            return copy.deepcopy(cached)
+            return _clone_catalog(cached)
     if sanitized_dynamic:
-        base_ws = copy.deepcopy(ws) if ws is not None else (get_cached_workspace(onto_dir) or so_check.Workspace(onto_dir))
+        base_ws = _clone_workspace(ws) if ws is not None else (get_cached_workspace(onto_dir) or so_check.Workspace(onto_dir))
         dynamic_target_meta = merge_dynamic_models_into_workspace(base_ws, sanitized_dynamic)
         workspace = base_ws
     else:
@@ -598,6 +674,19 @@ def build_catalog_index(
         for e in workspace.of_kind("environment")
     }
 
+    harness_tokens: list[tuple[str, set[str]]] = [
+        (
+            hb["config_name"],
+            {
+                t for t in _HARNESS_TOKEN_SPLIT_RE.split(
+                    f"{pathlib.Path(hb['config_name']).stem.lower()}-{(hb.get('server') or {}).get('model_alias', '').lower()}"
+                )
+                if len(t) >= 3 and t not in GENERIC_ALIAS_STOP
+            },
+        )
+        for hb in h_list
+    ]
+
     targets: list[dict[str, Any]] = []
     for sp in sorted(workspace.of_kind("engine_spec"), key=lambda x: x["id"]):
         if sp.get("spec_level") != "target":
@@ -614,14 +703,7 @@ def build_catalog_index(
         ordered_misfits = ([primary_mf] + [m for m in diag["misfits"] if m is not primary_mf]) if primary_mf else []
 
         m_aliases = m_info["aliases"] if m_info else set()
-        matched_h = [
-            hb["config_name"]
-            for hb in h_list
-            if {
-                t for t in re.split(r"[-_./]", f"{pathlib.Path(hb['config_name']).stem.lower()}-{(hb.get('server') or {}).get('model_alias', '').lower()}")
-                if len(t) >= 3 and t not in GENERIC_ALIAS_STOP
-            } & m_aliases
-        ]
+        matched_h = [cfg_name for cfg_name, h_toks in harness_tokens if h_toks & m_aliases]
         # Pass exact {pool: bytes} dict to so_check.Hardware (NOT raw environment YAML dict!).
         exact_alloc = dict(e_info["allocatable_bytes"]) if e_info else None
         pool_alloc_b = exact_alloc.get(default_pool) if exact_alloc else None
@@ -684,7 +766,7 @@ def build_catalog_index(
             _CATALOG_CACHE.move_to_end(cache_key)
             while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX:
                 _CATALOG_CACHE.popitem(last=False)
-        return copy.deepcopy(result)
+        return _clone_catalog(result)
     return result
 
 
@@ -702,12 +784,11 @@ def _extract_prompt_token_counts(workload_text: str) -> list[int]:
     """Extract prompt/context token sizes contextually (no hardcoded number whitelist)."""
     cleaned = so_security.strip_thousands_commas(workload_text)
     # Remove output/generated token phrases so they are not counted as prompt lengths.
-    no_out = re.sub(r"\b\d+[\s-]+(?:generated|output)[\s-]+tokens?\b", "", cleaned, flags=re.IGNORECASE)
+    no_out = _OUT_TOK_RE.sub("", cleaned)
     found: list[int] = []
     # Match Oxford commas ("128, 512, and 2048-token prompts"), prose ("2000 tokens"), and slashes.
-    pat = r"(\d+(?:\s*(?:,\s*(?:or|and)\b|,|/|\bor\b|\band\b)\s*\d+)*)[\s-]*(?:prompt[\s-]+)?tokens?\b"
-    for m in re.finditer(pat, no_out, re.IGNORECASE):
-        for n_s in re.findall(r"\d+", m.group(1)):
+    for m in _PROMPT_TOK_RE.finditer(no_out):
+        for n_s in _DIGITS_RE.findall(m.group(1)):
             n = int(n_s)
             if n >= 16 and n not in found:
                 found.append(n)
@@ -730,7 +811,7 @@ def detect_harness_conflicts(target_doc: dict[str, Any], harness: dict[str, Any]
     t_ttft = so_security.strip_thousands_commas(str(next((r.get("workload") for r in reqs if r.get("quantity") == "ttft"), "") or ""))
     t_dec = so_security.strip_thousands_commas(str(next((r.get("workload") for r in reqs if r.get("quantity") == "decode_rate"), "") or ""))
     if perf:
-        m_gen = re.search(r"(\d+)\s+(?:generated|output)\s+tokens?", t_dec, re.I)
+        m_gen = _GEN_TOK_RE.search(t_dec)
         t_gen = int(m_gen.group(1)) if m_gen else None
         h_cache = str(perf.get("prompt_cache") or "").lower()
         t_reuse = "prefix reuse" in t_ttft.lower()

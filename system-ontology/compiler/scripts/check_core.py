@@ -8,13 +8,17 @@ node types, evidence files, request JSON, checks.yaml, and contract.schema.json 
 import argparse
 from collections import Counter
 from contextlib import redirect_stdout
+import copy
 import hashlib
+import importlib.util
 import io
 import json
 import math
+import os
 import pathlib
 import re
 import sys
+import threading
 
 import jsonschema
 import yaml
@@ -51,6 +55,253 @@ from grounding_checks import (  # noqa: E402
 from repo_policy import is_scp_repository  # noqa: E402
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+_DECIMAL_WORD_RE = re.compile(r'\bdecimal\b')
+_BINARY_WORD_RE = re.compile(r'\bbinary\b')
+_ALPHA_WORD_RE = re.compile(r'([A-Za-z]+)')
+_MET_PATH_RE = re.compile(r'/open/needs/\d+/met')
+_SO_BLOCKING_RE = re.compile(r'^\s*\d+\.\s+\[(\w+)\] ([^\n]+)\n\s+([^\n]+)', re.MULTILINE)
+_SO_MECH_RE = re.compile(r'\[(holds|fails|unknown)\] (.*?)( \(not essential\))?\n\s+(.*)')
+_SO_CONCL_RE = re.compile(r'Conclusion: (.*)')
+_HEX_TOK_RE = re.compile(r'\b[0-9a-f]{7,40}\b')
+_U_ID_RE = re.compile(r'\bU-[a-z0-9-]+\b')
+_N_INST_RE = re.compile(r'\bN-inst-[a-z0-9-]+\b')
+_O_ID_RE = re.compile(r'\bO[0-9]+\b')
+_ASKS_ALONE_RE = re.compile(r'\b(alone|individually|independently|each\s+can\s+be\s+enabled)\b', re.I)
+_SOLO_SPLIT_RE = re.compile(r';|\bwithout\b|\bwhile\b', re.I)
+_SOLO_STMT_SPLIT_RE = re.compile(r'\bwithout\b|\bwhile\b', re.I)
+_VERBATIM_PATH_RE = re.compile(
+    r'/objective/request|/execution_constraints/operational_notes/\d+'
+    r'|/obligations/\d+/from/quote|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
+)
+
+_CACHE_LOCK = threading.Lock()
+_CMD_CHECK_LOCK = threading.RLock()
+_CHECKS_BUNDLE_CACHE: dict[tuple[str, str], tuple] = {}
+_CONTRACT_VALIDATOR_CACHE: dict[tuple[str, str], jsonschema.Draft202012Validator] = {}
+_SO_CHECK_MOD_CACHE: dict[tuple[str, str], object] = {}
+_NODE_TYPES_CACHE: dict[tuple[str, str], tuple] = {}
+_ONTO_WS_CACHE: dict[tuple[str, str], dict] = {}
+_ENGINE_PAIR_CACHE: dict[tuple[str, str, str, str], tuple] = {}
+
+
+def _cached_checks_bundle(refs_dir: pathlib.Path):
+    p = refs_dir / 'checks.yaml'
+    raw = p.read_bytes()
+    key = (str(p), hashlib.sha256(raw).hexdigest())
+    with _CACHE_LOCK:
+        cached = _CHECKS_BUNDLE_CACHE.get(key)
+        if cached is not None:
+            return cached
+    checks = yaml.load(raw.decode('utf-8'), Loader=_YAML_LOADER)
+    hp_re = host_path_pattern(checks['forbidden_in_a_contract'])
+    compiled_forbidden = tuple(
+        (rule['id'], rule['what'], re.compile(rule['pattern']))
+        for rule in checks['forbidden_in_a_contract']
+        if rule['id'] != 'host_path'
+    )
+    bundle = (checks, hp_re, compiled_forbidden)
+    with _CACHE_LOCK:
+        if len(_CHECKS_BUNDLE_CACHE) >= 16:
+            _CHECKS_BUNDLE_CACHE.clear()
+        _CHECKS_BUNDLE_CACHE[key] = bundle
+    return bundle
+
+
+def _cached_contract_validator(refs_dir: pathlib.Path) -> jsonschema.Draft202012Validator:
+    p = refs_dir / 'contract.schema.json'
+    raw = p.read_bytes()
+    key = (str(p), hashlib.sha256(raw).hexdigest())
+    with _CACHE_LOCK:
+        cached = _CONTRACT_VALIDATOR_CACHE.get(key)
+        if cached is not None:
+            return cached
+    validator = jsonschema.Draft202012Validator(json.loads(raw.decode('utf-8')))
+    with _CACHE_LOCK:
+        if len(_CONTRACT_VALIDATOR_CACHE) >= 16:
+            _CONTRACT_VALIDATOR_CACHE.clear()
+        _CONTRACT_VALIDATOR_CACHE[key] = validator
+    return validator
+
+
+def _load_so_check_for_onto(onto: pathlib.Path):
+    so_path = (onto / 'tools' / 'so_check.py').resolve()
+    if so_path.is_file():
+        dig = hashlib.sha256(so_path.read_bytes()).hexdigest()
+        key = (str(so_path), dig)
+        with _CACHE_LOCK:
+            mod = _SO_CHECK_MOD_CACHE.get(key)
+            if mod is not None:
+                return mod
+        mod_name = f'_check_core_so_check_{dig[:12]}'
+        spec = importlib.util.spec_from_file_location(mod_name, so_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(mod_name, None)
+                raise
+            with _CACHE_LOCK:
+                if len(_SO_CHECK_MOD_CACHE) >= 16:
+                    _SO_CHECK_MOD_CACHE.clear()
+                _SO_CHECK_MOD_CACHE[key] = mod
+            return mod
+    tdir = str(onto / 'tools')
+    if tdir not in sys.path:
+        sys.path.insert(0, tdir)
+    import so_check  # noqa: E402
+    return so_check
+
+
+def _ontology_content_fp(onto: pathlib.Path) -> str:
+    entries: list[tuple[str, str]] = []
+    stack: list[tuple[str, str, bool]] = [(str(onto), '', False)]
+    while stack:
+        cur_dir, rel_prefix, in_onto = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    rel = f'{rel_prefix}/{name}' if rel_prefix else name
+                    is_top_onto = (not rel_prefix) and name == 'ontology'
+                    if de.is_dir(follow_symlinks=is_top_onto):
+                        if in_onto or is_top_onto:
+                            stack.append((de.path, rel, True))
+                        elif name not in ('validation', 'compiler', '_parts', '__pycache__'):
+                            stack.append((de.path, rel, False))
+                    elif name.lower().endswith('.yaml') and de.is_file(follow_symlinks=True):
+                        if in_onto or not name.startswith('_'):
+                            with open(de.path, 'rb') as fh:
+                                entries.append((rel, hashlib.file_digest(fh, 'sha256').hexdigest()))
+        except OSError:
+            entries.append((rel_prefix or '.', 'err'))
+    so_path = onto / 'tools' / 'so_check.py'
+    if so_path.is_file():
+        with open(so_path, 'rb') as fh:
+            entries.append(('tools/so_check.py', hashlib.file_digest(fh, 'sha256').hexdigest()))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel, dig in entries:
+        h.update(f'{rel}\0{dig}\0'.encode('utf-8'))
+    return h.hexdigest()
+
+
+def _cached_node_types(onto: pathlib.Path):
+    nt_path = onto / 'ontology' / 'node-types.draft.yaml'
+    raw = nt_path.read_bytes()
+    key = (str(nt_path), hashlib.sha256(raw).hexdigest())
+    with _CACHE_LOCK:
+        cached = _NODE_TYPES_CACHE.get(key)
+        if cached is not None:
+            return cached
+    nt_doc = yaml.load(raw.decode('utf-8'), Loader=_YAML_LOADER)
+    types_map = {t['id']: t for t in nt_doc['types']}
+    lf_dig = hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest()
+    res = (nt_doc, types_map, lf_dig)
+    with _CACHE_LOCK:
+        if len(_NODE_TYPES_CACHE) >= 16:
+            _NODE_TYPES_CACHE.clear()
+        _NODE_TYPES_CACHE[key] = res
+    return res
+
+
+def _cached_workspace_state(onto: pathlib.Path):
+    fp = _ontology_content_fp(onto)
+    key = (str(onto), fp)
+    with _CACHE_LOCK:
+        cached = _ONTO_WS_CACHE.get(key)
+        if cached is not None:
+            return cached
+    so_check = _load_so_check_for_onto(onto)
+    ws = so_check.Workspace(onto)
+    state = {
+        'so_check': so_check,
+        'ws': ws,
+        'ev_by_id': {e['id']: e for e in ws.of_kind('evidence')},
+        'targets': {},
+        'lock': threading.Lock(),
+    }
+    with _CACHE_LOCK:
+        if len(_ONTO_WS_CACHE) >= 16:
+            _ONTO_WS_CACHE.clear()
+        _ONTO_WS_CACHE[key] = state
+    return state
+
+
+def _cached_target_check(ws_state: dict, target_id: str):
+    targets_cache = ws_state['targets']
+    cached = targets_cache.get(target_id)
+    if cached is not None:
+        return cached
+    ws_src = ws_state['ws']
+    so_check = ws_state['so_check']
+    with ws_state['lock']:
+        cached = targets_cache.get(target_id)
+        if cached is not None:
+            return cached
+        ws_local = so_check.Workspace.__new__(so_check.Workspace)
+        ws_local.root = ws_src.root
+        ws_local.schema = ws_src.schema
+        ws_local.quantities = ws_src.quantities
+        ws_local.rules = ws_src.rules
+        ws_local.predicates = ws_src.predicates
+        ws_local.objects = dict(ws_src.objects)
+        if target_id in ws_local.objects:
+            ws_local.objects[target_id] = copy.deepcopy(ws_src.objects[target_id])
+        ws_local.files = dict(ws_src.files)
+        ws_local.load_errors = list(ws_src.load_errors)
+        output = io.StringIO()
+        with _CMD_CHECK_LOCK, redirect_stdout(output):
+            so_check.cmd_check(ws_local, argparse.Namespace(spec=target_id))
+        so_text = output.getvalue()
+        head = so_text.split('Left to the factory')[0].split('Mechanism matching')[0].split('Conclusion:')[0]
+        blocking = [
+            {'path': p.strip(), 'says': d.partition('  → ')[0].strip(), 'owner': d.partition('  → ')[2].strip()}
+            for _, p, d in _SO_BLOCKING_RE.findall(head.split('Non-blocking issues', 1)[0])
+        ]
+        mech = {
+            b.split('\n')[0].split(' → ')[0].strip(): (
+                b.split('\n')[0].split(' → ')[1].strip(),
+                _SO_MECH_RE.findall(b),
+            )
+            for b in so_text.split('\n  mechanism ')[1:]
+        }
+        concl = _SO_CONCL_RE.search(so_text).group(1)
+        target_dig = digest(ws_src.files[target_id])
+        entry = (blocking, mech, concl, target_dig)
+        targets_cache[target_id] = entry
+        return entry
+
+
+def _cached_engine_pair(onto: pathlib.Path, engine_name: str, norm_eng: str, revision: str):
+    eng_dirs = (onto / 'validation/engines', onto / 'validation/held-out')
+    entries: list[tuple[str, str]] = []
+    for sub_dir in eng_dirs:
+        if not sub_dir.is_dir():
+            continue
+        with os.scandir(sub_dir) as it:
+            for de in it:
+                if de.name.lower().endswith('.yaml') and de.is_file(follow_symlinks=True):
+                    with open(de.path, 'rb') as fh:
+                        entries.append((f'{sub_dir.name}/{de.name}', hashlib.file_digest(fh, 'sha256').hexdigest()))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel, dig in entries:
+        h.update(f'{rel}\0{dig}\0'.encode('utf-8'))
+    key = (str(onto), h.hexdigest(), engine_name, revision)
+    with _CACHE_LOCK:
+        cached = _ENGINE_PAIR_CACHE.get(key)
+        if cached is not None:
+            return cached
+    inv_doc, inv_rev = find_engine_doc(eng_dirs, engine_name, norm_eng, revision)
+    map_doc, _ = find_engine_doc(eng_dirs, engine_name, norm_eng, revision, is_map=True, inv_rev=inv_rev)
+    res = (inv_doc, inv_rev, map_doc)
+    with _CACHE_LOCK:
+        if len(_ENGINE_PAIR_CACHE) >= 64:
+            _ENGINE_PAIR_CACHE.clear()
+        _ENGINE_PAIR_CACHE[key] = res
+    return res
 
 
 def host_path_pattern(rules):
@@ -177,9 +428,9 @@ def _resolve_unit(unit_tok, context_text='', *, req_unit=None, req_unit_basis=No
         return 'bytes', _BINARY_BYTE_UNITS[u]
     if u in _DEC_BYTE_UNITS:
         ctx = str(context_text).lower()
-        if re.search(r'\bdecimal\b', ctx):
+        if _DECIMAL_WORD_RE.search(ctx):
             return 'bytes', _DEC_BYTE_UNITS[u]
-        if re.search(r'\bbinary\b', ctx):
+        if _BINARY_WORD_RE.search(ctx):
             return 'bytes', _BIN_DEC_BYTE_UNITS[u]
         if req_unit_basis == 'binary' and str(req_unit or '').strip().lower() in _DEC_BYTE_UNITS:
             return 'bytes', _BIN_DEC_BYTE_UNITS[u]
@@ -282,7 +533,7 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
                     wrong_strong.append(unit_tok)
             elif req_dim == 'score':
                 tail = text[m.end():].lstrip()
-                tail_word = re.match(r'([A-Za-z]+)', tail)
+                tail_word = _ALPHA_WORD_RE.match(tail)
                 if not tail_word or tail_word.group(1).lower() in _AGAINST_QUALIFIERS:
                     matched_dim = True
                     _compare(num, None, win, fpath)
@@ -290,87 +541,60 @@ def _check_numeric_bound(ob, path, rid, rmeta, quantities, bad):
             bad('SOURCE', fpath, f'unit {wrong_strong[0]!r} does not match pinned {rid} ({pin_label}, dimension {req_dim})')
 
 
-def main():
-    ap = argparse.ArgumentParser(description='Independent validator for intent.contract/2.')
-    ap.add_argument('--request', required=True)
-    ap.add_argument('--contract', required=True)
-    ap.add_argument('--ontology', required=True)
-    ap.add_argument('--out-check', default=None)
-    ap.add_argument('--review', default=None)
-    ap.add_argument('--quiet', action='store_true')
-    args = ap.parse_args()
-
-    onto = pathlib.Path(args.ontology).resolve()
-    contract_path = pathlib.Path(args.contract).resolve()
-    req_file = pathlib.Path(args.request).resolve()
-    out_check = (
-        pathlib.Path(args.out_check).resolve()
-        if args.out_check
+def check_contract(request_path, contract_path, ontology_dir, *, out_check=None, review=None, quiet=False):
+    """Run all 16 independent contract checks without mutating global stdout; return ``(exit_code, output_text)``."""
+    onto = pathlib.Path(ontology_dir).resolve()
+    contract_path = pathlib.Path(contract_path).resolve()
+    req_file = pathlib.Path(request_path).resolve()
+    out_check_path = (
+        pathlib.Path(out_check).resolve()
+        if out_check
         else contract_path.with_suffix('').with_suffix('.check.txt')
     )
     if not contract_path.exists():
-        print(f'[IO] contract file not found: {contract_path}')
-        raise SystemExit(1)
-
-    sys.path.insert(0, str(onto / 'tools'))
-    import so_check  # noqa: E402
+        return 1, f'[IO] contract file not found: {contract_path}\n'
 
     findings = []
 
     def bad(check, path, msg):
         findings.append((check, path, msg))
 
-    c = yaml.safe_load(contract_path.read_text(encoding='utf-8'))
-    checks = yaml.safe_load((REFS_DIR / 'checks.yaml').read_text(encoding='utf-8'))
-    schema = json.loads((REFS_DIR / 'contract.schema.json').read_text(encoding='utf-8'))
-    req = json.loads(req_file.read_text(encoding='utf-8'))
+    contract_text = contract_path.read_text(encoding='utf-8')
+    c = yaml.load(contract_text, Loader=_YAML_LOADER)
+    checks, host_path, compiled_forbidden = _cached_checks_bundle(REFS_DIR)
+    validator = _cached_contract_validator(REFS_DIR)
+    req_raw = req_file.read_bytes()
+    req = json.loads(req_raw.decode('utf-8'))
 
-    for err in sorted(jsonschema.Draft202012Validator(schema).iter_errors(c), key=lambda e: list(e.absolute_path)):
+    for err in sorted(validator.iter_errors(c), key=lambda e: list(e.absolute_path)):
         path = '/' + '/'.join(map(str, err.absolute_path))
         bad('SHAPE', path, err.message[:220])
-        if re.fullmatch(r'/open/needs/\d+/met', path):
+        if _MET_PATH_RE.fullmatch(path):
             bad('SCOPE_HONESTY', path, 'need satisfaction requires a boolean')
     if findings:
         out_lines = [f'[{ch}] {p}: {m}' for ch, p, m in findings]
         summary = f'{len(findings)} findings (shape only)'
-        for ln in out_lines:
-            print(ln)
-        print(summary)
-        if not args.quiet:
-            out_check.write_text('\n'.join(out_lines + [summary]) + '\n', encoding='utf-8', newline='\n')
-        raise SystemExit(1)
+        text_out = '\n'.join(out_lines + [summary]) + '\n'
+        if not quiet:
+            out_check_path.write_text(text_out, encoding='utf-8', newline='\n')
+        return 1, text_out
 
-    ws = so_check.Workspace(onto)
+    ws_state = _cached_workspace_state(onto)
+    so_check = ws_state['so_check']
+    ws = ws_state['ws']
     target_id = c['basis']['target']['spec']
     target = ws.objects.get(target_id)
     if target is None:
-        print(f'[PIN] /basis/target/spec: unknown target {target_id}')
-        raise SystemExit(1)
-    nt_doc = yaml.load((onto / 'ontology/node-types.draft.yaml').read_text(encoding='utf-8'), Loader=_YAML_LOADER)
-    TYPES = {t['id']: t for t in nt_doc['types']}
+        return 1, f'[PIN] /basis/target/spec: unknown target {target_id}\n'
+    nt_doc, TYPES, nt_lf_digest = _cached_node_types(onto)
     REQS = {r['id']: r for r in target['contract']['requirements']}
     POLARITY = build_polarity_map(checks, ws.quantities)
     OPEN_CANDIDATES = checks.get('open_means_primary_candidates', {})
 
-    output = io.StringIO()
-    with redirect_stdout(output):
-        so_check.cmd_check(ws, argparse.Namespace(spec=target_id))
-    so_text = output.getvalue()
-    head = so_text.split('Left to the factory')[0].split('Mechanism matching')[0].split('Conclusion:')[0]
-    BLOCKING = [
-        {'path': p.strip(), 'says': d.partition('  → ')[0].strip(), 'owner': d.partition('  → ')[2].strip()}
-        for _, p, d in re.findall(r'^\s*\d+\.\s+\[(\w+)\] ([^\n]+)\n\s+([^\n]+)', head.split('Non-blocking issues', 1)[0], re.MULTILINE)
-    ]
+    BLOCKING, MECH, concl, target_lf_digest = _cached_target_check(ws_state, target_id)
 
     def blocking_under(prefix):
         return [f for f in BLOCKING if f['path'] == prefix or f['path'].startswith(prefix + '.')]
-    MECH = {
-        b.split('\n')[0].split(' → ')[0].strip(): (
-            b.split('\n')[0].split(' → ')[1].strip(),
-            re.findall(r'\[(holds|fails|unknown)\] (.*?)( \(not essential\))?\n\s+(.*)', b),
-        )
-        for b in so_text.split('\n  mechanism ')[1:]
-    }
 
     req_name = c['contract']['id']
     kind = c['objective']['kind']
@@ -416,16 +640,15 @@ def main():
     engine_name = c['subject']['engine']['name']
     revision = c['subject']['engine']['revision']
     norm_eng = engine_name.lower().replace('.', '-')
-    eng_dirs = (onto / 'validation/engines', onto / 'validation/held-out')
-    inv_doc, inv_rev = find_engine_doc(eng_dirs, engine_name, norm_eng, revision)
-    map_doc, _ = find_engine_doc(eng_dirs, engine_name, norm_eng, revision, is_map=True, inv_rev=inv_rev)
+    inv_doc, inv_rev, map_doc = _cached_engine_pair(onto, engine_name, norm_eng, revision)
     INV_FRESH = bool(inv_doc and map_doc and rev_matches(revision, inv_rev))
+    known_types = set(TYPES)
     REALISES = (
         {
             part['id']: [
                 t
                 for t in [map_doc.get('assignment', {}).get(part['id'])] + map_doc.get('also', {}).get(part['id'], [])
-                if t in set(TYPES)
+                if t in known_types
             ]
             for part in inv_doc.get('parts', [])
         }
@@ -434,16 +657,16 @@ def main():
     )
 
     # --- PIN ---
-    for bp, src_p, msg in (
-        ('/basis/request/sha256', req_file, 'request digest mismatch'),
-        ('/basis/target/sha256', ws.files[target_id], 'target digest mismatch'),
-        ('/basis/node_types/sha256', onto / 'ontology/node-types.draft.yaml', 'node types digest mismatch'),
+    req_lf_digest = hashlib.sha256(req_raw.replace(b'\r\n', b'\n')).hexdigest()
+    for bp, expected_dig, msg in (
+        ('/basis/request/sha256', req_lf_digest, 'request digest mismatch'),
+        ('/basis/target/sha256', target_lf_digest, 'target digest mismatch'),
+        ('/basis/node_types/sha256', nt_lf_digest, 'node types digest mismatch'),
     ):
-        if c['basis'][bp.split('/')[2]]['sha256'] != digest(src_p):
+        if c['basis'][bp.split('/')[2]]['sha256'] != expected_dig:
             bad('PIN', bp, msg)
     if c['basis']['node_types']['draft'] != nt_doc['draft_version']:
         bad('PIN', '/basis/node_types/draft', f'expected {nt_doc["draft_version"]}')
-    concl = re.search(r'Conclusion: (.*)', so_text).group(1)
     if c['basis']['target']['checked'] != concl:
         bad('PIN', '/basis/target/checked', f'so_check conclusion is now "{concl}"')
 
@@ -573,7 +796,7 @@ def main():
             bad('SCOPE_HONESTY', path, f'{rid} is not bound to an input pending qualification')
         elif ob['form'] != 'invariant' or ob['judged_by'] != 'inspection' or 'rule' not in ob['verdict']:
             bad('SOURCE', path, f'{rid} requires a qualification invariant with an inspection rule')
-        elif ob.get('depends_on') or ob['id'] not in re.findall(r'\bO[0-9]+\b', need['settled_by']):
+        elif ob.get('depends_on') or ob['id'] not in _O_ID_RE.findall(need['settled_by']):
             bad('DEPENDENCY', path, f'{rid} requires an independent qualification referenced by its input')
     for nid, ds in bindings.items():
         if dataset_ids[ds['id']] != 1 or claims[nid] != 1 or need_ids[nid] != 1:
@@ -711,7 +934,7 @@ def main():
 
     def screen_ev(ev, req_ids):
         build, under = str(ev.get('engine_build_digest', '')), ev.get('measured_under') or {}
-        tokens, fails = re.findall(r'\b[0-9a-f]{7,40}\b', build), []
+        tokens, fails = _HEX_TOK_RE.findall(build), []
         if engine_name.lower() not in build.lower():
             fails.append('engine')
         if not any(rev_matches(revision, t) for t in tokens):
@@ -726,7 +949,8 @@ def main():
             fails.append('settings')
         return fails
 
-    comp_ids = [eid for eid, ev in {e['id']: e for e in ws.of_kind('evidence')}.items() if not screen_ev(ev, list(meas['observed']))]
+    obs_req_keys = list(meas['observed'])
+    comp_ids = [eid for eid, ev in ws_state['ev_by_id'].items() if not screen_ev(ev, obs_req_keys)]
     ref_ev = meas['reference_evidence']
     stock_evidence = stock_evidence_description(meas.get('stock_report_ref')) if has_stock_policy else None
     if has_stock_policy and 'N-baseline' in needs and not needs['N-baseline']['met']:
@@ -765,10 +989,10 @@ def main():
             used_u.add(w)
             if w not in undecided:
                 bad('SOURCE', p + '/verdict/withheld', f'undeclared undecided item {w}')
-        for uid in sorted(set(re.findall(r'\bU-[a-z0-9-]+\b', json.dumps({'statement': o.get('statement', ''), 'observe': o.get('observe', ''), 'verdict': v}, ensure_ascii=False)))):
+        for uid in sorted(set(_U_ID_RE.findall(json.dumps({'statement': o.get('statement', ''), 'observe': o.get('observe', ''), 'verdict': v}, ensure_ascii=False)))):
             if uid not in undecided:
                 bad('SOURCE', p, f'undeclared undecided item {uid} referenced in obligation')
-        if u_in_rule := sorted(set(re.findall(r'\bU-[a-z0-9-]+\b', str(v.get('rule', ''))))):
+        if u_in_rule := sorted(set(_U_ID_RE.findall(str(v.get('rule', ''))))):
             bad('BINDING', p + '/verdict/rule', f'verdict.rule cites undecided item(s) {u_in_rule}; use verdict.withheld instead')
         deps = o.get('depends_on', [])
         for d in deps:
@@ -783,7 +1007,7 @@ def main():
                     bad('DEPENDENCY', p + '/depends_on', f'undeclared obligation {d}')
                 if d == o['id']:
                     bad('DEPENDENCY', p + '/depends_on', 'self-dependency')
-        for ri in re.findall(r'\bN-inst-[a-z0-9-]+\b', str(v.get('instrument', ''))):
+        for ri in _N_INST_RE.findall(str(v.get('instrument', ''))):
             if ri not in deps:
                 bad('INSTRUMENT', p + '/depends_on', f'verdict.instrument cites {ri} but depends_on omits it')
         for arm in o.get('arms', []):
@@ -1020,7 +1244,7 @@ def main():
             ):
                 bad('BINDING', '/obligations', f'observed pass_fail requirement {rid} cannot be downgraded to report-only on a {kind} contract')
 
-    asks_alone = bool(re.search(r'\b(alone|individually|independently|each\s+can\s+be\s+enabled)\b', req['description'], re.I))
+    asks_alone = bool(_ASKS_ALONE_RE.search(req['description']))
     if allow_solo and asks_alone and len(solo_arms) != len(terms.get('changes', [])):
         bad('KIND', '/measurement/arms', f'multi-change request asking for independent/alone activation needs {len(terms.get("changes", []))} solo on-* arms, found {len(solo_arms)}')
     if solo_arms:
@@ -1029,8 +1253,8 @@ def main():
             sb = [o for o in obligations if o['form'] == 'bound' and s_arm in o.get('arms', []) and 'off' in o.get('arms', [])]
             if not sb:
                 bad('KIND', '/obligations', f'solo arm {s_arm} must have a bound obligation distinguishing {s_arm} from off')
-            ps = re.split(r';|\bwithout\b|\bwhile\b', arm_by_id[s_arm]['settings'], maxsplit=1, flags=re.I)[0]
-            pst = ' '.join(re.split(r'\bwithout\b|\bwhile\b', o['statement'], maxsplit=1, flags=re.I)[0] for o in sb)
+            ps = _SOLO_SPLIT_RE.split(arm_by_id[s_arm]['settings'], maxsplit=1)[0]
+            pst = ' '.join(_SOLO_STMT_SPLIT_RE.split(o['statement'], maxsplit=1)[0] for o in sb)
             hp = [nt for nt in changed if nt in (ps + ' ' + pst)]
             if len(hp) != 1:
                 bad('KIND', '/measurement/arms', f'solo arm {s_arm} must map 1-to-1 to one changed node type in {changed}, matched {hp}')
@@ -1123,11 +1347,6 @@ def main():
             bad('SOURCE', f'/open/target_defects/{index}/quote', 'quote not found in pinned target')
 
     # --- FORBIDDEN ---
-    verbatim = re.compile(
-        r'/objective/request|/execution_constraints/operational_notes/\d+'
-        r'|/obligations/\d+/from/quote|/scope/parts/\d+/stays/because_quote|/open/target_defects/\d+/quote'
-    )
-    host_path = host_path_pattern(checks['forbidden_in_a_contract'])
     repo = re.escape(c['subject']['engine']['repository'])
     repo_ref = re.compile(r'(?<![\w/.-])' + repo + r'(?![\w/#?-]|\.\w)')
     eng_ref = re.compile(r'(?<![\w./-])' + re.escape(engine_name) + r'(?![\w-])')
@@ -1136,18 +1355,17 @@ def main():
         is_scp = path in scp_fields and is_scp_repository(text)
         if not is_scp and (hit := host_path.search(text)):
             bad('FORBIDDEN', path, f'holds a host path: "{hit.group()}"')
-        if verbatim.fullmatch(path) or (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
+        if _VERBATIM_PATH_RE.fullmatch(path) or (path.startswith('/proposals/') and path.endswith('/raw_value')) or path.startswith('/basis/written_by/'):
             continue
         without_repo = repo_ref.sub('', text)
-        for rule in checks['forbidden_in_a_contract']:
-            rr = rule['id']
-            if rr == 'host_path' or (path == '/workspace_resources/code_dir/origin_url' and (rr == 'link' or (rr == 'source_file' and is_scp))):
+        for rr, r_what, r_pat in compiled_forbidden:
+            if path == '/workspace_resources/code_dir/origin_url' and (rr == 'link' or (rr == 'source_file' and is_scp)):
                 continue
             if (rr == 'source_file' and SHARD_NAME_PATH_RE.fullmatch(path)) or (rr == 'option' and FEATURE_OPT_PATH_RE.fullmatch(path)):
                 continue
             val = without_repo if rr == 'link' else (eng_ref.sub('', without_repo) if rr == 'source_file' else text)
-            if hit := re.search(rule['pattern'], val):
-                bad('FORBIDDEN', path, f'holds {rule["what"]}: "{hit.group(0).strip()}"')
+            if hit := r_pat.search(val):
+                bad('FORBIDDEN', path, f'holds {r_what}: "{hit.group(0).strip()}"')
     for arm in arm_ids:
         if arm in TYPES:
             bad('FORBIDDEN', '/measurement/arms', f'node type {arm} used as an arm')
@@ -1156,12 +1374,12 @@ def main():
             bad('FORBIDDEN', f'/obligations/{i}/deliverable/named', f'node type {o["deliverable"]["named"]} used as deliverable name')
 
     # --- REVIEW ---
-    rev_file = pathlib.Path(args.review) if args.review else (contract_path.parent / 'review.yaml')
+    rev_file = pathlib.Path(review) if review else (contract_path.parent / 'review.yaml')
     if not rev_file.exists() and (contract_path.parent / f'{req_name}.review.yaml').exists():
         rev_file = contract_path.parent / f'{req_name}.review.yaml'
     said_rev = c['basis']['written_by']['review']
     if rev_file.exists():
-        rev = yaml.safe_load(rev_file.read_text(encoding='utf-8')) or {}
+        rev = yaml.load(rev_file.read_text(encoding='utf-8'), Loader=_YAML_LOADER) or {}
         for j, fnd in enumerate(rev.get('findings', [])):
             if not fnd.get('answer'):
                 bad('REVIEW', f'{rev_file.name}#/findings/{j}', 'unanswered review finding')
@@ -1180,16 +1398,37 @@ def main():
     rep = sum(1 for o in obligations if 'none' in o['verdict'])
     out_lines = [f'[{ch}] {p}: {m}' for ch, p, m in findings]
     summary = (
-        f'{req_name}: {kind}; {len(contract_path.read_text(encoding="utf-8").splitlines())} lines; '
+        f'{req_name}: {kind}; {len(contract_text.splitlines())} lines; '
         f'obligations {len(obligations)} (judgeable_now {j_now}, rule_waiting {j_wait}, review_opinion {opin}, withheld {wh}, report {rep}); '
         f'{len(findings)} findings'
     )
-    for ln in out_lines:
-        print(ln)
-    print(summary)
-    if not args.quiet:
-        out_check.write_text('\n'.join(out_lines + [summary]) + '\n', encoding='utf-8', newline='\n')
-    raise SystemExit(1 if findings else 0)
+    text_out = '\n'.join(out_lines + [summary]) + '\n'
+    if not quiet:
+        out_check_path.write_text(text_out, encoding='utf-8', newline='\n')
+    return (1 if findings else 0), text_out
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Independent validator for intent.contract/2.')
+    ap.add_argument('--request', required=True)
+    ap.add_argument('--contract', required=True)
+    ap.add_argument('--ontology', required=True)
+    ap.add_argument('--out-check', default=None)
+    ap.add_argument('--review', default=None)
+    ap.add_argument('--quiet', action='store_true')
+    args = ap.parse_args()
+
+    rc, text_out = check_contract(
+        args.request,
+        args.contract,
+        args.ontology,
+        out_check=args.out_check,
+        review=args.review,
+        quiet=args.quiet,
+    )
+    if text_out:
+        sys.stdout.write(text_out)
+    raise SystemExit(rc)
 
 
 if __name__ == '__main__':

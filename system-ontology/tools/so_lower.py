@@ -1,7 +1,6 @@
 """1-step lowering from ``stage0.plan/1`` to ephemeral ``v0.6.1 target.yaml`` overlay + ``intent.task-input/1``."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -9,6 +8,7 @@ import pathlib
 import shutil
 import stat
 import sys
+import threading
 from typing import Any
 
 import jsonschema
@@ -40,6 +40,25 @@ MODE_TO_KIND_HINT: dict[str, str] = {
 OVERLAY_COPY_SUBDIRS: tuple[str, ...] = ("ontology", "tools", "validation", "examples")
 OVERLAY_REQUIRED_SUBDIRS: tuple[str, ...] = (*OVERLAY_COPY_SUBDIRS, "compiler")
 
+_TASK_SCHEMA_CACHE_LOCK = threading.Lock()
+_TASK_SCHEMA_CACHE: dict[tuple[str, str], jsonschema.Draft202012Validator] = {}
+
+
+def _task_input_validator(schema_path: pathlib.Path) -> jsonschema.Draft202012Validator:
+    raw = schema_path.read_bytes()
+    key = (str(schema_path), hashlib.sha256(raw).hexdigest())
+    with _TASK_SCHEMA_CACHE_LOCK:
+        cached = _TASK_SCHEMA_CACHE.get(key)
+        if cached is not None:
+            return cached
+    schema = json.loads(raw.decode("utf-8"))
+    validator = jsonschema.Draft202012Validator(schema)
+    with _TASK_SCHEMA_CACHE_LOCK:
+        if len(_TASK_SCHEMA_CACHE) >= 32:
+            _TASK_SCHEMA_CACHE.clear()
+        _TASK_SCHEMA_CACHE[key] = validator
+    return validator
+
 
 def is_link(path: pathlib.Path) -> bool:
     """Return True for symlinks and Windows NTFS junctions."""
@@ -67,64 +86,58 @@ def compute_overlay_tree_sha256(overlay_dir: pathlib.Path) -> str:
             path="overlay_dir", code="overlay_integrity_error",
         )
     resolved_overlay = raw_root.resolve()
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise so_catalog.Stage0ValidationError(
-            f"cannot walk overlay directory: {exc}",
-            path="overlay_dir", code="overlay_integrity_error",
-        ) from None
+    is_junction_custom = getattr(pathlib.Path, "is_junction", None) is not None
 
     entries: list[tuple[str, str]] = []
+    stack: list[tuple[pathlib.Path, str]] = [(resolved_overlay, "")]
     try:
-        for dirpath, dirnames, filenames in os.walk(
-            resolved_overlay, topdown=True, onerror=_on_walk_error, followlinks=False
-        ):
-            cur_dir = pathlib.Path(dirpath)
+        while stack:
+            cur_dir, rel_prefix = stack.pop()
             if is_link(cur_dir) or not cur_dir.resolve().is_relative_to(resolved_overlay):
                 raise so_catalog.Stage0ValidationError(
                     "overlay contains a symlink, junction, or escaping directory",
                     path="overlay_dir", code="overlay_integrity_error",
                 )
-            dirnames.sort()
-            filenames.sort()
-            for dname in dirnames:
-                dpath = cur_dir / dname
-                rel_d = dpath.relative_to(resolved_overlay).as_posix()
-                if is_link(dpath):
-                    raise so_catalog.Stage0ValidationError(
-                        f"overlay subdirectory must not be a symlink or junction: {rel_d}",
-                        path="overlay_dir", code="overlay_integrity_error",
-                    )
-                dst = os.lstat(dpath)
-                if not stat.S_ISDIR(dst.st_mode) or not dpath.resolve().is_relative_to(resolved_overlay):
-                    raise so_catalog.Stage0ValidationError(
-                        f"overlay subdirectory is invalid or escapes overlay: {rel_d}",
-                        path="overlay_dir", code="overlay_integrity_error",
-                    )
-            for fname in filenames:
-                fpath = cur_dir / fname
-                rel_f = fpath.relative_to(resolved_overlay).as_posix()
-                if is_link(fpath):
-                    raise so_catalog.Stage0ValidationError(
-                        f"overlay file must not be a symlink or junction: {rel_f}",
-                        path="overlay_dir", code="overlay_integrity_error",
-                    )
-                fst = os.lstat(fpath)
-                if not stat.S_ISREG(fst.st_mode):
-                    raise so_catalog.Stage0ValidationError(
-                        f"overlay contains non-regular file: {rel_f}",
-                        path="overlay_dir", code="overlay_integrity_error",
-                    )
-                if not fpath.resolve().is_relative_to(resolved_overlay):
-                    raise so_catalog.Stage0ValidationError(
-                        f"overlay file escapes overlay directory: {rel_f}",
-                        path="overlay_dir", code="overlay_integrity_error",
-                    )
-                h_file = hashlib.sha256()
-                with fpath.open("rb") as fh:
-                    while chunk := fh.read(65536):
-                        h_file.update(chunk)
-                entries.append((rel_f, h_file.hexdigest()))
+            dir_items: list[tuple[str, pathlib.Path, str]] = []
+            file_items: list[tuple[str, os.DirEntry[str], str]] = []
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    if de.is_symlink():
+                        raise so_catalog.Stage0ValidationError(
+                            f"overlay entry must not be a symlink or junction: {rel}",
+                            path="overlay_dir", code="overlay_integrity_error",
+                        )
+                    st = de.stat(follow_symlinks=False)
+                    mode = st.st_mode
+                    if stat.S_ISDIR(mode):
+                        dpath = cur_dir / name
+                        if is_link(dpath):
+                            raise so_catalog.Stage0ValidationError(
+                                f"overlay subdirectory must not be a symlink or junction: {rel}",
+                                path="overlay_dir", code="overlay_integrity_error",
+                            )
+                        dir_items.append((name, dpath, rel))
+                    elif stat.S_ISREG(mode):
+                        if is_junction_custom and hasattr(de, "is_junction") and de.is_junction():
+                            raise so_catalog.Stage0ValidationError(
+                                f"overlay file must not be a symlink or junction: {rel}",
+                                path="overlay_dir", code="overlay_integrity_error",
+                            )
+                        file_items.append((name, de, rel))
+                    else:
+                        raise so_catalog.Stage0ValidationError(
+                            f"overlay contains non-regular file: {rel}",
+                            path="overlay_dir", code="overlay_integrity_error",
+                        )
+            dir_items.sort(key=lambda item: item[0], reverse=True)
+            for _, dpath, rel_d in dir_items:
+                stack.append((dpath, rel_d))
+            for _, de, rel_f in file_items:
+                with open(de.path, "rb") as fh:
+                    digest = hashlib.file_digest(fh, "sha256").hexdigest()
+                entries.append((rel_f, digest))
     except OSError as exc:
         raise so_catalog.Stage0ValidationError(
             f"failed reading overlay entry: {exc}",
@@ -210,7 +223,7 @@ def _build_requirements(
             "status": "proposed", "source": source_tag,
         })
     elif base_mem is not None and ic["mode"] != "build_smoke":
-        reqs.append(copy.deepcopy(base_mem))
+        reqs.append(so_catalog._clone_plain(base_mem))
 
     if ic["mode"] == "build_smoke":
         reqs.append({
@@ -228,7 +241,7 @@ def _build_requirements(
             "value": int(ic["context_length"]), "unit": "tokens", "status": "proposed", "source": source_tag,
         })
     elif base_ctx is not None:
-        reqs.append(copy.deepcopy(base_ctx))
+        reqs.append(so_catalog._clone_plain(base_ctx))
 
     base_quals = [
         r for r in ((base_spec.get("contract") or {}).get("requirements") or [])
@@ -256,10 +269,10 @@ def _build_requirements(
             "threshold": str(q_thresh) if q_thresh else "no degradation beyond repeatability spread",
         })
         for extra_q in base_quals[1:]:
-            reqs.append(copy.deepcopy(extra_q))
+            reqs.append(so_catalog._clone_plain(extra_q))
     elif base_quals:
         for bq in base_quals:
-            preserved_q = copy.deepcopy(bq)
+            preserved_q = so_catalog._clone_plain(bq)
             if q_thresh and (len(base_quals) == 1 or so_check.is_unset(preserved_q.get("threshold"))):
                 preserved_q["threshold"] = str(q_thresh)
                 preserved_q["source"] = source_tag
@@ -284,17 +297,17 @@ def _build_requirements(
     else:
         for r in base_spec["contract"]["requirements"]:
             if r.get("kind") in ("report", "objective") and r.get("quantity") in ("ttft", "decode_rate"):
-                reqs.append(copy.deepcopy(r))
+                reqs.append(so_catalog._clone_plain(r))
 
     reqs.append(
-        copy.deepcopy(base_peak) if base_peak else {
+        so_catalog._clone_plain(base_peak) if base_peak else {
             "id": peak_id, "quantity": "peak_memory", "kind": "report", "status": "proposed",
             "source": source_tag, "pool": pool, "accounting_boundary": peak_bound, "workload": "Whole benchmark run.",
         }
     )
     for r in base_spec["contract"]["requirements"]:
         if r.get("kind") == "behavior":
-            reqs.append(copy.deepcopy(r))
+            reqs.append(so_catalog._clone_plain(r))
     return reqs
 
 
@@ -313,7 +326,7 @@ def build_v061_target(
     ic = plan["intent_choices"]
     workspace = ws if ws is not None else so_check.Workspace(base_onto)
     base_tid = sf.get("target")
-    base_spec = copy.deepcopy(workspace.objects.get(base_tid)) if base_tid else None
+    base_spec = so_catalog._clone_plain(workspace.objects.get(base_tid)) if base_tid else None
     if base_spec is None or base_spec.get("kind") != "engine_spec":
         raise so_catalog.Stage0ValidationError(
             f"cannot lower without bound catalog target (got {base_tid!r})",
@@ -329,14 +342,14 @@ def build_v061_target(
     tx_val = FREEDOM_TO_TRANSFORMATIONS.get(str(ic.get("freedom")), "UNSET")
     allowed_tx: Any = "UNSET" if tx_val == "UNSET" else {"value": list(tx_val), "status": "proposed", "resolution": "required", "source": source_tag}
 
-    iface = copy.deepcopy(base_spec.get("interface")) if isinstance(base_spec.get("interface"), dict) else {
+    iface = so_catalog._clone_plain(base_spec.get("interface")) if isinstance(base_spec.get("interface"), dict) else {
         "input": {"modality": "text", "resolution": "required"},
         "output": {"modality": "text", "resolution": "required"},
     }
     st_val = ic.get("streaming")
     iface["streaming"] = {"value": st_val, "status": "proposed", "resolution": "required"} if isinstance(st_val, bool) else "UNSET"
 
-    delivery = copy.deepcopy(base_spec.get("delivery")) if isinstance(base_spec.get("delivery"), dict) else {}
+    delivery = so_catalog._clone_plain(base_spec.get("delivery")) if isinstance(base_spec.get("delivery"), dict) else {}
     delivery["deliverables"] = [{"item": d, "resolution": "required"} for d in (ic.get("deliverables") or [])]
 
     title_line = so_security.scrub_text(" ".join(plan["raw_text"].splitlines()[:1]))[:120]
@@ -348,8 +361,8 @@ def build_v061_target(
     spec = {
         "kind": "engine_spec", "id": spec_id, "title": title_line, "spec_level": "target",
         "ontology_version": str(base_spec.get("ontology_version") or "0.6.1"),
-        "given": copy.deepcopy(base_spec["given"]),
-        "boundary": copy.deepcopy(base_spec.get("boundary") or default_boundary),
+        "given": so_catalog._clone_plain(base_spec["given"]),
+        "boundary": so_catalog._clone_plain(base_spec.get("boundary") or default_boundary),
         "interface": iface,
         "execution": "open", "state": "open", "composition": "open", "policy": "open", "binding": "open",
         "contract": {
@@ -381,11 +394,11 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
     clean_opts = so_catalog.validate_compile_options(plan.get("compile_options"))
     exec_constraints: dict[str, Any] = {}
     if isinstance(plan.get("execution_constraints"), dict):
-        exec_constraints.update(copy.deepcopy(plan["execution_constraints"]))
+        exec_constraints.update(so_catalog._clone_plain(plan["execution_constraints"]))
     if clean_opts:
         for ec_key in ("dimension_shape", "parent_winner"):
             if ec_key in clean_opts and clean_opts[ec_key] is not None and ec_key not in exec_constraints:
-                exec_constraints[ec_key] = copy.deepcopy(clean_opts[ec_key])
+                exec_constraints[ec_key] = so_catalog._clone_plain(clean_opts[ec_key])
     doc: dict[str, Any] = {
         "schema": "intent.task-input/1",
         "task_id": plan["slug"],
@@ -403,8 +416,7 @@ def build_task_input(plan: dict[str, Any], spec_id: str, base_onto: pathlib.Path
         **({"execution_constraints": exec_constraints} if exec_constraints else {}),
     }
     schema_path = base_onto / "compiler" / "references" / "task-input.schema.json"
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    errs = list(jsonschema.Draft202012Validator(schema).iter_errors(doc))
+    errs = list(_task_input_validator(schema_path).iter_errors(doc))
     if errs:
         raise so_catalog.Stage0ValidationError(f"invalid intent.task-input/1: {errs[0].message}", code="task_input_schema_error")
     return so_security.scrub_host_info(doc)
@@ -431,7 +443,7 @@ def _strip_spec_id_from_file(existing: pathlib.Path, target_id: str) -> None:
         existing.unlink()
     else:
         existing.write_text(
-            yaml.safe_dump_all(remaining, sort_keys=False, allow_unicode=True, width=4096),
+            yaml.dump_all(remaining, Dumper=so_catalog._YAML_DUMPER, sort_keys=False, allow_unicode=True, width=4096),
             encoding="utf-8", newline="\n",
         )
 
@@ -504,10 +516,11 @@ def materialize_overlay(
 
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
     # Keep validation/ because ground_core/check_core read pinned engine inventories there; skip runs/.
+    # Never hardlink: callers/tests may mutate overlay files in place and expect zero mutation to base_onto.
     for sub in OVERLAY_COPY_SUBDIRS:
         src = base_onto / sub
         if src.exists():
-            shutil.copytree(src, overlay_dir / sub, dirs_exist_ok=True, ignore=ignore)
+            shutil.copytree(src, overlay_dir / sub, dirs_exist_ok=True, ignore=ignore, copy_function=shutil.copyfile)
     comp_src = base_onto / "compiler"
     if comp_src.is_dir():
         comp_dst = overlay_dir / "compiler"
@@ -516,9 +529,9 @@ def materialize_overlay(
             if item.name in ("examples", "__pycache__"):
                 continue
             if item.is_dir():
-                shutil.copytree(item, comp_dst / item.name, dirs_exist_ok=True, ignore=ignore)
+                shutil.copytree(item, comp_dst / item.name, dirs_exist_ok=True, ignore=ignore, copy_function=shutil.copyfile)
             elif item.suffix not in (".pyc", ".pyo"):
-                shutil.copy2(item, comp_dst / item.name)
+                shutil.copyfile(item, comp_dst / item.name)
 
     examples_dir = overlay_dir / "examples"
     if examples_dir.is_dir():
@@ -535,7 +548,7 @@ def materialize_overlay(
                 and ref_id in ws.objects
                 and (ref_id in dynamic_ids or ref_id not in ws.files)
             ):
-                ref_doc = so_security.scrub_host_info(copy.deepcopy(ws.objects[ref_id]))
+                ref_doc = so_security.scrub_host_info(so_catalog._clone_plain(ws.objects[ref_id]))
                 if so_security.contains_host_path(ref_doc):
                     raise so_catalog.Stage0ValidationError(
                         f"dynamic ontology object '{ref_id}' contains a local host path",

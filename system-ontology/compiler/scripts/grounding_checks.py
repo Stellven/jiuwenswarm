@@ -5,13 +5,46 @@ Imported by both ``assemble_core.py`` and ``check_core.py``; imports nothing fro
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
 import re
+import threading
 
 import yaml
 
 _YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_DIGITS_RE = re.compile(r'[0-9]+')
+_SHARD_PROP_RE = re.compile(r'shard_(\d+)_(name|bytes|size|sha256)')
+_U_ID_RE = re.compile(r'\bU-[a-z0-9-]+\b')
+_YAML_CACHE_LOCK = threading.Lock()
+_YAML_CACHE: dict[tuple[str, str], object] = {}
+
+
+@functools.lru_cache(maxsize=256)
+def _req_id_re(rid: str) -> re.Pattern[str]:
+    return re.compile(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])')
+
+
+@functools.lru_cache(maxsize=32)
+def _compiled_taut_patterns(pats: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pat, re.I) for pat in pats)
+
+
+def _load_yaml_cached(path):
+    raw = path.read_bytes()
+    key = (str(path), hashlib.sha256(raw).hexdigest())
+    with _YAML_CACHE_LOCK:
+        cached = _YAML_CACHE.get(key)
+        if cached is not None:
+            return cached
+    loaded = yaml.load(raw.decode('utf-8'), Loader=_YAML_LOADER)
+    with _YAML_CACHE_LOCK:
+        if len(_YAML_CACHE) >= 128:
+            _YAML_CACHE.clear()
+        _YAML_CACHE[key] = loaded
+    return loaded
 ARM_ROLES = frozenset({'stock', 'candidate', 'parent', 'cross_quant_reference'})
 REF_ARM_ROLES = frozenset({'stock', 'parent', 'cross_quant_reference'})
 _SEMANTIC_EXPLICIT_ROLES = frozenset({
@@ -68,7 +101,7 @@ def dimension_shape_error(val):
             return None
         if not (_DIM_X_RE.fullmatch(val) or _DIM_SPACE_RE.fullmatch(val)):
             return f'invalid dimension_shape {val!r}; expected "auto" or positive integer axes like "4x4x4", "2x8", or "4 4 4"'
-        tokens = re.findall(r'[0-9]+', val)
+        tokens = _DIGITS_RE.findall(val)
         max_digits = len(str(MAX_DELIVERIES))
         prod = 1
         for tok in tokens:
@@ -111,7 +144,7 @@ def _matrix_covers_minimum(contract, minimum):
     if isinstance(shape, str) and _DIM_AUTO_RE.fullmatch(shape):
         return type(minimum) is int and 1 <= minimum <= MAX_DELIVERIES
     try:
-        widths = shape.values() if isinstance(shape, dict) else map(int, re.findall(r'[0-9]+', shape))
+        widths = shape.values() if isinstance(shape, dict) else map(int, _DIGITS_RE.findall(shape))
         return math.prod(widths) >= minimum
     except ValueError:
         # An axis may exceed Python's decimal conversion limit.
@@ -181,7 +214,7 @@ def obligation_referenced_reqs(ob, reqs_by_id):
         rid for rid in (ob.get('deliverable') or {}).get('verifies', []) if rid in reqs_by_id
     }
     txt = str(ob.get('observe', '')) + ' ' + str((ob.get('bound') or {}).get('against', ''))
-    o_reqs.update(rid for rid in reqs_by_id if re.search(r'(?<![\w-])' + re.escape(rid) + r'(?![\w-])', txt))
+    o_reqs.update(rid for rid in reqs_by_id if rid in txt and _req_id_re(rid).search(txt))
     return o_reqs
 
 
@@ -445,7 +478,7 @@ def extract_onto_pack(model_obj):
     pt = str(model_obj.get('physical_target') or stmts.get('physical_target') or '').strip()
     shards = {}
     for prop, val in stmts.items():
-        match = re.fullmatch(r'shard_(\d+)_(name|bytes|size|sha256)', prop)
+        match = _SHARD_PROP_RE.fullmatch(prop)
         if match:
             shards.setdefault(match.group(1), {})[match.group(2)] = val
     raw_files = mp.get('files') or model_obj.get('files') or (
@@ -814,7 +847,7 @@ def find_engine_doc(dirs, engine_name, norm_eng, revision, *, is_map=False, inv_
         for path in sorted(directory.glob('check-*.yaml' if is_map else '*.yaml')):
             if not is_map and path.name.startswith('check-'):
                 continue
-            loaded = yaml.load(path.read_text(encoding='utf-8'), Loader=_YAML_LOADER)
+            loaded = _load_yaml_cached(path)
             if not isinstance(loaded, dict):
                 continue
             eng = str(loaded.get('engine', ''))
@@ -1046,7 +1079,7 @@ def check_arms_block(c, meas, KIND, checks, optional, undecided, bad, *, has_gro
     role_tagged = any('role' in a for a in arms)
     if role_tagged and not all('role' in a for a in arms):
         bad('KIND', '/measurement/arms', 'either every arm or no arm must carry an explicit role')
-    taut = [re.compile(pat, re.I) for pat in checks.get('tautological_settings_patterns', [])]
+    taut = _compiled_taut_patterns(tuple(checks.get('tautological_settings_patterns', [])))
     arm_u_refs = set()
     solo_arms = [] if role_tagged else [a['id'] for a in arms if a['id'].startswith('on-')]
     mdl = c['subject']['model']
@@ -1073,7 +1106,7 @@ def check_arms_block(c, meas, KIND, checks, optional, undecided, bad, *, has_gro
             )
             if arm['is'] != exp_is:
                 bad('SOURCE', f'/measurement/arms/{i}/is', f'arm text does not match expected text for {aid}')
-        u_in_s = re.findall(r'\bU-[a-z0-9-]+\b', arm['settings'])
+        u_in_s = _U_ID_RE.findall(arm['settings'])
         for uid in u_in_s:
             arm_u_refs.add(uid)
             if uid not in undecided:

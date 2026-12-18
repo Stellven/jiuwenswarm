@@ -12,6 +12,7 @@ Executes the real 4-step System Ontology compilation pipeline with zero mocked g
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
@@ -21,6 +22,7 @@ import functools
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import math
 import os
@@ -34,6 +36,18 @@ from typing import Any
 import uuid
 
 import yaml
+
+_YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, 'CSafeDumper', yaml.SafeDumper)
+
+
+class _FastPlainDumper(_YAML_DUMPER):
+    def ignore_aliases(self, data):
+        return True
+
+
+def _fast_dump_yaml(data: Any) -> str:
+    return yaml.dump(data, Dumper=_FastPlainDumper, sort_keys=False, default_flow_style=None, width=100000, allow_unicode=True)
 
 from .redact import sanitize
 from . import ai_planner, footage, model_catalog, requirements as req
@@ -146,6 +160,41 @@ _DOCTOR_CACHE_LOCK = threading.Lock()
 _DOCTOR_CACHE: dict[tuple[str, str, str], Future[dict[str, Any]]] = {}
 _SYSTEM_PROMPT_CACHE_LOCK = threading.Lock()
 _SYSTEM_PROMPT_CACHE: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+_VALIDATOR_CACHE_LOCK = threading.Lock()
+_COMPILE_OPTS_SCHEMA_CACHE: dict[tuple[str, str], tuple[tuple[str, ...], Any]] = {}
+_CONTRACT_SCHEMA_CACHE: dict[tuple[str, str], Any] = {}
+_INPROC_LOAD_LOCK = threading.Lock()
+_INPROC_STDIO_LOCK = threading.RLock()
+_INPROC_BUNDLE: dict[str, Any] | None = None
+
+
+@contextlib.contextmanager
+def _inproc_stdio_guard(ground: Any = None, check_core: Any = None):
+    """Serialize process-global sys.stdout/sys.stderr redirection across in-process compiler modules."""
+    g_lock = getattr(ground, '_STDIO_LOCK', None)
+    c_lock = getattr(check_core, '_CMD_CHECK_LOCK', None)
+    with _INPROC_STDIO_LOCK:
+        with (g_lock if g_lock is not None else contextlib.nullcontext()):
+            with (c_lock if c_lock is not None else contextlib.nullcontext()):
+                yield
+_INPROC_GUARD_FILES = (
+    'compiler/intent_compile.py',
+    'compiler/scripts/ground_core.py',
+    'compiler/scripts/assemble_core.py',
+    'compiler/scripts/check_core.py',
+    'compiler/scripts/grounding_checks.py',
+    'compiler/scripts/sheet_core.py',
+    'compiler/scripts/repo_policy.py',
+    'compiler/references/checks.yaml',
+    'compiler/references/decision.schema.json',
+    'compiler/references/contract.schema.json',
+    'compiler/references/task-input.schema.json',
+    'compiler/references/resource-digest.schema.json',
+    'tools/so_check.py',
+    'tools/so_binding.py',
+    'tools/so_packs.py',
+    'tools/so_security.py',
+)
 _FINGERPRINT_SKIP_DIRS = frozenset({'.git', '__pycache__', 'validation', '.pytest_cache'})
 _FINGERPRINT_SUFFIXES = frozenset({'.yaml', '.yml', '.json', '.py', '.md'})
 
@@ -179,24 +228,32 @@ def _ontology_fingerprint(onto: Path) -> str:
     if not onto.is_dir():
         return 'missing'
     entries: list[tuple[str, str]] = []
-    compiler_dir = onto / 'compiler'
-    for dirpath, dirnames, filenames in os.walk(onto):
-        current = Path(dirpath)
-        skip_examples = current == compiler_dir
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in _FINGERPRINT_SKIP_DIRS and not (skip_examples and d == 'examples')
-        )
-        for fname in sorted(filenames):
-            fpath = current / fname
-            if fpath.suffix.lower() not in _FINGERPRINT_SUFFIXES:
-                continue
-            try:
-                digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            except OSError:
-                continue
-            rel = fpath.relative_to(onto).as_posix()
-            entries.append((rel, digest))
+    stack: list[tuple[str, str]] = [(str(onto), '')]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        is_compiler_dir = rel_prefix == 'compiler'
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    rel = f'{rel_prefix}/{name}' if rel_prefix else name
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            if name in _FINGERPRINT_SKIP_DIRS or (is_compiler_dir and name == 'examples'):
+                                continue
+                            stack.append((de.path, rel))
+                        else:
+                            dot = name.rfind('.')
+                            if dot < 0 or name[dot:].lower() not in _FINGERPRINT_SUFFIXES:
+                                continue
+                            with open(de.path, 'rb') as fh:
+                                digest = hashlib.file_digest(fh, 'sha256').hexdigest()
+                            entries.append((rel, digest))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    entries.sort()
     hasher = hashlib.sha256()
     for rel, digest in entries:
         hasher.update(f'{rel}\0{digest}\n'.encode('utf-8'))
@@ -294,6 +351,525 @@ def read_run_text(path: Path) -> str | None:
     return None
 
 
+def _file_sha256(path: Path) -> str | None:
+    try:
+        with open(path, 'rb') as fh:
+            return hashlib.file_digest(fh, 'sha256').hexdigest()
+    except OSError:
+        return None
+
+
+def _get_inproc_bundle() -> dict[str, Any] | None:
+    """Lazily load bundled compiler & tool modules and record their exact SHA-256 digests."""
+    global _INPROC_BUNDLE
+    if _INPROC_BUNDLE is not None:
+        return _INPROC_BUNDLE
+    with _INPROC_LOAD_LOCK:
+        if _INPROC_BUNDLE is not None:
+            return _INPROC_BUNDLE
+        bundled = _bundled_ontology_root()
+        digests: dict[str, str] = {}
+        for rel in _INPROC_GUARD_FILES:
+            dig = _file_sha256(bundled / rel)
+            if dig is None:
+                return None
+            digests[rel] = dig
+        scripts_dir = str((bundled / 'compiler' / 'scripts').resolve())
+        tools_dir = str((bundled / 'tools').resolve())
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import assemble_core  # type: ignore[import-not-found]
+        import check_core  # type: ignore[import-not-found]
+        import ground_core  # type: ignore[import-not-found]
+        import sheet_core  # type: ignore[import-not-found]
+        import so_catalog  # type: ignore[import-not-found]
+        intent_compile_mod = _load_script((bundled / 'compiler' / 'intent_compile.py').resolve())
+        _INPROC_BUNDLE = {
+            'bundled': bundled,
+            'digests': digests,
+            'intent_compile': intent_compile_mod,
+            'ground_core': ground_core,
+            'assemble_core': assemble_core,
+            'check_core': check_core,
+            'sheet_core': sheet_core,
+            'so_catalog': so_catalog,
+        }
+        return _INPROC_BUNDLE
+
+
+def _inproc_bundle_matches(base: Path) -> dict[str, Any] | None:
+    """Return loaded in-process compiler bundle ONLY when every script/reference in ``base`` matches SHA-256."""
+    if os.environ.get('FACTORY_INTENT_CLI_SUBPROCESS') == '1':
+        return None
+    bundle = _get_inproc_bundle()
+    if bundle is None:
+        return None
+    expected = bundle['digests']
+    for rel, exp_dig in expected.items():
+        if _file_sha256(base / rel) != exp_dig:
+            return None
+    return bundle
+
+
+def _build_inproc_parser(default_onto: str) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog='intent_compile.py', add_help=False)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p_doc = sub.add_parser('doctor', add_help=False)
+    p_doc.add_argument('--ontology', default=default_onto)
+    p_doc.add_argument('--target', default=DEFAULT_TARGET)
+
+    p_grd = sub.add_parser('ground', add_help=False)
+    src_g = p_grd.add_mutually_exclusive_group(required=True)
+    src_g.add_argument('--task-dir')
+    src_g.add_argument('--input')
+    src_g.add_argument('--text')
+    p_grd.add_argument('--out-dir', required=True)
+    p_grd.add_argument('--id', default=None)
+    p_grd.add_argument('--ontology', default=default_onto)
+    p_grd.add_argument('--target', default=None)
+    p_grd.add_argument('--repo', default=None)
+    p_grd.add_argument('--revision', default=None)
+    p_grd.add_argument('--doc', action='append', default=[])
+    p_grd.add_argument('--dataset', action='append', default=[])
+    p_grd.add_argument('--code-dir', default=None)
+    p_grd.add_argument('--pack', action='append', default=[])
+    p_grd.add_argument('--reference-pack', default=None)
+    p_grd.add_argument('--parent-commit', default=None)
+    p_grd.add_argument('--parent-run', default=None)
+    p_grd.add_argument('--parent-tree', default=None)
+    p_grd.add_argument('--parent-engine-identity', default=None)
+    p_grd.add_argument('--parent-report-ref', default=None)
+    p_grd.add_argument('--stock-report-ref', default=None)
+    p_grd.add_argument('--shared-stock-policy', default=None)
+    p_grd.add_argument('--physical-target', default=None)
+    p_grd.add_argument('--delivery-mode', choices=['source_only', 'built'], default=None)
+    p_grd.add_argument('--delivery-count', type=int, default=None)
+    p_grd.add_argument('--min-deliveries', type=int, default=None)
+    p_grd.add_argument('--max-deliveries', type=int, default=None)
+    p_grd.add_argument('--dimension-shape', default=None)
+    p_grd.add_argument('--parent-winner', default=None)
+
+    p_typ = sub.add_parser('type', add_help=False)
+    p_typ.add_argument('ids', nargs='+')
+    p_typ.add_argument('--ontology', default=default_onto)
+
+    p_rd = sub.add_parser('read-doc', add_help=False)
+    p_rd.add_argument('doc_id')
+    p_rd.add_argument('--work-dir', required=True)
+    p_rd.add_argument('--chunk', default=None)
+    p_rd.add_argument('--offset', type=int, default=None)
+    p_rd.add_argument('--limit', type=int, default=None)
+
+    p_cd = sub.add_parser('check-digest', add_help=False)
+    p_cd.add_argument('--work-dir', required=True)
+    p_cd.add_argument('--digest', required=True, nargs='+')
+    p_cd.add_argument('--strict', action='store_true')
+
+    p_ver = sub.add_parser('verify', add_help=False)
+    p_ver.add_argument('--work-dir', required=True)
+    p_ver.add_argument('--ontology', default=None)
+    p_ver.add_argument('--target', default=None)
+    p_ver.add_argument('--strict-docs', action='store_true')
+    p_ver.add_argument('--allow-undigested-docs', action='store_true')
+    return ap
+
+
+def _spec_has_relative_path(spec: str) -> bool:
+    lhs, sep, rhs = spec.partition('=')
+    raw_p = rhs if (sep and lhs and '/' not in lhs and '\\' not in lhs) else spec
+    return not Path(raw_p).is_absolute()
+
+
+def _inproc_ingestion_guard(ic_mod: Any, work: Path, strict_docs: bool, allow_undigested: bool) -> tuple[int, list[str]]:
+    lines: list[str] = []
+    chunk_files = sorted((work / 'extracted_docs').glob('*.chunks.json'))
+    if not chunk_files:
+        return 0, lines
+    if allow_undigested:
+        lines.append('[WARN] [INGESTION_GUARD] bypassed via --allow-undigested-docs')
+        return 0, lines
+    blocked = False
+    for chunk_file in chunk_files:
+        doc_id = chunk_file.name.removesuffix('.chunks.json')
+        chunks_sha = ic_mod._chunks_sha256(chunk_file)
+        try:
+            chunks = json.loads(chunk_file.read_text(encoding='utf-8'))['chunks']
+            hard_signal_ids = [c['chunk_id'] for c in chunks if c['hard_signal_count'] >= 2]
+            chunk_ids = {c['chunk_id'] for c in chunks}
+        except (ValueError, KeyError, TypeError):
+            chunk_ids = set()
+            hard_signal_ids = []
+        receipt = ic_mod._fresh_state(chunk_file, 'receipt', chunks_sha)
+        if not ic_mod._valid_receipt(receipt, doc_id):
+            receipt = {}
+        read = ic_mod._read_chunk_ids(chunk_file, chunks_sha)
+        if not chunk_ids or not (receipt or chunk_ids <= read):
+            lines.append(
+                f'[INGESTION_GUARD] Tier-1 chunked document "{doc_id}" has not been digested '
+                f'(run check-digest) or fully read (run read-doc) for the current ground snapshot.'
+            )
+            blocked = True
+            continue
+        unread = [c for c in hard_signal_ids if c not in (read | set(receipt.get('covered_chunks') or []))]
+        if unread:
+            lines.append(
+                f'[WARN] [INGESTION_GUARD] "{doc_id}" has unread hard-signal chunk(s): '
+                f'{", ".join(unread)} (inspect with read-doc or pass --strict-docs to gate)'
+            )
+            blocked = blocked or strict_docs
+    return (1 if blocked else 0), lines
+
+
+def _inproc_doctor(ns: argparse.Namespace, bundle: dict[str, Any], base: Path) -> tuple[int, str, str]:
+    ground = bundle['ground_core']
+    check_core = bundle['check_core']
+    refs_dir = base / 'compiler' / 'references'
+    lines: list[str] = [f'Python: {sys.version.split()[0]}']
+    ok = True
+    for pkg in ('yaml', 'jsonschema'):
+        try:
+            __import__(pkg)
+            lines.append(f'Package {pkg}: ok')
+        except ImportError:
+            lines.append(f'Package {pkg}: MISSING')
+            ok = False
+    try:
+        __import__('pypdf')
+        lines.append('Package pypdf (optional, for .pdf inputs): ok')
+    except ImportError:
+        lines.append('Package pypdf (optional, for .pdf inputs): MISSING (non-blocking; install pypdf if passing .pdf docs)')
+    onto = Path(ns.ontology).resolve()
+    nt_file = onto / 'ontology' / 'node-types.draft.yaml'
+    lines.append(f'Ontology dir: {onto} ({"ok" if nt_file.exists() else "MISSING node-types.draft.yaml"})')
+    if not nt_file.exists():
+        ok = False
+    for ref in ('checks.yaml', 'decision.schema.json', 'contract.schema.json', 'task-input.schema.json', 'resource-digest.schema.json'):
+        p = refs_dir / ref
+        lines.append(f'Reference {ref}: {"ok" if p.exists() else "MISSING"}')
+        if not p.exists():
+            ok = False
+    if ok:
+        so_catalog = bundle['so_catalog']
+        ws_state = check_core._cached_workspace_state(onto)
+        ws_src = ws_state['ws']
+        if ns.target in ws_src.objects:
+            ws_local = ws_state['so_check'].Workspace.__new__(ws_state['so_check'].Workspace)
+            ws_local.root = ws_src.root
+            ws_local.schema = ws_src.schema
+            ws_local.quantities = ws_src.quantities
+            ws_local.rules = ws_src.rules
+            ws_local.predicates = ws_src.predicates
+            ws_local.objects = dict(ws_src.objects)
+            ws_local.objects[ns.target] = so_catalog._clone_plain(ws_src.objects[ns.target])
+            ws_local.files = dict(ws_src.files)
+            ws_local.load_errors = list(ws_src.load_errors)
+            with _inproc_stdio_guard(ground, check_core):
+                so_text = ground.run_so_check(onto, ns.target, ws=ws_local)
+            concl, findings, _ = ground.parse_so_check(so_text)
+            schema_findings = [f for f in findings if f['kind'] == 'schema']
+            if schema_findings:
+                lines.append(f'Target {ns.target}: INVALID ({len(schema_findings)} ontology schema findings)')
+                for f in schema_findings:
+                    lines.append(f"  [schema] {f['path']}: {f['says']}")
+                ok = False
+            else:
+                lines.append(f'Target {ns.target}: ok ({concl})')
+        else:
+            lines.append(f'Target {ns.target}: NOT FOUND in workspace')
+            ok = False
+    lines.append('READY' if ok else 'NOT READY')
+    return (0 if ok else 2), '\n'.join(lines) + '\n', ''
+
+
+def _inproc_ground(ns: argparse.Namespace, bundle: dict[str, Any], base: Path) -> tuple[int, str, str] | None:
+    if ns.task_dir and not Path(ns.task_dir).is_absolute():
+        return None
+    if ns.input and not Path(ns.input).is_absolute():
+        return None
+    if not Path(ns.out_dir).is_absolute():
+        return None
+    if ns.code_dir and _spec_has_relative_path(ns.code_dir):
+        return None
+    if any(_spec_has_relative_path(s) for s in (ns.doc or [])) or any(_spec_has_relative_path(s) for s in (ns.dataset or [])):
+        return None
+
+    ic_mod = bundle['intent_compile']
+    ground = bundle['ground_core']
+    check_core = bundle['check_core']
+    so_catalog = bundle['so_catalog']
+
+    onto = Path(ns.ontology).resolve()
+    work = Path(ns.out_dir).resolve()
+    ws_state = check_core._cached_workspace_state(onto)
+    ws_src = ws_state['ws']
+    # Ground only reads ws (except transient _derived_budgets on the chosen target spec); shallow-copying
+    # the workspace shell + objects dict avoids cloning immutable schema/model trees on every call.
+    ws = ws_state['so_check'].Workspace.__new__(ws_state['so_check'].Workspace)
+    ws.root = ws_src.root
+    ws.schema = ws_src.schema
+    ws.quantities = ws_src.quantities
+    ws.rules = ws_src.rules
+    ws.predicates = ws_src.predicates
+    ws.objects = dict(ws_src.objects)
+    ws.files = dict(ws_src.files)
+    ws.load_errors = list(ws_src.load_errors)
+
+    raw = None
+    base_dir = base.parent.resolve()
+    inferred_id = ns.id
+    task_resources: dict[str, Any] = {}
+    out_lines: list[str] = []
+
+    try:
+        if ns.task_dir:
+            tdir = Path(ns.task_dir).resolve()
+            if not tdir.is_dir():
+                raise ground.PreflightError(f'--task-dir does not exist or is not a directory: {ns.task_dir}')
+            task_json = tdir / 'task.json'
+            if not task_json.is_file():
+                raise ground.PreflightError(f'missing task.json inside --task-dir: {tdir.name}')
+            raw = json.loads(task_json.read_text(encoding='utf-8'))
+            base_dir = tdir
+            if raw.get('schema') == 'intent.task-input/1' or (raw.get('format') != 'factory.task-input/1' and 'description' not in raw):
+                ground.validate_task_input(raw)
+            if 'resources' not in raw or raw.get('resources') is None:
+                task_resources = ground.discover_task_dir_resources(tdir)
+            else:
+                task_resources = dict(raw.get('resources') or {})
+        elif ns.input:
+            raw_path = Path(ns.input).resolve()
+            if not raw_path.is_file():
+                raise ground.PreflightError(f'--input file not found: {ns.input}')
+            raw = json.loads(raw_path.read_text(encoding='utf-8'))
+            base_dir = raw_path.parent
+            if raw.get('schema') == 'intent.task-input/1':
+                ground.validate_task_input(raw)
+                task_resources = dict(raw.get('resources') or {})
+            else:
+                fallback_slug = re.sub(r'[^a-z0-9-]+', '-', raw_path.stem.lower()).strip('-') or 'request'
+                inferred_id = ns.id or (None if raw.get('requirements_id') else fallback_slug)
+        else:
+            raw = ns.text
+
+        ground.check_request_prose(raw)
+
+        so_packs = ic_mod._load_so_packs()
+        pack_catalog = so_packs.load_pack_catalog()
+        grounding_input = raw
+        if isinstance(raw, dict) and raw.get('schema') == 'intent.task-input/1':
+            grounding_input = {**raw, **raw.get('compile_options', {})}
+        pack_ctx, pack_clarification = ic_mod._prepare_pack_grounding(ns, grounding_input, so_packs, pack_catalog, ground)
+        if pack_clarification is not None:
+            return 2, '', json.dumps(pack_clarification, indent=2, ensure_ascii=False) + '\n'
+
+        target_id, clarification = ic_mod._resolve_target_binding(ns, raw, ws, ground, pack_ctx=pack_ctx, so_packs=so_packs, catalog=pack_catalog)
+        if clarification is not None:
+            return 2, '', json.dumps(clarification, indent=2, ensure_ascii=False) + '\n'
+
+        target_obj = so_catalog._clone_plain(ws.objects[target_id])
+        ws.objects[target_id] = target_obj
+        grounding_payload = ic_mod._build_grounding_payload(ns, grounding_input, target_id, target_obj, pack_ctx, so_packs, pack_catalog, ground)
+
+        cli_docs = [dict(ground.parse_doc_spec(s), _base_dir=base_dir) for s in (ns.doc or [])]
+        cli_datasets = [dict(ground.parse_dataset_spec(s), _base_dir=base_dir) for s in (ns.dataset or [])]
+        cli_code_dir = dict(ground.parse_code_dir_spec(ns.code_dir), _base_dir=base_dir) if ns.code_dir else None
+        merged_docs = [dict(d, _base_dir=base_dir) for d in (task_resources.get('documents') or [])] + cli_docs
+        merged_datasets = [dict(d, _base_dir=base_dir) for d in (task_resources.get('datasets') or [])] + cli_datasets
+        merged_code_dir = cli_code_dir or (dict(task_resources['code_dir'], _base_dir=base_dir) if task_resources.get('code_dir') else None)
+        ws_res, usr_res, provided_needs, res_bindings, preflight_warnings, doc_extracts = ground.preflight_resources(
+            {'documents': merged_docs, 'datasets': merged_datasets, 'code_dir': merged_code_dir},
+            base_dir=base_dir, target_obj=target_obj, ws=ws,
+        )
+        cli_warnings = []
+        eff_rev = ns.revision or (ns.parent_commit if ns.text is not None and not merged_code_dir else None)
+        if ns.text is not None and not eff_rev and merged_code_dir is None:
+            cli_warnings.append(
+                'Quick --text mode used without --revision or --code-dir; falling back to default engine revision 9048bad8. '
+                'Pass --revision <sha> or --code-dir <dir> (or use intent.task-input/1) for explicit revision pinning.'
+            )
+        norm, req_id = ground.normalize_request(
+            raw, ws, target_id, req_id=inferred_id, engine_repo=ns.repo, engine_rev=eff_rev, workspace_resources=ws_res,
+        )
+        if grounding_payload:
+            from grounding_checks import parent_revision_disagrees  # type: ignore[import-not-found]
+            provenance = grounding_payload.get('provenance', {})
+            parent = provenance.get('parent', {})
+            source = norm.get('source', {})
+            stock_revision = provenance.get('stock_revision') or source.get('stock_revision') or parent.get('stock_revision')
+            if parent_revision_disagrees(source.get('revision'), parent.get('commit'), stock_revision):
+                raise ground.PreflightError('parent_commit must match the complete pinned engine revision when the engine is not stock')
+            if ns.text is not None and not ns.id:
+                identity = json.dumps([norm, grounding_payload], sort_keys=True, ensure_ascii=False)
+                suffix = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+                req_id = target_id.removeprefix('spec/').removesuffix('/target') + '-' + suffix
+            norm['grounding'] = grounding_payload
+            if grounding_payload.get('delivery'):
+                norm['delivery'] = dict(grounding_payload['delivery'])
+            if grounding_payload.get('execution_constraints'):
+                norm.setdefault('constraints', {}).update(grounding_payload['execution_constraints'])
+    except (ground.PreflightError, json.JSONDecodeError) as exc:
+        return 1, '', f'[ERROR] {exc}\n'
+
+    req_id = re.sub(r'[^a-z0-9-]+', '-', str(req_id).lower()).strip('-') or 'request'
+    work.mkdir(parents=True, exist_ok=True)
+    req_out = work / 'request.json'
+    ic_mod._write_atomic(req_out, json.dumps(norm, indent=2, ensure_ascii=False) + '\n')
+    meta_out = work / 'meta.json'
+    meta_obj: dict[str, Any] = {'request_id': req_id, 'target': target_id, 'ontology': str(onto)}
+    if res_bindings:
+        meta_obj['resource_bindings'] = res_bindings
+    if grounding_payload:
+        meta_meta = {
+            k: grounding_payload[k]
+            for k in ('physical_target', 'provenance', 'measurement', 'delivery', 'features', 'execution_constraints')
+            if k in grounding_payload
+        }
+        if isinstance(grounding_payload.get('model'), dict):
+            meta_meta.update({
+                mk: grounding_payload['model'][mk]
+                for mk in ('pack_id', 'quant', 'recipe', 'pack_manifest_sha256', 'files', 'packs', 'reference_pack')
+                if mk in grounding_payload['model']
+            })
+        meta_obj['grounding'] = meta_meta
+    ic_mod._write_atomic(meta_out, json.dumps(meta_obj, indent=2, ensure_ascii=False) + '\n')
+    chunk_files = ground.write_doc_chunks(work, {d: x['chunks'] for d, x in doc_extracts.items() if x['chunks']})
+    ground_out = work / 'ground.yaml'
+    with _inproc_stdio_guard(ground, check_core):
+        pkt, text = ground.build_packet(
+            onto, target_id, req_out, ws=ws, user_resources=usr_res,
+            provided_needs=provided_needs, extra_warnings=preflight_warnings,
+            doc_texts={d: x['text'] for d, x in doc_extracts.items()},
+        )
+    if grounding_payload:
+        pkt['grounding'] = grounding_payload
+        text = _fast_dump_yaml(pkt)
+    ic_mod._write_atomic(ground_out, text)
+    out_lines.append(f'wrote {req_out}')
+    out_lines.append(f'wrote {ground_out} ({len(text.splitlines())} lines) | request_id={req_id}')
+    for cf in chunk_files:
+        n_chunks = len(doc_extracts[cf.name.removesuffix('.chunks.json')]['chunks']['chunks'])
+        out_lines.append(f'wrote {cf} ({n_chunks} chunks) | needs_digest: read with `read-doc`, validate digests with `check-digest`')
+    for w in cli_warnings:
+        out_lines.append(f'[WARN] {w}')
+    for w in pkt.get('warnings') or []:
+        out_lines.append(f'[WARN] {w}')
+    return 0, '\n'.join(out_lines) + '\n', ''
+
+
+def _try_run_cli_inprocess(
+    cmd: list[str],
+    args: list[str],
+    base: Path,
+    cancel_event: threading.Event | None,
+) -> subprocess.CompletedProcess[str] | None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelledError('Intent compilation cancelled')
+    if not args or args[0] not in ('doctor', 'type', 'ground', 'verify', 'read-doc', 'check-digest'):
+        return None
+    bundle = _inproc_bundle_matches(base)
+    if bundle is None:
+        return None
+    parser = _build_inproc_parser(str(base))
+    ic_mod = bundle['intent_compile']
+    ground = bundle['ground_core']
+    asm = bundle['assemble_core']
+    check_core = bundle['check_core']
+    sheet = bundle['sheet_core']
+    try:
+        err_sink = io.StringIO()
+        with _inproc_stdio_guard(ground, check_core), contextlib.redirect_stderr(err_sink):
+            ns = parser.parse_args(args)
+    except SystemExit:
+        return None
+
+    try:
+        if ns.cmd == 'type':
+            onto = Path(ns.ontology).resolve()
+            nt_doc, _, _ = check_core._cached_node_types(onto)
+            id_set = set(ns.ids)
+            found = [t for t in nt_doc['types'] if t['id'] in id_set]
+            missing = sorted(id_set - {t['id'] for t in found})
+            out_txt = _fast_dump_yaml({'effect_levels': nt_doc['effect_levels'], 'missing': missing, 'types': found}) + '\n'
+            return subprocess.CompletedProcess(cmd, 0, out_txt, '')
+
+        if ns.cmd == 'verify':
+            work = Path(ns.work_dir).resolve()
+            guard_rc, out_lines = _inproc_ingestion_guard(ic_mod, work, ns.strict_docs, ns.allow_undigested_docs)
+            if guard_rc:
+                return subprocess.CompletedProcess(cmd, 1, '\n'.join(out_lines) + '\n', '')
+            meta_p = work / 'meta.json'
+            meta = json.loads(meta_p.read_text(encoding='utf-8')) if meta_p.exists() else {}
+            onto = Path(ns.ontology or meta.get('ontology') or base).resolve()
+            target_id = ns.target or meta.get('target') or DEFAULT_TARGET
+            req_p = work / 'request.json'
+            dec_p = work / 'decision.yaml'
+            con_p = work / 'contract.yaml'
+            chk_p = work / 'check.txt'
+            sht_p = work / 'sheet.txt'
+            for label, p in (('request.json', req_p), ('decision.yaml', dec_p)):
+                if not p.exists():
+                    return subprocess.CompletedProcess(cmd, 1, '\n'.join(out_lines) + ('\n' if out_lines else ''), f'[ERROR] missing {label} in {work}\n')
+            if cancel_event is not None and cancel_event.is_set():
+                raise RunCancelledError('Intent compilation cancelled')
+            with _inproc_stdio_guard(ground, check_core):
+                ok, res = asm.assemble_contract(onto, target_id, req_p, dec_p, con_p)
+            if not ok:
+                return subprocess.CompletedProcess(
+                    cmd, 1, '\n'.join(out_lines) + ('\n' if out_lines else ''), '\n'.join(res) + '\n',
+                )
+            out_lines.append(res)
+            if cancel_event is not None and cancel_event.is_set():
+                raise RunCancelledError('Intent compilation cancelled')
+            chk_rc, chk_out = check_core.check_contract(req_p, con_p, onto, out_check=chk_p)
+            if chk_out:
+                out_lines.append(chk_out.rstrip())
+            if chk_rc != 0:
+                out_lines.append(f'VERIFY FAILED (exit {chk_rc}). Fix {dec_p} and re-run `verify`.')
+                return subprocess.CompletedProcess(cmd, chk_rc, '\n'.join(out_lines) + '\n', '')
+            if cancel_event is not None and cancel_event.is_set():
+                raise RunCancelledError('Intent compilation cancelled')
+            out_sheet, n_lines = sheet.render_sheet(con_p, sht_p)
+            out_lines.append(f'wrote {out_sheet} ({n_lines} lines, zero ontology reads)')
+            out_lines.append(f'CONTRACT READY: {con_p}')
+            return subprocess.CompletedProcess(cmd, 0, '\n'.join(out_lines) + '\n', '')
+
+        if ns.cmd == 'doctor':
+            rc, out_s, err_s = _inproc_doctor(ns, bundle, base)
+            return subprocess.CompletedProcess(cmd, rc, out_s, err_s)
+
+        if ns.cmd == 'ground':
+            res = _inproc_ground(ns, bundle, base)
+            if res is None:
+                return None
+            rc, out_s, err_s = res
+            return subprocess.CompletedProcess(cmd, rc, out_s, err_s)
+
+        if ns.cmd == 'read-doc':
+            if not Path(ns.work_dir).is_absolute():
+                return None
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with _inproc_stdio_guard(ground, check_core), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = ic_mod.cmd_read_doc(ns)
+            return subprocess.CompletedProcess(cmd, rc, out_buf.getvalue(), err_buf.getvalue())
+
+        if ns.cmd == 'check-digest':
+            if not Path(ns.work_dir).is_absolute() or any(not Path(p).is_absolute() for p in ns.digest):
+                return None
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with _inproc_stdio_guard(ground, check_core), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = ic_mod.cmd_check_digest(ns)
+            return subprocess.CompletedProcess(cmd, rc, out_buf.getvalue(), err_buf.getvalue())
+    except RunCancelledError:
+        raise
+    except Exception as exc:
+        message = ' '.join(str(exc).splitlines())
+        return subprocess.CompletedProcess(cmd, 1, '', f'[ERROR] {type(exc).__name__}: {message}\n')
+    return None
+
+
 def _run_cli(
     args: list[str],
     *,
@@ -303,13 +879,16 @@ def _run_cli(
 ) -> subprocess.CompletedProcess[str]:
     base = ontology_root(onto)
     cli_path = compiler_cli(base)
+    cmd = [sys.executable, '-B', str(cli_path), *args]
+    inproc = _try_run_cli_inprocess(cmd, args, base, cancel_event)
+    if inproc is not None:
+        return inproc
     env = {
         **os.environ,
         'PYTHONDONTWRITEBYTECODE': '1',
         'PYTHONIOENCODING': 'utf-8',
         'PYTHONUTF8': '1',
     }
-    cmd = [sys.executable, '-B', str(cli_path), *args]
     if cancel_event is None:
         return subprocess.run(
             cmd,
@@ -526,7 +1105,7 @@ def presets(*, ontology_dir: str | Path | None = None) -> list[dict[str, Any]]:
             if not con_p.is_file():
                 continue
             raw_yaml = con_p.read_text(encoding='utf-8')
-            doc = yaml.safe_load(raw_yaml) or {}
+            doc = yaml.load(raw_yaml, Loader=_YAML_LOADER) or {}
             req_data = json.loads(req_p.read_text(encoding='utf-8')) if req_p.is_file() else {}
             cid = str(req.input_id(doc) or folder.name)
             if cid not in official_ids:
@@ -653,14 +1232,14 @@ def inspect_node_types(
     extra_missing = sorted(dict.fromkeys([*invalid_ids, *failed_ids]))
     if not chunks:
         if extra_missing:
-            return yaml.safe_dump({'missing': extra_missing, 'types': []}, sort_keys=False, allow_unicode=True).strip()
+            return yaml.dump({'missing': extra_missing, 'types': []}, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True).strip()
         return ''
 
     parsed_docs: list[dict[str, Any]] = []
     can_merge = True
     for chunk in chunks:
         try:
-            loaded = yaml.safe_load(chunk)
+            loaded = yaml.load(chunk, Loader=_YAML_LOADER)
         except yaml.YAMLError:
             can_merge = False
             break
@@ -695,7 +1274,7 @@ def inspect_node_types(
             merged['effect_levels'] = effect_levels
         merged['missing'] = sorted(merged_missing)
         merged['types'] = merged_types
-        return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).strip()
+        return yaml.dump(merged, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True).strip()
 
     return '\n---\n'.join(chunks)
 
@@ -730,24 +1309,41 @@ _PARENT_WINNER_SCHEMA = {
 }
 
 
+def _cached_compile_options_validator(schema_path: Path) -> tuple[tuple[str, ...], Any]:
+    raw = schema_path.read_bytes()
+    key = (str(schema_path), hashlib.sha256(raw).hexdigest())
+    with _VALIDATOR_CACHE_LOCK:
+        cached = _COMPILE_OPTS_SCHEMA_CACHE.get(key)
+        if cached is not None:
+            return cached
+    from jsonschema import Draft202012Validator
+    definitions = json.loads(raw.decode('utf-8'))['$defs']
+    base_schema = definitions['compile_options']
+    props = dict(base_schema['properties'])
+    for k in ('delivery_count', 'min_deliveries', 'max_deliveries'):
+        props[k] = {'type': 'integer', 'minimum': 1, 'maximum': MAX_DELIVERIES}
+    props.setdefault('dimension_shape', _DIMENSION_SHAPE_SCHEMA)
+    props.setdefault('parent_winner', _PARENT_WINNER_SCHEMA)
+    schema = {**base_schema, 'properties': props}
+    validator = Draft202012Validator({**schema, '$defs': definitions})
+    entry = (tuple(props.keys()), validator)
+    with _VALIDATOR_CACHE_LOCK:
+        if len(_COMPILE_OPTS_SCHEMA_CACHE) >= 32:
+            _COMPILE_OPTS_SCHEMA_CACHE.clear()
+        _COMPILE_OPTS_SCHEMA_CACHE[key] = entry
+    return entry
+
+
 def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
     """Extract and validate run options using the same schema as a locked Stage-0 input."""
     if not isinstance(payload, dict):
         raise ValueError('Compile options payload must be a mapping')
-    from jsonschema import Draft202012Validator
     schema_path = ontology_root(ontology_dir) / 'compiler' / 'references' / 'task-input.schema.json'
     if not schema_path.is_file():
         schema_path = _bundled_ontology_root() / 'compiler' / 'references' / 'task-input.schema.json'
-    definitions = json.loads(schema_path.read_text(encoding='utf-8'))['$defs']
-    base_schema = definitions['compile_options']
-    props = dict(base_schema['properties'])
-    for key in ('delivery_count', 'min_deliveries', 'max_deliveries'):
-        props[key] = {'type': 'integer', 'minimum': 1, 'maximum': MAX_DELIVERIES}
-    props.setdefault('dimension_shape', _DIMENSION_SHAPE_SCHEMA)
-    props.setdefault('parent_winner', _PARENT_WINNER_SCHEMA)
-    schema = {**base_schema, 'properties': props}
+    prop_keys, validator = _cached_compile_options_validator(schema_path)
 
-    options = {key: payload[key] for key in props if key in payload}
+    options = {key: payload[key] for key in prop_keys if key in payload}
     for key in ('delivery_count', 'min_deliveries', 'max_deliveries'):
         if key in options:
             val = options[key]
@@ -772,7 +1368,7 @@ def compile_options(payload: dict, ontology_dir: Path | None = None) -> dict:
         ):
             raise ValueError('parent_winner must be a mapping of non-empty strings')
 
-    error = next(Draft202012Validator({**schema, '$defs': definitions}).iter_errors(options), None)
+    error = next(validator.iter_errors(options), None)
     if error:
         raise ValueError('Invalid compile option ' + '.'.join(map(str, error.absolute_path)))
     security = _load_script(_bundled_ontology_root() / 'tools' / 'so_security.py')
@@ -1036,7 +1632,7 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
         return None, None, None, 'empty model reply'
     yaml_text = _quote_yaml11_arms(candidate)
     try:
-        parsed = yaml.safe_load(yaml_text)
+        parsed = yaml.load(yaml_text, Loader=_YAML_LOADER)
     except yaml.YAMLError as exc:
         return None, None, None, f'invalid YAML syntax: {exc}'
     if not isinstance(parsed, dict):
@@ -1049,7 +1645,7 @@ def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, 
         return None, None, None, 'decision YAML must have `schema: intent.decision/1`'
     # If the model replied in JSON format, serialize cleanly to YAML while quoting "off"/"on"
     if candidate.startswith('{'):
-        dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+        dumped = yaml.dump(parsed, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True)
         yaml_text = _quote_yaml11_arms(dumped)
     return yaml_text.strip() + '\n', parsed, None, None
 
@@ -1272,9 +1868,19 @@ class IntentRun:
 
 def contract_schema_findings(doc: Any, onto: Path) -> list[str]:
     """Findings of ``doc`` against the compiler's own ``intent.contract/2`` schema."""
-    from jsonschema import Draft202012Validator
-    schema = json.loads((onto / 'compiler' / 'references' / 'contract.schema.json').read_text(encoding='utf-8'))
-    errors = sorted(Draft202012Validator(schema).iter_errors(doc), key=lambda e: [str(p) for p in e.absolute_path])
+    schema_path = onto / 'compiler' / 'references' / 'contract.schema.json'
+    raw = schema_path.read_bytes()
+    key = (str(schema_path), hashlib.sha256(raw).hexdigest())
+    with _VALIDATOR_CACHE_LOCK:
+        validator = _CONTRACT_SCHEMA_CACHE.get(key)
+    if validator is None:
+        from jsonschema import Draft202012Validator
+        validator = Draft202012Validator(json.loads(raw.decode('utf-8')))
+        with _VALIDATOR_CACHE_LOCK:
+            if len(_CONTRACT_SCHEMA_CACHE) >= 32:
+                _CONTRACT_SCHEMA_CACHE.clear()
+            _CONTRACT_SCHEMA_CACHE[key] = validator
+    errors = sorted(validator.iter_errors(doc), key=lambda e: [str(p) for p in e.absolute_path])
     return ['/' + '/'.join(str(p) for p in e.absolute_path) + ': ' + e.message for e in errors]
 
 
@@ -2020,7 +2626,7 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
 
 def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     try:
-        body = yaml.safe_load(_reply_body(reply))
+        body = yaml.load(_reply_body(reply), Loader=_YAML_LOADER)
     except yaml.YAMLError:
         body = None
     if isinstance(body, dict) and 'schema' not in body:
@@ -2082,7 +2688,7 @@ def _run_tool(
         files = []
         for i, digest in enumerate(values, start=call_index * 32):
             path = folder / 'digests' / f'digest-{i}.yaml'
-            _write(path, yaml.safe_dump(digest, sort_keys=False, allow_unicode=True))
+            _write(path, yaml.dump(digest, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True))
             files.append(str(path))
         args = ['check-digest', '--work-dir', str(run_dir), '--digest', *files]
         proc = _run_cli(args + (['--strict'] if strict else []), onto=onto)
@@ -2879,7 +3485,7 @@ async def compile_intent(
         current_task_id = request_id
         try:
             ground_text = ground_path.read_text(encoding='utf-8')
-            raw_ground = yaml.safe_load(ground_text)
+            raw_ground = yaml.load(ground_text, Loader=_YAML_LOADER)
         except (yaml.YAMLError, ValueError, OSError) as exc:
             return run.fail(
                 f'Grounding produced invalid ground.yaml: {run.scrub(str(exc))}',
@@ -3164,7 +3770,7 @@ async def compile_intent(
 
             try:
                 raw_contract_bytes = con_p.read_bytes()
-                raw_contract = yaml.safe_load(raw_contract_bytes.decode('utf-8'))
+                raw_contract = yaml.load(raw_contract_bytes.decode('utf-8'), Loader=_YAML_LOADER)
             except (yaml.YAMLError, ValueError, OSError) as exc:
                 telemetry = tracker.summary()
                 record['outcome'] = 'failed'

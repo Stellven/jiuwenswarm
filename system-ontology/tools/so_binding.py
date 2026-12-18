@@ -4,6 +4,8 @@ from __future__ import annotations
 from bisect import bisect_right
 import copy
 from dataclasses import dataclass, field
+import functools
+import pathlib
 import re
 from typing import Any, Literal, get_args
 
@@ -262,6 +264,54 @@ _HARDWARE_MENTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_PACK_SEP_RE = re.compile(r"[\s_-]+")
+_HYPHEN_UNDERSCORE_RE = re.compile(r"[-_]")
+_ALPHA_NUM_FAM_RE = re.compile(r"^([a-z]{3,})[0-9]")
+_CKPT_TOK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{3,}")
+_SIZE_NUM_UNIT_RE = re.compile(r"\d+(?:\.\d+)?[a-z]{1,2}")
+_VER_TOK_RE = re.compile(r"v(\d+(?:\.\d+)*)")
+_FAM_VER_TOK_RE = re.compile(r"([a-z]{3,})(\d+(?:\.\d+)*)")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_AT_SHA_RE = re.compile(r"@\s*[0-9a-f]{7,}\b", re.IGNORECASE)
+_TITLE_SEP_RE = re.compile(r"[(,;]")
+_PREFIX_SLASH_RE = re.compile(r"^[a-z0-9._-]+/")
+_NON_ASCII_WORD_RE = re.compile(r"[^\W_\x00-\x7f]+")
+_DYN_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9.-]+")
+_DYN_SLUG_DASH_RE = re.compile(r"-{2,}")
+_PLAIN_IMMUTABLE_TYPES = (str, int, float, bool, type(None), frozenset, bytes)
+
+
+def _clone_plain(obj: Any) -> Any:
+    t = type(obj)
+    if t in _PLAIN_IMMUTABLE_TYPES:
+        return obj
+    if t is dict:
+        return {k: _clone_plain(v) for k, v in obj.items()}
+    if t is list:
+        return [_clone_plain(v) for v in obj]
+    if t is set:
+        return set(obj)
+    if t is tuple:
+        return tuple(_clone_plain(v) for v in obj)
+    if isinstance(obj, pathlib.PurePath):
+        return obj
+    return copy.deepcopy(obj)
+
+
+@functools.lru_cache(maxsize=512)
+def _alias_pattern(alias: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])")
+
+
+@functools.lru_cache(maxsize=64)
+def _family_pattern(families_key: frozenset[str]) -> re.Pattern[str]:
+    fam_alt = "|".join(re.escape(f) for f in sorted(families_key, key=lambda f: (-len(f), f)))
+    return re.compile(
+        rf"(?<![A-Za-z0-9])((?P<fam>{fam_alt})(?:\d+(?:\.\d+)*)?(?:[-_][A-Za-z0-9]+(?:\.[0-9]+)*)*)(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+
 def _raw_val(cell: Any) -> Any:
     return cell["value"] if isinstance(cell, dict) and "value" in cell else cell
 
@@ -272,7 +322,7 @@ def _mask_non_model_filenames(text: str) -> str:
 
 
 def _norm_pack_token(raw: str) -> str:
-    return re.sub(r"[\s_-]+", "-", raw.strip().lower()).strip("-")
+    return _PACK_SEP_RE.sub("-", raw.strip().lower()).strip("-")
 
 
 def _split_pack_modifier(norm: str) -> tuple[str | None, str]:
@@ -296,19 +346,19 @@ def _packs_match_target(req_pack_norms: set[str] | frozenset[str], target_pack_n
 
 def _model_family_from_id(model_id: str) -> str:
     stem = str(model_id or "").split("/", 1)[-1].lower()
-    parts = [p for p in re.split(r"[-_]", stem) if p]
+    parts = [p for p in _HYPHEN_UNDERSCORE_RE.split(stem) if p]
     if not parts:
         return ""
     trimmed = parts[1:] if len(parts) > 1 and parts[0] in _VENDOR_PREFIXES else parts
     first = trimmed[0]
     if len(trimmed) > 1 and (len(first) < 3 or first in GENERIC_ALIAS_STOP):
         for cand in trimmed[1:]:
-            if m_cand := re.match(r"^([a-z]{3,})[0-9]", cand):
+            if m_cand := _ALPHA_NUM_FAM_RE.match(cand):
                 if m_cand.group(1) not in GENERIC_ALIAS_STOP:
                     return m_cand.group(1)
             elif len(cand) >= 3 and cand[0].isalpha() and cand not in GENERIC_ALIAS_STOP and not _SIZE_ONLY_RE.fullmatch(cand):
                 return cand
-    m_fam = re.match(r"^([a-z]{3,})[0-9]", first)
+    m_fam = _ALPHA_NUM_FAM_RE.match(first)
     return m_fam.group(1) if m_fam else first
 
 
@@ -320,7 +370,7 @@ def extract_aliases(obj_id: str, *, checkpoint: str = "", include_hardware_token
         stem = stem.split("-on-", 1)[0]
     if stem:
         aliases.add(stem)
-    parts = [p for p in re.split(r"[-_]", stem) if p]
+    parts = [p for p in _HYPHEN_UNDERSCORE_RE.split(stem) if p]
     if parts:
         seqs = [parts, parts[1:]] if (not include_hardware_tokens and len(parts) > 1 and parts[0] in _VENDOR_PREFIXES) else [parts]
         for seq in seqs:
@@ -332,7 +382,7 @@ def extract_aliases(obj_id: str, *, checkpoint: str = "", include_hardware_token
                 and not first.isdigit()
             ):
                 aliases.add(first)
-            if (m_fam := re.match(r"^([a-z]{3,})[0-9]", first)) and m_fam.group(1) not in GENERIC_ALIAS_STOP:
+            if (m_fam := _ALPHA_NUM_FAM_RE.match(first)) and m_fam.group(1) not in GENERIC_ALIAS_STOP:
                 aliases.add(m_fam.group(1))
             for k in range(2, len(seq) + 1):
                 cand = "-".join(seq[:k])
@@ -341,9 +391,9 @@ def extract_aliases(obj_id: str, *, checkpoint: str = "", include_hardware_token
         if include_hardware_tokens:
             aliases.update(p for p in parts if len(p) >= 3 and not p.isdigit())
     ckpt_clean = " ".join(seg.rsplit("/", 1)[-1] for seg in str(checkpoint or "").split())
-    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{3,}", ckpt_clean):
+    for tok in _CKPT_TOK_RE.findall(ckpt_clean):
         low = tok.lower().strip("._-")
-        if low not in GENERIC_ALIAS_STOP and ("-" in low or "_" in low or any(ch.isdigit() for ch in low)) and not re.fullmatch(r"\d+(?:\.\d+)?[a-z]{1,2}", low):
+        if low not in GENERIC_ALIAS_STOP and ("-" in low or "_" in low or any(ch.isdigit() for ch in low)) and not _SIZE_NUM_UNIT_RE.fullmatch(low):
             aliases.add(low)
     return aliases
 
@@ -377,9 +427,9 @@ def _expand_ident_tokens(text_low: str) -> set[str]:
     tokens: set[str] = set()
     for tok in _IDENT_TOK_RE.findall(text_low):
         tokens.add(tok)
-        if (mv := re.fullmatch(r"v(\d+(?:\.\d+)*)", tok)):
+        if (mv := _VER_TOK_RE.fullmatch(tok)):
             tokens.add(mv.group(1))
-        if (mfv := re.fullmatch(r"([a-z]{3,})(\d+(?:\.\d+)*)", tok)):
+        if (mfv := _FAM_VER_TOK_RE.fullmatch(tok)):
             tokens.update((mfv.group(1), mfv.group(2), f"v{mfv.group(2)}"))
     return tokens
 
@@ -482,7 +532,7 @@ def _extract_hardware_mentions_cleaned(
             if not disp:
                 continue
             occupied[s:e] = b"\x01" * (e - s)
-            eff_key = f"external:{re.sub(r'[^a-z0-9]+', '-', disp.lower()).strip('-')}" if canon_key == "external" else canon_key
+            eff_key = f"external:{_NON_ALNUM_RE.sub('-', disp.lower()).strip('-')}" if canon_key == "external" else canon_key
             pair_key = (eff_key, disp.lower())
             if pair_key not in seen_pairs:
                 seen_pairs.add(pair_key)
@@ -498,8 +548,8 @@ def compute_target_identity(target: dict[str, Any]) -> dict[str, Any]:
     id_stem = str(target.get("id") or "").split("/", 1)[-1].removesuffix("/target")
     if "-on-" in id_stem.lower():
         id_stem = id_stem[:id_stem.lower().index("-on-")]
-    ckpt = re.sub(r"@\s*[0-9a-f]{7,}\b", "", str(target.get("checkpoint") or ""), flags=re.IGNORECASE)
-    title_stem = re.split(r"[(,;]", str(target.get("model_title") or ""), maxsplit=1)[0].strip()
+    ckpt = _AT_SHA_RE.sub("", str(target.get("checkpoint") or ""))
+    title_stem = _TITLE_SEP_RE.split(str(target.get("model_title") or ""), maxsplit=1)[0].strip()
     id_blob = " ".join(s for s in (ckpt, title_stem, model_stem, id_stem) if s)
     packs = extract_pack_mentions(id_blob)
     tokens = _expand_ident_tokens(id_blob.lower())
@@ -583,7 +633,7 @@ def _binding_entry(target: dict[str, Any], *, exact_match: bool) -> dict[str, An
 def _score_aliases(text_low: str, aliases: set[str]) -> int:
     return sum(
         len(al) for al in aliases
-        if al in text_low and re.search(rf"(?<![a-z0-9]){re.escape(al)}(?![a-z0-9])", text_low)
+        if al in text_low and _alias_pattern(al).search(text_low)
     )
 
 
@@ -686,11 +736,7 @@ def _extract_model_mentions_with_spans(cleaned: str, catalog: dict[str, Any]) ->
         pass_last_end = -1
 
     if families:
-        fam_alt = "|".join(re.escape(f) for f in sorted(families, key=lambda f: (-len(f), f)))
-        fam_pat = re.compile(
-            rf"(?<![A-Za-z0-9])((?P<fam>{fam_alt})(?:\d+(?:\.\d+)*)?(?:[-_][A-Za-z0-9]+(?:\.[0-9]+)*)*)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        )
+        fam_pat = _family_pattern(frozenset(families))
         for m in fam_pat.finditer(cleaned):
             s, e = m.start(1), m.end(1)
             if overlaps(s, e):
@@ -962,7 +1008,7 @@ class TargetResolution:
                 "requested_models": list(mm["requested_models"]), "requested_packs": list(mm["requested_packs"]),
                 "target_id": mm["target_id"], "target_model": mm["target_model"],
                 "target_model_title": mm["target_model_title"], "target_packs": list(mm["target_packs"]),
-                "possible_bindings": copy.deepcopy(mm["possible_bindings"]), "detail": mm["detail"],
+                "possible_bindings": _clone_plain(mm["possible_bindings"]), "detail": mm["detail"],
             }
             if mm.get("requested_hardware"):
                 out["requested_hardware"] = list(mm["requested_hardware"])
@@ -977,7 +1023,7 @@ class TargetResolution:
             "requested_packs": list(self.requested_packs),
             "target_id": None, "target_model": None, "target_model_title": None, "target_packs": [],
             "possible_bindings": (
-                copy.deepcopy(self.possible_bindings)
+                _clone_plain(self.possible_bindings)
                 if self.possible_bindings or not is_ambig
                 else [_binding_entry(c, exact_match=True) for c in self.candidates]
             ),
@@ -1002,13 +1048,13 @@ def _uncaptured_model_hint(hint_str: str, catalog: dict[str, Any]) -> tuple[str,
         return None
     low = hint_cleaned.lower()
     if "/" in low:
-        after_slash = re.sub(r"^[a-z0-9._-]+/", "", low, count=1)
+        after_slash = _PREFIX_SLASH_RE.sub("", low, count=1)
         if low.startswith("model/") or (mentions and any(m["display"].lower() in after_slash for m in mentions)):
             low = after_slash
     rem = _PACK_FORMAT_RE.sub(" ", low).strip()
     raw_toks = _IDENT_TOK_RE.findall(rem)
     ascii_toks = [t for t in raw_toks if t not in _NON_VARIANT_SUFFIXES] if mentions else raw_toks
-    non_ascii = [w for w in re.findall(r"[^\W_\x00-\x7f]+", rem) if w]
+    non_ascii = [w for w in _NON_ASCII_WORD_RE.findall(rem) if w]
     hint_toks = [*ascii_toks, *non_ascii]
     if not hint_toks:
         if not mentions and any(ch.isalnum() for ch in rem):
@@ -1191,8 +1237,8 @@ def _has_dynamic_host_path(value: Any) -> bool:
 
 def _dynamic_slug(text: str, fallback: str = "custom-model") -> str:
     cleaned = _DYNAMIC_GGUF_EXT_RE.sub("", str(text or "").strip())
-    slug = re.sub(r"[^a-z0-9.-]+", "-", cleaned.lower()).strip("-.")
-    slug = re.sub(r"-{2,}", "-", slug)
+    slug = _DYN_SLUG_CLEAN_RE.sub("-", cleaned.lower()).strip("-.")
+    slug = _DYN_SLUG_DASH_RE.sub("-", slug)
     return slug[:64].strip("-.") or fallback
 
 
