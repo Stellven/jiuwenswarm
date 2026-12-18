@@ -120,16 +120,22 @@ def objective_menu(history, parent, axes, requested, exploration, preference):
     seen = {key(r["recipe"]) for r in history}
     pool = []
     if not covered:
-        # Alternate shorter and longer unobserved matches by validated coverage.
-        available = [k for k in range(1, limit + 1) if k not in tried and k != spec["lookup"]]
-        if available:
-            width = max(1, (len(available) + exploration["coverage"] - len(tried) - 1)
-                        // (exploration["coverage"] - len(tried)))
-            choices = available[:width] if len(tried) % 2 == 0 else available[-width:]
-            for lookup, floor in product(choices, DOMAINS["draft_min"]):
+        # A lookup can be exhausted by standard runs without any first-seen evidence.
+        available = []
+        for lookup in range(1, limit + 1):
+            if lookup in tried or lookup == spec["lookup"]:
+                continue
+            group = []
+            for floor in DOMAINS["draft_min"]:
                 recipe = mutate(base, {"lookup": lookup, "draft_min": floor})
                 if recipe and key(recipe) not in seen:
-                    pool.append(recipe)
+                    group.append(recipe)
+            if group:
+                available.append(group)
+        remaining = exploration["coverage"] - len(tried)
+        width = (len(available) + remaining - 1) // remaining
+        choices = available[:width] if len(tried) % 2 == 0 else available[-width:]
+        pool = [recipe for group in choices for recipe in group]
     if pool:
         answer = result(parent, requested, (), [], pool)
         answer["program"]["fallback"] = False
@@ -161,7 +167,8 @@ def standard_menu(history, parent, axes, requested, policy):
     past = [r for r in history[:-2] if r["correct"] and r.get("promotion", {}).get("eligible", True)
             and (not parent.get("gpu_profiled") or r.get("gpu_profiled"))]
     saturated = bool(past and parent["tok_s"] < 1.02 * max(r["tok_s"] for r in past))
-    answer = generate(history, parent, axes, requested)
+    limit = policy["lookup_limit"]
+    answer = _proposal_menu(history, parent, axes, requested, limit)
     base = parent["recipe"]
     cap = policy["max_candidates"] if saturated else min(policy["max_candidates"], 16)
     if saturated:
@@ -172,19 +179,7 @@ def standard_menu(history, parent, axes, requested, policy):
         seen = {key(r["recipe"]) for r in history}
         failed = answer["program"]["exclude"]
         for family in combinations(priority, 2):
-            group = []
-            for values in product(*(DOMAINS[a] for a in family)):
-                spec = base["speculation"]
-                if any(spec.get(a, spec.get("tuning", {}).get(a, DOMAINS[a][0])) == value
-                       for a, value in zip(family, values)):
-                    continue
-                recipe = mutate(base, dict(zip(family, values)))
-                if not recipe or key(recipe) in seen:
-                    continue
-                tuning = recipe["speculation"].get("tuning", {})
-                if any(set(rule["when"].items()) <= set(tuning.items()) for rule in failed):
-                    continue
-                group.append(recipe)
+            group = _family_recipes(base, family, seen, failed, limit)
             if group:
                 groups.append(group)
         pool = [r for bucket in zip_longest(*groups) for r in bucket if r is not None]
@@ -281,32 +276,53 @@ def generate(history, parent, axes, requested, exploration=None, preference="fir
         return answer if priors is None else apply_priors(answer, history, parent, exploration, priors)
     if priors is not None:
         raise ValueError("Runtime priors require an exploration policy")
+    return _proposal_menu(history, parent, axes, requested, DOMAINS["lookup"][-1])
+
+
+def _settings(spec):
+    return {"batch": spec["batch"], "lookup": spec["lookup"], **spec.get("tuning", {})}
+
+
+def _family_recipes(base, family, seen, failures, lookup_limit):
+    """Apply the same bounds and evidence before ranking proposals, fallbacks or interactions."""
+    current = _settings(base["speculation"])
+    pool = []
+    for values in product(*(DOMAINS[axis] for axis in family)):
+        changes = dict(zip(family, values))
+        if changes.get("lookup", current["lookup"]) > lookup_limit:
+            continue
+        if any(current.get(k, DOMAINS[k][0]) == v for k, v in changes.items()):
+            continue
+        recipe = mutate(base, changes)
+        if recipe is None or key(recipe) in seen:
+            continue
+        settings = _settings(recipe["speculation"])
+        if any(rule["when"].items() <= settings.items() for rule in failures):
+            continue
+        seen.add(key(recipe))
+        pool.append(recipe)
+    return pool
+
+
+def _proposal_menu(history, parent, axes, requested, lookup_limit):
+    base = parent["recipe"]
     seen = {key(row["recipe"]) for row in history}
-    # Record negative conjunctions only for a measured setup. Do not generalize
-    # a missed parity gate to an unrelated build or to individual switches.
+    # Flash, mode and exact are fixed. Bind each failed tuning conjunction to
+    # its measured batch and lookup, which may vary within this menu.
     failures = []
     for row in history:
         spec = row["recipe"]["speculation"] or {}
-        if not row["correct"] and spec.get("tuning") and row["recipe"]["flash_attention"] == base["flash_attention"]:
-            failures.append({"when": spec["tuning"], "report_sha256": row["report_sha256"]})
+        if (not row["correct"] and spec.get("tuning")
+                and row["recipe"]["flash_attention"] == base["flash_attention"]
+                and spec["mode"] == base["speculation"]["mode"]
+                and spec["exact"] == base["speculation"]["exact"]):
+            failures.append({"when": _settings(spec), "report_sha256": row["report_sha256"]})
     # A reply can ask for a composed change. Exhaustion releases the scope
     # to the remaining single-axis neighbors and then to their interactions.
     families = ([tuple(requested)] if requested else []) + [(k,) for k in axes] + list(combinations(axes, 2))
     fallback = []
     for family in dict.fromkeys(families):
-        pool = []
-        for values in product(*(DOMAINS[axis] for axis in family)):
-            if any(base["speculation"].get(k, base["speculation"].get("tuning", {}).get(k, DOMAINS[k][0])) == v
-                   for k, v in zip(family, values)):
-                continue
-            recipe = mutate(base, dict(zip(family, values)))
-            if recipe is None or key(recipe) in seen:
-                continue
-            settings = recipe["speculation"].get("tuning", {})
-            if any(set(rule["when"].items()) <= set(settings.items()) for rule in failures):
-                continue
-            seen.add(key(recipe))
-            pool.append(recipe)
+        pool = _family_recipes(base, family, seen, failures, lookup_limit)
         if pool and tuple(requested) == family:
             return result(parent, requested, family, failures, pool)
         fallback.extend(pool)

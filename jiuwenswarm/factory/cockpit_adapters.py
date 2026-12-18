@@ -159,6 +159,19 @@ def _managed_engine(package, report):
     return None
 
 
+def _cockpit_report(store, task_id, rid, observation, package):
+    """Bind the list and detail views to the same Manager receipt and sealed package."""
+    report = observation['values']
+    if (observation['obs_id'] != rid + ':report' or package.get('package_id') != report['package_id']
+            or (package.get('origin') or {}).get('task_id') != task_id):
+        raise ValueError('Stored report does not belong to this delivery')
+    received, envelope = lab_report_custody.read_received_report(
+        store, task_id, rid, observation, pin_envelope=bool(_managed_engine(package, report)),
+    )
+    lab_mailbox.check_report_destination(rid, package, envelope['body'])
+    return received, envelope
+
+
 def _source_candidate(package):
     subjects = package.get('subjects')
     if not isinstance(subjects, dict):
@@ -674,6 +687,7 @@ class FactoryLoopAdapter:
                 managed_engine = None
                 sealed_profile = None
                 terminal_entry = terminal_obs.get(rid)
+                sealed = {}
                 if package_id:
                     # The sealed package identifies the source patch even for a publication-only receipt.
                     try:
@@ -699,17 +713,22 @@ class FactoryLoopAdapter:
                         terminal_state = _bound_terminal_state(rid, req_obs.get(rid), terminal_entry)
                 report_sha256 = rp.get('report_sha256')
                 stored_body: dict[str, Any] = {}
-                if rp:
+                if managed_engine or rp.get('v2_request_id'):
+                    try:
+                        received, env = _cockpit_report(store, task_id, rid, rp_entry, sealed)
+                    except (FactoryError, KeyError, OSError, TypeError, ValueError):
+                        continue
+                    rp = received['report']
+                    report_sha256 = received['report_sha256']
+                    stored_body = env['body']
+                elif rp:
                     try:
                         env_bytes = store.artifact_bytes(task_id, f'{rid}:report.json')
                         env = json.loads(env_bytes.decode('utf-8'))
                         body = env.get('body') if isinstance(env, dict) else None
                         if isinstance(body, dict):
                             stored_body = body
-                            if managed_engine:
-                                # Manager and RSI both pin the exact envelope in the artifact store.
-                                report_sha256 = hashlib.sha256(env_bytes).hexdigest()
-                            elif not report_sha256:
+                            if not report_sha256:
                                 report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
                     except Exception:  # noqa: BLE001
                         if not report_sha256:
@@ -3267,22 +3286,16 @@ class LabBridgeAdapter:
                 with Store(folder) as store:
                     try:
                         observation = store.read(task_id, req_id + ':report')
-                        received, env = lab_report_custody.read_received_report(store, task_id, req_id, observation)
-                        package_id = received['report']['package_id']
+                        package_id = observation['values']['package_id']
                         try:
                             sent = store.read(task_id, req_id + ':request')['values']
                         except NotFound:
                             sent = {}  # Historical stores can contain just the verified report.
                         sealed = json.loads(store.artifact_bytes(task_id, 'lab-package:' + package_id))
-                        if (sealed['package_id'] == package_id and sealed['origin']['task_id'] == task_id
-                                and sent.get('request_id', req_id) == req_id
+                        if (sent.get('request_id', req_id) == req_id
                                 and sent.get('package_id', package_id) == package_id
-                                and (not sent or sent.get('run_id') == package_run_id(sealed))
-                                and env['body'].get('request_id', req_id) == req_id
-                                and env['body'].get('package_id', package_id) == package_id):
-                            receipt = received
-                            if _managed_engine(sealed, received['report']):
-                                receipt['report_sha256'] = store.read_artifact(task_id, received['report_artifact_id'])['sha256']
+                                and (not sent or sent.get('run_id') == package_run_id(sealed))):
+                            receipt, env = _cockpit_report(store, task_id, req_id, observation, sealed)
                             stored_report = env['body']
                             if not messages or (package and package.get('package_id') != package_id):
                                 messages = [env]
@@ -3888,7 +3901,13 @@ class RsiBridgeAdapter:
                 except ValueError:
                     pass
             details.update(id=str(item_id), status=state_val)
-            items.append(self._handoff_item(details, changed=changed_val))
+            item = self._handoff_item(details, changed=changed_val)
+            # Older report rows carried only the receipt digest in their key.
+            if not item['receipt_sha256']:
+                digest = item['id'].removeprefix('report/')
+                if lab_mailbox.SHA256.fullmatch(digest):
+                    item['receipt_sha256'] = digest
+            items.append(item)
         return items
 
     def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
