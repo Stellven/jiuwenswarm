@@ -95,6 +95,13 @@ def test_xml_tool_action_parses_raw_json_and_unnamed_parameter_inside_function()
     )
     assert ic._tool_action(unnamed_param) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1'}, False)
 
+    malformed_eq = (
+        '<tool_call><function=read_doc>'
+        '<parameter={"doc_id": "cuda-op-profile", "chunk": "C1"}</parameter>'
+        '</function></tool_call>'
+    )
+    assert ic._tool_action(malformed_eq) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1'}, False)
+
 
 def test_xml_tool_action_parses_embedded_json_and_prefers_schema_fenced_block():
     prose_json = 'Let me inspect those types first:\n{"inspect_types": ["layer-compute", "telemetry"]}'

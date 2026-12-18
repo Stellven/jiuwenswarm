@@ -1928,7 +1928,8 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
         body_text = match.group(2).strip()
         params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
         if not params and body_text:
-            inner = re.sub(r'</?parameter\b[^>]*>', '', body_text, flags=re.I).strip()
+            json_body = re.search(r'\{.*\}', body_text, re.S)
+            inner = json_body.group(0).strip() if json_body else re.sub(r'</?parameter(?:=|\b[^>]*>)', '', body_text, flags=re.I).strip()
             try:
                 parsed_inner = yaml.safe_load(inner)
             except yaml.YAMLError:
