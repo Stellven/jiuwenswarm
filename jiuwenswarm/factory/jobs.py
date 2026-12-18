@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import math
@@ -12,8 +11,9 @@ import subprocess
 import sys
 import time
 
-from .store import FactoryError, NotFound, encoded
 from .config import BUNDLED_LAB, JOBQ_BIN, LAB_STATE, DOCKER_PREFIX, CANCEL_TIMEOUT
+from .file_lock import exclusive_file_lock
+from .store import FactoryError, NotFound, encoded
 
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
 
@@ -66,8 +66,7 @@ class Jobs:
 
     @contextmanager
     def locked(self):
-        with (self.store.home / 'jobs.lock').open('a') as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        with exclusive_file_lock(self.store.home / 'jobs.lock'):
             yield
 
     def _qdir(self, attempt):

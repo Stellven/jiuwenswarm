@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
 from . import cdr_pipeline, variant_matrix
+from .file_lock import exclusive_file_lock
 
 
 def cached_binary_path(cache_root: str | Path, tree_sha: str, binary_name: str = 'llama-server') -> Path:
@@ -52,12 +53,7 @@ def lookup_or_build_binary(
 
     cached.parent.parent.mkdir(parents=True, exist_ok=True)
     lock_path = cached.parent.parent / f'.lock-{tree_sha}'
-    with lock_path.open('w', encoding='utf-8') as lock_f:
-        try:
-            import fcntl
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-        except ImportError:
-            pass
+    with exclusive_file_lock(lock_path):
         if ready_marker.is_file() and cached.is_file() and os.access(cached, os.X_OK):
             return {
                 'tree_sha': tree_sha,
@@ -129,7 +125,7 @@ def lookup_or_build_binary(
 
 
 def build_unique_sources_parallel(
-    composed_sources: Mapping[str, variant_matrix.CompositionResult],
+    composed_sources: Mapping[str, variant_matrix.CompositionResult | Callable[[], dict[str, Any]]],
     *,
     cache_root: str | Path,
     cuda_root: str | Path | None = None,
@@ -137,12 +133,17 @@ def build_unique_sources_parallel(
     jobs_per_build: int = 14,
     build_fn: Callable[[Path, Path], Path] | None = None,
 ) -> dict[str, Any]:
-    """Compile each unique C-patch tree at most once, in parallel, with cross-wave tree-SHA caching."""
+    """Compile unique trees in parallel, using the binary cache or a caller's packaged builder."""
     t0 = time.monotonic()
     results: dict[str, dict[str, Any]] = {}
     cache_hits = 0
 
-    def _one(skey: str, comp: variant_matrix.CompositionResult) -> tuple[str, dict[str, Any]]:
+    def _one(skey, comp):
+        if callable(comp):
+            try:
+                return skey, {'ok': True, **comp()}
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+                return skey, {'ok': False, 'error': str(exc)}
         if not comp.ok or not comp.tree:
             return skey, {'ok': False, 'error': str(comp.conflict_receipt or 'composition_failed')}
         try:

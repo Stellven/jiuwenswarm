@@ -393,6 +393,10 @@ def _last_evidence_rejection(store: Store, task_id: str) -> dict[str, Any] | Non
                 omitted_count=len(unlinked) + len(stale) - len(visible) - len(expired))
 
 
+def _is_cc_factory_run(run_id: str, task_id: str) -> bool:
+    return run_id.partition(':')[0] == '.cc-factory' or task_id.startswith('ccingest-')
+
+
 class FactoryLoopAdapter:
     """Aggregates Stage 1 Intent, Stage 2 Planner, Stage 3 Scheduler, and Factory Store runs."""
 
@@ -489,17 +493,31 @@ class FactoryLoopAdapter:
             if not tid:
                 continue
             run_id = f'{folder.name}:{tid}'
-            is_active = bool(recently_active and idx == 0)
+            is_active = recently_active and idx == 0 and not _is_cc_factory_run(run_id, tid)
             if is_active:
                 active_count += 1
             created_ts = parse_timestamp(row['created'])
+            raw_target = row['target']
+            parsed_target: Any = raw_target
+            if isinstance(raw_target, str):
+                stripped = raw_target.strip()
+                if stripped:
+                    try:
+                        parsed_target = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed_target = stripped.strip('"')
+                else:
+                    parsed_target = None
+            resolved_target = target_name(parsed_target)
+            if resolved_target == '{}':
+                resolved_target = None
             runs.append({
                 'run_id': run_id,
                 'task_id': tid,
                 'state': 'running' if is_active else 'completed',
                 'created_at': created_ts,
                 'created_at_iso': iso_utc(created_ts),
-                'target': str(row['target'] or '').strip('"'),
+                'target': resolved_target,
                 'objective': str(row['objective'] or '')[:180],
                 'revision': row['revision'],
                 'evidence_cursor': row['evidence_cursor'],
@@ -1089,7 +1107,20 @@ class FactoryLoopAdapter:
 
         handoff_graph, handoff_contract = self._scan_latest_planner_handoff(extra_store_dirs)
 
-        scheduler_runs.sort(key=lambda r: parse_timestamp(r.get('created_at')) or 0.0, reverse=True)
+        def maintenance_run(run):
+            return _is_cc_factory_run(str(run.get('run_id') or ''), str(run.get('task_id') or ''))
+
+        def scheduler_run_order(run):
+            active = run.get('controller_running') or run.get('state') == 'running'
+            return bool(active), not maintenance_run(run), parse_timestamp(run.get('created_at')) or 0.0
+
+        scheduler_runs.sort(key=scheduler_run_order, reverse=True)
+        for run in scheduler_runs:
+            if maintenance_run(run):
+                run['target'] = 'cc-factory'
+            elif run.get('target') in ({}, '{}', None, ''):
+                profile = target_name(run.get('target_profile'))
+                run['target'] = None if profile == '{}' else profile
 
         active_graph: dict[str, Any] | None = handoff_graph
         if active_graph is None:
