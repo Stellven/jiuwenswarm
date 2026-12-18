@@ -1922,29 +1922,44 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
             for kind in ('inspect_types', 'read_doc', 'check_digest'):
                 if kind in body:
                     return kind, body[kind], body.get('strict', False)
+    _XML_KIND_ALIASES = {
+        'inspect': 'inspect_types',
+        'inspect_type': 'inspect_types',
+        'inspect_types': 'inspect_types',
+        'read': 'read_doc',
+        'read_document': 'read_doc',
+        'read_doc': 'read_doc',
+        'digest': 'check_digest',
+        'check_digest': 'check_digest',
+    }
     for match in _XML_TOOL_CALL.finditer(cleaned):
-        kind = match.group(1).strip().lower()
+        raw_kind = match.group(1).strip().lower()
+        kind = _XML_KIND_ALIASES.get(raw_kind, raw_kind)
         body_text = match.group(2).strip()
-        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
+        params = [(k.strip().lower(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
         if not params and body_text:
             json_body = re.search(r'\{.*\}', body_text, re.S)
             inner = json_body.group(0).strip() if json_body else re.sub(r'</?parameter(?:=|\b[^>]*>)', '', body_text, flags=re.I).strip()
+            if not json_body and '>' in inner and not inner.startswith('['):
+                _, rhs = inner.rsplit('>', 1)
+                if rhs.strip():
+                    inner = rhs.strip()
             try:
                 parsed_inner = yaml.safe_load(inner)
             except yaml.YAMLError:
                 parsed_inner = None
             if isinstance(parsed_inner, dict):
-                params = [(str(k).strip(), json.dumps(v) if isinstance(v, (dict, list)) else str(v).strip())
+                params = [(str(k).strip().lower(), json.dumps(v) if isinstance(v, (dict, list)) else str(v).strip())
                           for k, v in parsed_inner.items()]
             elif isinstance(parsed_inner, list):
                 params = [('items', json.dumps(parsed_inner))]
             elif isinstance(parsed_inner, str) and parsed_inner.strip():
                 params = [('value', parsed_inner.strip())]
         if kind not in ('inspect_types', 'read_doc', 'check_digest'):
-            action_param = next((v.lower() for k, v in params if k.lower() == 'action'), None)
+            action_param = next((_XML_KIND_ALIASES.get(v.lower(), v.lower()) for k, v in params if k == 'action'), None)
             if action_param in ('inspect_types', 'read_doc', 'check_digest'):
                 kind = action_param
-                params = [(k, v) for k, v in params if k.lower() != 'action']
+                params = [(k, v) for k, v in params if k != 'action']
             else:
                 continue
         if not params:
