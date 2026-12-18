@@ -26,8 +26,10 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import time
@@ -57,22 +59,24 @@ RULES = """How to decide (Task-Driven Decoupled Planning):
 1. Use optional steps[*].cc_hints to suggest installed IDs from the Full CC Library for Scheduler consideration. Hints do not pin releases or stand in for changed parts. Steps describe task semantics (id, kind, objective, depends_on, and optional parts/needs/feature) using changed parts in selection.cc_resolution.part_to_capsule and obligations; the Planner's CC Resolver binds matching capsules from the live CC Library into cc_resolution.json. Only list changed parts from selection.cc_resolution.part_to_capsule in steps[*].parts (do NOT put unchanged 'stays' boundary parts in steps[*].parts; mention boundary invariants in objective/criteria instead). When selection.open_means is true (an improve/open-means contract with no fixed changed parts in scope.parts), pick 1-2 concrete optimization means that fit the model/engine misfit and put their recommended node_type, unit, or exact eligible CC ID in steps[*].parts on integrate steps—NEVER select observability-only capsules or unrelated weight-format converters for an improve objective. When selection.no_code_change is true (scope.parts has no changed engine parts and selection.open_means is false), do NOT select or bind any source-changing builder/converter capsules (weights.*, observability.*, engine.build_*, etc.) and do NOT emit integrate/merge/tune steps; design a pure build-and-delivery DAG (inspect_engine -> build_candidate -> deliver) using factory.* helpers.
 2. Capability gap escalation: if any REQUIRED changed part in scope.parts or obligation lacks a capable realizable=True CC in the catalog, reply with {"format": "factory.plan-ir/1", "missing_capabilities": [{"part": "...", "requested_feature": "...", "why": "...", "obligations": [...]}]} so the Planner can emit a formal cc_request.json to the CC Library. IMPORTANT: Optional missing CCs in selection.optional_missing_capabilities are already skipped by the host with a warning — NEVER emit missing_capabilities or dead steps for optional_missing_capabilities; keep planning around the resolved CC bindings. Likewise, when selection.missing_capabilities is empty and either every required changed part is already resolved in selection.cc_resolution.part_to_capsule OR selection.open_means is true with non-empty selection.cc_resolution.open_means_candidates, do NOT emit missing_capabilities for hardware/SM portability differences (such as sm_87 vs sm_121 listed in selection.risks) or optional seeding notes—handle those via Rule 3 (preflight with add=true) and normal integrate steps. Reserve {"format": "factory.plan-ir/1", "unrealizable": {"why": "..."}} ONLY for self-contradictory or physically impossible TaskInputs.
 3. preflight: include one {"part" (or "unit"), "add", "why"} decision entry for every chosen/resolved part or unit whose bound capsule has a hardware risk in selection.risks (do NOT add preflight entries for unchosen open_means_candidates). When >=2 risky parts have add=true, prefer ONE consolidated preflight_portability step (kind="investigate", parts=[<all risky parts>], depends_on=["inspect_engine"]) preceding those parts' integrate steps so TLC checks a compact state space without combinatorial parallel preflight interleavings.
-4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units converge onto a shared downstream build or deliver sink (never pick an option absent from selection.merge_options); omit when 0 or 1 diff unit OR when separate candidate branches deliver independently to their own terminal deliver nodes without converging. Declare a single combine step (id="combine", kind="merge") depending on the converging integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine).
+4. merge: {"option", "why"} choosing STRICTLY one of the options offered in selection.merge_options when >=2 code-diff units converge onto a shared downstream build or deliver sink (never pick an option absent from selection.merge_options); omit when 0 or 1 diff unit OR when separate candidate branches deliver independently to their own terminal deliver nodes without converging. For non-matrix merges, declare a single combine step (id="combine", kind="merge") depending on the converging integrate steps; plan_compile automatically expands intermediate staged merges for M2/M3 (do NOT add an extra integrate step after combine). For combinatorial matrix waves (selection.delivery.matrix_wave is true with deliveries > 1 or dimension_shape explicit/"auto"), declare id="combine_cdr" (kind="merge") depending on the compact integrate_<c_lane> steps and feeding deliver_wave (kind="deliver") so the host expands up to 4096 C x D x R (or N-axis) combos deterministically without cloning deliver nodes.
 5. priority (optional): [[part_or_unit_a, part_or_unit_b], ...] to order one integration before another.
 6. steps: concise ordered list of AT MOST 16 TaskGraph steps total (keeping total node turns within the task's max_turns budget and TLC state exploration fast). Each step has {"id", "kind", "objective", "depends_on"} plus optional {"parts", "needs", "feature", "branch", "limits", "criteria", "outputs", "workspace"} (and optional explicit "capsules" only when overriding specific helper CCs):
    - Write each objective as one sentence of up to 300 characters. Put detailed acceptance conditions in criteria.
    - Use parts to connect each resolved part in selection.cc_resolution.resolved (or chosen open_means_candidates node_type/unit when selection.open_means is true) to its execution step.
    - kind must be one of inspect, investigate, integrate, merge, build, tune, deliver.
    - BUILD-AND-DELIVER BOUNDARY (STRICT): graph.json MUST stop at delivery. When selection.delivery.mode is source_only, deliver the checked source for custody without building a candidate image or requiring a lab report. For built delivery, leave runtime benchmarking, baseline calibration, and acceptance verification to factory.lab_manager, lab_agent, and the verifier. NEVER emit measure, accept, report, or decide steps.
-   - Independent multi-branch, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
+   - Independent multi-branch, combinatorial matrix wave, sequential multi-CC, & direct source delivery: a TaskGraph may have ONE or MULTIPLE terminal deliver leaves (each handing off directly to factory.lab_manager), bounded by selection.delivery.min_deliveries..max_deliveries when declared.
+     * Combinatorial CDR matrix wave (selection.delivery.matrix_wave is true, e.g. deliveries > 1 with dimension_shape explicit or "auto"): emit a compact DAG of <= 16 steps: inspect_engine -> integrate_<c_lane> (1..k compact code lanes, k <= 4..12) -> combine_cdr (kind="merge") -> deliver_wave (kind="deliver"). Host-direct combine_cdr expands C x D x R (or N-axis, up to 4096 combos), runs the 3-stage filter, deduplicates unique source builds, and hands composed variants to deliver_wave. Do NOT clone N independent deliver_* lanes when combinatorial expansion applies.
      * Sequential multi-CC single lane (e.g. delivery.mode="source_only", min_deliveries=1, max_deliveries=1): chain required source-writing CC builders sequentially (inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver) so each later builder consumes the preceding accepted diff output, with NO merge or build_candidate node. Source-only delivery ends at local custody.
-     * Independent multi-lane delivery (e.g. 2 or 4 source candidates): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
+     * Independent multi-lane delivery (ONLY when explicitly non-combinatorial, i.e. selection.delivery.matrix_wave is absent/false and max_deliveries > 1): branches may share upstream inspect and reuse CCs, ending in distinct deliver_<variant> leaves (optional "branch", "arm", "candidate_id") with no forced merge across independent branches.
      * Multi-pack routes without source edits (selection.no_code_change=true with staged_packs): inspect_engine -> per-pack investigate check (using factory.engine_inspector) -> per-pack deliver_<pack> (with "pack" and "arm"), zero source-writing nodes, keeping the reference pack separate.
      * Carry stock_report_ref / shared_stock_policy and preserve default-on + independent opt-out rules declared in the contract.
-   - Typical structures (3-9 steps):
+   - Typical structures (3-12 steps, always <= 16):
+     * Combinatorial matrix wave: inspect_engine -> [integrate_c1, ..., integrate_ck (k <= 4..12)] -> combine_cdr (kind="merge") -> deliver_wave (kind="deliver").
      * Single sequential source lane: inspect_engine -> integrate_1 -> integrate_2 -> integrate_3 -> deliver (arm="candidate").
      * Single packaged candidate: inspect_engine -> optional preflight -> integrate_<part> -> combine (only when >=2 diffs converge) -> build_candidate -> deliver.
-     * Independent source candidates: inspect_engine -> [integrate_a (branch="variant_a") -> deliver_a, integrate_b (branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
+     * Independent non-combinatorial source candidates: inspect_engine -> [integrate_a (branch="variant_a") -> deliver_a, integrate_b (branch="variant_b") -> deliver_b] (each deliver is a terminal leaf handing off directly to factory.lab_manager).
      * Multi-pack comparison routes: inspect_engine -> [verify_pack_a -> deliver_a (pack="...", arm="..."), verify_pack_b -> deliver_b, verify_pack_c -> deliver_c].
 7. criteria (optional): {"<step id>": ["sentence", ...]} appended to that step's derived criteria.
 8. limits (optional): {"<step id>": {"turns": n, "build_attempts": n, "time_s": n}}; only tighter than defaults in selection.defaults."""
@@ -122,6 +126,24 @@ def build_prompt(task_input, selection, feedback=None, *, catalog=None, capsule_
              '## TaskInput (intent.contract/2 YAML)\n```yaml\n' + req.dump_yaml(task_input).strip() + '\n```',
              _SELECTION_HEADING + json.dumps(offered, indent=1, ensure_ascii=False),
              _CATALOG_HEADING + cc_view]
+    delivery_sel = selection.get('delivery') if isinstance(selection.get('delivery'), dict) else {}
+    raw_dim_shape = (
+        (task_input.get('execution_constraints') or {}).get('dimension_shape')
+        if isinstance(task_input, dict) and isinstance(task_input.get('execution_constraints'), dict)
+        else None
+    )
+    if (delivery_sel.get('matrix_wave')
+            and (int(delivery_sel.get('max_deliveries') or 1) > 1 or raw_dim_shape is not None)):
+        parts.append(
+            '## Combinatorial Matrix Wave Topology (Active)\n'
+            f'This task enables combinatorial matrix expansion (matrix_wave=true, dimension_shape={raw_dim_shape!r}, '
+            f'deliveries={delivery_sel.get("min_deliveries")}..{delivery_sel.get("max_deliveries")}).\n'
+            'Emit a compact DAG of <= 16 steps: inspect_engine -> integrate_<c_lane> (1..k compact code lanes, k <= 4..12) '
+            '-> combine_cdr (kind="merge", depending on all integrate_<c_lane> steps) -> deliver_wave (kind="deliver").\n'
+            'Host-direct combine_cdr expands up to 4096 C x D x R (or N-axis) combos, filters via the 3-stage funnel, '
+            'deduplicates unique source trees, and hands composed variants to deliver_wave. Do NOT clone separate '
+            'independent deliver_* lanes unless combinatorial matrix expansion is explicitly disabled.'
+        )
     if capsule_advice:
         parts.append(
             '## Request-scoped capsule evidence from the Factory scheduler\n'
@@ -2028,6 +2050,7 @@ def _classify_api_error(exc: BaseException) -> tuple[str, int | None, bool]:
 
 async def _jiuwen_replan_invoke(prompt, system, *, caller_label: str = 'Scheduler'):
     """Invoke the configured model for one tool-free, bounded planning or compilation round."""
+    from . import transport
     from .agent_runtime import model_api_settings
     from .redact import sanitize
 
@@ -2038,8 +2061,22 @@ async def _jiuwen_replan_invoke(prompt, system, *, caller_label: str = 'Schedule
     model = init_model('OpenAI', model_name, api_key, base_url, timeout=TIMEOUT_S, max_retries=0, verify_ssl=True)
     secrets = (api_key,) if api_key != 'not-required' else ()
     try:
+        raw_base = float(os.getenv('FACTORY_TRANSPORT_RETRY_BASE_SEC', '1.0'))
+        jitter_base = raw_base if math.isfinite(raw_base) and raw_base > 0 else 0.0
+    except ValueError:
+        jitter_base = 1.0
+    attempt_idx = 0
+
+    async def _invoke_once():
+        nonlocal attempt_idx
+        if attempt_idx > 0 and jitter_base > 0:
+            await asyncio.sleep(random.uniform(0.0, min(jitter_base * 0.25, 0.5)))
+        attempt_idx += 1
+        return await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+
+    try:
         async with asyncio.timeout(TIMEOUT_S):
-            response = await model.invoke([{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}])
+            response = await transport.retry_model_call(_invoke_once)
     except Exception as exc:
         detail = sanitize(f'{type(exc).__name__}: {exc}', extra_secrets=secrets)
         source_type, status_code, retryable = _classify_api_error(exc)

@@ -27,6 +27,13 @@ STOP = {
 GENERIC_PART_WORDS = {'policy', 'engine', 'layer', 'module', 'manager', 'service', 'config', 'configuration'}
 ARCH_ALIAS = {'aarch64': 'arm64', 'x86_64': 'amd64'}
 
+# Known model-family tokens (excluding engine names such as 'llama' used in llama.cpp source paths).
+_MODEL_FAMILY_TOKENS: frozenset[str] = frozenset({
+    'granite', 'muse', 'mimo', 'lfm', 'deepseek', 'qwen', 'mistral',
+    'gemma', 'phi', 'falcon', 'mixtral', 'olmo', 'jamba', 'nemotron',
+    'glm', 'kimi', 'minimax', 'baichuan', 'internlm',
+})
+
 # Domain terminology equivalence (purely task semantics -> capability domain concepts, never pinning CC IDs)
 _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
     'residency-policy': {'residency', 'preload', 'preloader', 'preloaded', 'cache', 'ranking'},
@@ -84,6 +91,79 @@ def _read_snippet(path: Path, limit: int = 3000) -> str:
         return path.read_text(encoding='utf-8', errors='replace')[:limit]
     except OSError:
         return ''
+
+
+def _extract_model_families(text: str) -> frozenset[str]:
+    """Extract canonical model-family tokens from an identifier, path, or model string."""
+    toks = set(re.findall(r'[a-z0-9]+', (text or '').lower()))
+    found: set[str] = set()
+    for fam in _MODEL_FAMILY_TOKENS:
+        if fam in toks or any(
+            t.startswith(fam) and (len(t) == len(fam) or t[len(fam)].isdigit())
+            for t in toks
+        ):
+            found.add(fam)
+    return frozenset(found)
+
+
+def _declared_model_families(capsule: dict, spec: dict, cdir: Path) -> frozenset[str]:
+    """Derive model-family affinity strictly from capsule identity metadata and model-exclusive touches."""
+    comp = capsule.get('component') or {}
+    comp_dirs = [p.parent.name for p in sorted(cdir.glob('components/*/component.yaml'))]
+    families: set[str] = set()
+
+    sup_fams = (spec.get('supported') or {}).get('model_families')
+    if isinstance(sup_fams, list):
+        for item in sup_fams:
+            families.update(_extract_model_families(str(item)))
+            low = str(item or '').strip().lower()
+            if low:
+                families.add(low)
+
+    id_blob = ' '.join([
+        str(capsule.get('id') or ''),
+        str(comp.get('name') or ''),
+        *comp_dirs,
+    ])
+    families.update(_extract_model_families(id_blob))
+
+    touches = sorted({
+        str(t).replace('\\', '/')
+        for t in (list(comp.get('touches') or []) + list(((spec.get('change') or {}).get('touches')) or []))
+        if str(t).strip()
+    })
+    if touches:
+        per_touch = [_extract_model_families(t) for t in touches]
+        if all(per_touch):
+            for fset in per_touch:
+                families.update(fset)
+
+    return frozenset(families)
+
+
+def _model_family_compatible(declared_families: frozenset[str], model: dict, obj_text: str = '') -> bool:
+    """Return True when a capsule is model-general or its declared family matches the task model."""
+    if not declared_families:
+        return True
+    model_id_blob = ' '.join([
+        str(model.get('name') or ''),
+        str(model.get('checkpoint') or ''),
+        str(model.get('description') or ''),
+        str(model.get('format') or ''),
+    ]).strip()
+    if not model_id_blob:
+        if not (obj_text or '').strip():
+            return True
+        full_blob = str(obj_text).lower()
+    else:
+        full_blob = model_id_blob.lower()
+    if declared_families & _extract_model_families(full_blob):
+        return True
+    blob_toks = set(re.findall(r'[a-z0-9]+', full_blob))
+    return any(
+        f in blob_toks or any(t.startswith(f) and (len(t) == len(f) or t[len(f)].isdigit()) for t in blob_toks)
+        for f in declared_families
+    )
 
 
 def _capsule_profile(capsule: dict, spec: dict) -> dict:
@@ -152,6 +232,7 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
         'demand_only': demand_only,
         'offline_preload': offline_preload,
         'placement_override': placement_override,
+        'declared_model_families': _declared_model_families(capsule, spec, cdir),
     }
 
 
@@ -457,6 +538,8 @@ def _rank_open_means_candidates(
         acc = cand['features'].get('acceptance')
         prof = profiles.get(cid) or {}
         head_toks = prof.get('head_tokens') or set()
+        if not _model_family_compatible(prof.get('declared_model_families') or frozenset(), model, obj_text):
+            continue
 
         # Observability-only capsules cannot satisfy an improve objective on their own.
         if obj_kind == 'improve' and (acc == 'observability' or cid.startswith('observability.')):
@@ -850,6 +933,19 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
         if profiles[cid]['offline_preload'] and not task_mentions_preload:
             rej = dict(capsule=cid, rule='H5',
                        reason='requires offline N-ranking calibration input not present in task')
+            rejected.append(rej)
+            rejected_by_cap[cid] = rej
+            continue
+        declared_fams = profiles[cid].get('declared_model_families') or frozenset()
+        if declared_fams and not _model_family_compatible(declared_fams, model, req.objective_text(task_input)):
+            rej = dict(
+                capsule=cid,
+                rule='H6',
+                reason=(
+                    f"scoped to model family {sorted(declared_fams)}, "
+                    f"which does not match target model '{model['name'] or model['checkpoint']}'"
+                ),
+            )
             rejected.append(rej)
             rejected_by_cap[cid] = rej
             continue

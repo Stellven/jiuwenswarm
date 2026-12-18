@@ -25,13 +25,17 @@ so callers refuse the graph.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
+import uuid
+import threading
 import time
 
 SPEC = Path(__file__).with_name('tla') / 'TaskGraphExec.tla'
@@ -91,9 +95,35 @@ class PlannerRuntimeError(ValueError):
         self.code = code
 
 
-def _tlc_command(java, jar, directory, cfg_name, module, *, workers):
-    return [java, '-Xmx4g', '-XX:+UseParallelGC', '-cp', str(jar), 'tlc2.TLC', '-workers', workers, '-cleanup',
-            '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module]
+def _tlc_command(java, jar, directory, cfg_name, module, *, workers, tmpdir=None):
+    cmd = [java, '-Xmx4g', '-XX:+UseParallelGC']
+    if tmpdir is not None:
+        cmd.append(f'-Djava.io.tmpdir={tmpdir}')
+    cmd.extend(['-cp', str(jar), 'tlc2.TLC', '-nowarning',
+                '-workers', str(workers), '-cleanup',
+                '-metadir', str(directory / ('states-' + cfg_name)), '-config', cfg_name + '.cfg', module])
+    return cmd
+
+
+def _tlc_child_env(tmpdir: Path) -> dict[str, str]:
+    """Return a child env with isolated temp dir so concurrent TLC JVMs never race extracting TLC.tla."""
+    env = os.environ.copy()
+    tmp_s = str(tmpdir)
+    env['TMPDIR'] = tmp_s
+    env['TEMP'] = tmp_s
+    env['TMP'] = tmp_s
+    jto = env.get('JAVA_TOOL_OPTIONS')
+    if jto:
+        try:
+            kept = [tok for tok in shlex.split(jto) if not tok.startswith('-Djava.io.tmpdir=')]
+            if kept:
+                env['JAVA_TOOL_OPTIONS'] = ' '.join(shlex.quote(tok) for tok in kept)
+            else:
+                env.pop('JAVA_TOOL_OPTIONS', None)
+        except ValueError:
+            # Fallback if JAVA_TOOL_OPTIONS has unbalanced quotes; CLI -Djava.io.tmpdir still overrides.
+            pass
+    return env
 
 
 def _check_java(java, **options):
@@ -179,10 +209,253 @@ def _function(mapping, render):
     return '(' + ' @@ '.join(f'{_tla_str(key)} :> {render(value)}' for key, value in mapping.items()) + ')'
 
 
-def plan_module(model):
+def _verify_automorphism_group(model, group):
+    """Verify every branch transposition B_0 <-> B_i is an exact automorphism of (Init, Next, invariants)."""
+    if len(group) < 2:
+        return False
+    branch_len = len(group[0])
+    if branch_len < 1 or any(len(b) != branch_len for b in group):
+        return False
+    all_nodes = [n for b in group for n in b]
+    if len(set(all_nodes)) != len(all_nodes):
+        return False
+    preds = {n: set(ps) for n, ps in model['preds'].items()}
+    if any(n not in preds for n in all_nodes):
+        return False
+    delivers = set(model.get('delivers') or ([model['deliver']] if model.get('deliver') else []))
+    limits = model['limits']
+    excl = {n: set(rs) for n, rs in model['exclusive'].items()}
+    res_owners = {}
+    for n, rs in excl.items():
+        for r in rs:
+            res_owners.setdefault(r, set()).add(n)
+
+    group_set = set(all_nodes)
+    b0 = group[0]
+    b0_set = set(b0)
+    # No cross-branch predecessor edges between distinct branches in the group.
+    for branch in group:
+        bset = set(branch)
+        for n in branch:
+            if preds[n] & (group_set - bset):
+                return False
+
+    def _branch_internal_conflicts(branch):
+        bset = set(branch)
+        pairs = set()
+        for i in range(branch_len):
+            for j in range(i + 1, branch_len):
+                if any(res_owners[r] <= bset for r in (excl[branch[i]] & excl[branch[j]])):
+                    pairs.add((i, j))
+        return pairs
+
+    b0_int_conflicts = _branch_internal_conflicts(b0)
+    b0_ext_res = [
+        {r for r in excl[u] if not (res_owners[r] <= b0_set)}
+        for u in b0
+    ]
+
+    for bi in group[1:]:
+        bi_set = set(bi)
+        swap = {}
+        for j in range(branch_len):
+            swap[b0[j]] = bi[j]
+            swap[bi[j]] = b0[j]
+        for j in range(branch_len):
+            u, v = b0[j], bi[j]
+            if limits.get(u) != limits.get(v) or (u in delivers) != (v in delivers):
+                return False
+            mapped_preds = {swap.get(p, p) for p in preds[u]}
+            if mapped_preds != preds[v]:
+                return False
+            vi_ext_res = {r for r in excl[v] if not (res_owners[r] <= bi_set)}
+            if vi_ext_res != b0_ext_res[j]:
+                return False
+        if _branch_internal_conflicts(bi) != b0_int_conflicts:
+            return False
+        for w, w_preds in preds.items():
+            if w in b0_set or w in bi_set:
+                continue
+            if {swap.get(p, p) for p in w_preds} != w_preds:
+                return False
+    return True
+
+
+def _symmetry_groups(model):
+    """Discover maximal verified automorphism groups of isomorphic parallel branches in ``model``."""
+    preds = {n: set(ps) for n, ps in model['preds'].items()}
+    nodes = sorted(preds)
+    if len(nodes) < 2:
+        return []
+    succs = {n: set() for n in nodes}
+    for n, ps in preds.items():
+        for p in ps:
+            if p in succs:
+                succs[p].add(n)
+    delivers = set(model.get('delivers') or ([model['deliver']] if model.get('deliver') else []))
+    limits = model['limits']
+    excl = {n: set(rs) for n, rs in model['exclusive'].items()}
+
+    # Boundary/hub nodes (forks, joins, self-loops) stay fixed; connected chains between them are branch candidates.
+    hubs = {n for n in nodes if len(preds[n]) >= 2 or len(succs[n]) >= 2 or n in preds[n]}
+    non_hubs = [n for n in nodes if n not in hubs]
+
+    visited = set()
+    components = []
+    for n in non_hubs:
+        if n in visited:
+            continue
+        comp = []
+        stack = [n]
+        visited.add(n)
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for nb in preds[u] | succs[u]:
+                if nb not in hubs and nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+        comp_set = set(comp)
+        starts = [u for u in comp if not (preds[u] & comp_set)]
+        if len(starts) == 1:
+            ordered = []
+            cur = starts[0]
+            seen_c = set()
+            while cur is not None and cur not in seen_c:
+                ordered.append(cur)
+                seen_c.add(cur)
+                nxt = [v for v in succs[cur] if v in comp_set]
+                cur = nxt[0] if len(nxt) == 1 else None
+            if len(ordered) == len(comp):
+                components.append(ordered)
+
+    res_owners = {}
+    for n, rs in excl.items():
+        for r in rs:
+            res_owners.setdefault(r, set()).add(n)
+
+    buckets = {}
+    for comp in components:
+        cset = set(comp)
+        idx_map = {u: i for i, u in enumerate(comp)}
+        node_sigs = []
+        int_conflicts = set()
+        for i, u in enumerate(comp):
+            ext_p = tuple(sorted(preds[u] - cset))
+            int_p = tuple(sorted(idx_map[p] for p in (preds[u] & cset)))
+            ext_s = tuple(sorted(succs[u] - cset))
+            int_s = tuple(sorted(idx_map[s] for s in (succs[u] & cset)))
+            ext_r = tuple(sorted(r for r in excl[u] if not (res_owners[r] <= cset)))
+            node_sigs.append((limits.get(u), u in delivers, ext_p, int_p, ext_s, int_s, ext_r))
+            for j in range(i + 1, len(comp)):
+                if any(res_owners[r] <= cset for r in (excl[u] & excl[comp[j]])):
+                    int_conflicts.add((i, j))
+        sig = (tuple(node_sigs), tuple(sorted(int_conflicts)))
+        buckets.setdefault(sig, []).append(tuple(comp))
+
+    groups = []
+    for grp in buckets.values():
+        if len(grp) >= 2:
+            ordered_grp = sorted(grp)
+            if _verify_automorphism_group(model, ordered_grp):
+                groups.append(ordered_grp)
+    groups.sort()
+    return groups
+
+
+_SYM_REDUCTION_STATE_THRESHOLD = 50_000
+
+
+def _estimate_group_states(model, groups):
+    """Conservative structural estimate of unreduced concurrent branch states for symmetry activation."""
+    if not groups:
+        return 0
+    limits = model['limits']
+    excl = {n: set(rs) for n, rs in model['exclusive'].items()}
+    max_par = max(1, int(model.get('max_parallel') or 1))
+    total_est = 1
+    for grp in groups:
+        k = len(grp)
+        branch = grp[0]
+        m = len(branch)
+        # Estimate single-branch state count in the unreduced model (each done node keeps att in 1..L).
+        per_branch = 1
+        for u in branch:
+            lim = max(1, int(limits.get(u, 1)))
+            per_branch = per_branch * max(1, lim) + (2 * lim + 2)
+        # Check if all branches in grp serialize on a shared exclusive resource on their first/only step.
+        all_share_first = m == 1 and bool(excl[branch[0]]) and all(excl[b[0]] & excl[branch[0]] for b in grp[1:])
+        if all_share_first or max_par == 1:
+            # At most one branch active at once: roughly (done/waiting/failed states)^k * (k+1).
+            inactive_states = max(2, int(limits.get(branch[0], 1)) + 2)
+            grp_est = (inactive_states ** k) * (k + 1)
+        else:
+            grp_est = per_branch ** k
+        total_est *= grp_est
+    return total_est
+
+
+def _symmetry_tla_defs(model, groups):
+    """Render sound canonical-sorted SymView (with dead-attempt NormAtt) and short-circuit SymBreak."""
+    sym_nodes = {n for grp in groups for branch in grp for n in branch}
+    fixed_nodes = sorted(n for n in model['preds'] if n not in sym_nodes)
+    max_lim = max((int(v) for v in model['limits'].values()), default=1)
+    base = max(2, max_lim + 1)
+    radix = 3 * base + 2
+    lines = [
+        f'SymCode(n) == CASE st[n] = "waiting" -> att[n] [] st[n] = "active" -> {base} + att[n] '
+        f'[] st[n] = "done" -> {2 * base} [] OTHER -> {2 * base + 1} + att[n]',
+        'SymLt(a, b) == a < b',
+    ]
+    view_parts = []
+    if fixed_nodes:
+        view_parts.append(f'[n \\in {_set(fixed_nodes)} |-> SymCode(n)]')
+    break_conjuncts = []
+    for g_idx, grp in enumerate(groups):
+        k = len(grp)
+        m = len(grp[0])
+        pack_int = m == 1 or (radix ** m <= 2_000_000_000)
+        b_names = []
+        for b_idx, branch in enumerate(grp, 1):
+            bname = f'SymB_{g_idx}_{b_idx}'
+            b_names.append(bname)
+            if m == 1:
+                expr = f'SymCode({_tla_str(branch[0])})'
+            elif pack_int:
+                terms = []
+                mul = 1
+                for n in branch:
+                    terms.append(f'SymCode({_tla_str(n)})' if mul == 1 else f'{mul} * SymCode({_tla_str(n)})')
+                    mul *= radix
+                expr = ' + '.join(terms)
+            else:
+                expr = '<<' + ', '.join(f'SymCode({_tla_str(n)})' for n in branch) + '>>'
+            lines.append(f'{bname} == {expr}')
+        if pack_int:
+            view_parts.append('SortSeq(<<' + ', '.join(b_names) + '>>, SymLt)')
+        else:
+            lines.append(f'SymList_{g_idx} == <<' + ', '.join(b_names) + '>>')
+            lines.append(
+                f'SymBag_{g_idx} == LET vals == {{SymList_{g_idx}[i] : i \\in 1..{k}}} '
+                f'IN [v \\in vals |-> Cardinality({{i \\in 1..{k} : SymList_{g_idx}[i] = v}})]'
+            )
+            view_parts.append(f'SymBag_{g_idx}')
+        # Short-circuit per-branch symmetry breaking: only branch i whose node changed st'[n] # st[n]
+        # checks that no lower-indexed peer j < i shares its pre-step branch state.
+        for i in range(1, k):
+            branch = grp[i]
+            changed = ' \\/ '.join(f"st'[{_tla_str(n)}] # st[{_tla_str(n)}]" for n in branch)
+            prev_diff = ' /\\ '.join(f'{b_names[j]} # {b_names[i]}' for j in range(i))
+            break_conjuncts.append(f'(({changed}) => ({prev_diff}))')
+    lines.append('SymView == <<' + ', '.join(view_parts) + '>>')
+    lines.append('SymBreak == ' + ' /\\ '.join(break_conjuncts))
+    return '\n'.join(lines)
+
+
+def plan_module(model, *, symmetry_groups=None):
     """The Plan module: TaskGraphExec plus this graph's constants as definitions."""
     delivers = model.get('delivers') or ([model['deliver']] if model.get('deliver') else [])
-    return '\n'.join([
+    lines = [
         '---- MODULE Plan ----',
         'EXTENDS TaskGraphExec, TLC',
         f'PlanNodes == {_set(model["preds"])}',
@@ -190,24 +463,34 @@ def plan_module(model):
         f'PlanDelivers == {_set(delivers)}',
         f'PlanLimit == {_function(model["limits"], str)}',
         f'PlanExclusive == {_function(model["exclusive"], _set)}',
-        '====', ''])
-
-
-def standalone_config(cooperative, invariants=INVARIANTS, properties=()):
-    lines = ['SPECIFICATION Spec', 'CONSTANTS',
-             f'    Cooperative = {"TRUE" if cooperative else "FALSE"}',
-             'INVARIANTS', *('    ' + name for name in invariants),
-             *(['PROPERTIES', *('    ' + name for name in properties)] if properties else []), '']
+    ]
+    if symmetry_groups:
+        lines.append(_symmetry_tla_defs(model, symmetry_groups))
+    lines.extend(['====', ''])
     return '\n'.join(lines)
 
 
-def config(model, cooperative, invariants=INVARIANTS, properties=()):
+def standalone_config(cooperative, invariants=INVARIANTS, properties=(), *, use_symmetry=False):
+    lines = ['SPECIFICATION Spec', 'CONSTANTS',
+             f'    Cooperative = {"TRUE" if cooperative else "FALSE"}',
+             'INVARIANTS', *('    ' + name for name in invariants),
+             *(['PROPERTIES', *('    ' + name for name in properties)] if properties else [])]
+    if use_symmetry and not properties:
+        lines.extend(['VIEW SymView', 'ACTION_CONSTRAINT SymBreak'])
+    lines.append('')
+    return '\n'.join(lines)
+
+
+def config(model, cooperative, invariants=INVARIANTS, properties=(), *, use_symmetry=False):
     lines = ['SPECIFICATION Spec', 'CONSTANTS',
              '    Nodes <- PlanNodes', '    Preds <- PlanPreds', '    Delivers <- PlanDelivers',
              '    Limit <- PlanLimit', '    Exclusive <- PlanExclusive',
              f'    MaxParallel = {model["max_parallel"]}', f'    Cooperative = {"TRUE" if cooperative else "FALSE"}',
              'INVARIANTS', *('    ' + name for name in invariants),
-             *(['PROPERTIES', *('    ' + name for name in properties)] if properties else []), '']
+             *(['PROPERTIES', *('    ' + name for name in properties)] if properties else [])]
+    if use_symmetry and not properties:
+        lines.extend(['VIEW SymView', 'ACTION_CONSTRAINT SymBreak'])
+    lines.append('')
     return '\n'.join(lines)
 
 
@@ -338,49 +621,135 @@ def _violation(output, model):
     return dict(property=name, kind=kind, trace=trace, sentence=sentence, causes=causes)
 
 
-def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None):
+def run_tlc(directory, cfg_name, *, module='Plan.tla', timeout=None, workers='auto', cancel_event=None):
     java, jar = tools()
     started = time.time()
     effective_timeout = TIMEOUT_S if timeout is None else timeout
-    metadir = Path(directory) / ('states-' + cfg_name)
+    run_dir = Path(directory)
+    metadir = run_dir / ('states-' + cfg_name)
+    tmpdir = run_dir / f'.tlc-tmp-{cfg_name}-{uuid.uuid4().hex[:8]}'
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    cmd = _tlc_command(java, jar, run_dir, cfg_name, module, workers=workers, tmpdir=tmpdir)
+    child_env = _tlc_child_env(tmpdir)
+    if cancel_event is None:
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=directory, env=child_env, capture_output=True, text=True, timeout=effective_timeout, check=False)
+            output, timed_out = result.stdout + result.stderr, False
+        except subprocess.TimeoutExpired as exc:
+            parts = [p.decode('utf-8', 'replace') if isinstance(p, bytes) else (p or '') for p in (exc.stdout, exc.stderr)]
+            output, timed_out = ''.join(parts), True
+        finally:
+            shutil.rmtree(metadir, ignore_errors=True)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        (run_dir / (cfg_name + '.out')).write_text(output, encoding='utf-8')
+        return output, timed_out, round(time.time() - started, 2)
+
+    proc = subprocess.Popen(cmd, cwd=directory, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + float(effective_timeout) if effective_timeout is not None else None
+    output, timed_out = '', False
     try:
-        result = subprocess.run(
-            _tlc_command(java, jar, directory, cfg_name, module, workers='auto'),
-            cwd=directory, capture_output=True, text=True, timeout=effective_timeout, check=False)
-        output, timed_out = result.stdout + result.stderr, False
-    except subprocess.TimeoutExpired as exc:
-        parts = [p.decode('utf-8', 'replace') if isinstance(p, bytes) else (p or '') for p in (exc.stdout, exc.stderr)]
-        output, timed_out = ''.join(parts), True
+        while True:
+            if cancel_event.is_set():
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                output = (out or '') + (err or '')
+                break
+            step = 0.05
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    output, timed_out = (out or '') + (err or ''), True
+                    break
+                step = min(step, rem)
+            try:
+                out, err = proc.communicate(timeout=step)
+                output = (out or '') + (err or '')
+                break
+            except subprocess.TimeoutExpired:
+                continue
     finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
         shutil.rmtree(metadir, ignore_errors=True)
-    (Path(directory) / (cfg_name + '.out')).write_text(output, encoding='utf-8')
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    (run_dir / (cfg_name + '.out')).write_text(output, encoding='utf-8')
     return output, timed_out, round(time.time() - started, 2)
 
 
+def _format_tlc_entry(name, invariants, output, timed_out, seconds, model, timeout):
+    entry = dict(run=name, seconds=seconds, **_stats(output), checked=list(invariants) + ['Termination'])
+    problem = None
+    if timed_out:
+        entry.update(passed=False, error='timeout')
+        problem = (f'TLC could not finish the {name} check within {timeout or TIMEOUT_S}s; '
+                   'the graph allows too many interleavings: order more steps or split the work')
+    elif _TLC_SUCCESS in output:
+        entry['passed'] = True
+    else:
+        violation = _violation(output, model)
+        if violation is None:
+            tail = '\n'.join(output.strip().splitlines()[-20:])
+            raise RuntimeError(f'TLC failed without a verdict on the {name} check:\n{tail}')
+        entry.update(passed=False, violation={k: violation[k] for k in ('property', 'kind', 'sentence', 'causes', 'trace')})
+        problem = violation['sentence']
+    return entry, problem
+
+
 def _execute_tlc_runs(directory, model, module_name, cfg_builder, *, java, jar, spec_sha, timeout=None):
-    runs, problems = [], []
     for name, cooperative, invariants in RUNS:
         (directory / (name + '.cfg')).write_text(cfg_builder(cooperative, invariants), encoding='utf-8')
-        output, timed_out, seconds = run_tlc(directory, name, module=module_name, timeout=timeout)
-        entry = dict(run=name, seconds=seconds, **_stats(output), checked=list(invariants) + ['Termination'])
-        if timed_out:
-            entry.update(passed=False, error='timeout')
-            problems.append(f'TLC could not finish the {name} check within {timeout or TIMEOUT_S}s; '
-                            'the graph allows too many interleavings: order more steps or split the work')
-        elif _TLC_SUCCESS in output:
-            entry['passed'] = True
-        else:
-            violation = _violation(output, model)
-            if violation is None:
-                tail = '\n'.join(output.strip().splitlines()[-20:])
-                raise RuntimeError(f'TLC failed without a verdict on the {name} check:\n{tail}')
-            entry.update(passed=False, violation={k: violation[k] for k in ('property', 'kind', 'sentence', 'causes', 'trace')})
-            problems.append(violation['sentence'])
-        runs.append(entry)
-        if problems:
-            break
+
+    runs, problems = [], []
+    if len(RUNS) == 2 and run_tlc is _DEFAULT_RUN_TLC:
+        # Execute safety and delivery concurrently (disjoint .cfg, .out, states-* metadirs),
+        # cancelling delivery immediately if safety fails to preserve exact sequential semantics.
+        half_workers = str(max(1, (os.cpu_count() or 2) // 2))
+        cancel_delivery = threading.Event()
+        (s_name, _, s_invs), (d_name, _, d_invs) = RUNS
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_safety = pool.submit(run_tlc, directory, s_name, module=module_name, timeout=timeout, workers=half_workers)
+            f_delivery = pool.submit(
+                run_tlc, directory, d_name, module=module_name, timeout=timeout,
+                workers=half_workers, cancel_event=cancel_delivery,
+            )
+            try:
+                s_out, s_to, s_sec = f_safety.result()
+                s_entry, s_prob = _format_tlc_entry(s_name, s_invs, s_out, s_to, s_sec, model, timeout)
+            except BaseException:
+                cancel_delivery.set()
+                raise
+            runs.append(s_entry)
+            if s_prob is not None:
+                cancel_delivery.set()
+                problems.append(s_prob)
+            else:
+                d_out, d_to, d_sec = f_delivery.result()
+                d_entry, d_prob = _format_tlc_entry(d_name, d_invs, d_out, d_to, d_sec, model, timeout)
+                runs.append(d_entry)
+                if d_prob is not None:
+                    problems.append(d_prob)
+    else:
+        for name, cooperative, invariants in RUNS:
+            output, timed_out, seconds = run_tlc(directory, name, module=module_name, timeout=timeout)
+            entry, problem = _format_tlc_entry(name, invariants, output, timed_out, seconds, model, timeout)
+            runs.append(entry)
+            if problem is not None:
+                problems.append(problem)
+                break
     return dict(passed=not problems, problems=problems, runs=runs, execution_model=model,
                 spec_sha256=spec_sha, tla2tools_sha256=_sha(jar), java=java)
+
+
+_DEFAULT_RUN_TLC = run_tlc
 
 
 def check_graph_tla(tla_source_or_path, directory, *, max_parallel=None, attempts=None, timeout=None):
@@ -437,11 +806,23 @@ def check_graph_tla(tla_source_or_path, directory, *, max_parallel=None, attempt
             text = re.sub(r'Limit == \(\n.*?\n\)', lambda _m: limit_block, text, count=1, flags=re.S)
     graph_file = directory / 'Graph.tla'
     graph_file.write_text(text, encoding='utf-8')
+    sym_groups = _symmetry_groups(model)
+    use_sym = bool(sym_groups) and _estimate_group_states(model, sym_groups) > _SYM_REDUCTION_STATE_THRESHOLD
+    module_name = 'Graph.tla'
+    if use_sym:
+        wrapper = '\n'.join([
+            '---- MODULE GraphSym ----',
+            'EXTENDS Graph, TLC',
+            _symmetry_tla_defs(model, sym_groups),
+            '====', '',
+        ])
+        (directory / 'GraphSym.tla').write_text(wrapper, encoding='utf-8')
+        module_name = 'GraphSym.tla'
     return _execute_tlc_runs(
         directory,
         model,
-        'Graph.tla',
-        lambda coop, invs: standalone_config(coop, invs),
+        module_name,
+        lambda coop, invs: standalone_config(coop, invs, use_symmetry=use_sym),
         java=java,
         jar=jar,
         spec_sha=_sha(graph_file),
@@ -455,13 +836,18 @@ def check(document, directory, *, max_parallel=None, attempts=None, timeout=None
     directory.mkdir(parents=True, exist_ok=True)
     java, jar = tools()
     model = execution_model(document, max_parallel=max_parallel, attempts=attempts)
+    sym_groups = _symmetry_groups(model)
+    use_sym = bool(sym_groups) and _estimate_group_states(model, sym_groups) > _SYM_REDUCTION_STATE_THRESHOLD
     shutil.copyfile(SPEC, directory / SPEC.name)
-    (directory / 'Plan.tla').write_text(plan_module(model), encoding='utf-8')
+    (directory / 'Plan.tla').write_text(
+        plan_module(model, symmetry_groups=sym_groups if use_sym else None),
+        encoding='utf-8',
+    )
     return _execute_tlc_runs(
         directory,
         model,
         'Plan.tla',
-        lambda coop, invs: config(model, coop, invs),
+        lambda coop, invs: config(model, coop, invs, use_symmetry=use_sym),
         java=java,
         jar=jar,
         spec_sha=_sha(SPEC),
