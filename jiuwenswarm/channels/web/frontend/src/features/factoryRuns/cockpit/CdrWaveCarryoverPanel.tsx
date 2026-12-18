@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { WaveBenchmarkSummary } from './WaveBenchmarkSummary';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
 import { candidateDecodeLabel, clientTtftValue, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 
@@ -133,6 +134,7 @@ export function CdrWaveCarryoverPanel({
           </div>
         </div>
 
+        <WaveBenchmarkSummary wave={activeWave} />
         {!hasComparison && (
           <p data-testid="factory-runs-carryover-comparison-unavailable">Stock comparison unavailable for these wave receipts.</p>
         )}

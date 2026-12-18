@@ -202,7 +202,7 @@ def collect(timing, command, env, endpoint, payload, root, timeout):
     scope = timing.get('counter_range')
     info = dict(tool_available=bool(tool), access=policy, range_verified=bool(scope))
     if not tool or policy == 'admin_only' or not scope:
-        reason = 'no_ncu' if not tool else 'counter_permission_denied' if policy == 'admin_only' else 'no_verified_step'
+        reason = 'counter_permission_denied' if policy == 'admin_only' else 'no_ncu' if not tool else 'no_verified_step'
         return dict(info, status='unavailable', reason=reason)
     deadline = time.monotonic() + timeout
     job = root / 'counter-job.json'

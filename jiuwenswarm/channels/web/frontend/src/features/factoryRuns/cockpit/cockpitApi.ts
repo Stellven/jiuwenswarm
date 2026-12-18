@@ -338,11 +338,14 @@ export interface CockpitLineage {
 export interface KernelProfileSummary {
   status: string;
   counters: string;
+  counter_reason?: string | null;
+  timing_reason?: string | null;
+  source?: string | null;
   context: { candidate_id: string; target_profile: string; gpu_uuid: string; parent_sha256: string };
   measured_ai_ratio: number | null;
   achieved_bw_gb_s: number | null;
   launches_per_tok: number | null;
-  top_kernels: Array<{ name: string; pct_of_decode: number }>;
+  top_kernels: Array<{ name: string; pct_of_decode: number; us_per_tok?: number }>;
 }
 
 interface WaveStockComparison {
@@ -406,6 +409,17 @@ export interface CdrWaveArtifactRef {
 
 export interface CdrWaveSummary {
   wave_id: string;
+  sweep?: {
+    elapsed_s: number;
+    wave_elapsed_s: number;
+    resident: boolean;
+    profiling: boolean;
+    requested: number;
+    measured: number;
+    exact: number;
+    certified: number;
+    report_sha256: string;
+  };
   status?: 'running' | 'completed' | 'failed';
   label: string;
   campaign_group?: string | null;
@@ -843,9 +857,11 @@ const dimensions = fields({ decode: dimension, ttft: dimension, mem: dimension, 
 const kernelTiming = {
   name: string,
   pct_of_decode: number,
+  us_per_tok: optional(positive),
 } satisfies FieldChecks<KernelProfileSummary['top_kernels'][number]>;
 const kernelSummary = fields({
   status: string, counters: string,
+  counter_reason: optionalText, timing_reason: optionalText, source: optionalText,
   context: fields({ candidate_id: string, target_profile: string, gpu_uuid: string, parent_sha256: string }),
   measured_ai_ratio: nullable(number), achieved_bw_gb_s: nullable(number), launches_per_tok: nullable(number),
   top_kernels: list(fields(kernelTiming)),
@@ -893,6 +909,10 @@ const cdrWaves = fields({
   active_profile: nullable(fields({ target_profile: string, model: string, source: string })),
   waves: list(fields({
     ...waveDisplay, files: list(string), total_candidates: number, candidates: list(candidate),
+    sweep: optional(fields({
+      elapsed_s: positive, wave_elapsed_s: positive, resident: boolean, profiling: boolean, requested: positive,
+      measured: number, exact: number, certified: number, report_sha256: string,
+    })),
     pruned_decisions: list(fields({ kind: string, candidate_id: string, reason: string })),
   })),
   carryover_progression: list(fields({
@@ -1369,6 +1389,7 @@ export const cockpitApi = {
     carry_over_best: boolean;
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
+    bluezone_resident?: boolean;
     finalists?: 1 | 3;
     weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
     kv_cache?: 'f16' | 'q8_0' | 'q4_0';

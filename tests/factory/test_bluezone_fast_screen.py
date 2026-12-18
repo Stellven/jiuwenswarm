@@ -714,7 +714,8 @@ def test_legacy_wave_keeps_existing_stages(lab_run):
     assert all('screen_ok' not in r for r in rows)
     skipped, = [r for r in rows if 'tier2' not in r['gpu_results']]
     assert skipped['stage1_ok'] and skipped['status'] == 'tier1_only' and skipped['parity'] is None
-    assert not (contenders[0]['binary'].parent / 'lab/sweep.json').exists()
+    sweep = json.loads((contenders[0]['binary'].parent / 'lab/sweep.json').read_bytes())
+    assert sweep['resident'] is False and 'candidate_sessions' not in sweep
 
 
 @pytest.mark.parametrize('screened', [False, True])
@@ -830,31 +831,98 @@ def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp
     assert len({id(p) for p in stops}) == 4
 
 
-def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_run, tmp_path):
+@pytest.mark.parametrize('reuse', [True, False])
+def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_run, tmp_path, reuse):
+    from jiuwenswarm.factory.cockpit_adapters import _verified_sweep
+
     run, contenders, _ = lab_run
     candidates = [dict(c, resident=dict(driver_sha256='b' * 64), runtime_libraries={})
                   for c in (contenders[0], contenders[30])]
-    rows = run(candidates, False, reuse=True)
+    rows = run(candidates, False, reuse=reuse)
     rejected = next(r for r in rows if r['id'] == 'id31')
     assert [s['parity'] for s in rejected['gpu_results']['tier1']] == [True, False]
     assert not rejected['stage1_ok'] and 'tier2' not in rejected['gpu_results']
     board = dict(campaign_id=tmp_path.name, results=rows)
     board_file = tmp_path / f'{tmp_path.name}-leaderboard.json'
     executor.write_json(board_file, board)
-    handoff = dict(continuous_campaign_id='campaign', gpu_ids=['left', 'right'],
-                   target_profile='bluezone-sm89', model='granite')
+    handoff = dict(continuous_campaign_id='campaign', gpu_ids=['left', 'right'], resident=reuse,
+                   target_profile='bluezone-sm89', model='granite', vram_limit_mib=100,
+                   deliveries=[dict(combo_id=c['id'], gate_policy=c['gate_policy'], resident=c['resident'])
+                               for c in candidates])
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=8))
     result = dict(kernel_profiles={'id1': {'status': 'completed'}})
     with pytest.raises(ValueError, match='admitted campaign'):
-        executor._resident_report(tmp_path, 'another', handoff, board, result)
-    executor._resident_report(tmp_path, 'campaign', handoff, board, result)
+        executor._managed_report(tmp_path, 'another', handoff, board, result, 120)
+    executor._managed_report(tmp_path, 'campaign', handoff, board, result, 120)
     report_path = executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
     report = json.loads(report_path.read_bytes())
     assert report['leaderboard_sha256'] == lab_build.sha256_file(board_file)
     assert report['kernel_profiles'] == result['kernel_profiles']
-    assert report['sweep']['stock_sessions'] == 2
+    if reuse:
+        assert report['sweep']['stock_sessions'] == 2
+    else:
+        assert 'stock_sessions' not in report['sweep']
     assert report['sweep']['engine'] == 'cdr_fast_build.paired_gpu_sweep'
     assert report['results'] == rows
+    view = _verified_sweep(tmp_path, handoff, board, result)
+    assert view == dict(elapsed_s=report['sweep']['elapsed_s'], wave_elapsed_s=120, resident=reuse, profiling=False,
+                        requested=8, measured=2, exact=1, certified=1, report_sha256=result['report_sha256'])
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=2))
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=8))
+    assert _verified_sweep(tmp_path, handoff, board, dict(result, kernel_profiles={})) is None
+    original = board_file.read_bytes()
+    board_file.write_bytes(original + b' ')
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
+    board_file.write_bytes(original)
     report_path.write_bytes(b'{}')
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
     with pytest.raises(ValueError, match='does not match'):
         executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
->>>>>>> ae73aa9dc (feat(factory): pair CDR tree builds with resident Bluezone measurements (#431))
+
+
+def test_managed_resident_campaign_propagates_only_on_bluezone():
+    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
+
+    observed = []
+
+    def record(_campaign, _index, spec):
+        observed.append(spec)
+        return dict(status='completed')
+
+    controller = ContinuousRunController(iteration_runner=record)
+    request = dict(prompt='Optimize Granite', target_profile='bluezone-sm89', iterations_k=1,
+                   dimension_shape='4x1x2', deliveries_per_run=8, bluezone_resident=True,
+                   profile_tier='auto', finalists=1)
+    campaign = controller.start_campaign(request)
+    controller.wait_for_campaign(campaign['campaign_id'], timeout=5)
+    spec, = observed
+    assert spec['bluezone_resident'] and spec['deliveries_per_run'] == 8
+    assert spec['profiling'] == dict(profile_tier='auto', finalists=1, strict=False)
+    for change in (dict(bluezone_resident='1'), dict(target_profile='spark-gb10', profile_tier='off')):
+        with pytest.raises(ValueError, match='Weight reuse'):
+            controller.start_campaign({**request, **change})
+
+
+def test_bluezone_discovery_keeps_explicit_tool_pins_and_versioned_mounts(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import kernel_counters, kernel_profile
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('PATH', '')
+    monkeypatch.delenv('FACTORY_LAB_NSYS_BIN', raising=False)
+    base = tmp_path / '.local/opt/bluezone-nsight/opt/nvidia/nsight-systems'
+    monkeypatch.setattr(gui_kernel_profile, '_nsight_prefixes', lambda: [base.parent])
+    for version in ['2026.2', '2026.10', 'unknown']:
+        tool = base / version / 'bin/nsys'
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b'nsys')
+        tool.chmod(0o755)
+    tools, mounts = gui_kernel_profile._tools('tier3a')
+    assert tools == {'nsys': str(base / '2026.10/bin/nsys')}
+    assert mounts == [base / '2026.10']
+    monkeypatch.setenv('FACTORY_LAB_NSYS_BIN', str(tmp_path / 'missing'))
+    assert gui_kernel_profile._tools('tier3a') == ({}, [])
+    monkeypatch.setattr(kernel_profile, 'tool', lambda name: None)
+    monkeypatch.setattr(kernel_counters, 'access', lambda: 'admin_only')
+    result = kernel_counters.collect({}, [], {}, '', {}, tmp_path, 5)
+    assert result['reason'] == 'counter_permission_denied' and not result['tool_available']

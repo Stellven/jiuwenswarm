@@ -344,9 +344,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
     if not (release or fresh):
         quant = staged_quant(inputs['model'])
-        receipt['quant'] = quant
-    if resident:
-        receipt.update(kv=KV, resident=True)
+        receipt.update(quant=quant, kv=KV, resident=resident)
     if fast_screen:
         receipt.update(kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
                        screen_warmup={'workload': WORKLOADS[0]['id'], 'n_predict': screening.WINDOW})
@@ -552,14 +550,16 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 if checkpoint:
                     checkpoint([*results, baseline])
             results.append(baseline)
-    if resident:
-        write_json(evidence / 'sweep.json', {
+    if release is None and fresh is None:
+        sweep = {
             'engine': 'cdr_fast_build.paired_gpu_sweep',
             'elapsed_s': round(time.monotonic() - started, 3),
-            'stock_sessions': len(references),
-            'candidate_sessions': {gpu: card.sessions for gpu, card in sessions.cards.items()},
-            'fast_screen': fast_screen,
-        })
+            'wave_id': directory.name, 'resident': resident, 'fast_screen': fast_screen,
+        }
+        if resident:
+            sweep.update(stock_sessions=len(references),
+                         candidate_sessions={gpu: card.sessions for gpu, card in sessions.cards.items()})
+        write_json(evidence / 'sweep.json', sweep)
     if resident and not fast_screen:
         for result in results:
             if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:

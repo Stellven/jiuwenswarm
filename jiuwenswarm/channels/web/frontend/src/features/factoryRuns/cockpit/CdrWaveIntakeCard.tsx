@@ -91,6 +91,9 @@ export function CdrWaveIntakeCard({
   const [regSubmitting, setRegSubmitting] = useState<boolean>(false);
   const [regMessage, setRegMessage] = useState<{ tone: 'idle' | 'ok' | 'err'; text: string }>({ tone: 'idle', text: '' });
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
+  const [reuseWeights, setReuseWeights] = useState(false);
+  const managedBluezone = continuousMode && targetProfile === 'bluezone-sm89' && weightQuant === 'auto' && kvCache === 'auto';
+  const resident = managedBluezone && reuseWeights;
   const [finalists, setFinalists] = useState<1 | 3>(1);
   const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
     ? { profile_tier: profileTier, finalists }
@@ -342,10 +345,11 @@ export function CdrWaveIntakeCard({
     if (kvCache !== 'auto') count += 1;
     if (parentWinner) count += 1;
     if (profileTier !== 'off') count += 1;
+    if (resident) count += 1;
     const defaultShape = PROMPT_PRESETS[targetProfile]?.shape ?? '4x2x4';
     if (dimensionShape.trim() !== defaultShape) count += 1;
     return count;
-  }, [dimensionShape, kvCache, parentWinner, profileTier, targetProfile, weightQuant]);
+  }, [dimensionShape, kvCache, parentWinner, profileTier, resident, targetProfile, weightQuant]);
 
   const applyPreset = (profile: HardwareProfileId) => {
     const preset = PROMPT_PRESETS[profile];
@@ -408,6 +412,7 @@ export function CdrWaveIntakeCard({
         deliveries_per_run: deliveriesPerRun,
         total_deliveries_budget: iterationsK * deliveriesPerRun,
         ...profiling,
+        ...(resident ? { bluezone_resident: true } : {}),
         carry_over_best: carryOverBest,
         ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
         ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
@@ -415,7 +420,7 @@ export function CdrWaveIntakeCard({
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, selectedModelId, shapeSummary, targetProfile, weightQuant]);
+  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, resident, selectedModelId, shapeSummary, targetProfile, weightQuant]);
 
   const handleCopyJson = async () => {
     try {
@@ -516,6 +521,11 @@ export function CdrWaveIntakeCard({
                 ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
                 ...(selectedModelId ? { model_id: selectedModelId } : {}),
                 ...(selectedPackId ? { pack_id: selectedPackId } : {}),
+                ...(resident ? {
+                  bluezone_resident: true,
+                  ...(activeModel ? { model_id: activeModel.model_id } : {}),
+                  ...(activePack ? { pack_id: activePack.pack_id } : {}),
+                } : {}),
               }),
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
@@ -1435,6 +1445,12 @@ export function CdrWaveIntakeCard({
 
               {continuousMode && targetProfile === 'bluezone-sm89' && (
                 <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
+                  {managedBluezone && (
+                    <label style={{ fontWeight: 700, color: '#334155' }}>
+                      <input type="checkbox" checked={reuseWeights} data-testid="bluezone-resident"
+                        onChange={(event) => setReuseWeights(event.target.checked)} /> Reuse weights on each GPU
+                    </label>
+                  )}
                   <label style={{ fontWeight: 700, color: '#334155' }}>
                     GPU diagnostics after scoring{' '}
                     <select

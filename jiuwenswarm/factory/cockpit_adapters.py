@@ -99,6 +99,53 @@ def _read_json_file(path: Path) -> Any:
         return None
 
 
+def _verified_sweep(folder, handoff, board, result):
+    """Bind the displayed timing and candidate counts to this campaign's Lab report."""
+    from .gui_wave_executor import _ranked, _speed, campaign_report
+
+    request = _read_json_file(folder / 'wave-request.json')
+    if not isinstance(request, dict) or not result.get('report_sha256'):
+        return None
+    try:
+        digest = result['report_sha256']
+        path = campaign_report(folder, request['campaign_id'], digest)
+        raw = path.read_bytes()
+        doc = json.loads(raw)
+        board_bytes = (folder / f'{folder.name}-leaderboard.json').read_bytes()
+        sweep = doc['sweep']
+        gpus = set(handoff['gpu_ids'])
+        if (doc['schema'] != 'factory.bluezone-lab-report/1' or doc['mode'] != 'managed'
+                or hashlib.sha256(raw).hexdigest() != digest or doc['results'] != board['results']
+                or doc['leaderboard_sha256'] != hashlib.sha256(board_bytes).hexdigest()
+                or doc['campaign_id'] != handoff['continuous_campaign_id'] or len(gpus) != 2
+                or sweep['wave_id'] != folder.name or sweep['resident'] is not bool(handoff.get('resident'))
+                or not _speed(sweep['elapsed_s']) or not _speed(sweep['wave_elapsed_s'])
+                or sweep['wave_elapsed_s'] < sweep['elapsed_s'] or type(request['deliveries_per_run']) is not int
+                or doc['requested'] != request['deliveries_per_run'] or doc['requested'] <= 0
+                or doc['kernel_profiles'] != result.get('kernel_profiles', {})):
+            return None
+        delivered = {d['combo_id'] for d in handoff['deliveries']}
+        measured, exact = set(), set()
+        for row in board['results']:
+            name = row['id']
+            if name not in delivered or row.get('role') == 'baseline':
+                continue
+            pair = row.get('gpu_results', {}).get('tier1', [])
+            if (len(pair) == 2 and {s['gpu'] for s in pair} == gpus
+                    and all(_speed(s.get('decode_tok_s')) for s in pair)):
+                measured.add(name)
+                if row.get('stage1_ok') is True and all(s.get('parity') is True for s in pair):
+                    exact.add(name)
+        certified = {row['id'] for row in _ranked(handoff, board)}
+        if not certified <= exact:
+            return None
+        return dict(elapsed_s=sweep['elapsed_s'], wave_elapsed_s=sweep['wave_elapsed_s'],
+                    resident=sweep['resident'], requested=doc['requested'], profiling=bool(handoff.get('profiling')),
+                    measured=len(measured), exact=len(exact), certified=len(certified), report_sha256=digest)
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def _http_json(
     base_url: str,
     method: str,
@@ -1808,6 +1855,7 @@ class FactoryLoopAdapter:
             references = {}
             outcome = folder / 'wave-result.json'
             certified_id = None
+            sweep = None
             status = None
             if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
                 from .gui_wave_executor import _winner
@@ -1820,6 +1868,8 @@ class FactoryLoopAdapter:
                             and result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
                             and result['winner']['id'] == _winner(handoff_doc, board)['id']):
                         certified_id = result['winner']['id']
+                        if not fresh:
+                            sweep = _verified_sweep(folder, handoff_doc, board, result)
                         if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
                             references = result['kernel_profiles']
                 except (ValueError, AttributeError, OSError, KeyError, TypeError):
@@ -1862,7 +1912,7 @@ class FactoryLoopAdapter:
                 ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
                 comp_base = 'same-GPU stock' if stock else None
                 partial_metrics = {}
-                if partial and dec is None:
+                if (partial or sweep) and dec is None:
                     tiers = engineering_report._object(cand.data.get('gpu_results'))
                     pair = engineering_report._records(tiers.get('tier1'))
                     rates = [engineering_report._number(sample.get('decode_tok_s')) for sample in pair]
@@ -2110,6 +2160,7 @@ class FactoryLoopAdapter:
             )
             wave_obj = {
                 'wave_id': folder.name,
+                **({'sweep': sweep} if sweep else {}),
                 **({'status': status or 'running'} if fresh else {}),
                 'label': wave.label,
                 'campaign_group': campaign_group,
@@ -4366,6 +4417,9 @@ class ContinuousRunController:
         profiling = policy(profile_options)
         if profiling and target_profile != 'bluezone-sm89':
             raise ValueError('GPU diagnostics require bluezone-sm89')
+        resident = payload.get('bluezone_resident', False)
+        if type(resident) is not bool or (resident and (target_profile != 'bluezone-sm89' or fresh or release_gate)):
+            raise ValueError('Weight reuse requires a managed Bluezone campaign')
         carry_over_best = bool(payload.get('carry_over_best', True))
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
@@ -4439,6 +4493,7 @@ class ContinuousRunController:
             **({'pack_id': pack_id} if pack_id else {}),
             **({'model_path': model_path} if model_path else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
+            **({'bluezone_resident': True} if resident else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
             'status': 'running',
@@ -4616,6 +4671,7 @@ class ContinuousRunController:
                     **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
                     **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
+                    **({'bluezone_resident': True} if camp.get('bluezone_resident') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
                 }

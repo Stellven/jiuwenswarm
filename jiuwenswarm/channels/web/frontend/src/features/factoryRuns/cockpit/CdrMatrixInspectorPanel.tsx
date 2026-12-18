@@ -6,6 +6,7 @@ import {
 } from './cockpitApi';
 import { matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
 import { CdrHeatmapReveal } from './CdrHeatmapReveal';
+import { WaveBenchmarkSummary } from './WaveBenchmarkSummary';
 
 interface CdrMatrixInspectorPanelProps {
   waves?: CdrWaveSummary[] | null;
@@ -207,6 +208,7 @@ export function CdrMatrixInspectorPanel({
         </div>
       </div>
 
+      <WaveBenchmarkSummary wave={activeWave} />
       {loading && (
         <p className="ck-muted" style={{ margin: '6px 0' }}>
           Loading CDR filter telemetry for {effectiveWaveId}…
