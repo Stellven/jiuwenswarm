@@ -994,10 +994,24 @@ def _quote_yaml11_arms(yaml_text: str) -> str:
     return fixed
 
 
+_THINK_BLOCK = re.compile(r'<think>.*?</think>', re.S | re.I)
+_XML_TOOL_CALL = re.compile(
+    r'<tool_call>\s*<function=([a-zA-Z0-9_]+)>(.*?)</function>\s*</tool_call>',
+    re.S | re.I,
+)
+_XML_TOOL_PARAM = re.compile(r'<parameter=([a-zA-Z0-9_-]+)>(.*?)</parameter>', re.S | re.I)
+_XML_TOOL_JSON = re.compile(r'<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>', re.S | re.I)
+
+
 def _reply_body(text: str) -> str:
-    body = (text or '').strip()
-    fenced = re.search(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S)
-    return fenced.group(1).strip() if fenced else body
+    body = _THINK_BLOCK.sub('', text or '').strip()
+    blocks = [m.group(1).strip() for m in re.finditer(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S) if m.group(1).strip()]
+    if blocks:
+        for blk in reversed(blocks):
+            if 'intent.decision/1' in blk or 'schema:' in blk:
+                return blk
+        return max(blocks, key=len)
+    return body
 
 
 def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
@@ -1887,17 +1901,118 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
     return f'{rid}:{role}' + (f':{need}' if need else '') + f'={path}'
 
 
+def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
+    """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> or <tool> tags."""
+    cleaned = _THINK_BLOCK.sub('', reply or '')
+    if 'intent.decision/1' not in cleaned:
+        for obj_match in re.finditer(r'\{[^{}]*"(?:inspect_types|read_doc|check_digest)"[^{}]*\}', cleaned, re.S):
+            try:
+                body = yaml.safe_load(obj_match.group(0))
+            except yaml.YAMLError:
+                continue
+            if isinstance(body, dict) and 'schema' not in body:
+                for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                    if kind in body:
+                        return kind, body[kind], body.get('strict', False)
+    for json_match in _XML_TOOL_JSON.finditer(cleaned):
+        try:
+            body = yaml.safe_load(json_match.group(1))
+        except yaml.YAMLError:
+            continue
+        if isinstance(body, dict) and 'schema' not in body:
+            for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                if kind in body:
+                    return kind, body[kind], body.get('strict', False)
+    for match in _XML_TOOL_CALL.finditer(cleaned):
+        kind = match.group(1).strip().lower()
+        body_text = match.group(2).strip()
+        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
+        if not params and body_text:
+            json_body = re.search(r'\{.*\}', body_text, re.S)
+            inner = json_body.group(0).strip() if json_body else re.sub(r'</?parameter(?:=|\b[^>]*>)', '', body_text, flags=re.I).strip()
+            try:
+                parsed_inner = yaml.safe_load(inner)
+            except yaml.YAMLError:
+                parsed_inner = None
+            if isinstance(parsed_inner, dict):
+                params = [(str(k).strip(), json.dumps(v) if isinstance(v, (dict, list)) else str(v).strip())
+                          for k, v in parsed_inner.items()]
+            elif isinstance(parsed_inner, list):
+                params = [('items', json.dumps(parsed_inner))]
+            elif isinstance(parsed_inner, str) and parsed_inner.strip():
+                params = [('value', parsed_inner.strip())]
+        if kind not in ('inspect_types', 'read_doc', 'check_digest'):
+            action_param = next((v.lower() for k, v in params if k.lower() == 'action'), None)
+            if action_param in ('inspect_types', 'read_doc', 'check_digest'):
+                kind = action_param
+                params = [(k, v) for k, v in params if k.lower() != 'action']
+            else:
+                continue
+        if not params:
+            continue
+        if kind == 'read_doc':
+            payload: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key in ('doc_id', 'chunk', 'offset', 'limit') and raw_val:
+                    if key in ('offset', 'limit') and raw_val.isdecimal():
+                        payload[key] = int(raw_val)
+                    else:
+                        payload[key] = raw_val
+            if 'doc_id' not in payload and params:
+                payload['doc_id'] = params[0][1]
+            if payload.get('doc_id'):
+                return 'read_doc', payload, False
+        elif kind == 'inspect_types':
+            items: list[str] = []
+            for _, raw_val in params:
+                if not raw_val:
+                    continue
+                if raw_val.startswith('['):
+                    try:
+                        parsed_list = yaml.safe_load(raw_val)
+                        if isinstance(parsed_list, list):
+                            items.extend(str(x).strip() for x in parsed_list if str(x).strip())
+                            continue
+                    except yaml.YAMLError:
+                        pass
+                items.extend(part.strip() for part in raw_val.split(',') if part.strip())
+            if items:
+                return 'inspect_types', items, False
+        elif kind == 'check_digest':
+            strict = False
+            digests: list[dict[str, Any]] = []
+            flat: dict[str, Any] = {}
+            for key, raw_val in params:
+                if key == 'strict':
+                    strict = raw_val.lower() in ('true', '1', 'yes')
+                    continue
+                try:
+                    parsed_val = yaml.safe_load(raw_val)
+                except yaml.YAMLError:
+                    parsed_val = raw_val
+                if isinstance(parsed_val, dict):
+                    digests.append(parsed_val)
+                elif isinstance(parsed_val, list) and all(isinstance(x, dict) for x in parsed_val):
+                    digests.extend(parsed_val)
+                else:
+                    flat[key] = parsed_val
+            if digests:
+                return 'check_digest', digests, strict
+            if flat:
+                return 'check_digest', flat, strict
+    return None
+
+
 def _tool_action(reply: str) -> tuple[str, Any, Any] | None:
     try:
         body = yaml.safe_load(_reply_body(reply))
     except yaml.YAMLError:
-        return None
-    if not isinstance(body, dict) or 'schema' in body:
-        return None
-    for kind in ('inspect_types', 'read_doc', 'check_digest'):
-        if kind in body:
-            return kind, body[kind], body.get('strict', False)
-    return None
+        body = None
+    if isinstance(body, dict) and 'schema' not in body:
+        for kind in ('inspect_types', 'read_doc', 'check_digest'):
+            if kind in body:
+                return kind, body[kind], body.get('strict', False)
+    return _xml_tool_action(reply)
 
 
 def _tool_result(kind, summary, ok, output, *, scrub: Callable[[Any], Any] = public_value):
