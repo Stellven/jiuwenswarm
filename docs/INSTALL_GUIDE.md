@@ -10,16 +10,90 @@ Use the target's private VPN IPv4 address in place of `100.64.1.23`. The
 mailbox uses HTTP and carries bearer credentials, so keep it on the private
 network or bind it to loopback and use an SSH tunnel.
 
+### 1. Select a physical GPU and configure native Bluezone settings
+
+On a single-GPU Bluezone host, bootstrap automatically selects the detected
+device. On a multi-GPU Bluezone host, discover the available SM89 devices and
+pin the intended physical GPU UUID:
+
+```sh
+nvidia-smi --query-gpu=name,uuid,compute_cap --format=csv,noheader
+```
+
+Export the required native Bluezone settings before running the installer:
+
+```sh
+export FACTORY_LAB_NATIVE_GPU_DEVICE="$GPU_UUID"
+export FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH="$CUDA_LIBRARY_DIRECTORY"
+export FACTORY_LAB_EXECUTION_MODE=native_x86_64
+```
+
+For benchmarks that compare against locally staged executables, also export:
+
+```sh
+export FACTORY_LAB_STOCK_BINARY="$STOCK_EXECUTABLE"
+export FACTORY_LAB_NATIVE_BINARY="$CANDIDATE_EXECUTABLE"
+```
+
+When a benchmark delivers a sealed compiled release, the worker uses the
+candidate executable packaged in that release rather than a locally staged
+`FACTORY_LAB_NATIVE_BINARY`.
+
+### 2. Install and configure shared GPU locks
+
 ```sh
 bash scripts/install_lab_agent.sh --host 100.64.1.23
 ```
 
 Run the start command printed by the installer and leave it running. It starts
 the authenticated Lab mailbox and the existing Bluezone command worker. The
-installer creates the GPU locks and private role tokens in
-`~/.local/state/factory-lab-agent`. You can run
-`.venv/bin/python -m deploy.factory.lab_agent_bootstrap --check` to check that
-installation without starting it.
+installer creates private role tokens and `<state>/config.json` in
+`~/.local/state/factory-lab-agent` (or `--state-dir "$STATE"`).
+
+GPU reservation lock files default to `~/.local/share/lab-loop/gpu-locks`.
+Override the lock directory with `FACTORY_GPU_LOCK_DIR` or `--gpu-lock-dir`.
+Every cooperating worker targeting the same physical GPU must share the same
+lock directory and underlying `<GPU_UUID>.lock` file so exclusive GPU leases
+coordinate across processes.
+
+### 3. Configuration persistence, updates, and resets
+
+For `bluezone-sm89` installations, `--init` saves only the five supported
+native settings (`FACTORY_LAB_NATIVE_GPU_DEVICE`,
+`FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH`, `FACTORY_LAB_EXECUTION_MODE`,
+`FACTORY_LAB_STOCK_BINARY`, `FACTORY_LAB_NATIVE_BINARY`) in
+`<state>/config.json` under `native_env`:
+
+- **Runtime precedence**: non-empty environment variables set in the shell
+  when starting the agent or running `--check` override saved `native_env`
+  values; unset variables fall back to the saved values (and safe defaults
+  such as `FACTORY_LAB_EXECUTION_MODE=native_x86_64` or single-GPU UUID).
+- **Repeated installation**: re-running `install_lab_agent.sh` or `--init`
+  from a clean shell preserves existing valid `native_env` settings, role
+  tokens, and GPU lock inodes.
+- **Updating settings**: export only the replacement variable(s) and re-run
+  `install_lab_agent.sh` (or `--init`) to update those keys without losing the
+  other saved settings.
+- **Resetting settings**: pass `--reset-native-env` to `install_lab_agent.sh`
+  or `--init` to clear previously saved `native_env` entries before applying
+  any variables currently exported in the shell.
+
+### 4. Verify the installation
+
+Verify the saved state, GPU selection, and CUDA runtime without starting the
+worker:
+
+```sh
+.venv/bin/python -m deploy.factory.lab_agent_bootstrap \
+  --state-dir "$STATE" \
+  --check
+```
+
+Expected preflight errors when prerequisites are missing:
+
+- **Missing multi-GPU selection**: reports `Set FACTORY_LAB_NATIVE_GPU_DEVICE to one detected GPU UUID: ...` (exit code `2`).
+- **Missing or invalid CUDA runtime**: reports a `FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH` / `libcudart.so` error (exit code `2`).
+- **Missing NVIDIA tooling**: reports `Cannot query NVIDIA GPUs. Install the NVIDIA driver and put nvidia-smi on PATH, or use --cpu-only...` (exit code `2`).
 
 Use `--cpu-only` to bring up the mailbox without GPU execution. GPU workloads
 use the existing [Bluezone worker prerequisites](../deploy/lab_agent/README.md),

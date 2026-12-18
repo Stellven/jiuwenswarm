@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import NamedTemporaryFile
+from typing import Literal
 
 from . import perf_predictor, post_cartesian_predictor, tactics_ledger as ledger, targets
 from .redact import sanitize
@@ -653,23 +654,358 @@ def plan_exploration_batch(
     return batch
 
 
+MAX_DELIVERIES = 4096
 _DIMENSIONS = {'c': 'C', 'compute': 'C', 'd': 'D', 'data': 'D', 'r': 'R', 'runtime': 'R'}
+_AXIS_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_.-]{0,63}$')
+_DIM_AUTO_RE = re.compile(r'^\s*auto\s*$', re.IGNORECASE)
+_DIM_X_RE = re.compile(r'^\s*[1-9][0-9]*(?:\s*[xX' '\u00d7' r']\s*[1-9][0-9]*)+\s*$')
+_DIM_SPACE_RE = re.compile(r'^\s*[1-9][0-9]*(?:\s+[1-9][0-9]*)+\s*$')
 
 
-def parse_dimension_shape(spec) -> dict[str, int]:
-    """Normalize a C/D/R shape with three positive integer widths."""
+def _safe_repr(value) -> str:
+    try:
+        return repr(value)
+    except ValueError:
+        return '<integer exceeds Python decimal conversion limit>'
+
+
+def _normalize_axis_name(raw_key) -> str:
+    if not isinstance(raw_key, str):
+        raise ValueError(f'dimension_shape axis name must be a string, got {_safe_repr(raw_key)}')
+    if not _AXIS_NAME_RE.fullmatch(raw_key):
+        raise ValueError(f'Invalid dimension_shape axis name {raw_key!r}')
+    return _DIMENSIONS.get(raw_key.lower(), raw_key)
+
+
+@dataclass(frozen=True)
+class DimensionSpec:
+    """Canonical N-axis wave dimension specification or deferred 'auto' mode."""
+
+    mode: Literal['auto', 'explicit']
+    axes: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.mode not in ('auto', 'explicit'):
+            raise ValueError(f'dimension_shape mode must be "auto" or "explicit", got {self.mode!r}')
+        if not isinstance(self.axes, Mapping):
+            raise ValueError('dimension_shape axes must be a mapping')
+        copied = dict(self.axes)
+        object.__setattr__(self, 'axes', copied)
+        if self.mode == 'auto':
+            if copied:
+                raise ValueError('dimension_shape "auto" mode cannot declare explicit axes')
+            return
+        if not copied:
+            raise ValueError('dimension_shape "explicit" mode requires at least one axis')
+        prod = 1
+        seen_lower: set[str] = set()
+        for axis, width in copied.items():
+            norm = _normalize_axis_name(axis)
+            if norm != axis or norm.lower() in seen_lower:
+                raise ValueError(f'Invalid or duplicate dimension_shape axis {axis!r}')
+            seen_lower.add(norm.lower())
+            if type(width) is not int or width < 1:
+                raise ValueError(f'dimension_shape[{axis!r}] must be an integer >= 1')
+            if width > MAX_DELIVERIES or prod * width > MAX_DELIVERIES:
+                raise ValueError(f'dimension_shape product exceeds maximum {MAX_DELIVERIES}')
+            prod *= width
+
+    @property
+    def is_auto(self) -> bool:
+        return self.mode == 'auto'
+
+    @property
+    def total(self) -> int:
+        return 0 if self.mode == 'auto' else math.prod(self.axes.values())
+
+    @property
+    def ndim(self) -> int:
+        return len(self.axes)
+
+
+def parse_dimension_spec(spec, *, max_total: int = MAX_DELIVERIES) -> DimensionSpec:
+    """Normalize 'auto', None, an N-axis string ('2x8', '4x2x4', '2x4x4x2'), or an {axis: width} map."""
+    if type(max_total) is not int or not (1 <= max_total <= MAX_DELIVERIES):
+        raise ValueError(f'max_total must be an integer in 1..{MAX_DELIVERIES}')
+    if spec is None:
+        return DimensionSpec('auto')
+    if isinstance(spec, DimensionSpec):
+        if spec.mode == 'explicit' and spec.total > max_total:
+            raise ValueError(f'dimension_shape product {spec.total} exceeds maximum {max_total}')
+        return spec
     if isinstance(spec, str):
-        match = re.fullmatch(r'\s*(?:([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)\s*[xX]\s*([1-9][0-9]*)|'
-                             r'([1-9][0-9]*)\s+([1-9][0-9]*)\s+([1-9][0-9]*))\s*', spec)
-        if match:
-            return dict(zip('CDR', map(int, filter(None, match.groups()))))
-    elif isinstance(spec, Mapping):
-        shape = {_DIMENSIONS.get(str(key).lower()): value for key, value in spec.items()}
-        if len(spec) == 3 and shape.keys() == set('CDR') and all(
-            type(width) is int and width > 0 for width in shape.values()
-        ):
-            return {key: shape[key] for key in 'CDR'}
-    raise ValueError('dimension_shape must specify positive integer widths for C, D and R')
+        if _DIM_AUTO_RE.fullmatch(spec):
+            return DimensionSpec('auto')
+        if _DIM_X_RE.fullmatch(spec) or _DIM_SPACE_RE.fullmatch(spec):
+            tokens = re.findall(r'[0-9]+', spec)
+            max_digits = len(str(max_total))
+            widths: list[int] = []
+            prod = 1
+            for tok in tokens:
+                if len(tok) > max_digits:
+                    raise ValueError(f'dimension_shape product exceeds maximum {max_total}')
+                width = int(tok)
+                if width > max_total or prod * width > max_total:
+                    raise ValueError(f'dimension_shape product exceeds maximum {max_total}')
+                prod *= width
+                widths.append(width)
+            if len(widths) == 3:
+                axes = dict(zip('CDR', widths))
+            else:
+                axes = {f'axis_{idx}': width for idx, width in enumerate(widths)}
+            return DimensionSpec('explicit', axes)
+        raise ValueError(
+            f'Invalid dimension_shape {spec!r}; expected "auto", an N-axis string like "4x2x4" or "2x8", '
+            f'or an {{axis: width}} mapping with product <= {max_total}'
+        )
+    if isinstance(spec, Mapping):
+        if not spec:
+            raise ValueError('dimension_shape mapping must specify at least one axis')
+        axes = {}
+        seen_lower: set[str] = set()
+        prod = 1
+        for raw_key, width in spec.items():
+            axis = _normalize_axis_name(raw_key)
+            if axis.lower() in seen_lower:
+                raise ValueError(f'Duplicate dimension_shape axis {axis!r}')
+            seen_lower.add(axis.lower())
+            if type(width) is not int or width < 1:
+                raise ValueError(
+                    f'dimension_shape[{raw_key!r}] must be a positive integer, got {_safe_repr(width)}'
+                )
+            if width > max_total or prod * width > max_total:
+                raise ValueError(f'dimension_shape product exceeds maximum {max_total}')
+            prod *= width
+            axes[axis] = width
+        if set(axes) == set('CDR'):
+            axes = {key: axes[key] for key in 'CDR'}
+        return DimensionSpec('explicit', axes)
+    raise ValueError(
+        f'dimension_shape must be "auto", a positive-integer N-axis string, or a mapping; got {type(spec).__name__}'
+    )
+
+
+def parse_dimension_shape(spec, *, max_total: int = MAX_DELIVERIES) -> dict[str, int]:
+    """Normalize an explicit N-axis shape into a canonical {axis: width} dict (product <= 4096)."""
+    if spec is None:
+        raise ValueError('dimension_shape must specify positive integer widths (or use parse_dimension_spec for auto)')
+    parsed = parse_dimension_spec(spec, max_total=max_total)
+    if parsed.mode == 'auto':
+        raise ValueError('dimension_shape "auto" requires inference via infer_dimension_shape()')
+    return dict(parsed.axes)
+
+
+def _exact_kth_root(n: int, k: int) -> int:
+    """Return exact integer floor(n ** (1 / k)) without IEEE-754 float truncation."""
+    if k <= 1 or n <= 1:
+        return max(1, n)
+    est = max(1, int(round(n ** (1.0 / k))))
+    while (est + 1) ** k <= n:
+        est += 1
+    while est > 1 and est ** k > n:
+        est -= 1
+    return est
+
+
+def _axis_caps(active_widths: Mapping[str, int], cartesian_cap: int) -> dict[str, int]:
+    """Compute exact integer per-axis caps whose product stays <= cartesian_cap."""
+    if type(cartesian_cap) is not int or cartesian_cap < 1:
+        raise ValueError('cartesian_cap must be a positive integer')
+    caps = {axis: max(1, int(width)) for axis, width in active_widths.items()}
+    if not caps or math.prod(caps.values()) <= cartesian_cap:
+        return caps
+
+    out = {axis: 1 for axis, width in caps.items() if width == 1}
+    rem_axes = [axis for axis, width in caps.items() if width > 1]
+    rem_budget = cartesian_cap
+
+    while rem_axes:
+        root = _exact_kth_root(rem_budget, len(rem_axes))
+        small = [axis for axis in rem_axes if caps[axis] <= root]
+        if not small:
+            break
+        for axis in small:
+            out[axis] = caps[axis]
+            rem_budget //= caps[axis]
+            rem_axes.remove(axis)
+
+    if rem_axes:
+        base = _exact_kth_root(rem_budget, len(rem_axes))
+        for axis in rem_axes:
+            out[axis] = min(caps[axis], base)
+        cur_prod = math.prod(out[axis] for axis in rem_axes)
+        while True:
+            growable = [
+                axis for axis in rem_axes
+                if out[axis] < caps[axis] and (cur_prod // out[axis]) * (out[axis] + 1) <= rem_budget
+            ]
+            if not growable:
+                break
+            best = max(growable, key=lambda axis: (caps[axis] / out[axis], caps[axis] - out[axis]))
+            cur_prod = (cur_prod // out[best]) * (out[best] + 1)
+            out[best] += 1
+
+    return {axis: out[axis] for axis in caps}
+
+
+def _divisors(n: int) -> list[int]:
+    small, large = [], []
+    for d in range(1, math.isqrt(n) + 1):
+        if n % d == 0:
+            small.append(d)
+            if d * d != n:
+                large.append(n // d)
+    return small + large[::-1]
+
+
+def _best_factorization(target: int, caps: list[int]) -> list[int] | None:
+    k = len(caps)
+    if k == 0:
+        return [] if target == 1 else None
+    if target == 1:
+        return [1] * k
+    if k <= 4:
+        suffix = [1] * (k + 1)
+        for i in range(k - 1, -1, -1):
+            suffix[i] = min(target, suffix[i + 1] * caps[i])
+        if suffix[0] < target:
+            return None
+        best_key = None
+        best_sol: list[int] | None = None
+        current = [1] * k
+
+        def dfs(idx: int, rem: int) -> None:
+            nonlocal best_key, best_sol
+            if idx == k - 1:
+                if rem <= caps[idx]:
+                    current[idx] = rem
+                    ones = sum(1 for w in current if w == 1)
+                    key = (ones, max(current) - min(current), sum(current), tuple(-w for w in current))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_sol = current.copy()
+                return
+            for d in _divisors(rem):
+                if d > caps[idx]:
+                    break
+                nxt = rem // d
+                if nxt <= suffix[idx + 1]:
+                    current[idx] = d
+                    dfs(idx + 1, nxt)
+
+        dfs(0, target)
+        return best_sol
+
+    primes: list[int] = []
+    rem = target
+    d = 2
+    while d * d <= rem:
+        while rem % d == 0:
+            primes.append(d)
+            rem //= d
+        d += 1
+    if rem > 1:
+        primes.append(rem)
+    widths = [1] * k
+    for p in sorted(primes, reverse=True):
+        eligible = [i for i in range(k) if widths[i] * p <= caps[i]]
+        if not eligible:
+            return None
+        pick = min(eligible, key=lambda i: (widths[i], -caps[i], i))
+        widths[pick] *= p
+    return widths
+
+
+def infer_dimension_shape(
+    deliveries_per_run: int | None = None,
+    fixed_axes: Mapping[str, int] | Sequence[str] | None = None,
+    available_slot_counts: Mapping[str, int] | None = None,
+    *,
+    deliveries: int | None = None,
+    max_total: int = MAX_DELIVERIES,
+) -> dict[str, int]:
+    """Deterministically infer an N-axis dimension shape for 'auto' waves (#446)."""
+    if type(max_total) is not int or not (1 <= max_total <= MAX_DELIVERIES):
+        raise ValueError(f'max_total must be an integer in 1..{MAX_DELIVERIES}')
+    if deliveries_per_run is not None and deliveries is not None and deliveries_per_run != deliveries:
+        raise ValueError('Conflicting deliveries_per_run and deliveries values')
+    target_n = deliveries_per_run if deliveries_per_run is not None else deliveries
+    if type(target_n) is not int or not (1 <= target_n <= max_total):
+        raise ValueError(f'deliveries_per_run must be an integer in 1..{max_total}')
+
+    fixed: dict[str, int] = {}
+    if fixed_axes is not None:
+        if isinstance(fixed_axes, Mapping):
+            for raw_k, width in fixed_axes.items():
+                axis = _normalize_axis_name(raw_k)
+                if type(width) is not int or width < 1:
+                    raise ValueError(f'fixed_axes[{raw_k!r}] must be an integer >= 1')
+                fixed[axis] = width
+        elif isinstance(fixed_axes, Sequence) and not isinstance(fixed_axes, (str, bytes)):
+            for raw_k in fixed_axes:
+                fixed[_normalize_axis_name(raw_k)] = 1
+        else:
+            raise ValueError('fixed_axes must be a mapping of {axis: width} or sequence of axis names')
+    fixed_prod = math.prod(fixed.values()) if fixed else 1
+    if fixed_prod > max_total:
+        raise ValueError(f'fixed_axes product {fixed_prod} exceeds maximum {max_total}')
+
+    avail: dict[str, int] = {}
+    if available_slot_counts is not None:
+        if not isinstance(available_slot_counts, Mapping):
+            raise ValueError('available_slot_counts must be a mapping of {axis: count}')
+        for raw_k, count in available_slot_counts.items():
+            axis = _normalize_axis_name(raw_k)
+            if type(count) is not int or count < 1:
+                raise ValueError(f'available_slot_counts[{raw_k!r}] must be an integer >= 1')
+            avail[axis] = count
+
+    if avail:
+        axes_order = list(avail.keys())
+        for axis in fixed:
+            if axis not in axes_order:
+                axes_order.append(axis)
+    else:
+        axes_order = ['C', 'D', 'R']
+        for axis in fixed:
+            if axis not in axes_order:
+                axes_order.append(axis)
+
+    result = {axis: fixed[axis] for axis in axes_order if axis in fixed}
+    budget = max_total // fixed_prod
+    free_axes = [axis for axis in axes_order if axis not in fixed]
+    varying: list[str] = []
+    caps: list[int] = []
+    for axis in free_axes:
+        cap = avail[axis] if axis in avail else budget
+        if cap <= 1:
+            result[axis] = 1
+        else:
+            varying.append(axis)
+            caps.append(min(cap, budget))
+
+    if not varying:
+        return {axis: result.get(axis, 1) for axis in axes_order}
+
+    needed = max(1, math.ceil(target_n / fixed_prod))
+    eff_target = min(needed, budget)
+    avail_prod = math.prod(caps)
+    if avail_prod <= eff_target:
+        result.update(_axis_caps(dict(zip(varying, caps)), budget))
+        return {axis: result[axis] for axis in axes_order}
+
+    chosen: list[int] | None = None
+    for m in range(eff_target, min(budget, avail_prod) + 1):
+        sol = _best_factorization(m, caps)
+        if sol is not None:
+            chosen = sol
+            break
+    if chosen is None:
+        result.update(_axis_caps(dict(zip(varying, caps)), budget))
+    else:
+        for axis, width in zip(varying, chosen):
+            result[axis] = width
+    return {axis: result[axis] for axis in axes_order}
 
 
 def _slot_dimension(slot):
@@ -678,8 +1014,12 @@ def _slot_dimension(slot):
 
     explicit = getattr(slot, 'dimension', None)
     if explicit is not None:
-        if dimension := _DIMENSIONS.get(str(explicit).lower()):
-            return dimension
+        if not isinstance(explicit, str):
+            raise ValueError(f'Invalid dimension for slot {slot.name}: {explicit}')
+        cleaned = explicit.strip()
+        canonical = _DIMENSIONS.get(cleaned.lower(), cleaned)
+        if _AXIS_NAME_RE.fullmatch(canonical):
+            return canonical
         raise ValueError(f'Invalid dimension for slot {slot.name}: {explicit}')
     if slot.name == EXPERT_OFFLOAD:
         return 'D'
@@ -688,7 +1028,7 @@ def _slot_dimension(slot):
     dimensions = {prefix(trait) for option in slot.options for trait in option.cdr_traits} - {None}
     if len(dimensions) == 1:
         return dimensions.pop()
-    raise ValueError(f'Slot {slot.name} needs an explicit C, D or R dimension')
+    raise ValueError(f'Slot {slot.name} needs an explicit dimension')
 
 
 def _dimension_pool(slots, baseline, width, fixed, future_traits, rules, predictor, priority=None):
@@ -777,7 +1117,7 @@ def _check_quality_parent(slots, choices, target_profile, authority=None):
 
 
 def plan_dimensional_wave(
-    slots: Sequence[SlotSpec], *, dimension_shape: dict[str, int] | None = None,
+    slots: Sequence[SlotSpec], *, dimension_shape: DimensionSpec | Mapping[str, int] | str | None = None,
     parent_winner: dict[str, str] | None = None, max_combos: int | None = None,
     tactics_ledger=None, predictor: Callable[[VariantCombo], float] | None = None,
     ranking_mode: str = 'per_dimension', cartesian_cap: int = 4096,
@@ -809,11 +1149,9 @@ def plan_dimensional_wave(
     priority = _kernel_priority(profile, profile_bindings) if profile else None
     if max_combos is not None and (type(max_combos) is not int or max_combos < 0):
         raise ValueError('max_combos must be a nonnegative integer')
-    if dimension_shape is None:
-        max_combos = 16 if max_combos is None else max_combos
-        shape = dict.fromkeys('CDR', max_combos)
-    else:
-        shape = parse_dimension_shape(dimension_shape)
+    parsed_spec: DimensionSpec | None = None
+    if dimension_shape is not None:
+        parsed_spec = parse_dimension_spec(dimension_shape)
 
     validate_slot_disjointness(slots)
     ordered = sorted(_eligible_slots(slots, model_fully_resident, dimensional=True, screened_out=screened_out,
@@ -832,10 +1170,67 @@ def plan_dimensional_wave(
     keep_stock = fixed_controls is not None and include_stock_control and parent
     fixed_controls = fixed_controls or set()
     baseline = {name: by_name[parent.get(name, 'stock')] for name, by_name in options.items()}
-    dimensions = {key: [] for key in 'CDR'}
+    slot_dims = {slot.name: _slot_dimension(slot) for slot in ordered}
+    discovered_axes: list[str] = []
     for slot in ordered:
         if slot.name not in fixed_controls:
-            dimensions[_slot_dimension(slot)].append(slot)
+            dim = slot_dims[slot.name]
+            if dim not in discovered_axes:
+                discovered_axes.append(dim)
+    if discovered_axes and set(discovered_axes) <= set('CDR'):
+        discovered_axes = [ax for ax in 'CDR' if ax in discovered_axes]
+
+    if parsed_spec is None:
+        max_combos = 16 if max_combos is None else max_combos
+        axis_names = list('CDR') if (not discovered_axes or set(discovered_axes) <= set('CDR')) else discovered_axes
+        shape = dict.fromkeys(axis_names, max_combos)
+    elif parsed_spec.is_auto:
+        avail_counts: dict[str, int] = {}
+        auto_fixed: dict[str, int] = {}
+        for ax in (discovered_axes or list('CDR')):
+            ax_slots = [s for s in ordered if s.name not in fixed_controls and slot_dims[s.name] == ax]
+            if not ax_slots:
+                avail_counts[ax] = 1
+                auto_fixed[ax] = 1
+            else:
+                prod_opts = 1
+                for s in ax_slots:
+                    prod_opts = min(MAX_DELIVERIES, prod_opts * max(1, len(s.options)))
+                avail_counts[ax] = prod_opts
+                if prod_opts == 1:
+                    auto_fixed[ax] = 1
+        eff_cap = min(cartesian_cap, MAX_DELIVERIES)
+        max_avail = math.prod(avail_counts.values()) if avail_counts else 1
+        target_n = max(1, min(max_combos, eff_cap) if max_combos is not None else min(16, max_avail, eff_cap))
+        shape = infer_dimension_shape(
+            target_n,
+            fixed_axes=auto_fixed or None,
+            available_slot_counts=avail_counts,
+            max_total=eff_cap,
+        )
+    else:
+        shape = dict(parsed_spec.axes)
+        if (
+            discovered_axes
+            and all(re.fullmatch(r'axis_[0-9]+', ax) for ax in shape)
+            and not (set(shape) & set(discovered_axes))
+        ):
+            widths_list = list(shape.values())
+            mapped = dict(zip(discovered_axes, widths_list))
+            for extra_dim in discovered_axes[len(widths_list):]:
+                mapped[extra_dim] = 1
+            for extra_key, extra_val in list(shape.items())[len(discovered_axes):]:
+                mapped[extra_key] = extra_val
+            shape = mapped
+
+    dimensions: dict[str, list[SlotSpec]] = {key: [] for key in shape}
+    for slot in ordered:
+        if slot.name not in fixed_controls:
+            dim = slot_dims[slot.name]
+            if dim not in dimensions:
+                dimensions[dim] = []
+                shape[dim] = 1
+            dimensions[dim].append(slot)
 
     pinned = tuple((slot, baseline[slot.name]) for slot in ordered if slot.name in fixed_controls)
     fixed = pinned + tuple((slot, baseline[slot.name]) for key, group in dimensions.items()
@@ -879,8 +1274,8 @@ def plan_dimensional_wave(
         # Step A (Prune) -> Step B' (Bounded Cartesian Compose) -> Step C' (Joint Predictor & Top-N + Anchor)
         per_slot_opts = []
         for slot in ordered:
-            dim = _slot_dimension(slot)
-            if shape[dim] == 1 or slot.name in fixed_controls:
+            dim = slot_dims[slot.name]
+            if shape.get(dim, 1) == 1 or slot.name in fixed_controls:
                 per_slot_opts.append([(slot, baseline[slot.name])])
             else:
                 per_slot_opts.append([(slot, opt) for opt in slot.options])
@@ -903,8 +1298,7 @@ def plan_dimensional_wave(
         if raw_total <= cartesian_cap and (not priority or ranking_mode == 'post_cartesian'):
             raw_iter = product(*per_slot_opts)
         else:
-            # Strictly bounded guard: cap per-dimension soft width by cube root of cartesian_cap AND islice
-            dim_cap = max(2, int(cartesian_cap ** (1.0 / 3.0)))
+            caps = _axis_caps({key: shape[key] for key in dimensions}, cartesian_cap)
             pools = []
 
             def beam_priority(combo):
@@ -920,9 +1314,7 @@ def plan_dimensional_wave(
 
             for key, group in dimensions.items():
                 future = set().union(*(traits for other, traits in varying_traits.items() if other != key))
-                soft_w = min(shape[key], dim_cap) if priority and ranking_mode == 'per_dimension' else (
-                    min(max(shape[key], 2), dim_cap) if shape[key] > 1 else 1
-                )
+                soft_w = caps[key] if shape[key] > 1 else 1
                 pools.append(_dimension_pool(group, baseline, soft_w, fixed, future, rules, predictor,
                                              beam_priority if history is not None else priority))
             raw_iter = islice(
@@ -1008,7 +1400,7 @@ def plan_dimensional_wave(
             tuple(item[2].choices.items()),
         ))
 
-        limit = max_combos if max_combos is not None else (shape['C'] * shape['D'] * shape['R'])
+        limit = max_combos if max_combos is not None else math.prod(shape.values())
         selected = list(anchors[:limit])
         anchor_count = len(selected)
         budget = limit - anchor_count

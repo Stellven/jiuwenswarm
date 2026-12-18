@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
 import logging
+import os
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, WebSocket
@@ -16,10 +19,6 @@ from jiuwenswarm.common.security.ws_origin import (
     is_origin_check_enabled,
 )
 from jiuwenswarm.gateway.channel_manager.web.ws_connection_adapter import StarletteWsAdapter
-from jiuwenswarm.extensions.application_host import (
-    iter_websocket_routes,
-    mount_application_plugin_http_routes,
-)
 
 if TYPE_CHECKING:
     from jiuwenswarm.gateway.channel_manager.web.web_connect import WebChannel
@@ -29,6 +28,74 @@ logger = logging.getLogger(__name__)
 _FORBIDDEN_ORIGIN_BODY = "Forbidden: Origin not allowed\n"
 _UNAUTHORIZED_BODY = "Unauthorized\n"
 _GIT_WS_PATH = "/ws/git"
+_DISABLED_EXECUTOR_VALUES = frozenset({"off", "0", "false", "disabled", "none"})
+
+
+def _load_wave_executor_class() -> type[Any]:
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+
+    return WaveExecutor
+
+
+def resolve_cockpit_wave_executor(
+    *,
+    wave_executor: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Resolve an optional managed WaveExecutor without breaking hosts lacking POSIX fcntl."""
+    if wave_executor is not None:
+        root = getattr(wave_executor, "root", None)
+        return wave_executor, {
+            "enabled": True,
+            "status": "configured_explicit",
+            "root": str(root) if root is not None else None,
+            "reason": None,
+        }
+
+    environ = os.environ if env is None else env
+    configured_root = str(environ.get("FACTORY_CONTINUOUS_RUN_ROOT", "") or "").strip()
+    configured_executor = str(environ.get("FACTORY_CONTINUOUS_RUN_EXECUTOR", "") or "").strip()
+
+    if configured_executor.lower() in _DISABLED_EXECUTOR_VALUES:
+        return None, {
+            "enabled": False,
+            "status": "disabled_by_env",
+            "root": configured_root or None,
+            "reason": f"FACTORY_CONTINUOUS_RUN_EXECUTOR={configured_executor}",
+        }
+
+    if not configured_root and not configured_executor:
+        return None, {
+            "enabled": False,
+            "status": "not_configured",
+            "root": None,
+            "reason": None,
+        }
+
+    try:
+        executor_cls = _load_wave_executor_class()
+        instance = executor_cls(root=configured_root or None)
+    except (ImportError, OSError, ValueError) as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            "Cockpit wave executor unavailable (%s); continuing without managed wave execution",
+            reason,
+        )
+        return None, {
+            "enabled": False,
+            "status": "unavailable",
+            "root": configured_root or None,
+            "reason": reason,
+        }
+
+    resolved_root = getattr(instance, "root", None)
+    logger.info("Cockpit wave executor enabled on WebChannel root=%s", resolved_root)
+    return instance, {
+        "enabled": True,
+        "status": "configured_env",
+        "root": str(resolved_root) if resolved_root is not None else (configured_root or None),
+        "reason": None,
+    }
 
 
 def normalize_web_ws_path(path: str | None) -> str:
@@ -42,23 +109,54 @@ def normalize_web_ws_path(path: str | None) -> str:
     return text
 
 
-def build_web_channel_app(channel: WebChannel, *, factory_service=None) -> FastAPI:
+def build_web_channel_app(
+    channel: WebChannel,
+    *,
+    factory_service=None,
+    wave_executor=None,
+) -> FastAPI:
     """Build the same-port HTTP+WS app bound to one WebChannel instance.
 
     WebSocket endpoints for ``channel.config.path`` (default ``/ws``) and
     hard-coded ``/ws/git``. HTTP routes (e.g. ``/file-api``) register on the
     same ``app`` without changing existing WS JSON-RPC methods.
     """
+    from jiuwenswarm.extensions.application_host import (
+        iter_websocket_routes,
+        mount_application_plugin_http_routes,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(app_instance: FastAPI):
+        executor = getattr(app_instance.state, "factory_wave_executor", None)
+        if executor is not None and callable(getattr(executor, "reviewer_blocker", None)):
+            blocker = executor.reviewer_blocker()
+            if blocker:
+                message = blocker.get("message", blocker) if isinstance(blocker, dict) else blocker
+                logger.error("Factory launch blocked: %s", message)
+        try:
+            yield
+        finally:
+            executor = getattr(app_instance.state, "factory_wave_executor", None)
+            if executor is not None and callable(getattr(executor, "close", None)):
+                executor.close()
+
     app = FastAPI(
         title="JiuwenSwarm WebChannel",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_lifespan,
     )
     app.state.web_channel = channel
     plugin_registry = getattr(channel, "application_plugin_registry", None)
 
-    register_http_routes(app, channel, factory_service=factory_service)
+    register_http_routes(
+        app,
+        channel,
+        factory_service=factory_service,
+        wave_executor=wave_executor,
+    )
     mount_application_plugin_http_routes(app, plugin_registry)
 
     main_path = normalize_web_ws_path(channel.config.path)
@@ -109,7 +207,13 @@ def build_web_channel_app(channel: WebChannel, *, factory_service=None) -> FastA
     return app
 
 
-def register_http_routes(app: FastAPI, channel: WebChannel, *, factory_service=None) -> None:
+def register_http_routes(
+    app: FastAPI,
+    channel: WebChannel,
+    *,
+    factory_service=None,
+    wave_executor=None,
+) -> None:
     """Register optional HTTP routes on the WebChannel port.
 
     Container file APIs are mounted when ``channel.container_file_client`` is an
@@ -143,12 +247,18 @@ def register_http_routes(app: FastAPI, channel: WebChannel, *, factory_service=N
     planner_service = attach_planner_routes(app)
     app.state.factory_planner_service = planner_service
     scheduler_service = attach_scheduler_routes(app, factory_service=resolved_factory)
+    resolved_wave_executor, wave_executor_status = resolve_cockpit_wave_executor(
+        wave_executor=wave_executor,
+    )
+    app.state.factory_wave_executor = resolved_wave_executor
+    app.state.factory_wave_executor_status = wave_executor_status
     attach_cockpit_routes(
         app,
         intent_service=intent_service,
         planner_service=planner_service,
         scheduler_service=scheduler_service,
         factory_service=resolved_factory,
+        wave_executor=resolved_wave_executor,
     )
 
 

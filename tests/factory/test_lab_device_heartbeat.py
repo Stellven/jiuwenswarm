@@ -221,7 +221,8 @@ def test_configured_spark_lease_is_held_during_command(tmp_path, monkeypatch):
         pass
 
 
-def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize('direct', [False, True])
+def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_child(tmp_path, monkeypatch, direct):
     from jiuwenswarm.factory.lab_dispatcher import BluezoneLocalLabBackend
 
     (tmp_path / f'{UUID}.lock').touch()
@@ -229,7 +230,8 @@ def test_bluezone_worker_waits_for_local_dispatch_then_hands_lease_to_native_chi
     monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
     box = Mailbox(tmp_path / 'mailbox')
     agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
-    publish(box, agent.profile, dispatch_gpu_uuid=UUID, dispatch_min_free_vram_bytes=2048)
+    assignment = {} if direct else dict(dispatch_gpu_uuid=UUID, dispatch_min_free_vram_bytes=2048)
+    publish(box, agent.profile, **assignment)
     # Simulate the native launch without invoking CUDA. A real command failure must
     # stay terminal even if the failed command prints a lock contention message.
     child = """
@@ -404,6 +406,8 @@ def test_heartbeat_continues_during_blocking_step_and_retries_a_failed_probe(tmp
 
 
 def test_only_physical_contention_retries_without_operator_release(tmp_path, monkeypatch, capsys):
+    # Keep the inventory idle so the actual adapter preflight exercises flock.
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading())
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
     monkeypatch.setenv('FACTORY_LAB_PROFILE', 'bluezone-sm89')
     monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
@@ -477,3 +481,178 @@ def test_claim_and_close_are_mutually_exclusive(tmp_path):
         assert accepted.result() is not closed
     assert Mailbox(tmp_path).close_if_unclaimed(RID) is closed
     assert box.thread(RID)['state'] == ('cancel_requested' if closed else 'accepted')
+
+
+def _publish_package(box, package, profile='bluezone-sm89', **fields):
+    box.open_request(RID, package)
+    box.post(RID, 'factory', 'request', dict(lab_profile=profile, **fields))
+
+
+def _ifbench_bundle_package(profile='bluezone-sm89', **extra):
+    pkg = {
+        'package_id': 'ifbench-import-example',
+        'subjects': {},
+        'lab_task': {'lab_profile': profile},
+        'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}}}},
+    }
+    pkg.update(extra)
+    return pkg
+
+
+def test_bluezone_report_only_ifbench_import_proceeds_when_gpu_occupied(tmp_path, monkeypatch, capsys):
+    (tmp_path / f'{UUID}.lock').touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    monkeypatch.setenv('FACTORY_LAB_PROFILE', 'bluezone-sm89')
+    monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
+    monkeypatch.setattr(lab_device, '_query', lambda field, _: f'{UUID}, 512, 0' if 'query-gpu' in field else '')
+
+    box = Mailbox(tmp_path / 'mailbox')
+    agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
+    adapter = CommandAdapter('run {package} {output}', tmp_path / 'work', preflight_command='preflight {package}')
+    launches = []
+
+    def run(argv, limit, env, **launch):
+        if argv[0] == 'preflight':
+            code = spark.preflight(Path(argv[-1]))
+            return subprocess.CompletedProcess(argv, code, capsys.readouterr().out, '')
+        launches.append(launch)
+        return subprocess.CompletedProcess(argv, 1, '', 'fixture')
+
+    monkeypatch.setattr(adapter, '_run', run)
+    _publish_package(box, _ifbench_bundle_package())
+
+    with gpu_locks([UUID]):
+        assert lab_device.sample('bluezone-sm89', None)['busy'] is True
+        serve(agent, adapter, once=True)
+        assert box.thread(RID)['state'] == 'accepted'
+        serve(agent, adapter, once=True)
+        assert box.thread(RID)['state'] == 'failed'
+    assert launches == [{}]
+
+
+def test_bluezone_report_only_ifbench_import_ignores_unavailable_gpu_probe(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    monkeypatch.setenv('FACTORY_LAB_PROFILE', 'bluezone-sm89')
+    monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
+    monkeypatch.setattr(lab_device, '_query', lambda *_: (_ for _ in ()).throw(FileNotFoundError('nvidia-smi')))
+
+    box = Mailbox(tmp_path / 'mailbox')
+    agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
+    adapter = CommandAdapter('run {package} {output}', tmp_path / 'work', preflight_command='preflight {package}')
+    launches = []
+
+    def run(argv, limit, env, **launch):
+        if argv[0] == 'preflight':
+            code = spark.preflight(Path(argv[-1]))
+            return subprocess.CompletedProcess(argv, code, capsys.readouterr().out, '')
+        launches.append(launch)
+        return subprocess.CompletedProcess(argv, 1, '', 'fixture')
+
+    monkeypatch.setattr(adapter, '_run', run)
+    _publish_package(box, _ifbench_bundle_package())
+
+    serve(agent, adapter, once=True)
+    assert box.delivery_receipt(RID)['readiness'] == 'ready'
+    assert box.thread(RID)['state'] == 'accepted'
+    serve(agent, adapter, once=True)
+    assert box.thread(RID)['state'] == 'failed'
+    assert launches == [{}]
+
+
+def test_bluezone_direct_native_benchmark_waits_for_gpu_lock_and_runs_once(tmp_path, monkeypatch):
+    (tmp_path / f'{UUID}.lock').touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    monkeypatch.setenv('FACTORY_LAB_PROFILE', 'bluezone-sm89')
+    monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
+    monkeypatch.setattr(lab_device, '_query', lambda field, _: f'{UUID}, 512, 0' if 'query-gpu' in field else '')
+
+    box = Mailbox(tmp_path / 'mailbox')
+    agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
+    adapter = CommandAdapter('run {package} {output}', tmp_path / 'work')
+    launches = []
+
+    def run(argv, limit, env, **launch):
+        launches.append(launch)
+        return subprocess.CompletedProcess(argv, 1, '', 'fixture')
+
+    monkeypatch.setattr(adapter, '_run', run)
+    publish(box, 'bluezone-sm89')
+
+    with gpu_locks([UUID]):
+        serve(agent, adapter, once=True)
+        assert box.thread(RID)['state'] == 'requested'
+        assert box.delivery_receipt(RID)['readiness'] == 'ready'
+    serve(agent, adapter, once=True)
+    assert box.thread(RID)['state'] == 'accepted'
+    serve(agent, adapter, once=True)
+    assert box.thread(RID)['state'] == 'failed'
+    serve(agent, adapter, once=True)
+    assert len(launches) == 1 and 'bluezone_fd' in launches[0]
+
+
+def test_explicit_manager_assignment_overrides_ifbench_report_only_exemption(tmp_path, monkeypatch):
+    (tmp_path / f'{UUID}.lock').touch()
+    monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(tmp_path))
+    monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
+    box = Mailbox(tmp_path / 'mailbox')
+    agent = LabAgent(box, 'worker', 'command', 'bluezone-sm89')
+    adapter = CommandAdapter('run {package} {output}', tmp_path / 'work')
+    launches = []
+
+    def run(argv, limit, env, **launch):
+        launches.append(launch)
+        return subprocess.CompletedProcess(argv, 1, '', 'fixture')
+
+    monkeypatch.setattr(adapter, '_run', run)
+    _publish_package(box, _ifbench_bundle_package(), dispatch_gpu_uuid=UUID, dispatch_min_free_vram_bytes=4096)
+
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading(free_vram_bytes=2048))
+    serve(agent, adapter, once=True)
+    assert box.delivery_receipt(RID)['readiness'] == 'waiting_prep'
+
+    box.set_delivery_readiness(RID, True)
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading(busy=True, free_vram_bytes=4096))
+    serve(agent, adapter, once=True)
+    assert box.thread(RID)['state'] == 'requested'
+
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading(free_vram_bytes=4096))
+    serve(agent, adapter, once=True)
+    assert box.thread(RID)['state'] == 'accepted'
+    serve(agent, adapter, once=True)
+    assert len(launches) == 1 and 'bluezone_fd' in launches[0]
+
+
+@pytest.mark.parametrize('package', [
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'config': 'sealed.toml'}}}}},
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle', 'config': 'sealed.toml'}}}}},
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle', 'profile_set': 'prof'}}}}},
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}, 'factory.sol-execbench': {}}}}},
+    {'contract': {'document': {'extensions': {
+        'factory.ifbench': {'bundle': '/bundle'}, 'factory.activation-parity-prefix': {},
+    }}}},
+    {
+        'origin': {'v2_request_id': 'req-v2'},
+        'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}}}},
+    },
+    {
+        'lab_task': {'extensions': {'factory.lab-package-v2': {}}},
+        'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}}}},
+    },
+    {
+        'lab_task': {'extensions': {'factory.kernel-profile': {}}},
+        'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}}}},
+    },
+    {
+        'release': {'document': {'engine': {'requires': {'native_cuda_series': '13.2'}}}},
+        'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': '/bundle'}}}},
+    },
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': ''}}}}},
+    {'contract': {'document': {'extensions': {'factory.ifbench': {'bundle': 123}}}}},
+    {'contract': {'document': {'extensions': {'factory.ifbench': ['bundle']}}}},
+])
+def test_non_report_only_bluezone_packages_do_not_bypass_gpu_checks(monkeypatch, package):
+    monkeypatch.setenv('FACTORY_LAB_NATIVE_GPU_DEVICE', UUID)
+    monkeypatch.setattr(lab_device, 'sample', lambda *_: reading(busy=True))
+    thread = {'messages': [{'type': 'request', 'body': {'lab_profile': 'bluezone-sm89'}}]}
+    assert lab_device.is_bluezone_report_only_import(package) is False
+    assert lab_device.dispatch_problem('bluezone-sm89', thread, package) is lab_device.GPU_BUSY

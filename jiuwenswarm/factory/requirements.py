@@ -306,14 +306,17 @@ def delivery_info(document) -> dict:
     }
     ec = document.get('execution_constraints') if isinstance(document, dict) else None
     if declared and isinstance(ec, dict) and ec.get('dimension_shape') is not None:
-        from .variant_matrix import parse_dimension_shape
+        from .variant_matrix import parse_dimension_spec
 
         try:
-            shape = parse_dimension_shape(ec['dimension_shape'])
+            spec = parse_dimension_spec(ec['dimension_shape'])
         except (TypeError, ValueError):
             return info
         # This only relaxes the static minimum. A smaller grid cannot invalidate a static plan.
-        if math.prod(shape.values()) >= min_d:
+        if spec.is_auto:
+            if 1 <= min_d <= MAX_DELIVERIES and max_d <= MAX_DELIVERIES:
+                info['matrix_wave'] = True
+        elif spec.total >= min_d:
             info['matrix_wave'] = True
     return info
 
@@ -2612,6 +2615,15 @@ def problems(document):
 
     for dprob in delivery_problems(document):
         found.append(f"{dprob['field']}: {dprob['reason']}")
+
+    ec = document.get('execution_constraints')
+    if isinstance(ec, dict) and 'dimension_shape' in ec and ec['dimension_shape'] is not None:
+        from .variant_matrix import parse_dimension_spec
+
+        try:
+            parse_dimension_spec(ec['dimension_shape'])
+        except (TypeError, ValueError) as exc:
+            found.append(f'execution_constraints/dimension_shape: {exc}')
 
     if not _is_source_only(document):
         if not document.get('measurement'):

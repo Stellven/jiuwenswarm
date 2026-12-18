@@ -28,7 +28,7 @@ import time
 
 from .scheduler_agent import SCHEDULER_ITERATION_EXHAUSTED
 from .transport import TRANSIENT_TRANSPORT
-from .variant_matrix import parse_dimension_shape
+from .variant_matrix import infer_dimension_shape, parse_dimension_shape, parse_dimension_spec
 
 LIMIT_KINDS = {'build_attempts': ('build',), 'gpu_launches': ('lab', 'model_run')}
 # API capabilities that may name a node: (capsule, capsule capability, attempt kind charged).
@@ -75,13 +75,120 @@ def open_prediction_campaign(database, snapshot, registry, *, admissions, scope,
     )
 
 
-def matrix_wave_options(constraints):
+_DATA_AXIS_PARTS = frozenset({
+    'weight-pack-compiler', 'prefix-reuse', 'residency-policy', 'expert-cache',
+    'positional-state-store', 'placement', 'kv-cache', 'quantization', 'memory-planning',
+})
+
+
+def _fixed_axes_from_contract(task_input) -> dict[str, int] | None:
+    """Derive locked wave axes (such as D=1 when weights/KV stay fixed) from an intent.contract/2."""
+    if not isinstance(task_input, Mapping):
+        return None
+    from . import requirements as req
+
+    ec = task_input.get('execution_constraints') if isinstance(task_input.get('execution_constraints'), Mapping) else {}
+    raw_fixed = ec.get('fixed_axes')
+    fixed: dict[str, int] = {}
+    if isinstance(raw_fixed, Mapping):
+        for k, v in raw_fixed.items():
+            if type(v) is int and v >= 1:
+                fixed[str(k)] = v
+    elif isinstance(raw_fixed, (list, tuple)):
+        for k in raw_fixed:
+            if isinstance(k, str) and k.strip():
+                fixed[k.strip()] = 1
+
+    if not any(k.lower() in {'d', 'data'} for k in fixed):
+        pinfo = req.pack_info(task_input)
+        changed_parts, _, _ = req.scope_parts(task_input)
+        changed_names = {str(p.get('node_type') or '').strip().lower() for p in changed_parts}
+        obj_text = req.objective_text(task_input).lower()
+        allows_data_change = bool(
+            pinfo.get('staged_packs')
+            or (changed_names & _DATA_AXIS_PARTS)
+            or re.search(r'\b(?:convert|requantiz\w*|quantized\s+kv|kv\s+quant\w*)\b', obj_text)
+        )
+        if not allows_data_change:
+            regimes = req.correctness_regimes(task_input)
+            stays = req.stays_info(task_input)
+            stays_blob = ' '.join(f"{s.get('part', '')} {s.get('summary', '')}" for s in stays).lower()
+            weights_fixed = bool(
+                re.search(r'\b(?:keep|keeping|fix|fixed|preserve|preserving|unchanged|lock|locked)\b[^.\n]{0,60}\b(?:weight|weights|quant|q[2-8]_[0km](?:_[sml])?|checkpoint|pack)\b', obj_text)
+                or re.search(r'\b(?:weight|weights|quant|q[2-8]_[0km](?:_[sml])?)\b[^.\n]{0,40}\b(?:fixed|unchanged|locked)\b', obj_text)
+                or any(tok in stays_blob for tok in ('weight', 'quant', 'checkpoint', 'pack'))
+            )
+            kv_fixed = bool(
+                re.search(r'\b(?:keep|keeping|fix|fixed|preserve|preserving|unchanged|lock|locked)\b[^.\n]{0,60}\b(?:f16|fp16|lossless)\s+kv\b', obj_text)
+                or re.search(r'\b(?:f16|fp16)\s+kv\b[^.\n]{0,40}\b(?:fixed|unchanged|locked)\b', obj_text)
+                or ('kv' in stays_blob and any(tok in stays_blob for tok in ('f16', 'fp16', 'lossless', 'fixed', 'unchanged')))
+            )
+            pure_bit_exact = (
+                bool(regimes.get('regimes'))
+                and not regimes.get('mixed_regimes')
+                and regimes.get('equivalence') in {'bit_exact_tokens', 'byte_identical_output'}
+            )
+            if (weights_fixed and kv_fixed) or pure_bit_exact:
+                fixed['D'] = 1
+    return fixed or None
+
+
+def _infer_auto_deliveries(constraints, *, task_input=None, deliveries=None) -> int:
+    if type(deliveries) is int and 1 <= deliveries <= 4096:
+        return deliveries
+    if isinstance(constraints, Mapping):
+        for key in ('deliveries_per_run', 'deliveries'):
+            val = constraints.get(key)
+            if type(val) is int and 1 <= val <= 4096:
+                return val
+        deliv = constraints.get('delivery')
+        if isinstance(deliv, Mapping):
+            for key in ('max_deliveries', 'min_deliveries'):
+                val = deliv.get(key)
+                if type(val) is int and 1 <= val <= 4096:
+                    return val
+    if isinstance(task_input, Mapping):
+        from . import requirements as req
+
+        dinfo = req.delivery_info(task_input)
+        if dinfo.get('declared'):
+            val = dinfo.get('max_deliveries') or dinfo.get('min_deliveries')
+            if type(val) is int and 1 <= val <= 4096:
+                return val
+    return 16
+
+
+def matrix_wave_options(
+    constraints,
+    *,
+    deliveries: int | None = None,
+    fixed_axes=None,
+    available_slot_counts=None,
+    task_input=None,
+):
     """Read optional wave settings from intent or task execution constraints."""
     options = {}
     if not isinstance(constraints, Mapping):
         return options
     if 'dimension_shape' in constraints:
-        options['dimension_shape'] = parse_dimension_shape(constraints['dimension_shape'])
+        raw_shape = constraints['dimension_shape']
+        if raw_shape is None:
+            raise ValueError('dimension_shape must be "auto", an N-axis string, or a mapping; got NoneType')
+        spec = parse_dimension_spec(raw_shape)
+        if spec.is_auto:
+            eff_deliveries = _infer_auto_deliveries(constraints, task_input=task_input, deliveries=deliveries)
+            eff_fixed = fixed_axes
+            if eff_fixed is None:
+                eff_fixed = constraints.get('fixed_axes')
+            if eff_fixed is None and task_input is not None:
+                eff_fixed = _fixed_axes_from_contract(task_input)
+            options['dimension_shape'] = infer_dimension_shape(
+                eff_deliveries,
+                fixed_axes=eff_fixed,
+                available_slot_counts=available_slot_counts,
+            )
+        else:
+            options['dimension_shape'] = dict(spec.axes)
     if 'parent_winner' in constraints:
         parent = constraints['parent_winner']
         if not isinstance(parent, Mapping) or any(
@@ -113,7 +220,22 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
         ranking_mode = 'post_cartesian'
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
-    wave = matrix_wave_options(constraints)
+    wave = matrix_wave_options(constraints, deliveries=max_combos)
+    if (
+        dimension_shape is None
+        and isinstance(constraints, Mapping)
+        and 'dimension_shape' in constraints
+        and constraints['dimension_shape'] is not None
+        and parse_dimension_spec(constraints['dimension_shape']).is_auto
+        and not constraints.get('fixed_axes')
+    ):
+        wave['dimension_shape'] = 'auto'
+        if max_combos is None:
+            deliv = constraints.get('delivery')
+            if isinstance(deliv, Mapping):
+                val = deliv.get('max_deliveries') or deliv.get('min_deliveries')
+                if type(val) is int and 1 <= val <= 4096:
+                    max_combos = val
     if model_fully_resident is None and isinstance(constraints, Mapping):
         model_fully_resident = constraints.get('model_fully_resident')
     if dimension_shape is not None:
