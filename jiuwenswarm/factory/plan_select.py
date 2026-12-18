@@ -26,6 +26,14 @@ STOP = {
 }
 GENERIC_PART_WORDS = {'policy', 'engine', 'layer', 'module', 'manager', 'service', 'config', 'configuration'}
 ARCH_ALIAS = {'aarch64': 'arm64', 'x86_64': 'amd64'}
+# Recognized model-family identifiers for structural CC scope matching (deliberately excludes generic
+# engine/architecture tokens such as 'llama' or 'mamba' that span multiple model families).
+_KNOWN_MODEL_FAMILIES: frozenset[str] = frozenset({
+    'granite', 'mimo', 'muse', 'qwen', 'deepseek', 'lfm', 'gemma', 'mistral',
+    'mixtral', 'phi', 'yi', 'falcon', 'internlm', 'baichuan', 'chatglm', 'glm',
+    'cohere', 'jamba', 'olmo', 'nemotron', 'starcoder',
+})
+_RUST_OPT_IN_TOKENS: tuple[str, ...] = ('rust', 'cargo', 'ai4r_rust_engine', 'rust_custom_engine_workbench')
 
 # Domain terminology equivalence (purely task semantics -> capability domain concepts, never pinning CC IDs)
 _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
@@ -53,6 +61,10 @@ _PART_DOMAIN_SYNONYMS: dict[str, set[str]] = {
 
 def _tokens(text):
     return {t for t in re.findall(r'[a-z0-9_]+', (text or '').lower()) if len(t) > 2 and t not in STOP}
+
+
+def _alpha_tokens(text: str) -> set[str]:
+    return set(re.findall(r'[a-z]+', (text or '').lower()))
 
 
 def _capsule_dir(capsule: dict) -> Path:
@@ -144,6 +156,37 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
     offline_preload = bool(capsule.get('realizable')) and has_preload_word and (has_ranking_context or 'residency' in low) and not demand_only
     placement_override = ('placement' in capsule['id'].lower() and ('placement-plan' in low or 'tensor_buft_overrides' in low or 'overrides' in low))
 
+    comp_dirs = [Path(p).parent.name for p in sorted(glob.glob(str(cdir / 'components' / '*' / 'component.yaml')))]
+    combined_touches = list(dict.fromkeys([
+        *(str(t) for t in (comp.get('touches') or [])),
+        *(str(t) for t in ((spec.get('change') or {}).get('touches') or [])),
+    ]))
+    rust_touches = [
+        t for t in combined_touches
+        if t.lower().startswith('rust/') or t.lower().endswith('.rs') or t.lower().endswith('cargo.toml')
+    ]
+    is_rust_workbench = bool(rust_touches) or ('rust' in _alpha_tokens(capsule['id']) and 'workbench' in _alpha_tokens(capsule['id']))
+
+    declared_families = (
+        (_alpha_tokens(capsule['id']) & _KNOWN_MODEL_FAMILIES)
+        | (_alpha_tokens(comp_name) & _KNOWN_MODEL_FAMILIES)
+    )
+    for dname in comp_dirs:
+        declared_families |= (_alpha_tokens(dname) & _KNOWN_MODEL_FAMILIES)
+    raw_sup_families = (spec.get('supported') or {}).get('model_families')
+    if isinstance(raw_sup_families, str):
+        raw_sup_families = [raw_sup_families]
+    if isinstance(raw_sup_families, (list, tuple, set)):
+        for fam in raw_sup_families:
+            fam_str = str(fam or '').strip().lower()
+            if fam_str:
+                declared_families.add(fam_str)
+    touch_fam_sets = [_alpha_tokens(t) & _KNOWN_MODEL_FAMILIES for t in combined_touches]
+    if combined_touches and all(touch_fam_sets):
+        declared_families |= set().union(*touch_fam_sets)
+    if rust_touches:
+        declared_families |= set().union(*(_alpha_tokens(t) & _KNOWN_MODEL_FAMILIES for t in rust_touches))
+
     return {
         'identity_tokens': identity_tokens,
         'head_tokens': head_tokens,
@@ -152,6 +195,9 @@ def _capsule_profile(capsule: dict, spec: dict) -> dict:
         'demand_only': demand_only,
         'offline_preload': offline_preload,
         'placement_override': placement_override,
+        'declared_model_families': tuple(sorted(declared_families)),
+        'is_rust_workbench': is_rust_workbench,
+        'scope_label': comp_name or ', '.join(combined_touches[:2]) or capsule['id'],
     }
 
 
@@ -422,47 +468,45 @@ def _nearest_insufficiency(
 
 
 def _capsule_scope_incompatibility(
-    capsule: dict,
-    spec: dict,
+    capsule_id: str,
+    profile: dict,
     task_input: dict,
     query_text: str = '',
 ) -> str | None:
     """Reject model-family- or toolchain-specific builder CCs that do not match the task's model/request."""
-    cid = str(capsule.get('id') or '')
-    comp = capsule.get('component') or {}
-    comp_name = str(comp.get('name') or '').lower()
-    touches = [str(t).lower() for t in (comp.get('touches') or [])]
     model = req.model_info(task_input)
-    model_blob = ' '.join([
-        model['name'],
-        model['description'],
-        model['checkpoint'],
-        req.objective_text(task_input),
-    ]).lower()
-    task_blob = ' '.join([model_blob, query_text or '']).lower()
+    model_fields = ' '.join(
+        part for part in (model['name'], model['checkpoint'], model['description']) if part
+    ).strip()
+    # Check model-family affinity strictly against subject.model; only fall back to objective_text
+    # when subject.model carries no identifying fields, so cross-model prose ("beat Granite/MiMo")
+    # cannot bypass H6 on an LFM2.5 or Qwen contract.
+    model_identity_blob = (model_fields or req.objective_text(task_input)).lower()
+    model_alpha = _alpha_tokens(model_identity_blob)
 
-    is_rust_workbench = (
-        cid == 'engine.rust_custom_engine_workbench'
-        or any(t.startswith('rust/') or t.endswith('.rs') or t.endswith('cargo.toml') for t in touches)
-    )
-    is_granite_only = (
-        'granite' in comp_name
-        or (bool(touches) and all('granite' in t for t in touches))
-        or (is_rust_workbench and any('granite' in t for t in touches))
-    )
-    if is_granite_only and 'granite' not in model_blob:
-        return (
-            f"{cid} targets Granite-specific source paths ({comp_name or ', '.join(touches[:2])}); "
-            f"task model is {model['name'] or 'non-Granite'}"
+    declared_families = tuple(profile.get('declared_model_families') or ())
+    if declared_families:
+        matched_family = any(
+            (fam in model_alpha)
+            or bool(re.search(rf'(?<![a-z0-9]){re.escape(fam)}(?![a-z0-9])', model_identity_blob))
+            for fam in declared_families
         )
-    if is_rust_workbench and not any(
-        tok in task_blob for tok in ('rust', 'cargo', 'ai4r_rust_engine', 'rust_custom_engine_workbench')
-    ):
-        return (
-            f"{cid} builds a Rust ggml-cpu staticlib (AI4R_RUST_ENGINE) and requires an explicit Rust request"
-        )
-    if cid.startswith('mimo.') and 'mimo' not in model_blob:
-        return f"{cid} targets MiMo checkpoints; task model is {model['name'] or 'non-MiMo'}"
+        if not matched_family:
+            fams_text = '/'.join(declared_families)
+            label = profile.get('scope_label') or capsule_id
+            return (
+                f"{capsule_id} is scoped to {fams_text} ({label}); "
+                f"task model is {model['name'] or 'unspecified'}"
+            )
+
+    if profile.get('is_rust_workbench'):
+        task_blob = ' '.join([model_identity_blob, req.objective_text(task_input), query_text or '']).lower()
+        task_words = set(re.findall(r'[a-z0-9_]+', task_blob))
+        if not any(tok in task_words or tok in task_blob for tok in _RUST_OPT_IN_TOKENS):
+            return (
+                f"{capsule_id} builds a Rust ggml-cpu staticlib (AI4R_RUST_ENGINE) "
+                "and requires an explicit Rust request"
+            )
     return None
 
 
@@ -537,14 +581,7 @@ def _rank_open_means_candidates(
             continue
         if prompt_cache_off and cid == 'memory.build_prefix_state_cache':
             continue
-        if cid == 'engine.rust_custom_engine_workbench' and not (
-            'granite' in model_blob
-            and any(k in model_blob for k in ('rust', 'cargo', 'ai4r_rust_engine', 'rust_custom_engine_workbench'))
-        ):
-            continue
-        if cid == 'backend.build_between_kernel_fuser' and 'granite' not in model_blob:
-            continue
-        if cid.startswith('mimo.') and 'mimo' not in model_blob:
+        if _capsule_scope_incompatibility(cid, prof, task_input):
             continue
 
         id_toks = prof.get('identity_tokens') or head_toks
@@ -907,7 +944,7 @@ def context(task_input, catalog=None, *, cc_lifecycle=None):
             rejected.append(rej)
             rejected_by_cap[cid] = rej
             continue
-        scope_mismatch = _capsule_scope_incompatibility(capsule, spec, task_input, query_text)
+        scope_mismatch = _capsule_scope_incompatibility(cid, profiles[cid], task_input, query_text)
         if scope_mismatch:
             rej = dict(capsule=cid, rule='H6', reason=scope_mismatch)
             rejected.append(rej)

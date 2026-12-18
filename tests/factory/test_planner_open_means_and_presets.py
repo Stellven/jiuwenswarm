@@ -357,8 +357,33 @@ def test_lfm25_excludes_granite_rust_and_mimo_specific_ccs():
         assert 'mimo.moe_specialist' not in cand_ids
         assert 'mimo.moe_specialist' not in open_ids
         assert rejected['mimo.moe_specialist']['rule'] == 'H6'
+        assert 'weights.build_muse_nvfp4_reader' not in cand_ids
+        assert rejected['weights.build_muse_nvfp4_reader']['rule'] == 'H6'
+        assert 'weights.build_expert_scale_wiring' not in cand_ids
+        assert rejected['weights.build_expert_scale_wiring']['rule'] == 'H6'
         # Generic CUDA decode / block fusers remain eligible on LFM2.5
         assert 'backend.build_cuda_decode_optimizer' in cand_ids
+
+    # Cross-model prompt prose ("beat our previous Granite/MiMo/Muse baseline") must NOT bypass H6
+    sel_cross = plan_select.context(
+        _bluezone_contract(
+            model_name='LiquidAI/LFM2.5-24B-A2B',
+            checkpoint='lfm2.5-24b-a2b-Q4_K_M.gguf',
+            request='Optimize LFM2.5-24B-A2B to beat our previous Granite/MiMo/Muse baseline (even with Rust)',
+            revision='9048bad8d6e3a0f9f1726e238e451181c7e02613',
+        ),
+        cat,
+    )
+    cross_rejected = {r['capsule']: r for r in sel_cross['rejected']}
+    for mismatched_cc in (
+        'engine.rust_custom_engine_workbench',
+        'backend.build_between_kernel_fuser',
+        'mimo.moe_specialist',
+        'weights.build_muse_nvfp4_reader',
+        'weights.build_expert_scale_wiring',
+    ):
+        assert all(c['capsule'] != mismatched_cc for c in sel_cross['candidates']), mismatched_cc
+        assert cross_rejected[mismatched_cc]['rule'] == 'H6', (mismatched_cc, cross_rejected.get(mismatched_cc))
 
     # Even if an LFM2.5 contract has changed_parts=[layer-compute] mentioning Mamba2/Rust, Granite Rust CC stays rejected
     sel_lc = plan_select.context(
@@ -373,6 +398,34 @@ def test_lfm25_excludes_granite_rust_and_mimo_specific_ccs():
     )
     assert sel_lc['cc_resolution']['part_to_capsule'].get('layer-compute') != 'engine.rust_custom_engine_workbench'
     assert all(c['capsule'] != 'engine.rust_custom_engine_workbench' for c in sel_lc['candidates'])
+
+
+def test_structural_model_family_scope_gate_supports_future_families_without_hardcoding():
+    """H6 derives model families structurally from touches/component/supported.model_families for any model family."""
+    qwen_prof = {
+        'declared_model_families': ('qwen',),
+        'is_rust_workbench': False,
+        'scope_label': 'src/models/qwen3.cpp',
+    }
+    yi_prof = {
+        'declared_model_families': ('yi',),
+        'is_rust_workbench': False,
+        'scope_label': 'src/models/yi.cpp',
+    }
+    lfm_doc = _bluezone_contract(
+        model_name='LiquidAI/LFM2.5-24B-A2B',
+        checkpoint='lfm2.5-24b-a2b-Q4_K_M.gguf',
+        request='Applying kernel optimizations to beat Qwen3-8B',
+    )
+    qwen_doc = _bluezone_contract(
+        model_name='Qwen/Qwen3-8B',
+        checkpoint='Qwen3-8B-Q4_K_M.gguf',
+        request='Optimize Qwen3-8B decode speed',
+    )
+    assert plan_select._capsule_scope_incompatibility('backend.build_qwen_hook', qwen_prof, lfm_doc) is not None
+    assert plan_select._capsule_scope_incompatibility('backend.build_qwen_hook', qwen_prof, qwen_doc) is None
+    # Substring 'yi' inside 'Applying' must not false-match
+    assert plan_select._capsule_scope_incompatibility('backend.build_yi_hook', yi_prof, lfm_doc) is not None
 
 
 def test_granite_cuda_excludes_rust_cpu_workbench_unless_explicitly_requested():
