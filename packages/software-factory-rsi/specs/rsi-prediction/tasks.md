@@ -203,3 +203,9 @@ python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/
 ```
 
 The full operations suite passed 63 tests. Two opt-in case-store tests skipped. The Python slice passed 44 checks with the Level 7 archive. Level 9 passed the retained-campaign check separately. An initial checkout changed the approved model bytes via newline conversion and replay rejected the revision. The branch preserves the pinned source bytes in Git. Qualification of optional predictors on held-out campaigns remains separate.
+
+### V07 local generator regressions for AC-007
+
+On December 18, 2026, the working tree over `813522794663d632eca37fbf5f49516d89145c77` used WSL Ubuntu 24.04, Python 3.12.3 and Node 24.21.0. The generator SHA-256 was `95dffd3b24c23cb088966dbdfb8d813584acf3efd5a7ff3e676febddd006054d`. The Python slice in [Reproduction](#reproduction) passed 51 checks. The retained campaign skipped because `RSI_GRANITE_ARCHIVE` was unset. From the RSI package, `node --test operations/engine-planning.test.mjs operations/prediction-wave.test.mjs` passed all six checks with `RSI_MANAGED_PYTHON` set to the same interpreter.
+
+Eight generator cases checked the standard lookup cap before fallback and broadening, failure exclusions within the measured configuration, and both ends of the first-seen search after standard runs exhausted the preferred lookups. A local `compilePlan` call reproduced the same 23 eligible combinations from six alternative batches, four lookups and one failed pair. With lookups 1 and 2 exhausted, it returned four unseen drafts at lookup 3. These fixtures issued no Lab jobs. The earlier hardware and archived results apply to the original candidate.

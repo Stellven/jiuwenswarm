@@ -33,6 +33,83 @@ def test_first_seen_coverage_uses_only_comparable_evidence_and_returns_to_propos
         gen.generate(history, parent, axes, [], dict(policy, coverage=0))
 
 
+@pytest.mark.parametrize(("tried", "exhausted", "expected"), [
+    ([], [1, 2], 3),
+    ([1], [3, 4], 2),
+])
+def test_first_seen_skips_exhausted_lookups_before_choosing_a_window(tried, exhausted, expected):
+    parent = dict(row(), tok_s=800, first_seen_tok_s=380)
+    parent["recipe"]["speculation"]["batch"] = 3
+    history = [parent]
+    for lookup in tried:
+        history.append(dict(parent, recipe=gen.mutate(parent["recipe"], {"lookup": lookup})))
+    # Standard measurements rule out repeats, but cannot establish first-seen coverage.
+    for lookup in exhausted:
+        for floor in (1, 2):
+            recipe = gen.mutate(parent["recipe"], {"lookup": lookup, "draft_min": floor})
+            history.append(dict(recipe=recipe, correct=True, tok_s=790))
+
+    menu = gen.generate(history, parent, ["lookup", "draft_min", "threads"], ["threads"],
+                        dict(lookup_limit=4, coverage=3), "standard")
+    selection = menu["program"]["selection"]
+    assert selection["reason"] == "insufficient-short-match-coverage"
+    assert selection["lookup_coverage"] == tried
+    assert menu["recipes"] == [gen.mutate(parent["recipe"], {"lookup": expected, "draft_min": floor})
+                               for floor in (1, 2)]
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_standard_lookup_limit_applies_to_requested_and_broadened_menus(saturated):
+    parent = dict(row(), tok_s=800)  # An older measurement can exceed the current limit.
+    history = [parent]
+    if saturated:
+        for lookup in (6, 7):
+            history.append(dict(parent, recipe=gen.mutate(parent["recipe"], {"lookup": lookup})))
+    menu = gen.generate(history, parent, ["lookup", "threads"], ["lookup"],
+                        dict(objective="standard", lookup_limit=4, max_candidates=128))
+    assert menu["program"]["selection"]["saturated"] is saturated
+    assert {r["speculation"]["lookup"] for r in menu["recipes"]} == {1, 2, 3, 4}
+    assert any("tuning" in r["speculation"] for r in menu["recipes"]) == saturated
+
+
+def test_standard_uses_fallback_when_bounded_proposal_is_exhausted():
+    parent = dict(row(), tok_s=800)
+    history = [parent, dict(parent, recipe=gen.mutate(parent["recipe"], {"lookup": 1}))]
+    menu = gen.generate(history, parent, ["lookup", "threads"], ["lookup"],
+                        dict(objective="standard", lookup_limit=1, max_candidates=16))
+    assert menu["program"]["fallback"]
+    assert menu["recipes"] == [gen.mutate(parent["recipe"], {"lookup": 1, "threads": n})
+                               for n in gen.DOMAINS["threads"][1:]]
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_standard_failure_is_local_to_the_measured_batch_and_lookup(saturated):
+    parent = dict(row(ssm_scan=1), tok_s=800)
+    failed = gen.mutate(parent["recipe"], {"batch": 7, "lookup": 2})
+    history = [parent, dict(parent, recipe=failed, correct=False, report_sha256="b" * 64)]
+    if saturated:
+        history.append(dict(parent, recipe=gen.mutate(parent["recipe"], {"batch": 6}), tok_s=790))
+    axes = ["batch", "lookup"]
+    menu = gen.generate(history, parent, axes, axes, dict(objective="standard", lookup_limit=4, max_candidates=128))
+    pairs = {(r["speculation"]["batch"], r["speculation"]["lookup"]) for r in menu["recipes"]}
+    assert (7, 2) not in pairs
+    assert {(7, 1), (6, 2)} <= pairs
+    assert menu["program"]["selection"]["saturated"] is saturated
+
+
+def test_saturated_interactions_keep_failed_conjunctions_scoped_to_their_context():
+    parent = dict(row(ssm_scan=1), tok_s=800)
+    failed = gen.mutate(parent["recipe"], {"lookup": 2})
+    other = gen.mutate(parent["recipe"], {"lookup": 3})
+    other["speculation"]["exact"] = True
+    history = [parent, dict(parent, recipe=failed, correct=False, report_sha256="b" * 64),
+               dict(parent, recipe=other, correct=False, report_sha256="c" * 64)]
+    menu = gen.generate(history, parent, ["lookup", "threads"], ["lookup"],
+                        dict(objective="standard", lookup_limit=4, max_candidates=128))
+    interactions = [r["speculation"] for r in menu["recipes"] if "threads" in r["speculation"]["tuning"]]
+    assert {s["lookup"] for s in interactions} == {1, 3, 4}
+
+
 def test_verified_prior_defers_only_supported_losses_and_retracts_on_success():
     from jiuwenswarm.factory.release import digest_of
 
