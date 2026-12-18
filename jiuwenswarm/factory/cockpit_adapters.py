@@ -138,6 +138,22 @@ def _http_json(
         return status, {'raw': raw.decode('utf-8', errors='replace')[:1000]}
 
 
+def _managed_engine(package, report):
+    """Bind managed engine identity to the measured contract in Factory custody."""
+    contract = package.get('contract') or {}
+    doc = contract.get('document') or {}
+    experiment = (doc.get('extensions') or {}).get('factory.engine-experiment')
+    if (not isinstance(experiment, dict) or not report.get('contract_sha256')
+            or report['contract_sha256'] != contract.get('sha256')
+            or report.get('package_id') != package.get('package_id')
+            or report.get('release_digest') != (package.get('release') or {}).get('digest')):
+        return None
+    sha = experiment.get('executable_sha256')
+    if isinstance(sha, str) and len(sha) == 64 and all(ch in '0123456789abcdef' for ch in sha):
+        return sha
+    return None
+
+
 def _source_candidate(package):
     subjects = package.get('subjects')
     if not isinstance(subjects, dict):
@@ -330,6 +346,11 @@ def _extract_metrics_from_report(report_body: dict[str, Any] | None) -> dict[str
         unified = str(row.get('unified_metric') or '').strip()
         if unified in safe_unified_terms and (arm_l in candidate_arms or not arm_l or unified not in metrics):
             metrics[unified] = val
+    # Workload rows are evidence for an aggregate, not replacements for it.
+    for item in observations:
+        if (item.get('test_id') == 'aggregate' and item.get('arm') in candidate_arms
+                and item.get('measurement_status') == 'measured' and item.get('value') is not None):
+            metrics[item['metric']] = metrics[f"{item['arm']}:{item['metric']}"] = item['value']
     if observations:
         metrics['benchmark_observations'] = observations
         metrics['benchmark_legacy_metrics'] = legacy_metrics
@@ -644,6 +665,9 @@ class FactoryLoopAdapter:
                 candidate_id = None
                 delivery_run_id = run_id
                 terminal_state = None
+                sealed_engine = None
+                managed_engine = None
+                sealed_profile = None
                 terminal_entry = terminal_obs.get(rid)
                 if package_id:
                     # The sealed package identifies the source patch even for a publication-only receipt.
@@ -660,6 +684,13 @@ class FactoryLoopAdapter:
                         node_id = node_id or origin.get('node_id')
                         rel_digest = rel_digest or (sealed.get('release') or {}).get('digest')
                         candidate_id = _source_candidate(sealed)
+                        managed_engine = _managed_engine(sealed, rp)
+                        sealed_engine = managed_engine
+                        lab_task = sealed.get('lab_task') or {}
+                        v2 = (lab_task.get('extensions') or {}).get('factory.lab-package-v2') or {}
+                        if v2.get('engine_id') and v2['engine_id'] == rp.get('engine_id'):
+                            sealed_engine = v2['engine_id']
+                            sealed_profile = (lab_task.get('constraints') or {}).get('lab_profile') or v2.get('lab_profile')
                         terminal_state = _bound_terminal_state(rid, req_obs.get(rid), terminal_entry)
                 report_sha256 = rp.get('report_sha256')
                 stored_body: dict[str, Any] = {}
@@ -670,7 +701,10 @@ class FactoryLoopAdapter:
                         body = env.get('body') if isinstance(env, dict) else None
                         if isinstance(body, dict):
                             stored_body = body
-                            if not report_sha256:
+                            if managed_engine:
+                                # Manager and RSI both pin the exact envelope in the artifact store.
+                                report_sha256 = hashlib.sha256(env_bytes).hexdigest()
+                            elif not report_sha256:
                                 report_sha256 = hashlib.sha256(lab_mailbox.canonical(body).encode('utf-8')).hexdigest()
                     except Exception:  # noqa: BLE001
                         if not report_sha256:
@@ -682,6 +716,7 @@ class FactoryLoopAdapter:
                 rp_lab = merged_rp_doc.get('lab') if isinstance(merged_rp_doc.get('lab'), dict) else {}
                 rp_hw = merged_rp_doc.get('hardware')
                 rp_profile = rp_hw.get('profile') if isinstance(rp_hw, dict) else ((merged_rp_doc.get('setup') or {}).get('profile') if isinstance(merged_rp_doc.get('setup'), dict) else None)
+                rp_profile = rp_profile or sealed_profile
                 rp_target = merged_rp_doc.get('target_id') or rp_lab.get('name') or merged_rp_doc.get('accepted_by')
                 rp_hw_label = (
                     rp_hw if isinstance(rp_hw, str) and rp_hw.strip()
@@ -704,6 +739,7 @@ class FactoryLoopAdapter:
                 stored_lab.append({
                     **({'kernel_profile': diagnostic} if diagnostic else {}),
                     'request_id': rid,
+                    'engine_id': sealed_engine,
                     'task_id': task_id,
                     'run_id': delivery_run_id,
                     'source_plan_id': meta.get('source_plan_id'),
@@ -786,26 +822,35 @@ class FactoryLoopAdapter:
 
     def find_store_for_request(self, request_id: str) -> tuple[Path, str] | None:
         """Locate the Factory home directory and task_id that owns a stored lab request/report."""
+        homes: dict[Path, set[str] | None] = {}
+        for _, folder, task_id, _ in self._iter_scheduler_homes():
+            homes.setdefault(folder.resolve(), set()).add(task_id)
+        for folder in self._resolved_extra_store_dirs():
+            homes[folder] = None  # All tasks in an explicitly configured external store.
         owner = None
-        for _rid, folder, task_id, _meta in self._iter_scheduler_homes():
-            if not (folder / 'factory.sqlite').is_file():
+        for folder, task_ids in homes.items():
+            database = folder / 'factory.sqlite'
+            if not database.is_file():
                 continue
-            store = Store(folder)
             try:
-                hit = store._db.execute(
-                    "SELECT 1 FROM observations WHERE task_id=? AND kind IN ('lab_request', 'lab_report') "
-                    """AND (json_extract("values", '$.request_id') = ? OR
-                            (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?))) LIMIT 1""",
-                    (task_id, request_id, f'{request_id}:report', f'{request_id}:request'),
-                ).fetchone()
-                if hit is not None:
-                    if owner is not None and owner != (folder, task_id):
-                        return None
-                    owner = folder, task_id
-            except Exception:  # noqa: BLE001
+                con = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
+                try:
+                    matches = con.execute(
+                        "SELECT DISTINCT task_id FROM observations WHERE kind IN ('lab_request', 'lab_report') "
+                        """AND (json_extract("values", '$.request_id') = ? OR
+                            (json_extract("values", '$.request_id') IS NULL AND obs_id IN (?, ?)))""",
+                        (request_id, f'{request_id}:report', f'{request_id}:request'),
+                    ).fetchall()
+                finally:
+                    con.close()
+            except sqlite3.Error:
                 continue
-            finally:
-                store.close()
+            for (task_id,) in matches:
+                if task_ids is not None and task_id not in task_ids:
+                    continue
+                if owner is not None:
+                    return None
+                owner = folder, task_id
         return owner
 
     @staticmethod
@@ -3084,7 +3129,7 @@ class LabBridgeAdapter:
                     existing.clear()
                     existing.update(item)
                     continue
-                for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'package_id', 'release_digest'):
+                for key in ('task_id', 'run_id', 'node_id', 'candidate_id', 'engine_id', 'package_id', 'release_digest'):
                     if item.get(key) is not None:
                         existing[key] = item[key]
                 if item.get('custody_available') or item.get('state') in ('failed', 'rejected', 'cancelled'):
@@ -3231,6 +3276,8 @@ class LabBridgeAdapter:
                                 and env['body'].get('request_id', req_id) == req_id
                                 and env['body'].get('package_id', package_id) == package_id):
                             receipt = received
+                            if _managed_engine(sealed, received['report']):
+                                receipt['report_sha256'] = store.read_artifact(task_id, received['report_artifact_id'])['sha256']
                             stored_report = env['body']
                             if not messages or (package and package.get('package_id') != package_id):
                                 messages = [env]
@@ -3387,6 +3434,8 @@ class LabBridgeAdapter:
         )
         report_body = stored_report
         if receipt is not None:
+            if engine_id := _managed_engine(package, receipt['report']):
+                summary['engine_id'] = engine_id
             summary.update(state='reported', valid=receipt['valid'], verdict=receipt['report']['verdict'],
                            report_sha256=receipt['report_sha256'], metrics=_extract_metrics_from_report(receipt['report']))
         elif terminal_state is not None:
@@ -3633,6 +3682,41 @@ class RsiBridgeAdapter:
         tok = self._resolved_token()
         return (tok,) if tok else ()
 
+    @staticmethod
+    def _handoff_item(details: dict[str, Any], *, changed: Any = None) -> dict[str, Any]:
+        """Use the same receipt fields for the RSI HTTP and SQLite projections."""
+        def field(name: str, http_name: str) -> Any:
+            return details.get(name, details.get(http_name))
+
+        status = details.get('status') or details.get('state') or details.get('decision')
+        timestamp = parse_timestamp(changed if changed is not None else field('updated_at', 'updatedAt'))
+        if timestamp is not None and timestamp > 1e11:
+            timestamp /= 1000.0
+        return {
+            'id': details.get('id'),
+            'state': status,
+            'status': status,
+            'decision': status,
+            'reason': details.get('reason'),
+            'updated_at': timestamp,
+            'updated_at_iso': iso_utc(timestamp),
+            'run_id': field('run_id', 'runId'),
+            'request_id': field('request_id', 'requestId'),
+            'task_id': field('task_id', 'taskId'),
+            'package_id': field('package_id', 'packageId'),
+            'receipt_id': field('receipt_id', 'receiptId'),
+            'receipt_sha256': field('receipt_sha256', 'receiptSha256'),
+            'release_digest': field('release_digest', 'releaseDigest'),
+            'report_sha256': field('report_sha256', 'reportSha256'),
+            'comparison_refs': field('comparison_refs', 'comparisonRefs') or [],
+            'case_id': field('case_id', 'caseId'),
+            'engine_id': field('engine_id', 'engineId'),
+            'improvement_status': field('improvement_status', 'improvementStatus'),
+            'improvement_ref': field('improvement_ref', 'improvementRef'),
+            'improvement_proposal': field('improvement_proposal', 'improvementProposal'),
+            'evidence_request': field('evidence_request', 'evidenceRequest'),
+        }
+
     def _summarize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         orch = payload.get('orchestration') if isinstance(payload.get('orchestration'), dict) else {}
         if not orch and isinstance(payload.get('worker'), dict):
@@ -3737,7 +3821,8 @@ class RsiBridgeAdapter:
             'total_observers': int(sources.get('observers') or 0),
             'monitored_runs': int(sources.get('monitoredRuns') or 0),
             'map_files': map_info.get('files'),
-            'report_handoffs': handoffs if isinstance(handoffs, list) else [],
+            'report_handoffs': [{**h, **self._handoff_item(h)} for h in handoffs if isinstance(h, dict)]
+            if isinstance(handoffs, list) else [],
             'diagnoses': diagnoses if isinstance(diagnoses, list) else [],
         }
 
@@ -3796,26 +3881,8 @@ class RsiBridgeAdapter:
                         details = parsed
                 except ValueError:
                     pass
-            changed_ts: float | None = None
-            if isinstance(changed_val, (int, float)):
-                changed_ts = float(changed_val) / 1000.0 if float(changed_val) > 1e11 else float(changed_val)
-            else:
-                changed_ts = parse_timestamp(changed_val)
-            items.append({
-                'id': str(item_id),
-                'receipt_sha256': str(item_id).split('/', 1)[-1] if '/' in str(item_id) else str(item_id),
-                'state': str(state_val or 'observed'),
-                'decision': str(state_val or 'observed'),
-                'reason': details.get('reason'),
-                'updated_at': changed_ts,
-                'updated_at_iso': iso_utc(changed_ts),
-                'request_id': details.get('request_id'),
-                'run_id': details.get('run_id'),
-                'task_id': details.get('task_id'),
-                'package_id': details.get('package_id'),
-                'release_digest': details.get('release_digest'),
-                'report_sha256': details.get('report_sha256'),
-            })
+            details.update(id=str(item_id), status=state_val)
+            items.append(self._handoff_item(details, changed=changed_val))
         return items
 
     def _read_journal_events(self, ops_dir: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

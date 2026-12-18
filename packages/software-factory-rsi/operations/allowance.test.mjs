@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from '../integrations/m2/test-support/iteration.mjs';
+import {diagnosisRuntime} from '../integrations/diagnosis/deepagent.mjs';
 import {grantAllowance} from './set_allowance.mjs';
 
 test('human token grants preserve authority, preserve spending on edits and reject stale forms',async t=>{
@@ -30,4 +31,26 @@ test('human token grants preserve authority, preserve spending on edits and reje
   setNow(new Date(Date.parse(expiry)+1000).toISOString());
   grant(120);
   assert.equal(current().spent.tokens,0);
+});
+
+test('DeepAgent defaults to agent accounting and an explicitly chosen CLI lease stays compatible',async t=>{
+  const key='RSI_DIAGNOSIS_RUNTIME',previous=process.env[key];
+  delete process.env[key];
+  t.after(()=>{if(previous===undefined) delete process.env[key]; else process.env[key]=previous;});
+  const {controller,setNow}=await fixture(t);
+  const grant=()=>grantAllowance(controller,{expected:controller.status().budget.id,tokens:1000,days:1});
+  assert.equal(diagnosisRuntime(),'deepagent');
+  grant();
+  assert.equal(controller.status().budget.model_calls_unit,'agent_invocations');
+  process.env[key]='codex';
+  grant();
+  const legacy=controller.status().budget;
+  assert.equal(diagnosisRuntime(legacy),'codex');
+  assert.equal(legacy.model_calls_unit,'codex_cli_invocations');
+  delete process.env[key];
+  grant();
+  assert.equal(controller.status().budget.model_calls_unit,'codex_cli_invocations');
+  setNow(new Date(Date.parse(legacy.expires_at)+1000).toISOString());
+  grant();
+  assert.equal(controller.status().budget.model_calls_unit,'agent_invocations');
 });

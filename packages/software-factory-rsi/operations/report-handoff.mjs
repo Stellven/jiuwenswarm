@@ -5,7 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {digest} from '../rsi/records/index.js';
 import {decideReport, reportDecisionSignature} from './report-decision.mjs';
-import {retainSingleArm} from './single-arm.mjs';
+import {engineImprovementStatus, matrixReportBinding, retainEngineImprovement, retainMatrixReport} from './engine-improvement.mjs';
 
 const reader = fileURLToPath(new URL('./report_receipts.py', import.meta.url));
 const recheckMs = 60_000;
@@ -77,6 +77,8 @@ export class ReportHandoff {
         signature TEXT, details TEXT NOT NULL, changed INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS items_request ON items(request_key);
       CREATE INDEX IF NOT EXISTS items_recent ON items(changed DESC);
+      CREATE INDEX IF NOT EXISTS items_investigation_case ON items(json_extract(details,'$.case_id'))
+        WHERE json_extract(details,'$.case_id') IS NOT NULL;
     `);
     this.error = null;
     this.nextPoll = new Map();
@@ -94,8 +96,12 @@ export class ReportHandoff {
   readStatus() {
     const counts = Object.fromEntries(this.db.prepare('SELECT state,count(*) AS n FROM items GROUP BY state')
       .all().map(({state,n})=>[state,n]));
-    const items = this.db.prepare('SELECT details FROM items ORDER BY changed DESC,id LIMIT 40').all()
-      .map(row=>JSON.parse(row.details));
+    const items = this.db.prepare('SELECT details,changed FROM items ORDER BY changed DESC,id LIMIT 40').all()
+      .map(row=>{
+        const item=JSON.parse(row.details);
+        const updated_at=row.changed;
+        return {...item,updated_at,updated_at_iso:new Date(updated_at).toISOString()};
+      });
     return {items,counts,total:Object.values(counts).reduce((a,b)=>a+b,0),error:this.error};
   }
 
@@ -107,7 +113,7 @@ export class ReportHandoff {
       .run(id,request,details.status,signature,encoded,now);
   }
 
-  async poll(controller, config, start, {read=readPage, decide=decideReport, signature=reportDecisionSignature}={}) {
+  async poll(controller, config, start, {read=readPage, decide=decideReport, signature=reportDecisionSignature,consume}={}) {
     const errors = [];
     try {
       const sources = loadSources(this.directory,start,controller.now());
@@ -117,7 +123,7 @@ export class ReportHandoff {
         try {
           this.db.exec('BEGIN IMMEDIATE');
           try {
-            const more = await this.sourcePage(controller,config,source,read,decide,signature);
+            const more = await this.sourcePage(controller,config,source,read,decide,signature,consume);
             this.db.exec('COMMIT');
             this.nextPoll.set(source.journal,controller.now()+(more ? 0 : 30_000));
           } catch (error) {
@@ -128,10 +134,34 @@ export class ReportHandoff {
       }
     } catch (error) { errors.push(error.code==='ENOENT' ? 'Waiting for discovery of report sources.' : error.message); }
     this.error = errors.length ? errors.join(' ').slice(0,500) : null;
-    this.snapshot = this.readStatus();
+    this.reconcileImprovements(controller, null);
   }
 
-  async sourcePage(controller, config, source, read, decide, signature) {
+  reconcileImprovements(controller, authority) {
+    let locked=false;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      locked=true;
+      const active=this.db.prepare(`SELECT id,request_key,signature,details FROM items
+        WHERE json_extract(details,'$.case_id') IS NOT NULL
+        AND coalesce(json_extract(details,'$.improvement_status'),'') NOT IN ('declined','closed','stopped')`).all();
+      for (const row of active) {
+        const item=JSON.parse(row.details);
+        const next=engineImprovementStatus(controller,item.case_id,authority,item.managed_wave?item.report_sha256:null);
+        if (!authority && next.improvement_status===item.improvement_status &&
+            !next.improvement_proposal) continue;
+        if (!authority && next.improvement_status==='queued' && item.improvement_status) continue;
+        this.save(row.id,row.request_key,{...item,...next},row.signature,controller.now());
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (locked) this.db.exec('ROLLBACK');
+      this.error=[this.error,error.message].filter(Boolean).join(' ').slice(0,500);
+    }
+    this.snapshot=this.readStatus();
+  }
+
+  async sourcePage(controller, config, source, read, decide, signature, consume) {
     const now = controller.now();
     const sourceId = digest([controller.factoryId,source.root,source.origin_root]);
     const stream = digest([sourceId,source.journal]);
@@ -160,12 +190,15 @@ export class ReportHandoff {
       const gap = 'gap/'+stream+'/'+receipt.seq;
       let gapId = null;
       if (receipt.status==='verified') {
-        await this.handleVerified({controller,config,directory:this.directory,source,report:receipt,mapRef},sourceId,decide,signature,now);
+        await this.handleVerified({controller,config,directory:this.directory,source,report:receipt,mapRef},sourceId,decide,signature,now,consume);
         this.db.prepare('DELETE FROM items WHERE id=?').run(gap);
       } else {
         gapId = gap;
-        this.save(gap,gap,{source_id:sourceId,run_id:receipt.run_id??null,request_id:receipt.request_id??null,
-          status:'needs_evidence',reason:receipt.reason??'Receipt could not be verified against the Factory.'},null,now);
+        const status = receipt.status === 'unverified' ? 'rejected' : 'needs_evidence';
+        const request = receipt.matched_request ? digest([sourceId,receipt.run_id,receipt.request_id]) : gap;
+        if (receipt.matched_request) this.db.prepare('DELETE FROM items WHERE id=?').run('request/'+request);
+        this.save(gap,request,{source_id:sourceId,run_id:receipt.run_id??null,request_id:receipt.request_id??null,
+          status,reason:receipt.reason??'Receipt could not be verified against the Factory.'},null,now);
       }
       // Even a previously observed report may acquire an operator-approved mapping later.
       this.db.prepare(`INSERT INTO rechecks(stream,seq,due,gap_id) VALUES(?,?,?,?)
@@ -177,7 +210,7 @@ export class ReportHandoff {
     return page.more;
   }
 
-  async handleVerified(args, sourceId, decide, signature, now) {
+  async handleVerified(args, sourceId, decide, signature, now, consume) {
     const {controller,report} = args;
     const {packet,ref} = report;
     const request = digest([sourceId,packet.run_id,packet.request_id]);
@@ -209,12 +242,20 @@ export class ReportHandoff {
       pin = null; // retry after correction or transient read failure
       decision = {status:'needs_evidence',reason:String(error.message).slice(0,320)};
     }
-    const details = {...lineage,...decision};
     const decisionKey = 'decision/'+digest(pin===null ? [id,null,decision] : [id,pin]);
-    store.transaction(()=>{
+    const matrix=decision.status==='observed' && decision.engine_evidence &&
+      matrixReportBinding(controller,lineage,args.source.root);
+    const managed=Boolean(matrix) || consume?.request_id===lineage.request_id;
+    const caseId=store.transaction(()=>{
       once('factory_report_decision',decisionKey,{factory_id:controller.factoryId,...lineage,receipt_ref:ref,decision});
-      for (const cell of decision.single_arm??[]) retainSingleArm(controller,lineage,cell);
+      if (matrix) return retainMatrixReport(controller,lineage,decision.engine_evidence,matrix);
+      if (managed && decision.status==='observed' && decision.engine_evidence)
+        return consume.accept(lineage,decision.engine_evidence);
+      return decision.engine_evidence && retainEngineImprovement(controller,lineage,decision.engine_evidence);
     });
+    const {engine_evidence:engine,...disposition}=decision;
+    const details={...lineage,...disposition,...(managed && {managed_wave:true}),...(caseId && {case_id:caseId,engine_id:engine.engine_id,
+      candidate_id:engine.candidate_id})};
     this.save(id,request,details,pin,now);
   }
 }

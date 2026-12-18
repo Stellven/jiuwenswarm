@@ -156,6 +156,7 @@ def run_cdr_selection(
     kernel_profile: Any = None,
     model_fully_resident: bool | None = None,
     base_commit: str | None = None,
+    matrix_prediction=None,
 ) -> tuple[list[variant_matrix.VariantCombo], dict[str, Any], dict[str, Any]]:
     """Run disjointness check + 3-stage pre-compile filter over arbitrary raw C x D x R pools.
 
@@ -178,6 +179,7 @@ def run_cdr_selection(
         target_profile=target_profile,
         base_commit=base_commit,
         telemetry_out=telemetry,
+        matrix_prediction=matrix_prediction,
     )
 
     score_lookup: dict[tuple[tuple[str, str], ...], float | None] = {}
@@ -185,6 +187,11 @@ def run_cdr_selection(
         key = tuple(sorted((row.get('choices') or {}).items()))
         score_lookup[key] = row.get('score')
 
+    prediction = telemetry.get('prediction')
+    scored = {
+        tuple(sorted(row['choices'].items())): row
+        for row in prediction['boundary']['menu']
+    } if prediction else {}
     unique_source_keys: dict[str, int] = {}
     matrix_rows: list[dict[str, Any]] = []
     for idx, combo in enumerate(selected, 1):
@@ -199,7 +206,13 @@ def run_cdr_selection(
                 pred = round(val, 4) if math.isfinite(val) else None
             except Exception:
                 pred = None
+        choice = scored.get(tuple(sorted(combo.choices.items())))
+        learned = prediction['scores'].get(choice['candidate']['id']) if choice and prediction else None
+        if learned is not None:
+            pred = learned['forecast_tok_s']
         matrix_rows.append({
+            **({'prediction_candidate': choice['candidate'], 'acquisition_score': learned['acquisition'] if learned else None}
+               if choice else {}),
             'combo_id': combo_id,
             'choices': dict(combo.choices),
             'source_key': src_key,
@@ -266,6 +279,7 @@ def run_cdr_selection(
             'rejection_samples': list(telemetry.get('rejection_samples') or ()),
         },
         'matrix': matrix_rows,
+        **({'prediction': prediction} if prediction else {}),
         'effectiveness': {
             'measured_count': 0,
             'spearman_rho': None,

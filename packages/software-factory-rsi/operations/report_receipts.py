@@ -80,6 +80,7 @@ def receipt(root, origin, row, standalone=False):
         home = home_for(root, origin, run, task, source_home, standalone)
     except INVALID:
         return dict(scope, status="unverified", reason="Observer receipt, scope or hash could not be verified.")
+    matched_request = False
     try:
         with factory_trace(home, task) as trace:
             report_row = trace.db.execute("""
@@ -88,13 +89,15 @@ def receipt(root, origin, row, standalone=False):
             """, (task, request + ":report")).fetchone()
             if report_row is None:
                 return dict(scope, status="pending", reason="Matching Factory report observation is unavailable.")
+            matched_request = True
             require(type(json.loads(report_row["values"])["valid"]) is bool, "Invalid Factory report verdict")
             require(trace.observed_report(report_row, source_home) == packet,
                     "Observer packet differs from the Factory report")
     except UNAVAILABLE:
         return dict(scope, status="pending", reason="Factory evidence is temporarily unavailable.")
     except INVALID:
-        return dict(scope, status="unverified", reason="Factory evidence does not corroborate the observer receipt.")
+        return dict(scope, status="unverified", matched_request=matched_request,
+                    reason="Factory evidence does not corroborate the observer receipt.")
     return dict(seq=seq, status="verified", ref=dict(id=ref["id"], sha256=ref["record_sha256"]), packet=packet)
 
 

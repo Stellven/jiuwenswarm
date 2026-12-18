@@ -23,6 +23,8 @@ export function routesFromFile(file) {
     if (!route || !path.isAbsolute(route.home) || !path.isAbsolute(route.factoryPath) ||
         ![route.run_id,route.task_id,route.node_id,route.finding_id].every(nonempty) || runs.has(route.run_id))
       throw Error('Each CC route must enroll one distinct run, destination and Factory finding');
+    if (route.case_id!==undefined && (route.read_only!==true || route.direct || !sha(route.case_id)))
+      throw Error('Case-scoped Factory QA requires a read-only route and exact case identity');
     if (route.direct && !(Object.keys(route.direct).length===3 && id(route.direct.cc) &&
         sha(route.direct.parent_release) && id(route.direct.check_profile)))
       throw Error('A direct CC route must pin the capsule, parent and qualification profile');
@@ -33,6 +35,11 @@ export function routesFromFile(file) {
     runs.add(route.run_id);
   }
   return routes;
+}
+
+export function matchesFactoryInventoryRoute(route,request) {
+  if (route.case_id!==undefined) return route.read_only===true && route.case_id===request.case_id;
+  return route.run_id===request.run_id || route.run_id===request.native_factory_run_id;
 }
 
 export function ccPrompt(route) {
@@ -117,7 +124,7 @@ function readCatalog(route,query) {
 }
 
 // Each completed diagnosis and its exact destination are durable before contacting the host.
-export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,authorized=()=>true) {
+export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,authorized=()=>true,onlyRef) {
   if (!routes.length) return;
   const pending=c.store.db.prepare(`SELECT payload FROM events e WHERE type='rsi_cc_diagnosis_ready'
     AND json_extract(payload,'$.factory_id')=?
@@ -125,6 +132,7 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
   for (const row of pending.all(c.factoryId)) {
     if (!authorized()) return;
     const {factory_id,ref,run_id,resolution_ref}=JSON.parse(row.payload);
+    if (onlyRef && (ref.id!==onlyRef.id || ref.sha256!==onlyRef.sha256)) continue;
     if (forFinding(c,ref)?.next==='stopped') continue;
     const done='cc-diagnosis-sent/'+ref.sha256;
     const route=routes.find(item=>item.run_id===run_id);
@@ -139,6 +147,7 @@ export async function sendDiagnosisProposal(c,routes,deliver=hostDelivery,author
     try {
       const request={mode:action.mode,cc:action.cc,why:action.why};
       if (action.capability!==undefined) request.capability=action.capability;
+      if (request.mode==='indirect' && action.parent_release) request.parent_release=action.parent_release;
       if (request.mode==='direct') Object.assign(request,route.direct);
       if (resolution_ref) {
         const proof=c.store.resolve(resolution_ref).payload.content;
@@ -199,6 +208,7 @@ export async function acceptPacket(routes,request,submit=factorySubmit,lookup=re
     const result={...snapshot,run_id:route.run_id,route_pin:digest(route)};
     return {...result,inventory_sha256:digest(result)};
   }
+  if (route?.read_only) throw Error('Factory QA route supports read-only inventory lookup');
   if (request?.repair_proposal !== undefined) {
     if (!route || request.route_pin!==digest(route) || !nonempty(request.repair_proposal) ||
         Object.keys(request).some(key=>!['run_id','route_pin','repair_proposal'].includes(key)))
@@ -223,10 +233,18 @@ async function main() {
     if(size>maxPacket) throw Error('CC submission packet exceeds bounds');
     pieces.push(chunk);
   }
+  // A connect-only readiness probe is not an invalid submission.
+  if (!size) return;
   const routes=routesFromFile(process.env.RSI_CC_ROUTES);
+  if (!routes.length) throw Error('No CC routes enrolled. Check RSI_CC_ROUTES for the submission service.');
   const result=await acceptPacket(routes,JSON.parse(Buffer.concat(pieces).toString('utf8')));
   process.stdout.write(JSON.stringify(result));
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href) {
-  await main().catch(e=>{process.stdout.write(JSON.stringify({error:e.message.slice(0,900)}));process.exitCode=1;});
+  await main().catch(e=>{
+    const error=e.message.slice(0,900);
+    process.stderr.write('RSI CC submission failed: '+(error.startsWith('No CC routes')?error:'invalid packet, route or Factory receipt')+'\n');
+    process.stdout.write(JSON.stringify({error}));
+    process.exitCode=1;
+  });
 }

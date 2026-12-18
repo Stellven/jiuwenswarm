@@ -47,6 +47,7 @@ class SlotOption:
     requires_traits: tuple[str, ...] = ()
     conflicts_with_traits: tuple[str, ...] = ()
     gate_policy: str = 'bit_exact'
+    matrix_identity: Mapping = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name or not isinstance(self.patch, bytes):
@@ -1123,7 +1124,7 @@ def plan_dimensional_wave(
     include_stock_control: bool = True, telemetry_out: dict | None = None, fixed_controls=None,
     kernel_profile=None, kernel_profile_path=None, profile_bindings=None, release_store=None,
     model_fully_resident: bool | None = None, screened_out=None, screening_context=None,
-    target_profile: str | None = None, quality_authority=None, tactic_history=None, base_commit=None,
+    target_profile: str | None = None, quality_authority=None, tactic_history=None, base_commit=None, matrix_prediction=None,
 ) -> list[VariantCombo]:
     """Plan a bounded Cartesian wave from sealed options on the original source base.
 
@@ -1262,6 +1263,8 @@ def plan_dimensional_wave(
         if (any(option.name != 'stock' for option in baseline.values())
                 and inputs is not None and fits_resident_budget(inputs)):
             stock_control = stock
+    if matrix_prediction is not None and ranking_mode != 'post_cartesian':
+        raise ValueError('Statistical matrix prediction requires complete post-Cartesian choices')
     if ranking_mode not in ('per_dimension', 'post_cartesian'):
         raise ValueError(f'Unknown ranking_mode {ranking_mode!r}; expected per_dimension or post_cartesian')
 
@@ -1383,6 +1386,11 @@ def plan_dimensional_wave(
                 history_pruned_count += 1
                 continue
             revisited_count += decision == 'revisited'
+            if matrix_prediction is not None and matrix_prediction.attempted(
+                combo, target_profile=target_profile, base_commit=base_commit,
+            ):
+                history_pruned_count += 1
+                continue
             sc = float(predictor(combo)) if predictor is not None else 0.0
             scored.append((affinity, sc, combo))
         scored.sort(key=lambda item: (
@@ -1397,12 +1405,32 @@ def plan_dimensional_wave(
         anchor_count = len(selected)
         budget = limit - anchor_count
         ranked = [combo for _, _, combo in scored]
-        if history is not None:
-            groups = {dim: tuple(slot.name for slot in group) for dim, group in dimensions.items()
-                      if shape[dim] > 1 and any(len(slot.options) > 1 for slot in group)}
-            selected.extend(post_cartesian_predictor.select_diverse(ranked, groups, budget))
+        groups = {dim: tuple(slot.name for slot in group) for dim, group in dimensions.items()
+                  if shape[dim] > 1 and any(len(slot.options) > 1 for slot in group)}
+
+        def take(order):
+            if history is None:
+                return order[:budget]
+            return post_cartesian_predictor.select_diverse(order, groups, budget)
+
+        def choose(acquisition):
+            if acquisition is None:
+                return take(ranked)
+            # Retain profile priority and the native order for equal learned scores.
+            ordered_by_forecast = [combo for _, _, combo in sorted(
+                scored, key=lambda item: (-item[0], -acquisition[tuple(item[2].choices.items())]),
+            )]
+            return take(ordered_by_forecast)
+
+        prediction = None
+        if matrix_prediction is not None:
+            acquisition, prediction = matrix_prediction(
+                anchors=selected, ranked=scored, choose=choose,
+                target_profile=target_profile, base_commit=base_commit, budget=limit, slots=slots,
+            )
         else:
-            selected.extend(ranked[:budget])
+            acquisition = None
+        selected.extend(choose(acquisition))
 
         if telemetry_out is not None:
             score_by_choices = {
@@ -1411,6 +1439,7 @@ def plan_dimensional_wave(
             }
             telemetry_out.update({
                 'ranking_mode': ranking_mode,
+                **({'prediction': prediction} if prediction is not None else {}),
                 **({'kernel_bottleneck': profile['bottleneck_class']} if priority else {}),
                 'raw_cartesian_count': raw_total,
                 'trait_pruned_count': trait_pruned_count,

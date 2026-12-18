@@ -47,7 +47,33 @@ def archive(home, plan_root, run_id, origin_home=None):
     if ai_planner._sha(ai_planner._canonical(task)) != record['task_input']['sha256']:
         raise ValueError('Original TaskInput differs from the accepted input')
     ir = json.loads(checked(folder / 'ir.json', record['aux_outputs']['ir.json']))
-    selection = json.loads((folder / 'selection.json').read_bytes())
+    selection_path = folder / 'selection.json'
+    sealed = record['aux_outputs'].get('selection.json')
+    selection = json.loads(checked(selection_path, sealed) if sealed else selection_path.read_bytes())
+    if selection.get('schema') == 'factory.planner-selection/1':
+        # M2 publishes the delivery binding at this path after acceptance.
+        # Recover the distinct planner input from the last signed-off round.
+        rounds = record.get('rounds') or []
+        accepted = rounds[-1] if rounds else {}
+        number = accepted.get('round')
+        if (not sealed or selection.get('graph_sha256') != handoff['graph_sha256']
+                or selection.get('plan_id') != folder.name or type(number) is not int or number < 1
+                or not accepted.get('prompt_sha256') or accepted.get('layer') != 'passed'):
+            raise ValueError('Unverified planner selection or round')
+        selection = ai_planner._round_selection(folder / 'rounds' / str(number), accepted, None)
+        if not isinstance(selection, dict):
+            raise ValueError('Missing original planner selection')
+        # build_prompt adds the current execution defaults after hashing the input.
+        selection.pop('defaults', None)
+        if selection.get('no_code_change'):
+            # Prompt redaction omits rejected capsules. Only the sealed catalog
+            # may restore those, and the original input digest must still match.
+            snapshot = record['aux_outputs'].get('catalog.json')
+            if not snapshot:
+                raise ValueError('Missing sealed catalog for planner input')
+            catalog = json.loads(checked(folder / 'catalog.json', snapshot))
+            full = ai_planner.plan_select.context(task, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+            selection['rejected'] = full['rejected']
     if ai_planner._sha(ai_planner._canonical(selection)) != record['selection_sha256']:
         raise ValueError('Selection differs from the accepted plan')
     snapshot = record['aux_outputs'].get('catalog.json')
@@ -326,9 +352,9 @@ def diagnosis_evidence(config):
                 correction_id=change['result_id'] if change else None)
 
 
-def proposal_authority(config, identity, candidate):
+def proposal_authority(config, identity, candidate, *, trial_only):
     packet = dict(attempt_id=config.get('attempt_id'), identity=identity, candidate_sha256=versions.sha(candidate),
-                  diagnosis_ref=config.get('diagnosis_ref'))
+                  diagnosis_ref=config.get('diagnosis_ref'), trial_only=trial_only)
     verifier = Path(__file__).with_name('planner-proposal.mjs')
     response = subprocess.run(['node', str(verifier)], input=json.dumps(packet), text=True,
                               capture_output=True, timeout=60, check=False)
@@ -343,7 +369,9 @@ def run(config, command, source=None):
     root = versions.registry()
     if root is None:
         raise ValueError('Set FACTORY_PLANNER_RELEASES to the shared Factory planner release directory')
-    versions.initialize(root)
+    trial_only = command in ('preview', 'trial')
+    if not trial_only:
+        versions.initialize(root)
     state = versions.head(root)
     if command == 'init':
         return dict(head=state, host_revision=versions.host_revision())
@@ -385,8 +413,13 @@ def run(config, command, source=None):
                     evaluator_sha256=versions.sha(Path(__file__).read_bytes()),
                     trace_sha256=versions.sha(Path(trace.__file__).read_bytes()))
     baseline = versions.pinned(state[1])
+    def replay(case, catalog, folder, target=None):
+        if trial_only:
+            return evaluate(case, catalog, baseline, folder, target)
+        return parent_graph(root, case, catalog, baseline, folder, identity, target)
+
     with tempfile.TemporaryDirectory(prefix='rsi-planner-tlc-') as folder:
-        parent, nodes = parent_graph(root, defect, catalog, baseline, Path(folder) / 'parent', identity, target)
+        parent, nodes = replay(defect, catalog, Path(folder) / 'parent', target)
         key = target['node']
         if not parent['passed'] or any(nodes.get(key, {}).get(k) != v for k,v in target['previous'].items()):
             return dict(status='parent_not_reproduced', identity=identity, parent=parent)
@@ -408,13 +441,20 @@ def run(config, command, source=None):
                                 rollback=True,evidence=proof))
         if command == 'recover':
             raise ValueError('Rollback evidence is no longer current')
-        if command == 'inspect':
+        if command in ('inspect', 'preview'):
+            if trial_only:
+                # The proposer receives the bounded projection, never the control or private attachments.
+                task = task_input_evidence(defect[2], defect[1]['task_input']['sha256'])
+            else:
+                task = defect[2]
             return dict(status='reproduced', identity=identity, parent=parent,
-                        inputs=dict(ir=defect[3], task_input=defect[2]),
+                        inputs=dict(ir=sanitize(defect[3]) if trial_only else defect[3], task_input=task),
                         source=versions.source_for(root, state[1]).decode())
+        if command not in ('trial', 'compare'):
+            raise ValueError('Unknown planner comparison')
         if config.get('expected_identity') != identity:
             raise ValueError('Trial inputs or active parent changed during proposal')
-        authority = proposal_authority(config, identity, source)
+        authority = proposal_authority(config, identity, source, trial_only=trial_only)
         child, _ = evaluate(defect, catalog, source, Path(folder) / 'candidate')
         result = dict(status='rejected', identity=identity, parent=parent, child=child,
                       candidate_sha256=versions.sha(source), proposal=authority, diagnosis_ref=authority['diagnosis_ref'])
@@ -423,12 +463,18 @@ def run(config, command, source=None):
         if child['graph_sha256'] != parent['expected_graph_sha256']:
             result['reason'] = 'Candidate graph differs from the recorded correction'
             return result
-        old, _ = parent_graph(root, control, control_catalog, baseline, Path(folder) / 'control-parent', identity)
+        old, _ = replay(control, control_catalog, Path(folder) / 'control-parent')
         new, _ = evaluate(control, control_catalog, source, Path(folder) / 'control-candidate')
         result.update(control_parent=old, control_candidate=new)
         if not old['passed'] or not new['passed'] or old['graph_sha256'] != new['graph_sha256']:
             return result
         result['attempt_id'] = config['attempt_id']
+        if trial_only:
+            if versions.head(root) != state:
+                raise ValueError('Active planner changed during isolated verification')
+            result['status'] = 'verified'
+            result['receipt'] = ai_planner._sha(ai_planner._canonical(result))
+            return result
         result['status'] = 'admitted'
         result['receipt'] = ai_planner._sha(ai_planner._canonical(result))
         result['head'] = versions.activate(root, state, source, result['receipt'], evidence=result)
@@ -437,7 +483,8 @@ def run(config, command, source=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'recover', 'rollback', 'receipts', 'diagnosis-evidence'])
+    parser.add_argument('command', choices=['init', 'inspect', 'compare', 'preview', 'trial', 'recover',
+                                            'rollback', 'receipts', 'diagnosis-evidence'])
     args = parser.parse_args()
     packet = json.load(sys.stdin)
     try:
@@ -447,7 +494,7 @@ if __name__ == '__main__':
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from planner_compiler_socket import compile_remote
             versions.isolated_compile = partial(compile_remote, endpoint)
-        source = Path(packet['source']).read_bytes() if args.command == 'compare' else None
+        source = Path(packet['source']).read_bytes() if args.command in ('compare', 'trial') else None
         print(json.dumps(run(packet, args.command, source)))
     except (OSError, KeyError, ValueError, StopIteration, RuntimeError) as exc:
         sys.exit(f'Planner trial unavailable: {exc}')

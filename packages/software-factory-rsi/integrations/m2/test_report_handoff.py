@@ -116,24 +116,42 @@ class ReportHandoffTest(M2Fixture):
         self.measure(first)
         self.store.advance_decision('factory-run', 0, dict(action=dict(type='accept')))
         observed_first = self.observe()['last_processed_report']
+        report = self.store.read_artifact('factory-run', first + ':report.json')
+        artifact = self.home / report['location']
+        authentic_bytes = artifact.read_bytes()
+        # Valid JSON with a different digest must not produce a decision.
+        corrupt_bytes = authentic_bytes.replace(b'"p512"', b'"p513"', 1)
+        self.assertNotEqual(corrupt_bytes, authentic_bytes)
+        artifact.write_bytes(corrupt_bytes)
+        try:
+            mismatch = self.poll_in_new_process()
+            self.assertEqual(mismatch['status']['counts'], {'rejected': 1, 'waiting_report': 1})
+            rejected, = [item for item in mismatch['status']['items'] if item['status'] == 'rejected']
+            self.assertEqual(rejected['request_id'], first)
+            self.assertIn('does not corroborate', rejected['reason'])
+            self.assertEqual(mismatch['received'], [])
+            self.assertEqual(mismatch['decisions'], [])
+        finally:
+            artifact.write_bytes(authentic_bytes)
         accepted = self.poll_in_new_process()
-        self.assertEqual(accepted['status']['counts'], {'needs_evidence': 1, 'waiting_report': 1})
+        self.assertEqual(accepted['status']['counts'], {'observed': 1, 'waiting_report': 1})
         self.assertEqual([row['request_id'] for row in accepted['received']], [first])
         self.assertEqual(accepted['received'][0]['receipt_ref'], observed_first['record_ref'])
         self.assertEqual(accepted['received'][0]['report_sha256'], observed_first['sha256'])
         self.assertEqual(accepted['received'][0]['release_digest'], self.sha)
         decision = accepted['decisions'][0]['decision']
-        self.assertEqual(decision['comparison_refs'], [])  # The task declares only one arm.
-        self.assertRegex(decision['reason'], 'paired governed metric|baseline and candidate')
+        self.assertIsNone(decision['reason'])
+        self.assertIsNone(decision['engine_evidence']['missing_input'])
+        self.assertNotIn('opportunity_refs', decision)  # A standalone report opens an investigation.
         self.assertEqual(self.poll_in_new_process(), accepted)
 
         self.post_wrong_admission(second)
         observed_second = self.observe()['last_processed_report']
         rejected = self.poll_in_new_process()
-        self.assertEqual(rejected['status']['counts'], {'needs_evidence': 1, 'rejected': 1})
+        self.assertEqual(rejected['status']['counts'], {'observed': 1, 'rejected': 1})
         self.assertEqual([row['request_id'] for row in rejected['received']], [first, second])
         self.assertEqual(rejected['received'][1]['receipt_ref'], observed_second['record_ref'])
-        self.assertEqual([row['decision']['status'] for row in rejected['decisions']], ['needs_evidence', 'rejected'])
+        self.assertEqual([row['decision']['status'] for row in rejected['decisions']], ['observed', 'rejected'])
         self.assertEqual(self.poll_in_new_process(), rejected)
         self.assertEqual(set(self.manager.mailbox.requests()), {first, second})
         for request in (first, second):

@@ -1872,7 +1872,8 @@ class NSparkLabManager:
             result["completed_experiments"] = completed_runs[:50]
         return result
 
-    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict, sol_execbench=None) -> tuple[Path, str]:
+    def _build_contract(self, contract_id: str, purpose: str, profile: str, lab_loop_ext: dict,
+                        sol_execbench=None, managed_experiment=None) -> tuple[Path, str]:
         target_label = profile or "lab-target"
         default_engine = f"llama-server-{target_label}"
         stream_enabled = bool(lab_loop_ext.get("stream", False))
@@ -1940,6 +1941,10 @@ class NSparkLabManager:
         if sol_execbench is not None:
             from deploy.lab_agent.sol_lab import add_contract_tests
             add_contract_tests(contract_doc, sol_execbench)
+        if managed_experiment is not None:
+            from jiuwenswarm.factory.managed_engine_experiment import pin_contract
+
+            pin_contract(contract_doc, *managed_experiment)
         cpath = self.contracts_dir / f"{contract_id}.json"
         cpath.write_text(json.dumps(contract_doc, indent=2) + "\n", encoding="utf-8")
         return cpath, file_sha256(cpath)
@@ -1966,6 +1971,30 @@ class NSparkLabManager:
             self._changed.notify_all()
 
     def submit_experiment(self, payload: dict) -> dict:
+        engine_id = None
+        if "engine_experiment" in payload:
+            from jiuwenswarm.factory.managed_engine_experiment import PROFILE, enrollment
+
+            if payload.keys() - {"engine_experiment", "wait", "timeout_s"}:
+                raise ValueError("Managed experiments take only the enrolled request and wait options")
+            request = payload["engine_experiment"]
+            if not isinstance(request, dict):
+                raise ValueError("Managed experiment request must be an object")
+            settings = self.config.get("engine_experiment")
+            config, engine_id = enrollment(settings, request)
+            if not self.factory_home.is_relative_to(Path(config["root"])):
+                raise ValueError("Managed Factory custody must live inside the private experiment root")
+            target_id = settings["target_id"]
+            target = self.targets_cfg.get(target_id, {})
+            endpoint = urllib.parse.urlsplit(target.get("mailbox_url", ""))
+            if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "::1"}
+                    or endpoint.username or endpoint.password or target.get("profile") != PROFILE):
+                raise ValueError("Managed experiments require a private loopback Bluezone mailbox")
+            job = request["job_id"]
+            payload = {**payload, "idem_key": job, "task_id": f"engine-wave-{job}",
+                       "target_profile": PROFILE, "target_affinity": target_id, "team_id": target["team_id"],
+                       "proposal_id": request["proposal_sha256"], "hypothesis_id": request["case_id"],
+                       "auto_request_diagnosis": False}
         if "sol_execbench" in payload:
             from deploy.lab_agent.sol_lab import normalize_submission
             payload = {**payload, "sol_execbench": normalize_submission(payload["sol_execbench"])}
@@ -2020,13 +2049,17 @@ class NSparkLabManager:
         if payload.get("pack_files"):
             selection_pkg["release"] = {"document": {"pack": {"files": payload["pack_files"]}}}
         # An explicit supported profile can be sealed before a device is idle.
-        queued = (self.dispatcher and isinstance(payload.get("target_profile"), str)
+        queued = (not engine_id and self.dispatcher and isinstance(payload.get("target_profile"), str)
                   and self.dispatcher.supports({"profile": payload["target_profile"]}))
         if queued:
             doc_hint["extensions"]["factory.lab-control"]["min_free_vram_bytes"] = payload.get("min_free_vram_bytes", 0)
             requirements = _extract_package_requirements(selection_pkg)
             self.dispatcher.require_match(requirements)
             target_id = None
+        # Probe target readiness outside the state lock so slow targets cannot stall concurrent API reads.
+        elif engine_id:
+            target_id = payload["target_affinity"]
+            self._require_eligible_target(target_id, _extract_package_requirements(selection_pkg))
         else:
             target_id = self._select_target_for_package(selection_pkg)
 
@@ -2056,7 +2089,9 @@ class NSparkLabManager:
                     state="queued", created_at=utc_now(), request_id=None,
                     release_digest=None, report_sha256=None, report_valid=None,
                     outcome=None, summary=None, diagnosis_request=None, _instructions=instructions,
-                    _notification_authorized=True)
+                    _notification_authorized=engine_id is None)
+                if engine_id:
+                    self.runs[run_id]["engine_id"] = engine_id
                 if queued:
                     self.runs[run_id]["_device_requirements"] = requirements
                 self._save_state()
@@ -2081,7 +2116,16 @@ class NSparkLabManager:
         if diagnostic_tests:
             lab_loop_ext["diagnostic_tests"] = diagnostic_tests
         profile = payload.get("target_profile") or self.targets_cfg[target_id].get("profile") or "lab-target"
-        contract_path, contract_sha = self._build_contract(contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"))
+        managed = None
+        if request := payload.get("engine_experiment"):
+            from jiuwenswarm.factory import managed_engine_experiment as experiments
+
+            config, executable = experiments.enrollment(self.config.get("engine_experiment"), request)
+            if self.config["engine_experiment"]["target_id"] != target_id or executable != record["engine_id"]:
+                raise ValueError("The Manager enrollment changed before package preparation")
+            managed = request, executable, config
+        contract_path, contract_sha = self._build_contract(
+            contract_id, purpose, profile, lab_loop_ext, payload.get("sol_execbench"), managed)
         try:
             task = store.get_task(task_id)
         except NotFound:
@@ -2093,7 +2137,10 @@ class NSparkLabManager:
                 raise ValueError("The experiment task already owns another contract")
         release_digest = None
         engine_oci_layout = payload.get("engine_oci_layout")
-        if engine_oci_layout:
+        if managed:
+            subject, release_digest = experiments.seal_subject(mgr, task_id, config, executable, contract_id)
+            subjects = {"engine_candidate": subject}
+        elif engine_oci_layout:
             engine_spec = {
                 "oci_layout": str(Path(engine_oci_layout).expanduser().resolve()),
                 "platform": payload.get("engine_platform", "linux/arm64"),
@@ -2139,6 +2186,8 @@ class NSparkLabManager:
         if payload.get("sol_execbench") is not None:
             from deploy.lab_agent.sol_lab import add_lab_tests
             add_lab_tests(draft["lab_task"], payload["sol_execbench"])
+        if managed:
+            experiments.pin_task(draft["lab_task"], config, request)
         composed = mgr.compose(task_id, draft["lab_task"], contract_id=contract_id, release=release_digest)
         package_id = composed["package_id"]
         composed_pkg = json.loads(store.artifact_bytes(task_id, "lab-package:" + package_id).decode("utf-8"))

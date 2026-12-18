@@ -33,6 +33,7 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
                 requires_traits=tuple(o.get("requires_traits") or ()),
                 conflicts_with_traits=tuple(o.get("conflicts_with_traits") or ()),
                 prediction_inputs=dict(o.get("prediction_inputs") or {}),
+                matrix_identity=dict(o.get("matrix_identity") or {}),
             ))
         out.append(SlotSpec(
             name=str(s["name"]),
@@ -45,7 +46,7 @@ def _parse_slots(raw_slots: list[dict]) -> list[SlotSpec]:
     return out
 
 
-def select_wave(payload: dict) -> dict:
+def select_wave(payload: dict, *, matrix_prediction=None) -> dict:
     slots = _parse_slots(payload.get("slots") or [])
     target_profile = str(payload.get("target_profile") or "bluezone-sm89")
     max_combos = 32 if payload.get("max_combos") is None else int(payload["max_combos"])
@@ -69,6 +70,8 @@ def select_wave(payload: dict) -> dict:
             predictor=pred_fn,
             kernel_profile=payload.get("kernel_profile"),
             model_fully_resident=payload.get("model_fully_resident"),
+            base_commit=payload.get("base_commit"),
+            matrix_prediction=matrix_prediction,
         )
         return {
             "selected": [{"choices": dict(c.choices)} for c in combos],
@@ -90,7 +93,9 @@ def select_wave(payload: dict) -> dict:
         model_fully_resident=payload.get("model_fully_resident"),
         quality_authority=(None, None, payload.get("model_id")),
         predictor=pred_fn,
-        ranking_mode=ranking_mode,
+        ranking_mode="post_cartesian" if matrix_prediction is not None else ranking_mode,
+        base_commit=payload.get("base_commit"),
+        matrix_prediction=matrix_prediction,
         include_stock_control=(parent_winner is None),
         telemetry_out=telemetry,
     )

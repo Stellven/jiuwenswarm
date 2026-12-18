@@ -21,7 +21,7 @@ export function grantAllowance(controller, {tokens,days,expected}, {startDiagnos
         ...(!active ? {starts_at:new Date(now).toISOString()} :
           prior.starts_at===undefined ? {} : {starts_at:prior.starts_at}),
         expires_at:active ? prior.expires_at : new Date(now+days*86_400_000).toISOString(),
-        model_budget_mode:'post_call_usage',model_calls_unit:diagnosisRuntime()==='deepagent'?'agent_invocations':'codex_cli_invocations',model_calls:0,spark_time_h:0,
+        model_budget_mode:'post_call_usage',model_calls_unit:diagnosisRuntime(active?prior:undefined)==='deepagent'?'agent_invocations':'codex_cli_invocations',model_calls:0,spark_time_h:0,
         hidden_loop_queries:prior?.hidden_loop_queries??{per_session:0,lifetime:0},
         concurrent_sessions:prior?.concurrent_sessions??1,improver_share:prior?.improver_share??0,
         autonomy_level_ceiling:startDiagnosis && ceiling==='A0' ? 'A1' : ceiling,

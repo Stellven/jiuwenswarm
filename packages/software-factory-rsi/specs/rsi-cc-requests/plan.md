@@ -9,3 +9,9 @@ For an unnamed target, the orchestrator persists the request with the diagnosis 
 Run the connected Linux test on the Factory PC with Node 24, the Factory Python environment and a locally available digest-pinned Python image. The test uses isolated task and controller stores. Configure a real enrollment as described in the [PC operations guide](../../operations/README.md).
 
 The orchestrator projects cases from its append-only journal. Proposal IDs link to the receiving task's verified Scheduler and Factory trace. The CCv2 call fingerprint and receipt include the consumer's frozen dispatch for a selected release. The receiver reads both ledgers through its enrolled route. A bounded case history and structured RSI memory enter diagnosis with evidence references. Waiting for external evidence consumes no model invocation.
+
+## Engine optimization
+
+The standard case dispatcher reuses the diagnosis journal and existing CC Factory handoff. The optimization specialization consumes exact accepted and drafted token counts from the enrolled native parent. The author and qualification roles use fixtures independent from the diagnosis. Builder resolves the task-local release again before lowering a verification-width decision and seals the exact changed tree and prebuild. At the next approved boundary the native Lab worker binds the selected matrix row to its prebuild and weight digest, and records observed verification batches separately from correctness. Unsupported prerequisites leave an owner request pending with its same-case reference.
+
+The qualification role uses the existing authenticated DeepAgent provider with tools and web disabled. Retain provider intent and usage on the existing controller allowance. Keep the isolated CC Factory process free of provider environment credentials. If confirmed usage is incomplete, the request awaits reconciliation before retry.

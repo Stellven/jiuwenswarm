@@ -52,7 +52,7 @@ export function stopRepair(c,{case_id,reason}) {
 export function openRepair(c,route,ref,request={}) {
   const content=c.store.resolve(ref).payload.content??{};
   const original=request.case_id && latest(c,request.case_id);
-  const case_id=original?.case_id??digest([c.factoryId,route.run_id,request.key??ref.sha256]);
+  const case_id=original?.case_id??(request.trigger==='engine_improvement'?request.case_id:null)??digest([c.factoryId,route.run_id,request.key??ref.sha256]);
   const existing=latest(c,case_id);
   if (existing && (!original || existing.next==='stopped')) return existing;
   if (route.success) validateCriterion(route.success);
@@ -240,4 +240,3 @@ export function repairRequests(c) {
     original_measurement:state.original_measurement
   }));
 }
-

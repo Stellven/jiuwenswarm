@@ -10,7 +10,7 @@ import {fixture} from '../integrations/m2/test-support/iteration.mjs';
 import {runDeepAgent} from '../integrations/diagnosis/deepagent.mjs';
 import {control,tick} from './orchestrator.mjs';
 import {openRepair,attachSubmission,pollRepair} from './repair-cases.mjs';
-import {retainSingleArm} from './single-arm.mjs';
+import {retainEngineImprovement} from './engine-improvement.mjs';
 import {InvestigationFeed} from './cockpit/investigations.mjs';
 
 const proof=process.env.RSI_DEEPAGENT_PROOF_DIR;
@@ -31,12 +31,13 @@ async function seedArm(t) {
   const opp=Object.values(c.status().opportunityOpenings)[0].ref;
   c.recordMemoryDiagnosis(opp,{attribution:'implementation',mechanism:'An earlier run mixed prefill and generation timing. Verify decode separately.'});
   const run='single-arm-run';
-  c.store.transaction(()=>retainSingleArm(c,{source_id:'test-store',run_id:run,request_id:'labreq-'+digest(run).slice(0,24),
+  c.store.transaction(()=>retainEngineImprovement(c,{source_id:'test-store',run_id:run,request_id:'labreq-'+digest(run).slice(0,24),
     receipt_sha256:digest('receipt'),report_sha256:digest('report'),release_digest:digest('release')},
-    {role:'observed',metric:'decode_tokens_per_second',unit:'tokens/s',goal:20,value:10,workload:'p512',
-      profile:'spark-gb10',test_id:'timing',arm:'candidate',pointer:'/body/results/0',scope:digest('fixed protocol')}));
+    {profile:'spark-gb10',engine_id:digest('engine'),release_digest:digest('release'),checks:[],
+      results:[{metric:'decode_tokens_per_second',unit:'tokens/s',value:10,workload:'p512',
+        test_id:'timing',arm:'candidate',pointer:'/body/results/0'}]}));
   control(c,{action:'start',mode:'Autonomous',modeVersion:'initial',tokens:210000,days:1,expected:c.status().budget.id});
-  const request=c.store.events({type:'signal_diagnosis_requested'})[0].payload;
+  const request=c.store.events({type:'engine_improvement_requested'})[0].payload;
   const enrolled={...route,run_id:run,direct:{cc,parent_release:digest('release')}};
   const lookup=async (runId,query)=>{
     assert.equal(runId,enrolled.run_id);
@@ -50,7 +51,7 @@ async function seedArm(t) {
   return {c,factory_id,request,proposalId,options:{refresh:async()=>({stores:1}),ccRoutes:[enrolled],ccLookup:lookup}};
 }
 
-test('paired-run fixture serves its exact prior attempt, corpus leads and scoped inventory',async t=>{
+test('single-engine fixture serves its exact prior attempt, corpus leads and scoped inventory',async t=>{
   const runtime=process.env.RSI_DIAGNOSIS_RUNTIME,model=process.env.RSI_DIAGNOSIS_MODEL;
   process.env.RSI_DIAGNOSIS_RUNTIME='deepagent';process.env.RSI_DIAGNOSIS_MODEL='fixture';
   t.after(()=>{
@@ -63,11 +64,13 @@ test('paired-run fixture serves its exact prior attempt, corpus leads and scoped
   options.factoryQA=async({readInventory})=>{
     const inventory=await readInventory({cc:'spark-llama-cross-build'});
     assert.equal(inventory.total,1);
-    return {text:'Verified catalog entry',evidence:[inventory],providerCalls:[receipt]};
+    return {text:'Verified catalog entry',evidence:[inventory],providerCalls:[receipt],usage:receipt};
   };
   options.diagnosisModel=async(action,read)=>{
     const prompt=JSON.parse(action.input);
     assert.equal(prompt.case_id,request.case_id);
+    const measured=prompt.case_summary.proven.find(entry=>entry.receipt.lab_report_sha256===request.report_sha256 && entry.reported_metrics);
+    assert.deepEqual(measured.reported_metrics,[{metric:'decode_tokens_per_second',value:10,unit:'tokens/s'}]);
     assert.ok(action.tokenEstimate>Buffer.byteLength(action.input)+2048);
     const memory=(await read('search_rsi_memory','decode')).data;
     assert.ok(memory.memory.length);
@@ -75,14 +78,22 @@ test('paired-run fixture serves its exact prior attempt, corpus leads and scoped
     assert.ok(attempt);
     assert.equal((await read('read_case_evidence',attempt.evidence_ref.sha256)).data.factory_id,c.factoryId);
     assert.ok((await read('search_corpus','decode throughput benchmark')).data.status);
-    assert.equal((await read('ask_factory_qa','Which build capsule is present?')).data.evidence[0].total,1);
-    return {text:JSON.stringify({finding:'The earlier patch was never benchmarked.',next_check:'Measure the reference arm.',proposed_fix:null}),
+    if (action.factoryQA) {
+      const handoff=await read('ask_factory_qa','Which build capsule is present?');
+      assert.equal(handoff.status,'qa_handoff');
+      return {text:handoff.question,usage:receipt,providerCalls:[receipt]};
+    }
+    assert.ok(prompt.case_thread.some(turn=>turn.role==='Factory QA' && turn.text==='Verified catalog entry'));
+    return {text:JSON.stringify({observation_pointer:'/body/results/0',change:'Qualify the build against the correct parent release.',evaluation:'Measure decode throughput with the sealed workload.',
+      strategy:{action:'cc_repair',rationale:'The prior attempt used the wrong parent.',validation:'Compare verified releases under the sealed workload.'}}),
       usage:receipt,providerCalls:[receipt]};
   };
+  assert.equal((await tick(c,'3',options)).state,'Waiting for QA.');
+  assert.equal((await tick(c,'3',options)).state,'QA receipt recorded. Diagnosis queued.');
   assert.equal((await tick(c,'3',options)).state,'Diagnosis recorded.');
 });
 
-test('paired DeepAgent diagnosis of a missing baseline from identical case stores',{skip:!proof,timeout:360000},async t=>{
+test('DeepAgent and Codex propose engine improvements from identical case stores',{skip:!proof,timeout:360000},async t=>{
   assert.equal(process.env.RSI_DIAGNOSIS_RUNTIME,'deepagent');
   const {c,factory_id,request,proposalId,options:services}=await seedArm(t);
   const results=[];
@@ -131,10 +142,11 @@ test('paired DeepAgent diagnosis of a missing baseline from identical case store
         proposal_id:proposalId,transcript,lookup,usage,finalAnswer,metered_tokens:invocation?.completion?.usage,answer:body,
         score:{cited_prior:summary.includes(proposalId),explained_failure:/parent/i.test(summary)&&/benchmark|measur|qualif/i.test(summary),
           cited_corpus:[...(preload?.findings??[]),...lookup.flatMap(r=>r.data.findings??[])].some(f=>summary.includes(f.id)),
-          requested_baseline:/baseline|reference.arm/i.test(summary),changes:store.events({type:'orchestration_fix'}).length+store.events({type:'rsi_cc_submitted'}).length}};
+          observation_pointer:body?.improvement?.observation?.pointer,changes:store.events({type:'orchestration_fix'}).length+store.events({type:'rsi_cc_submitted'}).length}};
       writeFileSync(join(proof,arm+'.json'),JSON.stringify(row,null,2));
       assert.equal(result.state,'Diagnosis recorded.');assert.equal(row.score.changes,0);
-      assert.equal(row.transcript.status,'Awaiting Lab delivery');
+      assert.equal(row.transcript.status,'Improvement proposed');
+      assert.equal(row.score.observation_pointer,'/body/results/0');
       const count=store.events({type:'orchestration_dispatch'}).length;
       await tick(controller,'3',options);assert.equal(store.events({type:'orchestration_dispatch'}).length,count);
       assert.ok(invocation.completion.usage.input_tokens>0);

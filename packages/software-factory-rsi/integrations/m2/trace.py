@@ -622,6 +622,62 @@ class Trace:
             release_ref = releases.get(sha)
             release_doc = release['document']
             require(release_ref and document_digest(release_doc) == sha, 'Release document identity mismatch')
+        out = self.sealed_request(package, package_ref, rid, sha, release_ref, release_doc,
+                                  rsi_reproduction=idem_key.startswith('m2-reproduction/'))
+        if report_row:
+            self.report(out, report_row, lab_task, release_doc, package['origin'].get('node_id'))
+        return out
+
+    def compiled_request(self, row, releases=None):
+        # The Lab Manager publishes the execution package and report under an
+        # agent request derived from the v2 delivery. Its Factory store has no
+        # scheduler lab_request observation for this separate Manager handoff.
+        values = json.loads(row['values'])
+        parent, rid, pid = values.get('v2_request_id'), values['request_id'], values['package_id']
+        require(isinstance(parent, str) and parent and rid != parent and row['obs_id'] == rid + ':report',
+                'Report without matching request or compiled delivery identity')
+        package_ref, package = self.artifact('lab-package:' + pid, document=True)
+        origin, lab_task, contract = package['origin'], package['lab_task'], package['contract']
+        unsigned = {k: v for k, v in package.items() if k != 'package_id'}
+        require(package['schema'] == 'factory.lab-package/1' and lab_task['schema'] == 'factory.lab-task/1'
+                and origin['task_id'] == self.task and package['package_id'] == pid
+                and pid == 'labpkg-' + document_digest(unsigned)[:32],
+                'Compiled execution package identity mismatch')
+        pins = lab_task['extensions']['factory.lab-package-v2']
+        engine = values.get('engine_id')
+        require(origin['v2_request_id'] == pins['v2_request_id'] == parent
+                and origin['v2_package_id'] == pins['v2_package_id']
+                and re.fullmatch(r'(?:labpkg-(?:[a-f0-9]{32}|[a-f0-9]{64})|[a-f0-9]{64})', pins['v2_package_id'])
+                and pins.get('candidate_id') == origin.get('candidate_id')
+                and is_digest(engine) and pins['engine_id'] == engine
+                and any(subject['identity'].get('engine_id') == engine for subject in package['subjects'].values())
+                and lab_task['subjects'] == package['subjects'],
+                'Compiled package differs from its v2 delivery or engine')
+        release = package['release']
+        sha, release_doc = release['digest'], release['document']
+        expected = digest(f'{parent}\0{sha}\0agent-exec'.encode())[:24]
+        require(rid == 'labreq-' + expected and release_doc['schema'] == 'factory.release/1'
+                and is_digest(sha) and document_digest(release_doc) == sha,
+                'Compiled execution request or release identity mismatch')
+        contract_doc = contract['document']
+        target = contract_doc.get('target')
+        profile = target.get('profile') if isinstance(target, dict) else target
+        pin = dict(id=contract['id'], sha256=contract['sha256'])
+        require(is_digest(contract['sha256'])
+                and release_doc['contract'] == pin
+                and lab_task['contract']['id'] == contract['id']
+                and contract_doc.get('contract_id', contract['id']) == contract['id']
+                and lab_task['constraints']['lab_profile'] == profile,
+                'Compiled execution contract or profile mismatch')
+        release_ref = (releases or {}).get(sha)
+        out = self.sealed_request(package, package_ref, rid, sha, release_ref, release_doc)
+        self.report(out, row, lab_task, release_doc, compiled=True)
+        out.update(compiled_delivery=True, v2_request_id=parent, native_factory_run_id=origin.get('run_id'),
+                   candidate_id=origin.get('candidate_id'), engine_id=engine, report_verdict=values.get('verdict'))
+        return out
+
+    def sealed_request(self, package, package_ref, rid, sha, release_ref, release_doc, *, rsi_reproduction=False):
+        lab_task, contract = package['lab_task'], package['contract']
         launch_arms = (release_doc.get('launch') or {}).get('arms', {})
         arms = {}
         for arm, spec in lab_task['arms'].items():
@@ -635,9 +691,9 @@ class Trace:
         target = contract_doc.get('target')
         lab_profile = ((lab_task.get('constraints') or {}).get('lab_profile')
                        or (target.get('profile') if isinstance(target, dict) else target))
-        out = dict(request_id=rid, lab_task_id=values['lab_task_id'], package_id=pid, package=package_ref,
+        out = dict(request_id=rid, lab_task_id=lab_task['lab_task_id'], package_id=package['package_id'], package=package_ref,
                    contract_id=contract['id'], contract_sha256=contract['sha256'], arms=arms,
-                   lab_profile=lab_profile, rsi_reproduction=idem_key.startswith('m2-reproduction/'),
+                   lab_profile=lab_profile, rsi_reproduction=rsi_reproduction,
                    release_digest=sha, release=release_ref, admitted_release_digest=None,
                    report_status='no_ingested_report', report=None)
         if self.include_results:
@@ -656,20 +712,24 @@ class Trace:
                     contract_doc.get('workload') and measurement.get('protocol')) else None,
                 arms=contract_doc.get('arms'), metrics=measurement.get('metrics'),
                 tests=[fields(test, 'id arms compare measure requests check') for test in lab_task.get('tests', [])])
-        if report_row:
-            self.report(out, report_row, lab_task, release_doc, package['origin'].get('node_id'))
         return out
 
-    def report(self, out, row, lab_task, release_doc, node_id=None):
+    def report(self, out, row, lab_task, release_doc, node_id=None, *, compiled=False):
         rid, pid = out['request_id'], out['package_id']
         vals = json.loads(row['values'])
         sources = json.loads(row['source_artifacts'])
         report_id = rid + ':report.json'
         require(vals['request_id'] == rid and vals['package_id'] == pid and report_id in sources
-                and vals.get('release_digest') == out['release_digest'], 'Report observation linkage mismatch')
+                and (compiled or vals.get('release_digest') == out['release_digest']),
+                'Report observation linkage mismatch')
         ref, message = self.artifact(report_id, document=True)
         require(message['schema'] == 'factory.lab-message/1' and message['type'] == 'report'
                 and message['sender'] == 'lab' and message['request_id'] == rid, 'Wrong report envelope')
+        if compiled:
+            require(vals['report_sha256'] == ref['sha256'] and type(vals['valid']) is bool
+                    and vals['outcome'] == message['body'].get('outcome')
+                    and (not vals['problems'] if vals['valid'] else bool(vals['problems'])),
+                    'Compiled report differs from the Manager validation')
         report = out['report'] = dict(observation_id=row['obs_id'], artifact=ref)
         if vals['valid'] is not True:
             out['report_status'] = 'invalid'
@@ -679,14 +739,27 @@ class Trace:
         require(body['schema'] == 'factory.lab-report/1' and body['request_id'] == rid and body['package_id'] == pid
                 and body['lab_task_id'] == out['lab_task_id'] and body['contract']['id'] == out['contract_id']
                 and body['contract']['sha256'] == out['contract_sha256'], 'Wrong report body')
-        for field in ('outcome', 'results', 'checks', 'not_run'):
-            require(body[field] == vals[field], f'Report observation differs from artifact: {field}')
+        if not compiled:
+            for field in ('outcome', 'results', 'checks', 'not_run'):
+                require(body[field] == vals[field], f'Report observation differs from artifact: {field}')
         if out['release_digest']:
             receipt = body.get('admission') or {}
             expected = dict(request_id=rid, package_id=pid, release_digest=out['release_digest'],
                             decision='admitted', contract_sha256=out['contract_sha256'])
             require(all(receipt.get(k) == v for k, v in expected.items()), 'Wrong release admission receipt')
-            require(receipt.get('admission_id') == vals.get('admission_id'), 'Admission ID differs from observation')
+            if compiled:
+                require(isinstance(receipt.get('admission_id'), str) and receipt['admission_id'],
+                        'Missing compiled execution admission ID')
+                engine = release_doc['engine']
+                image = receipt.get('image') or {}
+                for key, prefix in (('manifest_digest', 'manifest'), ('config_digest', 'config')):
+                    pinned = (engine.get(prefix) or {}).get('digest')
+                    require(not pinned or image.get(key) == pinned, 'Admission image differs from the sealed release')
+                pinned = (engine.get('executable') or {}).get('sha256')
+                require(not pinned or receipt.get('executable_sha256') == pinned,
+                        'Admission executable differs from the sealed release')
+            else:
+                require(receipt.get('admission_id') == vals.get('admission_id'), 'Admission ID differs from observation')
             launch = release_doc.get('launch', {}).get('digest')
             require(not launch or receipt.get('launch_digest') == launch, 'Admission launch differs from the sealed release')
             out['admitted_release_digest'] = receipt['release_digest']
@@ -727,15 +800,25 @@ class Trace:
                     attempts[name] = (test['id'], arm)
         attached = {item['name']: item['sha256'] for item in message['files']}
         declared = {item['name']: item['sha256'] for item in body['files']}
-        ingested = {item['name']: item['sha256'] for item in vals['files']}
-        require(attached == ingested and all(attached.get(k) == v for k, v in declared.items()),
-                'Report attachment lists differ')
-        for item in vals['files']:
+        if compiled:
+            listed = {item['name']: item['size'] for item in body['files']}
+            require(attached == declared and len(attached) == len(body['files']) == len(message['files'])
+                    and all(listed.get(item['name']) == item['size'] for item in message['files']),
+                    'Compiled report attachment lists differ')
+            ingested_files = [dict(item, artifact_id=f"{rid}:file:{item['sha256'][:16]}:{item['name']}")
+                              for item in message['files']]
+        else:
+            ingested_files = vals['files']
+            ingested = {item['name']: item['sha256'] for item in ingested_files}
+            require(attached == ingested and all(attached.get(k) == v for k, v in declared.items()),
+                    'Report attachment lists differ')
+        for item in ingested_files:
             name, sha = item['name'], item['sha256']
             aid = f'{rid}:file:{sha[:16]}:{name}'
             require(item['artifact_id'] == aid and aid in sources, 'Attachment identity mismatch')
             ref, result = self.artifact(aid, document=name in attempts)
-            require(ref['sha256'] == sha, 'Attachment digest differs from report')
+            require(ref['sha256'] == sha and (not compiled or ref['size'] == item['size']),
+                    'Attachment identity differs from report')
             report['files'].append(dict(ref, name=name))
             if name in attempts:
                 test, arm = attempts[name]
@@ -791,7 +874,7 @@ class Trace:
                                                  node_id=node_id, execution_sha256=document_digest([image, command]),
                                                  evaluation_id=eval_id, attempt_id=attempt, worker_result=raw_ref)
 
-    def kernel_profiles(self, reports):
+    def kernel_profiles(self, compiled_reports):
         """Return bounded, digest-verified diagnostics outside measurement cells and parity gates."""
         profiles = []
         rows = self.db.execute(
@@ -821,25 +904,12 @@ class Trace:
                         and child['request_id'] == rid and child['sender'] == 'lab' and child['type'] == 'report'
                         and any(f['name'] == 'kernel-profile.json' and f['sha256'] == ref['sha256']
                                 for f in child['files']), 'Unbound diagnostic artifact')
-                # A v2 Manager execution has a delivery-derived identity, without a native request observation.
-                # Verify its original package and admission before accepting a diagnostic-only reference.
-                report = reports.get(parent + ':report')
-                if report is not None:
-                    metadata = json.loads(report['values'])
-                    pid = metadata['package_id']
-                    _, package = self.artifact('lab-package:' + pid, document=True)
-                    origin, release = package['origin'], package['release']
-                    expected = digest((origin['v2_request_id'] + '\0' + release['digest'] + '\0agent-exec').encode())
-                    require(parent == 'labreq-' + expected[:24] and origin['task_id'] == self.task
-                            and origin['candidate_id'] == context['candidate_id'] and metadata['valid'] is True
-                            and metadata['verdict'] == 'pass' and parent_id in json.loads(report['source_artifacts'])
-                            and original['body']['package_id'] == pid == package['package_id']
-                            and pid == 'labpkg-' + document_digest({k: v for k, v in package.items()
-                                                                  if k != 'package_id'})[:32]
-                            and original['body']['admission']['release_digest'] == release['digest']
-                            and release['digest'] == document_digest(release['document']),
+                delivery = compiled_reports.get(parent)
+                if delivery is not None:
+                    require(delivery['candidate_id'] == context['candidate_id']
+                            and delivery['report_status'] == 'valid' and delivery['report_verdict'] == 'pass'
+                            and delivery['report']['artifact']['sha256'] == parent_ref['sha256'],
                             'Invalid v2 diagnostic parent')
-                    reports.pop(parent + ':report')
             if self.include_results:
                 counters = doc['tier3b']
                 measured = counters['status'] == 'completed'
@@ -884,8 +954,12 @@ class Trace:
         for row in requests:
             rid = json.loads(row['values'])['request_id']
             links.append(self.request(row, reports.pop(rid + ':report', None), releases))
-        profiles = self.kernel_profiles(reports)
-        require(not reports, 'Report without matching request')
+        compiled_reports = {}
+        for row in reports.values():
+            link = self.compiled_request(row, releases)
+            compiled_reports[link['request_id']] = link
+            links.append(link)
+        profiles = self.kernel_profiles(compiled_reports)
         native = []
         rows = self.db.execute(
             """SELECT a.attempt_id, a.state, o.obs_id, o.host_run, o.source_artifacts, o."values"
@@ -920,9 +994,11 @@ class Trace:
         row = self.db.execute(
             """SELECT obs_id, "values", source_artifacts FROM observations
                WHERE task_id=? AND obs_id=? AND kind='lab_request'""", (self.task, rid + ':request')).fetchone()
-        require(row, 'Report without matching request')
-        sha = json.loads(row['values']).get('release_digest')
-        request = self.request(row, report_row, {sha: self.release(sha)} if sha else {})
+        if row:
+            sha = json.loads(row['values']).get('release_digest')
+            request = self.request(row, report_row, {sha: self.release(sha)} if sha else {})
+        else:
+            request = self.compiled_request(report_row)
         report = request['report']
         result_count = report.get('result_count', 0)
         files = report.get('files', [])

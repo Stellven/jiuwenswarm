@@ -17,7 +17,8 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from ops_state import atomic_json, database_file_stamp, database_snapshot, fresh, operations_dir, read_json, stamp
+from ops_state import (atomic_json, controller_snapshot, database_file_stamp, database_snapshot, fresh,
+                       operations_dir, read_json, stamp)
 from telemetry import pc_telemetry
 
 
@@ -82,9 +83,9 @@ def native_studios():
     return studios
 
 
-def inspect_containers(names):
+def inspect_containers(names, *, discover=True):
     try:
-        running = command("docker", "ps", "--filter", "label=org.jiuwenswarm.factory=1", "--quiet").split()
+        running = command("docker", "ps", "--filter", "label=org.jiuwenswarm.factory=1", "--quiet").split() if discover else []
     except UNAVAILABLE:
         if not names:
             return [], []
@@ -571,7 +572,7 @@ def configuration():
     return studios, observers
 
 
-def topology(ops):
+def topology(ops, *, configured_only=False):
     failures = {}
     try:
         studios, observers = configuration()
@@ -580,12 +581,14 @@ def topology(ops):
         studios, observers = [], []
     standalone = {item["id"]: Path(item["standalone_root"]) for item in observers if "standalone_root" in item}
     configured = [item for item in observers if "container" in item]
-    containers, unavailable = inspect_containers([item["container"] for item in configured])
+    names = [item["container"] for item in configured]
+    containers, unavailable = (inspect_containers(names, discover=False) if configured_only and names
+                               else ([], []) if configured_only else inspect_containers(names))
     for item in configured:
         if item["container"] in unavailable:
             failures["observer/" + item["id"]] = "Configured observer container could not be inspected"
     try:
-        native = native_studios()
+        native = [] if configured_only else native_studios()
     except UNAVAILABLE:
         native = []
         if not studios and not containers:
@@ -677,7 +680,7 @@ def controller_status(ops, failures):
     discover = ops / "orchestrator/discover"
     state = mapped = epoch = None
     try:
-        with database_snapshot(ops / "controller/journal.sqlite") as db:
+        with controller_snapshot(ops) as db:
             start = latest_event(db, "orchestration_start")
             if start and discover.is_file() and discover.stat().st_size <= 256:
                 if discover.read_text(encoding="utf-8") == start[0]:
@@ -712,10 +715,11 @@ def optional_json(file, failures=None, key=None):
         return None
 
 
-def publish_status(ops):
+def publish_status(ops, *, configured_only=False):
     failures = {}
     epoch, controller, mapped = controller_status(ops, failures)
-    hosts, observers, discovery_failures = topology(ops)
+    hosts, observers, discovery_failures = (topology(ops, configured_only=True) if configured_only
+                                            else topology(ops))
     failures.update(discovery_failures)
     at = stamp()
     public = ops / "view"
@@ -767,10 +771,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["discover", "warmup-discover"], nargs="?")
     parser.add_argument("--once", action="store_true", help="Publish one status snapshot and exit")
+    parser.add_argument("--configured-only", action="store_true",
+                        help="Verify only configured Studio and observer instances")
     args = parser.parse_args()
     ops = operations_dir()
     while True:
-        publish_status(ops)
+        publish_status(ops, configured_only=args.configured_only)
         if args.once or args.command:
             return
         time.sleep(8)

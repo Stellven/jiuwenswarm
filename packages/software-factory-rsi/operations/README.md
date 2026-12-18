@@ -6,18 +6,18 @@ The PC hosts the deterministic Factory observer, the optional local LLM observer
 
 Run the Lab mailbox server with a separate `--rsi-token-file`. Set `RSI_LAB_MANAGER_URL` and `RSI_LAB_TOKEN_FILE` on the orchestrator service. This credential can read diagnosis requests and post report-linked advisories. Installations using only Factory report handoff can omit it.
 
-### Automatic single-arm investigations
+### Improving the Factory from an engine report
 
-A finished, admitted single-arm report can open a read-only thread in **Investigations** when the primary governed measurement misses its contract goal or lacks a baseline and has no numeric goal. Authors can set a numeric goal at `measurement.metrics.<metric>.target` in the declared unit. RSI checks the metric definition, result and mandatory test checks, and uses the existing diagnosis token allowance.
+RSI can open an investigation from a verified measurement or check on one delivered inference engine, including an engine that meets its goal. The case keeps the engine identity, Factory receipt and pointer to the original Lab observation. RSI uses the existing diagnosis allowance and approval mode.
 
-RSI posts a baseline request on the original Lab mailbox thread. An acknowledgement changes the cockpit status to **Waiting for Lab**. Lab can supply the measurement through ordinary Factory report ingestion from the same source, with the measured arm declared as `baseline` or `reference`. Automatic matching requires pinned model files, hardware profile, workload, protocol, test, metric boundary and comparable Lab setup. A matching receipt resumes the original case with both measurements and the earlier finding. Recording a baseline request spends no Spark allowance. Change sessions still need a separately qualified opportunity.
+RSI uses the observation and relevant prior investigations to propose a concrete change to how the Factory builds engines and a measurement for evaluating that change. Set `RSI_DIAGNOSIS_WEB_SEARCH=1` to permit the diagnosis worker to look up public technical references. It sends only policy-approved terms derived from the kind of measurement or check. A proposal describes an experiment. A performance claim requires measurements from an actual engine. An enrolled Factory route receives authorized proposals and preserves the original investigation. If a verified report lacks usable input, RSI can request a specific sealed measurement or check and resume on the same engine when the verified evidence arrives.
 
 After posting a report, the Lab can call `LabAgent.request_diagnosis` or use its existing Lab credential with the CLI:
 
 ```sh
 jiuwenswarm-factory lab-agent --mailbox "$LAB_MANAGER_URL" request-diagnosis "$REQUEST_ID" \
   --run-id "$FACTORY_RUN_ID" --report-sha256 "$FACTORY_REPORT_SHA256" \
-  --question "What could explain the decode difference between these arms?"
+  --question "What Factory change could improve this engine’s decode throughput?"
 ```
 
 RSI matches the returned report to its Factory receipt and records the question in its controller journal. Reposting the same question for the same run and report reuses the request. In Manual mode the operator approves or rejects it in Logs. An accepted diagnosis produces a finding linked to the request and report. The Lab can keep working while RSI reviews it.
@@ -96,7 +96,7 @@ The public **Lab report handoff** panel shows counts. In the private cockpit, op
 
 If a receipt matches an existing RSI reproduction, the orchestrator reconciles it against the original request and reservation. Restarting the orchestrator or replaying the receipt does not submit another Lab job. A smoke report is recorded as an observation.
 
-For a paired development report the orchestrator reads the admitted release, sealed contract, Lab test and reported cells automatically. It takes arm roles from the test's explicit comparison or the contract, checks each declared workload and passing checks, verifies the aggregate, and journals each baseline and candidate value with its report pointer. The private handoff panel links to the comparison. One report with three workloads supplies one run of evidence for reproduction. It cannot establish cross-run recurrence.
+An operator can enroll a separate opportunity assessment with its own recurrence and reproduction requirements. The default engine investigation starts from the verified report itself.
 
 For cross-run assessment, the host can delegate a standing experiment scope once. Place a JSON object with `schema` set to `software-factory-rsi/m2-comparison-scope/1`, `contract_sha256`, and `review` under `comparison-scopes/<contract-sha256>.json` in the operations directory. The review uses the [M2 opportunity format](../README.md#assess-m2-development-runs), including target revision, costs, metric semantics, and physical Spark, environment, protocol, model and workload references. Use explicit metric selectors. The orchestrator resolves omitted `request_id`, `report_sha256`, and `report_pointer` from matching verified records. Each selector must match exactly one cell. A different Spark requires its own measurement identity. Scopes are trusted RSI configuration outside the Factory and Lab stores.
 
@@ -128,6 +128,12 @@ The orchestrator uses a private Codex home so the CLI can refresh its subscripti
 Run `npm test`, `npm run verify:policy`, and `python3 -B -m unittest discover -s operations -p 'test_*.py'` from the package to exercise the local implementation.
 
 ## Component diagnosis of an accepted run
+
+For a verified omission from `scheduler.next_work`, the action agent sends the Scheduler the cited node IDs and expected behavior. Set `scheduler_trial` to `true` in the private planner scope to reproduce the fault and check a bounded candidate in a temporary checkout. The default records the request only. Trial results never install or activate a patch.
+
+For PC review run `node operations/managed-review-pc.mjs --component <run-id> <transport> <args...>` with a trusted transport that starts `node operations/managed-component-review.mjs <run-id>` in this package on the isolated Factory host. Each investigator uses a metered read-only PC completion. If a lead needs the return site, the host can revisit the same evidence with `revisit_boundary[run-id]` set to the retained diagnosis reference.
+
+Only a cited capsule call in an autonomous, explicitly enrolled run can use `RSI_CC_ROUTES`. Use `--submit-receipt '<diagnosis reference JSON>'` after the run ID on the Factory command to submit an existing finding without another diagnosis. The proposal still requires Scheduler admission.
 
 Give the RSI workspace its normal Factory map and A1 diagnosis allowance. In `planner-scope.json`, add a `component_sources` object keyed by the enrolled development run ID. Each entry contains that same `run_id`, the full Factory Git `revision` recorded for the run, and `files`, a mapping from approved repository-relative Python paths to SHA-256 digests from the original deployment. The required source manifest includes `jiuwenswarm/factory/plan_compile.py`, `jiuwenswarm/factory/scheduler.py` and `jiuwenswarm/ccv2/ccv2.py`. Additional enrolled files can include the selected capsule implementation and dispatch binding module. The workspace Factory checkout must contain the commit. A missing binding or differing source bytes leaves attribution unresolved.
 
@@ -280,7 +286,9 @@ matching evidence receives an explicit unresolved response.
 
 ### DeepAgent Diagnosis and Factory QA
 
-Set `RSI_DIAGNOSIS_RUNTIME=deepagent` for the orchestrator and its allowance issuer.
+The standard orchestrator and allowance issuer default to Jiuwen DeepAgent with `agent_invocations` accounting. An active CLI allowance stays on the compatible CLI runtime when no runtime override is supplied. Set `RSI_DIAGNOSIS_RUNTIME=codex` on both processes for an explicitly enrolled CLI workflow.
+
+For a PC-authenticated subscription use `RSI_DIAGNOSIS_PROVIDER=pc-subscription`, pin the model with `RSI_DIAGNOSIS_MODEL`, and configure `RSI_DIAGNOSIS_PC_URL` plus `RSI_DIAGNOSIS_PC_TOKEN_FILE` on the Factory host. The private SSH relay serves the host's loopback and forwards model rounds to the authenticated PC CLI over stdio. Jiuwen owns the tool loop. On the PC, `operations/pc-relay.py connect --help` describes relay launch, readiness, native completion receipt capture, and shutdown. The PC credential stays with its existing CLI profile. The host records each matching provider intent and receipt, including input, cached input and output tokens. Unknown usage stops new model work until exact receipts can be reconciled.
 Configure `FACTORY_AGENT_OPENAI_BASE_URL`, the corresponding Factory model credentials,
 and `RSI_DIAGNOSIS_MODEL` or `FACTORY_ACTOR_MODEL`. The Python selected by
 `RSI_DEEPAGENT_PYTHON` must have the Factory openJiuwen SDK installed. Grant an
@@ -334,3 +342,24 @@ QA with its own metered deadline, supplying a verified first inventory page. Fac
 can query further pages and must cite inventory it received. Diagnosis resumes with the
 reply under the same case ID. An interrupted or unconfirmed QA invocation remains
 subject to the existing receipt reconciliation rules.
+
+
+## Predictive runtime waves
+
+Use the [Scheduler prediction contract](../docs/RSI-PREDICTION/TASK.md) in an isolated host with Node 24, Python 3.12 and NumPy. Set `RSI_MANAGED_PYTHON` to the approved Python interpreter if it is not `python3`. The stock ordering and both Ridge predictors need no checkpoint. Optional BoTorch and TabPFN adapters require their qualified runtimes and TabPFN needs its pinned local checkpoint. An adapter's source bytes and dependency versions are part of its identity.
+
+The host supplies the controller and explicitly approved enrollment. It must validate the operator grant, expiry, case, policy revisions and budget before opening each future boundary. Running plans retain their original pins.
+
+1. Import `openRuntimeWave` from `prediction-wave.mjs`. Pass the controller, enrollment and an `authorized` callback that checks current authority. The [connected fixture](prediction-wave.test.mjs) shows a minimal enrollment. The observer and Lab host own the case, verified proposal and original measurements.
+2. Use the returned `job.job_id` as the idempotency key. An unfinished reservation can already be in flight. Check transport status before dispatch. The Factory must call `scheduler.admit_engine_experiment(job)` and execute the admitted recipe. A completed job needs no dispatch.
+3. After the host records the exact Lab receipt and verified Cockpit result, call `wave.release(delivery)` with the job ID, request ID and report digest. A failed quality result remains in history and cannot become a parent. Reopening the same enrollment recovers its reservation. Use the next approved boundary and current proposal for another selection.
+
+This interface does not run a shared service or provision model access. For a frozen finite menu, the lower-level `python -m jiuwenswarm.factory.engine_prediction` accepts one JSON request on stdin. Use `enroll`, then `recommend` for adaptive policies, `reserve`, `record` and `verify`. See the [CLI fixture](../../../tests/factory/test_engine_prediction.py) for the request schema. The caller is responsible for authenticating Lab evidence before using the lower-level interface.
+
+## Qualify two consecutive matrix dispatches
+
+Prepare the private enrollment with `operations/qualify_matrix.py` using measured worker configs, the retained same-case Lab receipt and its UC6 evidence. Preparation verifies each executable and pack identity, one physical binding per compute/data pair, distinct runtime recipes, historical report hashes and the frozen policy. Obtain the human approval for the emitted subject, then pass it as the grant to the standard `python -m jiuwenswarm.factory.matrix_prediction` enroll action. Repeating preparation with the same catalog reproduces the same subject.
+
+Set `RSI_ENGINE_QUALIFICATION_ENROLLMENT` to the sealed file and `RSI_OPERATIONS_DIR` to the private fork. Configure the authenticated model relay, enrolled Factory QA socket and routes, actual Lab artifact archive, and managed Python. Start `node operations/qualify-engine.mjs` from the RSI package. It supervises the standard orchestrator daemon, binds a fresh read-only observer, and exercises a restart at a persisted QA question. The native Factory node selects a sealed physical row. The Manager and Lab execute its reservation. RSI admits the measurement into the next prediction boundary after the observer and live UC6 confirm its lineage.
+
+A wire intent with missing usage holds further model reservations. Preserve its invocation ID and the original PC receipt. The standard `reconcile-provider` command accepts a matching receipt on stdin. A settled invalid turn can be retried under the corrected adapter revision while retaining the original charge.
