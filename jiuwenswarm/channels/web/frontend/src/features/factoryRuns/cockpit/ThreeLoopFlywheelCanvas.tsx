@@ -3,6 +3,7 @@ import type { CockpitLineage, CockpitSnapshot, LiveBenchmarkPoint } from './cock
 import {
   E2E_STEPS,
   activeContinuousCampaign,
+  formatHumanMachineId,
   labQueueSummary,
   shortSha,
   type CockpitLoopTab,
@@ -370,7 +371,7 @@ export function ThreeLoopFlywheelCanvas({
             ) : (
               <>
                 <text x="26" y="122" fill="#cbd5e1" fontSize="9.8">
-                  ● Plan: {planId} · Active {snapshot?.kpi.factory.active_schedulers ?? 0}
+                  ● Plan: {formatHumanMachineId(planId, { kind: 'plan', fallback: 'None yet' })} · Active {snapshot?.kpi.factory.active_schedulers ?? 0}
                 </text>
                 <text x="26" y="146" fill="#94a3b8" fontSize="9.1" className="ck-mono">
                   {releaseDigest ? `sha256:${shortSha(releaseDigest, 16)}` : 'awaiting sealed release…'}

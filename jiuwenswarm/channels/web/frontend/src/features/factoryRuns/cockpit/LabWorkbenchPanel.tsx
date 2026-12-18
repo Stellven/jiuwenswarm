@@ -5,6 +5,7 @@ import {
   capabilityBadgeMeta,
   extractArmComparisonRows,
   filterLabRequests,
+  formatHumanLabRequestLabel,
   isLabRequestBlocked,
   labQueueSummary,
   shortSha,
@@ -13,6 +14,7 @@ import {
   type LabQueueFilter,
   type LabSubTab,
 } from './cockpitModel';
+import { CopyableIdBadge } from './CopyableIdBadge';
 import { LabRequestDetailDrawer } from './LabRequestDetailDrawer';
 
 interface LabWorkbenchPanelProps {
@@ -308,12 +310,17 @@ export function LabWorkbenchPanel({
                       onClick={() => onSelectRequest(item.request_id)}
                     >
                       <td>
-                        <strong className="ck-mono" style={{ fontSize: 11.5 }}>{item.request_id}</strong>
-                        <br />
-                        <span className="ck-mono" style={{ fontSize: 10, color: '#64748b' }}>
-                          {pt?.generation_label ? `${pt.generation_label} · ` : ''}
-                          {item.task_id ?? item.package_id ?? 'unassigned'}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 11.5, color: '#0f172a' }}>
+                            {formatHumanLabRequestLabel(item, pt)}
+                          </strong>
+                          <CopyableIdBadge value={item.request_id} maxChars={16} stopPropagation />
+                        </div>
+                        {item.task_id && (
+                          <div style={{ marginTop: 2 }}>
+                            <CopyableIdBadge value={item.task_id} prefix="task" maxChars={18} stopPropagation />
+                          </div>
+                        )}
                       </td>
                       <td>
                         <span
