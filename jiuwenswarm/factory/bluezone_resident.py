@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -163,8 +164,7 @@ def isolated(binary, model, cuda, gpu):
                 raise ValueError('Invalid resident argument')
             if engine is None:
                 env = current
-                engine = subprocess.Popen([driver, model], env=env, stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                engine = subprocess.Popen([driver, model], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             if current != env:
                 raise ValueError('Changing a resident environment requires a new process')
             start = time.monotonic()
@@ -191,11 +191,17 @@ class _Card:
 
     def __init__(self):
         self.process = self.key = None
+        self.log = None
         self.sessions = self.visit = 0
 
     def close(self):
         process, self.process, self.key = self.process, None, None
-        _close(process)
+        try:
+            _close(process)
+        finally:
+            if self.log:
+                self.log.close()
+                self.log = None
 
     def measure(self, candidate, inputs, gpu, device, tier):
         binary = candidate['binary']
@@ -211,8 +217,9 @@ class _Card:
                                ('resident', binary, inputs['model'], inputs['cuda'], gpu),
                                readonly=(binary.parent, inputs['model'], inputs['cuda']),
                                devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'))
+            self.log = tempfile.TemporaryFile()
             self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=subprocess.PIPE)
+                                            stderr=self.log)
             self.key, self.visit = key, 0
             self.sessions += 1
         try:
@@ -220,7 +227,21 @@ class _Card:
             message = dict(tier=tier, runtime=candidate.get('runtime', {}))
             self.process.stdin.write((json.dumps(message) + '\n').encode())
             self.process.stdin.flush()
-            data = _read(self.process.stdout, 2100, 2 << 20)
+            try:
+                data = _read(self.process.stdout, 2100, 2 << 20)
+            finally:
+                # A resident driver multiplexes candidates. Keep only this visit's output.
+                if self.log and inputs.get('server_log'):
+                    self.log.seek(0)
+                    try:
+                        with inputs['server_log'].open('xb') as output:
+                            shutil.copyfileobj(self.log, output)
+                    except FileExistsError:
+                        if sys.exc_info()[0] is None:
+                            raise
+                    finally:
+                        self.log.seek(0)
+                        self.log.truncate()
             if not isinstance(data, dict) or 'error' in data:
                 raise RuntimeError(str(data)[-500:])
             receipt = data.get('receipt')

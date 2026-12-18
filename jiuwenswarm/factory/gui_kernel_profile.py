@@ -81,9 +81,9 @@ def _identity(directory, candidate, gpu):
     tokens = samples['samples'][gpu][workload][0]['tokens'][:33]
     if len(tokens) < 2 or any(type(t) is not int or t < 0 for t in tokens):
         raise ValueError('unverified decode tokens')
-    managed_runtime = handoff.get('fast_screen') or handoff.get('resident')
-    runtime = delivery.get('runtime') if managed_runtime else None
-    if managed_runtime and (runtime is None or samples.get('runtime') != runtime):
+    runtime = delivery.get('runtime')
+    if (runtime is not None or handoff.get('fast_screen') or handoff.get('resident')) and (
+            runtime is None or samples.get('runtime') != runtime):
         raise ValueError('profile runtime differs from measured candidate')
     command, _ = _command(Path('engine'), dict(model='model', cuda=Path('cuda')), gpu, runtime)
     context = dict(candidate_id=candidate, target_profile=handoff['target_profile'], gpu_uuid=gpu,

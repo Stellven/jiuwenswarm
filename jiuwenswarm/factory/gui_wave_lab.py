@@ -120,6 +120,16 @@ def _completion(endpoint, workload, *, warmup=False, single=False, record_drafts
 KV = {'k': 'f16', 'v': 'f16'}
 
 
+def staged_quant(model):
+    """Use the staged weights, never an inferred filename or a default quant."""
+    from .model_catalog import inspect_gguf_metadata
+
+    meta = inspect_gguf_metadata(model)
+    if meta['quant_source'] not in ('general.file_type', 'tensor_ggml_type'):
+        raise ValueError('Staged GGUF has no verifiable quantization metadata')
+    return meta['detected_quant']
+
+
 def _server(binary, inputs, gpu, host, runtime=None):
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     env.update(CUDA_VISIBLE_DEVICES=gpu, LD_LIBRARY_PATH=f'{binary.parent}:{inputs["cuda"] / "lib64"}')
@@ -130,6 +140,17 @@ def _server(binary, inputs, gpu, host, runtime=None):
         command.extend(args)
         env.update(switches)
     return command, env
+
+
+def _server_log(path, markers):
+    hits = dict.fromkeys(markers, False)
+    if hits:
+        with path.open(encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                for marker in hits:
+                    if marker in line:
+                        hits[marker] = True
+    return dict(file=path.name, activation_markers=hits)
 
 
 def _ready(engine, endpoint, interval=0.2):
@@ -172,8 +193,9 @@ def _measure(binary, inputs, gpu, host, tier, runtime=None, libraries=None, sing
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, PORT))
     endpoint = f'http://{host}:{PORT}'
+    # The isolated driver's stdout carries only the JSON measurement receipt.
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as engine:
+                          stdout=sys.stderr, stderr=subprocess.STDOUT) as engine:
         try:
             _ready(engine, endpoint)
             loaded, digests = {}, {}
@@ -255,6 +277,7 @@ def _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, runtime=None,
         else:
             samples = lab_python(
                 'jiuwenswarm.factory.gui_wave_lab', args,
+                stderr_path=inputs.get('server_log'),
                 readonly=(binary.parent, inputs['model'], inputs['cuda']),
                 devices=(f'/dev/nvidia{device}', '/dev/nvidiactl', '/dev/nvidia-uvm'), timeout=2100,
             )
@@ -316,19 +339,17 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     evidence = directory / 'lab'
     evidence.mkdir()
     pins = {name: sha256_file(inputs[name]) for name in ('stock', 'model')}
-    quant = 'Q2_K'
     fast_screen = fast_screen and release is None and fresh is None
     resident = resident and release is None and fresh is None
     managed_runtime = fast_screen or resident
-    if managed_runtime:
-        from .release_gate.contract import MODEL
-        if pins['model'] == MODEL['sha256']:
-            quant = MODEL['quant']
     receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
+    if not (release or fresh):
+        quant = staged_quant(inputs['model'])
+        receipt['quant'] = quant
     if resident:
-        receipt.update(quant=quant, kv=KV, resident=True)
+        receipt.update(kv=KV, resident=True)
     if fast_screen:
-        receipt.update(quant=quant, kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
+        receipt.update(kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
                        screen_warmup={'workload': WORKLOADS[0]['id'], 'n_predict': screening.WINDOW})
     if release:
         from .release_gate.contract import MODEL, campaign_id, wave_scope
@@ -368,16 +389,20 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             # measurement protocol identical for the baseline and all finalists.
             args = (runtime, None, tier == screening.SCREEN)
         else:
-            args = (runtime,) if runtime and not release else ()
+            args = (runtime,) if runtime else ()
         elapsed = {}
+        suffix = 'screen' if tier == screening.SCREEN else f'tier{tier}'
+        prefix = f"{candidate['id']}-{suffix}"
+        logs = {gpu: evidence / f'{prefix}-{gpu}.log' for gpu in gpus}
 
         def measure(gpu, device):
             start = time.monotonic()
+            paths = dict(inputs, server_log=logs[gpu])
             if managed_runtime and candidate is stock:
                 initial = screening.SCREEN if fast_screen else 1
                 if tier == initial:
                     mode = screening.REFERENCES if fast_screen else screening.FORMAL_REFERENCES
-                    series, peak = _measure_on_gpu(binary, inputs, gpu, device, mode, vram_limit)
+                    series, peak = _measure_on_gpu(binary, paths, gpu, device, mode, vram_limit)
                     for stage in (1, 2):
                         validate_fresh_samples(series[str(stage)]['samples'], stage, peak, vram_limit)
                     if not _parity(series['1']['samples'], series['2']['samples']):
@@ -391,9 +416,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 return current['samples'], peak
             try:
                 if sessions:
-                    return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit,
+                    return _measure_on_gpu(binary, paths, gpu, device, tier, vram_limit,
                                            resident=(sessions.cards[gpu], candidate))
-                return _measure_on_gpu(binary, inputs, gpu, device, tier, vram_limit, *args)
+                return _measure_on_gpu(binary, paths, gpu, device, tier, vram_limit, *args)
             finally:
                 elapsed[gpu] = time.monotonic() - start
 
@@ -428,7 +453,10 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 candidate.get('cdr_traits'), candidate.get('gate_policy')):
             for row in rows:
                 row['parity'] = None
-        measured = {'results': rows, 'samples': samples}
+        # Shared stock references have only one launch across tiers.
+        markers = runtime.get('activation_markers', ())
+        server_logs = {gpu: _server_log(path, markers) for gpu, path in logs.items() if path.is_file()}
+        measured = dict(results=rows, samples=samples, runtime=runtime, server_logs=server_logs)
         if release:
             measured.update(scope=scope, delivery=candidate.get('release_scope'), id=candidate['id'],
                             tier=tier, executable_sha256=candidate['executable_sha256'], input_sha256=pins)
@@ -436,7 +464,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             if sha256_file(binary) != candidate['executable_sha256']:
                 raise ValueError('Lab executable changed during measurement')
             verify_libraries(binary, app_libraries)
-            measured.update(id=candidate['id'], tier=tier, cell=candidate.get('cell'), runtime=runtime,
+            measured.update(id=candidate['id'], tier=tier, cell=candidate.get('cell'),
                             executable_sha256=candidate['executable_sha256'], input_sha256=pins,
                             wave_id=directory.name, delivery=candidate.get('measurement_delivery'),
                             runtime_libraries=libraries, loaded_runtime_libraries=loaded)
@@ -444,10 +472,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             if sha256_file(binary) != candidate['executable_sha256']:
                 raise ValueError('Bluezone executable changed during measurement')
             measured.update(id=candidate['id'], tier=tier, wave_id=directory.name, input_sha256=pins,
-                            executable_sha256=candidate['executable_sha256'], runtime=runtime,
+                            executable_sha256=candidate['executable_sha256'],
                             gate_policy=candidate.get('gate_policy', 'bit_exact'))
-        suffix = 'screen' if tier == screening.SCREEN else f'tier{tier}'
-        write_json(evidence / f"{candidate['id']}-{suffix}.json", measured)
+        write_json(evidence / f'{prefix}.json', measured)
         return rows, samples
 
     stock = {'id': 'stock-' + quant.lower().replace('_', '-'), 'binary': inputs['stock']}
@@ -465,6 +492,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         if fast_screen:
             ordered = sessions.order(contenders) if sessions else contenders
             screens, summary = screening.screen_wave(pool, measure_pair, stock, ordered, rank_finalists)
+            for row in screens.values():
+                row['quant'] = quant
             write_json(evidence / 'screening.json', summary)
             contenders = [candidates[name] for name in summary['selected']]
             if not contenders:
@@ -487,7 +516,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             rows, _ = measure_pair(pool, candidate, 1, reference1)
             passed = all(row['parity'] for row in rows)
             results.append({'id': candidate['id'], 'quant': quant, 'stage1_ok': passed,
-                            'parity': False, 'gpu_results': {'tier1': rows}})
+                            'gpu_results': {'tier1': rows},
+                            **(dict(status='tier1_only', parity=None) if passed else dict(parity=False))})
             if fresh:
                 results[-1]['cell'] = candidate.get('cell')
             if checkpoint:
@@ -513,6 +543,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             for row in finalists:
                 pair, _ = measure_pair(pool, candidates[row['id']], 2, reference2)
                 row['gpu_results']['tier2'] = pair
+                row.pop('status', None)
                 row['parity'] = all(sample['parity'] for sample in pair)
                 if row['parity']:
                     row['decode_tok_s'] = mean(sample['decode_tok_s'] for sample in pair)
@@ -523,10 +554,6 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 if checkpoint:
                     checkpoint([*results, baseline])
             results.append(baseline)
-    if resident and not fast_screen:
-        for result in results:
-            if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:
-                result.update(status='tier1_only', parity=None)
     if fast_screen:
         for result in results:
             if result.get('role') == 'baseline':
@@ -535,9 +562,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             name = result['id']
             result['screen_ok'] = True
             result['gpu_results']['screen'] = screens[name]['gpu_results']['screen']
-            if result['stage1_ok'] and 'tier2' not in result['gpu_results']:
-                result.update(status='tier1_only', parity=None)
-            else:
+            if result.get('status') != 'tier1_only':
                 result['status'] = 'certified' if result['parity'] else 'validation_failed'
             screens[name] = result
         results = [*screens.values(), *(row for row in results if row.get('role') == 'baseline')]

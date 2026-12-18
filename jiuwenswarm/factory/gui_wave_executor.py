@@ -83,21 +83,19 @@ def _inputs(root, *, release=False, spec=None):
     if release:
         model_path = release_model()
         resolved_model_meta = None
-    elif isinstance(spec, dict) and any(spec.get(k) for k in ('model_id', 'pack_id', 'model_path', 'weight_quant')):
+    else:
+        spec = spec or {}
+        selection = {key: spec.get(key) for key in ('model_id', 'pack_id', 'model_path', 'weight_quant')}
+        if not any(selection.values()):
+            selection['model_path'] = os.environ.get('FACTORY_BLUEZONE_MODEL')
         model_path, resolved_model_meta = model_catalog.resolve_model_pack_path(
-            model_id=spec.get('model_id'),
-            pack_id=spec.get('pack_id'),
-            model_path=spec.get('model_path'),
-            weight_quant=spec.get('weight_quant'),
+            **selection,
             target_profile=spec.get('target_profile') or BLUEZONE,
             registry_path=model_catalog.default_registry_path([Path(root)]),
         )
-    else:
-        model_path = _configured_path(
-            'FACTORY_BLUEZONE_MODEL',
-            Path.home() / 'models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q2_K.gguf',
-        )
-        resolved_model_meta = None
+        # The catalog's path-derived ID can include a filename quant. Only the header pins it.
+        if isinstance(resolved_model_meta, dict) and resolved_model_meta.get('model_id'):
+            resolved_model_meta['model_id'], _ = model_catalog._canonical_model_key(resolved_model_meta, '')
 
     paths = {
         'profile': _configured_path('FACTORY_BLUEZONE_OP_PROFILE', root / 'op_profile_sm89.json'),
@@ -123,13 +121,10 @@ def resolve_target_spec(target, ontology, *, model_id=None, quant=None):
     roots = [Path(configured).expanduser()] if configured else []
     roots.append(ontology / 'examples/specs')
     preferred_names = []
-    low_mid = str(model_id or '').lower()
-    upper_quant = str(quant or '').upper()
-    if target == BLUEZONE:
-        if low_mid == 'model/lfm2.5-24b-a2b':
-            preferred_names.append(('lfm2.5-24b-a2b-on-bluezone-sm89.target.yaml', 'spec/lfm2.5-24b-a2b-on-bluezone-sm89/target'))
-        elif not low_mid or low_mid == 'model/granite-4.0-h-tiny':
-            preferred_names.append(('granite-4.0-h-tiny-on-bluezone-sm89.target.yaml', 'spec/granite-4.0-h-tiny-on-bluezone-sm89/target'))
+    family = str(model_id or '').lower().removeprefix('model/')
+    if target == BLUEZONE and re.fullmatch(r'[a-z0-9][a-z0-9._-]*', family):
+        name = f'{family}-on-{target}'
+        preferred_names.append((f'{name}.target.yaml', f'spec/{name}/target'))
     preferred_names.append((f'{target}.target.yaml', target))
     for filename, expected_id in preferred_names:
         for root in roots:
@@ -928,7 +923,7 @@ async def _qualify_managed_profile(store, spec, source_task, report_id):
         await asyncio.sleep(max(0.05, min(0.5, wait[1] - time.time())))
 
 
-def _delivery_sources(store, task_id, nodes=None, *, scorecard=False, fast_screen=False):
+def _delivery_sources(store, task_id, nodes=None, *, scorecard=False):
     from . import lab_build, lab_manager, taskgraph
 
     task = store.get_task(task_id)
@@ -976,10 +971,9 @@ def _delivery_sources(store, task_id, nodes=None, *, scorecard=False, fast_scree
                 source=source, bundle=path, bundle_sha256=artifact['sha256'],
                 package_id=package_id, node_id=node['node_id'], artifact_id=artifact_id,
                 custody_id=custody,
+                runtime=bluezone_screen.arm_runtime(selected[arm]),
                 gate_policy='quality_non_inferiority' if _source_quality_required(package) else 'bit_exact',
             )
-            if fast_screen:
-                row['runtime'] = bluezone_screen.arm_runtime(selected[arm])
             if scorecard:
                 row.update(arm=arm, task_id=task_id,
                            cc_scorecard_owner=_scorecard_owner(store, task, all_nodes, node))
@@ -1204,6 +1198,10 @@ def _objective_model_display(spec, inputs, target_document=None) -> str:
         subject = target_document.get('subject')
         if isinstance(subject, dict):
             subject_model = str(subject.get('model') or '').strip()
+        if not subject_model:
+            given = target_document.get('given')
+            if isinstance(given, dict):
+                subject_model = str(given.get('model') or '').strip()
     model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
     meta_label = str(model_meta.get('label') or '').strip() if isinstance(model_meta, dict) else ''
     meta_id = str(model_meta.get('model_id') or '').strip() if isinstance(model_meta, dict) else ''
@@ -1222,7 +1220,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     from .controller import Controller
     from .profile_gaps import offer_releases, qualified_releases, route_campaign_profiles, source_in_tree
     from .store import Store, encoded
-    from .gui_wave_lab import benchmark
+    from .gui_wave_lab import benchmark, staged_quant
     from .variant_matrix import parse_dimension_shape
 
     directory = Path(directory).resolve()
@@ -1235,7 +1233,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise ValueError('Wave request differs from the managed directory identity')
     spec = dict(spec, iteration=iteration)
     release = spec.get('release_gate')
-    quant = 'Q2_K'
     if release:
         from . import telemetry
         from .release_gate.contract import MODEL, validate_wave_request, wave_scope, workload
@@ -1268,10 +1265,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     else:
         inputs = _inputs(directory.parent, release=True) if release else _inputs(directory.parent, spec=spec)
         model_meta = inputs.get('model_meta') if isinstance(inputs, dict) else None
-        if isinstance(model_meta, dict) and model_meta.get('quant') and model_meta['quant'] != 'unspecified':
-            quant = str(model_meta['quant'])
-        elif spec.get('weight_quant'):
-            quant = str(spec['weight_quant'])
+        if not release:
+            quant = staged_quant(inputs['model'])
     gpus = _gpu_ids()
     check_isolation()
     with gpu_locks(gpus):
@@ -1292,11 +1287,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     managed = not (release or measured)
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
     resident = managed and os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1'
-    managed_runtime = fast_screen or resident
-    if managed_runtime:
-        from .release_gate.contract import MODEL
-        if lab_build.sha256_file(inputs['model']) == MODEL['sha256']:
-            quant = MODEL['quant']
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
@@ -1660,8 +1650,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 batch['scheduler_outcome'] = 'unsettled' if unsettled else outcome
                 write_json(batch_path, batch)
             else:
-                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed,
-                                                      fast_screen=managed_runtime)
+                batch_deliveries = _delivery_sources(ctrl.store, task_id, scorecard=managed)
         finally:
             ctrl.store.close()
         if len(batch_deliveries) > delivery_count:
@@ -1684,7 +1673,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 raise ValueError('Lab source bundle changed the pinned source revision')
             tree = row['source']['head_tree']
             # Managed arms cannot be compared until the staged source defaults are known.
-            if not measured and (managed_runtime or tree not in head_trees):
+            if not measured and (managed or tree not in head_trees):
                 head_trees.add(tree)
                 row.update(id=f"{directory.name}-{len(deliveries) + 1}", batch_id=batch_id)
                 if release:
@@ -1714,7 +1703,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     warm_cache.mkdir(mode=0o700)
     compiled = {}
     prebuild_errors = {}
-    if managed_runtime:
+    if managed:
         for row in deliveries:
             _verify_delivery_bundle(row, row['bundle'])
         prebuild_errors = await asyncio.to_thread(
@@ -1731,23 +1720,23 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 continue
             head_trees.add(tree)
         _verify_delivery_bundle(row, row['bundle'])
-        # A managed screen can share an immutable app, never a measurement receipt.
+        # Managed arms can share an immutable app, never a measurement receipt.
         try:
             source_key = (row['source']['base_commit'], row['source']['head_tree'])
             if source_key in prebuild_errors:
                 raise RuntimeError(prebuild_errors[source_key])
-            mode = 'fresh' if measured else 'managed' if managed_runtime else None
+            mode = 'fresh' if measured else 'managed' if managed else None
             build, binary = await asyncio.to_thread(
                 _stage_build, row, builds, warm_cache, cuda, mode, compiled, release=release, resident=resident)
-            if managed_runtime:
-                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
-                row['runtime'] = build['runtime']
-                bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
             if measured:
                 build.setdefault('runtime', fresh.identity['seed_runtime'])
                 fresh_bluezone.runtime_launch(build['runtime'])
                 build['cell'] = row['cell']
                 build['delivery'] = row['measurement_delivery']
+            if managed or row['runtime']:
+                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
+                row['runtime'] = build['runtime']
+            if managed or measured:
                 bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
         except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
             failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
@@ -1763,7 +1752,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         build_path = builds / f"{row['id']}.json"
         write_json(build_path, build)
         candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
-        if managed_runtime:
+        if managed:
             candidate['runtime_libraries'] = build['runtime_libraries']
             if resident:
                 candidate['resident'] = row['resident'] = build['resident']
@@ -1775,7 +1764,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         row['executable_sha256'] = candidate['executable_sha256']
         contenders.append(candidate)
     duplicates = []
-    if managed_runtime:
+    if managed:
         contenders, duplicates = _unique_launches(contenders)
     if not contenders and not measured:
         if managed:
@@ -1792,7 +1781,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              'batch_id': row['batch_id'], 'bundle_sha256': row['bundle_sha256'],
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
-             **({'runtime': row['runtime'], 'arm': row['arm']} if managed_runtime else {}),
+             **({'runtime': row['runtime'], 'arm': row['arm']} if managed else {}),
              **({'resident': row['resident']} if resident and 'resident' in row else {}),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
@@ -1819,11 +1808,9 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                                           checkpoint=lambda rows: write_json(board_path, leaderboard(rows)))
     elif release:
         results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
-    elif managed_runtime:
+    else:
         results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit,
                                           fast_screen=fast_screen, resident=resident)
-    else:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
     board = leaderboard(results)
     pack = dict(inputs.get('model_meta') or {}, quant_family=quant)
     pack['size_gb'] = pack.get('size_gb') or inputs['model'].stat().st_size / (1024 ** 3)
@@ -1848,7 +1835,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
         if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
             raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
-    if managed_runtime or _quality_deliveries(handoff):
+    if fast_screen or resident or _quality_deliveries(handoff):
         write_json(board_path, board)
         write_json(directory / 'wave-handoff.json', handoff)
     try:
@@ -1889,7 +1876,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'intent_id': provenance[0]['intent_id'],
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
-                       **({'runtime': contender['runtime'], 'quant': quant} if managed_runtime else {}),
+                       **({'runtime': contender['runtime'], 'quant': quant} if managed else {}),
                        'id': winner['id'], 'decode_tok_s': winner['decode_tok_s'],
                        'base_commit': source['base_commit'], 'head_tree': source['head_tree'], 'commit': commit}}
 
