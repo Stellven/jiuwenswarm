@@ -1,0 +1,6 @@
+# Source bytes are part of each prediction revision, including archived approvals.
+prediction_adaptive.py text eol=lf
+prediction_tree.py text eol=lf
+prediction_ridge.py text eol=lf
+# Keep the original model bundle byte-for-byte for independent Granite replay.
+prediction_models.py -text whitespace=cr-at-eol,-blank-at-eof

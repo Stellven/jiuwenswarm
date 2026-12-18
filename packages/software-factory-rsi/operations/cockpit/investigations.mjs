@@ -9,7 +9,9 @@ const text = value => safeMessage(value, []) ?? '';
 const sha = ref => /^[a-f0-9]{64}$/.test(ref?.sha256) ? ref.sha256 : null;
 const types = [
   'observer_diagnosis_requested','lab_diagnosis_requested','orchestration_proposal','orchestration_dispatch',
-  'signal_diagnosis_requested','signal_baseline_requested','signal_baseline_posted','signal_completed',
+  'engine_improvement_requested','engine_case_linked','engine_input_requested','engine_input_posted',
+  'engine_input_received','engine_improvement_proposed','engine_experiment_dispatched','engine_experiment_received',
+  'signal_diagnosis_requested','signal_baseline_requested','signal_baseline_posted','signal_evidence_received','signal_evidence_blocked','signal_completed',
   'orchestration_result','orchestration_fix','orchestration_fix_decision','orchestration_reply','orchestration_diagnosis_lookup',
   'case_qa_wait','case_qa_source_pending','case_qa_attachment','case_qa_reply','orchestration_invalid','orchestration_reconcile','orchestration_repair_case','rsi_cc_lookup_result',
   'iteration_session_opened','iteration_attempt_phase','iteration_session_terminal','investigation_iteration_report'
@@ -104,14 +106,58 @@ export class InvestigationFeed {
     if (!id) return;
     if (p.key) this.keys.set(p.key,id);
     const t=this.thread(id,p.run_id,p.question??p.symptom??p.claim);
-    if (type.endsWith('_diagnosis_requested')) {
+    if (type==='engine_improvement_requested') {
+      t.status='Queued';
+      const details=[['Engine',p.engine_id],['Observer receipt',p.receipt_sha256],['Verified Lab report',p.report_sha256]]
+        .filter(([,value])=>value).map(([label,value])=>({label,body:text(value)}));
+      add(t,'Observer',p.symptom,details,p.source_ref);
+    } else if (type==='engine_case_linked') {
+      add(t,'Observer','Related engine receipt linked',[
+        {label:'Observer receipt',body:text(p.receipt_sha256)},{label:'Lab report',body:text(p.report_sha256)},
+      ]);
+    } else if (type==='engine_input_requested') {
+      t.status='Awaiting engine evidence';
+      add(t,'RSI',p.advisory,[],p.source_ref);
+    } else if (type==='engine_input_posted') {
+      t.status='Waiting for Lab';
+      add(t,'Lab mailbox','Engine evidence request received · '+p.receipt);
+    } else if (type==='engine_input_received') {
+      t.status='Queued';
+      add(t,'Observer','Verified engine evidence received',[
+        {label:'Observer receipt',body:text(p.receipt_sha256)},{label:'Lab report',body:text(p.report_sha256)},
+      ]);
+    } else if (type==='engine_experiment_dispatched') {
+      t.status='Awaiting Factory and Lab';
+      const decision=p.cross_run_decision;
+      add(t,'Factory','Experiment requested',[{label:'Job',body:p.job_id},{label:'Recipe',body:JSON.stringify(p.recipe)},
+        ...(decision?[{label:'Wave',body:String(decision.wave)},{label:'Strategy',body:decision.strategy},
+          {label:'Selected parent report',body:decision.parent_report_sha256}]:[])],p.proposal_ref);
+    } else if (type==='engine_experiment_received') {
+      t.status='Measurement received';
+      add(t,'Lab',p.correct?'Exact output checks passed':'Exact output checks failed',
+        [{label:'Job',body:p.job_id},{label:'Report',body:p.report_sha256},
+          ...(p.scheduler?[{label:'Scheduler decision',body:p.scheduler.decision_sha256},
+            {label:'Decode',body:p.tok_s+' tokens/s'}]:[])],p.receipt);
+    } else if (type==='engine_improvement_proposed') {
+      t.status='Improvement proposed';
+      const proposal=p.proposal, observation=proposal.observation;
+      const observed=observation.metric?[observation.metric,observation.value??observation.samples?.join(', '),observation.unit].filter(value=>value!=null).join(' '):
+        [observation.check,observation.verdict].join(' ');
+      add(t,'RSI',proposal.change,[
+        {label:'Verified observation',body:text(observed+' · '+observation.pointer)},
+        {label:'Evaluation',body:text(proposal.evaluation)},
+        {label:'Next actor',body:text(proposal.next_actor)},
+      ],p.ref);
+    } else if (type.endsWith('_diagnosis_requested')) {
       const resumed=p.trigger==='baseline_received';
       if (resumed) t.status='Diagnosis queued';
       const comparison=p.trigger==='single_arm' ? (p.goal==null?' (baseline missing)':' vs target '+p.goal+' '+p.unit+' (baseline missing)'):
         ' vs baseline '+p.baseline+' '+p.unit;
       if (p.thread_receipt) {add(t,'Orchestrator','QA receipt received. Resume the original question.',[],p.thread_receipt);return;}
-      add(t,resumed||type.startsWith('lab')?'Lab':'Observer',p.question??p.symptom,
-        p.quantity?[{label:text(p.quantity),body:text(p.measured+' '+p.unit+comparison)}]:[],p.source_ref);
+      const details=p.quantity?[{label:text(p.quantity),body:text(p.measured+' '+p.unit+comparison)}]:[];
+      if (!resumed && p.receipt_sha256) details.push({label:'Original observer receipt',body:text(p.receipt_sha256)});
+      if (!resumed && p.evidence_kind && p.report_sha256) details.push({label:'Original Lab report',body:text(p.report_sha256)});
+      add(t,resumed||type.startsWith('lab')?'Lab':'Observer',p.question??p.symptom,details,p.source_ref);
     } else if (type==='case_qa_wait') {
       t.status=p.lab_pair?'Waiting for paired Lab reports':'Waiting for QA';
       add(t,'Orchestrator',p.question,p.lab_pair?['control','candidate'].map(role=>({label:role,body:p.lab_pair[role].run_id})):[],p.prior_ref);

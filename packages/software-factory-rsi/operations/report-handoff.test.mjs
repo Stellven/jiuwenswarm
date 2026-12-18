@@ -6,6 +6,7 @@ import test from 'node:test';
 import {Controller} from '../rsi/core/index.js';
 import {Store} from '../rsi/store/index.js';
 import {ReportHandoff} from './report-handoff.mjs';
+import {digest} from '../rsi/records/index.js';
 
 const epoch = 'test-start';
 const profile = JSON.parse(readFileSync(new URL('../rsi/profiles/runtime-profile.json',import.meta.url)));
@@ -132,4 +133,29 @@ test('a stale warmup or writable observer cannot authorize report reads', async 
   await f.poll(deps);
   assert.equal(reads,1);
   assert.equal(f.handoff.status().error,null);
+});
+
+test('one verified engine receipt opens a durable case before any model allowance', async t=>{
+  const f=workspace(t);
+  const observed=receipt(1);
+  const engine_id=digest('delivered engine');
+  const deps={read:async()=>page(1,[observed]),signature:async()=> 'engine/fixture',decide:async()=>({
+    status:'observed',verified_report:true,engine_evidence:{engine_id,contract_sha256:digest('contract'),
+      profile:'spark',release_digest:digest('release'),results:[{metric:'decode',value:42,unit:'tokens/s',pointer:'/body/results/0'}],
+      checks:[]},
+  })};
+  await f.poll(deps);
+  const [before]=f.handoff.status().items;
+  assert.equal(before.engine_id,engine_id);
+  assert.equal(before.improvement_status,'queued');
+  assert.equal(f.events('engine_improvement_requested').length,1);
+  f.restart();
+  assert.deepEqual(f.handoff.status().items,[before]);
+  f.advance(30_001);
+  f.attest();
+  await f.poll(deps);
+  assert.equal(f.events('engine_improvement_requested').length,1);
+  assert.equal(f.handoff.status().items[0].case_id,before.case_id);
+  assert.equal(f.handoff.status().items[0].updated_at,before.updated_at);
+  assert.equal(f.events('orchestration_dispatch').length,0);
 });

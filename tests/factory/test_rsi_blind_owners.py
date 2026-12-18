@@ -38,7 +38,7 @@ def command(args, *, cwd, env=None, packet=None):
                                    input=json.dumps(packet) if packet is not None else None)
 
 
-def deploy(src, fault):
+def install_batch_capsule(src, fault):
     """Only the sealed capsule or Scheduler changes in these two arms; the third fault is in plan authoring."""
     package = src / CAPSULE
     package.mkdir()
@@ -54,12 +54,16 @@ def deploy(src, fault):
         f'    dispatch_count = {expression}\n    return dispatch_count\n\n'
         'args = json.load(sys.stdin)["inputs"]["argument"]\n'
         'print(json.dumps({"outcome": "ok", "outputs": {"result": execute(**args)}}))\n', encoding='utf-8')
+
+
+def deploy(src, fault):
+    install_batch_capsule(src, fault)
     if fault == 'scheduler':
         file = src / SCHEDULER
         code = file.read_text()
-        boundary = 'delivered=delivered, to_finalize=to_finalize,'
+        boundary = 'to_finalize=to_finalize,'
         assert code.count(boundary) == 1, 'Scheduler boundary changed; review the fixture'
-        file.write_text(code.replace(boundary, 'delivered=delivered, to_finalize=to_finalize[:2],'))
+        file.write_text(code.replace(boundary, 'to_finalize=to_finalize[:2],'))
     command(['git', 'add', '--', str(CAPSULE), str(SCHEDULER)], cwd=src)
     command(['git', '-c', 'user.name=Factory fixture', '-c', 'user.email=fixture@localhost',
              'commit', '-qm', 'Batch delivery deployment'], cwd=src)

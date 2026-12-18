@@ -253,10 +253,12 @@ def test_rsi_cli_to_selected_operation(intake, tmp_path, monkeypatch, scenario):
             original = cc_factory.run(store, 'task', intake, request(store), runner=role_runner(reserve=ARGUMENT))
             parent = original['candidates'][0]['release']
             bundle = host.release(parent)[1]
-        if mode == 'indirect':
-            catalog = scheduler.catalog()
-            catalog[cc] = dict(version='1.0.0', folder=str(bundle))
-            monkeypatch.setattr(scheduler, 'catalog', lambda: catalog)
+            original_catalog = scheduler.catalog
+
+            def with_parent(**kwargs):
+                return {**original_catalog(**kwargs), cc: dict(version='1.0.0', folder=str(bundle))}
+
+            monkeypatch.setattr(scheduler, 'catalog', with_parent)
         if scenario == 'roi':
             routed = rsi_cc_requests.route_nomination(store, 'wave-one', nomination['obs_id'], 'task', 'inspect')
             evidence_id = routed['finding_id']

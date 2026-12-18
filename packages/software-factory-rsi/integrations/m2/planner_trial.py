@@ -47,7 +47,33 @@ def archive(home, plan_root, run_id, origin_home=None):
     if ai_planner._sha(ai_planner._canonical(task)) != record['task_input']['sha256']:
         raise ValueError('Original TaskInput differs from the accepted input')
     ir = json.loads(checked(folder / 'ir.json', record['aux_outputs']['ir.json']))
-    selection = json.loads((folder / 'selection.json').read_bytes())
+    selection_path = folder / 'selection.json'
+    sealed = record['aux_outputs'].get('selection.json')
+    selection = json.loads(checked(selection_path, sealed) if sealed else selection_path.read_bytes())
+    if selection.get('schema') == 'factory.planner-selection/1':
+        # M2 publishes the delivery binding at this path after acceptance.
+        # Recover the distinct planner input from the last signed-off round.
+        rounds = record.get('rounds') or []
+        accepted = rounds[-1] if rounds else {}
+        number = accepted.get('round')
+        if (not sealed or selection.get('graph_sha256') != handoff['graph_sha256']
+                or selection.get('plan_id') != folder.name or type(number) is not int or number < 1
+                or not accepted.get('prompt_sha256') or accepted.get('layer') != 'passed'):
+            raise ValueError('Unverified planner selection or round')
+        selection = ai_planner._round_selection(folder / 'rounds' / str(number), accepted, None)
+        if not isinstance(selection, dict):
+            raise ValueError('Missing original planner selection')
+        # build_prompt adds the current execution defaults after hashing the input.
+        selection.pop('defaults', None)
+        if selection.get('no_code_change'):
+            # Prompt redaction omits rejected capsules. Only the sealed catalog
+            # may restore those, and the original input digest must still match.
+            snapshot = record['aux_outputs'].get('catalog.json')
+            if not snapshot:
+                raise ValueError('Missing sealed catalog for planner input')
+            catalog = json.loads(checked(folder / 'catalog.json', snapshot))
+            full = ai_planner.plan_select.context(task, catalog, cc_lifecycle=record.get('cc_lifecycle'))
+            selection['rejected'] = full['rejected']
     if ai_planner._sha(ai_planner._canonical(selection)) != record['selection_sha256']:
         raise ValueError('Selection differs from the accepted plan')
     snapshot = record['aux_outputs'].get('catalog.json')

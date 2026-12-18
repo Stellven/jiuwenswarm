@@ -1,21 +1,22 @@
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { artifact, assessOpportunities } from '../integrations/m2/assess.js';
+import { assessOpportunities } from '../integrations/m2/assess.js';
 import { createM2ObservationAdapter, isRetryableReportEvidenceGap } from '../integrations/m2/index.js';
 import { labRequestId } from '../integrations/m2/lab-producer.js';
 import { observerDatabase } from '../integrations/m2/observer.js';
 import { withObserverSnapshot } from '../integrations/m2/observer-store.js';
 import { resumeReproductionReport } from '../integrations/m2/reproduction-host.js';
 import { listReproductions } from '../integrations/m2/reproduction.js';
-import { isOpportunityMetric, opportunityMetricPolicyPin } from '../integrations/m2/ttft.js';
+import { opportunityMetricPolicyPin } from '../integrations/m2/ttft.js';
 import { sameRef } from '../rsi/adapters/index.js';
 import { digest } from '../rsi/records/index.js';
 import { checkOpportunityBudget } from '../rsi/workflow/evidence.js';
-import { compareSealedArms, resolveScope } from './report-comparison.mjs';
-import {singleArmMeasurements} from './single-arm.mjs';
+import { resolveScope } from './report-comparison.mjs';
+import {inspectEngineReport} from './engine-improvement.mjs';
 
 const observedSchema = 'software-factory-rsi/observed-report/1';
+const decisionRevision = 'engine-improvement/2';
 const reportReviewSchema = 'software-factory-rsi/m2-report-review/1';
 const sha256 = /^[a-f0-9]{64}$/;
 const maxReviewBytes = 256 * 1024;
@@ -141,7 +142,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const jobs = matchingJobs(controller, report.packet);
   if (jobs.length) return digest(jobs.map(({key, plan_ref}) => ({key, plan_ref})));
   const {signature, review, standing} = await readReview(directory, report, source);
-  if (!review) return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature]);
+  if (!review) return digest([decisionRevision, opportunityMetricPolicyPin, signature]);
   const locations = locationsFor(source);
   let evidence = null;
   try {
@@ -154,7 +155,7 @@ export async function reportDecisionSignature({controller, config, mapRef, direc
   const state = controller.status();
   const budget = checkOpportunityBudget({state, now:controller.now(), diagnosisCost:review.diagnosis_cost,
     sessionCost:review.session_cost});
-  return digest(['sealed-comparison/3', opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
+  return digest([decisionRevision, opportunityMetricPolicyPin, signature, mapRef ?? null, config.profile.opportunity, state.readiness.read_runs?.status ?? null,
     state.budgetRef ?? null, budget.status, budget.reason, evidence]);
 }
 
@@ -176,6 +177,8 @@ export async function decideReport({controller, config, mapRef, directory, sourc
   }
   const request = trace.requests.find(row => row.request_id === packet.request_id);
   if (trace.task_id !== packet.task_id || request?.report_status !== 'valid' ||
+      request.package_id !== packet.package_id || request.release_digest !== packet.release_digest ||
+      request.contract_sha256 !== packet.contract_sha256 ||
       request.report.artifact.sha256 !== packet.artifact.sha256 || request.report.observation_id !== packet.observation_id) {
     return reply('rejected', 'Factory trace differs from the incoming observer receipt');
   }
@@ -191,29 +194,19 @@ export async function decideReport({controller, config, mapRef, directory, sourc
       result.reason, details);
   }
   if (request.rsi_reproduction) return reply('needs_evidence', 'No matching reserved reproduction is available for this native request');
-  if (!request.report.results.some(isOpportunityMetric)) {
-    return reply('observed', 'Report has no governed opportunity measurement');
-  }
-  if (!trace.finished) return reply('waiting_report', 'Waiting for the Factory run to finish');
-  const input = await readReview(directory, report, source);
-  const {error, standing} = input;
-  if (error) return reply('needs_evidence', error);
-  let review = input.review;
-  const comparison = compareSealedArms(request);
-  const comparisonRefs = comparison.comparisons.length ? [artifact(controller,'m2_sealed_arm_comparison',{
-    receipt_ref:report.ref, run_id:packet.run_id, request_id:packet.request_id, report_sha256:packet.artifact.sha256,
-    package_id:packet.package_id, contract_sha256:request.contract_sha256, admitted_release_digest:request.admitted_release_digest,
-    arm_identities:Object.fromEntries(Object.entries(request.arms).map(([arm,subject])=>[arm,subject.identity])),
-    lab:request.report.lab, model_pack_sha256:request.report.admitted_pack_sha256 ?? null,
-    workload_sha256:request.report.admitted_workload_sha256 ?? null, comparisons:comparison.comparisons,
-  })] : [];
-  const details = {comparison_refs:comparisonRefs};
-  const single=singleArmMeasurements(request);
-  if (single.length) details.single_arm=single;
+  const compiled = Boolean(request.v2_request_id && request.native_factory_run_id);
+  if (!trace.finished && !compiled) return reply('waiting_report', 'Waiting for the Factory run to finish');
+  const engine=inspectEngineReport({...request,compiled_delivery:compiled},trace.kernel_profiles);
+  const {error,standing,review:definition}=await readReview(directory,report,source);
+  let review=definition;
+  const details={verified_report:true,compiled_delivery:compiled,...(engine && {engine_evidence:engine})};
+  if (error) return reply('needs_evidence',error,details);
   if (!review) {
-    if (!comparisonRefs.length) return reply('needs_evidence',comparison.reason,details);
-    return reply('observed',`Compared ${comparison.comparisons.length} paired measurements within this report. Cross-run recurrence and independent reproduction still require comparable evidence.`,details);
+    if (engine?.missing_input) return reply('needs_evidence','The verified report lacks a measurement or check result for engine improvement',details);
+    return reply('observed',engine ? null : 'Verified report has no governed performance observation or failed sealed check',details);
   }
+  // The separately enrolled opportunity policy continues to require finished development runs.
+  if (!trace.finished) return reply('observed','Verified engine evidence is ready. The enrolled assessment awaits Factory completion.',details);
   let result;
   try {
     if (standing) {

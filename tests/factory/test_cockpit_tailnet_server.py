@@ -267,6 +267,27 @@ def _start_mock_lab_gateway():
     return server, f'http://127.0.0.1:{server.server_address[1]}'
 
 
+def test_managed_report_keeps_sealed_engine_and_aggregate_before_workloads():
+    from jiuwenswarm.factory.cockpit_adapters import _extract_metrics_from_report, _managed_engine
+
+    package = {
+        'package_id': 'labpkg-a', 'release': {'digest': 'a' * 64},
+        'contract': {'sha256': 'b' * 64, 'document': {'extensions': {
+            'factory.engine-experiment': {'executable_sha256': 'c' * 64},
+        }}},
+    }
+    common = dict(arm='candidate', metric='decode_tokens_per_second', unit='tokens/s', statistic='mean')
+    report = dict(package_id='labpkg-a', release_digest='a' * 64, contract_sha256='b' * 64,
+                  results=[dict(common, test_id='aggregate', value=240),
+                           dict(common, test_id='short', value=370)])
+    assert _managed_engine(package, report) == 'c' * 64
+    for field in ('package_id', 'release_digest', 'contract_sha256'):
+        assert _managed_engine(package, {**report, field: 'different'}) is None
+    metrics = _extract_metrics_from_report(report)
+    assert metrics['decode_tokens_per_second'] == metrics['candidate:decode_tokens_per_second'] == 240
+    assert [row['value'] for row in metrics['benchmark_observations']] == [240, 370]
+
+
 def test_lab_bridge_ingests_runs_and_measurements_when_requests_returns_401():
     server, base_url = _start_mock_lab_gateway()
     try:
@@ -373,14 +394,20 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
         (
             'report/aaa',
             'rk-1',
-            'needs_evidence',
+            'observed',
             'sig',
             json.dumps({
                 'request_id': 'labreq-bluezone-001',
                 'run_id': 'run-abc123',
                 'task_id': 'toronto-headroom-mxfp4',
                 'report_sha256': 'a' * 64,
-                'reason': 'The sealed test does not identify an unambiguous baseline and candidate',
+                'receipt_id': 'm2-report/' + 'b' * 64,
+                'receipt_sha256': 'c' * 64,
+                'case_id': 'd' * 64,
+                'improvement_status': 'proposed',
+                'engine_id': 'engine-a',
+                'improvement_proposal': {'change': 'Tune the decode batch size'},
+                'reason': 'Verified engine evidence is ready for improvement investigation',
             }),
             1796796447734,
         ),
@@ -429,8 +456,16 @@ def test_rsi_bridge_reads_journal_diagnoses_and_handoff_reasons_read_only(tmp_pa
     rsi = RsiBridgeAdapter(cockpit_url='', operations_dir=ops)
     st = rsi.get_status()
     assert len(st['report_handoffs']) == 1
-    assert st['report_handoffs'][0]['state'] == 'needs_evidence'
-    assert 'unambiguous baseline' in st['report_handoffs'][0]['reason']
+    assert st['report_handoffs'][0]['state'] == 'observed'
+    assert 'Verified engine evidence' in st['report_handoffs'][0]['reason']
+    handoff = st['report_handoffs'][0]
+    assert handoff['receipt_sha256'] == 'c' * 64
+    assert handoff['receipt_id'] == 'm2-report/' + 'b' * 64
+    assert handoff['case_id'] == 'd' * 64
+    assert handoff['engine_id'] == 'engine-a'
+    assert handoff['improvement_status'] == 'proposed'
+    assert handoff['improvement_proposal']['change'] == 'Tune the decode batch size'
+    assert handoff['updated_at'] == 1796796447.734
     assert len(st['diagnoses']) == 1
     assert st['diagnoses'][0]['request_id'] == 'labreq-bluezone-001'
     assert st['diagnoses'][0]['status'] == 'completed'
