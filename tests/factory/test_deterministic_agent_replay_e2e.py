@@ -379,7 +379,7 @@ def replay_cockpit(tmp_path, monkeypatch, wave_java):
 
 
 def _open_intake(page, origin):
-    page.goto(origin + '/')
+    page.goto(origin + '/?view=cockpit')
     page.get_by_test_id('unified-cockpit-shell').wait_for()
     if page.get_by_test_id('factory-runs-open-run-launcher').is_visible():
         page.get_by_test_id('factory-runs-open-run-launcher').click()

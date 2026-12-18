@@ -100,8 +100,10 @@ def test_built_spa_lands_on_cockpit_without_gateway_and_submits_prompt(tmp_path,
         page.route(f'{origin}/**', forward)
         with page.expect_response(lambda response: response.url.endswith('/cockpit/snapshot')) as snapshot:
             page.goto(f'{origin}/')
-        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
+        expect(page.get_by_test_id('optimize-my-model-view')).to_be_visible()
         assert any(row['wave_id'] == wave.name for row in snapshot.value.json()['cdr_waves']['waves'])
+        page.get_by_test_id('optimize-open-dev-cockpit').click()
+        expect(page.get_by_test_id('unified-cockpit-shell')).to_be_visible()
         expect(page.get_by_test_id('cockpit-nav-benchmark')).to_contain_text('314.1 tok/s')
         page.get_by_test_id('cockpit-nav-benchmark').click()
         expect(page.get_by_test_id('live-roofline-chart-card')).to_be_visible()

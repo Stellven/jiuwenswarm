@@ -97,7 +97,7 @@ def cockpit(request, cockpit_browser):
         page.set_default_timeout(5000)
         snapshot_path = "/api/factory/cockpit/snapshot"
         with page.expect_response(lambda response: urlsplit(response.url).path == snapshot_path) as snapshot:
-            page.goto(origin, wait_until="domcontentloaded")
+            page.goto(f"{origin}/?view=cockpit", wait_until="domcontentloaded")
         assert snapshot.value.ok, f"Cockpit snapshot returned HTTP {snapshot.value.status}"
         yield page
     assert not problems, "\n".join(problems)

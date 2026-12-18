@@ -24,6 +24,7 @@ import {
   defaultSimplePlan,
   deriveSimpleProgressState,
   extractBestSimpleResult,
+  extractRecentSimpleImprovements,
   parseOptimizeChatMessage,
   type ClarificationChoice,
   type SimpleBudgetPresetId,
@@ -58,8 +59,9 @@ const QUICK_PROMPTS = [
 ];
 
 export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
-  const { snapshot, loading, refresh } = useCockpitSnapshot();
+  const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
   const [modelInitialized, setModelInitialized] = useState(false);
 
@@ -92,12 +94,17 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
       .then((data) => {
         if (cancelled) return;
         setCatalog(data);
+        setCatalogError(null);
         if (!modelInitialized) {
           setPlan(defaultSimplePlan(data.models ?? [], 'bluezone-sm89'));
           setModelInitialized(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setCatalogError('Could not load available models from the Factory server. Check that the server is running and reachable.');
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -130,6 +137,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
   );
   const bestResult = useMemo(
     () => extractBestSimpleResult(snapshot, plan.targetProfile),
+    [snapshot, plan.targetProfile],
+  );
+  const recentImprovements = useMemo(
+    () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
     [snapshot, plan.targetProfile],
   );
 
@@ -354,6 +365,59 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
           </button>
         </div>
       </header>
+
+      {(catalogError || snapshotError) && (
+        <div
+          role="alert"
+          data-testid="optimize-server-error-banner"
+          style={{
+            background: '#fef2f2',
+            borderBottom: '1px solid #fecaca',
+            color: '#991b1b',
+            padding: '10px 24px',
+            fontSize: 12.5,
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <span>{catalogError ?? snapshotError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setCatalogError(null);
+              void refresh();
+              void cockpitApi
+                .getModels()
+                .then((data) => {
+                  setCatalog(data);
+                  setCatalogError(null);
+                  if (!modelInitialized) {
+                    setPlan(defaultSimplePlan(data.models ?? [], plan.targetProfile));
+                    setModelInitialized(true);
+                  }
+                })
+                .catch(() => {
+                  setCatalogError('Still unable to reach the Factory server. Verify the host URL and server status.');
+                });
+            }}
+            style={{
+              border: '1px solid #fca5a5',
+              background: '#fff',
+              color: '#991b1b',
+              borderRadius: 6,
+              padding: '4px 10px',
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Main 3-Step Container */}
       <main
@@ -843,47 +907,92 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
               </div>
             </div>
           ) : (
-            <div
-              data-testid="optimize-results-card"
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
-                gap: 12,
-              }}
-            >
-              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: '14px 16px' }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
-                  Before (Stock Engine)
+            <>
+              <div
+                data-testid="optimize-results-card"
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+                  gap: 12,
+                }}
+              >
+                <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: '14px 16px' }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b', textTransform: 'uppercase' }}>
+                    Before (Stock Engine)
+                  </div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: '#334155', marginTop: 4 }} data-testid="optimize-before-toks">
+                    {bestResult.beforeTokS.toFixed(1)} <span style={{ fontSize: 13, fontWeight: 600 }}>tok/s</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>Baseline measurement</div>
                 </div>
-                <div style={{ fontSize: 24, fontWeight: 800, color: '#334155', marginTop: 4 }} data-testid="optimize-before-toks">
-                  {bestResult.beforeTokS.toFixed(1)} <span style={{ fontSize: 13, fontWeight: 600 }}>tok/s</span>
+
+                <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 10, padding: '14px 16px' }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: '#047857', textTransform: 'uppercase' }}>
+                    After (Optimized)
+                  </div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: '#065f46', marginTop: 4 }} data-testid="optimize-after-toks">
+                    {bestResult.afterTokS.toFixed(1)} <span style={{ fontSize: 13, fontWeight: 600 }}>tok/s</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: '#047857', marginTop: 2 }}>{bestResult.modelLabel}</div>
                 </div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>Baseline measurement</div>
+
+                <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '14px 16px' }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8', textTransform: 'uppercase' }}>
+                    Verified Speedup
+                  </div>
+                  <div style={{ fontSize: 24, fontWeight: 800, color: '#1e3a8a', marginTop: 4 }} data-testid="optimize-speedup-x">
+                    {bestResult.speedupX.toFixed(2)}×
+                  </div>
+                  <div style={{ fontSize: 11, color: '#1d4ed8', marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <Cpu size={11} aria-hidden />
+                    <span>{bestResult.hardwareLabel}</span>
+                  </div>
+                </div>
               </div>
 
-              <div style={{ background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 10, padding: '14px 16px' }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: '#047857', textTransform: 'uppercase' }}>
-                  After (Optimized)
+              {recentImprovements.length > 1 && (
+                <div
+                  data-testid="optimize-recent-improvements"
+                  style={{
+                    marginTop: 12,
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 10,
+                    background: '#f8fafc',
+                    padding: '10px 14px',
+                  }}
+                >
+                  <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', textTransform: 'uppercase', marginBottom: 6 }}>
+                    Recent Measured Improvements
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {recentImprovements.map((row, idx) => (
+                      <div
+                        key={`${row.modelLabel}-${row.updatedAtIso ?? idx}`}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          fontSize: 12,
+                          color: '#0f172a',
+                          paddingTop: idx > 0 ? 6 : 0,
+                          borderTop: idx > 0 ? '1px solid #e2e8f0' : 'none',
+                        }}
+                      >
+                        <span style={{ fontWeight: 700 }}>{row.modelLabel}</span>
+                        <span style={{ color: '#475569' }}>
+                          {row.beforeTokS.toFixed(1)} → <strong style={{ color: '#065f46' }}>{row.afterTokS.toFixed(1)} tok/s</strong>
+                        </span>
+                        <span className="ck-pill ck-pill-l2" style={{ fontSize: 10.5 }}>
+                          {row.speedupX.toFixed(2)}× {row.parityVerified ? '· Parity Verified' : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                <div style={{ fontSize: 24, fontWeight: 800, color: '#065f46', marginTop: 4 }} data-testid="optimize-after-toks">
-                  {bestResult.afterTokS.toFixed(1)} <span style={{ fontSize: 13, fontWeight: 600 }}>tok/s</span>
-                </div>
-                <div style={{ fontSize: 11, color: '#047857', marginTop: 2 }}>{bestResult.modelLabel}</div>
-              </div>
-
-              <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '14px 16px' }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: '#1d4ed8', textTransform: 'uppercase' }}>
-                  Verified Speedup
-                </div>
-                <div style={{ fontSize: 24, fontWeight: 800, color: '#1e3a8a', marginTop: 4 }} data-testid="optimize-speedup-x">
-                  {bestResult.speedupX.toFixed(2)}×
-                </div>
-                <div style={{ fontSize: 11, color: '#1d4ed8', marginTop: 2, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Cpu size={11} aria-hidden />
-                  <span>{bestResult.hardwareLabel}</span>
-                </div>
-              </div>
-            </div>
+              )}
+            </>
           )}
 
           <div
