@@ -213,10 +213,14 @@ def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds
     write_json(directory / 'wave-result.json', result)
 
 
-def _worker_environment():
-    env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+def _worker_environment(*, fresh=False, release=False):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    # Managed waves use the operator's actor. Only release waves pin the model.
+    if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
+        env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
+    env.pop('COCKPIT_RELEASE_TOKEN', None)
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
     return env
@@ -311,13 +315,8 @@ class WaveExecutor:
             fcntl.flock(owner, fcntl.LOCK_EX)
             original = owner.read()
             stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-            if fresh_bluezone.MODE not in spec:
-                env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
-            env.pop('COCKPIT_OPERATOR_TOKEN', None)
-            env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
-            env.pop('COCKPIT_RELEASE_TOKEN', None)
             release = spec.get('release_gate')
+            env = _worker_environment(fresh=fresh, release=bool(release))
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
             launch = {'pass_fds': (lock.fileno(), owner.fileno())}
@@ -325,8 +324,6 @@ class WaveExecutor:
                 from .release_gate.deployment import ROOT
                 env['PYTHONPATH'] = str(ROOT)
                 launch['cwd'] = ROOT
-            env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-            env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:

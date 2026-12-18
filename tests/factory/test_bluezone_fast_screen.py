@@ -932,6 +932,32 @@ def test_failed_stage_receipt_keeps_specific_model_diagnostic(tmp_path, monkeypa
     assert 'private' not in output.read_text()
 
 
+@pytest.mark.parametrize('configured', [None, 'configured-actor'])
+def test_resident_worker_uses_configured_actor_or_default(tmp_path, monkeypatch, configured):
+    if configured is None:
+        monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
+    else:
+        monkeypatch.setenv('FACTORY_ACTOR_MODEL', configured)
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'independent-reviewer')
+    expected = configured or executor.ACTOR_MODEL
+    worker = executor.WaveExecutor(tmp_path)
+    campaign = dict(campaign_id='crun-123456789abc')
+    spec = dict(target_profile='bluezone-sm89', bluezone_resident=True)
+    script = """
+import json, os, sys
+from pathlib import Path
+wave = json.loads(Path(sys.argv[1]).read_text())['wave_id']
+Path(sys.argv[2]).write_text(json.dumps(dict(status='awaiting_lifecycle', wave_id=wave)))
+print(os.environ['FACTORY_ACTOR_MODEL'], os.environ['FACTORY_REVIEW_MODEL'])
+"""
+    worker.run(campaign, 1, spec, [sys.executable, '-c', script])
+    log = tmp_path / 'gui-wave-crun-123456789abc-iter1' / 'worker.log'
+    assert log.read_text().strip() == f'{expected} independent-reviewer'
+    assert executor._worker_environment()['FACTORY_ACTOR_MODEL'] == expected
+    assert executor._worker_environment(fresh=True).get('FACTORY_ACTOR_MODEL') == configured
+    assert executor._worker_environment(release=True)['FACTORY_ACTOR_MODEL'] == executor.ACTOR_MODEL
+
+
 def test_managed_resident_campaign_propagates_only_on_bluezone():
     from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
 
