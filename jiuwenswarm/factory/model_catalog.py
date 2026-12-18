@@ -7,18 +7,63 @@ execution time with zero code or systemd changes.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime as _dt
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
+import math
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 import os
 from pathlib import Path
 import re
 import struct
-from typing import Any, Iterable, Mapping, Sequence
+import threading
+import time
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .contract import atomic_json
 
 MODEL_CATALOG_SCHEMA = 'factory.model-catalog/1'
 MODEL_REGISTRY_SCHEMA = 'factory.model-registry/1'
+
+GGUF_FILE_TYPE_MAP: dict[int, str] = {
+    0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 7: 'Q8_0', 8: 'Q5_0',
+    9: 'Q5_1', 10: 'Q2_K', 11: 'Q3_K_S', 12: 'Q3_K_M', 13: 'Q3_K_L',
+    14: 'Q4_K_S', 15: 'Q4_K_M', 16: 'Q5_K_S', 17: 'Q5_K_M', 18: 'Q6_K',
+    19: 'IQ2_XXS', 20: 'IQ2_XS', 21: 'Q2_K_S', 22: 'IQ3_XS', 23: 'IQ3_XXS',
+    24: 'IQ1_S', 25: 'IQ4_NL', 26: 'IQ3_S', 27: 'IQ3_M', 28: 'IQ2_S',
+    29: 'IQ2_M', 30: 'IQ4_XS', 31: 'IQ1_M', 32: 'BF16', 36: 'TQ1_0',
+    37: 'TQ2_0', 38: 'MXFP4', 39: 'NVFP4', 40: 'Q1_0', 41: 'Q2_0', 42: 'F8_E4M3',
+}
+
+GGML_TYPE_MAP: dict[int, str] = {
+    0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 6: 'Q5_0', 7: 'Q5_1',
+    8: 'Q8_0', 9: 'Q8_1', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K',
+    14: 'Q6_K', 15: 'Q8_K', 16: 'IQ2_XXS', 17: 'IQ2_XS', 18: 'IQ3_XXS',
+    19: 'IQ1_S', 20: 'IQ4_NL', 21: 'IQ3_S', 22: 'IQ2_S', 23: 'IQ4_XS',
+    24: 'I8', 25: 'I16', 26: 'I32', 27: 'I64', 28: 'F64', 29: 'IQ1_M',
+    30: 'BF16', 34: 'TQ1_0', 35: 'TQ2_0', 39: 'MXFP4', 40: 'NVFP4',
+    41: 'Q1_0', 42: 'Q2_0', 43: 'F8_E4M3',
+}
+
+_UNQUANTIZED_GGML_TYPES = frozenset({'F32', 'F16', 'BF16', 'F64', 'I8', 'I16', 'I32', 'I64'})
+_FLOAT_WEIGHT_GGML_TYPES = frozenset({'F16', 'BF16', 'F32'})
+_NON_WEIGHT_TENSOR_TOKENS = (
+    '_norm.weight',
+    'norm.weight',
+    '.bias',
+    'ssm_conv1d',
+    'shortconv.conv',
+    'ffn_gate_inp',
+)
+_REGISTRY_LOCKS_GUARD = threading.Lock()
+_REGISTRY_LOCKS: dict[Path, threading.Lock] = {}
 
 SENSITIVE_TOKENS = (
     'token_embd', 'output', 'attn_', 'shortconv', 'ssm_', 'ffn_gate_inp', 'norm', 'rope',
@@ -165,27 +210,35 @@ def _parse_gguf_header_stdlib(path: Path) -> dict[str, Any]:
     groups = {'routed_moe_experts': 0, 'dense_ffn': 0, 'sensitive_core': 0, 'other': 0}
     expert_patterns: set[str] = set()
     hybrid_hits = 0
-    gguf_version: int | None = None
-    tensor_count = 0
     kv_meta: dict[str, Any] = {}
+    tensor_type_counts: dict[str, int] = {}
+    quant_weight_elems: dict[str, int] = {}
+    quant_weight_counts: dict[str, int] = {}
+    float_weight_elems: dict[str, int] = {}
+    float_weight_counts: dict[str, int] = {}
 
     with path.open('rb') as f:
+        def _read_exact(n: int, label: str) -> bytes:
+            raw = f.read(n)
+            if len(raw) < n:
+                raise ValueError(f'Truncated {label}: {path.name}')
+            return raw
+
         magic = f.read(4)
         if magic != b'GGUF':
             raise ValueError(f'Not a valid GGUF binary (bad magic header): {path.name}')
-        header = f.read(20)
-        if len(header) < 20:
-            raise ValueError(f'Truncated GGUF header: {path.name}')
+        header = _read_exact(20, 'GGUF header')
         gguf_version, tensor_count, kv_count = struct.unpack('<IQQ', header)
+        if gguf_version not in (2, 3):
+            raise ValueError(f'Unsupported GGUF version {gguf_version} (expected 2 or 3): {path.name}')
+        if kv_count > 100_000 or tensor_count > 100_000:
+            raise ValueError(f'GGUF header counts exceed safety bound: {path.name}')
 
         def _read_str() -> str:
-            raw_len = f.read(8)
-            if len(raw_len) < 8:
-                raise EOFError('Truncated GGUF string length')
-            n = struct.unpack('<Q', raw_len)[0]
+            n = struct.unpack('<Q', _read_exact(8, 'GGUF string length'))[0]
             if n > 1_000_000:
                 raise ValueError('GGUF string length exceeds safety bound')
-            return f.read(n).decode('utf-8', errors='replace')
+            return _read_exact(n, 'GGUF string').decode('utf-8', errors='replace')
 
         fixed_fmt = {
             0: '<B', 1: '<b', 2: '<H', 3: '<h', 4: '<I', 5: '<i',
@@ -195,27 +248,32 @@ def _parse_gguf_header_stdlib(path: Path) -> dict[str, Any]:
             0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
         }
 
-        def _read_or_skip_val(vtype: int, keep: bool) -> Any:
+        def _read_or_skip_val(vtype: int, keep: bool, depth: int = 0) -> Any:
+            if depth > 4:
+                raise ValueError('Nested GGUF metadata exceeds depth limit')
             if vtype in fixed_fmt:
                 sz = fixed_size[vtype]
                 if keep:
-                    raw = f.read(sz)
-                    return struct.unpack(fixed_fmt[vtype], raw)[0] if len(raw) == sz else None
+                    return struct.unpack(fixed_fmt[vtype], _read_exact(sz, 'GGUF metadata value'))[0]
+                if f.tell() + sz > size_bytes:
+                    raise ValueError(f'Truncated GGUF metadata value: {path.name}')
                 f.seek(sz, 1)
                 return None
             if vtype == 8:
                 val = _read_str()
                 return val if keep else None
             if vtype == 9:
-                raw_arr = f.read(12)
-                if len(raw_arr) < 12:
-                    raise EOFError('Truncated GGUF array header')
-                elem_type, arr_len = struct.unpack('<IQ', raw_arr)
+                elem_type, arr_len = struct.unpack('<IQ', _read_exact(12, 'GGUF array header'))
                 if elem_type in fixed_size:
-                    f.seek(fixed_size[elem_type] * arr_len, 1)
+                    byte_span = fixed_size[elem_type] * arr_len
+                    if arr_len > 10_000_000 or f.tell() + byte_span > size_bytes:
+                        raise ValueError(f'Truncated or oversize GGUF array: {path.name}')
+                    f.seek(byte_span, 1)
                 else:
-                    for _ in range(min(arr_len, 2_000_000)):
-                        _read_or_skip_val(elem_type, False)
+                    if arr_len > 2_000_000:
+                        raise ValueError('GGUF array length exceeds safety bound')
+                    for _ in range(arr_len):
+                        _read_or_skip_val(elem_type, False, depth + 1)
                 return None
             raise ValueError(f'Unsupported GGUF metadata type: {vtype}')
 
@@ -228,24 +286,40 @@ def _parse_gguf_header_stdlib(path: Path) -> dict[str, Any]:
             '.block_count',
             '.context_length',
         )
-        for _ in range(min(kv_count, 50_000)):
+        for _ in range(kv_count):
             key = _read_str()
-            raw_vt = f.read(4)
-            if len(raw_vt) < 4:
-                break
-            vtype = struct.unpack('<I', raw_vt)[0]
+            vtype = struct.unpack('<I', _read_exact(4, 'GGUF metadata type'))[0]
             keep = key in interesting_suffixes or any(key.endswith(suf) for suf in interesting_suffixes)
             val = _read_or_skip_val(vtype, keep)
             if keep and val is not None:
                 kv_meta[key] = val
 
-        for _ in range(min(tensor_count, 100_000)):
+        for _ in range(tensor_count):
             tname = _read_str()
-            raw_nd = f.read(4)
-            if len(raw_nd) < 4:
-                break
-            ndims = struct.unpack('<I', raw_nd)[0]
-            f.seek(8 * ndims + 4 + 8, 1)
+            ndims = struct.unpack('<I', _read_exact(4, 'GGUF tensor header'))[0]
+            if not (1 <= ndims <= 8):
+                raise ValueError(f'Invalid GGUF tensor dimensions ({ndims}): {path.name}')
+            dims = struct.unpack(f'<{ndims}Q', _read_exact(8 * ndims, 'GGUF tensor dimensions'))
+            ggml_type, _offset = struct.unpack('<IQ', _read_exact(12, 'GGUF tensor type/offset'))
+
+            type_name = GGML_TYPE_MAP.get(ggml_type)
+            type_label = type_name or f'TYPE_{ggml_type}'
+            tensor_type_counts[type_label] = tensor_type_counts.get(type_label, 0) + 1
+            if type_name is not None:
+                elem_count = math.prod(dims)
+                if elem_count <= 0:
+                    elem_count = 1
+                if type_name not in _UNQUANTIZED_GGML_TYPES:
+                    quant_weight_elems[type_name] = quant_weight_elems.get(type_name, 0) + elem_count
+                    quant_weight_counts[type_name] = quant_weight_counts.get(type_name, 0) + 1
+                elif (
+                    type_name in _FLOAT_WEIGHT_GGML_TYPES
+                    and ndims >= 2
+                    and not any(tok in tname for tok in _NON_WEIGHT_TENSOR_TOKENS)
+                ):
+                    float_weight_elems[type_name] = float_weight_elems.get(type_name, 0) + elem_count
+                    float_weight_counts[type_name] = float_weight_counts.get(type_name, 0) + 1
+
             if any(tok in tname for tok in HYBRID_TOKENS):
                 hybrid_hits += 1
             if any(tok in tname for tok in MOE_EXPERT_TOKENS):
@@ -259,6 +333,27 @@ def _parse_gguf_header_stdlib(path: Path) -> dict[str, Any]:
                 groups['dense_ffn'] += 1
             else:
                 groups['other'] += 1
+
+    raw_ftype = kv_meta.get('general.file_type')
+    file_type_id = raw_ftype if isinstance(raw_ftype, int) and not isinstance(raw_ftype, bool) else None
+    if file_type_id is not None and file_type_id in GGUF_FILE_TYPE_MAP:
+        detected_quant = GGUF_FILE_TYPE_MAP[file_type_id]
+        quant_source = 'general.file_type'
+    elif quant_weight_elems:
+        detected_quant = max(
+            quant_weight_elems,
+            key=lambda t: (quant_weight_elems[t], quant_weight_counts[t], t),
+        )
+        quant_source = 'tensor_ggml_type'
+    elif float_weight_elems:
+        detected_quant = max(
+            float_weight_elems,
+            key=lambda t: (float_weight_elems[t], float_weight_counts[t], t),
+        )
+        quant_source = 'tensor_ggml_type'
+    else:
+        detected_quant = _detect_quant_from_name(path.name)
+        quant_source = 'filename' if detected_quant != 'unspecified' else 'unspecified'
 
     expert_count = next((int(v) for k, v in kv_meta.items() if k.endswith('.expert_count') and isinstance(v, int)), 0)
     is_moe = groups['routed_moe_experts'] > 0 or expert_count > 1
@@ -281,13 +376,16 @@ def _parse_gguf_header_stdlib(path: Path) -> dict[str, Any]:
         'tensor_count': tensor_count,
         'gguf_architecture': kv_meta.get('general.architecture'),
         'gguf_name': kv_meta.get('general.name'),
+        'file_type_id': file_type_id,
         'expert_count': expert_count or None,
         'is_moe': is_moe,
         'is_hybrid': is_hybrid,
         'architecture': arch_class,
         'expert_patterns': sorted(expert_patterns),
         'groups': groups,
-        'detected_quant': _detect_quant_from_name(path.name),
+        'tensor_type_counts': dict(sorted(tensor_type_counts.items())),
+        'detected_quant': detected_quant,
+        'quant_source': quant_source,
         'estimated_vram_gb': _estimate_vram_gb(size_gb, arch_class),
     }
 
@@ -326,7 +424,56 @@ def inspect_gguf_metadata(gguf_path: str | Path) -> dict[str, Any]:
     return meta
 
 
-def _load_registry(registry_path: Path) -> list[dict[str, Any]]:
+def _registry_thread_lock(dest: Path) -> threading.Lock:
+    key = dest.expanduser().resolve()
+    with _REGISTRY_LOCKS_GUARD:
+        lock = _REGISTRY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REGISTRY_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _registry_file_lock(dest: Path, *, timeout_s: float = 30.0) -> Iterator[None]:
+    resolved = dest.expanduser().resolve()
+    lock_path = resolved.with_name(f'{resolved.name}.lock')
+    with _registry_thread_lock(resolved):
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        locked = False
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            elif msvcrt is not None:
+                deadline = time.monotonic() + timeout_s
+                delay = 0.002
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f'Timed out waiting for model registry lock: {lock_path}') from None
+                        time.sleep(delay)
+                        delay = min(delay * 1.5, 0.05)
+            yield
+        finally:
+            try:
+                if locked:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)
+
+
+def _load_registry_unlocked(registry_path: Path) -> list[dict[str, Any]]:
     if not registry_path.is_file():
         return []
     try:
@@ -336,6 +483,22 @@ def _load_registry(registry_path: Path) -> list[dict[str, Any]]:
     if isinstance(raw, dict) and isinstance(raw.get('entries'), list):
         return [dict(item) for item in raw['entries'] if isinstance(item, dict)]
     return []
+
+
+def _load_registry(registry_path: Path) -> list[dict[str, Any]]:
+    with _registry_thread_lock(registry_path):
+        return _load_registry_unlocked(registry_path)
+
+
+def _write_registry_atomic(dest: Path, payload: Mapping[str, Any]) -> None:
+    for attempt in range(8):
+        try:
+            atomic_json(dest, payload)
+            return
+        except PermissionError:
+            if os.name != 'nt' or attempt == 7:
+                raise
+            time.sleep(0.01 * (attempt + 1))
 
 
 def register_model_entry(
@@ -427,18 +590,19 @@ def register_model_entry(
         'registered_at_iso': now_iso,
     }
 
-    dest = registry_path or default_registry_path()
-    existing = _load_registry(dest)
-    updated = [
-        row for row in existing
-        if not (row.get('model_id') == model_id and row.get('pack_id') == pack_id)
-    ]
-    updated.append(entry)
-    atomic_json(dest, {
-        'schema': MODEL_REGISTRY_SCHEMA,
-        'updated_at_iso': now_iso,
-        'entries': updated,
-    })
+    dest = (registry_path or default_registry_path()).expanduser().resolve()
+    with _registry_file_lock(dest):
+        existing = _load_registry_unlocked(dest)
+        updated = [
+            row for row in existing
+            if not (row.get('model_id') == model_id and row.get('pack_id') == pack_id)
+        ]
+        updated.append(entry)
+        _write_registry_atomic(dest, {
+            'schema': MODEL_REGISTRY_SCHEMA,
+            'updated_at_iso': now_iso,
+            'entries': updated,
+        })
     return entry
 
 
@@ -754,6 +918,17 @@ def build_model_catalog(
     }
 
 
+def _inspect_quant_or_name(path: Path) -> str:
+    if path.is_file() and path.suffix.lower() == '.gguf':
+        try:
+            detected = str(inspect_gguf_metadata(path).get('detected_quant') or '').strip()
+            if detected and detected != 'unspecified':
+                return detected
+        except (OSError, ValueError):
+            pass
+    return _detect_quant_from_name(path.name)
+
+
 def resolve_model_pack_path(
     *,
     model_id: str | None = None,
@@ -774,6 +949,7 @@ def resolve_model_pack_path(
       3. Backward-compatible fallback to ``FACTORY_BLUEZONE_MODEL`` / default Granite path ONLY
          when no explicit ``model_id`` / ``pack_id`` / ``model_path`` was requested.
     """
+    explicit_quant = None if (weight_quant or '').strip().lower() in {'', 'auto'} else str(weight_quant).strip()
     if model_path:
         p = Path(model_path).expanduser().resolve()
         if not p.is_file():
@@ -781,7 +957,7 @@ def resolve_model_pack_path(
         return p, {
             'model_id': model_id or f'model/{_slug(p.stem)}',
             'pack_id': pack_id or _slug(p.stem),
-            'quant': weight_quant or _detect_quant_from_name(p.name),
+            'quant': explicit_quant or _inspect_quant_or_name(p),
             'source': 'explicit_model_path',
         }
 
@@ -829,7 +1005,13 @@ def resolve_model_pack_path(
                 if not p.is_file():
                     continue
                 p_id = str(pack.get('pack_id') or '').lower()
-                p_quant = str(pack.get('quant') or _detect_quant_from_name(p.name) or '').strip().lower()
+                raw_pack_quant = str(pack.get('quant') or '').strip()
+                resolved_pack_quant = (
+                    raw_pack_quant
+                    if raw_pack_quant and raw_pack_quant.lower() != 'unspecified'
+                    else _inspect_quant_or_name(p)
+                )
+                p_quant = resolved_pack_quant.lower()
                 literal_pid = bool(want_pid and p_id == want_pid)
                 substr_pid = bool(want_pid and not literal_pid and want_pid in p_id)
                 quant_fallback = bool(
@@ -857,7 +1039,7 @@ def resolve_model_pack_path(
                 entry = (score, p, {
                     'model_id': model.get('model_id'),
                     'pack_id': pack.get('pack_id'),
-                    'quant': pack.get('quant') or _detect_quant_from_name(p.name),
+                    'quant': resolved_pack_quant,
                     'source': pack.get('source') or 'catalog',
                 })
                 if literal_pid:
@@ -891,6 +1073,6 @@ def resolve_model_pack_path(
     return fallback, {
         'model_id': 'model/granite-4.0-h-tiny',
         'pack_id': _slug(fallback.stem),
-        'quant': weight_quant or _detect_quant_from_name(fallback.name),
+        'quant': explicit_quant or _inspect_quant_or_name(fallback),
         'source': 'env_default',
     }

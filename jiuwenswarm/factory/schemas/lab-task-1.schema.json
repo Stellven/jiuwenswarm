@@ -112,6 +112,15 @@
               "type": "string"
             }
           },
+          "activation_markers": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
           "notes": {
             "$ref": "#/$defs/text"
           }

@@ -39,8 +39,10 @@ import {
   formatRooflineSubstitution,
   isLabRequestBlocked,
   layoutTaskGraphNodes,
+  matchesBenchmarkScope,
   resolveActiveHardwareProfile,
   rooflineRampPct,
+  scopedWaveCandidates,
   sortModelsForTargetProfile,
 } from '../node_modules/.cache/cockpit-day5/cockpit/cockpitModel.mjs';
 
@@ -833,4 +835,137 @@ test('issue #478: default landing route supports ?view=cockpit escape hatch and 
   assert.equal(rows[0].modelLabel, 'LiquidAI LFM2.5-24B-A2B');
   assert.equal(rows[1].modelLabel, 'IBM Granite-4.0-H-Tiny');
   assert.equal('wave_id' in rows[0], false);
+});
+
+test('non-Granite models (LFM2.5-24B-A2B, Qwen3-14B-Custom) remain visible on bluezone-sm89 when selected or in All scope', () => {
+  const makeWave = (waveId, model, quant, decodeTokS) => ({
+    wave_id: waveId,
+    label: waveId,
+    objective: `Optimize ${model} on bluezone-sm89`,
+    dimension_shape: '4x2x2',
+    target_profile: 'bluezone-sm89',
+    model,
+    parent_winner: null,
+    disjoint: true,
+    tlc_passed: true,
+    updated_at: 1797100000,
+    updated_at_iso: '2026-12-17T10:00:00Z',
+    files: ['wave-handoff.json'],
+    stock_baseline_decode: 200.0,
+    best_candidate_id: `${waveId}_best`,
+    best_quant: quant,
+    best_decode_tok_s: decodeTokS,
+    best_speedup_x: 1.25,
+    best_vram_mib: 12800,
+    evaluated_count: 1,
+    total_candidates: 1,
+    pruned_count: 0,
+    candidates: [
+      {
+        id: `${waveId}_best`,
+        quant,
+        target_profile: 'bluezone-sm89',
+        model,
+        control: false,
+        evaluated: true,
+        decode_tok_s: decodeTokS,
+        ttft_ms: 48.0,
+        ttft_provenance: clientTiming,
+        vram_peak_mib: 12800,
+        speedup_x: 1.25,
+        ci95: [1.2, 1.3],
+        comparison_baseline: 'GPU stock',
+        comparison_text: '1.250x',
+        parity: true,
+        stage1: true,
+        eligible: true,
+        is_pareto: true,
+        stack: { C: 'fused_moe', D: quant, R: 'cuda_graph' },
+        source: `${waveId}-leaderboard.json`,
+      },
+    ],
+    pruned_decisions: [],
+  });
+
+  const lfmWave = makeWave('wave-lfm25-01', 'LFM2.5-24B-A2B', 'Q4_K_M', 284.5);
+  const qwenWave = makeWave('wave-qwen3-01', 'Qwen3-14B-Custom', 'Q5_K_M', 72.4);
+  const unknownWave = makeWave('wave-unknown-01', 'unknown', 'Q4_K_M', 999.0);
+
+  const lfmOnlySnap = {
+    loops: { lab: { targets: [] } },
+    live_benchmark: { series: [] },
+    cdr_waves: {
+      active_profile: {
+        target_profile: 'bluezone-sm89',
+        model: 'LFM2.5-24B-A2B',
+        source: 'wave:wave-lfm25-01',
+      },
+      waves: [lfmWave, unknownWave],
+      carryover_progression: [],
+    },
+  };
+
+  const resolvedLfm = resolveActiveHardwareProfile(lfmOnlySnap);
+  assert.equal(resolvedLfm.hasBluezoneWaves, true);
+  assert.equal(resolvedLfm.profile.id, 'bluezone-sm89');
+  assert.equal(resolvedLfm.profile.model, 'LFM2.5-24B-A2B');
+  assert.equal(matchesBenchmarkScope(lfmWave, resolvedLfm.profile), true);
+  assert.equal(matchesBenchmarkScope({ target_profile: 'bluezone-sm89', model: 'model/lfm2.5-24b-a2b' }, resolvedLfm.profile), true);
+  assert.equal(matchesBenchmarkScope(unknownWave, resolvedLfm.profile), false);
+  assert.equal(matchesBenchmarkScope({ target_profile: 'bluezone-sm89', model: 'Different Granite Model' }, HARDWARE_MODEL_PROFILES['bluezone-sm89']), false);
+  assert.equal(scopedWaveCandidates(lfmWave, resolvedLfm.profile).length, 1);
+
+  const lfmGeom = computeWaveDualLogLogRoofline(lfmOnlySnap.cdr_waves.waves, resolvedLfm.profile);
+  assert.equal(lfmGeom.points.length, 1);
+  assert.equal(lfmGeom.points[0].candidate.id, 'wave-lfm25-01_best');
+  assert.ok(lfmGeom.points[0].ceilingTokS > 0 && Number.isFinite(lfmGeom.points[0].ceilingTokS));
+
+  const lfmTraj = buildHillClimbTrajectory(lfmOnlySnap.cdr_waves.waves, resolvedLfm.profile);
+  assert.equal(lfmTraj.points.length, 1);
+  assert.equal(lfmTraj.points[0].model, 'LFM2.5-24B-A2B');
+
+  // Even without active_profile hint, a custom registered model on bluezone-sm89 must stay visible
+  const qwenNoHintSnap = {
+    loops: { lab: { targets: [] } },
+    live_benchmark: { series: [] },
+    cdr_waves: {
+      active_profile: null,
+      waves: [qwenWave],
+      carryover_progression: [],
+    },
+  };
+  const resolvedQwen = resolveActiveHardwareProfile(qwenNoHintSnap);
+  assert.equal(resolvedQwen.hasBluezoneWaves, true);
+  assert.equal(resolvedQwen.profile.id, 'bluezone-sm89');
+  assert.equal(resolvedQwen.profile.model, 'Qwen3-14B-Custom');
+  assert.equal(scopedWaveCandidates(qwenWave, resolvedQwen.profile).length, 1);
+  const qwenGeom = computeWaveDualLogLogRoofline([qwenWave], resolvedQwen.profile);
+  assert.equal(qwenGeom.points.length, 1);
+  assert.equal(qwenGeom.points[0].quantKey, 'Q5_K_M');
+
+  // Selecting All/Any scope includes both LFM2.5 and custom Qwen3 while excluding unknown
+  const mixedSnap = {
+    loops: { lab: { targets: [] } },
+    live_benchmark: { series: [] },
+    cdr_waves: {
+      active_profile: {
+        target_profile: 'bluezone-sm89',
+        model: 'Granite-4.0-H-Tiny',
+        source: 'wave:granite',
+      },
+      waves: [lfmWave, qwenWave, unknownWave],
+      carryover_progression: [],
+    },
+  };
+  const resolvedAll = resolveActiveHardwareProfile(mixedSnap, 'bluezone-sm89', { modelOverride: '*' });
+  assert.equal(matchesBenchmarkScope(lfmWave, resolvedAll.profile), true);
+  assert.equal(matchesBenchmarkScope(qwenWave, resolvedAll.profile), true);
+  assert.equal(matchesBenchmarkScope(unknownWave, resolvedAll.profile), false);
+  assert.equal(matchesBenchmarkScope(lfmWave, HARDWARE_MODEL_PROFILES['bluezone-sm89'], '*'), true);
+  assert.equal(matchesBenchmarkScope(qwenWave, HARDWARE_MODEL_PROFILES['bluezone-sm89'], 'Qwen3-14B-Custom'), true);
+  const allGeom = computeWaveDualLogLogRoofline(mixedSnap.cdr_waves.waves, resolvedAll.profile);
+  assert.deepEqual(
+    allGeom.points.map((p) => p.candidate.id),
+    ['wave-lfm25-01_best', 'wave-qwen3-01_best'],
+  );
 });

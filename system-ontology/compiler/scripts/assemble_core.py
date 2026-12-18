@@ -128,6 +128,50 @@ def extract_execution_constraints(req, grd=None):
     return exec_c or None
 
 
+def _request_delivery(req):
+    pinned = {}
+    for src in (req.get('compile_options'), req):
+        if not isinstance(src, dict):
+            continue
+        if isinstance(src.get('delivery_mode'), str) and src['delivery_mode'].strip() and 'mode' not in pinned:
+            pinned['mode'] = src['delivery_mode'].strip()
+        if type(src.get('delivery_count')) is int and 'min_deliveries' not in pinned and 'max_deliveries' not in pinned:
+            pinned['min_deliveries'] = src['delivery_count']
+            pinned['max_deliveries'] = src['delivery_count']
+            pinned.setdefault('distinct', True)
+        if type(src.get('min_deliveries')) is int and 'min_deliveries' not in pinned:
+            pinned['min_deliveries'] = src['min_deliveries']
+        if type(src.get('max_deliveries')) is int and 'max_deliveries' not in pinned:
+            pinned['max_deliveries'] = src['max_deliveries']
+    grounding = req.get('grounding')
+    if isinstance(grounding, dict) and isinstance(grounding.get('delivery'), dict) and grounding['delivery']:
+        pinned.update(grounding['delivery'])
+    if isinstance(req.get('delivery'), dict) and req['delivery']:
+        pinned.update(req['delivery'])
+    return pinned or None
+
+
+def _delivery_pin_errors(req_delivery, dec_delivery):
+    issues = []
+    if 'mode' in req_delivery and 'mode' in dec_delivery and dec_delivery['mode'] != req_delivery['mode']:
+        issues.append(('/delivery/mode', f'cannot override pinned delivery.mode {req_delivery["mode"]!r} with {dec_delivery["mode"]!r}'))
+    if req_delivery.get('distinct') is True and 'distinct' in dec_delivery and dec_delivery['distinct'] is not True:
+        issues.append(('/delivery/distinct', 'cannot weaken pinned delivery.distinct=true'))
+    rmin, rmax = req_delivery.get('min_deliveries'), req_delivery.get('max_deliveries')
+    dmin, dmax = dec_delivery.get('min_deliveries'), dec_delivery.get('max_deliveries')
+    if type(rmin) is int:
+        if type(dmin) is int and dmin < rmin:
+            issues.append(('/delivery/min_deliveries', f'cannot lower pinned min_deliveries ({rmin}) to {dmin}'))
+        if type(dmax) is int and dmax < rmin:
+            issues.append(('/delivery/max_deliveries', f'max_deliveries ({dmax}) is below pinned min_deliveries ({rmin})'))
+    if type(rmax) is int:
+        if type(dmax) is int and dmax > rmax:
+            issues.append(('/delivery/max_deliveries', f'cannot raise pinned max_deliveries ({rmax}) to {dmax}'))
+        if type(dmin) is int and dmin > rmax:
+            issues.append(('/delivery/min_deliveries', f'min_deliveries ({dmin}) exceeds pinned max_deliveries ({rmax})'))
+    return issues
+
+
 def arm_is_text(arm_id, arm=None):
     if isinstance(arm, dict) and arm.get('role') and arm.get('is'):
         return arm['is']
@@ -770,10 +814,18 @@ def assemble_contract(onto_dir, target_id, request_path, decision_path, out_path
         if 'parent_winner' in exec_c and (pw_err := parent_winner_error(exec_c['parent_winner'])):
             return False, [f'[GROUNDING] /execution_constraints/parent_winner: {pw_err}']
     prov_sec = dict(facts['provenance'])
-    req_delivery = req.get('delivery') if isinstance(req.get('delivery'), dict) and req['delivery'] else None
-    if req_delivery is None and isinstance(req.get('grounding'), dict) and isinstance(req['grounding'].get('delivery'), dict) and req['grounding']['delivery']:
-        req_delivery = req['grounding']['delivery']
-    delivery_sec = dict(dec['delivery']) if 'delivery' in dec else (dict(req_delivery) if req_delivery else None)
+    req_delivery = _request_delivery(req)
+    if req_delivery and 'delivery' in dec:
+        pin_errs = _delivery_pin_errors(req_delivery, dec['delivery'])
+        if pin_errs:
+            return False, [f'[DELIVERY] {p}: {m}' for p, m in pin_errs]
+        delivery_sec = {**req_delivery, **dec['delivery']}
+    elif 'delivery' in dec:
+        delivery_sec = dict(dec['delivery'])
+    elif req_delivery:
+        delivery_sec = dict(req_delivery)
+    else:
+        delivery_sec = None
     if delivery_sec is not None:
         d_errs = delivery_problems(delivery_sec)
         if d_errs:

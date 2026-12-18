@@ -1493,7 +1493,10 @@ def _task_bundle(task_input, compiled, contract_path, plan_path, execution_model
         **({'source_repository': str(engine['repository'])} if engine.get('repository') else {}),
         **({'source_intent_id': str(intent_run_id), 'intent_run_id': str(intent_run_id)} if intent_run_id else {}),
     )
-    constraints: dict = dict(owned_checkout_only=True, **matrix_wave_options(task_input.get('execution_constraints')))
+    constraints: dict = dict(
+        owned_checkout_only=True,
+        **matrix_wave_options(task_input.get('execution_constraints'), task_input=task_input),
+    )
     if dinfo['source_only']:
         constraints['lab_delivery'] = 'custody'
     if dinfo['declared'] or dinfo['source_only']:
