@@ -671,5 +671,3 @@ def test_tlc_command_and_child_env_isolate_java_io_tmpdir(tmp_path: Path, monkey
     assert env_a['TEMP'] == str(sub_a)
     assert '-Djava.io.tmpdir=/shared/tmp' not in env_a.get('JAVA_TOOL_OPTIONS', '')
     assert '-XX:+UseG1GC' in env_a.get('JAVA_TOOL_OPTIONS', '')
-
-

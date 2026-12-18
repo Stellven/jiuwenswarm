@@ -16,12 +16,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from jiuwenswarm.factory.contract import atomic_json
 from jiuwenswarm.factory.reviewer_preflight import ReviewerPreflightError
-from jiuwenswarm.factory import lab_mailbox, tla_check
+from jiuwenswarm.factory import lab_mailbox, preflight as factory_preflight, tla_check
 from jiuwenswarm.factory.cc_catalog import (
     build_cc_factory_catalog,
     ingest_external_repo_recipe,
@@ -37,6 +37,8 @@ from jiuwenswarm.factory.cockpit_adapters import (
     ContinuousRunController,
     FactoryLoopAdapter,
     LabBridgeAdapter,
+    ORDERED_KV_CACHES,
+    ORDERED_WEIGHT_QUANTS,
     RsiBridgeAdapter,
     public_cockpit_value,
 )
@@ -102,13 +104,18 @@ class FactoryCockpitService:
         rsi_adapter: RsiBridgeAdapter | None = None,
         slot_registry: SlotRegistry | None = None,
         wave_executor: Any = None,
+        live_run_root: str | Path | None = None,
     ):
+        resolved_live_root = live_run_root if live_run_root is not None else (
+            wave_executor.root if wave_executor is not None else None
+        )
         self.factory_adapter = FactoryLoopAdapter(
             intent_service=intent_service,
             planner_service=planner_service,
             scheduler_service=scheduler_service,
             factory_service=factory_service,
             extra_store_dirs=[wave_executor.root] if wave_executor is not None else None,
+            live_run_root=resolved_live_root,
         )
         self.lab_adapter = lab_adapter or LabBridgeAdapter()
         self.rsi_adapter = rsi_adapter or RsiBridgeAdapter()
@@ -129,6 +136,10 @@ class FactoryCockpitService:
 
     def snapshot(self) -> dict[str, Any]:
         return self.aggregator.snapshot()
+
+    def preflight(self) -> dict[str, Any]:
+        report = factory_preflight.run_preflight()
+        return public_cockpit_value(report, extra_secrets=self._secrets())
 
     def lineage(self, ref_id: str) -> dict[str, Any]:
         try:
@@ -268,19 +279,39 @@ class FactoryCockpitService:
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from None
 
+    def wave_candidates(self, wave_id: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        try:
+            payload = self.factory_adapter.wave_candidates_page(wave_id, offset=offset, limit=limit)
+            return public_cockpit_value(payload, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    def wave_matrix(self, wave_id: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        try:
+            payload = self.factory_adapter.wave_matrix_page(wave_id, offset=offset, limit=limit)
+            return public_cockpit_value(payload, extra_secrets=self._secrets())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from None
+
     def wave_benchmark_row(self, wave_id: str, filename: str, row: int):
         # Return the same public projection used by the charts. Raw results files
         # can contain runner environment and request content.
-        waves = self.factory_adapter._scan_cdr_waves()['waves']
-        for wave in waves:
-            if wave['wave_id'] != wave_id:
-                continue
-            for candidate in wave['candidates']:
-                provenance = candidate['benchmark_provenance']
-                if provenance['receipt'] == filename and provenance['row'] == row:
-                    return public_cockpit_value({
-                        'wave_id': wave_id, 'receipt': filename, 'row': row, 'result': candidate,
-                    }, extra_secrets=self._secrets())
+        self.factory_adapter._scan_cdr_waves()
+        candidates = self.factory_adapter._wave_all_candidates.get(wave_id)
+        if candidates is None:
+            waves = self.factory_adapter._scan_cdr_waves()['waves']
+            wave = next((w for w in waves if w['wave_id'] == wave_id), None)
+            candidates = wave['candidates'] if wave else []
+        for candidate in candidates:
+            provenance = candidate['benchmark_provenance']
+            if provenance['receipt'] == filename and provenance['row'] == row:
+                return public_cockpit_value({
+                    'wave_id': wave_id, 'receipt': filename, 'row': row, 'result': candidate,
+                }, extra_secrets=self._secrets())
         raise HTTPException(404, 'Benchmark receipt row is unavailable')
 
     def _cc_factory_store_home(self) -> Path:
@@ -315,13 +346,17 @@ class FactoryCockpitService:
         return default_registry_path(roots)
 
     def models_catalog(self) -> dict[str, Any]:
-        payload = build_model_catalog(registry_path=self._model_registry_path())
+        payload = dict(build_model_catalog(registry_path=self._model_registry_path()))
+        payload['supported_quants'] = list(ORDERED_WEIGHT_QUANTS)
+        payload['supported_kv_caches'] = list(ORDERED_KV_CACHES)
         return public_cockpit_value(payload, extra_secrets=self._secrets())
 
     def register_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             entry = register_model_entry(payload, registry_path=self._model_registry_path())
-            catalog = build_model_catalog(registry_path=self._model_registry_path())
+            catalog = dict(build_model_catalog(registry_path=self._model_registry_path()))
+            catalog['supported_quants'] = list(ORDERED_WEIGHT_QUANTS)
+            catalog['supported_kv_caches'] = list(ORDERED_KV_CACHES)
             return public_cockpit_value({
                 'ok': True,
                 'entry': entry,
@@ -557,6 +592,7 @@ def attach_cockpit_routes(
     rsi_adapter: RsiBridgeAdapter | None = None,
     slot_registry: SlotRegistry | None = None,
     wave_executor: Any = None,
+    live_run_root: str | Path | None = None,
 ) -> FactoryCockpitService:
     """Mount the 3-Loop Cockpit BFF routes under ``/api/factory/cockpit``."""
     resolved_service = service or FactoryCockpitService(
@@ -568,6 +604,7 @@ def attach_cockpit_routes(
         rsi_adapter=rsi_adapter,
         slot_registry=slot_registry,
         wave_executor=wave_executor,
+        live_run_root=live_run_root,
     )
 
     async def call(fn, *args):
@@ -584,6 +621,10 @@ def attach_cockpit_routes(
     @app.get(PREFIX + '/snapshot')
     async def cockpit_snapshot():
         return await call(resolved_service.snapshot)
+
+    @app.get(PREFIX + '/preflight')
+    async def cockpit_preflight():
+        return await call(resolved_service.preflight)
 
     @app.get(PREFIX + '/lineage/{ref_id}')
     async def cockpit_lineage(ref_id: str):
@@ -672,6 +713,22 @@ def attach_cockpit_routes(
     @app.get(PREFIX + '/waves/{wave_id}/cdr')
     async def cockpit_wave_cdr_report(wave_id: str):
         return await call(resolved_service.wave_cdr_report, wave_id)
+
+    @app.get(PREFIX + '/waves/{wave_id}/candidates')
+    async def cockpit_wave_candidates(
+        wave_id: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(100, ge=1, le=500),
+    ):
+        return await call(lambda: resolved_service.wave_candidates(wave_id, offset=offset, limit=limit))
+
+    @app.get(PREFIX + '/waves/{wave_id}/matrix')
+    async def cockpit_wave_matrix(
+        wave_id: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(100, ge=1, le=500),
+    ):
+        return await call(lambda: resolved_service.wave_matrix(wave_id, offset=offset, limit=limit))
 
     @app.get(PREFIX + '/waves/{wave_id}/artifact/{filename:path}')
     async def cockpit_wave_artifact(wave_id: str, filename: str, row: int | None = None):

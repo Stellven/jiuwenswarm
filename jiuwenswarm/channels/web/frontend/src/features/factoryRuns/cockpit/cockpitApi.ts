@@ -408,6 +408,9 @@ export interface CdrWaveSummary {
   wave_id: string;
   status?: 'running' | 'completed' | 'failed';
   label: string;
+  display_title?: string;
+  historical?: boolean;
+  root_scope?: 'live' | 'historical' | string;
   campaign_group?: string | null;
   objective: string;
   dimension_shape: string;
@@ -433,6 +436,8 @@ export interface CdrWaveSummary {
   cumulative_deliveries?: number;
   evaluated_count: number;
   total_candidates: number;
+  candidates_preview_count?: number;
+  candidates_truncated?: boolean;
   pruned_count: number;
   cc_actions?: CdrWaveCcAction[];
   ir_artifacts?: CdrWaveArtifactRef[];
@@ -444,6 +449,8 @@ export interface CdrWaveSummary {
 export interface CdrWaveProgressionPoint {
   wave_id: string;
   label: string;
+  display_title?: string;
+  historical?: boolean;
   campaign_group?: string | null;
   dimension_shape: string;
   parent_winner: string | null;
@@ -544,6 +551,9 @@ export interface ModelBridgeDiagnostic {
 export interface ContinuousRunCampaign {
   schema: string;
   campaign_id: string;
+  display_title?: string;
+  historical?: boolean;
+  root_scope?: 'live' | 'historical' | string;
   prompt: string;
   target_profile: string;
   dimension_shape: string | { C: number; D: number; R: number };
@@ -557,13 +567,14 @@ export interface ContinuousRunCampaign {
   model_path?: string | null;
   carry_over_best: boolean;
   initial_parent_winner: string | null;
-  status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | string;
+  status: 'running' | 'stopping_after_current' | 'stopped_gracefully' | 'completed' | 'failed' | 'clarification_required' | string;
   phase?: string | null;
   observed?: boolean;
   current_iteration: number;
   completed_iterations: number;
   report_sha256?: string | null;
   error?: string | null;
+  error_id?: string | null;
   batch_progress?: ContinuousRunBatchProgress | null;
   bridge_diagnostic?: ModelBridgeDiagnostic | null;
   stop_after_current: boolean;
@@ -878,7 +889,8 @@ const candidate = fields({
 } satisfies FieldChecks<CdrWaveCandidate>);
 const artifact = fields({ name: string, kind: string, label: string, scope: optional(string) });
 const waveDisplay = {
-  wave_id: string, label: string, dimension_shape: string, target_profile: string, model: string,
+  wave_id: string, label: string, display_title: optionalText, historical: optional(boolean), root_scope: optionalText,
+  dimension_shape: string, target_profile: string, model: string,
   campaign_group: optionalText,
   parent_winner: nullable(string), best_candidate_id: nullable(string), best_quant: nullable(string),
   best_decode_tok_s: nullable(number), best_speedup_x: nullable(number), best_vram_mib: nullable(number),
@@ -892,7 +904,9 @@ const waveDisplay = {
 const cdrWaves = fields({
   active_profile: nullable(fields({ target_profile: string, model: string, source: string })),
   waves: list(fields({
-    ...waveDisplay, files: list(string), total_candidates: number, candidates: list(candidate),
+    ...waveDisplay, files: list(string), total_candidates: number,
+    candidates_preview_count: optional(number), candidates_truncated: optional(boolean),
+    candidates: list(candidate),
     pruned_decisions: list(fields({ kind: string, candidate_id: string, reason: string })),
   })),
   carryover_progression: list(fields({
@@ -1131,9 +1145,12 @@ export interface WaveCdrReportPayload {
   schema?: string;
   source: 'cdr_report' | 'wave_fallback';
   wave_id: string;
+  display_title?: string;
+  historical?: boolean;
   target_profile?: string;
   status?: string;
   deliveries_budget: number;
+  total_matrix?: number;
   dimension_shape?: string;
   disjoint_globs_verified?: boolean | null;
   slots: CdrSlotSummary[];
@@ -1152,6 +1169,68 @@ export interface WaveCdrReportPayload {
       status?: string;
     }>;
   };
+}
+
+export interface WaveCandidatesPagePayload {
+  wave_id: string;
+  display_title?: string;
+  historical?: boolean;
+  offset: number;
+  limit: number;
+  total: number;
+  total_candidates: number;
+  has_more: boolean;
+  next_offset: number | null;
+  candidates: CdrWaveCandidate[];
+}
+
+export interface WaveMatrixPagePayload {
+  wave_id: string;
+  display_title?: string;
+  historical?: boolean;
+  source?: 'cdr_report' | 'wave_fallback' | string;
+  offset: number;
+  limit: number;
+  total: number;
+  has_more: boolean;
+  next_offset: number | null;
+  matrix: CdrMatrixRow[];
+}
+
+export interface CockpitPreflightCheck {
+  id: 'java' | 'tla2tools' | 'ontology' | 'model_endpoint' | string;
+  label: string;
+  status: 'ok' | 'missing' | 'invalid' | 'unreachable' | 'unconfigured' | string;
+  ok: boolean;
+  required: boolean;
+  source?: string;
+  resolved?: string | null;
+  version?: string | null;
+  summary: string;
+  remediation?: string | null;
+  error_code?: string | null;
+}
+
+export interface CockpitPreflightRemediation {
+  id: string;
+  code?: string | null;
+  title: string;
+  status: string;
+  message: string;
+  action: string;
+}
+
+export interface CockpitPreflightPayload {
+  schema: string;
+  ok: boolean;
+  status: 'ready' | 'action_required' | string;
+  platform?: string;
+  checked_at?: number;
+  checked_at_iso?: string | null;
+  summary: string;
+  blocking_issues: CockpitPreflightCheck[];
+  checks: CockpitPreflightCheck[];
+  remediations: CockpitPreflightRemediation[];
 }
 
 export interface CcIngestPreviewPayload {
@@ -1272,6 +1351,8 @@ export interface CockpitModelCatalogPayload {
   generated_at_iso: string;
   targets: CockpitTargetCatalogEntry[];
   models: CockpitModelEntry[];
+  supported_quants?: string[];
+  supported_kv_caches?: string[];
 }
 
 export interface RegisterModelPayload {
@@ -1365,16 +1446,17 @@ export const cockpitApi = {
     target_profile: string;
     iterations_k: number;
     deliveries_per_run: number;
-    dimension_shape: string | { C: number; D: number; R: number };
+    dimension_shape?: string | { C: number; D: number; R: number };
     carry_over_best: boolean;
     initial_parent_winner?: string | null;
     profile_tier?: 'auto' | 'tier3a' | 'tier3b';
     finalists?: 1 | 3;
-    weight_quant?: 'Q4_K_M' | 'Q2_K' | 'IQ2_XS' | 'MXFP4';
-    kv_cache?: 'f16' | 'q8_0' | 'q4_0';
+    weight_quant?: string;
+    kv_cache?: string;
     model_id?: string;
     pack_id?: string;
     model_path?: string;
+    intent_only?: boolean;
   }, freshBluezone = false): Promise<{ ok: boolean; status: number; campaign?: ContinuousRunCampaign; detail?: string; message?: string }> {
     const path = '/api/factory/cockpit/continuous-runs';
     const resp = await fetch(apiUrl(freshBluezone ? `${path}/fresh-bluezone` : path), {
@@ -1439,6 +1521,34 @@ export const cockpitApi = {
 
   async getWaveCdrReport(waveId: string, signal?: AbortSignal): Promise<WaveCdrReportPayload> {
     return fetchJson<WaveCdrReportPayload>(`/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/cdr`, { signal });
+  },
+
+  async fetchWaveCandidates(
+    waveId: string,
+    options: { offset?: number; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<WaveCandidatesPagePayload> {
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+    return fetchJson<WaveCandidatesPagePayload>(
+      `/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/candidates?offset=${offset}&limit=${limit}`,
+      { signal: options.signal },
+    );
+  },
+
+  async fetchWaveMatrix(
+    waveId: string,
+    options: { offset?: number; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<WaveMatrixPagePayload> {
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)));
+    return fetchJson<WaveMatrixPagePayload>(
+      `/api/factory/cockpit/waves/${encodeURIComponent(waveId)}/matrix?offset=${offset}&limit=${limit}`,
+      { signal: options.signal },
+    );
+  },
+
+  async fetchCockpitPreflight(signal?: AbortSignal): Promise<CockpitPreflightPayload> {
+    return fetchJson<CockpitPreflightPayload>('/api/factory/cockpit/preflight', { signal });
   },
 
   async getCcFactoryCatalog(signal?: AbortSignal): Promise<CcFactoryCatalogPayload> {
@@ -1588,3 +1698,7 @@ export const cockpitApi = {
     }
   },
 };
+
+export const fetchWaveCandidates = cockpitApi.fetchWaveCandidates.bind(cockpitApi);
+export const fetchWaveMatrix = cockpitApi.fetchWaveMatrix.bind(cockpitApi);
+export const fetchCockpitPreflight = cockpitApi.fetchCockpitPreflight.bind(cockpitApi);

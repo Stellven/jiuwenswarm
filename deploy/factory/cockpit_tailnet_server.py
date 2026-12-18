@@ -38,7 +38,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from jiuwenswarm.factory.agent_runtime import read_api_key
 from jiuwenswarm.factory.cockpit_adapters import LabBridgeAdapter, RsiBridgeAdapter
-from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+try:
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor
+except ImportError:  # Windows host without POSIX fcntl (read-only / preflight mode still works)
+    WaveExecutor = None  # type: ignore[assignment,misc]
 from jiuwenswarm.gateway.channel_manager.web.factory_cockpit_http import attach_cockpit_routes
 from jiuwenswarm.gateway.channel_manager.web.factory_http import FactoryHttpService
 from jiuwenswarm.gateway.channel_manager.web.factory_intent_http import FactoryIntentService
@@ -180,7 +183,15 @@ def create_cockpit_app(
         operator_token = read_api_key('COCKPIT_OPERATOR_TOKEN').strip()
     expected_auth = b64encode(f'operator:{operator_token}'.encode()) if operator_token else None
     thin_remote_proxy = bool(remote_cockpit_proxy and studio)
-    wave_executor = None if (read_only or thin_remote_proxy) else WaveExecutor()
+    if read_only or thin_remote_proxy:
+        wave_executor = None
+    else:
+        if WaveExecutor is None:
+            raise RuntimeError(
+                'WaveExecutor requires POSIX fcntl support; run in read-only mode on Windows '
+                'or deploy writable Cockpit on Linux.'
+            )
+        wave_executor = WaveExecutor()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -225,11 +236,28 @@ def create_cockpit_app(
         os.environ['FACTORY_EXTRA_SCHEDULER_HOMES'] = os.pathsep.join(extra_roots)
 
     if not thin_remote_proxy:
+        live_root_env = (os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT') or '').strip()
+        live_run_root: Path | None = (
+            Path(live_root_env).expanduser().resolve()
+            if live_root_env
+            else (wave_executor.root if wave_executor is not None else None)
+        )
+        # Issue #454: Anchor active live Intent/Planner views on FACTORY_CONTINUOUS_RUN_ROOT when
+        # explicit FACTORY_INTENT_ROOT / FACTORY_PLANNER_ROOT overrides are absent, so stale
+        # historical ~/.jiuwenswarm smoke runs never crowd out live waves.
+        intent_root: Path | None = None
+        planner_root: Path | None = None
+        if live_run_root is not None:
+            if not (os.environ.get('FACTORY_INTENT_ROOT') or '').strip():
+                intent_root = live_run_root / 'factory-intent'
+            if not (os.environ.get('FACTORY_PLANNER_ROOT') or '').strip():
+                planner_root = live_run_root / 'factory-planner'
+
         # Pure service instances read configured FACTORY_*_ROOT directories without invoking
         # production_studio.attach(app), so they never conflict with factory-production-studio.service.
         factory_service = FactoryHttpService()
-        intent_service = FactoryIntentService()
-        planner_service = FactoryPlannerService()
+        intent_service = FactoryIntentService(root=intent_root)
+        planner_service = FactoryPlannerService(root=planner_root, intent_root=intent_root)
         scheduler_service = FactorySchedulerService(factory_service=factory_service)
         scheduler_service.bind_factory_service(factory_service)
 
@@ -252,6 +280,7 @@ def create_cockpit_app(
             lab_adapter=lab_adapter,
             rsi_adapter=rsi_adapter,
             wave_executor=wave_executor,
+            live_run_root=live_run_root,
         )
         if release_gate:
             from jiuwenswarm.factory.release_gate.http import attach_release

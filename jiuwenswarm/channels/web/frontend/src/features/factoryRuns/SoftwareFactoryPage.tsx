@@ -85,15 +85,16 @@ function parseOptionalDeliveryBound(
 function parseOptionalDimensionShape(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  const xMatch = trimmed.match(/^([1-9]\d*)\s*[xX×]\s*([1-9]\d*)\s*[xX×]\s*([1-9]\d*)$/);
-  if (xMatch) {
-    return `${xMatch[1]}x${xMatch[2]}x${xMatch[3]}`;
+  if (trimmed.toLowerCase() === 'auto') return 'auto';
+  const parts = trimmed.split(/\s*(?:[xX×]|\s+)\s*/).filter(Boolean);
+  if (parts.length >= 2 && parts.length <= 8 && parts.every((p) => /^[1-9]\d*$/.test(p))) {
+    const product = parts.reduce((acc, p) => acc * Number(p), 1);
+    if (Number.isSafeInteger(product) && product >= 1 && product <= MAX_INTENT_DELIVERIES) {
+      return parts.join('x');
+    }
+    throw new Error(`dimension_shape total combinations must be between 1 and ${MAX_INTENT_DELIVERIES}`);
   }
-  const spaceMatch = trimmed.match(/^([1-9]\d*)\s+([1-9]\d*)\s+([1-9]\d*)$/);
-  if (spaceMatch) {
-    return `${spaceMatch[1]}x${spaceMatch[2]}x${spaceMatch[3]}`;
-  }
-  throw new Error('dimension_shape must be three positive integers like 4x4x4');
+  throw new Error('dimension_shape must be "auto" or positive integers like CxDxR (e.g. 4x2x2 or auto)');
 }
 
 function mergeOfficialPresets(serverPresets: IntentPreset[]): IntentPreset[] {
@@ -167,15 +168,13 @@ const DEFAULT_OFFICIAL_PRESETS: IntentPreset[] = [
     slug: 'granite-4-0-h-tiny-bluezone-cdr',
     title: 'Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER)',
     source: 'prompt_preset',
-    text: 'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches, run up to 64 deliveries across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
+    text: 'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
     objective:
-      'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches, run up to 64 deliveries across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
+      'Optimize our llama.cpp inference engine for Granite-4.0-H-Tiny on Bluezone (bluezone-sm89, 2× RTX 4080 SUPER) to maximize decode throughput while minimizing peak VRAM and preserving greedy output parity on lossless f16 KV cache (and output quality on quantized KV cache). Keep every optimization off by default behind opt-in switches across Compute, Data, and Runtime combinations, and start from baseline llama.cpp.',
     target: 'spec/granite-4.0-h-tiny-on-bluezone-sm89/target',
     repo: 'https://github.com/ggml-org/llama.cpp',
     revision: '9048bad8d6e3a0f9f1726e238e451181c7e02613',
-    min_deliveries: 1,
-    max_deliveries: 64,
-    dimension_shape: '4x4x4',
+    dimension_shape: 'auto',
   },
 ];
 
@@ -1234,19 +1233,19 @@ function IntentCompilerStage({
                   step={1}
                   className="sf-meta-input"
                   value={requestFields.maxDeliveries}
-                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (e.g. 64)'}
+                  placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (1–4096, default auto)'}
                   onChange={(e) => editField('maxDeliveries', e.target.value)}
                   data-testid="sf-intent-max-deliveries-input"
                 />
               </label>
             </div>
             <label className="factory-planner-field">
-              <span>Dimension Shape (C×D×R, optional)</span>
+              <span>Dimension Shape (auto or C×D×R, optional)</span>
               <input
                 type="text"
                 className="sf-meta-input"
                 value={requestFields.dimensionShape}
-                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (e.g. 4x4x4)'}
+                placeholder={taskBundleDir ? t(resourceKey + 'fromBundle') : 'Optional (auto or e.g. 4x2x2)'}
                 onChange={(e) => editField('dimensionShape', e.target.value)}
                 data-testid="sf-intent-dimension-shape-input"
               />

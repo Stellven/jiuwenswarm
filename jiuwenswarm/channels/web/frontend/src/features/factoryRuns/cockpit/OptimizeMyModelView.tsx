@@ -15,6 +15,7 @@ import {
 import {
   cockpitApi,
   type CockpitModelCatalogPayload,
+  type CockpitPreflightPayload,
   type ContinuousRunCampaign,
 } from './cockpitApi';
 import { sortModelsForTargetProfile, type HardwareProfileId } from './cockpitModel';
@@ -25,6 +26,7 @@ import {
   deriveSimpleProgressState,
   extractBestSimpleResult,
   extractRecentSimpleImprovements,
+  extractClarificationFollowUp,
   parseOptimizeChatMessage,
   type ClarificationChoice,
   type SimpleBudgetPresetId,
@@ -77,10 +79,36 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
   const [submitting, setSubmitting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launchErrorCode, setLaunchErrorCode] = useState<string | null>(null);
+  const [clarificationDetail, setClarificationDetail] = useState<string | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
   const [localCampaign, setLocalCampaign] = useState<ContinuousRunCampaign | null>(null);
+  const [preflight, setPreflight] = useState<CockpitPreflightPayload | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState(false);
   const [connectLabOpen, setConnectLabOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  const loadPreflight = async (signal?: AbortSignal) => {
+    setPreflightLoading(true);
+    try {
+      const data = await cockpitApi.fetchCockpitPreflight(signal);
+      if (!signal?.aborted) {
+        setPreflight(data);
+      }
+    } catch {
+      // Offline/legacy mocks without /preflight gracefully skip banner
+    } finally {
+      if (!signal?.aborted) {
+        setPreflightLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadPreflight(ctrl.signal);
+    return () => ctrl.abort();
+  }, []);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -143,6 +171,17 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
     () => extractRecentSimpleImprovements(snapshot, plan.targetProfile, 4),
     [snapshot, plan.targetProfile],
   );
+  const clarificationFollowUp = useMemo(
+    () =>
+      extractClarificationFollowUp({
+        campaign: activeCampaign,
+        errorText: clarificationDetail ?? launchError,
+        errorCode: launchErrorCode,
+        currentPlan: plan,
+        models: catalog?.models ?? [],
+      }),
+    [activeCampaign, catalog?.models, clarificationDetail, launchError, launchErrorCode, plan],
+  );
 
   const handleChatSend = (overrideText?: string) => {
     const text = (overrideText ?? chatInput).trim();
@@ -171,6 +210,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
       { id: `a-c-${Date.now() + 1}`, role: 'assistant', text: choice.replySummary },
     ]);
     setLaunchError(null);
+    setLaunchErrorCode(null);
+    setClarificationDetail(null);
   };
 
   const handleChangeTarget = (nextTarget: HardwareProfileId) => {
@@ -206,6 +247,8 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
     const budget = SIMPLE_BUDGET_PRESETS[plan.budgetId];
     setSubmitting(true);
     setLaunchError(null);
+    setLaunchErrorCode(null);
+    setClarificationDetail(null);
     setLaunchNotice('Starting optimization run…');
     try {
       const res = await cockpitApi.startContinuousRun({
@@ -213,7 +256,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
         target_profile: plan.targetProfile,
         iterations_k: budget.iterationsK,
         deliveries_per_run: budget.deliveriesPerRun,
-        dimension_shape: budget.dimensionShape,
+        dimension_shape: 'auto',
         carry_over_best: true,
         model_id: plan.modelId,
       });
@@ -232,10 +275,32 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
         );
         return;
       }
+      const errText = String(res.message || res.detail || 'Could not start optimization. Check Connect Lab and environment configuration.').slice(0, 260);
+      const errCode = res.detail ?? null;
+      const followUp = extractClarificationFollowUp({
+        errorText: errText,
+        errorCode: errCode,
+        currentPlan: plan,
+        models: catalog?.models ?? [],
+      });
       setLaunchNotice(null);
-      setLaunchError(
-        String(res.message || res.detail || 'Could not start optimization. Check Connect Lab and environment configuration.').slice(0, 260),
-      );
+      if (followUp) {
+        setLaunchErrorCode(errCode || 'clarification_required');
+        setClarificationDetail(errText);
+        setLaunchError(null);
+        setChatTurns((prev) => [
+          ...prev,
+          {
+            id: `a-clarify-${Date.now()}`,
+            role: 'assistant',
+            text: followUp.question,
+            choices: followUp.choices,
+          },
+        ]);
+        return;
+      }
+      setLaunchErrorCode(errCode);
+      setLaunchError(errText);
     } catch {
       setLaunchNotice(null);
       setLaunchError('Could not reach the Cockpit server. Verify the server is running and try again.');
@@ -714,6 +779,88 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                 </button>
               </div>
             </div>
+
+            {preflight && !preflight.ok && preflight.remediations.length > 0 && (
+              <div
+                role="alert"
+                data-testid="optimize-preflight-banner"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  border: '1px solid #f59e0b',
+                  background: '#fffbeb',
+                  color: '#92400e',
+                  fontSize: 12,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>Environment Setup Required · {preflight.summary}</strong>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      disabled={preflightLoading}
+                      onClick={() => void loadPreflight()}
+                      data-testid="optimize-preflight-recheck"
+                      style={{ padding: '4px 10px', fontSize: 11 }}
+                    >
+                      {preflightLoading ? 'Checking…' : 'Re-check Setup'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ck-btn ck-btn-ghost"
+                      onClick={() => setConnectLabOpen(true)}
+                      style={{ padding: '4px 10px', fontSize: 11 }}
+                    >
+                      Open Connect Lab
+                    </button>
+                  </div>
+                </div>
+                {preflight.remediations.map((rem) => (
+                  <div key={rem.id} style={{ fontSize: 11.4, lineHeight: 1.45 }} data-testid={`optimize-preflight-${rem.id}`}>
+                    <strong>{rem.title}:</strong> {rem.message} — <span>{rem.action}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {clarificationFollowUp && (
+              <div
+                role="status"
+                data-testid="optimize-clarification-followup"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  border: '1px solid #93c5fd',
+                  background: '#eff6ff',
+                  color: '#1e3a8a',
+                  fontSize: 12,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <strong>Quick Follow-Up Needed:</strong> {clarificationFollowUp.question}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {clarificationFollowUp.choices.map((choice) => (
+                    <button
+                      key={choice.label}
+                      type="button"
+                      className="ck-btn ck-btn-l1"
+                      onClick={() => handlePickClarification(choice)}
+                      style={{ padding: '5px 11px', fontSize: 11.2 }}
+                    >
+                      {choice.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {(launchError || blockerMessage) && (
               <div

@@ -279,7 +279,7 @@ export function parseOptimizeChatMessage(
   };
 }
 
-export type SimpleStageKey = 'idle' | 'preparing' | 'designing' | 'testing' | 'ready' | 'failed';
+export type SimpleStageKey = 'idle' | 'preparing' | 'designing' | 'testing' | 'ready' | 'failed' | 'clarification';
 
 export interface SimpleProgressState {
   stage: SimpleStageKey;
@@ -289,6 +289,73 @@ export interface SimpleProgressState {
   isRunning: boolean;
   errorMessage: string | null;
   remediationHint: string | null;
+}
+
+export interface ClarificationFollowUp {
+  question: string;
+  choices: ClarificationChoice[];
+}
+
+export function extractClarificationFollowUp(params: {
+  campaign?: ContinuousRunCampaign | null;
+  errorText?: string | null;
+  errorCode?: string | null;
+  currentPlan: SimpleOptimizationPlan;
+  models: CockpitModelEntry[];
+}): ClarificationFollowUp | null {
+  const { campaign, errorText, errorCode, currentPlan, models } = params;
+  const lastAttempt = campaign?.wave_attempts?.[campaign.wave_attempts.length - 1];
+  const combinedCode = `${errorCode ?? ''} ${campaign?.error_id ?? ''} ${lastAttempt?.error_id ?? ''}`.toLowerCase();
+  const combinedText = `${errorText ?? ''} ${campaign?.error ?? ''} ${lastAttempt?.reason ?? ''}`.trim();
+  const isClarification =
+    String(campaign?.status || '').toLowerCase() === 'clarification_required' ||
+    combinedCode.includes('clarification_required') ||
+    /clarification_required|clarification is required|mismatches target|conflicts with the target/i.test(combinedText);
+  if (!isClarification) return null;
+
+  const hwLabel = SIMPLE_HARDWARE_OPTIONS.find((h) => h.id === currentPlan.targetProfile)?.shortLabel ?? currentPlan.targetProfile;
+  const compatible = sortModelsForTargetProfile(
+    models.filter((m) => m.compatible_targets.length === 0 || m.compatible_targets.includes(currentPlan.targetProfile)),
+    currentPlan.targetProfile,
+  );
+  const altModel = compatible.find((m) => m.model_id !== currentPlan.modelId);
+  const choices: ClarificationChoice[] = [
+    {
+      label: `Optimize ${currentPlan.modelLabel} with automatic format (Recommended)`,
+      patch: {
+        targetProfile: currentPlan.targetProfile,
+        modelId: currentPlan.modelId,
+        modelLabel: currentPlan.modelLabel,
+        preserveParity: true,
+        goal: `Speed up ${currentPlan.modelLabel} on ${hwLabel} using the automatic target format while keeping exact output accuracy.`,
+      },
+      replySummary: `Aligned your goal with ${currentPlan.modelLabel} on ${hwLabel} using automatic target format. Click Start Optimization to continue.`,
+    },
+  ];
+  if (altModel) {
+    choices.push({
+      label: `Switch to ${altModel.label}`,
+      patch: {
+        targetProfile: currentPlan.targetProfile,
+        modelId: altModel.model_id,
+        modelLabel: altModel.label,
+        preserveParity: true,
+        goal: `Speed up ${altModel.label} on ${hwLabel} while keeping exact output accuracy.`,
+      },
+      replySummary: `Switched your plan to ${altModel.label} on ${hwLabel}. Click Start Optimization when ready.`,
+    });
+  }
+  const cleanedPrompt = combinedText
+    .replace(/^clarification_required\s*[:\-–—]?\s*/i, '')
+    .trim();
+  const question =
+    cleanedPrompt.length >= 12 && !/^clarification_required$/i.test(cleanedPrompt)
+      ? cleanedPrompt
+      : 'Before I run the optimization, your goal wording conflicted with the selected model or hardware format. How would you like to proceed?';
+  return {
+    question,
+    choices,
+  };
 }
 
 export function deriveSimpleProgressState(
@@ -324,6 +391,27 @@ export function deriveSimpleProgressState(
       isRunning: false,
       errorMessage: null,
       remediationHint: null,
+    };
+  }
+
+  if (
+    status === 'clarification_required' ||
+    String(lastAttempt?.error_id || '').toLowerCase() === 'intent_clarification_required' ||
+    String(campaign.error_id || '').toLowerCase() === 'intent_clarification_required'
+  ) {
+    const rawMsg =
+      campaign.error ||
+      lastAttempt?.reason ||
+      'Quick clarification needed before launching: confirm your model and format above.';
+    return {
+      stage: 'clarification',
+      activeStepIndex: 0,
+      headline: 'Quick clarification needed',
+      detail: rawMsg,
+      isRunning: false,
+      errorMessage: null,
+      remediationHint:
+        'Pick one of the follow-up options in Step 1 above (or adjust your goal to match the selected model), then click Start Optimization.',
     };
   }
 

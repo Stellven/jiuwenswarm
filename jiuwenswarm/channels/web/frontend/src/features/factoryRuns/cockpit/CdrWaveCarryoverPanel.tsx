@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react';
-import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
+import { useEffect, useMemo, useState } from 'react';
+import { cockpitApi, type CdrWaveCandidate, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
 import { candidateDecodeLabel, clientTtftValue, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+
+const CANDIDATES_PAGE_SIZE = 50;
 
 const screenLabels: Record<string, string> = {
   duplicate_runtime: 'Duplicate configuration',
@@ -35,6 +37,10 @@ export function CdrWaveCarryoverPanel({
   const progression = (cdrWaves?.carryover_progression ?? []).filter((step) => candidatesByWave.has(step.wave_id));
   const [selectedWaveId, setSelectedWaveId] = useState<string | null>(null);
   const [showPruned, setShowPruned] = useState<boolean>(true);
+  const [candOffset, setCandOffset] = useState<number>(0);
+  const [pagedCandidates, setPagedCandidates] = useState<CdrWaveCandidate[] | null>(null);
+  const [pagedCandTotal, setPagedCandTotal] = useState<number | null>(null);
+  const [candLoading, setCandLoading] = useState<boolean>(false);
 
   const activeWave: CdrWaveSummary | null = useMemo(() => {
     if (waves.length === 0) return null;
@@ -45,6 +51,43 @@ export function CdrWaveCarryoverPanel({
     return waves[waves.length - 1];
   }, [selectedWaveId, waves]);
 
+  const activeWaveId = activeWave?.wave_id ?? null;
+  const activeWaveTotal = activeWave?.total_candidates ?? 0;
+  const activeWavePreviewLen = activeWave ? (candidatesByWave.get(activeWave.wave_id) ?? []).length : 0;
+
+  useEffect(() => {
+    setCandOffset(0);
+    setPagedCandidates(null);
+    setPagedCandTotal(null);
+  }, [activeWaveId]);
+
+  useEffect(() => {
+    if (!activeWaveId || (candOffset === 0 && activeWaveTotal <= activeWavePreviewLen)) {
+      setPagedCandidates(null);
+      setPagedCandTotal(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    setCandLoading(true);
+    cockpitApi
+      .fetchWaveCandidates(activeWaveId, { offset: candOffset, limit: CANDIDATES_PAGE_SIZE, signal: ctrl.signal })
+      .then((page) => {
+        if (!ctrl.signal.aborted) {
+          setPagedCandidates(page.candidates);
+          setPagedCandTotal(page.total);
+          setCandLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setPagedCandidates(null);
+          setPagedCandTotal(null);
+          setCandLoading(false);
+        }
+      });
+    return () => ctrl.abort();
+  }, [activeWaveId, activeWavePreviewLen, activeWaveTotal, candOffset]);
+
   const progPoints = progression.map((step) => ({
     waveId: step.wave_id,
     label: step.label,
@@ -54,7 +97,9 @@ export function CdrWaveCarryoverPanel({
     decodeTokS: step.best_decode_tok_s,
     quant: step.best_quant,
   }));
-  const activeCandidates = activeWave ? candidatesByWave.get(activeWave.wave_id) ?? [] : [];
+  const previewCandidates = activeWave ? candidatesByWave.get(activeWave.wave_id) ?? [] : [];
+  const totalCandidatesCount = Math.max(pagedCandTotal ?? 0, activeWaveTotal, previewCandidates.length);
+  const activeCandidates = pagedCandidates ?? previewCandidates;
   const maxSpeedupX = Math.max(1.75, ...progPoints.map((point) => point.speedupX ?? 0),
     ...activeCandidates.map((row) => row.stock_comparison ? row.ci95?.[1] ?? row.speedup_x ?? 0 : 0));
   const hasComparison = progPoints.some((point) => point.speedupX !== null);
@@ -274,14 +319,14 @@ export function CdrWaveCarryoverPanel({
           <div className="ck-card-title" style={{ flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span>
-                Wave Detail: <strong>{activeWave.label}</strong>
+                Wave Detail: <strong>{activeWave.display_title || activeWave.label}</strong>
               </span>
               <span
-                className={`ck-pill ${activeWave.status === 'running' ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
+                className={`ck-pill ${!activeWave.historical && activeWave.status === 'running' ? 'ck-pill-l2' : 'ck-pill-muted'} ck-mono`}
                 style={{ fontSize: 9.8, fontWeight: 700 }}
                 data-testid="wave-freshness-badge"
               >
-                {activeWave.status === 'running' ? '● LIVE RUN' : 'HISTORICAL'}
+                {!activeWave.historical && activeWave.status === 'running' ? '● LIVE RUN' : 'HISTORICAL'}
               </span>
               {activeWave.status === 'failed' && (
                 <span className="ck-pill ck-pill-danger" data-testid="factory-runs-wave-status" data-variant="failed">
@@ -337,6 +382,55 @@ export function CdrWaveCarryoverPanel({
                   {artifact.label}
                 </a>
               ))}
+            </div>
+          )}
+
+          {totalCandidatesCount > CANDIDATES_PAGE_SIZE && (
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '6px 10px',
+                marginBottom: 8,
+                borderRadius: 7,
+                border: '1px solid #e2e8f0',
+                background: '#f8fafc',
+                fontSize: 10.8,
+              }}
+              data-testid="wave-candidates-pagination"
+            >
+              <span className="ck-mono" style={{ color: '#334155' }}>
+                Showing <strong>{candOffset + 1}–{Math.min(totalCandidatesCount, candOffset + activeCandidates.length)}</strong> of{' '}
+                <strong>{totalCandidatesCount}</strong> candidates{candLoading ? ' · Loading…' : ''}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-ghost"
+                  style={{ padding: '2px 8px', fontSize: 10.6 }}
+                  disabled={candOffset === 0 || candLoading}
+                  onClick={() => setCandOffset((prev) => Math.max(0, prev - CANDIDATES_PAGE_SIZE))}
+                  data-testid="wave-candidates-prev-page"
+                >
+                  ← Prev
+                </button>
+                <span className="ck-mono" style={{ color: '#475569' }}>
+                  Page {Math.floor(candOffset / CANDIDATES_PAGE_SIZE) + 1} / {Math.max(1, Math.ceil(totalCandidatesCount / CANDIDATES_PAGE_SIZE))}
+                </span>
+                <button
+                  type="button"
+                  className="ck-btn ck-btn-ghost"
+                  style={{ padding: '2px 8px', fontSize: 10.6 }}
+                  disabled={candOffset + CANDIDATES_PAGE_SIZE >= totalCandidatesCount || candLoading}
+                  onClick={() => setCandOffset((prev) => prev + CANDIDATES_PAGE_SIZE)}
+                  data-testid="wave-candidates-next-page"
+                >
+                  Next →
+                </button>
+              </div>
             </div>
           )}
 

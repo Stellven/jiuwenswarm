@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   cockpitApi,
+  type CdrMatrixRow,
   type CdrWaveSummary,
   type WaveCdrReportPayload,
 } from './cockpitApi';
 import { matchesBenchmarkScope, type HardwareModelProfileSpec } from './cockpitModel';
 import { CdrHeatmapReveal } from './CdrHeatmapReveal';
+
+const MATRIX_PAGE_SIZES = [25, 50, 100] as const;
 
 interface CdrMatrixInspectorPanelProps {
   waves?: CdrWaveSummary[] | null;
@@ -32,13 +35,18 @@ export function CdrMatrixInspectorPanel({
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [showRejections, setShowRejections] = useState<boolean>(false);
+  const [pageOffset, setPageOffset] = useState<number>(0);
+  const [pageLimit, setPageLimit] = useState<number>(25);
+  const [pagedRows, setPagedRows] = useState<CdrMatrixRow[] | null>(null);
+  const [pagedTotal, setPagedTotal] = useState<number | null>(null);
+  const [pageLoading, setPageLoading] = useState<boolean>(false);
 
   const liveWaves = useMemo(
-    () => scopedWaves.filter((w) => w.status === 'running'),
+    () => scopedWaves.filter((w) => !w.historical && w.status === 'running'),
     [scopedWaves],
   );
   const historicalWaves = useMemo(
-    () => scopedWaves.filter((w) => w.status !== 'running'),
+    () => scopedWaves.filter((w) => w.historical || w.status !== 'running'),
     [scopedWaves],
   );
 
@@ -50,8 +58,9 @@ export function CdrMatrixInspectorPanel({
     if (liveWaves.length > 0) {
       return liveWaves[liveWaves.length - 1].wave_id;
     }
-    const matching = scopedWaves.filter((w) => matchesBenchmarkScope(w, activeProfile));
-    const pool = matching.length > 0 ? matching : scopedWaves;
+    const nonHist = scopedWaves.filter((w) => !w.historical);
+    const matching = (nonHist.length > 0 ? nonHist : scopedWaves).filter((w) => matchesBenchmarkScope(w, activeProfile));
+    const pool = matching.length > 0 ? matching : nonHist.length > 0 ? nonHist : scopedWaves;
     return pool[pool.length - 1].wave_id;
   }, [activeProfile, liveWaves, scopedWaves, selectedWaveId]);
 
@@ -60,6 +69,12 @@ export function CdrMatrixInspectorPanel({
     [scopedWaves, effectiveWaveId],
   );
   const activeWave = activeWaveIndex >= 0 ? scopedWaves[activeWaveIndex] : null;
+
+  useEffect(() => {
+    setPageOffset(0);
+    setPagedRows(null);
+    setPagedTotal(null);
+  }, [effectiveWaveId]);
 
   useEffect(() => {
     if (!effectiveWaveId) {
@@ -88,14 +103,36 @@ export function CdrMatrixInspectorPanel({
     return () => ctrl.abort();
   }, [effectiveWaveId]);
 
-  if (scopedWaves.length === 0) {
-    return null;
-  }
+  useEffect(() => {
+    if (!effectiveWaveId) {
+      setPagedRows(null);
+      setPagedTotal(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    setPageLoading(true);
+    cockpitApi
+      .fetchWaveMatrix(effectiveWaveId, { offset: pageOffset, limit: pageLimit, signal: ctrl.signal })
+      .then((page) => {
+        if (!ctrl.signal.aborted) {
+          setPagedRows(page.matrix);
+          setPagedTotal(page.total);
+          setPageLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          // Graceful fallback to local report.matrix slicing when /matrix endpoint is unavailable
+          setPagedRows(null);
+          setPagedTotal(null);
+          setPageLoading(false);
+        }
+      });
+    return () => ctrl.abort();
+  }, [effectiveWaveId, pageLimit, pageOffset]);
 
   const funnel = report?.funnel;
   const eff = report?.effectiveness;
-  const isNative = report?.source === 'cdr_report';
-  const isLiveWave = activeWave?.status === 'running' || report?.status === 'running';
   const patchCount = useMemo(() => {
     if (funnel?.patch_count != null) return funnel.patch_count;
     if (!report?.slots?.length) return funnel?.unique_source_builds ?? null;
@@ -110,6 +147,25 @@ export function CdrMatrixInspectorPanel({
     }
     return count || funnel?.unique_source_builds || null;
   }, [funnel?.patch_count, funnel?.unique_source_builds, report?.slots]);
+
+  if (scopedWaves.length === 0) {
+    return null;
+  }
+
+  const isNative = report?.source === 'cdr_report';
+  const isLiveWave = !activeWave?.historical && (activeWave?.status === 'running' || report?.status === 'running');
+  const fullMatrixCount = Math.max(
+    pagedTotal ?? 0,
+    report?.total_matrix ?? 0,
+    report?.matrix.length ?? 0,
+  );
+  const totalCandidatesCount = Math.max(activeWave?.total_candidates ?? 0, fullMatrixCount);
+  const visibleMatrixRows =
+    pagedRows ?? (report?.matrix ? report.matrix.slice(pageOffset, pageOffset + pageLimit) : []);
+  const pageStart = fullMatrixCount === 0 ? 0 : pageOffset + 1;
+  const pageEnd = Math.min(fullMatrixCount, pageOffset + visibleMatrixRows.length);
+  const totalPages = Math.max(1, Math.ceil(fullMatrixCount / pageLimit));
+  const currentPage = Math.min(totalPages, Math.floor(pageOffset / pageLimit) + 1);
   const ledgerAndMemRejected =
     funnel && (funnel.rejected_ledger != null || funnel.rejected_memory != null)
       ? (funnel.rejected_ledger ?? 0) + (funnel.rejected_memory ?? 0)
@@ -179,7 +235,7 @@ export function CdrMatrixInspectorPanel({
               <optgroup label="● Active / Live Waves">
                 {[...liveWaves].reverse().map((w) => (
                   <option key={w.wave_id} value={w.wave_id}>
-                    [LIVE] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                    [LIVE] {w.display_title || w.label || w.wave_id} ({w.dimension_shape || `${w.total_candidates ?? w.candidates.length} cands`})
                   </option>
                 ))}
               </optgroup>
@@ -188,7 +244,7 @@ export function CdrMatrixInspectorPanel({
               <optgroup label="Historical Waves (Archived)">
                 {[...historicalWaves].reverse().map((w) => (
                   <option key={w.wave_id} value={w.wave_id}>
-                    [HIST] {w.label || w.wave_id} ({w.dimension_shape || `${w.candidates.length} cands`})
+                    [HIST] {w.display_title || w.label || w.wave_id} ({w.dimension_shape || `${w.total_candidates ?? w.candidates.length} cands`})
                   </option>
                 ))}
               </optgroup>
@@ -412,19 +468,19 @@ export function CdrMatrixInspectorPanel({
                 Winner: <strong>{eff.winner_combo_id}</strong> ({eff.winner_actual_tok_s.toFixed(2)} tok/s)
               </span>
             )}
-            {funnel.rejection_samples.length > 0 && (
+            {(funnel.rejection_samples ?? []).length > 0 && (
               <button
                 type="button"
                 className="ck-btn ck-btn-ghost"
                 style={{ marginLeft: 'auto', padding: '2px 8px', fontSize: 11 }}
                 onClick={() => setShowRejections((v) => !v)}
               >
-                {showRejections ? 'Hide' : 'Show'} {funnel.rejection_samples.length} Rejection Samples
+                {showRejections ? 'Hide' : 'Show'} {(funnel.rejection_samples ?? []).length} Rejection Samples
               </button>
             )}
           </div>
 
-          {showRejections && funnel.rejection_samples.length > 0 && (
+          {showRejections && (funnel.rejection_samples ?? []).length > 0 && (
             <div style={{ overflowX: 'auto' }}>
               <table className="ck-table" style={{ fontSize: 11 }}>
                 <thead>
@@ -435,7 +491,7 @@ export function CdrMatrixInspectorPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {funnel.rejection_samples.slice(0, 12).map((rej, idx) => (
+                  {(funnel.rejection_samples ?? []).slice(0, 12).map((rej, idx) => (
                     <tr key={`${rej.combo_id ?? idx}`}>
                       <td className="ck-mono">{rej.stage || 'filter'}</td>
                       <td className="ck-mono">
@@ -501,9 +557,78 @@ export function CdrMatrixInspectorPanel({
             roundIndex={activeWaveIndex >= 0 ? activeWaveIndex + 1 : 1}
           />
 
-          {/* 4. Predicted vs. Actual Matrix Table */}
-          {report.matrix.length > 0 && (
-            <div style={{ overflowX: 'auto' }}>
+          {/* 4. Predicted vs. Actual Matrix Table (Paginated across all up to 4096 rows) */}
+          {fullMatrixCount > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '6px 10px',
+                  borderRadius: 7,
+                  border: '1px solid #e2e8f0',
+                  background: '#f8fafc',
+                  fontSize: 11,
+                }}
+                data-testid="cdr-matrix-pagination"
+              >
+                <div className="ck-mono" style={{ color: '#334155' }} data-testid="cdr-matrix-pagination-summary">
+                  Showing <strong>{pageStart}–{pageEnd}</strong> of <strong>{fullMatrixCount}</strong> matrix rows
+                  {totalCandidatesCount > 0 && (
+                    <> · <span data-testid="cdr-matrix-total-candidates">{totalCandidatesCount} total candidates</span></>
+                  )}
+                  {pageLoading ? ' · Loading page…' : ''}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#475569' }}>
+                    <span>Rows:</span>
+                    <select
+                      aria-label="Matrix page size"
+                      data-testid="cdr-matrix-page-size"
+                      value={pageLimit}
+                      onChange={(e) => {
+                        const nextLimit = Number(e.target.value) || 25;
+                        setPageLimit(nextLimit);
+                        setPageOffset(0);
+                      }}
+                      style={{ fontSize: 10.8, padding: '2px 5px', borderRadius: 5, border: '1px solid #cbd5e1', background: '#fff' }}
+                    >
+                      {MATRIX_PAGE_SIZES.map((sz) => (
+                        <option key={sz} value={sz}>
+                          {sz}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '2px 8px', fontSize: 10.8 }}
+                    disabled={pageOffset === 0 || pageLoading}
+                    onClick={() => setPageOffset((prev) => Math.max(0, prev - pageLimit))}
+                    data-testid="cdr-matrix-prev-page"
+                  >
+                    ← Prev
+                  </button>
+                  <span className="ck-mono" style={{ color: '#475569', fontSize: 10.6 }} data-testid="cdr-matrix-page-indicator">
+                    Page {currentPage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="ck-btn ck-btn-ghost"
+                    style={{ padding: '2px 8px', fontSize: 10.8 }}
+                    disabled={pageOffset + pageLimit >= fullMatrixCount || pageLoading}
+                    onClick={() => setPageOffset((prev) => prev + pageLimit)}
+                    data-testid="cdr-matrix-next-page"
+                  >
+                    Next →
+                  </button>
+                </div>
+              </div>
+              <div style={{ overflowX: 'auto' }}>
               <table className="ck-table" data-testid="cdr-predicted-vs-actual-table">
                 <thead>
                   <tr>
@@ -517,7 +642,7 @@ export function CdrMatrixInspectorPanel({
                   </tr>
                 </thead>
                 <tbody>
-                  {report.matrix.slice(0, 24).map((row) => {
+                  {visibleMatrixRows.map((row) => {
                     const isWinner = eff.winner_combo_id != null && row.combo_id === eff.winner_combo_id;
                     const delta =
                       row.predicted_tok_s != null && row.actual_tok_s != null
@@ -569,6 +694,7 @@ export function CdrMatrixInspectorPanel({
                   })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </div>

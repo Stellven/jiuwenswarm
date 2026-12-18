@@ -3134,6 +3134,8 @@ export function sortModelsForTargetProfile(
 
 export function formatHumanCampaignLabel(campaign: Partial<ContinuousRunCampaign> | null | undefined): string {
   if (!campaign) return 'Campaign';
+  const explicitTitle = (campaign.display_title ?? '').trim();
+  if (explicitTitle) return explicitTitle;
   const model =
     cleanModelDisplayName(campaign.model_id) ??
     cleanModelDisplayName(campaign.pack_id) ??
@@ -3158,8 +3160,10 @@ export function formatHumanCampaignLabel(campaign: Partial<ContinuousRunCampaign
 }
 
 export function formatHumanWaveLabel(
-  wave: Partial<Pick<CdrWaveSummary, 'wave_id' | 'label' | 'model' | 'dimension_shape' | 'planned_deliveries' | 'total_candidates' | 'evaluated_count'>>,
+  wave: Partial<Pick<CdrWaveSummary, 'wave_id' | 'label' | 'display_title' | 'model' | 'dimension_shape' | 'planned_deliveries' | 'total_candidates' | 'evaluated_count'>>,
 ): string {
+  const explicitTitle = (wave.display_title ?? '').trim();
+  if (explicitTitle) return explicitTitle;
   const wid = (wave.wave_id ?? '').trim();
   const model = cleanModelDisplayName(wave.model);
   const shape = formatDimensionShape(wave.dimension_shape);
@@ -3395,6 +3399,18 @@ export function describeWaveErrorRemediation(params: {
   const reason = (params.reason ?? '').toLowerCase();
   const exitCode = params.exitCode;
 
+  if (errorId === 'wave_executor_not_configured' || reason.includes('wave_executor_not_configured')) {
+    return 'Fix hint: No managed WaveExecutor is active on this Cockpit server. Start Cockpit with --allow-writes and configure FACTORY_CONTINUOUS_RUN_ROOT / FACTORY_CONTINUOUS_RUN_EXECUTOR, or run in intent-only mode.';
+  }
+  if (errorId === 'planner_java_unavailable' || reason.includes('factory_java') || reason.includes('java 11')) {
+    return 'Fix hint: Java 11+ is required for TLC verification. Install OpenJDK 17/21 and add java to PATH, or set FACTORY_JAVA / JAVA_HOME.';
+  }
+  if (errorId === 'planner_tlc_unavailable' || reason.includes('factory_tla2tools') || reason.includes('tla2tools')) {
+    return 'Fix hint: Download tla2tools.jar to third_party/tlaplus/tla2tools.jar or set FACTORY_TLA2TOOLS to its full path.';
+  }
+  if (errorId === 'model_endpoint_unavailable' || reason.includes('factory_model_url') || reason.includes('factory_agent_openai_base_url')) {
+    return 'Fix hint: Configure FACTORY_MODEL_URL or FACTORY_AGENT_OPENAI_BASE_URL (or OPENAI_BASE_URL), or save an endpoint via Connect Lab.';
+  }
   if (errorId === 'worker_exited' && exitCode === -15) {
     return 'Fix hint: Worker stopped via SIGTERM (exit -15), usually from a server restart or manual stop. Safe to relaunch.';
   }

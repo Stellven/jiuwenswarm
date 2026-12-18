@@ -1144,4 +1144,3 @@ def test_compact_single_deliver_wave_packages_multi_arm_cdr_with_source_dedup(tm
             for v in lt['arms'].values()
         )
         assert any(v.get('env') or v.get('args') for v in lt['arms'].values())
-

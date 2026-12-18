@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import asyncio
+import copy
 import hashlib
 import http.client
 import json
@@ -31,6 +33,7 @@ import uuid
 from . import engineering_report, lab_http, lab_mailbox, lab_report_custody, lab_report_markdown, taskgraph
 from . import gui_wave_attempts as attempts
 from .benchmark_evidence import client_stream, observed, receipt_model, receipt_target, sample_records, target_name
+from .bluezone_screen import _KV_CACHE_TYPES as _LLAMA_KV_CACHE_TYPES
 from .cockpit_schema import (
     CapabilityStatus,
     build_cockpit_snapshot,
@@ -41,6 +44,7 @@ from .cockpit_schema import (
 )
 from .cockpit_slots import SlotRegistry, default_slot_registry
 from .lab_manager import LabManager, package_run_id
+from .model_catalog import GGML_TYPE_MAP, GGUF_FILE_TYPE_MAP
 from .redact import sanitize
 from .store import FactoryError, NotFound, Store
 from .telemetry import home_path
@@ -51,6 +55,151 @@ RSI_RUN_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 SAFE_WAVE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 SAFE_WAVE_ARTIFACT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}\.(json|md|html|txt)$', re.IGNORECASE)
 ALLOWED_ORCHESTRATION_ACTIONS = frozenset({'start', 'mode', 'reply'})
+
+_NON_QUANT_GGML_TYPES = frozenset({'I8', 'I16', 'I32', 'I64', 'F64'})
+SUPPORTED_WEIGHT_QUANTS: frozenset[str] = frozenset(
+    {v.upper() for v in GGUF_FILE_TYPE_MAP.values()}
+    | {v.upper() for v in GGML_TYPE_MAP.values() if v.upper() not in _NON_QUANT_GGML_TYPES}
+)
+_PREFERRED_QUANT_ORDER: tuple[str, ...] = (
+    'Q4_K_M', 'Q4_K_S', 'Q5_K_M', 'Q5_K_S', 'Q6_K', 'Q8_0', 'Q3_K_M', 'Q3_K_S', 'Q3_K_L',
+    'Q2_K', 'Q2_K_S', 'IQ4_XS', 'IQ4_NL', 'IQ3_M', 'IQ3_S', 'IQ3_XS', 'IQ3_XXS',
+    'IQ2_M', 'IQ2_S', 'IQ2_XS', 'IQ2_XXS', 'IQ1_M', 'IQ1_S',
+    'MXFP4', 'NVFP4', 'Q4_0', 'Q4_1', 'Q5_0', 'Q5_1', 'F16', 'BF16', 'F32', 'F8_E4M3',
+)
+ORDERED_WEIGHT_QUANTS: tuple[str, ...] = tuple(
+    [q for q in _PREFERRED_QUANT_ORDER if q in SUPPORTED_WEIGHT_QUANTS]
+    + sorted(SUPPORTED_WEIGHT_QUANTS - set(_PREFERRED_QUANT_ORDER))
+)
+SUPPORTED_KV_CACHES: frozenset[str] = frozenset(str(v).lower() for v in _LLAMA_KV_CACHE_TYPES)
+_PREFERRED_KV_ORDER: tuple[str, ...] = ('f16', 'bf16', 'q8_0', 'q5_1', 'q5_0', 'q4_1', 'q4_0', 'iq4_nl', 'f32')
+ORDERED_KV_CACHES: tuple[str, ...] = tuple(
+    [kv for kv in _PREFERRED_KV_ORDER if kv in SUPPORTED_KV_CACHES]
+    + sorted(SUPPORTED_KV_CACHES - set(_PREFERRED_KV_ORDER))
+)
+
+_RAW_UUID_RE = re.compile(
+    r'\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|crun-[0-9a-f]{8,}|gui-wave-crun-[0-9a-f]{8,}(?:-iter\d+)?|intent-\d{8}T\d{6}Z-[0-9a-f]{6}|plan-\d{8}T\d{6}Z-[0-9a-f]{6}|labreq-[0-9a-f]{8,})\b',
+    re.IGNORECASE,
+)
+
+
+def validate_weight_quant(raw: Any) -> str | None:
+    """Validate weight_quant dynamically against the complete GGUF/GGML quant registry (plus 'auto')."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() == 'auto':
+        return None
+    upper = text.upper()
+    if upper not in SUPPORTED_WEIGHT_QUANTS:
+        raise ValueError(f'Unsupported weight_quant: {text}')
+    return upper
+
+
+def validate_kv_cache(raw: Any) -> str | None:
+    """Validate kv_cache dynamically against the complete llama.cpp KV precision registry (plus 'auto')."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() == 'auto':
+        return None
+    lower = text.lower()
+    if lower not in SUPPORTED_KV_CACHES:
+        raise ValueError(f'Unsupported kv_cache: {text}')
+    return lower
+
+
+def _clean_ascii(text: str) -> str:
+    trans = text.replace('\u2014', '-').replace('\u2013', '-').replace('\u00d7', 'x').replace('\u00b7', '-')
+    ascii_only = trans.encode('ascii', 'ignore').decode('ascii')
+    return ' '.join(ascii_only.split()).strip()
+
+
+def _clean_model_label(raw: Any) -> str:
+    text = _clean_ascii(str(raw or ''))
+    if not text or text.lower() in {'unknown', 'none', 'null', 'auto', 'default'}:
+        return ''
+    if text.lower().startswith('model/'):
+        text = text[6:]
+    if '/' in text and not text.startswith('http'):
+        text = text.rsplit('/', 1)[-1]
+    if text.lower().endswith('.gguf'):
+        text = text[:-5]
+    return text.strip(' -_/')
+
+
+def _clean_target_label(raw: Any) -> str:
+    text = _clean_ascii(str(raw or ''))
+    if not text or text.lower() in {'unknown', 'none', 'null', 'auto', 'default'}:
+        return ''
+    if text.lower().startswith('spec/'):
+        text = text[5:]
+    if text.lower().endswith('/target'):
+        text = text[:-7]
+    if '-on-' in text:
+        text = text.split('-on-', 1)[1]
+    return text.strip(' -_/')
+
+
+def _short_goal_text(raw: Any, *, max_chars: int = 44) -> str:
+    text = _clean_ascii(str(raw or ''))
+    if not text:
+        return ''
+    text = _RAW_UUID_RE.sub('', text)
+    text = re.sub(r'\s+', ' ', text).strip(' .,:;-')
+    if not text:
+        return ''
+    # Take first concise clause
+    first = re.split(r'[.?!;\n]', text, maxsplit=1)[0].strip(' ,;:-')
+    if len(first) <= max_chars:
+        return first
+    clipped = first[:max_chars].rsplit(' ', 1)[0].strip(' ,;:-')
+    return (clipped or first[:max_chars]).rstrip(' ,;:-') + '...'
+
+
+def format_display_title(
+    *,
+    model: Any = None,
+    target: Any = None,
+    goal: Any = None,
+    fallback_id: Any = None,
+    kind: str = 'Wave',
+    max_len: int = 96,
+) -> str:
+    """Build a concise, clean ASCII display_title ('<Model> on <Target> - <short goal>') without raw UUIDs."""
+    m = _clean_model_label(model)
+    t = _clean_target_label(target)
+    g = _short_goal_text(goal)
+
+    if m and t and g:
+        title = f'{m} on {t} - {g}'
+    elif m and t:
+        title = f'{m} on {t}'
+    elif m and g:
+        title = f'{m} - {g}'
+    elif t and g:
+        title = f'{t} - {g}'
+    elif g:
+        title = g
+    elif m:
+        title = m
+    elif t:
+        title = f'{kind} on {t}'
+    else:
+        raw_fb = _clean_ascii(str(fallback_id or ''))
+        gui_m = re.match(r'^gui-wave-crun-[0-9a-f]+-iter(\d+)', raw_fb, re.IGNORECASE)
+        if gui_m:
+            title = f'Optimization {kind} Iter {gui_m.group(1)}'
+        else:
+            cleaned_fb = _RAW_UUID_RE.sub('', raw_fb).replace('_', ' ').replace('-', ' ')
+            cleaned_fb = ' '.join(cleaned_fb.split()).strip()
+            title = cleaned_fb.title() if len(cleaned_fb) >= 3 else f'Optimization {kind}'
+
+    title = _clean_ascii(title)
+    if len(title) > max_len:
+        title = title[:max_len - 3].rstrip(' ,;:-') + '...'
+    return title or f'Optimization {kind}'
 
 _HOST_PATH_PATTERNS = (
     re.compile(r'(?<![A-Za-z0-9])/(?:Users|home|private/var|var/(?:folders|tmp)|tmp)/[^\s"\'`,;)}\]]+'),
@@ -397,6 +546,12 @@ def _is_cc_factory_run(run_id: str, task_id: str) -> bool:
     return run_id.partition(':')[0] == '.cc-factory' or task_id.startswith('ccingest-')
 
 
+_SCAN_SKIP_DIRS = frozenset({
+    'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__',
+    'agent-workspace', 'worktrees', 'build', 'ccstore', 'llama.cpp',
+})
+
+
 class FactoryLoopAdapter:
     """Aggregates Stage 1 Intent, Stage 2 Planner, Stage 3 Scheduler, and Factory Store runs."""
 
@@ -408,6 +563,7 @@ class FactoryLoopAdapter:
         scheduler_service: Any = None,
         factory_service: Any = None,
         extra_store_dirs: list[str | Path] | None = None,
+        live_run_root: str | Path | None = None,
     ):
         self.intent_service = intent_service
         self.planner_service = planner_service
@@ -417,10 +573,86 @@ class FactoryLoopAdapter:
             [Path(p).expanduser() for p in extra_store_dirs if p]
             if extra_store_dirs is not None else None
         )
+        self._explicit_live_run_root = Path(live_run_root).expanduser() if live_run_root else None
         self._wave_dir_index: dict[str, Path] = {}
+        self._wave_all_candidates: dict[str, list[dict[str, Any]]] = {}
+        self._wave_meta_index: dict[str, dict[str, Any]] = {}
+        self._cache_lock = threading.RLock()
+        self._wave_entry_cache: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._cdr_scan_cache: tuple[
+            tuple[Any, ...],
+            dict[str, Any],
+            dict[str, Path],
+            dict[str, list[dict[str, Any]]],
+            dict[str, dict[str, Any]],
+        ] | None = None
+        self._cdr_report_cache: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._root_wave_dirs_cache: dict[str, tuple[tuple[Any, ...], list[Path]]] = {}
+        self._root_store_dirs_cache: dict[str, tuple[tuple[Any, ...], list[Path]]] = {}
+        self._ext_store_cache: dict[
+            str,
+            tuple[tuple[Any, ...], tuple[list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]]]],
+        ] = {}
+
+    def invalidate_cache(self) -> None:
+        """Clear in-memory mtime caches (primarily for deterministic testing)."""
+        with self._cache_lock:
+            self._wave_entry_cache.clear()
+            self._cdr_scan_cache = None
+            self._cdr_report_cache.clear()
+            self._root_wave_dirs_cache.clear()
+            self._root_store_dirs_cache.clear()
+            self._ext_store_cache.clear()
+
+    @staticmethod
+    def _root_tree_signature(root: Path) -> tuple[Any, ...] | None:
+        """Fast os.scandir mtime signature for depth 0..1 directories under root."""
+        try:
+            root_st = root.stat()
+            entries: list[tuple[str, int]] = []
+            with os.scandir(root) as it:
+                for de in it:
+                    name = de.name
+                    if name.startswith('.') or name in _SCAN_SKIP_DIRS:
+                        continue
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            entries.append((name, de.stat(follow_symlinks=False).st_mtime_ns))
+                    except OSError:
+                        continue
+            entries.sort()
+            return (root_st.st_mtime_ns, tuple(entries))
+        except OSError:
+            return None
+
+    def _live_root(self) -> Path | None:
+        raw = self._explicit_live_run_root
+        if raw is None:
+            env_val = (os.environ.get('FACTORY_CONTINUOUS_RUN_ROOT') or '').strip()
+            if env_val:
+                raw = Path(env_val).expanduser()
+        if raw is None:
+            return None
+        try:
+            return raw.resolve()
+        except OSError:
+            return raw
+
+    def _is_historical_path(self, path: Path) -> bool:
+        live = self._live_root()
+        if live is None:
+            return False
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        return resolved != live and live not in resolved.parents
 
     def _extra_store_roots(self) -> list[Path]:
         raw_roots: list[Path] = []
+        live = self._live_root()
+        if live is not None:
+            raw_roots.append(live)
         if self._explicit_extra_store_dirs is not None:
             raw_roots.extend(self._explicit_extra_store_dirs)
         env_raw = (os.environ.get('FACTORY_EXTRA_SCHEDULER_HOMES') or '').strip()
@@ -429,7 +661,17 @@ class FactoryLoopAdapter:
                 seg = seg.strip()
                 if seg:
                     raw_roots.append(Path(seg).expanduser())
-        return list(dict.fromkeys(raw_roots))
+        deduped: list[Path] = []
+        seen: set[str] = set()
+        for item in raw_roots:
+            try:
+                key = str(item.resolve())
+            except OSError:
+                key = str(item)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(item)
+        return deduped
 
     def _resolved_extra_store_dirs(self) -> list[Path]:
         raw_roots = self._extra_store_roots()
@@ -445,13 +687,58 @@ class FactoryLoopAdapter:
                         seen.add(resolved)
                         discovered.append(resolved)
                     continue
-                # Scan up to 2 levels deep for CLI factory.sqlite stores (e.g. ~/studio-runs/<campaign>/<store>)
-                for pattern in ('*/factory.sqlite', '*/*/factory.sqlite'):
-                    for db_path in sorted(root.glob(pattern)):
-                        parent = db_path.parent.resolve()
-                        if parent not in seen:
-                            seen.add(parent)
-                            discovered.append(parent)
+                root_key = str(root.resolve())
+                sig = self._root_tree_signature(root)
+                found_for_root: list[Path] | None = None
+                if sig is not None:
+                    with self._cache_lock:
+                        cached = self._root_store_dirs_cache.get(root_key)
+                        if cached is not None and cached[0] == sig:
+                            found_for_root = list(cached[1])
+                if found_for_root is None:
+                    found_for_root = []
+                    # Scan up to 2 levels deep via os.scandir for CLI factory.sqlite stores.
+                    lvl1: list[Path] = []
+                    with os.scandir(root) as it:
+                        for de in it:
+                            if de.name.startswith('.') or de.name in _SCAN_SKIP_DIRS:
+                                continue
+                            try:
+                                if de.is_dir(follow_symlinks=False):
+                                    lvl1.append(Path(de.path))
+                            except OSError:
+                                continue
+                    lvl1.sort(key=lambda p: p.name)
+                    for d1 in lvl1:
+                        if (d1 / 'factory.sqlite').is_file():
+                            found_for_root.append(d1.resolve())
+                            continue
+                        try:
+                            lvl2: list[Path] = []
+                            with os.scandir(d1) as it2:
+                                for de2 in it2:
+                                    if de2.name.startswith('.') or de2.name in _SCAN_SKIP_DIRS:
+                                        continue
+                                    try:
+                                        if de2.is_dir(follow_symlinks=False):
+                                            lvl2.append(Path(de2.path))
+                                    except OSError:
+                                        continue
+                            lvl2.sort(key=lambda p: p.name)
+                            for d2 in lvl2:
+                                if (d2 / 'factory.sqlite').is_file():
+                                    found_for_root.append(d2.resolve())
+                        except OSError:
+                            continue
+                    if sig is not None:
+                        with self._cache_lock:
+                            if len(self._root_store_dirs_cache) >= 32:
+                                self._root_store_dirs_cache.clear()
+                            self._root_store_dirs_cache[root_key] = (sig, list(found_for_root))
+                for parent in found_for_root:
+                    if parent not in seen:
+                        seen.add(parent)
+                        discovered.append(parent)
             except OSError:
                 continue
         return discovered
@@ -466,14 +753,32 @@ class FactoryLoopAdapter:
         deliveries: list[dict[str, Any]] = []
         stored_lab: list[dict[str, Any]] = []
         now = time.time()
+        is_hist = self._is_historical_path(folder)
+        store_cache_key: tuple[Any, ...] | None = None
         try:
-            mtime = db_file.stat().st_mtime
+            db_st = db_file.stat()
+            mtime = db_st.st_mtime
             wal_file = folder / 'factory.sqlite-wal'
+            wal_mtime_ns = 0
+            wal_size = 0
             if wal_file.is_file():
-                mtime = max(mtime, wal_file.stat().st_mtime)
+                wal_st = wal_file.stat()
+                mtime = max(mtime, wal_st.st_mtime)
+                wal_mtime_ns = wal_st.st_mtime_ns
+                wal_size = wal_st.st_size
             recently_active = (now - mtime) <= 180.0
+            if not recently_active:
+                store_cache_key = (db_st.st_mtime_ns, db_st.st_size, wal_mtime_ns, wal_size, is_hist)
         except OSError:
             recently_active = False
+
+        folder_key = str(folder)
+        if store_cache_key is not None:
+            with self._cache_lock:
+                cached_store = self._ext_store_cache.get(folder_key)
+                if cached_store is not None and cached_store[0] == store_cache_key:
+                    c_runs, c_active, c_dels, c_lab = cached_store[1]
+                    return copy.deepcopy(c_runs), c_active, copy.deepcopy(c_dels), copy.deepcopy(c_lab)
 
         try:
             con = sqlite3.connect(f'file:{db_file}?mode=ro', uri=True, timeout=1.0)
@@ -511,14 +816,18 @@ class FactoryLoopAdapter:
             resolved_target = target_name(parsed_target)
             if resolved_target == '{}':
                 resolved_target = None
+            obj_str = str(row['objective'] or '')[:180]
             runs.append({
                 'run_id': run_id,
                 'task_id': tid,
+                'display_title': format_display_title(target=resolved_target or '', goal=obj_str, fallback_id=tid, kind='Run'),
+                'historical': is_hist,
+                'root_scope': 'historical' if is_hist else 'live',
                 'state': 'running' if is_active else 'completed',
                 'created_at': created_ts,
                 'created_at_iso': iso_utc(created_ts),
                 'target': resolved_target,
-                'objective': str(row['objective'] or '')[:180],
+                'objective': obj_str,
                 'revision': row['revision'],
                 'evidence_cursor': row['evidence_cursor'],
                 'contract_id': row['contract_id'],
@@ -528,6 +837,14 @@ class FactoryLoopAdapter:
             run_dels, run_lab = self._inspect_store_run(run_id, folder, tid, {}, scheduler_run=runs[-1])
             deliveries.extend(run_dels)
             stored_lab.extend(run_lab)
+        if store_cache_key is not None:
+            with self._cache_lock:
+                if len(self._ext_store_cache) >= 128:
+                    self._ext_store_cache.clear()
+                self._ext_store_cache[folder_key] = (
+                    store_cache_key,
+                    (copy.deepcopy(runs), active_count, copy.deepcopy(deliveries), copy.deepcopy(stored_lab)),
+                )
         return runs, active_count, deliveries, stored_lab
 
     def _iter_scheduler_homes(self) -> list[tuple[str, Path, str, dict[str, Any]]]:
@@ -869,12 +1186,13 @@ class FactoryLoopAdapter:
         return raw
 
     def _scan_latest_planner_handoff(self, store_dirs: list[Path]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Inspect newest real planner_handoff/<plan>/ directory across discovered stores."""
-        candidates: list[tuple[float, Path]] = []
+        """Inspect newest real planner_handoff/<plan>/ directory, anchored on live root first."""
+        candidates: list[tuple[int, float, Path]] = []
         for folder in store_dirs:
             handoff_root = folder / 'planner_handoff'
             if not handoff_root.is_dir() or handoff_root.is_symlink():
                 continue
+            is_hist = self._is_historical_path(handoff_root)
             try:
                 for child in handoff_root.iterdir():
                     if child.is_symlink() or not child.is_dir():
@@ -886,13 +1204,14 @@ class FactoryLoopAdapter:
                         mtime = graph_file.stat().st_mtime
                     except OSError:
                         mtime = 0.0
-                    candidates.append((mtime, child))
+                    candidates.append((0 if is_hist else 1, mtime, child))
             except OSError:
                 continue
         if not candidates:
             return None, None
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for mtime, handoff_dir in candidates[:6]:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for live_rank, mtime, handoff_dir in candidates[:6]:
+            is_hist = live_rank == 0
             graph_doc = _read_json_file(handoff_dir / 'graph.json')
             nodes = self._compact_graph_nodes(graph_doc)
             if not nodes:
@@ -902,10 +1221,19 @@ class FactoryLoopAdapter:
             plan_id = str((graph_doc or {}).get('planner_run_id') or (graph_doc or {}).get('graph_id') or handoff_dir.name)
             task_id = str((graph_doc or {}).get('task_id') or handoff_dir.name)
             intent_run_id = str((graph_doc or {}).get('intent_run_id') or '').strip() or None
+            display_title = format_display_title(
+                model=(graph_doc or {}).get('model'),
+                target=(graph_doc or {}).get('target_profile') or (graph_doc or {}).get('target'),
+                goal=(graph_doc or {}).get('objective'),
+                fallback_id=task_id,
+                kind='Plan',
+            )
             active_graph: dict[str, Any] = {
                 'source': 'planner_handoff',
                 'plan_id': plan_id,
                 'task_id': task_id,
+                'display_title': display_title,
+                'historical': is_hist,
                 'intent_run_id': intent_run_id,
                 'schema': str((graph_doc or {}).get('schema') or 'factory.taskgraph/1'),
                 'tlc_verified': tlc_verified,
@@ -921,6 +1249,8 @@ class FactoryLoopAdapter:
                     'source': 'planner_handoff',
                     'intent_id': intent_run_id or task_id,
                     'task_id': task_id,
+                    'display_title': display_title,
+                    'historical': is_hist,
                     'wave_id': None,
                     'filename': 'task_input.yaml',
                     'schema': str((graph_doc or {}).get('contract_schema') or 'intent.contract/2'),
@@ -937,6 +1267,8 @@ class FactoryLoopAdapter:
                         'source': 'planner_handoff',
                         'intent_id': intent_run_id or task_id,
                         'task_id': task_id,
+                        'display_title': display_title,
+                        'historical': is_hist,
                         'wave_id': None,
                         'filename': 'contract.json',
                         'schema': str(contract_json.get('schema') or 'intent.contract/2'),
@@ -986,7 +1318,12 @@ class FactoryLoopAdapter:
         waves = cdr_waves.get('waves') if isinstance(cdr_waves, dict) else None
         if not isinstance(waves, list) or not waves:
             return None
-        for wave in reversed(waves):
+        # Prefer live waves over historical extra-root waves.
+        ordered_waves = [
+            *reversed([w for w in waves if not w.get('historical')]),
+            *reversed([w for w in waves if w.get('historical')]),
+        ]
+        for wave in ordered_waves:
             wid = str(wave.get('wave_id') or '').strip()
             wave_dir = self._wave_dir_index.get(wid)
             if not wid or wave_dir is None or not wave_dir.is_dir() or wave_dir.is_symlink():
@@ -1027,6 +1364,8 @@ class FactoryLoopAdapter:
                     'source': 'cdr_wave',
                     'intent_id': wid,
                     'task_id': wid,
+                    'display_title': wave.get('display_title') or wave.get('label'),
+                    'historical': bool(wave.get('historical')),
                     'wave_id': wid,
                     'filename': contract_filename or 'intent.json',
                     'schema': contract_schema,
@@ -1110,17 +1449,50 @@ class FactoryLoopAdapter:
         def maintenance_run(run):
             return _is_cc_factory_run(str(run.get('run_id') or ''), str(run.get('task_id') or ''))
 
+        for it_row in intents:
+            if not it_row.get('display_title'):
+                it_row['display_title'] = format_display_title(
+                    model=it_row.get('model') or it_row.get('model_id'),
+                    target=it_row.get('target') or it_row.get('target_profile'),
+                    goal=it_row.get('objective') or it_row.get('summary') or it_row.get('title'),
+                    fallback_id=it_row.get('contract_id') or it_row.get('id'),
+                    kind='Intent',
+                )
+        for pl_row in plans:
+            if not pl_row.get('display_title'):
+                pl_row['display_title'] = format_display_title(
+                    model=pl_row.get('model') or pl_row.get('model_id'),
+                    target=pl_row.get('target') or pl_row.get('target_profile'),
+                    goal=pl_row.get('objective') or pl_row.get('summary') or pl_row.get('title'),
+                    fallback_id=pl_row.get('requirements_id') or pl_row.get('id'),
+                    kind='Plan',
+                )
+        for sr_row in scheduler_runs:
+            if maintenance_run(sr_row):
+                sr_row['target'] = 'cc-factory'
+            elif sr_row.get('target') in ({}, '{}', None, ''):
+                profile = target_name(sr_row.get('target_profile'))
+                sr_row['target'] = None if profile == '{}' else profile
+            if not sr_row.get('display_title'):
+                sr_row['display_title'] = format_display_title(
+                    model=sr_row.get('model') or sr_row.get('model_id'),
+                    target=sr_row.get('target') or sr_row.get('target_profile'),
+                    goal=sr_row.get('objective'),
+                    fallback_id=sr_row.get('task_id') or sr_row.get('run_id'),
+                    kind='Run',
+                )
+            sr_row.setdefault('historical', False)
+
         def scheduler_run_order(run):
             active = run.get('controller_running') or run.get('state') == 'running'
-            return bool(active), not maintenance_run(run), parse_timestamp(run.get('created_at')) or 0.0
+            return (
+                bool(active),
+                not maintenance_run(run),
+                0 if run.get('historical') else 1,
+                parse_timestamp(run.get('created_at')) or 0.0,
+            )
 
         scheduler_runs.sort(key=scheduler_run_order, reverse=True)
-        for run in scheduler_runs:
-            if maintenance_run(run):
-                run['target'] = 'cc-factory'
-            elif run.get('target') in ({}, '{}', None, ''):
-                profile = target_name(run.get('target_profile'))
-                run['target'] = None if profile == '{}' else profile
 
         active_graph: dict[str, Any] | None = handoff_graph
         if active_graph is None:
@@ -1521,11 +1893,22 @@ class FactoryLoopAdapter:
                         continue
                     active = campaign['status'] in {'running', 'stopping_after_current'}
                     wave_root = path.parent.parent
+                    is_hist = self._is_historical_path(wave_root)
                     phase = self._retained_campaign_phase(wave_root, campaign) if active else None
                     batch_progress = self._retained_campaign_batch_progress(wave_root, campaign)
                     bridge_diag = self._detect_bridge_diagnostic(wave_root, campaign)
+                    display_title = campaign.get('display_title') or format_display_title(
+                        model=campaign.get('model_id') or campaign.get('pack_id'),
+                        target=campaign.get('target_profile'),
+                        goal=campaign.get('prompt'),
+                        fallback_id=campaign.get('campaign_id'),
+                        kind='Campaign',
+                    )
                     retained = dict(
                         campaign,
+                        display_title=display_title,
+                        historical=is_hist,
+                        root_scope='historical' if is_hist else 'live',
                         phase=phase,
                         observed=True,
                         **({'batch_progress': batch_progress} if batch_progress else {}),
@@ -1534,8 +1917,12 @@ class FactoryLoopAdapter:
                     )
                     campaigns[path.stem] = retained
                     roots[path.stem] = wave_root
-        # A long-running campaign can predate a full page of failed launches.
-        ordered = sorted(campaigns.values(), key=lambda row: row['updated_at'], reverse=True)
+        # Keep active/live campaigns ahead of historical extra-root campaigns.
+        ordered = sorted(
+            campaigns.values(),
+            key=lambda row: (0 if row.get('historical') else 1, row['updated_at']),
+            reverse=True,
+        )
         recent = ordered[:16]
         active = next((row for row in ordered if row['status'] in {'running', 'stopping_after_current'}), None)
         if active and active not in recent:
@@ -1561,8 +1948,425 @@ class FactoryLoopAdapter:
                     return target
         return None
 
+    @staticmethod
+    def _wave_dir_fingerprint(folder: Path) -> tuple[Any, ...]:
+        """Fast mtime+size+symlink fingerprint of a wave folder and its parent campaign reports."""
+        entries: list[tuple[str, int, int, int, bool]] = []
+        try:
+            with os.scandir(folder) as it:
+                for ent in it:
+                    name = ent.name
+                    if name.startswith('.'):
+                        continue
+                    low = name.lower()
+                    if not low.endswith(('.json', '.md', '.html', '.yaml', '.yml')):
+                        continue
+                    try:
+                        is_sym = ent.is_symlink()
+                        st = ent.stat(follow_symlinks=False)
+                        entries.append((name, st.st_mtime_ns, st.st_size, st.st_ino, is_sym))
+                    except OSError:
+                        continue
+        except OSError:
+            return ()
+        entries.sort()
+        parent_reports: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(folder.parent) as pit:
+                for ent in pit:
+                    low = ent.name.lower()
+                    if 'report' in low and low.endswith(('.html', '.md')):
+                        try:
+                            if ent.is_file(follow_symlinks=False):
+                                st = ent.stat(follow_symlinks=False)
+                                parent_reports.append((ent.name, st.st_mtime_ns, st.st_size))
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+        parent_reports.sort()
+        return (tuple(entries), tuple(parent_reports))
+
+    def _build_wave_entry_cached(self, folder: Path, fingerprint: tuple[Any, ...]) -> dict[str, Any] | None:
+        """Parse and cache per-wave data (including full up-to-4096 sorted candidates) keyed by mtime."""
+        try:
+            resolved_key = folder.resolve()
+        except OSError:
+            resolved_key = folder
+
+        with self._cache_lock:
+            hit = self._wave_entry_cache.get(resolved_key)
+            if hit is not None and hit[0] == fingerprint:
+                return hit[1]
+
+        fresh = self._is_fresh_wave(folder)
+        try:
+            if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'
+                   and (not fresh or path.name in engineering_report.ARTIFACTS
+                        or path.name == f'{folder.name}-leaderboard.json')):
+                return None
+            wave = engineering_report._read_wave(folder, set(), supplemental_results=not fresh,
+                                                 managed_board=f'{folder.name}-leaderboard.json' if fresh else None)
+        except Exception:
+            return None
+
+        # Also inspect optional lab-report.json / intent.json / wave-handoff.json / IR files
+        intent_doc: dict[str, Any] = {}
+        handoff_doc: dict[str, Any] = {}
+        lab_rep_doc: dict[str, Any] = {}
+        dag_ir_doc: dict[str, Any] = {}
+        signoff_doc: dict[str, Any] = {}
+        ir_snaps_doc: dict[str, Any] = {}
+        for name, target_dict in (
+            ('intent.json', intent_doc),
+            ('wave-handoff.json', handoff_doc),
+            ('lab-report.json', lab_rep_doc),
+            ('scheduler_dag_ir.json', dag_ir_doc),
+            ('build_verify_signoff.json', signoff_doc),
+            ('ir_snapshots.json', ir_snaps_doc),
+        ):
+            p = folder / name
+            if p.is_file() and not p.is_symlink():
+                try:
+                    parsed = json.loads(p.read_text(encoding='utf-8'))
+                    if isinstance(parsed, dict):
+                        target_dict.update(parsed)
+                except (OSError, ValueError):
+                    pass
+
+        lab_hardware = engineering_report._object(lab_rep_doc.get('hardware'))
+        raw = engineering_report._object(engineering_report._read_optional_results(folder / 'results.json'))
+        subject = engineering_report._object(intent_doc.get('subject'))
+        targets = (
+            target_name(wave.target), receipt_target(handoff_doc), receipt_target(raw), receipt_target(lab_rep_doc),
+            target_name(lab_hardware.get('profile')),
+        )
+        target_profile = engineering_report._scoped_value(*targets) or 'unknown'
+        if not any(targets):
+            target_profile = target_name(self._result_wave_target(folder)) or 'unknown'
+        declared_models = (
+            receipt_model(handoff_doc), receipt_model(intent_doc), receipt_model(lab_rep_doc),
+            receipt_model(raw), receipt_model(subject),
+        )
+        # Use the model loaded by the retained driver when its board has no model field.
+        measured_model = engineering_report._legacy_wave_model(folder, raw)
+        candidate_models = {receipt_model(c.data) for c in wave.candidates if c.evaluated} - {None, 'unknown'}
+        model_claims = (*declared_models, measured_model)
+        model_name = engineering_report._scoped_value(
+            *(model_claims if any(model_claims) else candidate_models),
+        ) or 'unknown'
+
+        def candidate_scope(cand):
+            target = 'unknown' if cand.data.get('_target_profile_conflict') else receipt_target(cand.data) or target_profile
+            model = 'unknown' if cand.data.get('_model_conflict') else receipt_model(cand.data) or model_name
+            return target, model
+
+        def in_wave_scope(cand):
+            return candidate_scope(cand) == (target_profile, model_name)
+
+        eligible = engineering_report._gate_eligible([cand for cand in wave.candidates if in_wave_scope(cand)])
+        vram_eligible = [c for c in eligible if c.vram is not None]
+        frontier_keys = engineering_report._frontier(vram_eligible)
+
+        controls = [c for c in wave.candidates if in_wave_scope(c) and c.control and c.decode is not None and c.decode > 0]
+        stock_baseline = (
+            min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
+            or (controls[0].decode if controls else None)
+        )
+        stock_vram = (
+            max((c.vram for c in controls if c.quant == 'Q4_K_M' and c.vram is not None), default=None)
+            or next((c.vram for c in controls if c.vram is not None), None)
+        )
+
+        from .gui_kernel_profile import evidence
+        references = {}
+        outcome = folder / 'wave-result.json'
+        certified_id = None
+        status = None
+        if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
+            try:
+                from .gui_wave_executor import _winner
+            except ImportError:
+                _winner = None  # Windows host without POSIX fcntl
+            try:
+                result = json.loads(outcome.read_text(encoding='utf-8'))
+                status = result.get('status')
+                board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
+                # Stock can beat every delivery but cannot be the source for the next wave.
+                if (_winner is not None
+                        and status == 'completed'
+                        and result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
+                        and result['winner']['id'] == _winner(handoff_doc, board)['id']):
+                    certified_id = result['winner']['id']
+                    if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
+                        references = result['kernel_profiles']
+            except (ValueError, AttributeError, OSError, KeyError, TypeError):
+                pass
+        partial = fresh and certified_id is None
+        cand_rows: list[dict[str, Any]] = []
+        scoped_rows = {(c.source, c.source_row) for c in wave.candidates if in_wave_scope(c)}
+        for cand in wave.candidates:
+            dec = cand.decode
+            timing = cand.ttft_observation
+            if timing is None and certified_id and dec is not None and cand.allows_client_timing and cand.source == f'{folder.name}-leaderboard.json':
+                paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
+                cards = handoff_doc.get('gpu_ids') or []
+                if len(cards) == len(paired) == 2 and {str(row.get('gpu')) for row in paired} == set(map(str, cards)):
+                    observations = [engineering_report._number(row.get('ttft_p95_ms')) for row in paired]
+                    if all(value is not None and value > 0 and client_stream(row) for value, row in zip(observations, paired)):
+                        timing = {
+                            'value': max(observations), 'unit': 'ms',
+                            'timing_source': 'client_stream_first_token',
+                            'boundary': 'client_request_to_first_token',
+                            'statistic': 'max across cards (p95)',
+                        }
+            provenance = {
+                'kind': 'historical_measured' if dec is not None else 'unavailable',
+                'receipt': cand.source,
+                'row': cand.source_row,
+                'recorded_at': (timing or {}).get('recorded_at'),
+            }
+            ttft = timing.get('value') if timing else None
+            ttft_provenance = (
+                {**provenance, **{key: value for key, value in timing.items() if key != 'value'},
+                 'kind': 'historical_measured'} if timing else
+                {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
+            )
+            stock = cand.baseline if in_wave_scope(cand) and dec is not None and 'unknown' not in (target_profile, model_name) else None
+            if stock is not None and (cand.source, stock['row']) not in scoped_rows:
+                stock = None
+            ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
+            comp_base = 'same-GPU stock' if stock else None
+            partial_metrics = {}
+            if partial and dec is None:
+                tiers = engineering_report._object(cand.data.get('gpu_results'))
+                pair = engineering_report._records(tiers.get('tier1'))
+                rates = [engineering_report._number(sample.get('decode_tok_s')) for sample in pair]
+                if len(rates) == 2 and len({sample.get('gpu') for sample in pair}) == 2 and all(rates):
+                    partial_metrics['tier1_decode_tok_s'] = round(sum(rates) / 2, 2)
+            ci95 = None
+            for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
+                reported = engineering_report._number(cand.data.get(ratio_key))
+                limits = engineering_report._interval(cand.data.get(ci_key))
+                if ratio is not None and reported is not None and abs(ratio - reported) < 0.0005 and limits:
+                    ci95 = [round(v, 4) for v in limits]
+                    break
+            cand_target, cand_model = candidate_scope(cand)
+            c_stack, d_stack, r_stack = cand.stack()
+            is_pareto = bool(
+                cand.eligible
+                and dec is not None
+                and cand.vram is not None
+                and (cand.vram, dec) in frontier_keys
+            )
+            diagnostic = evidence(folder, cand.id, references.get(cand.id))
+            cand_rows.append({
+                **partial_metrics,
+                **({'kernel_profile': diagnostic} if diagnostic else {}),
+                'id': cand.id,
+                'gpu': cand.data.get('gpu', cand.data.get('gpu_id')),
+                'quant': cand.quant,
+                'control': cand.control,
+                'evaluated': cand.evaluated,
+                'decode_tok_s': round(dec, 2) if dec is not None else None,
+                'ttft_ms': round(ttft, 2) if ttft is not None else None,
+                'benchmark_provenance': provenance,
+                'ttft_provenance': ttft_provenance,
+                'stock_comparison': stock,
+                'target_profile': cand_target,
+                'model': cand_model,
+                'vram_peak_mib': cand.vram,
+                'speedup_x': ratio,
+                'ci95': ci95,
+                'comparison_baseline': comp_base,
+                'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
+                'parity': cand.parity,
+                'stage1': cand.stage1,
+                **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
+                   if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
+                   or cand.data.get('status') == 'tier1_only'
+                   else {}),
+                'eligible': cand.eligible and not partial,
+                'is_pareto': is_pareto and not partial,
+                'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
+                'source': cand.source,
+            })
+
+        cand_rows.sort(
+            key=lambda r: (
+                0 if r['eligible'] and r['decode_tok_s'] is not None else 1,
+                -(r['decode_tok_s'] or 0.0),
+            )
+        )
+        best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
+                         and r['target_profile'] == target_profile and r['model'] == model_name
+                         and (certified_id is None or r['id'] == certified_id)), None)
+        pruned_list = [
+            {'kind': k, 'candidate_id': cid, 'reason': reason}
+            for (k, cid, reason) in wave.decisions[:40]
+        ]
+
+        handoff_deliveries = handoff_doc.get('deliveries')
+        planned_deliveries = (
+            len(handoff_deliveries) if isinstance(handoff_deliveries, list) and handoff_deliveries
+            else len(cand_rows)
+        )
+        evaluated_count = sum(1 for r in cand_rows if r['evaluated'])
+
+        # Extract raw CC specs (cross-wave create/upgrade/replace classification happens in outer pass)
+        raw_cc_specs: list[tuple[str, str, str, str, str]] = []
+        for node in dag_ir_doc.get('nodes') or []:
+            if not isinstance(node, dict):
+                continue
+            bound = str(node.get('bound_cc') or '').strip()
+            if bound:
+                raw_cc_specs.append((
+                    bound,
+                    str(node.get('cc_version') or ''),
+                    str(node.get('role') or node.get('node_id') or 'DAG Node'),
+                    str(node.get('cc_action') or ''),
+                    str(node.get('acceptance_gate') or ''),
+                ))
+        for actor in intent_doc.get('actors') or []:
+            if not isinstance(actor, dict):
+                continue
+            cc_raw = str(actor.get('cc') or '').strip()
+            if cc_raw:
+                cname, _, cver = cc_raw.partition('@')
+                raw_cc_specs.append((
+                    cname,
+                    cver,
+                    str(actor.get('slot') or 'Actor Slot'),
+                    str(actor.get('action') or ''),
+                    ', '.join(str(x) for x in (actor.get('allowed_files') or [])[:2]),
+                ))
+        if isinstance(ir_snaps_doc.get('snapshots'), list):
+            for snap_item in ir_snaps_doc['snapshots']:
+                if not isinstance(snap_item, dict):
+                    continue
+                for diff_item in snap_item.get('code_diffs') or []:
+                    if isinstance(diff_item, dict):
+                        cid = str(diff_item.get('candidate_id') or diff_item.get('cc') or diff_item.get('file') or '').strip()
+                        if cid:
+                            raw_cc_specs.append((
+                                cid,
+                                'diff',
+                                'Compute Kernel',
+                                str(diff_item.get('action') or 'create'),
+                                str(diff_item.get('summary') or diff_item.get('title') or ''),
+                            ))
+        if not raw_cc_specs and best_row:
+            c_part = best_row['stack']['C']
+            r_part = best_row['stack']['R']
+            if c_part and c_part not in {'stock', '—'}:
+                raw_cc_specs.append((f'compute.{c_part}', best_row['quant'], 'C_compute', '', f"best={best_row['id']}"))
+            if r_part and r_part not in {'stock', '—'}:
+                raw_cc_specs.append((f'runtime.{r_part}', '1.0', 'R_runtime', '', f"best={best_row['id']}"))
+
+        ir_artifacts: list[dict[str, str]] = []
+        for fname, label in (
+            ('scheduler_dag_ir.json', 'DAG IR'),
+            ('ir_snapshots.json', 'IR Snapshots'),
+            ('build_verify_signoff.json', 'Build Sign-off'),
+            ('wave-handoff.json', 'Wave Handoff'),
+            ('comparison-plan.json', 'Comparison Plan'),
+            ('intent.json', 'Intent'),
+        ):
+            if (folder / fname).is_file() and (not fresh or self._fresh_artifact_name(folder.name, fname)):
+                ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+        if fresh:
+            from .fresh_bluezone_evidence import BATCH_FILE
+
+            for fname, label in ((f'{folder.name}-leaderboard.json', 'Paired measurements'),
+                                 ('op-profile-sm89.md', 'Stock and seed qualification')):
+                if (folder / fname).is_file() and not (folder / fname).is_symlink():
+                    ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
+            for path in sorted(folder.glob('batch-*.json'), key=lambda path: (len(path.name), path.name)):
+                if (match := BATCH_FILE.fullmatch(path.name)) and path.is_file() and not path.is_symlink():
+                    ir_artifacts.append({'name': path.name, 'kind': 'ir', 'label': f'Batch {match[1]} custody'})
+
+        report_artifacts: list[dict[str, str]] = []
+        seen_reports: set[str] = set()
+        report_dirs = ((folder, 'wave'),) if fresh else ((folder, 'wave'), (folder.parent, 'campaign'))
+        for search_dir, scope in report_dirs:
+            try:
+                for fp in sorted(search_dir.iterdir(), key=lambda x: x.name):
+                    if not fp.is_file() or (fresh and not self._fresh_artifact_name(folder.name, fp.name)):
+                        continue
+                    low = fp.name.lower()
+                    if ('report' in low) and fp.suffix.lower() in {'.html', '.md'}:
+                        if fp.name in seen_reports:
+                            continue
+                        seen_reports.add(fp.name)
+                        report_artifacts.append({
+                            'name': fp.name,
+                            'kind': 'html' if fp.suffix.lower() == '.html' else 'md',
+                            'label': f"{'Engineering Report (HTML)' if fp.suffix.lower() == '.html' else 'Report (MD)'}",
+                            'scope': scope,
+                        })
+            except OSError:
+                continue
+
+        parent_winner_val = wave.parent or handoff_doc.get('parent_winner')
+        if isinstance(parent_winner_val, dict):
+            parent_winner_str = ' · '.join(f'{k}={v}' for k, v in parent_winner_val.items() if v)
+        else:
+            parent_winner_str = str(parent_winner_val) if parent_winner_val else None
+
+        campaign_group = folder.parent.name if folder.parent.name not in {'studio-runs', 'factory-home', ''} else None
+
+        # Keep /snapshot compact (top-K preview + referenced stock comparison rows),
+        # while retaining ALL cand_rows in the mtime cache for /waves/{id}/candidates pagination!
+        visible_rows = cand_rows[:64]
+        comparison_rows = {
+            (row['source'], row['stock_comparison']['row'])
+            for row in visible_rows if row['stock_comparison'] is not None
+        }
+        visible_rows.extend(
+            row for row in cand_rows[64:]
+            if (row['source'], row['benchmark_provenance']['row']) in comparison_rows
+        )
+
+        display_title = format_display_title(
+            model=model_name,
+            target=target_profile,
+            goal=wave.objective or handoff_doc.get('objective') or intent_doc.get('objective'),
+            fallback_id=folder.name,
+            kind='Wave',
+        )
+
+        entry = {
+            'fresh': fresh,
+            'status': status,
+            'base_label': wave.label,
+            'display_title': display_title,
+            'campaign_group': campaign_group,
+            'objective': wave.objective,
+            'dimension_shape': wave.shape,
+            'target_profile': target_profile,
+            'model': model_name,
+            'parent_winner': parent_winner_str,
+            'disjoint': wave.disjoint,
+            'tlc_passed': wave.tlc,
+            'files': list(wave.files),
+            'stock_baseline_decode': round(stock_baseline, 2) if stock_baseline else None,
+            'stock_baseline_vram_mib': round(stock_vram, 1) if stock_vram else None,
+            'best_row': best_row,
+            'planned_deliveries': planned_deliveries,
+            'evaluated_count': evaluated_count,
+            'pruned_list': pruned_list,
+            'raw_cc_specs': raw_cc_specs,
+            'ir_artifacts': ir_artifacts,
+            'report_artifacts': report_artifacts,
+            'visible_rows': visible_rows,
+            'all_candidates': cand_rows,
+        }
+        with self._cache_lock:
+            self._wave_entry_cache[resolved_key] = (fingerprint, entry)
+        return entry
+
     def _scan_cdr_waves(self) -> dict[str, Any]:
-        """Read-only scan of C x D x R wave directories in extra_store_dirs using engineering_report schema."""
+        """Mtime-cached read-only scan of C x D x R wave directories anchored on live root first."""
         candidate_dirs: list[Path] = []
         seen_paths: set[str] = set()
 
@@ -1582,41 +2386,85 @@ class FactoryLoopAdapter:
                 return True
             return (path / 'results.json').is_file() and bool(self._result_wave_target(path))
 
-        def _collect_wave_dirs(root: Path, depth: int = 0) -> None:
+        def _collect_wave_dirs(
+            root: Path,
+            depth: int = 0,
+            out_list: list[Path] | None = None,
+            seen_set: set[str] | None = None,
+        ) -> None:
+            target_out = candidate_dirs if out_list is None else out_list
+            active_seen = seen_paths if seen_set is None else seen_set
             if depth > 2 or (depth and root.is_symlink()) or not root.is_dir():
                 return
             try:
                 key = str(root.resolve())
             except OSError:
                 key = str(root)
-            if key in seen_paths:
+            if key in active_seen:
                 return
             if _is_wave_dir(root):
-                seen_paths.add(key)
-                candidate_dirs.append(root)
+                active_seen.add(key)
+                target_out.append(root)
                 return
             try:
-                children = sorted(root.iterdir(), key=lambda p: p.name)
+                child_dirs: list[Path] = []
+                with os.scandir(root) as it:
+                    for de in it:
+                        name = de.name
+                        if name.startswith('.') or name in _SCAN_SKIP_DIRS:
+                            continue
+                        try:
+                            if de.is_dir(follow_symlinks=False):
+                                child_dirs.append(Path(de.path))
+                        except OSError:
+                            continue
+                child_dirs.sort(key=lambda p: p.name)
             except OSError:
                 return
             managed = [
-                child for child in children[80:]
+                child for child in child_dirs[80:]
                 if child.name.startswith(('gui-wave-', 'wave-', 'cdr-'))
-                or (child.is_dir() and any(
+                or any(
                     (child / marker).is_file()
                     for marker in ('cdr-filter-report.json', 'wave-handoff.json', 'predicted-heatmap.json', 'lab-report.json')
-                ))
+                )
             ]
-            for child in [*children[:80], *managed]:
-                if child.name.startswith('.') or child.name in {'node_modules', '.venv', 'artifacts', 'bundles', '__pycache__'}:
-                    continue
-                if child.is_dir():
-                    _collect_wave_dirs(child, depth + 1)
+            for child in [*child_dirs[:80], *managed]:
+                _collect_wave_dirs(child, depth + 1, target_out, active_seen)
 
-        for ext_root in (*self._extra_store_roots(), *self._resolved_extra_store_dirs()):
+        scan_roots = (*self._extra_store_roots(), *self._resolved_extra_store_dirs())
+        for ext_root in scan_roots:
+            if not ext_root.is_dir():
+                continue
+            if self._is_historical_path(ext_root):
+                try:
+                    rk = str(ext_root.resolve())
+                except OSError:
+                    rk = str(ext_root)
+                sig = self._root_tree_signature(ext_root)
+                if sig is not None:
+                    with self._cache_lock:
+                        cached_waves = self._root_wave_dirs_cache.get(rk)
+                    if cached_waves is not None and cached_waves[0] == sig:
+                        wave_list = cached_waves[1]
+                    else:
+                        wave_list = []
+                        _collect_wave_dirs(ext_root, 0, wave_list, set())
+                        with self._cache_lock:
+                            if len(self._root_wave_dirs_cache) >= 64:
+                                self._root_wave_dirs_cache.clear()
+                            self._root_wave_dirs_cache[rk] = (sig, list(wave_list))
+                    for wd in wave_list:
+                        try:
+                            wk = str(wd.resolve())
+                        except OSError:
+                            wk = str(wd)
+                        if wk not in seen_paths and wd.is_dir():
+                            seen_paths.add(wk)
+                            candidate_dirs.append(wd)
+                    continue
             _collect_wave_dirs(ext_root)
 
-        # Sort chronologically by latest artifact mtime so carryover progression is ordered oldest -> newest
         def _dir_mtime(path: Path) -> float:
             best = 0.0
             try:
@@ -1631,249 +2479,80 @@ class FactoryLoopAdapter:
                 pass
             return best
 
-        candidate_dirs.sort(key=_dir_mtime)
+        # Partition live vs historical roots so stale historical smoke files NEVER crowd out live waves!
+        live_dirs = [d for d in candidate_dirs if not self._is_historical_path(d)]
+        hist_dirs = [d for d in candidate_dirs if self._is_historical_path(d)]
+        live_dirs.sort(key=_dir_mtime)
+        hist_dirs.sort(key=_dir_mtime)
+        selected_items: list[tuple[Path, bool]] = [
+            *((d, True) for d in hist_dirs[-24:]),
+            *((d, False) for d in live_dirs[-32:]),
+        ]
+
+        fingerprints: list[tuple[Path, bool, tuple[Any, ...], float]] = []
+        scan_key_parts: list[Any] = [str(self._live_root() or '')]
+        for folder, is_hist in selected_items:
+            fp = self._wave_dir_fingerprint(folder)
+            mtime = _dir_mtime(folder)
+            fingerprints.append((folder, is_hist, fp, mtime))
+            scan_key_parts.append((str(folder), is_hist, fp))
+        scan_cache_key = tuple(scan_key_parts)
+
+        with self._cache_lock:
+            if self._cdr_scan_cache is not None and self._cdr_scan_cache[0] == scan_cache_key:
+                _, cached_result, cached_dirs, cached_cands, cached_meta = self._cdr_scan_cache
+                self._wave_dir_index = dict(cached_dirs)
+                self._wave_all_candidates = dict(cached_cands)
+                self._wave_meta_index = dict(cached_meta)
+                return {
+                    'waves': list(cached_result['waves']),
+                    'carryover_progression': list(cached_result['carryover_progression']),
+                    'active_profile': dict(cached_result['active_profile']) if cached_result['active_profile'] else None,
+                }
 
         seen_labels: set[str] = set()
         waves_out: list[dict[str, Any]] = []
         progression: list[dict[str, Any]] = []
-        active_profile: dict[str, Any] | None = None
+        live_active_profile: dict[str, Any] | None = None
+        fallback_active_profile: dict[str, Any] | None = None
         wave_index: dict[str, Path] = {}
+        wave_all_candidates: dict[str, list[dict[str, Any]]] = {}
+        wave_meta_index: dict[str, dict[str, Any]] = {}
 
-        # Track cross-wave CC evolution (create / upgrade / replace) and cumulative deliveries
         seen_cc_by_role: dict[str, tuple[str, str]] = {}
         seen_cc_names: dict[str, str] = {}
         cumulative_deliveries = 0
-        previous_by_scope = {}
+        previous_by_scope: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
 
-        for folder in candidate_dirs[-32:]:
-            fresh = self._is_fresh_wave(folder)
-            if fresh:
+        for folder, is_hist, fp, mtime in fingerprints:
+            if self._is_fresh_wave(folder):
                 wave_index[folder.name] = folder
-            try:
-                if any(path.is_symlink() for path in folder.iterdir() if path.suffix == '.json'
-                       and (not fresh or path.name in engineering_report.ARTIFACTS
-                            or path.name == f'{folder.name}-leaderboard.json')):
-                    continue
-                wave = engineering_report._read_wave(folder, seen_labels, supplemental_results=not fresh,
-                                                     managed_board=f'{folder.name}-leaderboard.json' if fresh else None)
-                seen_labels.add(wave.label)
-            except Exception:
+            entry = self._build_wave_entry_cached(folder, fp)
+            if entry is None:
                 continue
             wave_index[folder.name] = folder
+            all_cands = entry['all_candidates']
+            wave_all_candidates[folder.name] = all_cands
 
-            # Also inspect optional lab-report.json / intent.json / wave-handoff.json / IR files
-            intent_doc: dict[str, Any] = {}
-            handoff_doc: dict[str, Any] = {}
-            lab_rep_doc: dict[str, Any] = {}
-            dag_ir_doc: dict[str, Any] = {}
-            signoff_doc: dict[str, Any] = {}
-            ir_snaps_doc: dict[str, Any] = {}
-            for name, target_dict in (
-                ('intent.json', intent_doc),
-                ('wave-handoff.json', handoff_doc),
-                ('lab-report.json', lab_rep_doc),
-                ('scheduler_dag_ir.json', dag_ir_doc),
-                ('build_verify_signoff.json', signoff_doc),
-                ('ir_snapshots.json', ir_snaps_doc),
-            ):
-                p = folder / name
-                if p.is_file() and not p.is_symlink():
-                    try:
-                        parsed = json.loads(p.read_text(encoding='utf-8'))
-                        if isinstance(parsed, dict):
-                            target_dict.update(parsed)
-                    except (OSError, ValueError):
-                        pass
+            label = entry['base_label']
+            if label in seen_labels:
+                suffix = 2
+                while f'{label} ({suffix})' in seen_labels:
+                    suffix += 1
+                label = f'{label} ({suffix})'
+            seen_labels.add(label)
 
-            lab_hardware = engineering_report._object(lab_rep_doc.get('hardware'))
-            raw = engineering_report._object(engineering_report._read_optional_results(folder / 'results.json'))
-            subject = engineering_report._object(intent_doc.get('subject'))
-            targets = (
-                target_name(wave.target), receipt_target(handoff_doc), receipt_target(raw), receipt_target(lab_rep_doc),
-                target_name(lab_hardware.get('profile')),
-            )
-            target_profile = engineering_report._scoped_value(*targets) or 'unknown'
-            if not any(targets):
-                target_profile = target_name(self._result_wave_target(folder)) or 'unknown'
-            declared_models = (
-                receipt_model(handoff_doc), receipt_model(intent_doc), receipt_model(lab_rep_doc),
-                receipt_model(raw), receipt_model(subject),
-            )
-            # Use the model loaded by the retained driver when its board has no model field.
-            measured_model = engineering_report._legacy_wave_model(folder, raw)
-            candidate_models = {receipt_model(c.data) for c in wave.candidates if c.evaluated} - {None, 'unknown'}
-            model_claims = (*declared_models, measured_model)
-            model_name = engineering_report._scoped_value(
-                *(model_claims if any(model_claims) else candidate_models),
-            ) or 'unknown'
-
-            def candidate_scope(cand):
-                target = 'unknown' if cand.data.get('_target_profile_conflict') else receipt_target(cand.data) or target_profile
-                model = 'unknown' if cand.data.get('_model_conflict') else receipt_model(cand.data) or model_name
-                return target, model
-
-            def in_wave_scope(cand):
-                return candidate_scope(cand) == (target_profile, model_name)
-
-            eligible = engineering_report._gate_eligible([cand for cand in wave.candidates if in_wave_scope(cand)])
-            vram_eligible = [c for c in eligible if c.vram is not None]
-            frontier_keys = engineering_report._frontier(vram_eligible)
-
-            controls = [c for c in wave.candidates if in_wave_scope(c) and c.control and c.decode is not None and c.decode > 0]
-            stock_baseline = (
-                min((c.decode for c in controls if c.quant == 'Q4_K_M'), default=None)
-                or (controls[0].decode if controls else None)
-            )
-            stock_vram = (
-                max((c.vram for c in controls if c.quant == 'Q4_K_M' and c.vram is not None), default=None)
-                or next((c.vram for c in controls if c.vram is not None), None)
-            )
-
-            from .gui_kernel_profile import evidence
-            references = {}
-            outcome = folder / 'wave-result.json'
-            certified_id = None
-            status = None
-            if folder.name.startswith('gui-wave-') and outcome.is_file() and not outcome.is_symlink():
-                from .gui_wave_executor import _winner
-                try:
-                    result = json.loads(outcome.read_text(encoding='utf-8'))
-                    status = result.get('status')
-                    board = _read_json_file(folder / f'{folder.name}-leaderboard.json')
-                    # Stock can beat every delivery but cannot be the source for the next wave.
-                    if (status == 'completed'
-                            and result['wave_id'] == board['campaign_id'] == handoff_doc['campaign_id'] == folder.name
-                            and result['winner']['id'] == _winner(handoff_doc, board)['id']):
-                        certified_id = result['winner']['id']
-                        if handoff_doc.get('profiling') and isinstance(result.get('kernel_profiles'), dict):
-                            references = result['kernel_profiles']
-                except (ValueError, AttributeError, OSError, KeyError, TypeError):
-                    pass
-            partial = fresh and certified_id is None
-            cand_rows: list[dict[str, Any]] = []
-            scoped_rows = {(c.source, c.source_row) for c in wave.candidates if in_wave_scope(c)}
-            for cand in wave.candidates:
-                dec = cand.decode
-                timing = cand.ttft_observation
-                if timing is None and certified_id and dec is not None and cand.allows_client_timing and cand.source == f'{folder.name}-leaderboard.json':
-                    # The GUI Lab producer certifies this board and uses a streamed,
-                    # per-card p95. Require an observation on every pinned card.
-                    paired = engineering_report._records(engineering_report._object(cand.data.get('gpu_results')).get('tier2'))
-                    cards = handoff_doc.get('gpu_ids') or []
-                    if len(cards) == len(paired) == 2 and {str(row.get('gpu')) for row in paired} == set(map(str, cards)):
-                        observations = [engineering_report._number(row.get('ttft_p95_ms')) for row in paired]
-                        if all(value is not None and value > 0 and client_stream(row) for value, row in zip(observations, paired)):
-                            timing = {
-                                'value': max(observations), 'unit': 'ms',
-                                'timing_source': 'client_stream_first_token',
-                                'boundary': 'client_request_to_first_token',
-                                'statistic': 'max across cards (p95)',
-                            }
-                provenance = {
-                    'kind': 'historical_measured' if dec is not None else 'unavailable',
-                    'receipt': cand.source,
-                    'row': cand.source_row,
-                    'recorded_at': (timing or {}).get('recorded_at'),
-                }
-                ttft = timing.get('value') if timing else None
-                ttft_provenance = (
-                    {**provenance, **{key: value for key, value in timing.items() if key != 'value'},
-                     'kind': 'historical_measured'} if timing else
-                    {'kind': 'unavailable', 'reason': 'No attributable client first-token timing'}
-                )
-                stock = cand.baseline if in_wave_scope(cand) and dec is not None and 'unknown' not in (target_profile, model_name) else None
-                if stock is not None and (cand.source, stock['row']) not in scoped_rows:
-                    stock = None
-                ratio = round(dec / stock['decode_tok_s'], 4) if stock else None
-                comp_base = 'same-GPU stock' if stock else None
-                partial_metrics = {}
-                if partial and dec is None:
-                    tiers = engineering_report._object(cand.data.get('gpu_results'))
-                    pair = engineering_report._records(tiers.get('tier1'))
-                    rates = [engineering_report._number(sample.get('decode_tok_s')) for sample in pair]
-                    if len(rates) == 2 and len({sample.get('gpu') for sample in pair}) == 2 and all(rates):
-                        partial_metrics['tier1_decode_tok_s'] = round(sum(rates) / 2, 2)
-                ci95 = None
-                for ratio_key, ci_key, _ in engineering_report.COMPARISONS:
-                    reported = engineering_report._number(cand.data.get(ratio_key))
-                    limits = engineering_report._interval(cand.data.get(ci_key))
-                    if ratio is not None and reported is not None and abs(ratio - reported) < 0.0005 and limits:
-                        ci95 = [round(v, 4) for v in limits]
-                        break
-                cand_target, cand_model = candidate_scope(cand)
-                c_stack, d_stack, r_stack = cand.stack()
-                is_pareto = bool(
-                    cand.eligible
-                    and dec is not None
-                    and cand.vram is not None
-                    and (cand.vram, dec) in frontier_keys
-                )
-                diagnostic = evidence(folder, cand.id, references.get(cand.id))
-                cand_rows.append({
-                    **partial_metrics,
-                    **({'kernel_profile': diagnostic} if diagnostic else {}),
-                    'id': cand.id,
-                    'gpu': cand.data.get('gpu', cand.data.get('gpu_id')),
-                    'quant': cand.quant,
-                    'control': cand.control,
-                    'evaluated': cand.evaluated,
-                    'decode_tok_s': round(dec, 2) if dec is not None else None,
-                    'ttft_ms': round(ttft, 2) if ttft is not None else None,
-                    'benchmark_provenance': provenance,
-                    'ttft_provenance': ttft_provenance,
-                    'stock_comparison': stock,
-                    'target_profile': cand_target,
-                    'model': cand_model,
-                    'vram_peak_mib': cand.vram,
-                    'speedup_x': ratio,
-                    'ci95': ci95,
-                    'comparison_baseline': comp_base,
-                    'comparison_text': f'{ratio:.3f}× vs {comp_base}' if stock else 'Comparison unavailable',
-                    'parity': cand.parity,
-                    'stage1': cand.stage1,
-                    **({'screen_status': cand.data.get('status'), 'screen_ok': cand.data.get('screen_ok')}
-                       if 'screen_ok' in cand.data or cand.data.get('status') in engineering_report.SCREEN_OUTCOMES
-                       or cand.data.get('status') == 'tier1_only'
-                       else {}),
-                    'eligible': cand.eligible and not partial,
-                    'is_pareto': is_pareto and not partial,
-                    'stack': {'C': c_stack, 'D': d_stack, 'R': r_stack},
-                    'source': cand.source,
-                })
-
-            cand_rows.sort(
-                key=lambda r: (
-                    0 if r['eligible'] and r['decode_tok_s'] is not None else 1,
-                    -(r['decode_tok_s'] or 0.0),
-                )
-            )
-            best_row = next((r for r in cand_rows if r['eligible'] and r['decode_tok_s'] is not None
-                             and r['target_profile'] == target_profile and r['model'] == model_name
-                             and (certified_id is None or r['id'] == certified_id)), None)
-            mtime = _dir_mtime(folder)
-            pruned_list = [
-                {'kind': k, 'candidate_id': cid, 'reason': reason}
-                for (k, cid, reason) in wave.decisions[:40]
-            ]
-
-            # Planned & cumulative deliveries
-            handoff_deliveries = handoff_doc.get('deliveries')
-            planned_deliveries = (
-                len(handoff_deliveries) if isinstance(handoff_deliveries, list) and handoff_deliveries
-                else len(cand_rows)
-            )
-            evaluated_count = sum(1 for r in cand_rows if r['evaluated'])
+            evaluated_count = entry['evaluated_count']
+            planned_deliveries = entry['planned_deliveries']
             wave_delivery_step = evaluated_count if evaluated_count > 0 else planned_deliveries
             cumulative_deliveries += wave_delivery_step
 
-            # Extract CC selections & classify create / upgrade / replace
             cc_actions: list[dict[str, str]] = []
             seen_in_wave: set[str] = set()
-
-            def _record_cc(cc_name: str, version: str, role: str, explicit_action: str = '', detail: str = '') -> None:
+            for cc_name, version, role, explicit_action, detail in entry['raw_cc_specs']:
                 cname = cc_name.strip()
                 if not cname or cname in seen_in_wave:
-                    return
+                    continue
                 seen_in_wave.add(cname)
                 ver = version.strip() or '1.0.0'
                 rl = role.strip() or 'Factory CC'
@@ -1896,104 +2575,12 @@ class FactoryLoopAdapter:
                     'detail': detail[:140],
                 })
 
-            for node in dag_ir_doc.get('nodes') or []:
-                if not isinstance(node, dict):
-                    continue
-                bound = str(node.get('bound_cc') or '').strip()
-                if bound:
-                    _record_cc(
-                        bound,
-                        str(node.get('cc_version') or ''),
-                        str(node.get('role') or node.get('node_id') or 'DAG Node'),
-                        str(node.get('cc_action') or ''),
-                        str(node.get('acceptance_gate') or ''),
-                    )
-            for actor in intent_doc.get('actors') or []:
-                if not isinstance(actor, dict):
-                    continue
-                cc_raw = str(actor.get('cc') or '').strip()
-                if cc_raw:
-                    cname, _, cver = cc_raw.partition('@')
-                    _record_cc(
-                        cname,
-                        cver,
-                        str(actor.get('slot') or 'Actor Slot'),
-                        str(actor.get('action') or ''),
-                        ', '.join(str(x) for x in (actor.get('allowed_files') or [])[:2]),
-                    )
-            # Also surface code-diff / new block builds from ir_snapshots or signoff records
-            if isinstance(ir_snaps_doc.get('snapshots'), list):
-                for snap_item in ir_snaps_doc['snapshots']:
-                    if not isinstance(snap_item, dict):
-                        continue
-                    for diff_item in snap_item.get('code_diffs') or []:
-                        if isinstance(diff_item, dict):
-                            cid = str(diff_item.get('candidate_id') or diff_item.get('cc') or diff_item.get('file') or '').strip()
-                            if cid:
-                                _record_cc(
-                                    cid,
-                                    'diff',
-                                    'Compute Kernel',
-                                    str(diff_item.get('action') or 'create'),
-                                    str(diff_item.get('summary') or diff_item.get('title') or ''),
-                                )
-            if not cc_actions and best_row:
-                c_part = best_row['stack']['C']
-                r_part = best_row['stack']['R']
-                if c_part and c_part not in {'stock', '—'}:
-                    _record_cc(f'compute.{c_part}', best_row['quant'], 'C_compute', '', f"best={best_row['id']}")
-                if r_part and r_part not in {'stock', '—'}:
-                    _record_cc(f'runtime.{r_part}', '1.0', 'R_runtime', '', f"best={best_row['id']}")
-
-            # Discover clickable IR & Engineering Report artifacts
-            ir_artifacts: list[dict[str, str]] = []
-            for fname, label in (
-                ('scheduler_dag_ir.json', 'DAG IR'),
-                ('ir_snapshots.json', 'IR Snapshots'),
-                ('build_verify_signoff.json', 'Build Sign-off'),
-                ('wave-handoff.json', 'Wave Handoff'),
-                ('comparison-plan.json', 'Comparison Plan'),
-                ('intent.json', 'Intent'),
-            ):
-                if (folder / fname).is_file() and (not fresh or self._fresh_artifact_name(folder.name, fname)):
-                    ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
-            if fresh:
-                from .fresh_bluezone_evidence import BATCH_FILE
-
-                for fname, label in ((f'{folder.name}-leaderboard.json', 'Paired measurements'),
-                                     ('op-profile-sm89.md', 'Stock and seed qualification')):
-                    if (folder / fname).is_file() and not (folder / fname).is_symlink():
-                        ir_artifacts.append({'name': fname, 'kind': 'ir', 'label': label})
-                for path in sorted(folder.glob('batch-*.json'), key=lambda path: (len(path.name), path.name)):
-                    if (match := BATCH_FILE.fullmatch(path.name)) and path.is_file() and not path.is_symlink():
-                        ir_artifacts.append({'name': path.name, 'kind': 'ir', 'label': f'Batch {match[1]} custody'})
-
-            report_artifacts: list[dict[str, str]] = []
-            seen_reports: set[str] = set()
-            report_dirs = ((folder, 'wave'),) if fresh else ((folder, 'wave'), (folder.parent, 'campaign'))
-            for search_dir, scope in report_dirs:
-                try:
-                    for fp in sorted(search_dir.iterdir(), key=lambda x: x.name):
-                        if not fp.is_file() or (fresh and not self._fresh_artifact_name(folder.name, fp.name)):
-                            continue
-                        low = fp.name.lower()
-                        if ('report' in low) and fp.suffix.lower() in {'.html', '.md'}:
-                            if fp.name in seen_reports:
-                                continue
-                            seen_reports.add(fp.name)
-                            report_artifacts.append({
-                                'name': fp.name,
-                                'kind': 'html' if fp.suffix.lower() == '.html' else 'md',
-                                'label': f"{'Engineering Report (HTML)' if fp.suffix.lower() == '.html' else 'Report (MD)'}",
-                                'scope': scope,
-                            })
-                except OSError:
-                    continue
-
-            # Deltas vs previous measured wave and Pareto VRAM gain
+            best_row = entry['best_row']
             best_dec = best_row['decode_tok_s'] if best_row else None
             best_spd = best_row['speedup_x'] if best_row else None
             best_vram = best_row['vram_peak_mib'] if best_row else None
+            target_profile = entry['target_profile']
+            model_name = entry['model']
             scope = (target_profile, model_name)
             prev_best_decode, prev_best_speedup, prev_best_vram = previous_by_scope.get(scope, (None, None, None))
             delta_decode = (
@@ -2014,42 +2601,41 @@ class FactoryLoopAdapter:
                     zip((best_dec, best_spd, best_vram), (prev_best_decode, prev_best_speedup, prev_best_vram))
                 )
 
-            parent_winner_val = wave.parent or handoff_doc.get('parent_winner')
-            if isinstance(parent_winner_val, dict):
-                parent_winner_str = ' · '.join(f'{k}={v}' for k, v in parent_winner_val.items() if v)
-            else:
-                parent_winner_str = str(parent_winner_val) if parent_winner_val else None
+            visible_rows = entry['visible_rows']
+            pruned_list = entry['pruned_list']
+            ir_artifacts = entry['ir_artifacts']
+            report_artifacts = entry['report_artifacts']
+            fresh = entry['fresh']
+            status = entry['status']
+            display_title = entry['display_title']
 
-            campaign_group = folder.parent.name if folder.parent.name not in {'studio-runs', 'factory-home', ''} else None
-
-            visible_rows = cand_rows[:64]
-            comparison_rows = {
-                (row['source'], row['stock_comparison']['row'])
-                for row in visible_rows if row['stock_comparison'] is not None
+            wave_meta_index[folder.name] = {
+                'wave_id': folder.name,
+                'display_title': display_title,
+                'historical': is_hist,
+                'total_candidates': len(all_cands),
             }
-            # The display cap ranks by decode rate. Keep referenced stock rows
-            # even when that ordering puts them outside the first page.
-            visible_rows.extend(
-                row for row in cand_rows[64:]
-                if (row['source'], row['benchmark_provenance']['row']) in comparison_rows
-            )
+
             wave_obj = {
                 'wave_id': folder.name,
                 **({'status': status or 'running'} if fresh else {}),
-                'label': wave.label,
-                'campaign_group': campaign_group,
-                'objective': wave.objective,
-                'dimension_shape': wave.shape,
+                'label': label,
+                'display_title': display_title,
+                'historical': is_hist,
+                'root_scope': 'historical' if is_hist else 'live',
+                'campaign_group': entry['campaign_group'],
+                'objective': entry['objective'],
+                'dimension_shape': entry['dimension_shape'],
                 'target_profile': target_profile,
                 'model': model_name,
-                'parent_winner': parent_winner_str,
-                'disjoint': wave.disjoint,
-                'tlc_passed': wave.tlc,
+                'parent_winner': entry['parent_winner'],
+                'disjoint': entry['disjoint'],
+                'tlc_passed': entry['tlc_passed'],
                 'updated_at': mtime,
                 'updated_at_iso': iso_utc(mtime),
-                'files': list(wave.files),
-                'stock_baseline_decode': round(stock_baseline, 2) if stock_baseline else None,
-                'stock_baseline_vram_mib': round(stock_vram, 1) if stock_vram else None,
+                'files': list(entry['files']),
+                'stock_baseline_decode': entry['stock_baseline_decode'],
+                'stock_baseline_vram_mib': entry['stock_baseline_vram_mib'],
                 'best_candidate_id': best_row['id'] if best_row else None,
                 'best_quant': best_row['quant'] if best_row else None,
                 'best_decode_tok_s': best_dec,
@@ -2061,7 +2647,9 @@ class FactoryLoopAdapter:
                 'planned_deliveries': planned_deliveries,
                 'cumulative_deliveries': cumulative_deliveries,
                 'evaluated_count': evaluated_count,
-                'total_candidates': len(cand_rows),
+                'total_candidates': len(all_cands),
+                'candidates_preview_count': len(visible_rows),
+                'candidates_truncated': len(all_cands) > len(visible_rows),
                 'pruned_count': len(pruned_list),
                 'cc_actions': cc_actions[:12],
                 'ir_artifacts': ir_artifacts,
@@ -2073,10 +2661,12 @@ class FactoryLoopAdapter:
             if best_row and best_row['decode_tok_s']:
                 progression.append({
                     'wave_id': folder.name,
-                    'label': wave.label,
-                    'campaign_group': campaign_group,
-                    'dimension_shape': wave.shape,
-                    'parent_winner': parent_winner_str,
+                    'label': label,
+                    'display_title': display_title,
+                    'historical': is_hist,
+                    'campaign_group': entry['campaign_group'],
+                    'dimension_shape': entry['dimension_shape'],
+                    'parent_winner': entry['parent_winner'],
                     'target_profile': target_profile,
                     'model': model_name,
                     'best_candidate_id': best_row['id'],
@@ -2099,23 +2689,96 @@ class FactoryLoopAdapter:
                     'updated_at_iso': wave_obj['updated_at_iso'],
                 })
             if target_profile != 'unknown':
-                active_profile = {
+                prof_info = {
                     'target_profile': target_profile,
                     'model': model_name,
                     'source': f'wave:{folder.name}',
                 }
+                if not is_hist:
+                    live_active_profile = prof_info
+                else:
+                    fallback_active_profile = prof_info
 
-        self._wave_dir_index = wave_index
-        return {
+        active_profile = live_active_profile or fallback_active_profile
+        result = {
             'waves': waves_out,
             'carryover_progression': progression,
             'active_profile': active_profile,
         }
+        with self._cache_lock:
+            self._wave_dir_index = dict(wave_index)
+            self._wave_all_candidates = dict(wave_all_candidates)
+            self._wave_meta_index = dict(wave_meta_index)
+            self._cdr_scan_cache = (scan_cache_key, result, dict(wave_index), dict(wave_all_candidates), dict(wave_meta_index))
+        return {
+            'waves': list(waves_out),
+            'carryover_progression': list(progression),
+            'active_profile': dict(active_profile) if active_profile else None,
+        }
+
+    def wave_candidates_page(self, wave_id: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Return a paginated slice of ALL candidates (up to 4096+) for a wave without silent [:64] drops."""
+        if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
+            raise ValueError('Invalid wave_id')
+        if type(offset) is not int or offset < 0:
+            raise ValueError('offset must be a non-negative integer')
+        if type(limit) is not int or limit < 1 or limit > 500:
+            raise ValueError('limit must be an integer between 1 and 500')
+        self._scan_cdr_waves()
+        if wave_id not in self._wave_all_candidates:
+            raise FileNotFoundError(f'Unknown wave: {wave_id}')
+        all_rows = self._wave_all_candidates[wave_id]
+        total = len(all_rows)
+        page = all_rows[offset:offset + limit]
+        has_more = (offset + len(page)) < total
+        meta = self._wave_meta_index.get(wave_id) or {}
+        return {
+            'wave_id': wave_id,
+            'display_title': meta.get('display_title') or format_display_title(fallback_id=wave_id, kind='Wave'),
+            'historical': bool(meta.get('historical')),
+            'offset': offset,
+            'limit': limit,
+            'total': total,
+            'total_candidates': total,
+            'has_more': has_more,
+            'next_offset': (offset + len(page)) if has_more else None,
+            'candidates': page,
+        }
+
+    def wave_matrix_page(self, wave_id: str, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        """Return a paginated slice of ALL CDR matrix rows (up to 4096+) for a wave."""
+        if not SAFE_WAVE_ID.fullmatch(wave_id or ''):
+            raise ValueError('Invalid wave_id')
+        if type(offset) is not int or offset < 0:
+            raise ValueError('offset must be a non-negative integer')
+        if type(limit) is not int or limit < 1 or limit > 500:
+            raise ValueError('limit must be an integer between 1 and 500')
+        report = self.wave_cdr_report(wave_id)
+        matrix = list(report.get('matrix') or ())
+        total = len(matrix)
+        page = matrix[offset:offset + limit]
+        has_more = (offset + len(page)) < total
+        meta = self._wave_meta_index.get(wave_id) or {}
+        return {
+            'wave_id': wave_id,
+            'display_title': report.get('display_title') or meta.get('display_title') or format_display_title(fallback_id=wave_id, kind='Wave'),
+            'historical': bool(report.get('historical', meta.get('historical', False))),
+            'source': report.get('source') or 'cdr_report',
+            'offset': offset,
+            'limit': limit,
+            'total': total,
+            'has_more': has_more,
+            'next_offset': (offset + len(page)) if has_more else None,
+            'matrix': page,
+        }
 
     @staticmethod
     def _is_fresh_wave(directory: Path) -> bool:
-        from .fresh_bluezone import MODE
-        from .gui_wave_executor import WAVE_ID, wave_id
+        try:
+            from .fresh_bluezone import MODE
+            from .gui_wave_executor import WAVE_ID, wave_id
+        except ImportError:
+            return False
 
         request = directory / 'wave-request.json'
         if not WAVE_ID.fullmatch(directory.name) or request.is_symlink() or directory.is_symlink():
@@ -2159,9 +2822,13 @@ class FactoryLoopAdapter:
             raise FileNotFoundError(f'Unknown wave: {wave_id}')
         resolved_wave = wave_dir.resolve()
         if filename == 'lab-report.json':
-            from .gui_wave_executor import WAVE_ID, campaign_report
+            try:
+                from .gui_wave_executor import WAVE_ID, campaign_report
+            except ImportError:
+                WAVE_ID = None  # type: ignore[assignment]
+                campaign_report = None  # type: ignore[assignment]
 
-            if WAVE_ID.fullmatch(wave_id):
+            if WAVE_ID is not None and campaign_report is not None and WAVE_ID.fullmatch(wave_id):
                 request = _read_json_file(resolved_wave / 'wave-request.json') or {}
                 result = _read_json_file(resolved_wave / 'wave-result.json') or {}
                 try:
@@ -2206,12 +2873,35 @@ class FactoryLoopAdapter:
         resolved_wave = wave_dir.resolve()
         report_path = resolved_wave / 'cdr-filter-report.json'
         heatmap_path = resolved_wave / 'predicted-heatmap.json'
+        lab_report_path = resolved_wave / 'lab-report.json'
+
+        def _file_sig(p: Path) -> tuple[bool, int, int]:
+            try:
+                if p.is_file() and not p.is_symlink():
+                    st = p.stat()
+                    return (True, st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+            return (False, 0, 0)
+
+        meta = self._wave_meta_index.get(wave_id) or {}
+        wave_display_title = meta.get('display_title') or format_display_title(fallback_id=wave_id, kind='Wave')
+        wave_is_hist = bool(meta.get('historical'))
+
         if report_path.is_file():
+            cdr_sig = (_file_sig(report_path), _file_sig(heatmap_path), _file_sig(lab_report_path), wave_display_title, wave_is_hist)
+            with self._cache_lock:
+                hit = self._cdr_report_cache.get(resolved_wave)
+                if hit is not None and hit[0] == cdr_sig:
+                    return dict(hit[1])
+
             raw = _read_json_file(report_path)
             if isinstance(raw, dict):
                 payload = dict(raw)
                 payload.setdefault('wave_id', wave_id)
                 payload['source'] = 'cdr_report'
+                payload['display_title'] = wave_display_title
+                payload['historical'] = wave_is_hist
                 if heatmap_path.is_file():
                     hm = _read_json_file(heatmap_path)
                     if isinstance(hm, dict):
@@ -2220,7 +2910,6 @@ class FactoryLoopAdapter:
                 # has not yet merged measured actuals (Issue #430).
                 eff_block = payload.get('effectiveness') if isinstance(payload.get('effectiveness'), dict) else {}
                 if not eff_block.get('measured_count'):
-                    lab_report_path = resolved_wave / 'lab-report.json'
                     if lab_report_path.is_file():
                         lab_doc = _read_json_file(lab_report_path)
                         lab_rows: list[dict[str, Any]] = []
@@ -2254,6 +2943,8 @@ class FactoryLoopAdapter:
                             if 'heatmap' in payload:
                                 hydrated['heatmap'] = payload['heatmap']
                             hydrated['source'] = 'cdr_report'
+                            hydrated['display_title'] = wave_display_title
+                            hydrated['historical'] = wave_is_hist
                             payload = hydrated
                 if 'funnel' in payload and isinstance(payload['funnel'], dict) and payload['funnel'].get('patch_count') is None:
                     slots_list = payload.get('slots') if isinstance(payload.get('slots'), list) else []
@@ -2267,14 +2958,19 @@ class FactoryLoopAdapter:
                             if str(name).strip().lower() not in {'', 'stock', 'base', 'default'}:
                                 inferred_patches += 1
                     payload['funnel']['patch_count'] = inferred_patches or int(payload['funnel'].get('unique_source_builds') or 0)
-                return payload
+                matrix_list = payload.get('matrix') if isinstance(payload.get('matrix'), list) else []
+                payload['total_matrix'] = len(matrix_list)
+                with self._cache_lock:
+                    self._cdr_report_cache[resolved_wave] = (cdr_sig, payload)
+                return dict(payload)
 
         # Fallback for historical waves recorded prior to cdr-filter-report.json
         scanned = self._scan_cdr_waves()
         wave_obj = next((w for w in (scanned.get('waves') or ()) if w.get('wave_id') == wave_id), None)
         if wave_obj is None:
             raise FileNotFoundError(f'No CDR report or scanned wave found for {wave_id}')
-        candidates = list(wave_obj.get('candidates') or ())
+        # Use FULL cached candidate list (up to 4096+) instead of truncated snapshot preview!
+        candidates = list(self._wave_all_candidates.get(wave_id) or wave_obj.get('candidates') or ())
         c_opts: list[str] = []
         d_opts: list[str] = []
         r_opts: list[str] = []
@@ -2284,9 +2980,10 @@ class FactoryLoopAdapter:
         best_tok: float | None = None
         for idx, cand in enumerate(candidates):
             cid = str(cand.get('candidate_id') or cand.get('id') or f'candidate-{idx + 1}')
-            c_val = str(cand.get('compute_cc') or cand.get('compute') or 'base')
-            d_val = str(cand.get('data_cc') or cand.get('quant') or 'default')
-            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or 'default')
+            stack = cand.get('stack') if isinstance(cand.get('stack'), dict) else {}
+            c_val = str(cand.get('compute_cc') or cand.get('compute') or stack.get('C') or 'base')
+            d_val = str(cand.get('data_cc') or cand.get('quant') or stack.get('D') or 'default')
+            r_val = str(cand.get('runtime_cc') or cand.get('runtime') or stack.get('R') or 'default')
             if c_val not in c_opts:
                 c_opts.append(c_val)
             if d_val not in d_opts:
@@ -2316,9 +3013,12 @@ class FactoryLoopAdapter:
             'schema': 'cdr_filter_report.v1',
             'source': 'wave_fallback',
             'wave_id': wave_id,
+            'display_title': wave_obj.get('display_title') or wave_display_title,
+            'historical': bool(wave_obj.get('historical', wave_is_hist)),
             'target_profile': wave_obj.get('hardware') or wave_obj.get('target_profile') or 'unknown',
             'status': 'historical',
             'deliveries_budget': len(candidates),
+            'total_matrix': len(matrix_rows),
             'dimension_shape': wave_obj.get('dimension_shape') or f'{len(c_opts)} × {len(d_opts)} × {len(r_opts)}',
             'disjoint_globs_verified': None,
             'slots': [
@@ -4141,33 +4841,111 @@ class ContinuousRunController:
             return False
 
     def _default_run_iteration(self, campaign: dict[str, Any], iter_idx: int, spec: dict[str, Any]) -> dict[str, Any]:
-        """Default iteration executor: dispatches via Studio intent_service when wired,
-        otherwise records a declarative handoff receipt for the scheduler/CLI runner.
+        """Default iteration executor when no live WaveExecutor command is active.
+
+        Never fakes ``status='completed'`` when ``wave_executor`` is ``None``:
+        - Explicit mock tests (``FACTORY_CONTINUOUS_RUN_MOCK=1`` or ``FACTORY_CONTINUOUS_RUN_EXECUTOR=mock``
+          with a ``wave_executor``) record an explicit mock completion.
+        - Intent-only mode with a wired ``intent_service`` invokes real ``intent_svc.start_async``.
+        - Otherwise fails explicitly with actionable ``wave_executor_not_configured`` diagnostic.
         """
+        mock_opted_in = (
+            self._wave_executor is not None
+            and (
+                os.environ.get('FACTORY_CONTINUOUS_RUN_MOCK', '').strip().lower() in {'1', 'true', 'yes'}
+                or os.environ.get('FACTORY_CONTINUOUS_RUN_EXECUTOR', '').strip().lower() in {'off', 'mock', '0'}
+            )
+        )
+        if mock_opted_in:
+            return {
+                'status': 'completed',
+                'mock': True,
+                'intent_id': f"{campaign['campaign_id']}-mock-iter-{iter_idx}",
+                'note': (
+                    f"Mock iteration {iter_idx}/{campaign['iterations_k']} completed "
+                    f"(FACTORY_CONTINUOUS_RUN_MOCK; deliveries={spec['deliveries_per_run']})"
+                ),
+            }
+
         intent_svc = getattr(self._factory, 'intent_service', None) if self._factory is not None else None
-        dispatched_intent_id: str | None = None
-        if intent_svc is not None and callable(getattr(intent_svc, 'start_run', None)):
+        intent_only = bool(
+            campaign.get('intent_only')
+            or spec.get('intent_only')
+            or os.environ.get('FACTORY_CONTINUOUS_RUN_MODE', '').strip().lower() == 'intent_only'
+        )
+        if intent_only and intent_svc is not None and callable(getattr(intent_svc, 'start_async', None)):
+            intent_payload: dict[str, Any] = {
+                'text': spec['prompt'],
+                'max_deliveries': spec['deliveries_per_run'],
+                'dimension_shape': spec['dimension_shape'],
+            }
+            target_val = str(spec.get('target_profile') or '').strip()
+            if target_val:
+                intent_payload['target'] = target_val
+
+            async def _dispatch_intent() -> tuple[dict[str, Any], dict[str, Any] | None]:
+                started = await intent_svc.start_async(intent_payload)
+                started_dict = started if isinstance(started, dict) else {}
+                iid = str(started_dict.get('id') or started_dict.get('intent_id') or '').strip() or None
+                active_map = getattr(intent_svc, 'active', None)
+                task = active_map.get(iid) if (iid and isinstance(active_map, dict)) else None
+                if task is not None and hasattr(task, '__await__'):
+                    await task
+                detail_doc = None
+                if iid and callable(getattr(intent_svc, 'detail', None)):
+                    try:
+                        detail_doc = intent_svc.detail(iid)
+                    except Exception:  # noqa: BLE001
+                        detail_doc = None
+                return started_dict, detail_doc
+
             try:
-                res = intent_svc.start_run({
-                    'requirement': spec['prompt'],
-                    'target_profile': spec['target_profile'],
-                    'dimension_shape': spec['dimension_shape'],
-                    'deliveries_per_run': spec['deliveries_per_run'],
-                    'parent_winner': spec['parent_winner'],
-                })
-                if isinstance(res, dict):
-                    dispatched_intent_id = str(res.get('id') or res.get('intent_id') or '') or None
+                started_doc, detail_doc = asyncio.run(_dispatch_intent())
             except Exception as exc:  # noqa: BLE001
                 return {
-                    'status': 'dispatched_declarative',
-                    'note': f'Studio intent_service deferred ({type(exc).__name__}); declarative envelope recorded.',
+                    'status': 'failed',
+                    'error_id': 'intent_dispatch_failed',
+                    'error': f'intent_dispatch_failed: Studio intent_service.start_async failed ({type(exc).__name__}: {exc})',
+                    'note': f'Intent-only dispatch failed ({type(exc).__name__}).',
                 }
+
+            dispatched_intent_id = str(started_doc.get('id') or started_doc.get('intent_id') or '').strip() or None
+            if not dispatched_intent_id:
+                return {
+                    'status': 'failed',
+                    'error_id': 'intent_dispatch_failed',
+                    'error': 'intent_dispatch_failed: Studio intent_service.start_async returned no intent run ID.',
+                    'note': 'Intent-only dispatch returned no intent run ID.',
+                }
+            if isinstance(detail_doc, dict):
+                st_block = detail_doc.get('status') if isinstance(detail_doc.get('status'), dict) else detail_doc
+                state = str(st_block.get('state') or '').strip().lower()
+                if state in {'failed', 'rejected', 'clarification_required', 'cancelled'}:
+                    err_msg = str(st_block.get('error') or f'Intent run ended in state {state}')
+                    return {
+                        'status': 'failed',
+                        'error_id': 'intent_clarification_required' if state == 'clarification_required' else 'intent_failed',
+                        'intent_id': dispatched_intent_id,
+                        'error': err_msg,
+                        'note': err_msg[:240],
+                    }
+            return {
+                'status': 'completed',
+                'intent_id': dispatched_intent_id,
+                'note': f'Dispatched intent-only compilation via intent_service.start_async ({dispatched_intent_id}).',
+            }
+
         return {
-            'status': 'completed',
-            'intent_id': dispatched_intent_id or f"{campaign['campaign_id']}-iter-{iter_idx}",
+            'status': 'failed',
+            'error_id': 'wave_executor_not_configured',
+            'error': (
+                'wave_executor_not_configured: No managed WaveExecutor is configured for this Cockpit instance. '
+                'Start Cockpit with --allow-writes and configure FACTORY_CONTINUOUS_RUN_ROOT / '
+                'FACTORY_CONTINUOUS_RUN_EXECUTOR, or pass intent_only=true when Studio intent_service is wired.'
+            ),
             'note': (
-                f"Recorded declarative iteration {iter_idx}/{campaign['iterations_k']} "
-                f"(parent_winner={spec['parent_winner'] or 'baseline'}, deliveries={spec['deliveries_per_run']})"
+                'wave_executor_not_configured: Configure a managed WaveExecutor (--allow-writes) '
+                'or run with intent_only=true on a wired Studio intent_service.'
             ),
         }
 
@@ -4203,7 +4981,14 @@ class ContinuousRunController:
             raise ValueError('deliveries_per_run must be between 1 and 4096')
 
         target_profile = str(payload.get('target_profile') or 'bluezone-sm89').strip() or 'bluezone-sm89'
-        dimension_shape = payload.get('dimension_shape') or '8x2x4'
+        raw_shape = payload.get('dimension_shape')
+        if raw_shape is None or (isinstance(raw_shape, str) and not raw_shape.strip()):
+            dimension_shape: Any = 'auto'
+        elif isinstance(raw_shape, str):
+            cleaned_shape = raw_shape.strip()
+            dimension_shape = 'auto' if cleaned_shape.lower() == 'auto' else cleaned_shape
+        else:
+            dimension_shape = raw_shape
         from .kernel_profile import policy
         profile_options = {key: payload[key] for key in ('kernel_profile', 'profile_tier', 'finalists', 'strict')
                            if key in payload}
@@ -4214,19 +4999,9 @@ class ContinuousRunController:
         raw_init_parent = payload.get('initial_parent_winner') or payload.get('parent_winner')
         initial_parent = str(raw_init_parent).strip() if raw_init_parent else None
 
-        raw_wq = payload.get('weight_quant')
-        weight_quant: str | None = None
-        if raw_wq is not None and str(raw_wq).strip() and str(raw_wq).strip().lower() != 'auto':
-            weight_quant = str(raw_wq).strip()
-            if weight_quant not in {'Q4_K_M', 'Q2_K', 'IQ2_XS', 'MXFP4'}:
-                raise ValueError(f'Unsupported weight_quant: {weight_quant}')
-
-        raw_kv = payload.get('kv_cache')
-        kv_cache: str | None = None
-        if raw_kv is not None and str(raw_kv).strip() and str(raw_kv).strip().lower() != 'auto':
-            kv_cache = str(raw_kv).strip()
-            if kv_cache not in {'f16', 'q8_0', 'q4_0'}:
-                raise ValueError(f'Unsupported kv_cache: {kv_cache}')
+        weight_quant = validate_weight_quant(payload.get('weight_quant'))
+        kv_cache = validate_kv_cache(payload.get('kv_cache'))
+        intent_only = bool(payload.get('intent_only', False))
 
         raw_model_id = str(payload.get('model_id') or '').strip()
         model_id: str | None = raw_model_id or None
@@ -4268,9 +5043,19 @@ class ContinuousRunController:
                 'note': '',
             })
 
+        display_title = format_display_title(
+            model=model_id or pack_id,
+            target=target_profile,
+            goal=prompt,
+            fallback_id=campaign_id,
+            kind='Campaign',
+        )
         campaign: dict[str, Any] = {
             'schema': 'factory.continuous-run/1',
             'campaign_id': campaign_id,
+            'display_title': display_title,
+            'historical': False,
+            'root_scope': 'live',
             'prompt': prompt,
             'target_profile': target_profile,
             'dimension_shape': dimension_shape,
@@ -4282,6 +5067,7 @@ class ContinuousRunController:
             **({'model_id': model_id} if model_id else {}),
             **({'pack_id': pack_id} if pack_id else {}),
             **({'model_path': model_path} if model_path else {}),
+            **({'intent_only': True} if intent_only else {}),
             **({'profiling': profiling or {'profile_tier': 'off'}} if profile_options else {}),
             'carry_over_best': carry_over_best,
             'initial_parent_winner': initial_parent,
@@ -4459,6 +5245,7 @@ class ContinuousRunController:
                     **({'model_id': camp['model_id']} if camp.get('model_id') else {}),
                     **({'pack_id': camp['pack_id']} if camp.get('pack_id') else {}),
                     **({'model_path': camp['model_path']} if camp.get('model_path') else {}),
+                    **({'intent_only': True} if camp.get('intent_only') else {}),
                     **({'profiling': camp['profiling']} if camp.get('profiling') else {}),
                     'parent_winner': parent_token,
                     'resolved_parent_winner': resolved_parent,
@@ -4481,10 +5268,12 @@ class ContinuousRunController:
                     spec.update({MODE: camp[MODE], 'weight_quant': camp['weight_quant'], 'kv_cache': camp['kv_cache']})
                 camp_copy = self._snapshot_campaign(camp)
 
+            failed_error_id: str | None = None
             try:
                 outcome = (self._wave_executor.run(camp_copy, idx, spec, command)
                            if command else runner(camp_copy, idx, spec)) or {}
                 if outcome.get('status') == 'failed':
+                    failed_error_id = str(outcome.get('error_id') or '').strip() or None
                     raise RuntimeError(outcome.get('error') or outcome.get('note') or 'Wave failed')
                 if camp_copy.get('release_gate'):
                     from .release_gate.contract import GateError
@@ -4508,6 +5297,8 @@ class ContinuousRunController:
                         else:
                             it['note'] = sanitize(str(exc))[:240]
                         camp['error'] = it['note']
+                        if failed_error_id:
+                            camp['error_id'] = failed_error_id
                         if camp.get('release_gate'):
                             from .release_gate.contract import GateError
                             camp['release_error'] = exc.reason if isinstance(exc, GateError) else 'wave_failed'
