@@ -32,3 +32,20 @@ python -B -m pytest -p no:cacheprovider -q -rs --tb=short tests/factory/test_rsi
 ```
 
 All 14 Node tests and 19 Python tests passed, including the three shuffled boundary fixtures and the exact-ID Scheduler trial. Four Python tests skipped. Three require a separate live model allowance and one requires a pinned container image. The metered PC diagnoses above are retained campaign evidence. This branch check did not repeat those calls.
+
+## Isolated M2 qualification on 2026-12-17
+
+- [x] Connect the standard case strategy handoff without introducing another diagnosis controller. The focused Node 24 run listed in the [CC request verification](../rsi-cc-requests/tasks.md) passed 15 tests, including replay, distinct owner boundaries, failed-source deferral, and update feeds.
+- [ ] Obtain a fresh Scheduler or Planner owner verdict for a standard case on the isolated candidate. The ported owner fixtures verify the retained routing mechanics. A new Planner trial and a future activation were not performed.
+
+### AC6. Independent Planner trial
+
+- [x] Bind each enrolled case to the correction and the metered proposal. Check immutable candidate lineage and idempotent retries.
+- [x] Verify the trial-only comparison, negative paths, source integrity and separation from activation with offline fixtures.
+- [ ] Replay an accepted defect and a distinct control through bubblewrap and TLC on the enrolled Linux host. No live graph verification or activation was performed for AC6.
+
+On 2026-12-17, candidate `9062394c` with the isolated RSI autonomy changes, WSL Ubuntu 24.04, Python 3.12 and pytest 8.4.2, ran `python -B -m pytest -o addopts= -p no:cacheprovider -q --tb=short --noconftest tests/factory/test_rsi_planner_trial.py`. Four offline tests passed. A corrected graph with a preserved control succeeded. A changed control, another graph and a stale head failed as expected. Registry bytes stayed unchanged across all four. The tests substitute fixed evaluation results and proposal authority.
+
+On the same isolated candidate, Windows Node 24.22.3, ran `node --test packages/software-factory-rsi/operations/planner-owner-trial.test.mjs`. Four offline tests passed. The standard dispatcher, controller and provider journal charged one simulated response on retry. A private Git patch linked back to the restricted receipt. A mismatched revision, missing metering receipt, unauthorized file, candidate substitution and attempted admission all failed. The Python/TLC boundary and provider replies are fixtures.
+
+The Bluezone owner regression used Python 3.12, Node 24, private HOME, Java 21 and the existing TLC jar. The native product overlay ran `python -B -m pytest -o addopts= -p no:cacheprovider -q -rs --tb=short` against `test_rsi_scheduler_change.py`, `test_rsi_cc_requests.py` and `test_rsi_cc_flow.py` with 16 passing and the digest-pinned runner-image case skipped. Three shuffled blind-owner fixtures passed in a private checkout of `ff5d4c88` with the candidate read-only adapter overlay. The three opt-in live owner cases were skipped without additional model calls.

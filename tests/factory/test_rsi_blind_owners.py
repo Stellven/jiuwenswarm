@@ -150,6 +150,11 @@ def deployment(request, tmp_path_factory, assignments):
     head = command(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip()
     command(['git', 'checkout', '--quiet', '--detach', head], cwd=src)
     deploy(src, fault)
+    # The fault lives at the exact Git fixture revision. The read-only evidence
+    # adapter is the candidate under test, including its uncommitted overlay.
+    adapters = Path('packages/software-factory-rsi/integrations/m2')
+    for name in ('planner_trial.py', 'trace.py'):
+        shutil.copyfile(ROOT / adapters / name, src / adapters / name)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(src), str(src/'tests/factory')]),
                PYTHONDONTWRITEBYTECODE='1', FACTORY_PLANNER_RELEASES=str(case/'registry'),
                RSI_OPERATIONS_DIR=str(case/'ops'))

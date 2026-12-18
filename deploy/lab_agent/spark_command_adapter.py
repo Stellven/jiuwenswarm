@@ -2446,6 +2446,7 @@ def _is_bluezone_ifbench_import(package, extensions):
 
 
 def preflight(package_path: Path) -> int:
+    from jiuwenswarm.factory import engine_experiment_delivery
     from jiuwenswarm.factory.lab_agent import lab_profile
     from jiuwenswarm.factory.lab_source_models import SourceModelError, native_source_subject, resolve_source_model
 
@@ -2458,6 +2459,17 @@ def preflight(package_path: Path) -> int:
     stage1 = PAIRED_VERIFICATION_EXTENSION in extensions
     screening = _is_compiled_delivery(package) and _screening_stage(package) is not None
     target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package)
+    if engine_experiment_delivery.EXTENSION in extensions:
+        from jiuwenswarm.factory.gui_wave_isolation import check_isolation
+
+        try:
+            engine_experiment_delivery.configure(package, target_profile)
+            _native_bluezone_gpu()
+            check_isolation()
+        except (KeyError, TypeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"native_engine_experiment_not_ready: {exc}")
+            return 3
+        return 0
     release_doc = (package.get("release") or {}).get("document") or {}
     expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")
     if target_profile == "bluezone-sm89" or stage1:
@@ -2515,11 +2527,21 @@ def main() -> int:
     pkg_path = Path(sys.argv[1])
     out_dir = Path(sys.argv[2])
     payloads_path = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+    from jiuwenswarm.factory import engine_experiment_delivery
     from jiuwenswarm.factory.lab_agent import lab_profile
 
     package = json.loads(pkg_path.read_text(encoding="utf-8"))
     target_profile = os.environ.get("FACTORY_LAB_PROFILE") or lab_profile(package) or "spark-gb10"
     extensions = package["contract"]["document"].get("extensions") or {}
+    if engine_experiment_delivery.EXTENSION in extensions:
+        from jiuwenswarm.factory.engine_experiment_lab import GpuBusyError
+
+        try:
+            engine_experiment_delivery.run(package, pkg_path.parent.name, out_dir, target_profile)
+        except GpuBusyError as exc:
+            print(f"Native engine experiment deferred: {exc}", file=sys.stderr)
+            return os.EX_TEMPFAIL
+        return 0
     if target_profile == "bluezone-sm89" and not _is_bluezone_ifbench_import(package, extensions):
         release_doc = (package.get("release") or {}).get("document") or {}
         expected_series = ((release_doc.get("engine") or {}).get("requires") or {}).get("native_cuda_series")

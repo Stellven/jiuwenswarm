@@ -1601,6 +1601,14 @@ class LabManager:
                 return read_report_file(self.store.home / stored['location'], ref, limit)
 
             found.extend(validate_observed_report(body, package, read_file))
+            if ('factory.engine-experiment' in package['contract']['document'].get('extensions', {})
+                    and body['outcome'] == 'completed'):
+                from .managed_engine_experiment import checked_response
+
+                try:
+                    checked_response(body, package, read_file)
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                    found.append(f'Managed engine evidence: {str(exc)[:300]}')
         record = self._record(task_id, f'{request_id}:report.json',(canonical(message) + '\n').encode())
         valid = not found
         admission = body.get('admission') if valid else None

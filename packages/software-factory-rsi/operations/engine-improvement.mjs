@@ -101,6 +101,118 @@ function retain(c,lineage,evidence,case_id,previous) {
   return request.case_id;
 }
 
+// The native Manager names its task from the frozen job. Match both journals before
+// continuing an existing case across a different executable or weight pack.
+export function matrixReportBinding(c,lineage,factoryHome) {
+  const match=/^engine-wave-([a-f0-9]{64})$/.exec(lineage.task_id??'');
+  const pointer=match && read(c,'matrix-lab-job/'+match[1]);
+  if (!pointer) return null;
+  const reserved=read(c,pointer.key);
+  if (reserved.factory_id!==c.factoryId || reserved.factory_home!==factoryHome ||
+      reserved.job.job_id!==match[1]) throw Error('Matrix report came from a different Factory store');
+  const returned=read(c,'matrix-delivered/'+match[1]);
+  if (!returned) throw Error('Waiting for the native Manager delivery receipt');
+  for (const key of ['request_id','task_id','package_id','release_digest','report_sha256']) {
+    if (returned.delivery[key]!==lineage[key]) throw Error('Matrix report differs from reserved '+key);
+  }
+  return {reserved,returned};
+}
+
+export function retainMatrixReport(c,lineage,evidence,{reserved,returned}) {
+  const job=reserved.job;
+  if (reserved.physical_wave!==undefined && reserved.physical_wave!==job.matrix.wave)
+    throw Error('Native observer reservation differs from the physical admission ordinal');
+  if (evidence.engine_id!==job.subject.executable_sha256 || !evidence.results.some(row=>
+      row.test_id==='aggregate' && row.unit==='tokens/s' && Math.abs(row.value-returned.speed)<1e-6))
+    throw Error('Native observer did not confirm the reserved executable and measurement');
+  const measurement=c.store.resolve(returned.response_ref).payload.content;
+  const report=JSON.parse(measurement.report_json);
+  const qualification={enrollment:reserved.enrollment,objective:reserved.objective,eligible_actions:reserved.allowed_actions,
+    remaining_jobs:reserved.remaining_jobs,previous_proposal:reserved.proposal_ref,previous_report:job.parent_report_sha256,
+    wave:reserved.number,...(reserved.physical_wave!==undefined && {physical_wave:reserved.physical_wave}),
+    choices:job.matrix.choices,subject:job.subject,receipt:returned.response_ref,
+    selection:reserved.selection_ref,tok_s:returned.speed,parity:returned.parity,
+    samples_sha256:report.samples_sha256,workloads_sha256:report.workloads_sha256,
+    reference_sha256:report.reference_sha256};
+  const stock=reserved.performance_stage==='stock';
+  if (reserved.fixed_control) {
+    const proof=reserved.fixed_control, selection=c.store.resolve(reserved.selection_ref);
+    const {decision_sha256,...body}=proof;
+    if (selection.factory_id!==c.factoryId || selection.payload.artifact_type!=='rsi_matrix_selection' ||
+        digest(selection.payload.content.fixed_control)!==digest(proof) ||
+        digest(body)!==decision_sha256 || decision_sha256!==job.matrix.decision_sha256 ||
+        proof.ordinal!==reserved.number || proof.enrollment!==reserved.enrollment ||
+        proof.candidate_id!==job.matrix.candidate_id || proof.candidate_sha256!==job.matrix.candidate_sha256 ||
+        digest(proof.choices)!==digest(job.matrix.choices) ||
+        report.gpu_uuid!==proof.gpu_uuid || !Number.isFinite(returned.first_seen_tok_s) ||
+        report.first_seen?.tok_s!==returned.first_seen_tok_s)
+      throw Error('Fixed control evidence differs from the native Factory reservation');
+    qualification.fixed_control={ordinal:proof.ordinal,source_job_id:proof.source_job_id,
+      source_report_sha256:proof.source_report_sha256,first_seen_tok_s:returned.first_seen_tok_s};
+    if (reserved.native_retrieval_ref) {
+      const fetched=c.store.resolve(reserved.native_retrieval_ref);
+      const content=fetched.payload.content;
+      if (fetched.factory_id!==c.factoryId || fetched.payload.artifact_type!=='rsi_native_evidence_retrieval' ||
+          content.case_id!==reserved.case_id || content.report_sha256!==job.parent_report_sha256 ||
+          !selection.refs.some(ref=>ref.sha256===reserved.native_retrieval_ref.sha256))
+        throw Error('The fixed control and its verified prior evidence belong to different case boundaries');
+      qualification.owner_evidence={ref:reserved.native_retrieval_ref,...content};
+    }
+  } else if (reserved.confirmation || reserved.native_counterfactual) {
+    const proof=reserved.confirmation??reserved.native_counterfactual;
+    const recorded=c.store.resolve(reserved.selection_ref);
+    const selected=recorded.payload.content[reserved.confirmation?'confirmation':'native_counterfactual'];
+    const {decision_sha256,...body}=proof;
+    if (recorded.factory_id!==c.factoryId || recorded.payload.artifact_type!=='rsi_matrix_selection' || !selected ||
+        digest(selected)!==digest(proof) || digest(body)!==decision_sha256 || decision_sha256!==job.matrix.decision_sha256 ||
+        proof.ordinal!==reserved.number || proof.enrollment!==reserved.enrollment ||
+        proof.candidate_id!==job.matrix.candidate_id || proof.candidate_sha256!==job.matrix.candidate_sha256 ||
+        digest(proof.choices)!==digest(job.matrix.choices) || report.gpu_uuid!==proof.gpu_uuid || report.timing!==proof.timing)
+      throw Error('Matched physical result differs from its sealed Factory selection');
+    qualification.analysis={matched_repeat:proof.arm,source_report_sha256:proof.source_report_sha256,
+      ...(proof.source_decision_sha256 && {source_decision_sha256:proof.source_decision_sha256}),
+      choices:proof.choices,measured_tok_s:returned.speed,parity:returned.parity};
+  } else if (stock || reserved.allowed_actions?.includes('prediction_cc')) {
+    const selection=c.store.resolve(reserved.selection_ref);
+    const decision=selection.payload.content.cdr_report?.prediction;
+    const id=job.matrix.candidate_id;
+    if (selection.factory_id!==c.factoryId || selection.payload.artifact_type!=='rsi_matrix_selection' ||
+        decision?.decision_digest!==job.matrix.decision_sha256 || !decision?.selected_candidate_ids?.includes(id))
+      throw Error('Prediction feedback differs from the frozen Scheduler choice');
+    const forecast=decision.scores?.[id]?.forecast_tok_s;
+    // Diagnosis sees the observed outcome. The author receives a separate
+    // earlier prefix, and the evaluator still waits for verified UC6 release.
+    qualification.analysis={decision_sha256:decision.decision_digest,candidate_id:id,
+      policy:decision.strategy?.policy??null,measured_tok_s:returned.speed,parity:returned.parity,
+      forecast_tok_s:Number.isFinite(forecast)?forecast:null,
+      forecast_minus_actual_tok_s:returned.parity && Number.isFinite(forecast)?forecast-returned.speed:null};
+    if (stock) {
+      const {boundary,strategy}=decision;
+      const challengers=boundary?.menu?.filter(row=>!row.anchor)??[];
+      const menuIndex=challengers.findIndex(row=>row.candidate.id===id);
+      const chosen=challengers[menuIndex];
+      const nativeIds=boundary?.native_selected_ids??[];
+      const selectedChallengers=challengers.filter(row=>nativeIds.includes(row.candidate.id));
+      const selectionRank=nativeIds.filter(nativeId=>selectedChallengers.some(row=>row.candidate.id===nativeId))
+        .indexOf(id)+1;
+      if (strategy?.policy?.method!=='stock' || strategy.ranking_objective!=='native' ||
+          selection.payload.content.direct?.mode!=='direct_combine_cdr' ||
+          selection.payload.content.direct.prediction_digest!==decision.decision_digest ||
+          digest(nativeIds)!==digest(decision.selected_candidate_ids) || !selectionRank || !chosen ||
+          chosen.candidate.digest!==job.matrix.candidate_sha256 || digest(chosen.choices)!==digest(job.matrix.choices))
+        throw Error('Stock feedback differs from the frozen native Factory choice');
+      const estimate=chosen.native_forecast_tok_s;
+      const forecast=Number.isFinite(estimate) && estimate>0 ? estimate : null;
+      qualification.analysis.choices=chosen.choices;
+      qualification.analysis.native={estimator:'DefaultRooflinePredictor',
+        // The retained menu is in profile-prioritized native order before diversity.
+        menu_rank:menuIndex+1,menu_size:challengers.length,selection_rank:selectionRank,forecast_tok_s:forecast,
+        forecast_minus_actual_tok_s:returned.parity && forecast!==null ? forecast-returned.speed : null};
+    }
+  }
+  return retain(c,lineage,{...evidence,qualification},reserved.case_id,reserved.proposal_ref);
+}
+
 export function retainEngineImprovement(c,lineage,evidence) {
   const known=read(c,'engine-improvement/'+requestKey(c,lineage));
   if (known) return known.case_id;
@@ -213,6 +325,11 @@ export function engineImprovementStatus(c,caseId,authority,reportSha=null) {
     return {engine_id:request.engine_id,improvement_status:next??'proposed',
       improvement_proposal:ready.proposal,improvement_ref:ready.ref};
   }
+  const qaWait=read(c,'case-qa-wait/'+request.key);
+  if (qaWait && !read(c,'case-qa-reply/'+request.key)) {
+    return {engine_id:request.engine_id,improvement_status:'awaiting_qa',
+      evidence_request:{request:qaWait.question,next_actor:qaWait.factory_route_pin?'Factory QA':'Lab QA'}};
+  }
   if (dispatched?.status==='invalid' || dispatched?.status==='outcome_unknown') improvement_status='needs_review';
   else if (dispatched?.status==='intent') improvement_status='diagnosing';
   else if (!skipped && authority) {
@@ -226,13 +343,16 @@ export function engineImprovementStatus(c,caseId,authority,reportSha=null) {
     evidence_request:request.missing_input?{...request.missing_input,next_actor:'Factory operator'}:null};
 }
 
-export function recentEngineProposals(c,request) {
+export function recentEngineProposals(c,request,{compact=false}={}) {
   if (!request.engine_id) return [];
   return c.store.db.prepare(`SELECT payload FROM events WHERE type='engine_improvement_proposed'
     AND json_extract(payload,'$.factory_id')=? AND json_extract(payload,'$.engine_id')=?
-    AND json_extract(payload,'$.report_sha256')!=? ORDER BY seq DESC LIMIT 3`)
-    .all(c.factoryId,request.engine_id,request.report_sha256).map(row=>{
-      const {proposal}=JSON.parse(row.payload);
+    AND json_extract(payload,'$.report_sha256')!=?
+    AND (? IS NULL OR json_extract(payload,'$.case_id')=?) ORDER BY seq DESC LIMIT 3`)
+    .all(c.factoryId,request.engine_id,request.report_sha256,compact?request.case_id:null,request.case_id??null)
+    .map(row=>JSON.parse(row.payload)).filter(row=>!compact || row.ref).map(({proposal,ref})=>{
+      if (compact) return {ref,report_sha256:proposal.report_sha256,action:proposal.strategy?.action??null,
+        change:proposal.change?.slice(0,280)??null};
       return {report_sha256:proposal.report_sha256,change:proposal.change,evaluation:proposal.evaluation};
     });
 }

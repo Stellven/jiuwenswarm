@@ -5,7 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import {digest} from '../rsi/records/index.js';
 import {decideReport, reportDecisionSignature} from './report-decision.mjs';
-import {engineImprovementStatus, retainEngineImprovement} from './engine-improvement.mjs';
+import {engineImprovementStatus, matrixReportBinding, retainEngineImprovement, retainMatrixReport} from './engine-improvement.mjs';
 
 const reader = fileURLToPath(new URL('./report_receipts.py', import.meta.url));
 const recheckMs = 60_000;
@@ -243,9 +243,12 @@ export class ReportHandoff {
       decision = {status:'needs_evidence',reason:String(error.message).slice(0,320)};
     }
     const decisionKey = 'decision/'+digest(pin===null ? [id,null,decision] : [id,pin]);
-    const managed=consume?.request_id===lineage.request_id;
+    const matrix=decision.status==='observed' && decision.engine_evidence &&
+      matrixReportBinding(controller,lineage,args.source.root);
+    const managed=Boolean(matrix) || consume?.request_id===lineage.request_id;
     const caseId=store.transaction(()=>{
       once('factory_report_decision',decisionKey,{factory_id:controller.factoryId,...lineage,receipt_ref:ref,decision});
+      if (matrix) return retainMatrixReport(controller,lineage,decision.engine_evidence,matrix);
       if (managed && decision.status==='observed' && decision.engine_evidence)
         return consume.accept(lineage,decision.engine_evidence);
       return decision.engine_evidence && retainEngineImprovement(controller,lineage,decision.engine_evidence);

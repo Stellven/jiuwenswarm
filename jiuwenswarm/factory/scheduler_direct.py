@@ -408,6 +408,9 @@ def try_direct_combine_cdr(
     target_profile: str | None = None,
     tactics_ledger: list | None = None,
     predictor=None,
+    matrix_prediction=None,
+    sealed_slots=(),
+    selection_options=None,
 ) -> dict | None:
     """Host-direct 0-LLM execution for the terminal ``combine_cdr`` (``kind: merge``) DAG node.
 
@@ -476,6 +479,13 @@ def try_direct_combine_cdr(
             ),
         ))
 
+    supplied_compute = [slot for slot in sealed_slots if variant_matrix._slot_dimension(slot) == 'C']
+    if supplied_compute:
+        if c_slots:
+            raise ValueError('Retained Compute options cannot replace verified upstream patches')
+        if any(option.patch for slot in supplied_compute for option in slot.options) and resolved_repo is None:
+            raise ValueError('Compute patches require a source repository for composition')
+        c_slots.extend(supplied_compute)
     if not c_slots:
         c_slots.append(SlotSpec(name='C_base', dimension='C', owned_paths=(), options=(SlotOption(name='stock'),)))
 
@@ -498,10 +508,15 @@ def try_direct_combine_cdr(
             ),
         ),
     )
-    all_slots = [*c_slots, d_slot, r_slot]
+    dimensions = {dim: [slot for slot in sealed_slots if variant_matrix._slot_dimension(slot) == dim] for dim in 'DR'}
+    all_slots = [*c_slots, *(dimensions['D'] or [d_slot]), *(dimensions['R'] or [r_slot])]
 
+    from .scheduler import matrix_wave_options
+
+    constraints = task.get('execution_constraints', task.get('constraints', {}))
+    selection_options = selection_options or {}
     # 2. Actor + Checker via cdr_pipeline + official scheduler.select_cdr_wave.verify
-    wave_id = out_dir.name
+    wave_id = selection_options.get('wave_id') or out_dir.name
     if predictor is None:
         roofline = DefaultRooflinePredictor()
         predictor = lambda c: roofline.score(c, target_profile=target).predicted_tok_s
@@ -511,18 +526,36 @@ def try_direct_combine_cdr(
         wave_id=wave_id,
         target_profile=target,
         deliveries_budget=budget,
+        **matrix_wave_options(constraints),
+        base_commit=resolved_base,
+        matrix_prediction=matrix_prediction,
         tactics_ledger=tactics_ledger,
+        tactic_history=selection_options.get('tactic_history'),
+        kernel_profile=selection_options.get('kernel_profile'),
+        model_fully_resident=selection_options.get('model_fully_resident'),
         predictor=predictor,
     )
     verify_res = selector_cc.verify({
         'selected': [{'choices': dict(c.choices)} for c in selected],
         'max_combos': budget,
+        'expected_anchor': selection_options.get('expected_anchor'),
     })
     if not verify_res.get('done'):
         raise ValueError(f"scheduler.select_cdr_wave.verify failed: {verify_res.get('checks')}")
+    if matrix_prediction is not None and matrix_prediction.action in {'prepare', 'enroll'}:
+        if matrix_prediction.preparation is None:
+            raise ValueError('Matrix prediction requires a positive native planning budget')
+        return {**matrix_prediction.preparation, 'cdr_report': report, 'verification': verify_res}
 
     # 3. Compile-once source composition
-    composed_manifest: dict = {'unique_count': 0, 'total_combos': len(selected), 'sources': {}}
+    composed_manifest: dict = {'unique_count': 0, 'total_combos': len(selected), 'sources': {},
+                               'deliveries': [
+                                   {'combo_id': row['combo_id'], 'choices': row['choices'],
+                                    'source_key': row['source_key'],
+                                    **({'prediction_candidate': row['prediction_candidate']}
+                                       if 'prediction_candidate' in row else {})}
+                                   for row in report['matrix']
+                               ]}
     if resolved_repo is not None and resolved_base is not None:
         comp = cdr_pipeline.compose_unique_sources(resolved_repo, resolved_base, selected, out_dir / 'composed-worktrees')
         composed_manifest['unique_count'] = comp['unique_count']
@@ -554,8 +587,16 @@ def try_direct_combine_cdr(
         'report_path': str(report_path),
         'heatmap_path': str(heatmap_path),
         'manifest_path': str(manifest_path),
+        **({'prediction_digest': report['prediction']['decision_digest']} if 'prediction' in report else {}),
     }
     if host is not None and hasattr(host, 'put_artifact'):
+        if matrix_prediction is not None or sealed_slots:
+            artifacts = {}
+            for kind, path in [('report', report_path), ('heatmap', heatmap_path), ('manifest', manifest_path)]:
+                artifact_id = f"cdr-combine:{result['node_id']}:{kind}"
+                stored = host.put_artifact(task_id, artifact_id, path, 'application/json', None)
+                artifacts[kind] = {'id': artifact_id, 'sha256': stored['sha256']}
+            result['artifacts'] = artifacts
         host.put_artifact(
             task_id, f"cdr-combine:{result['node_id']}",
             json.dumps(result, sort_keys=True).encode('utf-8'),
@@ -564,15 +605,58 @@ def try_direct_combine_cdr(
     return result
 
 
+def bind_direct_matrix_prediction(host, task_id, node_id, *, context, slots=(), selection=None):
+    """Pin an admitted matrix selection boundary and its D/R options on a trusted host node."""
+    from .scheduler import _host_records, host_record
+
+    from contextlib import nullcontext
+
+    binding = {'node_id': node_id, 'context': context, 'slots': list(slots), 'selection': selection or {}}
+    transaction = host._transaction if hasattr(host, '_transaction') else nullcontext
+    with transaction():
+        existing = [row for _, row, _ in _host_records(host, task_id, 'direct_matrix_prediction')
+                    if row.get('node_id') == node_id]
+        if existing:
+            if existing != [binding]:
+                raise ValueError('Direct matrix prediction is already bound to different inputs')
+            return
+        host_record(host, task_id, 'direct_matrix_prediction', binding, by='host',
+                    module='scheduler_direct', limitations='Planning inputs; does not authorize Lab submissions.')
+
+
+def _direct_matrix_options(host, task_id, node):
+    from .scheduler import _host_records
+
+    if not hasattr(host, '_db'):
+        return {}
+    records = [row for _, row, _ in _host_records(host, task_id, 'direct_matrix_prediction')
+               if row.get('node_id') == node.get('node_id')]
+    if not records:
+        return {}
+    if len(records) != 1:
+        raise ValueError('Direct matrix prediction requires one frozen host binding')
+    from .ccs.cdr_wave_selector.run import _parse_slots
+    from .matrix_prediction import MatrixPrediction
+    record = records[0]
+    options = record['selection']
+    return {'matrix_prediction': MatrixPrediction(record['context']) if record['context'] is not None else None,
+            'sealed_slots': _parse_slots(record['slots']), 'selection_options': options,
+            'base_ref': options.get('base_commit'), 'tactics_ledger': options.get('tactics_rules')}
+
+
 def execute_direct_node(host, task_id, node, *, manager=None):
     """Run any eligible non-agent node deterministically in host Python (0 LLM turns)."""
     if node.get('kind') == 'inspect':
         return try_direct_reuse_inspect(host, task_id, node)
-    if node.get('kind') == 'merge' and (
-        node.get('node_id') == 'combine_cdr'
-        or 'scheduler.select_cdr_wave' in (node.get('capsules') or ())
+    if (
+        node.get('kind') == 'merge' and (
+            node.get('node_id') == 'combine_cdr'
+            or 'scheduler.select_cdr_wave' in (node.get('capsules') or ())
+        )
+        or node.get('kind') == 'integrate' and node.get('node_id') == 'combine_cdr'
+        and node.get('capability') == 'scheduler.select_cdr_wave.select_wave'
     ):
-        return try_direct_combine_cdr(host, task_id, node)
+        return try_direct_combine_cdr(host, task_id, node, **_direct_matrix_options(host, task_id, node))
     if node.get('kind') == 'deliver':
         from .lab_compiled_delivery import predecessor_attempts
         from .lab_manager import custody_delivery, custody_receipt

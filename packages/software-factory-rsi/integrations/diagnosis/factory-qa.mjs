@@ -15,7 +15,7 @@ function inventorySelector(argument) {
   return typeof value==='string' && /^[a-z][a-z0-9._-]{0,159}$/.test(value) ? query : null;
 }
 
-export async function runFactoryQA({question,caseId,readInventory,prefetch=false,...grant},run=runDeepAgent) {
+export async function runFactoryQA({question,caseId,readInventory,prefetch=false,inventoryScope,caseSelection,...grant},run=runDeepAgent) {
   const evidence=new Map();
   const read=async (name,argument)=>{
     if (name!=='read_factory_inventory') throw Error('Unexpected Factory QA tool');
@@ -36,22 +36,27 @@ export async function runFactoryQA({question,caseId,readInventory,prefetch=false
     evidence.set(inventory_sha256,page);
     return page;
   };
-  const task={question};
+  const task={question,...(inventoryScope && {inventory_scope:inventoryScope}),
+    ...(caseSelection && {verified_factory_selection:caseSelection})};
   if (prefetch) task.inventory=await read('read_factory_inventory','{}');
   const page=task.inventory;
   const complete=page && !page.truncated && page.candidates.length===page.total && page.candidates.every(row=>!row.details_truncated);
   const receipt=await run({...grant,caseId:caseId+'/qa',input:JSON.stringify(task)},read,
     {role:'factory_qa',tools:!complete,prefetchedInventory:prefetch,webSearch:false,factoryQA:false});
+  if (receipt.noDispatchReason) return {...receipt,status:'unresolved',text:'',evidence:[...evidence.values()]};
   let answer;
   try {
     answer=JSON.parse(receipt.text);
   } catch {
     // Keep confirmed provider usage even when QA returns an unusable report.
   }
-  const refs=answer?.inventory_sha256;
+  const refs=answer?.inventory_sha256??[], selections=answer?.selection_sha256??[];
+  const selectionRefs=new Set([caseSelection?.selection_ref.sha256,caseSelection?.selector_source?.source_ref?.sha256].filter(Boolean));
   const valid=typeof answer?.finding==='string' && answer.finding.trim() && Array.isArray(refs) &&
-    refs.length>0 && refs.every(ref=>evidence.has(ref));
-  const text=valid ? JSON.stringify({finding:answer.finding.trim(),inventory_sha256:[...new Set(refs)]}) :
-    'Factory QA returned no finding supported by a verified inventory citation.';
+    Array.isArray(selections) && refs.length+selections.length>0 && refs.every(ref=>evidence.has(ref)) &&
+    selections.every(ref=>selectionRefs.has(ref));
+  const text=valid ? JSON.stringify({finding:answer.finding.trim(),inventory_sha256:[...new Set(refs)],
+    ...(selections.length && {selection_sha256:[...new Set(selections)]})}) :
+    'Factory QA returned no finding supported by a verified Factory citation.';
   return {...receipt,status:valid?'answered':'unresolved',text,evidence:[...evidence.values()]};
 }

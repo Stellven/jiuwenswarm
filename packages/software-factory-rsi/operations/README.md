@@ -286,7 +286,9 @@ matching evidence receives an explicit unresolved response.
 
 ### DeepAgent Diagnosis and Factory QA
 
-Set `RSI_DIAGNOSIS_RUNTIME=deepagent` for the orchestrator and its allowance issuer.
+The standard orchestrator and allowance issuer default to Jiuwen DeepAgent with `agent_invocations` accounting. An active CLI allowance stays on the compatible CLI runtime when no runtime override is supplied. Set `RSI_DIAGNOSIS_RUNTIME=codex` on both processes for an explicitly enrolled CLI workflow.
+
+For a PC-authenticated subscription use `RSI_DIAGNOSIS_PROVIDER=pc-subscription`, pin the model with `RSI_DIAGNOSIS_MODEL`, and configure `RSI_DIAGNOSIS_PC_URL` plus `RSI_DIAGNOSIS_PC_TOKEN_FILE` on the Factory host. The private SSH relay serves the host's loopback and forwards model rounds to the authenticated PC CLI over stdio. Jiuwen owns the tool loop. On the PC, `operations/pc-relay.py connect --help` describes relay launch, readiness, native completion receipt capture, and shutdown. The PC credential stays with its existing CLI profile. The host records each matching provider intent and receipt, including input, cached input and output tokens. Unknown usage stops new model work until exact receipts can be reconciled.
 Configure `FACTORY_AGENT_OPENAI_BASE_URL`, the corresponding Factory model credentials,
 and `RSI_DIAGNOSIS_MODEL` or `FACTORY_ACTOR_MODEL`. The Python selected by
 `RSI_DEEPAGENT_PYTHON` must have the Factory openJiuwen SDK installed. Grant an
@@ -353,3 +355,11 @@ The host supplies the controller and explicitly approved enrollment. It must val
 3. After the host records the exact Lab receipt and verified Cockpit result, call `wave.release(delivery)` with the job ID, request ID and report digest. A failed quality result remains in history and cannot become a parent. Reopening the same enrollment recovers its reservation. Use the next approved boundary and current proposal for another selection.
 
 This interface does not run a shared service or provision model access. For a frozen finite menu, the lower-level `python -m jiuwenswarm.factory.engine_prediction` accepts one JSON request on stdin. Use `enroll`, then `recommend` for adaptive policies, `reserve`, `record` and `verify`. See the [CLI fixture](../../../tests/factory/test_engine_prediction.py) for the request schema. The caller is responsible for authenticating Lab evidence before using the lower-level interface.
+
+## Qualify two consecutive matrix dispatches
+
+Prepare the private enrollment with `operations/qualify_matrix.py` using measured worker configs, the retained same-case Lab receipt and its UC6 evidence. Preparation verifies each executable and pack identity, one physical binding per compute/data pair, distinct runtime recipes, historical report hashes and the frozen policy. Obtain the human approval for the emitted subject, then pass it as the grant to the standard `python -m jiuwenswarm.factory.matrix_prediction` enroll action. Repeating preparation with the same catalog reproduces the same subject.
+
+Set `RSI_ENGINE_QUALIFICATION_ENROLLMENT` to the sealed file and `RSI_OPERATIONS_DIR` to the private fork. Configure the authenticated model relay, enrolled Factory QA socket and routes, actual Lab artifact archive, and managed Python. Start `node operations/qualify-engine.mjs` from the RSI package. It supervises the standard orchestrator daemon, binds a fresh read-only observer, and exercises a restart at a persisted QA question. The native Factory node selects a sealed physical row. The Manager and Lab execute its reservation. RSI admits the measurement into the next prediction boundary after the observer and live UC6 confirm its lineage.
+
+A wire intent with missing usage holds further model reservations. Preserve its invocation ID and the original PC receipt. The standard `reconcile-provider` command accepts a matching receipt on stdin. A settled invalid turn can be retried under the corrected adapter revision while retaining the original charge.

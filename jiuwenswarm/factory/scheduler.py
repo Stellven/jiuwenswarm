@@ -101,7 +101,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
                       kernel_profile=None, kernel_profile_path=None,
                       cc_scorecard=None, active_lane_cap=None,
                       model_fully_resident=None, screened_out=None, screening_context=None,
-                      additional_negative_rules=()):
+                      additional_negative_rules=(), matrix_prediction=None):
     """Plan sealed options, optionally pruning choices from an authenticated Lab screening receipt.
 
     The host supplies the campaign's screened_out rows and the source base,
@@ -109,6 +109,8 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
     """
     from . import rsi_predictor_bridge, tactics_ledger, variant_matrix
 
+    if matrix_prediction is not None:
+        ranking_mode = 'post_cartesian'
     task = task or {}
     constraints = task.get('execution_constraints', task.get('constraints', task))
     wave = matrix_wave_options(constraints)
@@ -228,6 +230,7 @@ def plan_matrix_batch(slots, *, task=None, dimension_shape=None, parent_winner=N
             screening_context=screening_context, target_profile=resolved_target,
             quality_authority=(tactics_store, quality_parent_identity, model_id),
             base_commit=(task.get('source') or {}).get('pre_integration_commit'),
+            matrix_prediction=matrix_prediction,
         )
         if ir_recorder is not None:
             ir_recorder.record_step(

@@ -49,3 +49,26 @@ test('prefetched Factory QA cites the verified page and requests details only fo
     assert.equal(result.status,'answered');
   }
 });
+
+
+test('independent Factory QA can cite the prefetched frozen case selection in one turn',async()=>{
+  const ref='d'.repeat(64), other='e'.repeat(64);
+  const caseSelection={selection_ref:{sha256:ref},ranking_diagnostics:{
+    calculation_from_recorded_folds:[{method:'candidate',mean_gain:0.01889,min_mean_gain:0.02,winning_folds:3,folds:3}]}};
+  const inventory={inventory_sha256:'f'.repeat(64),run_id:'r',task_id:'t',node_id:'n',total:0,truncated:false,candidates:[]};
+  let citation=ref, calls=0;
+  const ask=()=>runFactoryQA({question:'Why did this frozen selection keep the incumbent?',caseId:'case',
+    caseSelection,prefetch:true,readInventory:async()=>inventory},async (action,_read,options)=>{
+    calls++;
+    assert.equal(options.tools,false);
+    assert.deepEqual(JSON.parse(action.input).verified_factory_selection,caseSelection);
+    return {text:JSON.stringify({finding:'The recorded improvement fell below the threshold.',
+      selection_sha256:[citation]})};
+  });
+  const answer=await ask();
+  assert.equal(answer.status,'answered');
+  assert.deepEqual(JSON.parse(answer.text).selection_sha256,[ref]);
+  assert.equal(calls,1);
+  citation=other;
+  assert.equal((await ask()).status,'unresolved');
+});

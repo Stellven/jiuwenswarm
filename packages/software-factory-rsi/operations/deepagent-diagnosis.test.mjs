@@ -64,13 +64,13 @@ test('single-engine fixture serves its exact prior attempt, corpus leads and sco
   options.factoryQA=async({readInventory})=>{
     const inventory=await readInventory({cc:'spark-llama-cross-build'});
     assert.equal(inventory.total,1);
-    return {text:'Verified catalog entry',evidence:[inventory],providerCalls:[receipt]};
+    return {text:'Verified catalog entry',evidence:[inventory],providerCalls:[receipt],usage:receipt};
   };
   options.diagnosisModel=async(action,read)=>{
     const prompt=JSON.parse(action.input);
     assert.equal(prompt.case_id,request.case_id);
-    assert.equal(prompt.case_summary.proven[0].receipt.lab_report_sha256,request.report_sha256);
-    assert.deepEqual(prompt.case_summary.proven[0].reported_metrics,[{metric:'decode_tokens_per_second',value:10,unit:'tokens/s'}]);
+    const measured=prompt.case_summary.proven.find(entry=>entry.receipt.lab_report_sha256===request.report_sha256 && entry.reported_metrics);
+    assert.deepEqual(measured.reported_metrics,[{metric:'decode_tokens_per_second',value:10,unit:'tokens/s'}]);
     assert.ok(action.tokenEstimate>Buffer.byteLength(action.input)+2048);
     const memory=(await read('search_rsi_memory','decode')).data;
     assert.ok(memory.memory.length);
@@ -78,10 +78,18 @@ test('single-engine fixture serves its exact prior attempt, corpus leads and sco
     assert.ok(attempt);
     assert.equal((await read('read_case_evidence',attempt.evidence_ref.sha256)).data.factory_id,c.factoryId);
     assert.ok((await read('search_corpus','decode throughput benchmark')).data.status);
-    assert.equal((await read('ask_factory_qa','Which build capsule is present?')).data.evidence[0].total,1);
-    return {text:JSON.stringify({observation_pointer:'/body/results/0',change:'Qualify the build against the correct parent release.',evaluation:'Measure decode throughput with the sealed workload.'}),
+    if (action.factoryQA) {
+      const handoff=await read('ask_factory_qa','Which build capsule is present?');
+      assert.equal(handoff.status,'qa_handoff');
+      return {text:handoff.question,usage:receipt,providerCalls:[receipt]};
+    }
+    assert.ok(prompt.case_thread.some(turn=>turn.role==='Factory QA' && turn.text==='Verified catalog entry'));
+    return {text:JSON.stringify({observation_pointer:'/body/results/0',change:'Qualify the build against the correct parent release.',evaluation:'Measure decode throughput with the sealed workload.',
+      strategy:{action:'cc_repair',rationale:'The prior attempt used the wrong parent.',validation:'Compare verified releases under the sealed workload.'}}),
       usage:receipt,providerCalls:[receipt]};
   };
+  assert.equal((await tick(c,'3',options)).state,'Waiting for QA.');
+  assert.equal((await tick(c,'3',options)).state,'QA receipt recorded. Diagnosis queued.');
   assert.equal((await tick(c,'3',options)).state,'Diagnosis recorded.');
 });
 

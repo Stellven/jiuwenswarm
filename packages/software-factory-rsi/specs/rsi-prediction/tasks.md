@@ -1,7 +1,7 @@
 # RSI-PREDICTION work and evidence
 
 **TASK** [RSI-PREDICTION](../../docs/RSI-PREDICTION/TASK.md)
-**Spec / plan** [r4](spec.md) / [r4](plan.md)
+**Spec / plan** [r7](spec.md) / [r7](plan.md)
 **Feature directory** packages/software-factory-rsi/specs/rsi-prediction
 
 ## Work items
@@ -18,6 +18,10 @@
 
 - [x] T009 Connect comparability, runtime planning, reservations, restart and verified feedback.
 
+- [x] T010 Connect approved statistical ranking to the native full-matrix boundary and preserve original runtime-only policy pins.
+
+- [x] T011 Connect authored forecast programs, independent screening and isolated selection.
+
 ## Acceptance and evidence matrix
 
 | AC | Block / agreement | Work | Required verification | Current result | Evidence and invalidation |
@@ -29,6 +33,8 @@
 | AC-005 | B01–B03 / RSI-IF-PREDICTION@r2 | T006–T007 | V05 | PASS (isolated) | 28 focused checks passed. All seven adaptive reservations joined native UC6 and replayed in the autonomous campaign. |
 | AC-006 | B04 / RSI-IF-PREDICTION@r1 adapter contract | T008 | V06 | PASS (archived evaluation) | 18 focused checks passed. RSI generated the bounded tree CC, then the separate evaluator ran both matched archives and reconstructed both challenger decisions from frozen snapshots. Production promotion remains pending an independent campaign and operator action. |
 | AC-007 | B04 / RSI-IF-PREDICTION@r2 | T009 | V07 | Isolated verification | [Granite replay and hardware confirmation](#v07-granite-replay-and-hardware-confirmation) |
+| AC-008 | B05 / RSI-IF-PREDICTION@r3 | T010 | V08 | PARTIAL | Matrix boundary and historical replay checks pass. Connected physical dispatch and terminal release are tracked with M2 reproduction. |
+| AC-009 | B06 / RSI-IF-PREDICTION@r4 and r5 | T011 | V09 | PASS (offline boundary) | V09 below. Prior V08 matrix approval evidence is stale for changed controller bytes. |
 
 ## Local evidence and remaining work
 
@@ -203,3 +209,88 @@ python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/
 ```
 
 The full operations suite passed 63 tests. Two opt-in case-store tests skipped. The Python slice passed 44 checks with the Level 7 archive. Level 9 passed the retained-campaign check separately. An initial checkout changed the approved model bytes via newline conversion and replay rejected the revision. The branch preserves the pinned source bytes in Git. Qualification of optional predictors on held-out campaigns remains separate.
+
+
+## V08 Native matrix boundary and exact-policy compatibility
+
+Candidate is the isolated M2 `ff5d4c88` qualification checkout with staged #468–#470 overlay `e119077a` and the current matrix files. Local verification used WSL Ubuntu 24.04, Python 3.12.3, NumPy 2.4.4 and pytest 8.4.2. The synthetic fixture was a sealed 2 × 2 × 2 menu with a tactic-blocked tuple. Native and learned challengers differed on the same eligible menu while preserving the anchor. The normal ready Factory node delivered the learned choice into the source-composed manifest. The existing passing anchor was reused. The second approved plan opened only after adding the first challenger's terminal receipt, under one original campaign approval and a cumulative limit of two new candidates. A changed sealed pack or workload was rejected. These fixtures exercise local selection and materialization. The focused suite passed 46 checks in 116.01 s and skipped the opt-in archive test locally. The two remote archive runs below supplied the original inputs.
+
+```sh
+python -B -m pytest -o addopts= -q tests/factory/test_matrix_prediction.py tests/factory/test_combinatorial_cdr_node.py tests/factory/test_scheduler_ccs_and_ir_recorder.py tests/factory/test_scheduler_prediction.py tests/factory/test_engine_prediction.py tests/factory/test_variant_matrix.py tests/factory/test_prediction_replay.py tests/factory/test_prediction_discovery.py
+```
+
+The original read-only Granite replay ran on Bluezone with Python 3.12.16, NumPy 2.5.5 and pytest 9.2.0 directly from the final staged `product` checkout. New JUnit files were written under `run/matrix-replay`. Preserved legacy policy bytes reproduced all 30 Level 7 and all 10 Level 9 candidate, strategy, snapshot and decision digests, Scheduler admissions, journal sequence and retained UC6 receipt bindings. No archived journal updates or Lab jobs were performed during replay.
+
+| Fixture | Command and observed evidence |
+| --- | --- |
+| `granite-level7-ffbeda61` | With `RSI_GRANITE_ARCHIVE` pointing to the retained case root, `python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_engine_prediction.py::test_retained_granite_campaign` passed in 29.48 s. `final-granite-level7-ffbeda61.xml` SHA-256 `8934c3e2c7c47b2fad87b3a1ee3f1ffbc50b2e05b4a00231afd15b40a73ad42a`. |
+| `granite-level9-3c163044` | Same command with the Level 9 archive passed in 9.77 s. `final-granite-level9-3c163044.xml` SHA-256 `8bdb5c5cbe5e8bf9d4d0e78bb56c3841ef1c7543867cf0e3ee8a0f732ad4965c`. |
+| Run 6 | Archived evaluator used seed 6, warm-up 8, Additive and quadratic ridge against raw `granite-engine-build-diffs-2026-12-11.zip` SHA-256 `9bee500c70f76ecdfb77d158c5868a4bce60a6be983eb5e595482580a05c87bb`. The saved comparison reproduced challenger pick 9 `6/bj10_lmhead_opt_gqa_rope_opt_moe_fuse_v2__q2_k__r2_fa_kv_q8`. |
+| Q2_K | Archived evaluator used seed 8, warm-up 8, and the same policies against `dec14-granite-three-model-replay.json` SHA-256 `180197e3870afe73fc0b721e7c784288c39acaea67030be3a791bb7832d3d3f6`. The saved comparison reproduced challenger pick 9 `ngram-mod-b7-n4`. |
+
+Both ninth-pick forecasts replayed without fallback on quadratic ridge revision `2a6a61a9c75209d88a378780c5c35787e98a2ae0dda0fca77d929215d522f7ee`. Use the raw Run 6 measurement archive containing `model_configurations.csv`; the retained eight-start report bundle has no such member for the current evaluator.
+
+The preserved generated tree proposal also passed independent `prediction_evaluate qualify` on both raw archives under WSL. Both complete ninth-pick decisions matched the retained JSON. Tree revision `f79d0528032d4782a665f984972ae53f0e1cb12b13c50b846746e81d7646fcb2` selected `6/bj10_gqa_rope_opt_moe_fuse_v2__q2_k__r7_fa_cache256` on Run 6 and `ngram-mod-b5-n4` on Q2_K.
+
+
+An offline readback on the final staged Bluezone `product` used the Granite physical menu, four authentic earlier passing observations and `run/final/enrollment.json`. The final matrix controller is `94de7f4e90fa5128178f982462d5c36f225ed41c6fee6e03558fbbd58a34dc45`. This offline comparison preceded the new human approval. At that time, the final policy's separate prediction database did not exist. The earlier approval was bound to its original revision.
+
+The final comparison called the ordinary ready Factory `combine_cdr` node in two disposable Factory Stores, with the enrollment check replaced only in the offline verifier. Both runs froze the same snapshot `4b34662d6d30e9672127bb6345a997f88fa6f4ba9da6b5257f6be16193115b96`, with 24 combinations, 21 eligible, one reused Stock anchor and one challenger. Native scoring materialized Level 10 / Q2_K / Runtime 2 in manifest `0461c1e60babe489d95283dc31deed111945baa6806a750bc197f00496eaee3c`. Additive revision `89edb1d6eaecf619ad2e4683829e3ed2fa3b91a97f624bc431c23d20615d17b6` materialized Level 10 / Q2_K / Stock Runtime in manifest `648aa2893d76f273f24e8abaf9333e2e49e75447f052fd496c152d2a35457ad3`. Reopened Factory Stores verified the content-addressed manifests, reports and heatmaps. Additive forecast 840.36 tok/s for its choice and 837.11 tok/s for the native choice. Those values are forecasts. Neither run opened an enrolled planning boundary or sent a Lab job.
+
+The private run retains `run/matrix-replay/final-offline-factory-materialization.json` SHA-256 `427712a84175d448feab14b538b1992635d80f3f44f795e6b27865e49d1b5330` and `run/matrix-replay/final-counterfactual-enrolled.json` SHA-256 `786ec058c60482e1a0cb3efe8fbf0ef35652b283acaeed11eef25479f9dc1b65`.
+
+
+After the operator approved the corrected exact subject, a one-use SQLite backup of the final approved store exercised the unmodified `matrix_prediction` `action=dispatch` path. The CLI used a private Factory home and the original approval from the backup. It recorded graph revision 1 with `combine_cdr` on the ready frontier, ran the ordinary `scheduler.select_cdr_wave.select_wave` capability in `direct_combine_cdr` mode, and wrote the manifest, report and heatmap to the native Factory store. Reopening that store verified all three artifact hashes. Decision SHA-256 `94e9548e5399042fd3c96dc386581c4f2875e884fbc403466c69c03d446f181d` selected `0ec93a3e7a7f62946049f88425c7d95a89de2403b096e1ec04680a2f70b7c690`, matching the offline learned manifest SHA-256 `648aa2893d76f273f24e8abaf9333e2e49e75447f052fd496c152d2a35457ad3`. The same frozen menu's native challenger was `fad4802fbb6ede424cc7329d5ce977aaaaf6090a3d387939f35c6839fec322aa` under the same retained Stock anchor.
+
+Only the backup opened boundary 1 and counted one candidate. The canonical approved store remained at zero opened boundaries before and after, with the same SQLite SHA-256 `24a9eff346694811c6ec302abc6b6b727f59ffabfac87c6d5265e048edc351ac`. This check created no grant, issued no Lab calls and ran no hardware jobs. The private run retains `run/matrix-replay/final-approved-factory-readback.json` SHA-256 `b5262fc888ca1091a76e651f353e0b4c4a255d372eb40181487686e81f8d91a3`.
+
+## V09 Bounded RSI prediction programs in the native matrix
+
+Checked on 2026-12-17 in the isolated `codex/rsi-autonomy` working tree over M2 `9062394c` and the uncommitted integration overlay. WSL Ubuntu 24.04 used Python 3.12.3, NumPy 2.4.4 and pytest 8.4.2. All nine checks passed in 30.33 seconds.
+
+```sh
+OPENBLAS_NUM_THREADS=1 ~/.cache/bluezone-239-runtime/bin/python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_matrix_discovery.py tests/factory/test_matrix_prediction.py::MatrixPredictionTest::test_standard_cdr_selection_and_scheduler_planner tests/factory/test_prediction_discovery.py tests/factory/test_prediction_replay.py
+```
+
+A synthetic 2 x 2 x 2 sealed matrix supplied five released observations and a fixture author response. Changing a reserved outcome left the brief unchanged. Both policies shared three warm-up picks and one subsequent pick. The comparison kept the incumbent. Invalid paths, unsupported operations, zero division, a stale grant and a forged comparison with its checksum recomputed all failed. A fresh fixture operator approval for the checked candidate let the native selector score the complete eligible matrix while preserving the anchor and replaying the exact decision. The standard matrix boundary and existing prediction discovery and replay checks passed in the same run.
+
+The Windows Python installation lacked httpx and pytest. Running the discovery CLI there reported an environment error. No live model invocation, human grant, Lab run, held-out campaign promotion, production activation or throughput improvement is claimed.
+
+| Candidate input | SHA-256 |
+| --- | --- |
+| `jiuwenswarm/factory/matrix_discovery.py` | `58f5a88640d0a2eb6714a99066ec77e35851e5c714e6d2543220318d182b174e` |
+| `jiuwenswarm/factory/matrix_prediction.py` | `8ae52740543f5c7041ff4fcf0be60f078e57a32d927e3fb55d4da6c0dc5fd6da` |
+| `jiuwenswarm/factory/matrix_prediction_models.py` | `9aab4cab79bc522cb1d0083dfb70089b072e8a45bb45804a0f91e744c57652e6` |
+| `jiuwenswarm/factory/matrix_program.py` | `e39a5e1b077de7334f8fd035ac6ff25131263cf0202f80732d6a3ec7f3347c54` |
+| `packages/software-factory-rsi/operations/qualify_matrix.py` | `76f3a3e4b2910e165fb80f5528d0f74d4e4117ca149089a9ae15ff4c892408ae` |
+| `tests/factory/test_matrix_discovery.py` | `b816e71cc6d492f7935d1b97e071643f06c0ed7eee085fc68b08fc73abf3f7a5` |
+
+
+### Stock-first and earned-challenger extension
+
+The isolated `granite-stock-to-prediction` checkout adds two explicit preparation modes. `--stock-only` approves the native Stock policy alone. `--compare-generated` with a sealed generated candidate preserves Additive as incumbent and Stock as fallback, with eligibility to select the generated program based on a winning paired comparison. Default preparation and the earlier explicit generated-only trial retain their behavior. The new matrix controller code requires a new exact subject. The legacy engine model and admission files retain their bytes.
+
+From the read-only retained Granite subject catalog `subjects/subjects.json`, the Bluezone Python 3.12.16 preparation CLI produced Stock-only and unchanged Additive subjects for the same 2 x 2 x 6 physical menu and four authentic history rows. Native artifact, executable and quality reference checks all completed. Both preparations used the same case, seed and history. The Stock-only controller used revision `7fb207f34c7dd467198bfa4f1b7f0eeec678038a7b183196e8c6d4b554d8bb27`. Default Additive remained `["additive","stock"]` and emitted a distinct subject. The private preparation-only run retained `stock-preparation-evidence.jsonl` in the private evidence store. The check created no approval databases and made no model or Lab calls.
+
+In WSL the focused Factory prediction slice passed 16 checks. After adding a winning challenger fixture, the two matrix modules passed all four focused checks again in 56.93 s:
+
+```sh
+OPENBLAS_NUM_THREADS=1 python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_matrix_discovery.py tests/factory/test_matrix_prediction.py
+```
+
+The ordinary Stock Factory dispatch retained the same eligible menu and native ordering, and named Stock with empty statistical scores. On a matched synthetic released prefix, Additive kept its slot on equal forecast error. A simulated full-menu fit failure fell back to native Stock without activating the tied challenger. A second synthetic prefix gave the approved generated challenger the required improvement and majority of wins, and the ordinary ready Factory node recorded the exact generated revision. These local selection checks establish policy eligibility and materialization. The physical comparisons and hardware performance evidence remain separate.
+
+### V09 scoped negative-screen continuation
+
+Verified on 2026-12-17 in the isolated Granite stock-to-prediction candidate based on 9062394c. WSL Node 24.21.0 and the existing local Factory Python runtime ran the exact sealed trial and the synthetic standard dispatcher.
+
+- With OPENBLAS_NUM_THREADS=1 and RSI_MANAGED_PYTHON pointing to the existing WSL Factory runtime, node --test packages/software-factory-rsi/operations/prediction-trial.test.mjs passed 7 of 7. A verified negative screen returned its exact reason and immutable result to the same case once. Replaying the proposal used no extra provider turn or physical reservation. The limit remained at three across enrollment pins. The ordinary sealed qualification retained its future approval requirement.
+- With OPENBLAS_NUM_THREADS=1, python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_matrix_discovery.py passed 2 of 2. A completed held-out rejection carried screen_rejected. A modified brief did not. Technical qualification with the developmental keep outcome still formed the sealed isolated candidate.
+- Bookkeeping and continuation checks used local synthetic cases, in-process provider fixtures and local SQLite. This check produced no live activity or replacement decision.
+
+| Candidate input | SHA-256 |
+| --- | --- |
+| jiuwenswarm/factory/matrix_discovery.py | ef082dc981dc9f3e2202dc8e3349b407fb95cfa3431f948b5bae7d540c2c12b4 |
+| packages/software-factory-rsi/operations/prediction-study-continuation.mjs | 6f64a91fd5077dd513be85af668629876812f01174a9f0075bb14b6a17c36c91 |
+| packages/software-factory-rsi/operations/prediction-trial.test.mjs | 3fbc6c076abac6ef95b7e3989a0813033fefcfdd9404e3efd5710fe67b39c9ba |
+| tests/factory/test_matrix_discovery.py | 58a30616914a154c4e2af4ff373f17c76d68b222635ec83903dc700d21243d0c |

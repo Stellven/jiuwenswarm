@@ -23,6 +23,8 @@ export function routesFromFile(file) {
     if (!route || !path.isAbsolute(route.home) || !path.isAbsolute(route.factoryPath) ||
         ![route.run_id,route.task_id,route.node_id,route.finding_id].every(nonempty) || runs.has(route.run_id))
       throw Error('Each CC route must enroll one distinct run, destination and Factory finding');
+    if (route.case_id!==undefined && (route.read_only!==true || route.direct || !sha(route.case_id)))
+      throw Error('Case-scoped Factory QA requires a read-only route and exact case identity');
     if (route.direct && !(Object.keys(route.direct).length===3 && id(route.direct.cc) &&
         sha(route.direct.parent_release) && id(route.direct.check_profile)))
       throw Error('A direct CC route must pin the capsule, parent and qualification profile');
@@ -33,6 +35,11 @@ export function routesFromFile(file) {
     runs.add(route.run_id);
   }
   return routes;
+}
+
+export function matchesFactoryInventoryRoute(route,request) {
+  if (route.case_id!==undefined) return route.read_only===true && route.case_id===request.case_id;
+  return route.run_id===request.run_id || route.run_id===request.native_factory_run_id;
 }
 
 export function ccPrompt(route) {
@@ -201,6 +208,7 @@ export async function acceptPacket(routes,request,submit=factorySubmit,lookup=re
     const result={...snapshot,run_id:route.run_id,route_pin:digest(route)};
     return {...result,inventory_sha256:digest(result)};
   }
+  if (route?.read_only) throw Error('Factory QA route supports read-only inventory lookup');
   if (request?.repair_proposal !== undefined) {
     if (!route || request.route_pin!==digest(route) || !nonempty(request.repair_proposal) ||
         Object.keys(request).some(key=>!['run_id','route_pin','repair_proposal'].includes(key)))

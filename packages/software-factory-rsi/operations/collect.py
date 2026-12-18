@@ -17,7 +17,8 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from ops_state import atomic_json, database_file_stamp, database_snapshot, fresh, operations_dir, read_json, stamp
+from ops_state import (atomic_json, controller_snapshot, database_file_stamp, database_snapshot, fresh,
+                       operations_dir, read_json, stamp)
 from telemetry import pc_telemetry
 
 
@@ -679,7 +680,7 @@ def controller_status(ops, failures):
     discover = ops / "orchestrator/discover"
     state = mapped = epoch = None
     try:
-        with database_snapshot(ops / "controller/journal.sqlite") as db:
+        with controller_snapshot(ops) as db:
             start = latest_event(db, "orchestration_start")
             if start and discover.is_file() and discover.stat().st_size <= 256:
                 if discover.read_text(encoding="utf-8") == start[0]:

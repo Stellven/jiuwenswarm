@@ -960,6 +960,13 @@ class CommandAdapter:
         (work / 'stdout.txt').write_text(process.stdout)
         (work / 'stderr.txt').write_text(process.stderr)
         report_path = output / 'report.json'
+        from .engine_experiment_delivery import EXTENSION
+
+        if (process.returncode == getattr(os, 'EX_TEMPFAIL', 75) and not report_path.is_file()
+                and EXTENSION in (_contract_doc(package).get('extensions') or {})):
+            # The native worker keeps its admitted request and build while waiting for the GPU lease.
+            self._checkpoint(work, package, 'prepared')
+            return None
         if process.returncode != 0 or not report_path.is_file():
             tail = ' | '.join(process.stderr.strip().splitlines()[-3:])[-400:]
             return self._fail_command(agent, request_id, package, work,

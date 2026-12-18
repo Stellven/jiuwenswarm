@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import collect
 from local_observer import review
-from ops_state import atomic_json, database_snapshot, read_json, stamp
+from ops_state import atomic_json, controller_snapshot, database_snapshot, read_json, stamp
 
 
 @contextmanager
@@ -343,6 +343,75 @@ class CollectorTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     snapshot.execute("DELETE FROM sample")
             self.assertEqual(content_hashes(root), before)
+
+
+    def test_large_owned_controller_reads_committed_wal_and_authenticates_the_map(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ops = Path(temp)
+            controller = ops / "controller"
+            artifacts = controller / "artifacts"
+            artifacts.mkdir(parents=True)
+            (ops / "orchestrator").mkdir()
+            (ops / "orchestrator/discover").write_text("approved-epoch", encoding="utf-8")
+            journal = controller / "journal.sqlite"
+            with closing(sqlite3.connect(journal)) as live:
+                live.executescript("""
+                    CREATE TABLE events(seq INTEGER PRIMARY KEY, id TEXT, type TEXT, payload TEXT);
+                    CREATE TABLE records(id TEXT PRIMARY KEY, sha256 TEXT);
+                    CREATE TABLE prior_controller_history(payload BLOB);
+                    INSERT INTO prior_controller_history VALUES (zeroblob(129 * 1024 * 1024));
+                    INSERT INTO events VALUES (1, 'old-state', 'controller_state', '{"level":"A0","budget":null}');
+                """)
+                self.assertGreater(journal.stat().st_size, 128 * 1024 * 1024)
+                self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                live.execute("PRAGMA wal_autocheckpoint=0")
+                mapping = dict(kind="factory_map_snapshot", id="map",
+                    payload=dict(created_at=stamp(), factory_path="/factory", scope="fixture",
+                                 findings=[], gaps=[], readiness=[], partial=False, question_reports=[], sources=[]))
+                raw = json.dumps(mapping).encode()
+                pin = dict(id="map", sha256=hashlib.sha256(raw).hexdigest())
+                map_file = artifacts / (pin["sha256"] + ".json")
+                map_file.write_bytes(raw)
+                live.execute("INSERT INTO records VALUES (?, ?)", (pin["id"], pin["sha256"]))
+                live.execute("INSERT INTO events VALUES(2, 'approved-epoch', 'orchestration_start', '{}')")
+                budget = dict(id="budget", budget_unit="codex_tokens", tokens=2000, spent=dict(tokens=1500),
+                              expires_at="2030-01-01T12:00:00Z")
+                live.execute("INSERT INTO events VALUES(3, 'wal-state', 'controller_state', ?)",
+                             (json.dumps(dict(level="A2", budget=budget)),))
+                live.execute("INSERT INTO events VALUES(4, 'map-page', 'map_published', ?)", (json.dumps(dict(ref=pin)),))
+                live.commit()
+                live.execute("INSERT INTO events VALUES(5, 'pending-state', 'controller_state', '{\"level\":\"A4\"}')")
+
+                def source_hashes():
+                    hashes = {}
+                    for file in controller.glob("journal.sqlite*"):
+                        before = file.stat()
+                        checksum = None
+                        # Windows can hold a mandatory byte-range lock in SQLite shared memory.
+                        if os.name != "nt" or not file.name.endswith("-shm"):
+                            with file.open("rb") as stream:
+                                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                        hashes[file.name] = (before.st_size, before.st_mtime_ns, checksum)
+                    return hashes
+
+                before = source_hashes()
+                with self.assertRaisesRegex(ValueError, "Unsupported database source"), database_snapshot(journal):
+                    self.fail("Provider snapshots must retain the size limit")
+                with controller_snapshot(ops) as snapshot:
+                    self.assertEqual(snapshot.execute("SELECT MAX(seq) FROM events").fetchone(), (4,))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        snapshot.execute("UPDATE events SET id='tampered'")
+                failures = {}
+                epoch, state, snapshot_map = collect.controller_status(ops, failures)
+                self.assertEqual((epoch, state["level"], state["allowance"]["used"]), ("approved-epoch", "A2", 1500))
+                self.assertEqual(snapshot_map["ref"], pin)
+                self.assertFalse(failures)
+                map_file.write_bytes(raw + b" ")
+                failures = {}
+                self.assertIsNone(collect.controller_status(ops, failures)[2])
+                self.assertIn("controller", failures)
+                self.assertEqual(source_hashes(), before)
+                live.rollback()
 
 
 class LocalObserverTests(unittest.TestCase):

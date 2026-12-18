@@ -5,6 +5,7 @@ import {digest} from '../rsi/records/index.js';
 
 const sha=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value);
 const limit=8*1024*1024;
+export const nativeLabMeasurement='engine-experiment-measurement.json';
 function requireMatch(condition,message) {
   if (!condition) throw Error(message);
 }
@@ -42,12 +43,14 @@ export class LabArtifactSource {
       return bytes;
     } finally { await handle.close(); }
   }
-  async report(hash) {
+  async report(hash,{nativeMeasurement=false}={}) {
     const report=await this.document(hash), envelope=JSON.parse(report);
     const summaries=envelope.files?.filter(f=>f.name==='summary.json')??[];
-    requireMatch(envelope.type==='report' && envelope.sender==='lab' && summaries.length===1,'Missing enrolled Lab summary');
-    const summary=await this.document(summaries[0].sha256);
-    requireMatch(summaries[0].size===summary.length,'Lab summary size mismatch');
+    const selected=!summaries.length && nativeMeasurement?
+      envelope.files?.filter(f=>f.name===nativeLabMeasurement)??[]:summaries;
+    requireMatch(envelope.type==='report' && envelope.sender==='lab' && selected.length===1,'Missing enrolled Lab evidence attachment');
+    const summary=await this.document(selected[0].sha256);
+    requireMatch(selected[0].size===summary.length,'Lab evidence attachment size mismatch');
     return {report,summary};
   }
   async run(pair,role) {

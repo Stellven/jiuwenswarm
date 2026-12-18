@@ -1,9 +1,9 @@
 # RSI-PREDICTION implementation plan
 
 **TASK** [RSI-PREDICTION](../../docs/RSI-PREDICTION/TASK.md)
-**Spec** [Acceptance](spec.md), r4
-**Revision and date** r4, 2026-12-16
-**Branch** codex/rsi-predictive-scheduling
+**Spec** [Acceptance](spec.md), r7
+**Revision and date** r7, 2026-12-17
+**Candidate** isolated M2 9062394c and #468 through #470 overlay
 **Source** Companion M2 RSI Factory Build Plan §§4–6
 
 ## Technical context
@@ -54,3 +54,37 @@ V04 follows reservation through actual Lab dispatch and RSI ingress, with rollou
 The host provides an authorized, single-wave enrollment, a private journal and an existing case. The history reader verifies the model, workload, reference, GPU, executable, Scheduler binding and receipt. Previously predicted waves require the matching released observation. Resolve the eligible parent using quality and the evidence available before the decision. The generator proposes only bounded settings and excludes previously tried recipes. The Scheduler owns the selection and the durable reservation.
 
 Exercise the real Python selection worker from Node, restart between measurement and verification, and reject an early or mismatched receipt. Reopen a completed wave and check that another grant can use the verified result. On Bluezone, replay each archived snapshot independently, repeat Scheduler admission, and match the decision to the Lab outcome and pinned UC6 XML. Regenerate the approved candidate from its measured parent chain and check both devices against the original reference. An archived decision authorizes no new activation.
+
+
+## B05 / V08 Full-matrix planning and preserved replay
+
+The trusted Factory operations entry calls `python -B -m jiuwenswarm.factory.matrix_prediction` with a JSON request. Prepare computes an approval subject over the exact matrix policy, source/target/workload comparison, allowed option seals, campaign, ordered future boundaries and total new-job cap. Enroll records the operator grant and resolves the policy through Factory admission. Dispatch admits the real ready `combine_cdr` node, pins the matrix choices to the task and calls the ordinary host-direct path. The CC and Python scheduler use the same native ranking seam. Source-backed choices use ordinary detached worktree composition; already-built approved Compute options supply sealed executable and source identity for downstream Lab binding.
+
+The native funnel evaluates traits, tactic and memory checks before learned ranking. Profile priority, diversity and budget still apply. Each feature row uses dimension-specific categorical seals and numeric launch-time fields. The matrix-specific batch adapters and feature schema have a separate versioned pin. Existing #470 single-choice source files and policy pins are unchanged. The paired chronological comparison uses prior passing receipts, only approved methods and the retained incumbent comparison rule. Matrix throughput forecasts and acquisition values are separate. Every boundary receipt retains the selected IDs and the corresponding choice IDs under the native ordering.
+
+V08 uses one 2 × 2 × 2 fixture with an eligible anchor and a tactic-blocked tuple. Run the CC and Factory host path with the same candidate menu and compare selections, native and learned receipt IDs and detached Compose output. Retain a passing anchor and release only the one new challenger before opening the next approved boundary. Mutate the approved pack or comparison workload to check rejection. Replay the original L7 and L9 campaigns read-only with the preserved pinned legacy model bytes. Reproduce Run 6 and Q2_K pick 9 against the original archive digests.
+
+## B06 / V09 RSI-authored prediction CCs
+
+Interpret bounded numeric CC Factory expressions over approved model outputs and passing training statistics. Fit each named forecast once for the eligible menu. A bounded worker checks cold and repeated fitted choices and matched Additive and challenger trajectories over a reserved chronological suffix. Label replay developmental. Recheck provenance, adapter runtime and deterministic results at enrollment. A frozen policy runs without access to RSI.
+
+V09 uses tests/factory/test_matrix_discovery.py with a synthetic sealed matrix, changed suffix, forged candidate, invalid programs, private SQLite store and fixture grants. Check the stdin discovery boundary, admission refusal, full-menu scores, retained anchor and exact retry. Recheck native matrix planning.
+
+### Native author and trial inputs
+
+The trusted operations caller runs `python -B -m jiuwenswarm.factory.matrix_discovery` with a JSON object on stdin. Both actions require `prediction_context` with native case, campaign, seed (default zero) and chronological matrix history. The caller authenticates Lab receipts. Prepare needs 5 to 128 rows. Reserve the final third rounded down, clamped to two through eight rows. Require three passing rows before that split. Send only the returned brief to the author. The brief shows at most four chronological forecast errors and the numeric grammar.
+
+Qualify repeats the original context with `action=qualify`, `brief_sha256`, `author_sha256` and `definition`. The author supplies a hypothesis, HTTPS source citation with revision and license, and a forecast expression. The CC Factory interpreter accepts only addition, subtraction, multiplication, division, minimum and maximum over numeric constants, Additive and quadratic ridge forecasts, passing training count, minimum, mean and maximum speed. The expression requires a model forecast, at most 31 nodes and depth six. The source is attribution metadata. The evaluator neither retrieves it nor confirms license or authorship. The enclosing RSI invocation record authenticates the author digest.
+
+Both replay arms start on identical prefix observations. Each can choose half of the reserved suffix, rounded down. Compare best parity-passing throughput at that budget. Both methods see only their own successive releases. The comparison retains the incumbent because there is no separately reserved campaign. A technical success returns `qualified_for_isolated_trial` and a sealed candidate. Insufficient observations return `insufficient_evidence`. Invalid input or a failed technical check returns `rejected`. Environment and worker errors return `error`. Both error statuses exit nonzero.
+
+The native qualification CLI accepts `prediction_cc` in `--actions` by explicit opt-in. To prepare a future isolated test, give `operations/qualify_matrix.py` the candidate field alone via `--generated-candidate` with the same case, seed and starting receipt prefix in a new campaign. The CLI prepares only. The trusted enrollment caller must authenticate the operator and supply their approval ID, operator ID and exact subject digest. Factory replays the screen before recording inactive admission and activation at the approved start. Selecting without that record fails. A separate matrix approval is necessary because controller bytes changed. Existing engine-only policy files retain their historical pins.
+
+
+For a native baseline, run the same preparation with `--stock-only`. The enrolled `methods` is `["stock"]`. Stock supplies native ranking with no statistical scores. An ordinary Factory `combine_cdr` dispatch retains native eligibility, forecasts, profile priorities, anchor and diversity. The same subject catalog and authenticated history can prepare the regular Additive policy with the original CLI defaults.
+
+To test whether an authored policy earns replacement on a future boundary, use `--generated-candidate <file> --compare-generated`. This keeps Additive as the declared incumbent and includes the generated program and Stock in the exact isolated approval. The generated program must clear the existing two-to-three-fold rule: at least 0.02 mean symmetric relative absolute error gain and a win on a majority of folds. If the incumbent cannot supply the comparison, the generated program cannot become the fallback. Existing generated-only trial callers retain their previously requested preparation when `--compare-generated` is omitted. The prepare and selection checks are separate from live parity and throughput verification.
+
+### Stock-first study continuation after prediction screening
+
+The standard qualification dispatch records the author reservation before model invocation against the active study grant and released-history digest. The host accepts the typed completed screen result from the bounded evaluator. The continued case cites the immutable result and original measured report. It temporarily withdraws prediction authoring from that decision and keeps the remaining approved acquisitions available. A separate fresh history may support another bounded attempt. The same evaluator and human activation controls govern every candidate. Check that the standard dispatch returns the exact rejection once, preserves the incumbent and uses zero physical slots. Check retries with changed enrollment and unchanged history. Also verify that a changed brief fails outside the completed negative-screen path.

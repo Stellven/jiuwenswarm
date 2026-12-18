@@ -65,7 +65,10 @@ function fact(c,row) {
   if (attachment && wait.lab_pair) return pairFact(c,row);
   if (attachment) {
     const e=content(c,attachment.ref);
-    return {kind:'Lab report definitions',receipt:{attachment_sha256:attachment.ref.sha256,lab_summary_sha256:e.sha256},
+    const native=Boolean(e.native_metadata);
+    return {kind:native?'Native Lab measurements':'Lab report definitions',
+      receipt:{attachment_sha256:attachment.ref.sha256,[native?'lab_measurement_sha256':'lab_summary_sha256']:e.sha256},
+      ...(native && {native_metadata:e.native_metadata}),
       definitions:(e.measurements??[]).slice(0,6).map(m=>({metric:m.metric,source:m.timing_source,boundary:m.boundary})),
       open:(e.measurements??[]).filter(m=>!m.boundary || !m.timing_source).slice(0,4).map(m=>'Definition of '+m.metric+' is incomplete.')};
   }
@@ -100,13 +103,35 @@ export function caseBrief(c,caseId,request) {
     if (entry.receipt) proven.push(entry);
     if (!row.reply && row.attachment) still_open.push('Awaiting QA review of the received attachment.');
   }
-  if (!proven.length && request?.source_ref) {
+  if (request?.source_ref && (!proven.length || request.trigger==='engine_improvement')) {
     proven.push(investigationInput(c,request.source_ref,request));
     if (request.question || request.symptom) still_open.push(String(request.question??request.symptom).slice(0,350));
   }
   if (request?.criterion) still_open.push(String(request.criterion).slice(0,220));
   return {summary:{proven,still_open:[...new Set(still_open)],older_entries:Math.max(0,rows.length-4)},
     refs:rows.slice(0,4).flatMap(citations)};
+}
+
+export function recentScopedQA(c,request,factoryRoutePin) {
+  const seen=new Set();
+  return evidenceRows(c,request.case_id).flatMap(({wait,reply})=>{
+    if (!reply) return [];
+    const reportMatches=wait.report_sha256===request.report_sha256;
+    const owner=wait.factory_route_pin?'factory_qa':'lab_qa';
+    if (owner==='factory_qa' && wait.factory_route_pin!==factoryRoutePin) return [];
+    const group=owner+(reportMatches?'/current':'/prior');
+    if (seen.has(group)) return [];
+    seen.add(group);
+    const receipt=content(c,reply.ref);
+    let selectionCited=false;
+    if (owner==='factory_qa' && receipt.evidence?.selection_receipt) {
+      try { selectionCited=JSON.parse(receipt.answer).selection_sha256?.length>0; } catch {}
+    }
+    return [{owner,receipt:reply.ref,scope:selectionCited?'specific_frozen_factory_selection':
+      owner==='factory_qa'?'enrolled_catalog_inventory':'specific_lab_report',
+      report_sha256:wait.report_sha256,current_report:reportMatches,question:wait.question.slice(0,450),
+      answer:receipt.answer.slice(0,1000),...(wait.factory_route_pin && {factory_route_pin:wait.factory_route_pin})}];
+  });
 }
 
 const uninformative=new Set(['the','case','was','are','what','which','does','did','please','have','this','can','you','with','about','for','and','from']);
