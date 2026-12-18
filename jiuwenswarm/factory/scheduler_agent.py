@@ -205,13 +205,27 @@ async def turn(home, task_id, node_id, attempt=1, *, stream=None, model=None, cl
 GRACE_S = 60  # the process deadline beyond the turn deadline (start-up and transport shutdown)
 
 
+def _configured_turn_timeout_s() -> float:
+    raw = os.environ.get('FACTORY_SCHEDULER_TURN_TIMEOUT_S', '').strip()
+    if not raw:
+        return float(TURN_TIMEOUT_S)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(TURN_TIMEOUT_S)
+    if value <= 0 or value != value:
+        return float(TURN_TIMEOUT_S)
+    return max(60.0, min(7200.0, value))
+
+
 def turn_seconds(budget_s=None):
     """(turn deadline, process deadline) in seconds, both inside ``budget_s`` when the run has a budget."""
+    cap = _configured_turn_timeout_s()
     if budget_s is None:
-        return TURN_TIMEOUT_S, TURN_TIMEOUT_S + GRACE_S
+        return cap, cap + GRACE_S
     budget_s = max(1.0, float(budget_s))
     grace = min(GRACE_S, budget_s / 4)
-    turn_s = max(1.0, min(TURN_TIMEOUT_S, budget_s - grace))
+    turn_s = max(1.0, min(cap, budget_s - grace))
     return turn_s, min(budget_s, turn_s + grace)
 
 
@@ -271,7 +285,8 @@ def main(argv=None):
     parser.add_argument('--mode', choices=('finalize', 'revise'), default='finalize')
     parser.add_argument('--check', help='the failed node check of a revise turn')
     parser.add_argument('--model', help='scheduler model API identifier (default FACTORY_SCHEDULER_MODEL)')
-    parser.add_argument('--timeout', type=float, default=TURN_TIMEOUT_S, help='turn deadline in seconds')
+    cap = _configured_turn_timeout_s()
+    parser.add_argument('--timeout', type=float, default=cap, help='turn deadline in seconds')
     args = parser.parse_args(argv)
     if args.model:
         os.environ['FACTORY_SCHEDULER_MODEL'] = args.model
@@ -283,7 +298,7 @@ def main(argv=None):
     async def bounded():
         return await asyncio.wait_for(turn(args.home, args.task, args.node, args.attempt, model=args.model,
                                            mode=args.mode, check_id=args.check),
-                                      min(TURN_TIMEOUT_S, max(1.0, args.timeout)))
+                                      min(cap, max(1.0, args.timeout)))
     try:
         outcome = asyncio.run(bounded())
     except asyncio.TimeoutError:
