@@ -976,15 +976,15 @@ def finalize_brief(store, task_id, node_id, *, model_packet=False):
     direct = set(node.get('depends_on', []))
     checker_node = fixed.get('current_final', prelim)
     capsule_summaries = {}
-    roster = _roster_known(known, eligible, used, planner_advice)
     if model_packet:
+        roster = _roster_known(known, eligible, used, planner_advice)
         model_capsules = _model_capsules(roster, eligible, checker_node, planner_advice, detail)
     for level, (file_chars, record_chars, other_chars) in enumerate(levels):
         history = _history(host, task_id, graph, node, record_chars)
         brief = dict(
             fixed, upstream=_upstream(host, task_id, graph, contracts, direct, (record_chars, other_chars)),
             history=history, machine=dict(state=_machine(), queue=_queue(host, task_id)),
-            capsules=model_capsules if model_packet else _capsules(roster, eligible, used, file_chars,
+            capsules=model_capsules if model_packet else _capsules(known, eligible, used, file_chars,
                                node=checker_node, advisory=planner_advice, detail=detail,
                                summaries=capsule_summaries),
             bounds=dict(file_chars=file_chars, record_chars=record_chars, other_node_record_chars=other_chars,

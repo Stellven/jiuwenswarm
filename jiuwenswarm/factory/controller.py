@@ -717,7 +717,7 @@ class Controller:
                     state['idle_turns'] = 0
                     continue
                 work = _sched.next_work(self.store, task_id)
-                if (task.get('constraints') or {}).get('auto_finalize', True) and _sched.auto_finalize_ready(
+                if self._auto_finalize_enabled(task) and _sched.auto_finalize_ready(
                         self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
                     work = _sched.next_work(self.store, task_id)
                 if self.facade is None:
@@ -1155,6 +1155,9 @@ class Controller:
         self._save(task_id, state)
         return ran
 
+    def _auto_finalize_enabled(self, task):
+        return (task.get('constraints') or {}).get('auto_finalize', self.scheduler is None)
+
     def _finalize_pending(self, task_id, state):
         """Finalize pending nodes and return the ones the scheduler could not finalize."""
         from concurrent.futures import ThreadPoolExecutor
@@ -1162,7 +1165,7 @@ class Controller:
         sched.reconcile_turns(self.store, task_id)
         task = self.store.get_task(task_id)
         work = sched.next_work(self.store, task_id)
-        if (task.get('constraints') or {}).get('auto_finalize', True) and sched.auto_finalize_ready(
+        if self._auto_finalize_enabled(task) and sched.auto_finalize_ready(
                 self.store, task_id, stuck=state.get('parallel_stuck', ()), work=work):
             work = sched.next_work(self.store, task_id)
         all_pending = work['to_finalize']
