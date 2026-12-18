@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { cockpitApi, type CdrWaveSummary, type CdrWavesPayload } from './cockpitApi';
-import { candidateDecodeLabel, clientTtftValue, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
+import { candidateDecodeLabel, clientTtftValue, formatHumanWaveLabel, matchesBenchmarkScope, scopedWaveCandidates, type HardwareModelProfileSpec } from './cockpitModel';
 
 const screenLabels: Record<string, string> = {
   duplicate_runtime: 'Duplicate configuration',
@@ -111,11 +111,12 @@ export function CdrWaveCarryoverPanel({
                 type="button"
                 className={`ck-sub-btn ${activeWave?.wave_id === w.wave_id ? 'on-l1' : ''}`}
                 style={{ fontSize: 10.5, padding: '3px 9px' }}
+                title={`Wave ID: ${w.wave_id}`}
                 onClick={() => setSelectedWaveId(w.wave_id)}
                 data-testid="factory-runs-carryover-select-wave"
                 data-variant={w.wave_id}
               >
-                {w.label}
+                {formatHumanWaveLabel(w)}
               </button>
             ))}
             {onJumpToIntake && activeWave?.best_candidate_id && (

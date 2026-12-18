@@ -710,13 +710,39 @@ def build_model_catalog(
             )
         )
 
-    models_list = sorted(
-        models_by_id.values(),
-        key=lambda m: (
-            0 if m['source'].startswith('registered') else (1 if m['source'] == 'local_gguf' else 2),
-            m['label'].lower(),
-        ),
-    )
+    primary_rank = {
+        'model/granite-4.0-h-tiny': 0,
+        'model/lfm2.5-24b-a2b': 1,
+        'model/mimo-v2.6-flash-mopd': 2,
+    }
+
+    def _model_sort_key(m: dict[str, Any]) -> tuple[int, int, str]:
+        mid = str(m.get('model_id') or '').lower()
+        label = str(m.get('label') or mid).lower()
+        is_tiny_smoke = bool(re.search(r'(?:^|[-_/\s])(?:350m|draft|stories260k)(?:$|[-_/\s])', f'{mid} {label}'))
+        has_env_default = bool(
+            env_default_resolved
+            and any(
+                p.get('local_path') and str(Path(str(p['local_path'])).expanduser().resolve()) == env_default_resolved
+                for p in (m.get('packs') or [])
+            )
+        )
+        has_staged = any(bool(p.get('staged_locally') and p.get('local_path')) for p in (m.get('packs') or []))
+        if has_env_default and not is_tiny_smoke:
+            tier = 0
+        elif mid in primary_rank:
+            tier = 1
+        elif str(m.get('source', '')).startswith('registered') and not is_tiny_smoke:
+            tier = 2
+        elif has_staged and not is_tiny_smoke:
+            tier = 3
+        elif not is_tiny_smoke:
+            tier = 4
+        else:
+            tier = 5
+        return (tier, primary_rank.get(mid, 99), label)
+
+    models_list = sorted(models_by_id.values(), key=_model_sort_key)
 
     return {
         'schema': MODEL_CATALOG_SCHEMA,

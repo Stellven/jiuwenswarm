@@ -592,6 +592,72 @@ export interface KernelProfile {
   recorded_at?: string | null;
 }
 
+export interface CompiledTaskGraphNode {
+  node_id: string;
+  kind: string;
+  title: string;
+  state: string;
+  depends_on: string[];
+  node_contract?: string | null;
+}
+
+export interface ActiveTaskGraphPayload {
+  source: 'planner_handoff' | 'planner_service' | 'scheduler_store' | string;
+  plan_id: string;
+  task_id: string;
+  intent_run_id?: string | null;
+  schema: string;
+  tlc_verified?: boolean | null;
+  node_count: number;
+  nodes: CompiledTaskGraphNode[];
+  updated_at?: number | null;
+  updated_at_iso?: string | null;
+}
+
+export interface ActiveContractFileRef {
+  name: string;
+  role: string;
+  size_bytes?: number | null;
+  wave_id?: string | null;
+}
+
+export interface ActiveContractPayload {
+  source: 'intent_service' | 'planner_handoff' | 'cdr_wave' | string;
+  intent_id: string;
+  task_id: string;
+  wave_id?: string | null;
+  filename: string;
+  schema: string;
+  content?: string | null;
+  files: ActiveContractFileRef[];
+}
+
+export interface RemoteLabConfig {
+  lab_url: string;
+  has_token: boolean;
+  model_endpoint: string;
+  review_model: string;
+}
+
+export interface RemoteLabTestResult {
+  ok: boolean;
+  reachable?: boolean;
+  auth_ok?: boolean;
+  status: 'connected' | 'auth_failed' | 'unreachable' | 'invalid_url' | 'read_only' | string;
+  summary?: string;
+  error?: string;
+  http_status?: number | null;
+  targets_count?: number;
+  hardware?: string[];
+  latency_ms?: number;
+  model_endpoint_status?: {
+    ok: boolean;
+    status: string;
+    summary?: string;
+    error?: string;
+  } | null;
+}
+
 interface CockpitSchedulerRun extends Record<string, unknown> {
   last_evidence_rejection?: {
     observed_at: string;
@@ -602,6 +668,9 @@ interface CockpitSchedulerRun extends Record<string, unknown> {
     parent_observations: Record<string, string>;
     omitted_count: number;
   };
+  graph_nodes?: CompiledTaskGraphNode[];
+  graph_schema?: string;
+  graph_node_count?: number;
 }
 
 export interface CockpitSnapshot {
@@ -657,6 +726,8 @@ export interface CockpitSnapshot {
       intents: Record<string, unknown>[];
       plans: Record<string, unknown>[];
       scheduler_runs: CockpitSchedulerRun[];
+      active_graph?: ActiveTaskGraphPayload | null;
+      active_contract?: ActiveContractPayload | null;
     };
     lab: {
       status: CapabilityStatus;
@@ -1432,5 +1503,88 @@ export const cockpitApi = {
       status: resp.status,
       detail: body.detail || body.error || `HTTP ${resp.status}`,
     };
+  },
+
+  async getRemoteLabConfig(): Promise<RemoteLabConfig> {
+    return fetchJson<RemoteLabConfig>('/api/factory/cockpit/remote-lab/config');
+  },
+
+  async testRemoteLabConnection(payload: {
+    lab_url: string;
+    token?: string;
+    model_endpoint?: string;
+  }): Promise<RemoteLabTestResult> {
+    try {
+      const resp = await fetch(apiUrl('/api/factory/cockpit/remote-lab/test'), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as RemoteLabTestResult & { detail?: string };
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          ok: false,
+          reachable: false,
+          auth_ok: false,
+          status: 'read_only',
+          error:
+            body.detail ||
+            'Connection testing is disabled on read-only preview ports. Open the operator Cockpit (--allow-writes) to connect a remote Lab.',
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          reachable: false,
+          auth_ok: false,
+          status: 'unreachable',
+          error: body.error || body.detail || `Connection test failed (HTTP ${resp.status}).`,
+        };
+      }
+      return body;
+    } catch {
+      return {
+        ok: false,
+        reachable: false,
+        auth_ok: false,
+        status: 'unreachable',
+        error: 'Could not reach the local Cockpit server to run the connection test.',
+      };
+    }
+  },
+
+  async saveRemoteLabConfig(payload: {
+    lab_url: string;
+    token?: string;
+    model_endpoint?: string;
+  }): Promise<{ ok: boolean; status: number; config?: RemoteLabConfig; detail?: string }> {
+    try {
+      const resp = await fetch(apiUrl('/api/factory/cockpit/remote-lab/config'), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; config?: RemoteLabConfig; detail?: string };
+      if (resp.ok) {
+        return { ok: true, status: resp.status, config: body.config };
+      }
+      return {
+        ok: false,
+        status: resp.status,
+        detail: body.detail || `Could not save Lab connection (HTTP ${resp.status}).`,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 0,
+        detail: 'Could not reach the local Cockpit server to save settings.',
+      };
+    }
   },
 };

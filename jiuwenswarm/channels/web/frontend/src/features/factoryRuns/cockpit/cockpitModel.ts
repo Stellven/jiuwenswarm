@@ -3,6 +3,7 @@
  * Kept DOM-free so every helper can be unit-tested directly with Node + esbuild.
  */
 import type {
+  ActiveTaskGraphPayload,
   BenchmarkDimensionKey,
   BenchmarkDimensionScore,
   BenchmarkProvenance,
@@ -12,8 +13,11 @@ import type {
   CdrWaveCcAction,
   CdrWaveSummary,
   CockpitLineage,
+  CockpitModelEntry,
   CockpitSlot,
   CockpitSnapshot,
+  CompiledTaskGraphNode,
+  ContinuousRunCampaign,
   LabRequestDetail,
   LabRequestSummary,
   LiveBenchmarkPoint,
@@ -1449,9 +1453,18 @@ export function resolveActiveHardwareProfile(
     };
   }
 
+  if (hasSparkSeries) {
+    return {
+      profile: HARDWARE_MODEL_PROFILES['spark-gb10'],
+      detectedFrom: 'lab.spark_series',
+      hasBluezoneWaves,
+      hasSparkSeries,
+    };
+  }
+
   return {
-    profile: HARDWARE_MODEL_PROFILES['spark-gb10'],
-    detectedFrom: hasSparkSeries ? 'lab.spark_series' : 'default_gpu_profile',
+    profile: HARDWARE_MODEL_PROFILES['bluezone-sm89'],
+    detectedFrom: 'default_gpu_profile',
     hasBluezoneWaves,
     hasSparkSeries,
   };
@@ -2315,36 +2328,45 @@ export function buildCockpitArtifact(
         ].join('\n'),
       };
     }
-    case 'intent_contract':
+    case 'intent_contract': {
+      const activeContract = snapshot?.loops.factory.active_contract;
       return {
         kind,
         loopLabel: 'LOOP 1 · INTENT COMPILER SNAPSHOT',
         accentColor: '#2563eb',
-        filename: `${lineage?.intent_run_id ?? 'intent'}-contract.json`,
-        path: `factory-intent/${lineage?.intent_run_id ?? 'latest'}/intent.json`,
-        schema: 'intent.contract/2',
-        sha256: String((lineage?.intent as Record<string, unknown> | null)?.contract_sha256 ?? lineage?.intent_run_id ?? 'none'),
-        content: JSON.stringify(
-          lineage?.intent ?? snapshot?.loops.factory.intents?.[0] ?? { status: 'no_intent_recorded', task_id: taskId },
-          null,
-          2,
-        ),
+        filename: activeContract?.filename ?? `${lineage?.intent_run_id ?? 'intent'}-contract.json`,
+        path: activeContract
+          ? `${activeContract.source}/${activeContract.intent_id}/${activeContract.filename}`
+          : `factory-intent/${lineage?.intent_run_id ?? 'latest'}/intent.json`,
+        schema: activeContract?.schema ?? 'intent.contract/2',
+        sha256: String((lineage?.intent as Record<string, unknown> | null)?.contract_sha256 ?? activeContract?.intent_id ?? lineage?.intent_run_id ?? 'none'),
+        content:
+          activeContract?.content ??
+          JSON.stringify(
+            lineage?.intent ?? snapshot?.loops.factory.intents?.[0] ?? { status: 'no_intent_recorded', task_id: taskId },
+            null,
+            2,
+          ),
       };
-    case 'plan_json':
+    }
+    case 'plan_json': {
+      const activeGraph = snapshot?.loops.factory.active_graph;
+      const planId = activeGraph?.plan_id ?? lineage?.plan_id ?? point?.plan_id ?? 'plan';
       return {
         kind,
         loopLabel: 'LOOP 1 · PLANNER TASKGRAPH SNAPSHOT',
         accentColor: '#2563eb',
-        filename: `${lineage?.plan_id ?? point?.plan_id ?? 'plan'}-graph.json`,
-        path: `factory-planner/${lineage?.plan_id ?? point?.plan_id ?? 'latest'}/graph.json`,
-        schema: 'factory.plan/1',
-        sha256: String(lineage?.plan_id ?? point?.plan_id ?? 'none'),
+        filename: `${planId}-graph.json`,
+        path: `factory-planner/${planId}/graph.json`,
+        schema: activeGraph?.schema ?? 'factory.plan/1',
+        sha256: String(planId || 'none'),
         content: JSON.stringify(
-          lineage?.plan ?? snapshot?.loops.factory.plans?.[0] ?? { status: 'no_plan_recorded', task_id: taskId },
+          activeGraph ?? lineage?.plan ?? snapshot?.loops.factory.plans?.[0] ?? { status: 'no_plan_recorded', task_id: taskId },
           null,
           2,
         ),
       };
+    }
     case 'tlc_proof': {
       const planObj = (lineage?.plan ?? snapshot?.loops.factory.plans?.[0] ?? {}) as Record<string, unknown>;
       const tlcRate = snapshot?.kpi.factory.tlc_pass_rate;
@@ -2703,4 +2725,351 @@ export function buildHillClimbTrajectory(
     peakSpeedupX: peakSpeedup,
     bestParetoVramGainMib: bestParetoGain,
   };
+}
+
+// =========================================================================
+// Issue #453 & #471: Human-Readable Labels, TaskGraph Layout & Primary Model Ordering
+// =========================================================================
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatCompactUtcStamp(stamp: string): string | null {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
+  if (!m) return null;
+  const mon = MONTHS_SHORT[Number(m[2]) - 1];
+  if (!mon) return null;
+  return `${mon} ${Number(m[3])} ${m[4]}:${m[5]}`;
+}
+
+export function cleanModelDisplayName(rawModel?: string | null): string | null {
+  const s = (rawModel ?? '').trim();
+  if (!s || s.toLowerCase() === 'unknown' || s === '—') return null;
+  const tail = s.includes('/') ? s.split('/').pop() ?? s : s;
+  if (/granite[-_. ]*4\.0[-_. ]*h[-_. ]*tiny/i.test(tail)) return 'Granite-4.0-H-Tiny';
+  if (/lfm2\.?5[-_. ]*24b/i.test(tail)) return 'LFM2.5-24B-A2B';
+  if (/mimo/i.test(tail)) return 'MiMo-V2-Flash';
+  return tail.replace(/\.gguf$/i, '');
+}
+
+export function formatDimensionShape(shape?: string | { C: number; D: number; R: number } | null): string | null {
+  if (!shape) return null;
+  if (typeof shape === 'string') {
+    const clean = shape.trim();
+    return clean && clean !== '—' ? clean : null;
+  }
+  if (typeof shape.C === 'number' && typeof shape.D === 'number' && typeof shape.R === 'number') {
+    return `${shape.C}×${shape.D}×${shape.R}`;
+  }
+  return null;
+}
+
+export function sortModelsForTargetProfile(
+  models: CockpitModelEntry[],
+  targetProfile: HardwareProfileId,
+): CockpitModelEntry[] {
+  const rankModel = (m: CockpitModelEntry): number => {
+    const hay = `${m.model_id} ${m.label}`.toLowerCase();
+    const isTinySmoke = /(?:^|[-_/\s])(?:350m|draft|stories260k)(?:$|[-_/\s])/.test(hay);
+    if (isTinySmoke) return 90;
+    if (targetProfile === 'bluezone-sm89') {
+      if (hay.includes('granite-4.0-h-tiny')) return 0;
+      if (hay.includes('lfm2.5-24b')) return 1;
+    } else if (targetProfile === 'spark-gb10') {
+      if (hay.includes('mimo')) return 0;
+      if (hay.includes('glm-4.5') || hay.includes('gpt-oss')) return 1;
+    }
+    return m.source?.startsWith('registered') ? 2 : 5;
+  };
+  return [...models].sort((a, b) => {
+    const diff = rankModel(a) - rankModel(b);
+    if (diff !== 0) return diff;
+    return a.label.localeCompare(b.label);
+  });
+}
+
+export function formatHumanCampaignLabel(campaign: Partial<ContinuousRunCampaign> | null | undefined): string {
+  if (!campaign) return 'Campaign';
+  const model =
+    cleanModelDisplayName(campaign.model_id) ??
+    cleanModelDisplayName(campaign.pack_id) ??
+    (campaign.target_profile === 'bluezone-sm89'
+      ? 'Bluezone SM89'
+      : campaign.target_profile === 'spark-gb10'
+        ? 'DGX Spark GB10'
+        : campaign.target_profile || 'Campaign');
+  const parts: string[] = [model];
+  if (typeof campaign.current_iteration === 'number' && campaign.current_iteration > 0) {
+    const k = typeof campaign.iterations_k === 'number' && campaign.iterations_k > 0 ? `/${campaign.iterations_k}` : '';
+    parts.push(`Iter ${campaign.current_iteration}${k}`);
+  } else if (typeof campaign.iterations_k === 'number' && campaign.iterations_k > 0) {
+    parts.push(`${campaign.iterations_k} iters`);
+  }
+  const shape = formatDimensionShape(campaign.dimension_shape);
+  if (shape) parts.push(shape);
+  if (typeof campaign.deliveries_per_run === 'number' && campaign.deliveries_per_run > 0) {
+    parts.push(`${campaign.deliveries_per_run} deliveries`);
+  }
+  return parts.join(' · ');
+}
+
+export function formatHumanWaveLabel(
+  wave: Partial<Pick<CdrWaveSummary, 'wave_id' | 'label' | 'model' | 'dimension_shape' | 'planned_deliveries' | 'total_candidates' | 'evaluated_count'>>,
+): string {
+  const wid = (wave.wave_id ?? '').trim();
+  const model = cleanModelDisplayName(wave.model);
+  const shape = formatDimensionShape(wave.dimension_shape);
+  const deliveries = wave.planned_deliveries ?? wave.total_candidates ?? wave.evaluated_count;
+  const guiMatch = /^gui-wave-crun-[a-f0-9]+-iter(\d+)(?:-batch(\d+))?/i.exec(wid);
+  if (guiMatch) {
+    const parts: string[] = [model ?? 'Wave'];
+    parts.push(`Iter ${guiMatch[1]}`);
+    if (guiMatch[2]) parts.push(`Batch ${guiMatch[2]}`);
+    if (shape) parts.push(shape);
+    if (typeof deliveries === 'number' && deliveries > 0) parts.push(`${deliveries} deliveries`);
+    return parts.join(' · ');
+  }
+  const baseLabel = (wave.label ?? '').trim();
+  if (baseLabel && baseLabel !== wid && !/^gui-wave-crun-/i.test(baseLabel)) {
+    return baseLabel;
+  }
+  if (model && (shape || (typeof deliveries === 'number' && deliveries > 0))) {
+    const parts: string[] = [model];
+    if (shape) parts.push(shape);
+    if (typeof deliveries === 'number' && deliveries > 0) parts.push(`${deliveries} deliveries`);
+    return parts.join(' · ');
+  }
+  return formatHumanMachineId(wid || baseLabel, { fallback: 'Wave' });
+}
+
+export function formatHumanMachineId(
+  rawId?: string | null,
+  options?: { model?: string | null; kind?: 'intent' | 'plan' | 'run' | 'task' | 'lab' | 'campaign'; fallback?: string },
+): string {
+  const s = (rawId ?? '').trim();
+  if (!s || s === '—' || s === 'pending' || s === 'unassigned') {
+    return options?.fallback ?? 'None recorded';
+  }
+  const unprefixed = s.includes(':') ? s.slice(s.indexOf(':') + 1) : s;
+  const model = cleanModelDisplayName(options?.model);
+
+  const guiWave = /^gui-wave-crun-[a-f0-9]+-iter(\d+)(?:-batch(\d+))?(?:-(plan|intent)-(\d{8}T\d{6}Z)-[a-f0-9]+)?$/i.exec(unprefixed);
+  if (guiWave) {
+    const parts: string[] = [model ?? 'Wave'];
+    parts.push(`Iter ${guiWave[1]}`);
+    if (guiWave[2]) parts.push(`Batch ${guiWave[2]}`);
+    if (guiWave[3]) parts.push(guiWave[3].toLowerCase() === 'plan' ? 'Plan' : 'Intent');
+    const stamp = guiWave[4] ? formatCompactUtcStamp(guiWave[4]) : null;
+    if (stamp) parts.push(stamp);
+    return parts.join(' · ');
+  }
+
+  const timed = /^(plan|intent)-(\d{8}T\d{6}Z)-([a-f0-9]{4,})$/i.exec(unprefixed);
+  if (timed) {
+    const prefix = timed[1].toLowerCase() === 'plan' ? 'Compiled Plan' : 'Compiled Intent';
+    const stamp = formatCompactUtcStamp(timed[2]);
+    return stamp ? `${prefix} · ${stamp}` : `${prefix} #${timed[3].slice(0, 6)}`;
+  }
+
+  const labreq = /^labreq-([a-f0-9]{6,})$/i.exec(unprefixed);
+  if (labreq) {
+    return `Lab Verification #${labreq[1].slice(0, 6)}`;
+  }
+
+  const crun = /^crun-([a-f0-9]{6,})$/i.exec(unprefixed);
+  if (crun) {
+    return model ? `${model} Campaign #${crun[1].slice(0, 6)}` : `Campaign #${crun[1].slice(0, 6)}`;
+  }
+
+  const ccingest = /^ccingest-([a-f0-9]{6,})$/i.exec(unprefixed);
+  if (ccingest) {
+    return `CC Ingestion #${ccingest[1].slice(0, 6)}`;
+  }
+
+  const attempt = /^attempt-([a-f0-9]{6,})$/i.exec(unprefixed);
+  if (attempt) {
+    return `Attempt #${attempt[1].slice(0, 6)}`;
+  }
+
+  if (/^[a-z0-9][a-z0-9_-]{2,}$/i.test(unprefixed)) {
+    const tokens = unprefixed
+      .replace(/-[a-f0-9]{10,}$/i, '')
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .slice(0, 5)
+      .map((tok) => {
+        if (/^(cuda|gpu|cpu|arm64|arm|sm89|tlc|cdr|kv|vram|gguf|q4|q2|e2e|cc|rsi|oci|m2)$/i.test(tok)) {
+          return tok.toUpperCase();
+        }
+        return tok.charAt(0).toUpperCase() + tok.slice(1);
+      });
+    if (tokens.length > 0) return tokens.join(' ');
+  }
+
+  return unprefixed.length > 44 ? `${unprefixed.slice(0, 40)}…` : unprefixed;
+}
+
+export function formatHumanLabRequestLabel(
+  item: Pick<LabRequestSummary, 'request_id' | 'task_id' | 'package_id' | 'candidate_id'>,
+  matchedPoint?: LiveBenchmarkPoint | null,
+): string {
+  const parts: string[] = [];
+  if (matchedPoint?.generation_label) {
+    parts.push(matchedPoint.generation_label);
+  }
+  const taskLabel = item.task_id
+    ? formatHumanMachineId(item.task_id, { model: matchedPoint?.model ?? null, kind: 'task' })
+    : item.candidate_id
+      ? formatHumanMachineId(item.candidate_id)
+      : null;
+  if (taskLabel && taskLabel !== 'None recorded') {
+    parts.push(taskLabel);
+  }
+  if (parts.length > 0) return parts.join(' · ');
+  return formatHumanMachineId(item.request_id, { kind: 'lab', fallback: 'Lab Verification' });
+}
+
+export interface TaskGraphLayoutNode {
+  node: CompiledTaskGraphNode;
+  layer: number;
+  row: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TaskGraphLayoutEdge {
+  fromId: string;
+  toId: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface TaskGraphLayoutResult {
+  width: number;
+  height: number;
+  nodes: TaskGraphLayoutNode[];
+  edges: TaskGraphLayoutEdge[];
+}
+
+export function layoutTaskGraphNodes(graph: ActiveTaskGraphPayload | null | undefined): TaskGraphLayoutResult {
+  const rawNodes = graph?.nodes ?? [];
+  if (rawNodes.length === 0) {
+    return { width: 560, height: 140, nodes: [], edges: [] };
+  }
+  const byId = new Map(rawNodes.map((n) => [n.node_id, n]));
+  const depthMemo = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const computeDepth = (id: string): number => {
+    const cached = depthMemo.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const node = byId.get(id);
+    let maxParent = -1;
+    for (const dep of node?.depends_on ?? []) {
+      if (byId.has(dep)) {
+        maxParent = Math.max(maxParent, computeDepth(dep));
+      }
+    }
+    visiting.delete(id);
+    const depth = maxParent + 1;
+    depthMemo.set(id, depth);
+    return depth;
+  };
+
+  const layers = new Map<number, CompiledTaskGraphNode[]>();
+  for (const node of rawNodes) {
+    const layer = computeDepth(node.node_id);
+    const bucket = layers.get(layer) ?? [];
+    bucket.push(node);
+    layers.set(layer, bucket);
+  }
+
+  const sortedLayerKeys = [...layers.keys()].sort((a, b) => a - b);
+  const nodeW = 148;
+  const nodeH = 54;
+  const colGap = 44;
+  const rowGap = 16;
+  const padX = 16;
+  const padY = 16;
+
+  const maxRows = Math.max(1, ...sortedLayerKeys.map((k) => (layers.get(k) ?? []).length));
+  const totalHeight = padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap;
+  const totalWidth = Math.max(
+    560,
+    padX * 2 + sortedLayerKeys.length * nodeW + Math.max(0, sortedLayerKeys.length - 1) * colGap,
+  );
+
+  const positioned: TaskGraphLayoutNode[] = [];
+  const posById = new Map<string, TaskGraphLayoutNode>();
+
+  sortedLayerKeys.forEach((layerKey, colIdx) => {
+    const bucket = layers.get(layerKey) ?? [];
+    const colHeight = bucket.length * nodeH + Math.max(0, bucket.length - 1) * rowGap;
+    const startY = Math.round((totalHeight - colHeight) / 2);
+    const x = padX + colIdx * (nodeW + colGap);
+    bucket.forEach((node, rowIdx) => {
+      const y = startY + rowIdx * (nodeH + rowGap);
+      const item: TaskGraphLayoutNode = { node, layer: layerKey, row: rowIdx, x, y, width: nodeW, height: nodeH };
+      positioned.push(item);
+      posById.set(node.node_id, item);
+    });
+  });
+
+  const edges: TaskGraphLayoutEdge[] = [];
+  for (const target of positioned) {
+    for (const depId of target.node.depends_on) {
+      const src = posById.get(depId);
+      if (!src) continue;
+      edges.push({
+        fromId: src.node.node_id,
+        toId: target.node.node_id,
+        x1: src.x + src.width,
+        y1: src.y + Math.round(src.height / 2),
+        x2: target.x - 4,
+        y2: target.y + Math.round(target.height / 2),
+      });
+    }
+  }
+
+  return { width: totalWidth, height: totalHeight, nodes: positioned, edges };
+}
+
+export function describeWaveErrorRemediation(params: {
+  stage?: string | null;
+  errorId?: string | null;
+  reason?: string | null;
+  exitCode?: number | null;
+}): string | null {
+  const stage = (params.stage ?? '').toLowerCase();
+  const errorId = (params.errorId ?? '').toLowerCase();
+  const reason = (params.reason ?? '').toLowerCase();
+  const exitCode = params.exitCode;
+
+  if (errorId === 'worker_exited' && exitCode === -15) {
+    return 'Fix hint: Worker stopped via SIGTERM (exit -15), usually from a server restart or manual stop. Safe to relaunch.';
+  }
+  if (errorId === 'intent_clarification_required' || reason.includes('clarification') || reason.includes('mismatches target')) {
+    return 'Fix hint: Prompt quant/model wording conflicted with the pinned target profile. Keep Advanced Quant on Auto and avoid contradicting the selected Model in the prompt.';
+  }
+  if (errorId.startsWith('unclassified-') || reason.includes('unclassified wave error')) {
+    if (stage === 'intent') {
+      return 'Fix hint: Failed during Stage 1 (Intent Compiler). Most commonly caused by prompt/quant mismatch with the target profile or ontology check — keep Advanced Quant on Auto and check intent-*/status.json.';
+    }
+    if (stage === 'planner') {
+      return 'Fix hint: Failed during Stage 2 (Planner). Check FACTORY_JAVA, FACTORY_TLA2TOOLS, and Model Endpoint reachability via Connect Lab.';
+    }
+    if (stage === 'setup' || stage === 'source') {
+      return 'Fix hint: Failed during wave setup before Intent Compiler. Verify the selected model GGUF is staged locally, stock llama-server binary exists, and GPU locks are free.';
+    }
+    if (stage === 'lab') {
+      return 'Fix hint: Failed during Loop 2 Lab handoff/verification. Open Connect Lab in the top bar and click Test Connection.';
+    }
+    return 'Fix hint: Check worker.log in the wave directory and verify Lab + Model endpoint health via Connect Lab.';
+  }
+  return null;
 }
