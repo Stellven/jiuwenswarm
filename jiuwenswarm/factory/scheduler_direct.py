@@ -627,6 +627,12 @@ def try_direct_source_deliver(host, task_id, node, *, manager=None):
     stage = 'verify_source'
     try:
         cdr_handoff = _upstream_cdr_handoff(host, task_id, node)
+        if cdr_handoff is None:
+            receipt = (_materialized_delivery_source(host, task, node) if cumulative
+                       else _upstream_diff_receipt(host, task_id, node))
+            if (not receipt or not receipt.get('checkout') or not receipt.get('base_commit')
+                    or not receipt.get('head_tree') or not Path(receipt['checkout']).is_dir()):
+                return None
         stage = 'load_contract'
         from . import contract_v2 as _cv2
         lm = manager or LabManager(host)

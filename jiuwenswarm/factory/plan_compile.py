@@ -1353,21 +1353,20 @@ def compile_plan_with_resolution(ir, selection, task_input, catalog=None):
                 [], merge_reqs, scaps + merge_helpful,
                 step_limits=s_lim, step_criteria=s_crit, ws_override=ws_ovr,
             )
-            briefing_facts = list((entry.get('briefing') or {}).get('facts') or [])
-            if 'role=merge' not in briefing_facts:
-                briefing_facts.append('role=merge')
-            entry.setdefault('briefing', {})['facts'] = briefing_facts
             if (is_matrix_merge
                     and 'scheduler.select_cdr_wave' in (entry.get('work') or {}).get('eligible_ccs', ())
                     and 'select_wave' in ((capsules.get('scheduler.select_cdr_wave') or {}).get('capabilities') or {})):
+                briefing_facts = list((entry.get('briefing') or {}).get('facts') or [])
+                for fact in ('role=merge', 'cdr_wave_selector=scheduler.select_cdr_wave'):
+                    if fact not in briefing_facts:
+                        briefing_facts.append(fact)
+                entry.setdefault('briefing', {})['facts'] = briefing_facts
                 entry['work']['capability'] = 'scheduler.select_cdr_wave.select_wave'
                 entry['evidence_obligations'] = [
                     ev for ev in entry.get('evidence_obligations', []) if ev != 'semantic_assessment'
                 ]
                 entry['verifier'] = dict(review=False)
                 entry['ccs'] = [dict(cc='scheduler.select_cdr_wave', outputs=['combined'], checker=dict(tools=[]))]
-                if 'cdr_wave_selector=scheduler.select_cdr_wave' not in entry['briefing']['facts']:
-                    entry['briefing']['facts'].append('cdr_wave_selector=scheduler.select_cdr_wave')
                 derive(sid, 'cdr_matrix_merge', 'bound scheduler.select_cdr_wave for host-direct CDR matrix expansion (role=merge)')
             if isinstance(norm_ir.get('merge'), dict):
                 derive(sid, 'choice', f'merge option {norm_ir["merge"]["option"]}: {norm_ir["merge"]["why"]}')

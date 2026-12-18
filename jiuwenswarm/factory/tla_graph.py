@@ -187,6 +187,8 @@ def _build_node_spec_record(node: dict, out_kinds: dict[tuple[str, str], str]) -
         'slots': [{'id': s['id'], 'at': s['at'], 'kind': s['kind'], 'from': s.get('from') or ''}
                   for s in node.get('slots', [])],
         'briefing': (node.get('briefing') or {}).get('summary') or '',
+        **({'briefing_facts': list((node.get('briefing') or {}).get('facts') or [])}
+           if (node.get('briefing') or {}).get('facts') else {}),
         'inputs': inputs_list,
         'outputs': outputs_list,
         # Checker inputs can contain arbitrary JSON values. TLC only needs the surrounding topology and authority.
@@ -752,8 +754,13 @@ def parse_taskgraph_tla(path_or_source: str | Path) -> dict[str, Any]:
         if spec.get('slots'):
             nc_entry['slots'] = [{k: v for k, v in dict(slot).items() if v != '' or k != 'from'}
                                  for slot in spec['slots']]
-        if spec.get('briefing'):
-            nc_entry['briefing'] = {'summary': spec['briefing']}
+        if spec.get('briefing') or spec.get('briefing_facts'):
+            briefing_obj = {}
+            if spec.get('briefing'):
+                briefing_obj['summary'] = spec['briefing']
+            if spec.get('briefing_facts'):
+                briefing_obj['facts'] = list(spec['briefing_facts'])
+            nc_entry['briefing'] = briefing_obj
         if spec.get('branch'):
             nc_entry['branch'] = spec['branch']
         nc_nodes.append(nc_entry)

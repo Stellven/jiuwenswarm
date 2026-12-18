@@ -435,6 +435,9 @@ class _ParallelHarness:
     def _paused(self, task_id, state):
         return False
 
+    def _auto_finalize_enabled(self, task):
+        return (task.get('constraints') or {}).get('auto_finalize', True)
+
     def _custody_complete(self, task):
         from jiuwenswarm.factory.lab_manager import custody_delivery, custody_receipt
         graph = taskgraph.plan_get(self.store, task['task_id'])
