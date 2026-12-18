@@ -1005,8 +1005,13 @@ _XML_TOOL_JSON = re.compile(r'<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>',
 
 def _reply_body(text: str) -> str:
     body = _THINK_BLOCK.sub('', text or '').strip()
-    fenced = re.search(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S)
-    return fenced.group(1).strip() if fenced else body
+    blocks = [m.group(1).strip() for m in re.finditer(r'```(?:yaml|yml|json)?\s*(.*?)```', body, re.S) if m.group(1).strip()]
+    if blocks:
+        for blk in reversed(blocks):
+            if 'intent.decision/1' in blk or 'schema:' in blk:
+                return blk
+        return max(blocks, key=len)
+    return body
 
 
 def parse_decision_reply(text: str) -> tuple[str | None, dict[str, Any] | None, list[str] | None, str | None]:
@@ -1899,6 +1904,16 @@ def _resource_spec(kind: str, spec: str | Path | dict[str, Any]) -> str:
 def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
     """Fallback parser for models (e.g. MiMo/Qwen) that emit XML <tool_call> or <tool> tags."""
     cleaned = _THINK_BLOCK.sub('', reply or '')
+    if 'intent.decision/1' not in cleaned:
+        for obj_match in re.finditer(r'\{[^{}]*"(?:inspect_types|read_doc|check_digest)"[^{}]*\}', cleaned, re.S):
+            try:
+                body = yaml.safe_load(obj_match.group(0))
+            except yaml.YAMLError:
+                continue
+            if isinstance(body, dict) and 'schema' not in body:
+                for kind in ('inspect_types', 'read_doc', 'check_digest'):
+                    if kind in body:
+                        return kind, body[kind], body.get('strict', False)
     for json_match in _XML_TOOL_JSON.finditer(cleaned):
         try:
             body = yaml.safe_load(json_match.group(1))

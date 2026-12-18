@@ -94,3 +94,24 @@ def test_xml_tool_action_parses_raw_json_and_unnamed_parameter_inside_function()
         '</function></tool_call>'
     )
     assert ic._tool_action(unnamed_param) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1'}, False)
+
+
+def test_xml_tool_action_parses_embedded_json_and_prefers_schema_fenced_block():
+    prose_json = 'Let me inspect those types first:\n{"inspect_types": ["layer-compute", "telemetry"]}'
+    assert ic._tool_action(prose_json) == ('inspect_types', ['layer-compute', 'telemetry'], False)
+
+    wrapped = (
+        '<tool_call><function=compute_agent><parameter>'
+        '{"inspect_types": ["layer-compute", "telemetry"]}'
+        '</parameter></function></tool_call>'
+    )
+    assert ic._tool_action(wrapped) == ('inspect_types', ['layer-compute', 'telemetry'], False)
+
+    multi_fence = (
+        'Example snippet:\n```yaml\n- id: O6\n```\n\nFull decision:\n'
+        '```yaml\nschema: intent.decision/1\nstatus: compiled\n```\n'
+    )
+    yaml_text, parsed, _, err = ic.parse_decision_reply(multi_fence)
+    assert err is None
+    assert parsed == {'schema': 'intent.decision/1', 'status': 'compiled'}
+    assert 'schema: intent.decision/1' in yaml_text
