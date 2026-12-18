@@ -7,7 +7,44 @@ import {
   buildOrchestrationModePayload,
   buildOrchestrationReplyPayload,
   extractRsiDeckModel,
+  rsiConnectionLabel,
+  rsiPublishedEvidence,
 } from '../node_modules/.cache/cockpit-day4/cockpit/cockpitModel.mjs';
+
+test('the RSI badge reflects the last poll and the status from the Loop 3 bridge', () => {
+  const poll = { loading: false, error: null, paused: false };
+  assert.equal(rsiConnectionLabel(undefined, { ...poll, loading: true }), 'Checking');
+  assert.equal(rsiConnectionLabel(undefined, poll), 'Unavailable');
+  assert.equal(rsiConnectionLabel('degraded_offline', poll), 'Offline');
+  assert.equal(rsiConnectionLabel('degraded_file_fallback', poll), 'Saved snapshot');
+  assert.equal(rsiConnectionLabel('live', poll), 'Synced');
+  assert.equal(rsiConnectionLabel('live', { ...poll, paused: true }), 'Paused');
+  assert.equal(rsiConnectionLabel('live', { ...poll, error: 'Network unavailable' }), 'Last snapshot');
+});
+
+test('the RSI evidence summary requires records for diagnoses and distinct run IDs for cross-run learning', () => {
+  const rsi = {
+    diagnoses: [{ diagnosis_key: 'case-1', run_id: 'run-a', status: 'completed', summary: 'The input was missing.' }],
+    raw_status: { plannerAdmissions: [
+      { version: 'duplicate', summary: { tests: 'Same run twice.' }, tests: [{ run: 'run-a' }, { run: 'run-a' }] },
+      { receipt: 'compared', summary: { change: 'Verified inputs before dispatch.', tests: 'The control graph was unchanged.' },
+        tests: [{ run: 'run-a' }, { run: 'run-b' }] },
+    ] },
+  };
+  const evidence = rsiPublishedEvidence(rsi);
+  assert.equal(evidence.diagnoses[0].run, 'run-a');
+  assert.deepEqual(evidence.findings, [{
+    key: 'compared', change: 'Verified inputs before dispatch.', result: 'The control graph was unchanged.', runs: ['run-a', 'run-b'],
+  }]);
+  const legacy = rsiPublishedEvidence({ raw_status: { plannerAdmissions: [{
+    tests: [{ run: 'run-a', candidatePassed: true }, { run: 'run-b', candidatePassed: false }],
+  }] } });
+  assert.equal(legacy.findings[0].result, 'The candidate planner passed 1 of 2 recorded workload checks.');
+  assert.equal(rsiPublishedEvidence({ diagnoses: [], raw_status: { map: { findings: 12 } } }).admissionsEmpty, false);
+  assert.equal(rsiPublishedEvidence({ diagnoses: [], summary: { diagnosis_count: 3 } }).diagnosesEmpty, false);
+  const fresh = rsiPublishedEvidence({ diagnoses: [], raw_status: { plannerAdmissions: [] } });
+  assert.equal(fresh.diagnosesEmpty && fresh.admissionsEmpty, true);
+});
 
 test('RSI_CONTROL_NODES covers 8 ring agents around central Orchestrator across A1 and A2-A4', () => {
   assert.equal(RSI_CONTROL_NODES.length, 8);
@@ -103,6 +140,9 @@ test('extractRsiDeckModel normalizes real :19207 status.json fields and builds s
   assert.equal(model.handoffs.length, 1);
   assert.equal(model.pendingProposals.length, 1);
   assert.equal(model.pendingProposals[0].canAct, true);
+  const cached = extractRsiDeckModel(snap, false);
+  assert.equal(cached.operatorConfigured, false);
+  assert.equal(cached.pendingProposals[0].canAct, false);
   assert.equal(model.activityLogs.length, 1);
   assert.equal(model.iteratorSlots.length, 2);
 

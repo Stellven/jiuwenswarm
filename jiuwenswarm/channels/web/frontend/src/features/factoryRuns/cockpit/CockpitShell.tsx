@@ -28,6 +28,7 @@ import {
   deriveCompletedStep,
   describeStepDetail,
   findMatchingLineage,
+  rsiConnectionLabel,
   resolveActiveHardwareProfile,
   bestWaveBenchmark,
   scopedLabSeries,
@@ -325,12 +326,14 @@ export function CockpitShell({
   const benchmarkNavBadge = navProfile.id === 'bluezone-sm89'
     ? peakWave?.decode_tok_s != null ? `${peakWave.decode_tok_s.toFixed(1)} tok/s` : 'Pending'
     : latestDecodeDim?.measured ? latestDecodeDim.raw_display : 'Pending';
-  const pendingApprovals = snapshot?.kpi.rsi.pending_approvals ?? 0;
+  const rsi = snapshot?.loops.rsi;
+  const rsiConnection = rsiConnectionLabel(rsi?.status, { loading, error, paused });
+  const pendingApprovals = rsiConnection === 'Synced' ? (snapshot?.kpi.rsi.pending_approvals ?? 0) : 0;
 
   const allLive =
     snapshot?.kpi.factory.status === 'live' &&
     snapshot?.kpi.lab.status === 'live' &&
-    snapshot?.kpi.rsi.status === 'live';
+    rsiConnection === 'Synced';
 
   const trackBBadge = useMemo(
     () => formatTrackBNavBadge(trackB.runs, trackB.online),
@@ -357,12 +360,7 @@ export function CockpitShell({
       id: 'rsi',
       label: 'RSI',
       activeCls: 'active-rsi',
-      badge:
-        pendingApprovals > 0
-          ? `${pendingApprovals} Pending`
-          : snapshot?.kpi.rsi.status === 'live'
-            ? 'Synced'
-            : snapshot?.kpi.rsi.autonomy_level ?? 'A0',
+      badge: pendingApprovals > 0 ? `${rsiConnection} · ${pendingApprovals} pending` : rsiConnection,
       alert: pendingApprovals > 0,
     },
     {
@@ -381,7 +379,6 @@ export function CockpitShell({
 
   const stepLoopColor = activeStepObj.loop === 0 ? '#2563eb' : activeStepObj.loop === 1 ? '#059669' : '#7c3aed';
   const labBadge = capabilityBadgeMeta(snapshot?.kpi.lab.status ?? 'degraded_offline');
-  const rsiBadge = capabilityBadgeMeta(snapshot?.kpi.rsi.status ?? 'degraded_offline');
 
   return (
     <div className="sf-cockpit" data-testid="unified-cockpit-shell" data-appearance="light">
@@ -712,7 +709,7 @@ export function CockpitShell({
               <span className="ck-sub-label">Tier-2 Components:</span>
               {(
                 [
-                  ['deck', '3-Component Control Deck'],
+                  ['deck', 'RSI activity'],
                   ['observer', '1. Observer & Factory Map'],
                   ['orchestrator', '2. Orchestrator & Approvals'],
                   ['iterator', '3. Iterator (A2–A4 Engine)'],
@@ -722,6 +719,8 @@ export function CockpitShell({
                   key={id}
                   type="button"
                   className={`ck-sub-btn ${rsiSub === id ? 'on-l3' : ''}`}
+                  data-testid={`factory-runs-rsi-subtab-${id}`}
+                  aria-pressed={rsiSub === id}
                   onClick={() => {
                     setRsiSub(id);
                     navigate('rsi', id);
@@ -732,20 +731,15 @@ export function CockpitShell({
               ))}
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
-              <span className={`ck-pill ${rsiBadge.pillClass}`}>
-                Mode: {snapshot?.kpi.rsi.mode ?? 'Manual'}
-              </span>
-              <span className="ck-mono" style={{ fontSize: 11, color: '#475569', whiteSpace: 'nowrap' }}>
-                Budget:{' '}
-                {typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number'
-                  ? `${snapshot.kpi.rsi.codex_tokens_remaining.toLocaleString()} tok`
-                  : 'N/A'}
-              </span>
+              {rsiConnection === 'Synced' && typeof snapshot?.kpi.rsi.codex_tokens_remaining === 'number' && (
+                <span className="ck-mono">Budget {snapshot.kpi.rsi.codex_tokens_remaining.toLocaleString()} tokens</span>
+              )}
               <button
                 type="button"
                 className="ck-btn ck-btn-ghost"
                 style={{ padding: '4px 10px', fontSize: 11 }}
                 onClick={() => setRsiSettingsOpen(true)}
+                disabled={!rsi || (rsi.status !== 'live' && rsi.status !== 'degraded_file_fallback')}
                 data-testid="cockpit-rsi-settings-btn"
               >
                 <Settings size={11} aria-hidden />
@@ -831,7 +825,7 @@ export function CockpitShell({
               />
             </div>
 
-            {tab !== 'track_b' && error && (
+            {tab !== 'track_b' && tab !== 'rsi' && error && (
               <div className="ck-banner-notice" role="alert">
                 <span>
                   <strong>Cockpit telemetry</strong> · {error}{' '}
@@ -923,7 +917,7 @@ export function CockpitShell({
               </div>
             )}
 
-            {tab !== 'track_b' && (loading && !snapshot ? (
+            {tab !== 'track_b' && (tab !== 'rsi' && loading && !snapshot ? (
               <div className="ck-card" style={{ textAlign: 'center', padding: 36, color: '#64748b' }}>
                 Loading unified 3-Loop Cockpit telemetry…
               </div>
@@ -1035,6 +1029,8 @@ export function CockpitShell({
                 {tab === 'rsi' && (
                   <RsiControlDeckPanel
                     snapshot={snapshot}
+                    connection={rsiConnection}
+                    refreshError={error}
                     subTab={rsiSub}
                     settingsOpen={rsiSettingsOpen}
                     onCloseSettings={() => setRsiSettingsOpen(false)}

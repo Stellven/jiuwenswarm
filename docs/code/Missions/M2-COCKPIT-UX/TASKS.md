@@ -5,7 +5,7 @@
 | Field | Value |
 | --- | --- |
 | Program and objective | M2-COCKPIT-UX, browser verification for the existing Software Factory Cockpit |
-| Register revision and date | 2, 2026-12-15 |
+| Register revision and date | 3, 2026-12-17 |
 | Coordinator | Codex |
 | Product scope | [Issue #281](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/281), four-layer methodology and acceptance criteria, with the user's restriction to read-only live journeys |
 | PRD and architecture | No PRD change. The [test-runner design](../../../architecture/design-package/development-tools/sidecar/README.md) defines bounded client verification. No sidecar packaging change is in scope. |
@@ -21,6 +21,7 @@
 | [UX-328](UX-328/TASK.md) | Check the Planner runtime before a managed wave starts | Codex | Yes, [#328](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/328) | Built-in worker, Java and TLC | `UX-328/` | [tasks.md](UX-328/tasks.md) |
 | [UX-329](UX-329/TASK.md) | Retain preadmission wave attempts and expose their outcomes in Cockpit | Codex | Yes, [#329](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/329) | Continuous runs, wave executor and retained archives | `UX-329/` | [tasks.md](UX-329/tasks.md) |
 | [UX-333](UX-333/TASK.md) | Fresh Bluezone browser launch and deterministic replay | Codex | Yes, consolidated M2 request | UX-328, native Factory, Bluezone Lab | `UX-333/` | [tasks.md](UX-333/tasks.md) |
+| [UX-476](UX-476/TASK.md) | Read RSI findings from a laptop and identify connectivity failures | Saurav | Yes, [#476](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/476) | Bluezone RSI, Windows launcher from #465 | UX-476/ | [tasks.md](UX-476/tasks.md) |
 
 ## Source coverage allocation
 
@@ -40,7 +41,11 @@ Issue #328 assigns worker qualification to UX-328/AC-001, Cockpit remediation to
 
 Issue #329 assigns lifecycle persistence to UX-329/AC-001, historical evidence to AC-002 and safe operator feedback to AC-003.
 
+Issue #476 assigns the laptop walkthrough to UX-476/AC-001 and disconnected and fresh-root cases to AC-002 and AC-003. Its screenshot requirement covers all three.
+
 ## Interface index
+
+[UX-476-IF-001](UX-476/TASK.md#ux-476-if-001) covers the published RSI read surface consumed by a laptop Cockpit.
 
 [UX-329-IF-001](UX-329/TASK.md#ux-329-if-001) defines the optional history on continuous runs.
 

@@ -184,11 +184,24 @@ def create_cockpit_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if wave_executor is not None and (blocker := wave_executor.reviewer_blocker()):
-            logging.getLogger(__name__).error("Factory launch blocked: %s", blocker['message'])
+        from uvicorn.logging import AccessFormatter
+
+        # Source masking flattens the five access arguments into one redacted message.
+        access_format = logging.Formatter('%(levelname)s: %(message)s')
+        default_handlers = {
+            handler: handler.formatter for handler in logging.getLogger('uvicorn.access').handlers
+            if handler.name == 'access' and type(handler.formatter) is AccessFormatter
+        }
+        for handler in default_handlers:
+            handler.setFormatter(access_format)
         try:
+            if wave_executor is not None and (blocker := wave_executor.reviewer_blocker()):
+                logging.getLogger(__name__).error("Factory launch blocked: %s", blocker['message'])
             yield
         finally:
+            for handler, previous in default_handlers.items():
+                if handler.formatter is access_format:
+                    handler.setFormatter(previous)
             if wave_executor is not None:
                 wave_executor.close()
 

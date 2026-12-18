@@ -15,13 +15,17 @@ import {
   shortSha,
   type CockpitArtifactKind,
   type CockpitLoopTab,
+  type RsiConnectionLabel,
   type RsiProposalItem,
   type RsiSubTab,
 } from './cockpitModel';
+import { RsiEvidenceSummary } from './RsiEvidenceSummary';
 import { RsiGovernanceModal } from './RsiGovernanceModal';
 
 interface RsiControlDeckPanelProps {
   snapshot: CockpitSnapshot | null;
+  connection: RsiConnectionLabel;
+  refreshError: string | null;
   subTab: RsiSubTab;
   settingsOpen: boolean;
   onCloseSettings: () => void;
@@ -43,6 +47,8 @@ const AUTONOMY_LADDER = [
 
 export function RsiControlDeckPanel({
   snapshot,
+  connection,
+  refreshError,
   subTab,
   settingsOpen,
   onCloseSettings,
@@ -61,8 +67,9 @@ export function RsiControlDeckPanel({
   const [runEvidenceError, setRunEvidenceError] = useState<string | null>(null);
   const [runEvidenceLoading, setRunEvidenceLoading] = useState<boolean>(false);
 
-  const model = useMemo(() => extractRsiDeckModel(snapshot), [snapshot]);
-  const rsiBadge = capabilityBadgeMeta(model.status);
+  const current = connection === 'Synced';
+  const model = useMemo(() => extractRsiDeckModel(snapshot, current), [snapshot, current]);
+  const readable = model.status === 'live' || model.status === 'degraded_file_fallback';
   const selNode = useMemo(
     () => RSI_CONTROL_NODES.find((n) => n.id === selectedNodeId) ?? RSI_CONTROL_NODES[3],
     [selectedNodeId],
@@ -200,7 +207,7 @@ export function RsiControlDeckPanel({
       </text>
       {RSI_CONTROL_NODES.map((n) => {
         const isSel = selectedNodeId === n.id;
-        const isLiveNode = n.tier === 'a1_live' && (model.status === 'live' || model.started);
+        const isLiveNode = n.tier === 'a1_live' && current;
         const isFutureNode = n.tier === 'a2_a4_evolution' && model.autonomyIndex < 2;
         const suffix = isLiveNode ? (n.id === '04' ? ' ●' : ' ✓') : '';
         return (
@@ -445,21 +452,21 @@ export function RsiControlDeckPanel({
     );
   };
 
+  const evidence = (
+    <RsiEvidenceSummary
+      rsi={snapshot?.loops.rsi}
+      connection={connection}
+      refreshError={refreshError}
+      showRecords={subTab === 'deck'}
+      onRefresh={onRefresh}
+    />
+  );
+  if (!readable) return evidence;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="cockpit-rsi-control-deck">
+      {(subTab === 'deck' || !current) && evidence}
       {ladder}
-
-      {model.degradedReason && (
-        <div className="ck-banner-notice" data-testid="rsi-degraded-banner">
-          <span>
-            <strong>RSI Bridge Status ({model.status}):</strong> {model.degradedReason}
-          </span>
-          <button type="button" className="ck-btn ck-btn-ghost" onClick={onOpenSettings}>
-            <Settings size={11} aria-hidden />
-            <span>Governance Settings</span>
-          </button>
-        </div>
-      )}
 
       {/* SUB-TAB 1: OBSERVER & FACTORY MAP */}
       {subTab === 'observer' && (
@@ -712,7 +719,7 @@ export function RsiControlDeckPanel({
             <div>
               <div className="ck-card-title">
                 <span>1. Observer</span>
-                <span className={`ck-pill ${rsiBadge.pillClass}`}>RO · {rsiBadge.label}</span>
+                <span className={`ck-pill ${current ? 'ck-pill-l2' : 'ck-pill-muted'}`}>Read-only · {connection}</span>
               </div>
               <div className="ck-kv-row">
                 <span>Isolation</span>
@@ -721,7 +728,7 @@ export function RsiControlDeckPanel({
                 </span>
               </div>
               <div className="ck-kv-row">
-                <span>Synced Handoffs</span>
+                <span>Recorded handoffs</span>
                 <span className="ck-mono">{model.handoffs.length} receipts</span>
               </div>
               <div className="ck-kv-row">

@@ -2359,7 +2359,59 @@ export function autonomyLevelToIndex(level: string): number {
   return m ? Number(m[1]) : 0;
 }
 
-export function extractRsiDeckModel(snapshot: CockpitSnapshot | null): RsiDeckModel {
+export function rsiConnectionLabel(
+  status: CapabilityStatus | undefined,
+  poll: { loading: boolean; error: string | null; paused: boolean },
+) {
+  if (poll.error) return status ? 'Last snapshot' : 'Unavailable';
+  if (!status) return poll.loading ? 'Checking' : 'Unavailable';
+  if (status === 'live') return poll.paused ? 'Paused' : 'Synced';
+  if (status === 'degraded_file_fallback') return 'Saved snapshot';
+  if (status === 'degraded_offline') return 'Offline';
+  return 'Unavailable';
+}
+
+export type RsiConnectionLabel = ReturnType<typeof rsiConnectionLabel>;
+
+const publishedText = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+
+export function rsiPublishedEvidence(rsi: CockpitSnapshot['loops']['rsi'] | undefined) {
+  const diagnoses = (rsi?.diagnoses ?? []).flatMap((row) => {
+    const text = publishedText(row.finding) || publishedText(row.summary) || publishedText(row.message);
+    if (!text) return [];
+    return [{
+      key: publishedText(row.diagnosis_key) || publishedText(row.key),
+      run: publishedText(row.run_id) || publishedText(row.runId),
+      status: publishedText(row.status).replace(/[_-]/g, ' '),
+      text,
+    }];
+  });
+  const admissions = rsi?.raw_status?.plannerAdmissions;
+  const findings = (Array.isArray(admissions) ? admissions : []).flatMap((admission) => {
+    const tests: Array<{ run?: unknown; candidatePassed?: unknown } | null> =
+      Array.isArray(admission?.tests) ? admission.tests : [];
+    const change = publishedText(admission?.summary?.change);
+    let result = publishedText(admission?.summary?.tests);
+    // Older receipts carry per-run checks without the prose summary.
+    const compared = tests.filter((test) => publishedText(test?.run) && (result || typeof test?.candidatePassed === 'boolean'));
+    const runs = [...new Set(compared.map((test) => publishedText(test?.run)))];
+    if (runs.length < 2) return [];
+    if (!result) {
+      const passed = compared.filter((test) => test?.candidatePassed === true).length;
+      result = `The candidate planner passed ${passed} of ${compared.length} recorded workload checks.`;
+    }
+    return [{ key: publishedText(admission.receipt) || publishedText(admission.version), change, result, runs }];
+  });
+  const lab = rsi?.raw_status?.labDiagnosis as { requested?: unknown; completed?: unknown } | null | undefined;
+  const hasDiagnoses = [rsi?.summary?.diagnosis_count, lab?.requested, lab?.completed].some(
+    (count) => typeof count === 'number' && count > 0,
+  );
+  const diagnosesEmpty = rsi?.diagnoses?.length === 0 && !hasDiagnoses;
+  const admissionsEmpty = Array.isArray(admissions) && admissions.length === 0;
+  return { diagnoses, findings, diagnosesEmpty, admissionsEmpty };
+}
+
+export function extractRsiDeckModel(snapshot: CockpitSnapshot | null, current = true): RsiDeckModel {
   const rsi = snapshot?.loops.rsi;
   const sum = (rsi?.summary ?? {}) as Record<string, unknown>;
   const raw = (rsi?.raw_status ?? {}) as Record<string, unknown>;
@@ -2436,7 +2488,7 @@ export function extractRsiDeckModel(snapshot: CockpitSnapshot | null): RsiDeckMo
       message: String(item.message ?? item.summary ?? item.finding ?? 'Read-only diagnosis proposal awaiting operator review.'),
       evidence,
       status: String(item.status ?? 'pending'),
-      canAct: Boolean(approval && rsi?.operator_configured && rsi?.status === 'live'),
+      canAct: Boolean(current && approval && rsi?.operator_configured && rsi?.status === 'live'),
     });
   };
 
@@ -2530,7 +2582,7 @@ export function extractRsiDeckModel(snapshot: CockpitSnapshot | null): RsiDeckMo
     status: rsi?.status ?? 'degraded_offline',
     source: rsi?.source ?? 'none',
     degradedReason: rsi?.degraded_reason ?? null,
-    operatorConfigured: Boolean(rsi?.operator_configured),
+    operatorConfigured: current && Boolean(rsi?.operator_configured),
     autonomyLevel,
     autonomyIndex: autonomyLevelToIndex(autonomyLevel),
     mode,
