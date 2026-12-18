@@ -294,3 +294,14 @@ Verified on 2026-12-17 in the isolated Granite stock-to-prediction candidate bas
 | packages/software-factory-rsi/operations/prediction-study-continuation.mjs | 6f64a91fd5077dd513be85af668629876812f01174a9f0075bb14b6a17c36c91 |
 | packages/software-factory-rsi/operations/prediction-trial.test.mjs | 3fbc6c076abac6ef95b7e3989a0813033fefcfdd9404e3efd5710fe67b39c9ba |
 | tests/factory/test_matrix_discovery.py | 58a30616914a154c4e2af4ff373f17c76d68b222635ec83903dc700d21243d0c |
+
+### V07. Runtime search regressions for AC-007, December 18, 2026
+
+Using WSL Ubuntu 24.04, Python 3.12.3 and Node 24.21.0, run from the repository root at `undefined` with `RSI_MANAGED_PYTHON` set to the test interpreter.
+
+```sh
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_engine_generation.py
+node --test packages/software-factory-rsi/operations/{engine-planning,prediction-wave}.test.mjs
+```
+
+All 20 generator cases and six Node cases passed. The eight new generator cases failed on the original merged M2 code at `ab0e863f309f59bc12393eced720690cd496e14e`. The standard lookup limit applies before fallback and broadening. Failed tuning combinations stay within their measured context. First-seen search filters exhausted lookups before choosing a window. No hardware measurements were repeated.

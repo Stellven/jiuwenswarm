@@ -169,3 +169,16 @@ On Windows with Node 24.22.3, the following final focused command passed 60 chec
 $p='packages/software-factory-rsi'
 node --test --test-reporter=spec "$p/operations/prepare-study-optimization.test.mjs" "$p/operations/qualification-wave.test.mjs" "$p/operations/performance-study-brief.test.mjs" "$p/operations/allowance.test.mjs" "$p/rsi/tests/controller.test.js" "$p/rsi/tests/model-accounting.test.js" "$p/operations/native-evidence-retrieval.test.mjs" "$p/operations/case-diagnosis-tools.test.mjs" "$p/operations/orchestrator.test.mjs"
 ```
+
+### AC6. Cockpit receipt correlation, December 18, 2026
+
+Using WSL Ubuntu 24.04, Python 3.12.3 and Node 24.21.0, run each command separately on `104d3ff3e008c23aceb9bd80c342330e6da84026` to isolate the Lab endpoint settings.
+
+```sh
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_lab_report_receipts.py tests/factory/test_lab_report_context.py
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_cockpit_delivery_origin.py tests/factory/test_cockpit_tailnet_server.py tests/factory/test_cockpit_benchmark_provenance.py -k 'not built_spa and not built_cockpit'
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_factory_cockpit_http.py -k 'not test_web_channel_app_mounts_cockpit_routes'
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_bluezone_user_case_e2e.py -k 'uc6 and not test_uc6_rsi_ingests_lab_receipt_and_surfaces_fresh_telemetry'
+```
+
+The 57 Lab, 62 Cockpit, 10 HTTP and 19 offline UC6 checks passed. The four new regressions failed on the original merged M2 code at `ab0e863f309f59bc12393eced720690cd496e14e`. Cockpit now rejects mismatched Manager pins in both views and restores legacy SQLite receipt digests from valid keys. The separate web application mount test lacks OpenJiuwen in this environment on both M2 and the candidate. No live Lab or browser runs were part of these commands.

@@ -13,6 +13,8 @@ Given the same missing last batch, distinguish a bad executed CC count from an i
 
 AC5 also requires the current M2 delivery binding and the original selection to agree with the sealed graph and original input hash. On an uncertain return boundary, preserve the first diagnosis and charge only the additional investigation. Reject missing or conflicting Host citations, changes of revision and an unrelated destination. A repeated submission must return the existing proposal.
 
+For AC5, reject a substituted run, plan digest, revision, finding or frontier, including on retry. The trial must isolate module import and `next_work` from host credentials, run files and network access. An unavailable sandbox cannot produce a verified receipt.
+
 ## AC6. Independent Planner trial
 
 Under RSI-IF-PLANNER-TRIAL@r1, a metered Planner proposal must bind the case, native run, corrected graph, current compiler bytes and a completed, cited diagnosis. Verify the candidate on the defect and a different accepted control, retain its immutable source and verification evidence, and return a reviewable outcome. Reject a mismatched owner, revision, receipt, changed input, unauthorized path or failed comparison. Never activate, roll back or alter a running pin. A trial proposal cannot authorize admission through the existing compare command. Repeated requests do not propose twice.
