@@ -2022,7 +2022,10 @@ def _attempt_traces(host, task_id, node, since, claims, *, cc_id=None, share_sou
                 if not in_scope:
                     row['shared_checkout_mutation'] = True
                 if source_audit and event.get('capsule') == source_check_evidence.CC:
-                    row['source_inputs'] = _trace_fields(event['inputs'], ('path', 'prefix', 'offset', 'limit'))
+                    row['source_inputs'] = _trace_fields(
+                        raw_tel_inputs if isinstance(raw_tel_inputs, dict) else {},
+                        ('path', 'prefix', 'offset', 'limit'),
+                    )
                 calls.append(row)
     if inspector_scope is not None:
         return dict(calls=calls, tool_results=tool_results, started_turns=started_turns)

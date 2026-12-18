@@ -77,5 +77,5 @@ def test_attempt_traces_handles_null_tool_inputs_arguments_and_telemetry(tmp_pat
         cc_id='factory.engine_inspector',
     )
     assert isinstance(traces, dict)
-    assert any(c['call_id'] == 'call-null-inputs' for c in traces['calls'])
-    assert any(c['call_id'] == 'tel-null-inputs' for c in traces['telemetry'])
+    assert any(c.get('call_id') == 'call-null-inputs' for c in traces['calls'])
+    assert any(c.get('call_id') == 'tel-null-inputs' for c in traces['calls'])
