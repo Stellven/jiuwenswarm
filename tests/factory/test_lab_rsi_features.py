@@ -75,6 +75,20 @@ def test_mixed_tokenless_stream_summary_never_labels_batch_prompt_time_as_client
                    for m in record["measurements"])
 
 
+def test_tokenless_latency_probe_preserves_batch_baseline_and_has_no_measured_ttft(tmp_path):
+    package = _round2_package(tmp_path, [
+        {"id": "batch", "params": {"prompt": "batch", "n_predict": 2, "stream": False}},
+    ], ["batch"], {"diagnostic_tests": [{"id": "streaming_latency", "params": {"prompt": "empty stream"}}]})
+    report, record, out = _run_adapter_subprocess(tmp_path, "labreq-empty-probe", package)
+    assert report["outcome"] == "completed"
+    diagnostics = json.loads((out / "files/diagnostics.json").read_text())["diagnostics"]
+    assert diagnostics["streaming_latency"]["status"] == "unavailable"
+    rows = [row for row in record["measurements"] if row["workload"] == "diagnostic:streaming_latency"]
+    assert {row["timing_source"] for row in rows if row["measurement_status"] == "measured"} == {
+        "client_request_wall_clock", "server_timings.prompt_ms",
+    }
+
+
 @pytest.mark.parametrize("failure", ["invalid_params", "launch", "cleanup"])
 def test_optional_profiler_failures_preserve_completed_baseline_report(tmp_path, monkeypatch, failure):
     from deploy.lab_agent import spark_command_adapter as sca
@@ -230,6 +244,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     args, _ = parser.parse_known_args()
+    # The variance probe gets a cold sample followed by three measured repeats.
+    variance_prompt_ms = iter([1000.0, 10.0, 20.0, 30.0])
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -267,6 +283,10 @@ def main():
                 "prompt_per_second": round(300.0 + prompt_words * 1.5, 3),
                 "predicted_per_second": 95.5,
             }
+            if req.get("prompt") == "variance fixture":
+                timings["prompt_ms"] = next(variance_prompt_ms)
+            elif req.get("prompt") == "Diagnostic baseline prompt.":
+                timings["prompt_ms"] = 8.0
             if stream:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -285,6 +305,8 @@ def main():
                 # First nonempty streamed token arrives ~75ms after request start.
                 time.sleep(0.045)
                 tokens = [f"tok{i}" for i in range(1, n_predict + 1)]
+                if req.get("prompt") == "empty stream":
+                    tokens = []
                 for idx, tok in enumerate(tokens):
                     if idx > 0:
                         time.sleep(0.008)
@@ -445,6 +467,7 @@ def test_streaming_honors_stream_true_and_separates_client_ttft_total_and_server
     assert collected["report_valid"] is True
 
     # Verify attachment has all 3 distinct timing measurements with their own timing sources
+    assert not (out_dir / "files/diagnostics.json").exists()
     by_source_att = {m["timing_source"]: m for m in rec_doc["measurements"] if m["measurement_status"] == "measured"}
     assert "client_stream_first_token" in by_source_att
     assert "client_request_wall_clock" in by_source_att
@@ -686,6 +709,47 @@ def test_consistent_physical_device_id_across_attachment_and_sqlite_index(tmp_pa
         httpd.server_close()
 
 
+def test_streaming_latency_submission_bounds(tmp_path, server):
+    url, mailbox = server
+    gateway = _make_gateway(tmp_path, url)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(gateway))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{httpd.server_port}/v1/experiments"
+        for params in (
+            {"n_predict": 0}, {"n_predict": 33}, {"n_predict": True}, {"n_predict": 2.5}, {"n_predict": "8"},
+            {"prompt": 42}, {"prompt": "  "}, {"prompt": "x" * 513}, {"stream": False}, {"cache_prompt": True}, [],
+        ):
+            submission = dict(wait=False, diagnostic_tests=["streaming_latency"],
+                              diagnostic_params={"streaming_latency": params})
+            status, error = _http_json(endpoint, "POST", submission, token=FACTORY)
+            assert status == 400, (params, error)
+        for params in ({"repeats": 1}, {"repeats": 21}, {"repeats": True}, {"n_predict": 513}, {"seed": 0}):
+            submission = dict(wait=False, diagnostic_tests=[dict(id="repeat_variance", params=params)])
+            status, error = _http_json(endpoint, "POST", submission, token=FACTORY)
+            assert status == 400, (params, error)
+        assert gateway.list_runs() == []
+
+        for limit, prompt in ((1, "a"), (32, "x" * 512)):
+            submission = dict(
+                wait=False, idem_key=f"DIAG-LIMIT-{limit}",
+                diagnostic_tests=[{"id": "streaming_latency", "params": {"prompt": prompt}}],
+                diagnostic_params={"streaming_latency": {"n_predict": limit}},
+            )
+            status, queued = _http_json(endpoint, "POST", submission, token=FACTORY)
+            assert status == 200, queued
+            gateway._publish_experiment(gateway.runs[queued["run_id"]])
+            package = Mailbox(mailbox).package(gateway.run(queued["run_id"])["request_id"])
+            loop = package["contract"]["document"]["extensions"]["factory.lab-loop"]
+            assert loop["diagnostic_tests"] == [
+                {"id": "streaming_latency", "params": {"prompt": prompt, "n_predict": limit}},
+            ]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, server):
     """RSI discovers active experiments + optional diagnostics via GET /v1/experiments and submits a standalone diagnostic run via POST /v1/experiments."""
     url, mailbox = server
@@ -706,15 +770,20 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         assert listing["schema"] == "lab-loop.experiments/1"
         assert listing["active_experiments"] == []
         assert listing["active_count"] == 0
-        opt_ids = {d["id"] for d in listing["optional_diagnostics"]}
-        assert {"repeat_variance", "long_context_probe", "prefill_sweep", "nsys_profile"}.issubset(opt_ids)
+        catalog = {d["id"]: d for d in listing["optional_diagnostics"]}
+        expected = {"streaming_latency", "repeat_variance", "long_context_probe", "prefill_sweep", "nsys_profile"}
+        assert expected <= catalog.keys()
         assert all(d["default_enabled"] is False for d in listing["optional_diagnostics"])
 
         st_d, diag_cat = _http_json(f"{base}/v1/diagnostics")
         assert st_d == 200
-        assert {d["id"] for d in diag_cat["optional_diagnostics"]} == opt_ids
-        sweep = next(d for d in diag_cat["optional_diagnostics"] if d["id"] == "prefill_sweep")
-        assert "prefill_sweep_max_server_prompt_eval_ms" in sweep["metrics"]
+        assert diag_cat["optional_diagnostics"] == listing["optional_diagnostics"]
+        assert "prefill_sweep_max_server_prompt_eval_ms" in catalog["prefill_sweep"]["metrics"]
+        assert catalog["streaming_latency"]["default_params"]["n_predict"] == 12
+        assert catalog["streaming_latency"]["limits"] == {"n_predict": [1, 32], "prompt_max_chars": 512}
+        assert catalog["repeat_variance"]["default_params"]["repeats"] == 5
+        assert catalog["repeat_variance"]["limits"]["repeats"] == [2, 20]
+        assert "server_prompt_eval_cv_pct" in catalog["repeat_variance"]["metrics"]
 
         # 2. Unknown optional diagnostic test is rejected with HTTP 400
         st_bad, err_bad = _http_json(
@@ -740,12 +809,13 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
                 "model_path": str(fake_model),
                 "auto_request_diagnosis": False,
                 "diagnostic_tests": [
+                    "streaming_latency",
                     "repeat_variance",
                     {"id": "prefill_sweep", "params": {"prompt_word_lengths": [32, 64], "n_predict": 4}},
                     "long_context_probe",
                 ],
                 "diagnostic_params": {
-                    "repeat_variance": {"repeats": 3, "n_predict": 4},
+                    "repeat_variance": {"prompt": "variance fixture", "repeats": 3, "n_predict": 4},
                     "long_context_probe": {"target_prompt_words": 80, "n_predict": 4},
                 },
             },
@@ -753,7 +823,9 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         )
         assert st_post == 200
         assert submitted["purpose"] == "diagnostic_profiling"
-        assert submitted["diagnostic_tests"] == ["repeat_variance", "prefill_sweep", "long_context_probe"]
+        assert submitted["diagnostic_tests"] == [
+            "streaming_latency", "repeat_variance", "prefill_sweep", "long_context_probe",
+        ]
 
         # 4. While active, GET /v1/experiments shows the experiment in active_experiments
         st_active, active_view = _http_json(f"{base}/v1/experiments")
@@ -778,8 +850,26 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         assert diag_file.is_file()
         diag_doc = json.loads(diag_file.read_text(encoding="utf-8"))
         assert diag_doc["schema"] == "factory.lab-diagnostics/1"
-        assert diag_doc["diagnostics"]["repeat_variance"]["status"] == "completed"
-        assert len(diag_doc["diagnostics"]["repeat_variance"]["runs"]) == 3
+        assert diag_doc["requested"] == submitted["diagnostic_tests"]
+        latency = diag_doc["diagnostics"]["streaming_latency"]
+        assert latency["status"] == "completed"
+        assert latency["first_nonempty_chunk_index"] == 1
+        assert latency["tokens_predicted"] == 12
+        timings = latency["metrics"]
+        assert set(timings) == set(catalog["streaming_latency"]["metrics"])
+        assert {name: metric["timing_source"] for name, metric in timings.items()} == {
+            "client_ttft_ms": "client_stream_first_token",
+            "total_request_duration_ms": "client_request_wall_clock",
+            "server_prompt_eval_ms": "server_timings.prompt_ms",
+        }
+        assert timings["server_prompt_eval_ms"]["value"] == 17.966
+        assert timings["client_ttft_ms"]["value"] < timings["total_request_duration_ms"]["value"]
+        variance = diag_doc["diagnostics"]["repeat_variance"]
+        assert variance["status"] == "completed"
+        assert variance["params"]["warmup_repeats"] == 1
+        assert [r["server_prompt_eval_ms"] for r in variance["runs"]] == [10.0, 20.0, 30.0]
+        assert variance["stats"]["server_prompt_eval_ms"]["median"] == 20.0
+        assert variance["stats"]["server_prompt_eval_ms"]["range"] == 20.0
         assert diag_doc["diagnostics"]["prefill_sweep"]["status"] == "completed"
         assert len(diag_doc["diagnostics"]["prefill_sweep"]["points"]) == 2
         assert diag_doc["diagnostics"]["long_context_probe"]["status"] == "completed"
@@ -795,6 +885,9 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         assert st_rv == 200
         rv_metrics = {m["original_metric"] for m in rv_meas["measurements"]}
         assert {"decode_rate_cv_pct", "client_ttft_cv_pct", "total_request_duration_cv_pct"}.issubset(rv_metrics)
+        server_cv, = [row for row in rv_meas["measurements"] if row["original_metric"] == "server_prompt_eval_cv_pct"]
+        assert server_cv["samples"] == [10.0, 20.0, 30.0]
+        assert server_cv["sample_count"] == 3 and server_cv["value"] == 50.0
 
         st_ps, ps_meas = _http_json(f"{base}/v1/measurements?workload=diagnostic:prefill_sweep&measurement_status=measured")
         assert st_ps == 200
@@ -805,6 +898,28 @@ def test_optional_diagnostics_discovery_and_standalone_execution(tmp_path, serve
         assert st_lc == 200
         lc_metrics = {m["original_metric"] for m in lc_meas["measurements"]}
         assert {"long_context_prefill_tokens_per_second", "long_context_client_ttft_ms"}.issubset(lc_metrics)
+
+        # The probes share timing names with the baseline but must never replace its values.
+        baseline = {
+            row["unified_metric"]: row["value"] for row in rec_doc["measurements"]
+            if row["measurement_status"] == "measured" and not row["workload"].startswith("diagnostic:")
+        }
+        assert baseline["server_prompt_eval_time"] == 8.0
+        for rebuild in (False, True):
+            if rebuild:
+                gateway.index.rebuild_from_store()
+            status, indexed = _http_json(f"{base}/v1/measurements?workload=diagnostic:streaming_latency")
+            assert status == 200 and indexed["count"] == 3
+            assert {row["original_metric"] for row in indexed["measurements"]} == set(timings)
+            assert {row["report_sha256"] for row in indexed["measurements"]} == {collected["report_sha256"]}
+            for row in indexed["measurements"]:
+                metric = timings[row["original_metric"]]
+                assert row["value"] == metric["value"] and row["timing_source"] == metric["timing_source"]
+            status, comparison = _http_json(f"{base}/v1/comparisons")
+            assert status == 200
+            compared, = comparison["reports_found"]
+            assert compared["request_id"] == submitted["request_id"]
+            assert compared["metrics"] == baseline
 
         # 7. After completion, active_count drops to 0 and ?include_completed=true lists the finished run
         st_done, done_view = _http_json(f"{base}/v1/experiments?include_completed=true")

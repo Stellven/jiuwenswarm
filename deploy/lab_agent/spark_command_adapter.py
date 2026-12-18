@@ -81,11 +81,38 @@ def resolve_physical_device_id(target_profile: str) -> str:
     return f"{host}/{target_profile}" if target_profile else host
 
 
+_STREAMING_LATENCY_PROMPT = "What is 17 * 23? Answer with the number and a short verification."
 _DEFAULT_PROMPTS = [
     "Explain in two concise sentences what KV cache does in LLM inference.",
-    "What is 17 * 23? Answer with the number and a short verification.",
+    _STREAMING_LATENCY_PROMPT,
     "List three primary bottlenecks during autoregressive token decoding on GPU.",
 ]
+
+COMPLETION_SEED = 42
+COMPLETION_CACHE_PROMPT = False
+STREAMING_MEASUREMENT_SEMANTICS = {
+    "client_ttft_ms": {
+        "unified_term": "ttft",
+        "unit": "ms",
+        "timing_source": "client_stream_first_token",
+        "boundary": "client_request_to_first_token",
+        "memory_pool": None,
+    },
+    "total_request_duration_ms": {
+        "unified_term": "whole_request_latency",
+        "unit": "ms",
+        "timing_source": "client_request_wall_clock",
+        "boundary": "client_request_start_to_response_complete",
+        "memory_pool": None,
+    },
+    "server_prompt_eval_ms": {
+        "unified_term": "server_prompt_eval_time",
+        "unit": "ms",
+        "timing_source": "server_timings.prompt_ms",
+        "boundary": "server_prompt_eval_ms",
+        "memory_pool": None,
+    },
+}
 
 MAX_ERROR_BODY_BYTES = 8 * 1024
 MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
@@ -317,6 +344,15 @@ def _read_bounded_body(
     return data[:max_bytes] if allow_truncate else data
 
 
+def _server_timing(value) -> float | None:
+    if type(value) not in (int, float) or value < 0:
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
 def _run_completion_request(
     port: int,
     prompt: str,
@@ -335,8 +371,8 @@ def _run_completion_request(
         "prompt": prompt,
         "n_predict": int(n_predict),
         "temperature": 0.0,
-        "seed": 42,
-        "cache_prompt": False,
+        "seed": COMPLETION_SEED,
+        "cache_prompt": COMPLETION_CACHE_PROMPT,
         "stream": bool(stream),
     }
     raw_body = json.dumps(payload).encode("utf-8")
@@ -501,10 +537,6 @@ def _run_completion_request(
 
     total_duration_ms = (t_end - t_start) * 1000.0
     client_ttft_ms = ((t_first_token - t_start) * 1000.0) if (used_sse and t_first_token is not None) else None
-    p_ms = timings.get("prompt_ms")
-    server_prompt_ms = float(p_ms) if isinstance(p_ms, (int, float)) and p_ms >= 0 else None
-    p_tps = timings.get("prompt_per_second")
-    d_tps = timings.get("predicted_per_second")
 
     return {
         "stream_requested": bool(stream),
@@ -522,17 +554,19 @@ def _run_completion_request(
         "truncated": truncated,
         "stop_type": stop_type,
         "timings": timings,
-        "decode_tps": float(d_tps) if isinstance(d_tps, (int, float)) and d_tps > 0 else None,
-        "prefill_tps": float(p_tps) if isinstance(p_tps, (int, float)) and p_tps > 0 else None,
+        "decode_tps": _server_timing(timings.get("predicted_per_second")) or None,
+        "prefill_tps": _server_timing(timings.get("prompt_per_second")) or None,
         "client_ttft_ms": client_ttft_ms,
         "total_request_duration_ms": total_duration_ms,
-        "server_prompt_eval_ms": server_prompt_ms,
+        "server_prompt_eval_ms": _server_timing(timings.get("prompt_ms")),
     }
 
 
 def _summarize_samples(samples: list[float]) -> dict:
     if not samples:
-        return {"count": 0, "median": None, "mean": None, "stdev": None, "min": None, "max": None, "cv_pct": None}
+        return {"count": 0, "median": None, "mean": None, "stdev": None, "min": None, "max": None,
+                "range": None, "cv_pct": None, "samples": []}
+    minimum, maximum = min(samples), max(samples)
     mean_v = statistics.mean(samples)
     stdev_v = statistics.stdev(samples) if len(samples) >= 2 else None
     cv_pct = (stdev_v / mean_v * 100.0) if (stdev_v is not None and mean_v > 0) else None
@@ -541,11 +575,48 @@ def _summarize_samples(samples: list[float]) -> dict:
         "median": round(float(statistics.median(samples)), 4),
         "mean": round(float(mean_v), 4),
         "stdev": round(float(stdev_v), 4) if stdev_v is not None else None,
-        "min": round(float(min(samples)), 4),
-        "max": round(float(max(samples)), 4),
+        "min": round(float(minimum), 4),
+        "max": round(float(maximum), 4),
+        "range": round(float(maximum - minimum), 4),
         "cv_pct": round(float(cv_pct), 4) if cv_pct is not None else None,
         "samples": [round(float(x), 4) for x in samples],
     }
+
+
+def _run_streaming_latency(port: int, params: dict) -> dict:
+    """Run one short stream independently of the baseline request plan."""
+    prompt = params.get("prompt", _STREAMING_LATENCY_PROMPT)
+    n_predict = params.get("n_predict", 12)
+
+    sample = _run_completion_request(port, prompt, n_predict, stream=True)
+    result = {"id": "streaming_latency", "params": {"n_predict": n_predict, "stream": True}, "metrics": {}}
+    if not sample["stream_sse_received"]:
+        return {**result, "status": "unavailable", "reason": "The server did not return an SSE completion"}
+
+    result["stream_chunks"] = sample["stream_chunks"]
+    result["first_nonempty_chunk_index"] = sample["first_nonempty_chunk_index"]
+    predicted = sample["tokens_predicted"]
+    result["tokens_predicted"] = predicted if type(predicted) is int and predicted >= 0 else None
+    missing = []
+    for name, semantics in STREAMING_MEASUREMENT_SEMANTICS.items():
+        value = sample[name]
+        if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            missing.append(name)
+            continue
+        value = round(value, 4)
+        result["metrics"][name] = {
+            "unified_metric": semantics["unified_term"],
+            "value": value,
+            "unit": semantics["unit"],
+            "timing_source": semantics["timing_source"],
+            "boundary": semantics["boundary"],
+            "aggregation": "single",
+            "sample_count": 1,
+            "samples": [value],
+        }
+    if missing:
+        return {**result, "status": "unavailable", "reason": "Missing streaming timings: " + ", ".join(missing)}
+    return {**result, "status": "completed"}
 
 
 def _run_server_diagnostics(
@@ -558,19 +629,27 @@ def _run_server_diagnostics(
     context: int,
 ) -> dict[str, dict]:
     """Execute optional server-backed diagnostic tests on the live running server, isolated per probe."""
+    from deploy.lab_agent.diagnostic_params import validate_probe_params
+
     out: dict[str, dict] = {}
     for spec in diagnostic_tests:
         diag_id = spec["id"]
         params = spec.get("params") or {}
         try:
-            if diag_id == "repeat_variance":
-                repeats = max(2, min(int(params.get("repeats", 5)), 20))
-                diag_n_predict = max(1, min(int(params.get("n_predict", n_predict)), 512))
-                prompt = str(params.get("prompt") or prompts[0])
+            validate_probe_params(diag_id, params)
+            if diag_id == "streaming_latency":
+                out[diag_id] = _run_streaming_latency(port, params)
+            elif diag_id == "repeat_variance":
+                repeats = params.get("repeats", 5)
+                diag_n_predict = params.get("n_predict", 32)
+                prompt = params.get("prompt") or prompts[0]
                 runs = []
                 decodes, client_ttfts, server_prompts, totals = [], [], [], []
+                # A baseline request may use a different prompt or output budget.
+                request = partial(_run_completion_request, port, prompt, diag_n_predict, stream=stream, timeout=120.0)
+                request()  # Warm up once under the measurement settings.
                 for idx in range(repeats):
-                    sample = _run_completion_request(port, prompt, diag_n_predict, stream=stream, timeout=120.0)
+                    sample = request()
                     if sample["decode_tps"] is not None:
                         decodes.append(sample["decode_tps"])
                     if sample["client_ttft_ms"] is not None:
@@ -612,9 +691,9 @@ def _run_server_diagnostics(
                         "sample_count": c_ttft_stats["count"],
                         "samples": c_ttft_stats["samples"],
                     }
-                elif not stream and s_prompt_stats["cv_pct"] is not None:
-                    metrics["ttft_cv_pct"] = {
-                        "unified_metric": "ttft_cv_pct",
+                if s_prompt_stats["cv_pct"] is not None:
+                    metrics["server_prompt_eval_cv_pct"] = {
+                        "unified_metric": "server_prompt_eval_cv_pct",
                         "value": s_prompt_stats["cv_pct"],
                         "unit": "%",
                         "timing_source": "server_timings.prompt_ms",
@@ -637,7 +716,14 @@ def _run_server_diagnostics(
                 out[diag_id] = {
                     "id": diag_id,
                     "status": "completed",
-                    "params": {"repeats": repeats, "n_predict": diag_n_predict, "stream": bool(stream)},
+                    "params": {
+                        "warmup_repeats": 1,
+                        "repeats": repeats,
+                        "n_predict": diag_n_predict,
+                        "seed": COMPLETION_SEED,
+                        "cache_prompt": COMPLETION_CACHE_PROMPT,
+                        "stream": bool(stream),
+                    },
                     "stats": {
                         "decode_tokens_per_second": dec_stats,
                         "client_ttft_ms": c_ttft_stats,
@@ -2935,27 +3021,7 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
             "memory_pool": None,
         },
         "ttft_ms": ttft_sem_global,
-        "client_ttft_ms": {
-            "unified_term": "ttft",
-            "unit": "ms",
-            "timing_source": "client_stream_first_token",
-            "boundary": "client_request_to_first_token",
-            "memory_pool": None,
-        },
-        "total_request_duration_ms": {
-            "unified_term": "whole_request_latency",
-            "unit": "ms",
-            "timing_source": "client_request_wall_clock",
-            "boundary": "client_request_start_to_response_complete",
-            "memory_pool": None,
-        },
-        "server_prompt_eval_ms": {
-            "unified_term": "server_prompt_eval_time",
-            "unit": "ms",
-            "timing_source": "server_timings.prompt_ms",
-            "boundary": "server_prompt_eval_ms",
-            "memory_pool": None,
-        },
+        **STREAMING_MEASUREMENT_SEMANTICS,
         "p99_tail_latency_ms": {
             "unified_term": "p99_tail_latency",
             "unit": "ms",
@@ -3236,7 +3302,8 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
                         "measurement_status": "measured" if m_spec.get("value") is not None else "missing",
                         "report_pointer": f"/files/diagnostics.json#/diagnostics/{diag_id}/metrics/{m_name}",
                     })
-            elif diag_entry.get("status") != "completed":
+            # A probe can retain some observed timings and still lack another required value.
+            if diag_entry.get("status") != "completed":
                 reason = diag_entry.get("reason") or f"Optional diagnostic {diag_id} did not produce measurements"
                 limits.append(f"diagnostic:{diag_id}: {reason}")
                 measurement_records.append({
@@ -3257,16 +3324,15 @@ def _run_package(package, pkg_path, out_dir, payloads_path, target_profile, *, g
                     "report_pointer": f"/files/diagnostics.json#/diagnostics/{diag_id}",
                 })
 
+        diagnostics_document = {
+            "schema": "factory.lab-diagnostics/1",
+            "requested": [d["id"] for d in diagnostic_tests],
+            "diagnostics": diagnostics_results,
+        }
+        if "diagnostic_source" in loop_ext:
+            diagnostics_document["source"] = loop_ext["diagnostic_source"]
         (files_dir / "diagnostics.json").write_text(
-            json.dumps(
-                {
-                    "schema": "factory.lab-diagnostics/1",
-                    "requested": [d["id"] for d in diagnostic_tests],
-                    "diagnostics": diagnostics_results,
-                },
-                indent=2,
-            ) + "\n",
-            encoding="utf-8",
+            json.dumps(diagnostics_document, indent=2) + "\n", encoding="utf-8",
         )
 
     sol_summary = ""

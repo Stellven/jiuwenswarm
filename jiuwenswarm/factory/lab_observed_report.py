@@ -354,6 +354,22 @@ def build_observed_report(package, request_id, lab, admission, files):
 def validate_observed_report(report, package, read_file):
     """Re-check observed values and verdicts on both ends, using locally verified bytes."""
     from .lab_screening import decode_screen_enabled
+    document = _object(package.get('contract', {}).get('document'))
+    loop = _object(_object(document.get('extensions')).get('factory.lab-loop'))
+    if 'diagnostic_source' in loop and (report.get('outcome') == 'completed'
+                                        or any(f['name'] == 'diagnostics.json' for f in report['files'])):
+        try:
+            evidence = _load(read_file('diagnostics.json', MAX_OBSERVATION), 'diagnostics.json')
+            requested = [test['id'] for test in loop['diagnostic_tests']]
+            results = evidence.get('diagnostics')
+            if (evidence.get('schema') != 'factory.lab-diagnostics/1'
+                    or not _same(evidence.get('source'), loop['diagnostic_source'])
+                    or evidence.get('requested') != requested or not isinstance(results, dict)
+                    or set(results) != set(requested)
+                    or any(_object(results[test]).get('id') != test for test in requested)):
+                return ['files/diagnostics.json: source or probes differ from the sealed request']
+        except (KeyError, ValueError, OSError, TypeError, RecursionError):
+            return ['files/diagnostics.json: missing or invalid linked diagnostic evidence']
     if report.get('outcome') == 'completed' and decode_screen_enabled(package.get('contract', {}).get('document', {})):
         from .lab_control.decode_evidence import ARTIFACT, validate_attachment
         try:

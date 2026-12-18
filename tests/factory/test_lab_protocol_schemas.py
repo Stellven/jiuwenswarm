@@ -73,6 +73,11 @@ def test_lab_protocol_schemas(store, tmp_path, validators):
     report_bytes = store.artifact_bytes('lt', recorded['report_artifact_id'])
     diagnosis = agent.request_diagnosis(request, 'a' * 24, hashlib.sha256(report_bytes).hexdigest(),
                                         'What explains the observed latency?')
+    advisory = manager.mailbox.post(request, 'rsi', 'diagnosis_advisory', dict(
+        diagnosis_key=diagnosis['id'], report_sha256=diagnosis['body']['report_sha256'],
+        advisory='Check first-token latency separately from server prompt time.',
+        proposed_fix='Use the streaming latency diagnostic.', confidence=0.8, run_id=diagnosis['body']['run_id']))
+    assert manager.mailbox.thread(request)['state'] == 'reported'
 
     agent.reject(send('reject'), 'Lab unavailable.')
     agent.fail(send('fail'), 'Measurement failed.', problems=['Device unavailable.'])
@@ -110,3 +115,12 @@ def test_lab_protocol_schemas(store, tmp_path, validators):
             message_validator.validate(dict(diagnosis, body=dict(diagnosis['body'], **{field: value})))
     with pytest.raises(ValidationError):
         message_validator.validate(dict(diagnosis, files=report_message['files']))
+
+    for field, value in (('diagnosis_key', ' '), ('report_sha256', 'bad'), ('advisory', ''),
+                         ('advisory', 'x' * 2001), ('confidence', 1.1), ('confidence', True),
+                         ('proposed_fix', 'x' * 2001), ('run_id', 'x' * 129), ('verdict', 'pass')):
+        with pytest.raises(ValidationError):
+            message_validator.validate(dict(advisory, body=dict(advisory['body'], **{field: value})))
+    for override in (dict(sender='lab'), dict(id='lab-000001'), dict(files=report_message['files'])):
+        with pytest.raises(ValidationError):
+            message_validator.validate(dict(advisory, **override))
