@@ -1,5 +1,4 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import math
@@ -329,7 +328,7 @@ def validate_fresh_samples(samples, tier, peak, budget):
 
 def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
               fast_screen=False, resident=False):
-    from . import bluezone_resident
+    from . import cdr_fast_build
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
@@ -395,7 +394,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         prefix = f"{candidate['id']}-{suffix}"
         logs = {gpu: evidence / f'{prefix}-{gpu}.log' for gpu in gpus}
 
-        def measure(gpu, device):
+        def measure(gpu):
+            device = gpus[gpu]
             start = time.monotonic()
             paths = dict(inputs, server_log=logs[gpu])
             if managed_runtime and candidate is stock:
@@ -422,9 +422,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             finally:
                 elapsed[gpu] = time.monotonic() - start
 
-        pending = [pool.submit(measure, gpu, device) for gpu, device in gpus.items()]
+        pending = pool(measure)
         rows, samples, loaded = [], {}, {}
-        for gpu, future in zip(gpus, pending, strict=True):
+        for gpu, future in pending.items():
             try:
                 sample, peak, *trace = future.result()
                 if fresh:
@@ -483,10 +483,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
-    # bwrap --die-with-parent follows its spawning thread. Close the resident
-    # children before the pool threads exit, and release both GPU leases last.
-    with (gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool,
-          bluezone_resident.sessions(gpus, resident) as sessions):
+    started = time.monotonic()
+    with gpu_locks(gpus), cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions):
         if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
             raise ValueError('Duplicate Bluezone candidate identity')
         if fast_screen:
@@ -554,6 +552,18 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 if checkpoint:
                     checkpoint([*results, baseline])
             results.append(baseline)
+    if resident:
+        write_json(evidence / 'sweep.json', {
+            'engine': 'cdr_fast_build.paired_gpu_sweep',
+            'elapsed_s': round(time.monotonic() - started, 3),
+            'stock_sessions': len(references),
+            'candidate_sessions': {gpu: card.sessions for gpu, card in sessions.cards.items()},
+            'fast_screen': fast_screen,
+        })
+    if resident and not fast_screen:
+        for result in results:
+            if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:
+                result.update(status='tier1_only', parity=None)
     if fast_screen:
         for result in results:
             if result.get('role') == 'baseline':

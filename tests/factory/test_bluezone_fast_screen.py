@@ -9,12 +9,13 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident as resident, bluezone_screen as screen, engineering_report, gui_kernel_profile,
+    bluezone_resident as resident, bluezone_screen as screen, cdr_fast_build, engineering_report, gui_kernel_profile,
     gui_wave_executor as executor, gui_wave_lab as lab, lab_build,
 )
 
@@ -554,6 +555,7 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     app.mkdir(parents=True)
     binary = app / 'llama-server'
     binary.write_bytes(b'base')
+    binary.chmod(0o755)
     receipt = dict(base, app=str(app), slot=slot.name, executable_sha256=lab_build.sha256_file(binary),
                    status='succeeded', image_built=False)
     monkeypatch.setattr(executor, 'lab_python', lambda *args, **kw: dict(receipt))
@@ -568,10 +570,15 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     first, binary1 = executor._stage_build(row, *args, resident=True)
     second, binary2 = executor._stage_build(dict(row, id='two'), *args, resident=True)
     assert binary1 == binary2 and first['resident'] == second['resident']
-    assert links == [(slot, builds / '.one/app', builds / '.one/driver')]
+    assert first['tree_cache_hit'] is False and second['tree_cache_hit'] is True
+    assert binary1 == builds / '.resident' / base['base_commit'] / 'by-tree' / base['head_tree'] / 'llama-server'
+    assert len(links) == 1 and links[0][0] == slot and links[0][2] == builds / '.one/driver'
+    with pytest.raises(ValueError, match='Unadmitted'):
+        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
     receipt['slot'] = '../../outside'
     with pytest.raises(ValueError, match='slot'):
-        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
+        changed = dict(base, head_tree='3' * 40)
+        executor._stage_build(dict(row, id='three', source=changed), *args[:-1], {}, resident=True)
 
 
 def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch):
@@ -707,6 +714,7 @@ def test_legacy_wave_keeps_existing_stages(lab_run):
     assert all('screen_ok' not in r for r in rows)
     skipped, = [r for r in rows if 'tier2' not in r['gpu_results']]
     assert skipped['stage1_ok'] and skipped['status'] == 'tier1_only' and skipped['parity'] is None
+    assert not (contenders[0]['binary'].parent / 'lab/sweep.json').exists()
 
 
 @pytest.mark.parametrize('screened', [False, True])
@@ -754,3 +762,99 @@ def test_candidate_log_keeps_both_streams_out_of_driver_json(tmp_path, monkeypat
                        ('measure', binary, 'model', tmp_path, 'left', '1', json.dumps(runtime)),
                        stderr_path=log, timeout=30)
     assert 'kernel 1' in log.read_text() and 'diagnostics' in log.read_text()
+
+
+def test_cdr_paired_workers_keep_separate_parent_threads_and_drain_on_failure(monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+    finished = threading.Event()
+    closed = []
+    monkeypatch.setattr(resident, '_close', lambda worker: closed.append((worker, worker.is_alive(), finished.is_set())))
+    with pytest.raises(ValueError, match='distinct'):
+        with cdr_fast_build.paired_gpu_sweep(['left', 'left'], resident=True):
+            pytest.fail('duplicate device admitted')
+    with pytest.raises(RuntimeError, match='measurement failed'):
+        with cdr_fast_build.paired_gpu_sweep(['left', 'right'], resident=True) as (dispatch, group):
+            def measure(gpu):
+                barrier.wait()
+                thread = threading.current_thread()
+                group.cards[gpu].process = thread
+                return thread
+
+            first = {gpu: f.result() for gpu, f in dispatch(measure).items()}
+            assert first['left'] is not first['right']
+            assert first == {gpu: f.result() for gpu, f in dispatch(measure).items()}
+
+            def fail(gpu):
+                if gpu == 'left':
+                    raise RuntimeError('measurement failed')
+                finished.set()
+
+            dispatch(fail)['left'].result()
+    assert set(closed) == {(worker, True, True) for worker in first.values()}
+    assert all(not worker.is_alive() for worker in first.values())
+
+
+def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp_path, monkeypatch):
+    binary = tmp_path / 'llama-server'
+    driver = tmp_path / resident.DRIVER
+    binary.write_bytes(b'server')
+    driver.write_bytes(b'driver')
+    arm = dict(binary=binary, executable_sha256=lab_build.sha256_file(binary), runtime_libraries={},
+               resident=dict(driver_sha256=lab_build.sha256_file(driver)))
+    starts, stops = [], []
+
+    def start(args, **kwargs):
+        starts.append(args[-1])
+        return SimpleNamespace(stdin=BytesIO(), stdout=BytesIO())
+
+    def read(stdout, *args):
+        stdout.write(b'x')
+        visit = stdout.tell()
+        return dict(samples={}, receipt=dict(contexts=visit, resets=visit, loads=1, load_ms=7 if visit == 1 else 0))
+
+    monkeypatch.setattr(resident, 'lab_command', lambda module, args, **kwargs: args)
+    monkeypatch.setattr(resident.subprocess, 'Popen', start)
+    monkeypatch.setattr(resident, '_read', read)
+    monkeypatch.setattr(resident, '_close', lambda p: stops.append(p) if p else None)
+    devices = {'left': '0', 'right': '1'}
+    with cdr_fast_build.paired_gpu_sweep(devices, resident=True) as (dispatch, group):
+        for tier, lookup, batch, session, visit in [(1, 4, 8, 1, 1), (1, 6, 8, 1, 2),
+                                                    (2, 4, 8, 1, 3), (2, 4, 4, 2, 1)]:
+            candidate = dict(arm, runtime=dict(speculation=dict(mode='ngram-mod', lookup=lookup, batch=batch)))
+            jobs = dispatch(lambda gpu: group.cards[gpu].measure(
+                candidate, dict(model='model', cuda='cuda'), gpu, devices[gpu], tier))
+            for job in jobs.values():
+                _, trace = job.result()
+                assert (trace['session'], trace['contexts'], trace['resets']) == (session, visit, visit)
+    assert sorted(starts) == ['left', 'left', 'right', 'right']
+    assert len({id(p) for p in stops}) == 4
+
+
+def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_run, tmp_path):
+    run, contenders, _ = lab_run
+    candidates = [dict(c, resident=dict(driver_sha256='b' * 64), runtime_libraries={})
+                  for c in (contenders[0], contenders[30])]
+    rows = run(candidates, False, reuse=True)
+    rejected = next(r for r in rows if r['id'] == 'id31')
+    assert [s['parity'] for s in rejected['gpu_results']['tier1']] == [True, False]
+    assert not rejected['stage1_ok'] and 'tier2' not in rejected['gpu_results']
+    board = dict(campaign_id=tmp_path.name, results=rows)
+    board_file = tmp_path / f'{tmp_path.name}-leaderboard.json'
+    executor.write_json(board_file, board)
+    handoff = dict(continuous_campaign_id='campaign', gpu_ids=['left', 'right'],
+                   target_profile='bluezone-sm89', model='granite')
+    result = dict(kernel_profiles={'id1': {'status': 'completed'}})
+    with pytest.raises(ValueError, match='admitted campaign'):
+        executor._resident_report(tmp_path, 'another', handoff, board, result)
+    executor._resident_report(tmp_path, 'campaign', handoff, board, result)
+    report_path = executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
+    report = json.loads(report_path.read_bytes())
+    assert report['leaderboard_sha256'] == lab_build.sha256_file(board_file)
+    assert report['kernel_profiles'] == result['kernel_profiles']
+    assert report['sweep']['stock_sessions'] == 2
+    assert report['sweep']['engine'] == 'cdr_fast_build.paired_gpu_sweep'
+    assert report['results'] == rows
+    report_path.write_bytes(b'{}')
+    with pytest.raises(ValueError, match='does not match'):
+        executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
+>>>>>>> ae73aa9dc (feat(factory): pair CDR tree builds with resident Bluezone measurements (#431))

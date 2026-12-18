@@ -187,6 +187,27 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
+def _resident_report(directory, campaign_id, handoff, board, result):
+    """Publish the measured sweep only after the parent certifies the winner."""
+    wave = directory.name
+    pins = read_object(directory / 'lab' / 'inputs.json')
+    sweep = read_object(directory / 'lab' / 'sweep.json')
+    if (handoff.get('continuous_campaign_id') != campaign_id or pins.get('resident') is not True
+            or pins['gpu_ids'] != handoff['gpu_ids'] or set(sweep['candidate_sessions']) != set(pins['gpu_ids'])
+            or sweep['fast_screen'] != bool(handoff.get('fast_screen'))):
+        raise ValueError('Resident sweep differs from the admitted campaign')
+    path = directory / 'lab-report.json'
+    write_json(path, {
+        'schema': 'factory.bluezone-lab-report/1', 'campaign_id': campaign_id, 'wave_id': wave,
+        'target_profile': handoff['target_profile'], 'mode': 'managed', 'sweep': sweep,
+        'model': {'name': handoff['model'], 'sha256': pins['sha256']['model'], 'quant': pins['quant'], 'kv': pins['kv']},
+        'leaderboard_sha256': hashlib.sha256((directory / f'{wave}-leaderboard.json').read_bytes()).hexdigest(),
+        'results': board['results'], 'kernel_profiles': result.get('kernel_profiles', {}),
+    })
+    result['report_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    write_json(directory / 'wave-result.json', result)
+
+
 def _worker_environment():
     env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
@@ -383,6 +404,8 @@ class WaveExecutor:
                 retained = result.get('winner') or {}
                 if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
                     raise ValueError('Worker winner does not match the certified leaderboard')
+                if handoff.get('resident'):
+                    _resident_report(directory, campaign['campaign_id'], handoff, board, result)
             if digest := result.get('report_sha256'):
                 campaign_report(directory, campaign['campaign_id'], digest)
             return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
@@ -1041,14 +1064,10 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
     from . import lab_build
 
     key = row['source']['base_commit'], row['source']['head_tree']
-    if mode == 'managed' and key in compiled:
-        owner, original = compiled[key]
-        build = dict(original)
-        if owner != row['id']:
-            build['reused_from'] = owner
-    else:
-        owner = row['id']
-        cache = builds / f'.{owner}'
+    owner, original = compiled.get(key, (row['id'], None)) if mode == 'managed' else (row['id'], None)
+    cache = builds / f'.{owner}'
+
+    def assemble(staged_app):
         cache.mkdir(mode=0o700)
         parallel_args = [shared_ccache, jobs] if shared_ccache else []
         snapshot = tempfile.TemporaryDirectory(dir=cache) if mode == 'managed' else nullcontext()
@@ -1067,8 +1086,7 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
         built_app = Path(build['app']).resolve(strict=True)
         if not built_app.is_relative_to(warm_cache.resolve()):
             raise ValueError('Isolated build returned an invalid app directory')
-        staged_app = cache / 'app'
-        shutil.copytree(built_app, staged_app)
+        shutil.copytree(built_app, staged_app, dirs_exist_ok=True)
         build['app'] = str(staged_app)
         if resident and mode == 'managed':
             from .bluezone_resident import stage_driver
@@ -1078,8 +1096,40 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
             if slot != warm_cache.resolve() / 'slots' / build['slot']:
                 raise ValueError('Resident build slot outside isolated cache')
             build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
+        return build
+
+    if resident and mode == 'managed':
+        from . import cdr_fast_build
+        # Publish the launcher and pinned libraries alongside the executable.
+        # Only reuse an admitted receipt from this wave and source base.
+        if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in key):
+            raise ValueError('Invalid resident source identity')
+        root = builds / '.resident' / key[0]
+        build = {}
+
+        def stage(_source, target):
+            if original is not None:
+                raise ValueError('Admitted resident tree disappeared from cache')
+            build.update(assemble(target.parent))
+            return target
+
+        cached = cdr_fast_build.lookup_or_build_binary(
+            row['bundle'], key[1], cache_root=root, build_fn=stage)
+        if cached['cache_hit']:
+            if original is None or original.get('app') != str(Path(cached['binary']).parent):
+                raise ValueError('Unadmitted resident tree cache entry')
+            build = dict(original, reused_from=owner)
+        build['app'] = str(Path(cached['binary']).parent)
+        build['tree_cache_hit'] = cached['cache_hit']
+        expected = root / 'by-tree' / key[1]
+    elif original is not None:
+        build = dict(original, reused_from=owner)
+        expected = cache
+    else:
+        build = assemble(cache / 'app')
+        expected = cache
     binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
-    if not binary.is_relative_to(builds / f'.{owner}') or not binary.is_file():
+    if not binary.is_relative_to(expected) or not binary.is_file():
         raise ValueError('Isolated build returned an invalid executable path')
     if lab_build.sha256_file(binary) != build['executable_sha256']:
         raise ValueError('Isolated build executable differs from its receipt')

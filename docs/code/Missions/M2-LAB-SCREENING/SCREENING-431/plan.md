@@ -37,4 +37,10 @@ For residency, stage a private C++ executable per source build inside the existi
 
 Keep one candidate worker per GPU inside the existing leases. Group by staged application, hashes, environment and speculation mode. Changing the static Mamba speculative batch cap or fusion flags starts a new process. Compatible settings, such as ngram lookup length, can share weights. Reuse the last group across a tier boundary when possible. Each visit starts a separate native server lifetime, checks that its new context has an empty sequence and destroys it before returning a receipt. Model ownership ends with that worker. Verify the driver digest and counters before ranking. Close the children before their parent pool threads exit and release leases last.
 
-Validate matching outputs and load counts for independent and resident visits on each GPU. Compare top-four membership separately from output agreement. Keep all timings scoped to the Lab call. The live Scheduler, paid gates, production services and GB10 execution are outside these tests.
+Validate matching outputs and load counts for independent and resident visits on each GPU. Compare top-four membership separately from output agreement. Separate Lab time from end-to-end time.
+
+## Paired CDR follow-up
+
+Use `cdr_fast_build.lookup_or_build_binary` with the isolated Lab build callback. Each wave starts an empty cache scoped by base commit. Reuse a tree only with its original admitted build receipt. Preserve the per-delivery runtime and executable checks. The CDR round-robin screen distributes different combinations across devices. The paired Lab uses `cdr_fast_build.paired_gpu_sweep` to send each combination to both devices under the shared leases. Keep the existing Planner batch policy and prediction report independent of this change.
+
+Run a managed continuous campaign through a private loopback Cockpit with isolated Factory storage and the normal Agent, Planner, Scheduler and Lab paths. Pin the Granite pack, target and KV settings before submitting. Collect the campaign report, the two tiers of per-GPU samples, winner diagnostics and before/after memory readings. Keep the production services, Fresh, Release and GB10 outside this check.

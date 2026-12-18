@@ -1,5 +1,13 @@
 # Verification record · 2026-12-16
 
+## CDR paired sweep after #443 · AC-007
+
+`feat/431-cdr-resident-sweep` starts at M2 `3c1630444a8d71c8f566081fd4ecf79690a96c3e`, including #443 and #441. The private Linux verification copy passed 449 tests in the 21-file Factory CI selection, 312 regression tests and 5 Cockpit checks. The replay selection passed 4 tests with the opt-in live gate skipped. TypeScript, Vite, Cockpit model and heatmap tests passed. These selections overlap.
+
+The real Cockpit run uses a separate HOME and campaign root, the standard shared GPU locks, and a loopback listener on port 5175. For the managed route, the model comes from `FACTORY_BLUEZONE_MODEL` and f16 is the Lab default. At this revision, explicit weight or KV fields on the HTTP request select the Fresh route. The bundled target pins Q2_K. For Q4_K_M, check the file name, size and SHA-256 against `release_gate.contract.MODEL`, then use the repository's `release_gate.ontology.prepare_ontology` and point the isolated worker's `FACTORY_ONTOLOGY_DIR` at that private copy. The first unmodified Q2_K target correctly stopped with `pack_mismatch` before planning.
+
+## Historical baselines from #443
+
 Branch `feat/bluezone-fast-screen-431` was rebased onto M2 `ffbeda61be656bdadfa8ed57c2b608d2ae92092c` with the Cockpit changes from #438 and #440. Both features are disabled by default.
 
 The paired Top-32 comparison, matrix measurements and 657 offline tests below used M2 `582af0a1039ff1a17519ff3e1c4ebfbe7a7933f1` before the rebase. The initial instrumented baseline, compatibility trials and pilot runs used `285410aec564ebcbf68d1d64c7f59ef6a2faa641`. See the PR checks for validation against the rebased tree.
