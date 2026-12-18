@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident as resident, bluezone_screen as screen, engineering_report, gui_kernel_profile,
+    bluezone_resident as resident, bluezone_screen as screen, bluezone_wave_worker as worker,
+    engineering_report, gui_kernel_profile,
     gui_wave_executor as executor, gui_wave_lab as lab, lab_build,
 )
 
@@ -231,7 +232,7 @@ def test_only_unique_effective_launches_can_take_finalist_slots(lab_run):
                              *[{'args': ['--batch-size', str(n)]} for n in (4, 8, 16)]]):
         rows.append(dict(candidates[i], source=source, arm=f'arm{i}',
                          runtime=screen.merged_runtime(defaults, screen.arm_runtime(arm))))
-    unique, skipped = executor._unique_launches(rows)
+    unique, skipped = worker._unique_launches(rows)
     assert [r['id'] for r in unique] == ['id1', 'id3', 'id4', 'id5']
     assert skipped == [dict(id='id2', duplicate_of='id1', status='duplicate_runtime',
                             stage1_ok=None, parity=None, gpu_results={})]
@@ -274,17 +275,32 @@ def test_switches_keep_same_source_distinct_and_reach_profile(tmp_path, monkeypa
         return dict(base, app=str(app), executable_sha256=lab_build.sha256_file(binary),
                     status='succeeded', image_built=False, runtime=defaults)
 
-    monkeypatch.setattr(executor, 'lab_python', build)
+    monkeypatch.setattr(worker, 'lab_python', build)
     reused = {}
     args = builds, cache, tmp_path, 'managed', reused
-    first, exe1 = executor._stage_build(one, *args)
+    first, exe1 = worker._stage_build(one, *args)
     first['runtime'] = {}
-    second, exe2 = executor._stage_build(two, *args)
+    second, exe2 = worker._stage_build(two, *args)
     assert len(calls) == 1 and exe1 == exe2 and second['reused_from'] == 'one'
     assert second['runtime'] == defaults
     exe1.write_bytes(b'changed')
     with pytest.raises(ValueError, match='differs'):
-        executor._stage_build(two, *args)
+        worker._stage_build(two, *args)
+
+
+def stage_samples(tier, speed, *, token=0, short_window=False):
+    """Fixture observations with the same workload IDs and repeat counts as the native runner."""
+    short = tier == screen.SCREEN
+    data = {}
+    for w in screen.probes(lab.WORKLOADS) if short else lab.WORKLOADS:
+        if not short and w['tier'] > tier:
+            continue
+        count = 16 if short and short_window else w['n_predict']
+        sample = dict(tokens=[token] * count, text='identical', stop_type='limit', decode_tok_s=speed,
+                      server_decode_tok_s=speed, client_decode_tok_s=speed,
+                      itl_p95_ms=1, ttft_ms=2)
+        data[w['id']] = [sample] * (1 if short else tier)
+    return data
 
 
 @pytest.fixture
@@ -322,19 +338,8 @@ def lab_run(tmp_path, monkeypatch):
         return sample_stage(i, gpu, tier), 10
 
     def sample_stage(i, gpu, tier):
-        short = tier == screen.SCREEN
-        data = {}
-        for w in screen.probes(lab.WORKLOADS) if short else lab.WORKLOADS:
-            if not short and w['tier'] > tier:
-                continue
-            count = 16 if short and i == 29 else w['n_predict']
-            token = int(gpu == 'right' and i in (31, 32))
-            speed = 100 + i if short else 400 - i
-            sample = dict(tokens=[token] * count, text='identical', stop_type='limit', decode_tok_s=speed,
-                          server_decode_tok_s=speed, client_decode_tok_s=speed,
-                          itl_p95_ms=1, ttft_ms=2)
-            data[w['id']] = [sample] * (1 if short else tier)
-        return data
+        speed = 100 + i if tier == screen.SCREEN else 400 - i
+        return stage_samples(tier, speed, token=int(gpu == 'right' and i in (31, 32)), short_window=i == 29)
 
     monkeypatch.setattr(lab, '_measure_on_gpu', measure)
 
@@ -538,7 +543,7 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     binary.write_bytes(b'base')
     receipt = dict(base, app=str(app), slot=slot.name, executable_sha256=lab_build.sha256_file(binary),
                    status='succeeded', image_built=False)
-    monkeypatch.setattr(executor, 'lab_python', lambda *args, **kw: dict(receipt))
+    monkeypatch.setattr(worker, 'lab_python', lambda *args, **kw: dict(receipt))
     links = []
 
     def stage(build, source, dest):
@@ -547,13 +552,13 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
 
     monkeypatch.setattr(resident, 'stage_driver', stage)
     args = builds, cache, tmp_path, 'managed', {}
-    first, binary1 = executor._stage_build(row, *args, resident=True)
-    second, binary2 = executor._stage_build(dict(row, id='two'), *args, resident=True)
+    first, binary1 = worker._stage_build(row, *args, resident=True)
+    second, binary2 = worker._stage_build(dict(row, id='two'), *args, resident=True)
     assert binary1 == binary2 and first['resident'] == second['resident']
     assert links == [(slot, builds / '.one/app', builds / '.one/driver')]
     receipt['slot'] = '../../outside'
     with pytest.raises(ValueError, match='slot'):
-        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
+        worker._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
 
 
 def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch):

@@ -106,7 +106,7 @@ def test_managed_rollback_keeps_release_specific_archive(tmp_path, monkeypatch):
     ]}))
     monkeypatch.setenv('FACTORY_BLUEZONE_ENGINE_REVISION', requirements.engine_info(task_input)['revision'])
     monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
-    monkeypatch.setattr(wave, '_inputs', lambda _: {'profile': fixture_profile})
+    monkeypatch.setattr(wave, '_inputs', lambda _, *, spec: {'profile': fixture_profile})
     monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
     monkeypatch.setattr(wave, 'check_isolation', lambda: None)
     monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())

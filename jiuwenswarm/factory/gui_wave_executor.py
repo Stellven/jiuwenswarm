@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,11 +28,12 @@ from . import fresh_bluezone, gui_wave_attempts as attempts, reviewer_preflight,
 from . import lab_quality
 from .contract import atomic_json
 from .gui_wave_archives import stage_evidence
-from .gui_wave_isolation import GPU_UUID, check_isolation, gpu_locks, lab_python
+from .gui_wave_isolation import GPU_UUID, GpuLeaseBusy, check_isolation, gpu_locks
 from .redact import sanitize
 from . import bluezone_screen
 
 BLUEZONE = 'bluezone-sm89'
+BUILTIN_WORKER = (sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor')
 DEFAULT_ROOT = Path.home() / 'studio-runs' / 'run5-hillclimb'
 WAVE_PATTERN = r'gui-wave-crun-[a-f0-9]{12}-iter[1-9][0-9]?'
 WAVE_ID = re.compile(WAVE_PATTERN)
@@ -218,6 +220,20 @@ class WaveExecutor:
         except ProcessLookupError:
             pass
 
+    @staticmethod
+    def _abandon_dispatch(directory, attempt_id, *, cancelled=True):
+        # A killed worker cannot release its queue entry. The request lock is
+        # still held here and a future Cockpit attempt will have a new ID.
+        roots = [root for root in (directory, directory / 'qualification') if (root / 'wave-lab').is_dir()]
+        if not roots:
+            return
+        from .bluezone_wave_dispatch import wave_task_id
+        from .lab_dispatcher import default_dispatcher
+
+        dispatcher = default_dispatcher()
+        for root in roots:
+            dispatcher.abandon_bluezone_wave(wave_task_id(root, attempt_id), cancelled=cancelled)
+
     def close(self):
         with self._process_lock:
             self._closed = True
@@ -252,7 +268,7 @@ class WaveExecutor:
             raise ValueError('The integrated Cockpit wave executor supports bluezone-sm89')
         tla_check.preflight(_worker_environment())
         reviewer_preflight.preflight()
-        return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
+        return list(BUILTIN_WORKER)
 
     def run(self, campaign, iteration, spec, command):
         wave = wave_id(campaign['campaign_id'], iteration)
@@ -274,9 +290,9 @@ class WaveExecutor:
             if directory.exists():
                 if any(path.is_symlink() for path in (directory, request, outcome)):
                     raise ValueError('Parked wave files must belong to this wave')
-                previous = read_object(outcome)
+                previous = read_object(outcome) if outcome.is_file() else {}
                 if (previous.get('status') != 'awaiting_lifecycle' or previous.get('wave_id') != wave
-                        or read_object(request) != packet):
+                        or not request.is_file() or read_object(request) != packet):
                     raise ValueError('Only the same parked managed wave can be resumed')
             else:
                 directory.mkdir(mode=0o700)
@@ -323,6 +339,14 @@ class WaveExecutor:
                     self._terminate(child)
                     with self._process_lock:
                         self._process = None
+                    if timed_out or child.returncode:
+                        try:
+                            # A normal error exit can leave a published report awaiting collection.
+                            self._abandon_dispatch(directory, identity.get('attempt_id'),
+                                                   cancelled=timed_out or self._closed or child.returncode < 0)
+                        except (OSError, sqlite3.Error, ValueError) as exc:
+                            # Preserve the worker's own diagnostic even when storage is unavailable.
+                            log.write(f'\nLab queue cleanup failed ({type(exc).__name__})\n'.encode())
                     log.seek(0, os.SEEK_END)
                     log.seek(max(0, log.tell() - 65536))
                     (directory / 'worker.log').write_text(
@@ -359,6 +383,15 @@ class WaveExecutor:
                     or handoff.get('campaign_id') != wave or board.get('campaign_id') != wave
                     or handoff.get('target_profile') != spec['target_profile']):
                 raise ValueError('Wave artifacts do not match the active wave')
+            if tuple(command) == BUILTIN_WORKER and 'lab_dispatch' not in result:
+                raise ValueError('Built-in wave worker did not return a Lab dispatch receipt')
+            if 'lab_dispatch' in result:
+                from .bluezone_wave_dispatch import verify_wave_report
+
+                if (result.get('report_sha256') != result['lab_dispatch']['report_sha256']
+                        or handoff.get('attempt_id') != identity.get('attempt_id')):
+                    raise ValueError('Wave attempt differs from the Lab dispatch receipt')
+                verify_wave_report(directory, handoff, board, campaign['campaign_id'], result['report_sha256'])
             if release:
                 from .release_gate.evidence import wave_evidence
                 return dict(result, release_evidence=wave_evidence(directory, release, campaign['campaign_id']))
@@ -368,17 +401,18 @@ class WaveExecutor:
                 if handoff.get('continuous_campaign_id') != campaign['campaign_id']:
                     raise ValueError('Fresh Bluezone evidence belongs to a different campaign')
                 winner = certify(directory, handoff, board, spec[fresh_bluezone.MODE], result)
-                report_path = directory / 'lab-report.json'
-                write_json(report_path, {
-                    'schema': 'factory.bluezone-lab-report/1',
-                    'campaign_id': campaign['campaign_id'],
-                    'wave_id': wave,
-                    'target_profile': spec['target_profile'],
-                    'model': spec[fresh_bluezone.MODE]['model'],
-                    'leaderboard_sha256': hashlib.sha256((directory / f'{wave}-leaderboard.json').read_bytes()).hexdigest(),
-                    'results': board['results'],
-                })
-                result['report_sha256'] = hashlib.sha256(report_path.read_bytes()).hexdigest()
+                if 'lab_dispatch' not in result:
+                    report_path = directory / 'lab-report.json'
+                    write_json(report_path, {
+                        'schema': 'factory.bluezone-lab-report/1',
+                        'campaign_id': campaign['campaign_id'],
+                        'wave_id': wave,
+                        'target_profile': spec['target_profile'],
+                        'model': spec[fresh_bluezone.MODE]['model'],
+                        'leaderboard_sha256': hashlib.sha256((directory / f'{wave}-leaderboard.json').read_bytes()).hexdigest(),
+                        'results': board['results'],
+                    })
+                    result['report_sha256'] = hashlib.sha256(report_path.read_bytes()).hexdigest()
                 write_json(directory / 'wave-result.json', result)
             else:
                 winner = _winner(handoff, board)
@@ -993,64 +1027,6 @@ def _retain_winner_source(directory, contender):
     return lab_build._git(destination, 'rev-parse', 'HEAD')
 
 
-def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None, resident=False):
-    """Only an admitted, identical source can share a staged read-only application."""
-    from . import lab_build
-
-    key = row['source']['base_commit'], row['source']['head_tree']
-    if mode == 'managed' and key in compiled:
-        owner, original = compiled[key]
-        build = dict(original, reused_from=owner)
-    else:
-        owner = row['id']
-        cache = builds / f'.{owner}'
-        cache.mkdir(mode=0o700)
-        build = lab_python(
-            'jiuwenswarm.factory.gui_wave_lab',
-            ('build', row['bundle'], warm_cache, cuda, *([mode] if mode else [])),
-            readonly=(row['bundle'], cuda), writable=(warm_cache,), timeout=7200,
-        )
-        built_app = Path(build['app']).resolve(strict=True)
-        if not built_app.is_relative_to(warm_cache.resolve()):
-            raise ValueError('Isolated build returned an invalid app directory')
-        staged_app = cache / 'app'
-        shutil.copytree(built_app, staged_app)
-        build['app'] = str(staged_app)
-        if resident and mode == 'managed':
-            from .bluezone_resident import stage_driver
-            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
-                raise ValueError('Invalid resident build slot')
-            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
-            if slot != warm_cache.resolve() / 'slots' / build['slot']:
-                raise ValueError('Resident build slot outside isolated cache')
-            build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
-    binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
-    if not binary.is_relative_to(builds / f'.{owner}') or not binary.is_file():
-        raise ValueError('Isolated build returned an invalid executable path')
-    if lab_build.sha256_file(binary) != build['executable_sha256']:
-        raise ValueError('Isolated build executable differs from its receipt')
-    if (release or mode) and (build.get('status') != 'succeeded' or build.get('image_built') is not False
-                              or (build.get('base_commit'), build.get('head_tree')) != key):
-        raise ValueError('Native build does not match the admitted source')
-    if mode == 'managed':
-        compiled.setdefault(key, (owner, dict(build)))
-    return build, binary
-
-
-def _unique_launches(contenders):
-    """Keep the first equivalent launch and retain the other delivery IDs for audit."""
-    owners, unique, duplicates = {}, [], []
-    for candidate in contenders:
-        key = bluezone_screen.delivery_key(candidate)
-        if key in owners:
-            duplicates.append(dict(id=candidate['id'], status='duplicate_runtime', duplicate_of=owners[key],
-                                   stage1_ok=None, parity=None, gpu_results={}))
-        else:
-            owners[key] = candidate['id']
-            unique.append(candidate)
-    return unique, duplicates
-
-
 def scheduler_failure(batch_id, outcome):
     pause = outcome.get('paused') or {}
     classification = pause.get('failure_classification')
@@ -1078,13 +1054,13 @@ def _objective_model_display(spec, inputs, target_document=None) -> str:
 
 async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: None):
     from . import ai_planner, cc_scorecard, intent_compiler, lab_build, plan_catalog, plan_ir, requirements, scheduler_handoff, taskgraph
-    from . import bluezone_runtime, fresh_bluezone_evidence as fresh_evidence
+    from . import fresh_bluezone_evidence as fresh_evidence
     from .agent_runtime import runtime_problems
     from .capability_capsules.profile_tools import timings
     from .controller import Controller
     from .profile_gaps import offer_releases, qualified_releases, route_campaign_profiles, source_in_tree
     from .store import Store, encoded
-    from .gui_wave_lab import benchmark
+    from . import bluezone_wave_dispatch
     from .variant_matrix import parse_dimension_shape
 
     directory = Path(directory).resolve()
@@ -1136,8 +1112,13 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             quant = str(spec['weight_quant'])
     gpus = _gpu_ids()
     check_isolation()
-    with gpu_locks(gpus):
-        pass  # Check availability before invoking any model. The lab takes fresh leases before measuring.
+    if os.environ.get('FACTORY_GPU_LOCK_DIR'):
+        bluezone_wave_dispatch.preflight(directory, gpus)
+    try:
+        with gpu_locks(gpus):
+            pass  # Check provisioning before invoking any model.
+    except GpuLeaseBusy:
+        pass  # The dispatcher waits for the complete pair after source custody.
     if measured:
         revision = fresh.identity['seed']['commit']
     else:
@@ -1217,7 +1198,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             shutil.copyfile(target_spec, retained_target)
     profile_doc = directory / 'op-profile-sm89.md'
     if measured:
-        agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit)
+        on_stage('lab')
+        agent_profile = await asyncio.to_thread(fresh_bluezone.qualify, directory, fresh, gpus, vram_limit,
+                                                attempt_id=spec.get('attempt_id'))
+        on_stage('setup')
         profile_bytes = (json.dumps(agent_profile, indent=2, allow_nan=False) + '\n').encode()
         profile_doc.write_bytes(b'# Paired Bluezone decode profile\n\n' + profile_bytes)
         profile_bytes = profile_doc.read_bytes()
@@ -1567,74 +1551,6 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         raise ValueError('Scheduler exceeded the requested wave delivery budget')
 
     on_stage('lab')
-    cuda = inputs['cuda']
-    contenders = []
-    failures = []
-    builds = directory / 'builds'
-    builds.mkdir()
-    warm_cache = builds / '.warm-cache'
-    warm_cache.mkdir(mode=0o700)
-    compiled = {}
-    for row in deliveries:
-        if measured:
-            tree = row['source']['head_tree']
-            if tree in head_trees:
-                failure = {'id': row['id'], 'cell': row['cell'], 'quant': quant,
-                           'status': 'duplicate_source', 'stage1_ok': False, 'parity': False}
-                write_json(builds / f"{row['id']}.json", failure)
-                failures.append(failure)
-                continue
-            head_trees.add(tree)
-        if lab_build.sha256_file(row['bundle']) != row['bundle_sha256']:
-            raise ValueError('Lab source bundle changed after batch admission')
-        # A managed screen can share an immutable app, never a measurement receipt.
-        try:
-            mode = 'fresh' if measured else 'managed' if managed_runtime else None
-            build, binary = await asyncio.to_thread(
-                _stage_build, row, builds, warm_cache, cuda, mode, compiled, release=release, resident=resident)
-            if managed_runtime:
-                build['runtime'] = bluezone_screen.merged_runtime(build.get('runtime', {}), row['runtime'])
-                row['runtime'] = build['runtime']
-                bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
-            if measured:
-                build.setdefault('runtime', fresh.identity['seed_runtime'])
-                fresh_bluezone.runtime_launch(build['runtime'])
-                build['cell'] = row['cell']
-                build['delivery'] = row['measurement_delivery']
-                bluezone_runtime.verify_libraries(binary, build['runtime_libraries'])
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-            failure = {'id': row['id'], 'status': 'build_failed', 'stage1_ok': False, 'parity': False,
-                       'error': str(exc)[:600]}
-            if measured:
-                failure.update(cell=row['cell'], quant=quant)
-            write_json(builds / f"{row['id']}.json",
-                       {**failure, 'release_scope': row['release_scope']} if release else failure)
-            failures.append(failure)
-            continue
-        if release:
-            build['release_scope'] = row['release_scope']
-        build_path = builds / f"{row['id']}.json"
-        write_json(build_path, build)
-        candidate = dict(row, binary=binary, executable_sha256=build['executable_sha256'])
-        if managed_runtime:
-            candidate['runtime_libraries'] = build['runtime_libraries']
-            if resident:
-                candidate['resident'] = row['resident'] = build['resident']
-        if measured:
-            candidate['runtime'] = build['runtime']
-            candidate['runtime_libraries'] = build['runtime_libraries']
-            candidate['measurement_delivery'] = dict(row['measurement_delivery'],
-                                                     build_sha256=lab_build.sha256_file(build_path))
-        row['executable_sha256'] = candidate['executable_sha256']
-        contenders.append(candidate)
-    duplicates = []
-    if managed_runtime:
-        contenders, duplicates = _unique_launches(contenders)
-    if not contenders and not measured:
-        if managed:
-            _update_cc_scorecard(directory, spec, deliveries, failures,
-                                 diagnostic=True, board={'results': failures})
-        raise RuntimeError('No admitted candidate built successfully; see build receipts')
     handoff = {
         'schema': 'factory.wave-handoff/1', 'campaign_id': directory.name,
         'continuous_campaign_id': spec['campaign_id'], 'target_profile': BLUEZONE,
@@ -1646,60 +1562,55 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
              'executable_sha256': row.get('executable_sha256'), 'package_id': row['package_id'],
              'node_id': row['node_id'], 'gate_policy': row.get('gate_policy', 'bit_exact'),
              **({'runtime': row['runtime'], 'arm': row['arm']} if managed_runtime else {}),
-             **({'resident': row['resident']} if resident and 'resident' in row else {}),
              **({'release_scope': row['release_scope']} if release else {}),
              **({'cell': row['cell']} if measured else {})}
             for row in deliveries
         ],
         'pipeline': provenance, 'profile_sha256': hashlib.sha256(profile_bytes).hexdigest(),
     }
+    if 'attempt_id' in spec:
+        handoff['attempt_id'] = spec['attempt_id']
     if batch_failures:
         handoff['batch_failures'] = batch_failures
     if fast_screen:
         handoff['fast_screen'] = True
     if resident:
         handoff['resident'] = True
-    board_path = directory / f'{directory.name}-leaderboard.json'
-
-    def leaderboard(results):
-        return {'campaign_id': directory.name, 'target': BLUEZONE, 'results': [*results, *duplicates, *failures]}
-
     if measured:
         handoff.update(requested_cells=fresh_bluezone.cells_for(shape), fresh_inputs=fresh.identity)
-        write_json(directory / 'wave-handoff.json', handoff)
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit,
-                                          fresh=fresh.identity,
-                                          checkpoint=lambda rows: write_json(board_path, leaderboard(rows)))
-    elif release:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit, release=release)
-    elif managed_runtime:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit,
-                                          fast_screen=fast_screen, resident=resident)
-    else:
-        results = await asyncio.to_thread(benchmark, directory, inputs, gpus, contenders, vram_limit)
-    board = leaderboard(results)
+    if profiling and not release:
+        handoff['profiling'] = profiling
     if release:
         handoff['release_gate'] = release
-        handoff['scope'] = board['scope'] = scope
+        handoff['scope'] = scope
         handoff['counts'] = {'planned': planned_count, 'admitted': admitted_count, 'distinct': len(deliveries)}
         handoff['engine_revision'] = revision
         handoff['accounting'] = {
             'scheduler_observed_tokens': sum(observed_tokens) if observed_tokens else None,
             'cost_usd': None,
         }
-        write_json(directory / f'{directory.name}-leaderboard.json', board)
-        write_json(directory / 'wave-handoff.json', handoff)
-        return {'status': 'completed', 'wave_id': directory.name, 'intent_id': provenance[0]['intent_id']}
+
+    try:
+        handoff, board, contenders, dispatch = await asyncio.to_thread(
+            bluezone_wave_dispatch.dispatch_wave, directory, inputs, gpus, deliveries, handoff,
+            release=release, fresh=fresh.identity if measured else None, retry_collection=True,
+        )
+    except bluezone_wave_dispatch.WaveMeasurementError as exc:
+        if managed and not measured:
+            _update_cc_scorecard(directory, spec, deliveries, exc.board['results'], diagnostic=True, board=exc.board)
+        if measured and unsettled:
+            raise RuntimeError(unsettled) from exc
+        raise
+    completion = dict(status='completed', wave_id=directory.name, intent_id=provenance[0]['intent_id'],
+                      lab_dispatch=dispatch, report_sha256=dispatch['report_sha256'])
+    if release:
+        return completion
     if measured:
-        write_json(board_path, board)
         if unsettled:
             raise RuntimeError(unsettled)
         fresh_bluezone.verify_matrix(handoff, board, fresh.identity)
         if any(batch['scheduler_outcome'] != 'delivered' for batch in provenance):
             raise ValueError('A partial Scheduler batch cannot complete a fresh Bluezone wave')
-    if managed_runtime or _quality_deliveries(handoff):
-        write_json(board_path, board)
-        write_json(directory / 'wave-handoff.json', handoff)
     try:
         ranked = _ranked(handoff, board)
     except ValueError:
@@ -1708,14 +1619,10 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                                  diagnostic=True, handoff=handoff, board=board)
         raise
     winner = ranked[0]
-    if profiling:
-        handoff['profiling'] = profiling
     contender = next(row for row in contenders if row['id'] == winner['id'])
     source = contender['source']
     commit = await asyncio.to_thread(_retain_winner_source, directory, contender)
     write_json(directory / 'intent.json', {'objective': spec['prompt'], 'dimension_shape': shape})
-    write_json(directory / f'{directory.name}-leaderboard.json', board)
-    write_json(directory / 'wave-handoff.json', handoff)
     try:
         from . import cdr_pipeline
         cdr_path = directory / 'cdr-filter-report.json'
@@ -1727,10 +1634,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     if managed:
         _update_cc_scorecard(directory, spec, deliveries, board['results'],
                              certified=True, handoff=handoff, board=board)
-    refs = {}
-    if profiling:
-        refs = await asyncio.to_thread(gui_kernel_profile.finalists, directory, inputs, gpus, contenders,
-                                       ranked, profiling)
+    refs = dispatch.get('kernel_profiles', {})
     winner_ref = refs.get(winner['id'])
     if enrollment is not None and winner_ref:
         try:
@@ -1741,8 +1645,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                     await _qualify_managed_profile(campaign_store, spec, contender['task_id'], receipt['obs_id'])
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             write_json(directory / 'kernel-profile-unavailable.json', {'reason': sanitize(str(exc))[:300]})
-    return {**({'kernel_profiles': refs} if refs else {}), 'status': 'completed', 'wave_id': directory.name,
-            'intent_id': provenance[0]['intent_id'],
+    return {**completion, **({'kernel_profiles': refs} if refs else {}),
             'winner': {**({'kernel_profile': winner_ref} if winner_ref else {}),
                        **({'cell': winner['cell'], 'quant': quant} if measured else {}),
                        **({'runtime': contender['runtime'], 'quant': quant} if managed_runtime else {}),

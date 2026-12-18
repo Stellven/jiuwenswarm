@@ -35,6 +35,8 @@ def lock_dir(tmp_path, monkeypatch):
         (directory / f'{gpu}.lock').touch()
     monkeypatch.setenv('FACTORY_GPU_LOCK_DIR', str(directory))
     monkeypatch.delenv('FACTORY_BLUEZONE_GPU_IDS', raising=False)
+    monkeypatch.delenv('FACTORY_SPARK_GPU_ID', raising=False)
+    monkeypatch.delenv('FACTORY_LAB_DISPATCH_DB', raising=False)
     monkeypatch.delenv('FACTORY_LAB_MANAGER_URL', raising=False)
     monkeypatch.delenv('FACTORY_LAB_MAILBOX', raising=False)
     return directory
@@ -81,6 +83,138 @@ def test_default_inventory_is_lazy(tmp_path, lock_dir, monkeypatch):
     assert status['targets'][SPARK]['gpu_ids'] == ['spark-device']
     assert status['targets'][SPARK]['vram_mib_per_gpu'] == 131072
     assert status['queue_depth'] == 0
+
+
+def test_idempotent_enqueue_is_atomic_and_binds_every_input(tmp_path, lock_dir):
+    dispatcher = default_dispatcher(factory_home=tmp_path, bluezone_runner=lambda job: {'measured': True})
+    assert dispatcher.db_path == tmp_path / 'lab-dispatch.sqlite'
+    args = dict(campaign_id='c', wave_id='w', target_profile=BLUEZONE, model_id='m', payload={'x': 1, 'y': 2},
+                priority=4, required_gpus=2, idempotency_key='../wave/1')
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = list(pool.map(lambda _: dispatcher.enqueue(**args), range(6)))
+    assert all(job == jobs[0] for job in jobs)
+    assert len(jobs[0].job_id) == 32 and int(jobs[0].job_id, 16) >= 0
+    assert dispatcher.status()['queue_depth'] == 1
+    done = dispatcher.dispatch_next()
+    assert done.state == 'completed'
+    assert dispatcher.enqueue(**dict(args, payload={'y': 2, 'x': 1})) == done
+    for field, value in dict(campaign_id='d', wave_id='x', target_profile='other', model_id='n',
+                             priority=5, required_gpus=1, payload={'x': True, 'y': 2}).items():
+        with pytest.raises(ValueError, match='different Lab job'):
+            dispatcher.enqueue(**{**args, field: value})
+    with pytest.raises(ValueError, match='nonempty'):
+        dispatcher.enqueue(**dict(args, idempotency_key=''))
+
+
+@pytest.mark.parametrize('other_first', [False, True])
+def test_only_owner_can_replay_abandoned_wave(tmp_path, lock_dir, other_first):
+    db = tmp_path / 'jobs.sqlite'
+
+    def owner(task):
+        def run(job):
+            assert job.payload['bluezone_wave_task'] == task
+            return {'owner': task}
+
+        run.wave_task_id = task
+        return default_dispatcher(db, bluezone_runner=run)
+
+    dispatcher = owner('original')
+    interrupted = enqueue(dispatcher, 'wave', gpus=2, payload={'bluezone_wave_task': 'original'})
+    child = subprocess.run(
+        [sys.executable, '-c',
+         'import os,sys; from jiuwenswarm.factory.lab_dispatcher import default_dispatcher; '
+         'run=lambda job: os._exit(37); run.wave_task_id="original"; '
+         'default_dispatcher(sys.argv[1], bluezone_runner=run).dispatch_next()', str(db)],
+        cwd=Path(__file__).resolve().parents[2], timeout=15,
+    )
+    assert child.returncode == 37
+    assert dispatcher.get_job(interrupted.job_id).state == 'running'
+    if other_first:
+        other = owner('next')
+        queued = enqueue(other, 'other', gpus=2, payload={'bluezone_wave_task': 'next'})
+        assert other.dispatch_next().job_id == queued.job_id
+        assert other.get_job(interrupted.job_id).state == 'queued'
+        assert default_dispatcher(db, bluezone_runner=lambda job: {}).dispatch_next() is None
+    ordinary = enqueue(dispatcher, 'ordinary', priority=10)
+    done = dispatcher.dispatch_next()
+    assert done.job_id == interrupted.job_id and done.receipt == {'owner': 'original'}
+    assert dispatcher.get_job(ordinary.job_id).state == 'queued'
+    assert dispatcher.status()['active_leases'] == {}
+
+
+@pytest.mark.parametrize('stage', ['waiting', 'qualifying'])
+def test_cockpit_retires_only_the_interrupted_wave_attempt(tmp_path, lock_dir, monkeypatch, stage):
+    from jiuwenswarm.factory.bluezone_wave_dispatch import wave_task_id
+    from jiuwenswarm.factory.gui_wave_attempts import WaveAttemptError
+    from jiuwenswarm.factory.gui_wave_executor import WaveExecutor, wave_id
+
+    monkeypatch.setenv('FACTORY_LAB_DISPATCH_DB', str(tmp_path / 'queue.sqlite'))
+    monkeypatch.setenv('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '2' if stage == 'waiting' else '15')
+    campaign = 'crun-123456789abc'
+    directory = tmp_path / wave_id(campaign, 1)
+    target = directory if stage == 'waiting' else directory / 'qualification'
+    spec = dict(target_profile=BLUEZONE, attempt_id='attempt-' + '1' * 32)
+    dispatcher = default_dispatcher()
+    other = wave_task_id(target, 'attempt-' + '2' * 32)
+    queued = dispatcher.enqueue(campaign, target.name, BLUEZONE, 'model', dict(bluezone_wave_task=other),
+                                required_gpus=2, idempotency_key=other)
+
+    # Hold one card to force the whole pair to wait, or exit inside the seed
+    # runner with both leases held. Cockpit must retire either attempt.
+    worker = """
+import json, os, sys, time
+from pathlib import Path
+from jiuwenswarm.factory.bluezone_wave_dispatch import wave_task_id
+from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+target, request = map(Path, sys.argv[1:3])
+spec = json.loads(request.read_text())
+home = target / 'wave-lab'
+home.mkdir(parents=True)
+def run(job):
+    os._exit(37)
+run.wave_task_id = task = wave_task_id(target, spec['attempt_id'])
+queue = default_dispatcher(bluezone_runner=run)
+job = queue.enqueue(spec['campaign_id'], target.name, spec['target_profile'], 'model',
+                    dict(bluezone_wave_task=task), required_gpus=2, idempotency_key=task)
+(home / 'job').write_text(job.job_id)
+queue.dispatch_next()
+time.sleep(60)
+"""
+    executor = WaveExecutor(tmp_path)
+    command = [sys.executable, '-c', worker, str(target)]
+    with gpu_locks([GPU0] if stage == 'waiting' else []), pytest.raises(WaveAttemptError) as error:
+        executor.run(dict(campaign_id=campaign), 1, spec, command)
+    if stage == 'waiting':
+        assert error.value.details['error_id'] == 'worker_timeout'
+    else:
+        assert error.value.details['exit_code'] == 37
+    retired = dispatcher.get_job((target / 'wave-lab' / 'job').read_text())
+    assert retired.state == 'failed' and retired.finished_at and retired.error
+    assert dispatcher.get_job(queued.job_id) == queued
+    assert dispatcher.status()['queue_depth'] == 1 and dispatcher.status()['active_leases'] == {}
+    with gpu_locks([GPU0, GPU1]):
+        pass
+    with pytest.raises(ValueError, match='Only the same parked managed wave can be resumed'):
+        executor.run(dict(campaign_id=campaign), 1, spec, command)
+
+
+def test_attempt_cleanup_respects_active_locks_and_committed_receipts(tmp_path, lock_dir):
+    db = tmp_path / 'queue.sqlite'
+    supervisor = default_dispatcher(db)
+
+    def run(job):
+        supervisor.abandon_bluezone_wave('active')
+        assert supervisor.get_job(job.job_id) == job
+        return {'measured': True}
+
+    run.wave_task_id = 'active'
+    owner = default_dispatcher(db, bluezone_runner=run)
+    owner.enqueue('campaign', 'wave', BLUEZONE, 'model', dict(bluezone_wave_task='active'),
+                  required_gpus=2, idempotency_key='active')
+    done = owner.dispatch_next()
+    assert done.state == 'completed' and done.receipt == {'measured': True}
+    supervisor.abandon_bluezone_wave('active')
+    assert supervisor.get_job(done.job_id) == done
 
 
 def test_routes_both_profiles_and_collects_spark_after_restart(tmp_path, lock_dir, spark, store, monkeypatch):
@@ -310,11 +444,17 @@ def test_failed_runner_releases_both_sqlite_and_physical_leases(tmp_path, lock_d
     assert dispatcher.get_job(good.job_id).state == 'completed'
 
 
-def test_process_exit_releases_physical_locks_and_reconciles_abandoned_local_job(tmp_path, lock_dir):
+@pytest.mark.parametrize('wave_task', [None, 'next'])
+def test_process_exit_releases_physical_locks_and_reconciles_abandoned_local_job(tmp_path, lock_dir, wave_task):
     db = tmp_path / 'jobs.sqlite'
-    dispatcher = default_dispatcher(db, bluezone_runner=lambda job: {})
+
+    def run(job):
+        return {}
+
+    run.wave_task_id = wave_task
+    dispatcher = default_dispatcher(db, bluezone_runner=run)
     interrupted = enqueue(dispatcher, 'interrupted', priority=1, gpus=2)
-    later = enqueue(dispatcher, 'later', gpus=2)
+    later = enqueue(dispatcher, 'later', gpus=2, payload={'bluezone_wave_task': wave_task} if wave_task else {})
     child = subprocess.run(
         [sys.executable, '-c',
          'import os,sys; from jiuwenswarm.factory.lab_dispatcher import default_dispatcher; '
@@ -330,7 +470,7 @@ def test_process_exit_releases_physical_locks_and_reconciles_abandoned_local_job
     assert dispatcher.status()['active_leases'] == {}
 
 
-def test_validation_rejects_impossible_requests_and_duplicate_gpu_inventory(tmp_path, lock_dir):
+def test_validation_rejects_impossible_requests_and_duplicate_gpu_inventory(tmp_path, lock_dir, monkeypatch):
     dispatcher = default_dispatcher(tmp_path / 'jobs.sqlite')
     with pytest.raises(ValueError, match='cannot provide'):
         enqueue(dispatcher, 'too-wide', profile=SPARK, gpus=2)
@@ -340,6 +480,11 @@ def test_validation_rejects_impossible_requests_and_duplicate_gpu_inventory(tmp_
         LabTarget('invalid', 'local_bluezone', (GPU0, GPU0), 16376)
     with pytest.raises(ValueError, match='integer priority'):
         enqueue(dispatcher, 'invalid', priority=0.5)
+    with pytest.raises(ValueError, match='bluezone_wave_task'):
+        enqueue(dispatcher, 'invalid', payload={'bluezone_wave_task': ''})
+    monkeypatch.setenv('FACTORY_BLUEZONE_GPU_IDS', f'{GPU0},{GPU0}')
+    with pytest.raises(ValueError, match='two distinct NVIDIA GPU UUIDs'):
+        default_dispatcher(factory_home=tmp_path)
     assert dispatcher.status()['queue_depth'] == 0
 
 

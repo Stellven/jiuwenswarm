@@ -234,7 +234,7 @@ def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, m
         patch.setattr(mailbox, 'post', post_then_interrupt)
         with pytest.raises(RuntimeError, match='interrupted after publish'):
             manager.send('lt', package_id, 'send-build')
-    request_id = request_id_for('lt', package_id, 'send-build')
+    request_id = request_id_for('lt', package_id, 'send-build', run_id=package['run_id'])
     intent = json.loads(store.artifact_bytes('lt', request_id + ':send-intent'))
     authorized = json.loads(store.artifact_bytes('lt', 'lab-publication:' + request_id))
     assert intent['package_id'] == package_id and intent['delivery'] == authorized['delivery']
@@ -245,6 +245,7 @@ def test_actor_releases_retained_oci_from_owned_predecessor(factory, tmp_path, m
     assert other.requests() == []
     producer['state'] = 'superseded'
     sent = manager.send('lt', package_id, 'send-build')
+    assert sent['request_id'] == request_id
     assert sent['state'] == 'requested' and 'report_wait' not in sent
     assert mailbox.package(sent['request_id'])['release']['document']['engine'] == sealed_engine
     assert [message['type'] for message in sent['messages']] == ['request']

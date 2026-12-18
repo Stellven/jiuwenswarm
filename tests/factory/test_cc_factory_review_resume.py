@@ -51,7 +51,7 @@ def test_managed_exhaustion_resumes_the_original_plan(tmp_path, monkeypatch, sta
         {'op': 'MUL_MAT', 'shape': [1536, 1, 1, 1], 'gpu_us_per_token': 12.0},
     ]}))
     monkeypatch.setattr(agent_runtime, 'runtime_problems', lambda *a, **kw: [])
-    monkeypatch.setattr(wave, '_inputs', lambda _: {'profile': fixture_profile})
+    monkeypatch.setattr(wave, '_inputs', lambda _, *, spec: {'profile': fixture_profile})
     monkeypatch.setattr(wave, '_gpu_ids', lambda: ['left', 'right'])
     monkeypatch.setattr(wave, 'check_isolation', lambda: None)
     monkeypatch.setattr(wave, 'gpu_locks', lambda _: nullcontext())

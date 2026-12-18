@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | [LAB-304](LAB-304/TASK.md) | [#304](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/304) · worker compatibility and pack routing | Sealed Lab packages and enrolled targets | LAB-IF-304 r1 · [plan](LAB-304/plan.md) |
 | [LAB-379](LAB-379/TASK.md) | [#379](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/379) · shared queue, device leases, failover and Cockpit visibility | LAB-IF-304 r1, Factory priority dispatcher, GPU locks and command workers | [LAB-IF-379 r2](LAB-379/TASK.md#lab-if-379-r2) · [plan](LAB-379/plan.md) · [evidence](LAB-379/tasks.md) |
+| [LAB-420](LAB-420/TASK.md) | [#420](https://github.com/Stellven/Inferece-Engine-SW-Factory/issues/420) · Cockpit wave build and measurement | LAB-IF-379 r2, Scheduler source custody and the Lab mailbox | LAB-IF-420 r1 · [plan](LAB-420/plan.md) |
 
 LAB-379 extends the [Factory dispatcher from #403](https://github.com/Stellven/Inferece-Engine-SW-Factory/pull/403)
 with Manager scheduling. Issue #379 scope items 1–4 map to

@@ -22,7 +22,7 @@ from jiuwenswarm.factory.lab_agent import LabAgent
 from jiuwenswarm.factory.lab_collect import collect_pending
 from jiuwenswarm.factory.lab_control.lifecycle import consume_directives
 from jiuwenswarm.factory.lab_mailbox import Mailbox, MailboxError, canonical, request_id_for
-from jiuwenswarm.factory.lab_manager import LabManager, custody_receipt, pending_reports
+from jiuwenswarm.factory.lab_manager import LabManager, custody_receipt, package_run_id, pending_reports
 from jiuwenswarm.factory.store import ScopeDenied, Store
 from jiuwenswarm.factory.taskgraph import plan_get, seed_plan
 
@@ -301,8 +301,11 @@ def test_lm02_idem_key_idempotency_content_conflict_and_queued_requests(tmp_path
         p2 = manager.compose('lm02', lab_task(dict(stock=dict(kind='stock', identity=dict(name='s')), cache=b2['subject'])))['package_id']
         assert p1 != p2
 
-        # request_id_for depends strictly on (task_id, idem_key)
-        assert request_id_for('lm02', p1, 'same-key') == request_id_for('lm02', p2, 'same-key')
+        # Run-scoped Manager sends share a key across packages. Legacy addresses include the package.
+        run_id = package_run_id(json.loads(store.artifact_bytes('lm02', 'lab-package:' + p1)))
+        expected = request_id_for('lm02', p1, 'same-key', run_id=run_id)
+        assert run_id and expected == request_id_for('lm02', p2, 'same-key', run_id=run_id)
+        assert request_id_for('lm02', p1, 'same-key') != request_id_for('lm02', p2, 'same-key')
         assert request_id_for('lm02', 'same-key') == request_id_for('lm02', idem_key='same-key')
 
         # Crash after post before local :request observation -> idempotent retry reconciles without re-uploading
@@ -329,6 +332,7 @@ def test_lm02_idem_key_idempotency_content_conflict_and_queued_requests(tmp_path
         # Retry with exact same package reconciles without re-uploading blobs
         reconciled = manager.send('lm02', p1, 'same-key')
         rid = reconciled['request_id']
+        assert rid == expected
         assert len(attach_calls) == 1  # No re-upload!
         assert reconciled['published'] and [m['type'] for m in reconciled['messages']] == ['request']
 

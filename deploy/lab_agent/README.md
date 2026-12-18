@@ -212,6 +212,125 @@ benchmark settings described above and reports native peak RSS from
 `/proc/<pid>/status` as `process_rss_hwm`. The Agent retains combined process
 logs and reaps each instance after its turn.
 
+### Cockpit waves on the shared Lab queue
+
+The built-in Cockpit worker submits each admitted Bluezone wave to
+`default_dispatcher()`. Configure the same absolute `FACTORY_LAB_DISPATCH_DB`
+path for Cockpit and the Spark submission process on the Factory host.
+The default is `lab-dispatch.sqlite` in the Factory home. Keep the database
+and its adjacent lock directory on local storage shared by both processes.
+The dispatcher database is separate from the Manager's device queue.
+
+* Bluezone uses the two provisioned UUID lock files in `FACTORY_GPU_LOCK_DIR`.
+  Set `FACTORY_BLUEZONE_GPU_IDS` to the two comma-separated UUIDs when the
+  directory also contains other devices. They must match hardware discovery.
+  A busy card leaves the whole pair waiting. The wave owner retains the
+  lease through isolated builds, paired scoring and optional Nsight capture.
+  Fresh seed qualification has its own paired request before planning.
+* Use the queue-enabled Manager for the enrolled Spark workers. The Spark
+  process calls `dispatch_next(target_profile='spark-gb10')` to submit and
+  collect sealed jobs from its originating Factory store. A verified Manager
+  admission releases the submission slot so both Sparks can run concurrently.
+  The Manager selects the physical devices.
+
+For a Spark submitter, configure `FACTORY_HOME` for the store that sealed the
+packages, `FACTORY_LAB_MANAGER_URL` for the Manager and `FACTORY_LAB_TOKEN_FILE`
+for its Factory token. Enqueue all packages before waiting. Use a stable,
+unique submission key per intended run so a restart can collect the same job.
+For example, the submitter can pass a sequence of key, task ID and package ID
+tuples to this function.
+
+```python
+import time
+from jiuwenswarm.factory.lab_dispatcher import default_dispatcher
+
+
+def run_spark_jobs(campaign, wave, model, submissions):
+    queue = default_dispatcher()
+    jobs = [queue.enqueue(campaign, wave, "spark-gb10", model,
+                          {"task_id": task, "package_id": package}, idempotency_key=key)
+            for key, task, package in submissions]
+    while any(job.state in {"queued", "leased", "running"} for job in jobs):
+        queue.dispatch_next(target_profile="spark-gb10")
+        jobs = [queue.get_job(job.job_id) for job in jobs]
+        time.sleep(0.5)
+    return jobs
+```
+
+Bluezone uses the same Lab Manager and Agent protocol with a co-located
+Agent that can access the admitted source bundles. The default mailbox lives
+under `wave-lab/mailbox` in the wave directory. For HTTP, set
+`FACTORY_BLUEZONE_LAB_MAILBOX_URL` to a dedicated mailbox and provision
+distinct `FACTORY_BLUEZONE_LAB_FACTORY_TOKEN_FILE` and
+`FACTORY_BLUEZONE_LAB_AGENT_TOKEN_FILE`. Keep that mailbox separate from
+the Scheduler custody and Spark endpoints. Host paths stay on Bluezone.
+
+The wave result retains both the SHA-256 of the native `lab-report.json`
+attachment and the Manager's report digest in `lab_dispatch`. Every measured
+candidate tier requires stock measurements for the same tier, quantization
+and two GPU UUIDs. Both publication and readback check this evidence. A
+candidate can exit after Tier 1. A failed sibling build can leave a partial
+report with a qualified finalist. A wave with no paired candidate measurements
+fails and retains the verified diagnostic report, even if stock ran.
+
+If the mailbox becomes unavailable during report collection, Cockpit releases
+the GPU pair after three attempts and retries collection once through the queue.
+If the outage persists, a failed job with `collection_pending` in its receipt
+can be collected by calling `dispatch_wave` with the original inputs and attempt
+ID. Keep the wave directory, mailbox and queue database intact. Recovery checks
+the sealed package, original request and both report digests before accepting
+the result. It never repeats the build or benchmark. A new campaign creates
+a separate attempt. Cancellation, timeout and invalid evidence end recovery.
+
+Managed waves can use `FACTORY_BLUEZONE_FAST_SCREEN=1` and
+`FACTORY_BLUEZONE_RESIDENT=1` under the same lease. Arms with the same admitted
+source can reuse a build. Each distinct launch still needs its own measurements.
+The Agent retains screening and GPU time even if no candidate reaches Tier 1.
+Screening alone cannot qualify a winner. Fresh and release waves keep their
+original validation policy.
+
+When the operator enables [Discord notifications](#discord-webhook-notifications-for-lab-reports),
+Bluezone queues an intent after checking the Manager and native reports. The
+first delivery attempt runs after GPU release. The outbox and delivery ledger
+live under the wave's `wave-lab` directory. Use the same destination policy on
+retry. A failed delivery leaves the verified Lab result intact.
+
+#### Verify a real Cockpit wave
+
+On the Bluezone PC, confirm Cockpit and its built-in worker use the candidate
+revision. Use the same absolute run directory, `FACTORY_LAB_DISPATCH_DB` and
+`FACTORY_GPU_LOCK_DIR` as Cockpit. Confirm that the Spark submitter uses the
+same dispatcher database. The device inbox database is a separate queue.
+
+With the local operator credentials and the fresh Bluezone build evidence
+configured, the following opt-in test starts **one paid campaign** through
+Cockpit. Run it once in the provisioned Python environment. It checks Factory
+agent work, candidate builds, parity, the paired Lab report and the queue receipt.
+
+```bash
+BLUEZONE_LIVE_E2E=1 E2E_SHAPE=2x1x1 PYTHONPATH=. \
+  python -m pytest -o addopts='' -q -s tests/factory/test_unattended_frontend_e2e_gate.py
+```
+
+If the client disconnects, check the existing campaign before starting another.
+To verify a completed wave without submitting anything, set `WAVE_DIR` to its
+original absolute directory on the PC and run
+
+```bash
+python -m deploy.lab_agent.verify_bluezone_wave --check-wave "$WAVE_DIR"
+```
+
+Retain the campaign, wave, job and request IDs, queue timings, both digests
+and the paired stock and candidate measurements. Check Discord delivery
+separately if configured. Keep credentials and private paths out of PR comments.
+
+For a separate stock and seed qualification, the same module accepts
+`--output-dir` with a new absolute directory. This uses both GPUs and
+requires the certified stock and seed sources, executables, model and build
+evidence consumed by `fresh_bluezone.inputs()`. Its private mailbox disables
+external notifications. The seed run cannot prove that Factory agents built
+and delivered a new candidate.
+
 ### Stage 1 policy and Bluezone GPU workers
 
 Set `gate_policy` on the sealed `factory.activation-parity-prefix` contract

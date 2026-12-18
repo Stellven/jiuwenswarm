@@ -118,6 +118,7 @@ def _native_receipts(directory, campaign, shape):
 def test_unattended_frontend_bluezone_gate():
     from playwright.sync_api import expect, sync_playwright
 
+    from deploy.lab_agent.verify_bluezone_wave import check_dispatcher, check_wave
     from jiuwenswarm.factory.gui_wave_executor import DEFAULT_ROOT
     from jiuwenswarm.factory.release_gate.contract import SHAPE, SMOKE_SHAPE, cells_for, prompt
     from jiuwenswarm.factory.variant_matrix import parse_dimension_shape
@@ -128,6 +129,7 @@ def test_unattended_frontend_bluezone_gate():
     choice = 'x'.join(str(shape[axis]) for axis in 'CDR')
     root = Path(os.getenv('BLUEZONE_E2E_RUN_ROOT', str(DEFAULT_ROOT))).expanduser().resolve(strict=True)
     assert root.is_dir() and os.access(root, os.R_OK | os.X_OK), 'The live wave directory must be mounted here'
+    check_dispatcher()  # Check queue access before starting a paid campaign.
     token = os.getenv('COCKPIT_OPERATOR_TOKEN')
     if not token and (token_file := os.getenv('COCKPIT_OPERATOR_TOKEN_FILE')):
         token = Path(token_file).read_text().strip()
@@ -160,6 +162,9 @@ def test_unattended_frontend_bluezone_gate():
         assert row['wave_id'] == wave and wave not in prior_dirs
         directory = root / wave
         report_path = _native_receipts(directory, campaign_id, shape)
+        verified = check_wave(directory)
+        assert verified['campaign_id'] == campaign_id
+        print('Verified Bluezone dispatch', json.dumps(verified, sort_keys=True))
         report = context.request.get(f'{ORIGIN}/api/factory/cockpit/waves/{wave}/artifact/lab-report.json')
         assert report.ok and report.body() == report_path.read_bytes()
         digest = sha256(report.body()).hexdigest()

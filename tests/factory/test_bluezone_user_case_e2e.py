@@ -148,7 +148,7 @@ def test_uc3_intent_compiler_passes_16_checks_for_plain_english_bluezone_prompt(
     profile.write_text(json.dumps({"top_ops": [{"op": "MUL_MAT", "shape": [1536, 1, 1, 1], "gpu_us_per_token": 12.0}]}))
     monkeypatch.setenv("FACTORY_ACTOR_MODEL", gui_wave_executor.ACTOR_MODEL)
     monkeypatch.setattr(agent_runtime, "runtime_problems", lambda *_a, **_kw: [])
-    monkeypatch.setattr(gui_wave_executor, "_inputs", lambda _: {"profile": profile})
+    monkeypatch.setattr(gui_wave_executor, "_inputs", lambda _, *, spec: {"profile": profile})
     monkeypatch.setattr(gui_wave_executor, "_gpu_ids", lambda: ["gpu-0", "gpu-1"])
     monkeypatch.setattr(gui_wave_executor, "check_isolation", lambda: None)
     monkeypatch.setattr(gui_wave_executor, "gpu_locks", lambda _: nullcontext())
