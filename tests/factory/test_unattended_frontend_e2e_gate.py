@@ -165,5 +165,5 @@ def test_unattended_frontend_bluezone_gate():
         digest = sha256(report.body()).hexdigest()
         assert row['report_sha256'] == _read(directory / 'wave-result.json')['report_sha256'] == digest
         _open_intake(page, ORIGIN)
-        expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_text(campaign_id)
-        expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_text(digest)
+        expect(page.get_by_test_id('factory-runs-campaign-id')).to_have_attribute('data-raw-id', campaign_id)
+        expect(page.get_by_test_id('factory-runs-lab-report-sha256')).to_have_attribute('data-raw-id', digest)
