@@ -28,6 +28,49 @@ BLUEZONE_SETTINGS = (
 )
 
 
+def _validated_native_env(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid saved Bluezone native configuration: native_env must be a JSON object')
+    validated: dict[str, str] = {}
+    for key, value in raw.items():
+        if key not in BLUEZONE_SETTINGS:
+            raise ValueError(f'Unsupported saved Bluezone native setting: {key!r}')
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'Invalid saved Bluezone native setting: {key!r}')
+        validated[key] = value
+    return validated
+
+
+def _validate_bluezone_native_values(native_env: dict[str, str], devices: list[str]) -> None:
+    selected = native_env.get('FACTORY_LAB_NATIVE_GPU_DEVICE')
+    if selected is not None and selected not in devices:
+        raise ValueError('Set FACTORY_LAB_NATIVE_GPU_DEVICE to one detected GPU UUID: ' + ', '.join(devices))
+    mode = native_env.get('FACTORY_LAB_EXECUTION_MODE')
+    if mode is not None and mode != 'native_x86_64':
+        raise ValueError('Bluezone requires FACTORY_LAB_EXECUTION_MODE=native_x86_64')
+    cuda_path = native_env.get('FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH')
+    if cuda_path is not None and not Path(cuda_path).is_absolute():
+        raise ValueError('FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH must pin an absolute CUDA library directory')
+
+
+def _read_saved_bluezone_env(state: Path, target_profile: str) -> dict[str, str]:
+    if target_profile != 'bluezone-sm89':
+        return {}
+    config_path = state / 'config.json'
+    if not config_path.exists():
+        return {}
+    _regular_file(config_path)
+    existing = json.loads(config_path.read_text(encoding='utf-8'))
+    if not isinstance(existing, dict):
+        raise ValueError('Invalid Lab config. Run --init --reset-native-env to regenerate it.')
+    existing_profile = 'cpu-only' if existing.get('cpu_only') else (existing.get('target_profile') or 'bluezone-sm89')
+    if existing_profile != target_profile:
+        return {}
+    return _validated_native_env(existing.get('native_env'))
+
+
 @contextmanager
 def _worker_settings(config):
     """Probe the same native settings the worker inherits, without reserving a busy GPU."""
@@ -36,18 +79,18 @@ def _worker_settings(config):
         return
     from deploy.lab_agent.spark_command_adapter import _native_bluezone_gpu
 
-    saved = config.get('native_env', {})
+    saved = _validated_native_env(config.get('native_env'))
     devices = config['gpu_uuids']
     defaults = {'FACTORY_LAB_EXECUTION_MODE': 'native_x86_64'}
     if len(devices) == 1:
         defaults['FACTORY_LAB_NATIVE_GPU_DEVICE'] = devices[0]
-    added = []
+    previous: dict[str, str | None] = {}
     try:
         for key in BLUEZONE_SETTINGS:
             value = saved.get(key) or defaults.get(key)
-            if value and key not in os.environ:
+            if value and not os.environ.get(key):
+                previous[key] = os.environ.get(key)
                 os.environ[key] = value
-                added.append(key)
         if os.environ.get('FACTORY_LAB_NATIVE_GPU_DEVICE') not in devices:
             raise ValueError('Set FACTORY_LAB_NATIVE_GPU_DEVICE to one detected GPU UUID: ' + ', '.join(devices))
         if os.environ['FACTORY_LAB_EXECUTION_MODE'] != 'native_x86_64':
@@ -58,8 +101,11 @@ def _worker_settings(config):
             raise ValueError(f'Check nvidia-smi and FACTORY_LAB_NATIVE_CUDA_LIBRARY_PATH (libcudart.so): {exc}') from exc
         yield
     finally:
-        for key in added:
-            del os.environ[key]
+        for key, prior in previous.items():
+            if prior is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prior
 
 
 def _default_shared_gpu_lock_dir() -> Path:
@@ -145,15 +191,22 @@ def _read_tokens(state: Path) -> dict[str, str]:
     return tokens
 
 
-def provision(state: Path, config: dict) -> None:
+def provision(state: Path, config: dict, *, reset_native_env: bool = False) -> None:
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     lock_dir = _resolve_gpu_lock_dir(state, config)
     with exclusive_file_lock(state / '.provision.lock'):
+        final_config = dict(config)
+        if not final_config.get('cpu_only') and final_config.get('target_profile', 'bluezone-sm89') == 'bluezone-sm89':
+            previous = {} if reset_native_env else _read_saved_bluezone_env(state, 'bluezone-sm89')
+            replacements = _validated_native_env(final_config.get('native_env'))
+            merged = {**previous, **replacements}
+            _validate_bluezone_native_values(merged, final_config['gpu_uuids'])
+            final_config['native_env'] = merged
         for directory in ('tokens', 'mailbox'):
             (state / directory).mkdir(mode=0o700, exist_ok=True)
         lock_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         (state / 'tokens').chmod(0o700)
-        for uuid in config['gpu_uuids']:
+        for uuid in final_config['gpu_uuids']:
             path = lock_dir / f'{uuid}.lock'
             try:
                 path.touch(mode=0o600, exist_ok=False)
@@ -168,7 +221,7 @@ def provision(state: Path, config: dict) -> None:
             else:
                 path.chmod(0o600)
         _read_tokens(state)
-        _write_private_file(state / 'config.json', json.dumps(config, indent=2) + '\n')
+        _write_private_file(state / 'config.json', json.dumps(final_config, indent=2) + '\n')
 
 
 def check(state: Path, config: dict) -> dict[str, str]:
@@ -176,7 +229,9 @@ def check(state: Path, config: dict) -> dict[str, str]:
         raise ValueError('Invalid Lab config. Run the installer again to regenerate it.')
     _validate_address(config.get('host'), config.get('port'))
     _validate_address(config.get('connect_host'), config['port'])
-    _validate_target_profile(str(config.get('target_profile') or ''), cpu_only=config['cpu_only'])
+    profile = _validate_target_profile(str(config.get('target_profile') or ''), cpu_only=config['cpu_only'])
+    if profile == 'bluezone-sm89':
+        _validated_native_env(config.get('native_env'))
     detected = [] if config['cpu_only'] else detect_gpus()
     if config.get('gpu_uuids') != detected:
         raise ValueError('The NVIDIA GPU inventory changed. Re-run --init to provision the current UUIDs.')
@@ -262,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--target-profile', help='Target Lab profile for --init (e.g. bluezone-sm89 or spark-gb10).')
     parser.add_argument('--gpu-lock-dir', type=Path, help='Shared GPU lock directory for --init (defaults to FACTORY_GPU_LOCK_DIR or ~/.local/share/lab-loop/gpu-locks).')
     parser.add_argument('--cpu-only', action='store_true', help='Initialize without GPU execution.')
+    parser.add_argument('--reset-native-env', action='store_true',
+                        help='Clear previously saved Bluezone native settings during --init.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--init', action='store_true', help='Provision the state directory without starting.')
     mode.add_argument('--check', action='store_true', help='Check installed state and GPU inventory without starting.')
@@ -273,8 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.init and (
         args.host is not None or args.port is not None or args.connect_host is not None
         or args.cpu_only or args.target_profile is not None or args.gpu_lock_dir is not None
+        or args.reset_native_env
     ):
-        parser.error('--host, --port, --connect-host, --target-profile, --gpu-lock-dir and --cpu-only are install settings. Use --init.')
+        parser.error('--host, --port, --connect-host, --target-profile, --gpu-lock-dir, --cpu-only and --reset-native-env are install settings. Use --init.')
     if args.show_token and not args.print_connect_cmd:
         parser.error('--show-token requires --print-connect-cmd')
     state = args.state_dir.expanduser().resolve()
@@ -304,8 +362,14 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_uuids=gpus,
             )
             if target_profile == 'bluezone-sm89':
-                config['native_env'] = {key: os.environ[key] for key in BLUEZONE_SETTINGS if os.environ.get(key)}
-            provision(state, config)
+                replacements = {
+                    key: value
+                    for key in BLUEZONE_SETTINGS
+                    if (value := os.environ.get(key, '').strip())
+                }
+                _validate_bluezone_native_values(replacements, gpus)
+                config['native_env'] = replacements
+            provision(state, config, reset_native_env=args.reset_native_env)
             print(f'Lab Agent initialized at {state}')
             start = shlex.join([sys.executable, '-m', 'deploy.factory.lab_agent_bootstrap', '--state-dir', str(state)])
             print(f'\nStart the Lab Agent\ncd -- {shlex.quote(str(REPO_ROOT))} && {start}')
