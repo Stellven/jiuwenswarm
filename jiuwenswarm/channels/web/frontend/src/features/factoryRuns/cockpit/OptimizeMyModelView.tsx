@@ -59,7 +59,7 @@ const QUICK_PROMPTS = [
 ];
 
 export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewProps) {
-  const { snapshot, loading, refresh } = useCockpitSnapshot();
+  const { snapshot, loading, error: snapshotError, refresh } = useCockpitSnapshot();
   const [catalog, setCatalog] = useState<CockpitModelCatalogPayload | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [plan, setPlan] = useState<SimpleOptimizationPlan>(() => defaultSimplePlan([], 'bluezone-sm89'));
@@ -366,7 +366,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
         </div>
       </header>
 
-      {catalogError && (
+      {(catalogError || snapshotError) && (
         <div
           role="alert"
           data-testid="optimize-server-error-banner"
@@ -383,7 +383,7 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
             gap: 12,
           }}
         >
-          <span>{catalogError}</span>
+          <span>{catalogError ?? snapshotError}</span>
           <button
             type="button"
             onClick={() => {
@@ -394,6 +394,10 @@ export function OptimizeMyModelView({ onOpenDevCockpit }: OptimizeMyModelViewPro
                 .then((data) => {
                   setCatalog(data);
                   setCatalogError(null);
+                  if (!modelInitialized) {
+                    setPlan(defaultSimplePlan(data.models ?? [], plan.targetProfile));
+                    setModelInitialized(true);
+                  }
                 })
                 .catch(() => {
                   setCatalogError('Still unable to reach the Factory server. Verify the host URL and server status.');

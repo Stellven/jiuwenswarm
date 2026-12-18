@@ -472,7 +472,7 @@ export function extractRecentSimpleImprovements(
       w.candidates.find((c) => c.decode_tok_s === afterTokS);
     const parityVerified = bestCandidate ? bestCandidate.parity !== false && bestCandidate.stage1 !== false : true;
     rows.push({
-      modelLabel: w.model && w.model !== 'unknown' ? w.model : 'IBM Granite-4.0-H-Tiny',
+      modelLabel: w.model && w.model !== 'unknown' ? w.model : (hwLabel || w.target_profile || 'Model'),
       hardwareLabel: hwLabel,
       beforeTokS,
       afterTokS,

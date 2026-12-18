@@ -397,3 +397,25 @@ os._exit(0)
     assert current['attempt_id'] == started['attempt_id']
     assert 'private-value' not in json.dumps(campaign)
     assert ledger.read_bytes() == saved and len(list(tmp_path.glob('gui-wave-*'))) == 1
+
+
+@pytest.mark.parametrize(
+    ('raw_error', 'expected_code'),
+    [
+        ('openai.BadRequestError: Error code: 400 - context_length_exceeded', 'model_api_bad_request'),
+        ('invalid_completion_request: request exceeds the available context size', 'model_api_bad_request'),
+        ('openai.AuthenticationError: Error code: 401 - invalid api key', 'model_api_auth_failed'),
+        ('Error code: 403 - forbidden', 'model_api_auth_failed'),
+        ('openai.APIConnectionError: Connection error.', 'model_api_unreachable'),
+        ('Error code: 502 - Bad Gateway', 'model_api_unreachable'),
+        ('httpx.ReadTimeout: timed out', 'model_api_unreachable'),
+    ],
+)
+def test_failure_details_classifies_model_api_errors(raw_error, expected_code):
+    from jiuwenswarm.factory.gui_wave_attempts import failure_details
+
+    diag = failure_details(raw_error, stage='intent', exit_code=1)
+    assert diag['error_id'] == expected_code
+    assert diag['stage'] == 'intent'
+    assert diag['exit_code'] == 1
+    assert raw_error not in diag['reason']
