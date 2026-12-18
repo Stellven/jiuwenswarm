@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
-import fcntl
 import hashlib
 import json
 import math
@@ -255,6 +254,10 @@ class WaveExecutor:
         return [sys.executable, '-m', 'jiuwenswarm.factory.gui_wave_executor']
 
     def run(self, campaign, iteration, spec, command):
+        if os.name == 'nt':
+            raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
+        import fcntl
+
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)

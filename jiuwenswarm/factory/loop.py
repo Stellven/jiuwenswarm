@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import hashlib
 from functools import wraps
-import fcntl
 import json
 from pathlib import Path
 import time
 
 from . import methodology
+from .file_lock import exclusive_file_lock
 from .store import NotFound, ScopeDenied, StaleRevision, TASK_INPUTS, encoded
 
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
@@ -26,8 +26,7 @@ def serialized(method):
         name = hashlib.sha256(origin.encode()).hexdigest()
         root = self.store.home / 'loop-locks'
         root.mkdir(exist_ok=True)
-        with (root / (name + '.lock')).open('a') as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        with exclusive_file_lock(root / (name + '.lock')):
             return method(self, *args, **kwargs)
     return call
 
