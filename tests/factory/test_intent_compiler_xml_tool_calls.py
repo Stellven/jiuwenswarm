@@ -82,3 +82,15 @@ def test_xml_tool_action_parses_tool_json_and_sandbox_action_wrapper():
         '</function></tool_call>'
     )
     assert ic._tool_action(sandbox_wrap) == ('inspect_types', ['graph-capture', 'device-backend', 'layer-compute'], False)
+
+
+def test_xml_tool_action_parses_raw_json_and_unnamed_parameter_inside_function():
+    raw_json = '<tool_call><function=read_doc>{"doc_id": "cuda-op-profile", "chunk": "C1"}</function></tool_call>'
+    assert ic._tool_action(raw_json) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1'}, False)
+
+    unnamed_param = (
+        '<tool_call><function=read_doc>'
+        '<parameter>{"doc_id": "cuda-op-profile", "chunk": "C1"}</parameter>'
+        '</function></tool_call>'
+    )
+    assert ic._tool_action(unnamed_param) == ('read_doc', {'doc_id': 'cuda-op-profile', 'chunk': 'C1'}, False)

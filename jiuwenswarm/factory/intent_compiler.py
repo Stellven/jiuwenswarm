@@ -1910,7 +1910,21 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
                     return kind, body[kind], body.get('strict', False)
     for match in _XML_TOOL_CALL.finditer(cleaned):
         kind = match.group(1).strip().lower()
-        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(match.group(2))]
+        body_text = match.group(2).strip()
+        params = [(k.strip(), v.strip()) for k, v in _XML_TOOL_PARAM.findall(body_text)]
+        if not params and body_text:
+            inner = re.sub(r'</?parameter\b[^>]*>', '', body_text, flags=re.I).strip()
+            try:
+                parsed_inner = yaml.safe_load(inner)
+            except yaml.YAMLError:
+                parsed_inner = None
+            if isinstance(parsed_inner, dict):
+                params = [(str(k).strip(), json.dumps(v) if isinstance(v, (dict, list)) else str(v).strip())
+                          for k, v in parsed_inner.items()]
+            elif isinstance(parsed_inner, list):
+                params = [('items', json.dumps(parsed_inner))]
+            elif isinstance(parsed_inner, str) and parsed_inner.strip():
+                params = [('value', parsed_inner.strip())]
         if kind not in ('inspect_types', 'read_doc', 'check_digest'):
             action_param = next((v.lower() for k, v in params if k.lower() == 'action'), None)
             if action_param in ('inspect_types', 'read_doc', 'check_digest'):
