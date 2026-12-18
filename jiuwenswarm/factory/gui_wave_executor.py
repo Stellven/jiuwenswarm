@@ -187,10 +187,40 @@ def campaign_report(directory, campaign_id, digest):
     return path
 
 
-def _worker_environment():
-    env = dict(os.environ, FACTORY_ACTOR_MODEL=ACTOR_MODEL, PYTHONDONTWRITEBYTECODE='1')
+def _managed_report(directory, campaign_id, handoff, board, result, wave_seconds):
+    """Publish the measured sweep only after the parent certifies the winner."""
+    wave = directory.name
+    pins = read_object(directory / 'lab' / 'inputs.json')
+    sweep = read_object(directory / 'lab' / 'sweep.json')
+    resident = bool(handoff.get('resident'))
+    if (handoff.get('continuous_campaign_id') != campaign_id or pins.get('resident') is not resident
+            or pins['gpu_ids'] != handoff['gpu_ids'] or sweep['wave_id'] != wave
+            or resident and set(sweep['candidate_sessions']) != set(pins['gpu_ids'])
+            or sweep['resident'] is not resident or sweep['fast_screen'] != bool(handoff.get('fast_screen'))
+            or not _speed(sweep['elapsed_s']) or not _speed(wave_seconds) or wave_seconds < sweep['elapsed_s']):
+        raise ValueError('Lab sweep differs from the admitted campaign')
+    sweep['wave_elapsed_s'] = round(wave_seconds, 3)
+    path = directory / 'lab-report.json'
+    write_json(path, {
+        'schema': 'factory.bluezone-lab-report/1', 'campaign_id': campaign_id, 'wave_id': wave,
+        'target_profile': handoff['target_profile'], 'mode': 'managed', 'sweep': sweep,
+        'requested': read_object(directory / 'wave-request.json')['deliveries_per_run'],
+        'model': {'name': handoff['model'], 'sha256': pins['sha256']['model'], 'quant': pins['quant'], 'kv': pins['kv']},
+        'leaderboard_sha256': hashlib.sha256((directory / f'{wave}-leaderboard.json').read_bytes()).hexdigest(),
+        'results': board['results'], 'kernel_profiles': result.get('kernel_profiles', {}),
+    })
+    result['report_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    write_json(directory / 'wave-result.json', result)
+
+
+def _worker_environment(*, fresh=False, release=False):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
+    # Managed waves use the operator's actor. Only release waves pin the model.
+    if not fresh and (release or not env.get('FACTORY_ACTOR_MODEL', '').strip()):
+        env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
     env.pop('COCKPIT_OPERATOR_TOKEN', None)
     env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
+    env.pop('COCKPIT_RELEASE_TOKEN', None)
     env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
     env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
     return env
@@ -253,6 +283,7 @@ class WaveExecutor:
             raise RuntimeError('Local Cockpit wave execution requires a POSIX lab host')
         import fcntl
 
+        started = time.monotonic()
         wave = wave_id(campaign['campaign_id'], iteration)
         directory = self.root / wave
         self.root.mkdir(parents=True, exist_ok=True)
@@ -284,13 +315,8 @@ class WaveExecutor:
             fcntl.flock(owner, fcntl.LOCK_EX)
             original = owner.read()
             stack.enter_context(self._publish_fresh_result(directory, fresh, identity))
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-            if fresh_bluezone.MODE not in spec:
-                env['FACTORY_ACTOR_MODEL'] = ACTOR_MODEL
-            env.pop('COCKPIT_OPERATOR_TOKEN', None)
-            env.pop('COCKPIT_OPERATOR_TOKEN_FILE', None)
-            env.pop('COCKPIT_RELEASE_TOKEN', None)
             release = spec.get('release_gate')
+            env = _worker_environment(fresh=fresh, release=bool(release))
             # A worker in its own session may outlive Cockpit. Keep both the lab and
             # the specific attempt leased until the last owner exits.
             launch = {'pass_fds': (lock.fileno(), owner.fileno())}
@@ -298,8 +324,6 @@ class WaveExecutor:
                 from .release_gate.deployment import ROOT
                 env['PYTHONPATH'] = str(ROOT)
                 launch['cwd'] = ROOT
-            env.setdefault('FACTORY_PLANNER_MODEL', ACTOR_MODEL)
-            env.setdefault('FACTORY_SCHEDULER_MODEL', ACTOR_MODEL)
             timeout = int(os.environ.get('FACTORY_CONTINUOUS_WAVE_TIMEOUT_S', '28800'))
             with tempfile.TemporaryFile() as log:
                 with self._process_lock:
@@ -383,6 +407,9 @@ class WaveExecutor:
                 retained = result.get('winner') or {}
                 if retained.get('id') != winner['id'] or retained.get('decode_tok_s') != winner['decode_tok_s']:
                     raise ValueError('Worker winner does not match the certified leaderboard')
+                if handoff.get('resident') or (directory / 'lab' / 'sweep.json').is_file():
+                    _managed_report(directory, campaign['campaign_id'], handoff, board, result,
+                                    time.monotonic() - started)
             if digest := result.get('report_sha256'):
                 campaign_report(directory, campaign['campaign_id'], digest)
             return dict(result, best_candidate_id=winner['id'], best_decode_tok_s=winner['decode_tok_s'])
@@ -1067,19 +1094,15 @@ def _stage_build(row, builds, warm_cache, cuda, mode, compiled, *, release=None,
         built_app = Path(build['app']).resolve(strict=True)
         if not built_app.is_relative_to(warm_cache.resolve()):
             raise ValueError('Isolated build returned an invalid app directory')
-        staged_app = cache / 'app'
-        shutil.copytree(built_app, staged_app)
-        build['app'] = str(staged_app)
-        if resident and mode == 'managed':
-            from .bluezone_resident import stage_driver
-            if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
-                raise ValueError('Invalid resident build slot')
-            slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
-            if slot != warm_cache.resolve() / 'slots' / build['slot']:
-                raise ValueError('Resident build slot outside isolated cache')
-            build['resident'] = stage_driver(slot, staged_app, cache / 'driver')
+        if not (resident and mode == 'managed'):
+            staged_app = cache / 'app'
+            shutil.copytree(built_app, staged_app)
+            build['app'] = str(staged_app)
+    expected = builds / f'.{owner}'
+    if resident and mode == 'managed':
+        expected = _stage_resident_tree(row, builds, warm_cache, build, key, admitted=key in compiled)
     binary = (Path(build['app']) / 'llama-server').resolve(strict=True)
-    if not binary.is_relative_to(builds / f'.{owner}') or not binary.is_file():
+    if not binary.is_relative_to(expected) or not binary.is_file():
         raise ValueError('Isolated build returned an invalid executable path')
     if lab_build.sha256_file(binary) != build['executable_sha256']:
         raise ValueError('Isolated build executable differs from its receipt')
@@ -1181,6 +1204,57 @@ def _unique_launches(contenders):
             owners[key] = candidate['id']
             unique.append(candidate)
     return unique, duplicates
+
+
+def _stage_resident_tree(row, builds, warm_cache, build, key, *, admitted):
+    """Publish one application and its launcher after the Lab has admitted the build."""
+    from . import cdr_fast_build
+    from .bluezone_resident import stage_driver
+
+    if not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in key):
+        raise ValueError('Invalid resident source identity')
+    root = builds / '.resident' / key[0]
+
+    def stage(_source, target):
+        if admitted:
+            raise ValueError('Admitted resident tree disappeared from cache')
+        if not re.fullmatch('[a-f0-9]{20}', build.get('slot', '')):
+            raise ValueError('Invalid resident build slot')
+        slot = (warm_cache / 'slots' / build['slot']).resolve(strict=True)
+        if slot != warm_cache.resolve() / 'slots' / build['slot']:
+            raise ValueError('Resident build slot outside isolated cache')
+        shutil.copytree(build['app'], target.parent, dirs_exist_ok=True)
+        dest = builds / f".{row['id']}" / 'driver'
+        build['resident'] = stage_driver(slot, target.parent, dest)
+        return target
+
+    cached = cdr_fast_build.lookup_or_build_binary(row['bundle'], key[1], cache_root=root, build_fn=stage)
+    app = str(Path(cached['binary']).parent)
+    if cached['cache_hit'] and (not admitted or build['app'] != app or 'resident' not in build):
+        raise ValueError('Unadmitted resident tree cache entry')
+    build.update(app=app, tree_cache_hit=cached['cache_hit'])
+    return root / 'by-tree' / key[1]
+
+
+def _publish_cuda_profile(store, task, profile, data, *, managed, measured):
+    """Keep the same bytes from Intent's document through the source evidence check."""
+    task_id = task['task_id']
+    digest = hashlib.sha256(data).hexdigest()
+    if managed:
+        from .contract import load_for_task
+
+        locked = load_for_task(task, task['contract_id'])['inputs']['cuda-op-profile']
+        if (digest, len(data)) != (locked['sha256'], locked['size']):
+            raise ValueError('CUDA profile differs from the admitted Intent document')
+    if managed or measured:
+        store.put_artifact(task_id, 'wave-kernel-profile', data, 'text/markdown', None)
+    store.append_observation(task_id, {
+        **({'source_artifacts': ['wave-kernel-profile']} if managed or measured else {}),
+        'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
+        'values': {'profile': sanitize(profile), 'sha256': digest},
+        'limitations': ('Paired decode measurements on the configured stock and seed.' if measured
+                        else 'Operator-supplied decode profile used to guide investigation.'),
+    })
 
 
 def scheduler_failure(batch_id, outcome):
@@ -1286,7 +1360,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
     count = spec['deliveries_per_run']
     managed = not (release or measured)
     fast_screen = managed and os.environ.get('FACTORY_BLUEZONE_FAST_SCREEN') == '1'
-    resident = managed and os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1'
+    resident = managed and (spec.get('bluezone_resident') is True or os.environ.get('FACTORY_BLUEZONE_RESIDENT') == '1')
     # Estimate two shared steps and two steps per lane. Proof concurrency is
     # a sizing heuristic. The actual generated graph must still pass TLC.
     batch_size = min((plan_ir.MAX_STEPS - 2) // 2, tla_check.MAX_PARALLEL)
@@ -1353,6 +1427,8 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         agent_profile = {key: value for key, value in profile.items() if key != 'command'}
         profile_doc.write_text('# CUDA operation profile\n\n' + json.dumps(agent_profile, indent=2) + '\n',
                                encoding='utf-8')
+        if managed:
+            profile_bytes = profile_doc.read_bytes()
     provenance = []
     batch_failures = []
     unsettled = None
@@ -1384,7 +1460,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
             'Start from the pinned stock engine. This wave has no certified parent winner. '
             'Use stock for candidate lineage and as the greedy-token parity reference.'
         )
-    capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured else CAPSULES)
+    capsule_advice = (('backend.build_cuda_decode_optimizer', *CAPSULES) if measured or resident else CAPSULES)
     timing_context = (
         'Use the measured paired stock and seed decode rates and latency in the task resource.' if measured
         else 'Inspect CUDA timings per token: ' + json.dumps(profile.get('top_ops', [])[:10], separators=(',', ':'))
@@ -1401,6 +1477,11 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
         "after source custody; do not request an N-baseline replan on inspect_engine. "
         f"Requested C/D/R dimensions: {shape}."
     )
+    if managed:
+        objective += (
+            ' In inspect_engine, read the wave-kernel-profile artifact linked by gui-cuda-op-profile. '
+            'Cite both IDs when using the cuda-op-profile document as engine_map evidence.'
+        )
     if measured:
         objective += (
             ' Bind backend.build_cuda_decode_optimizer to each CUDA integration diff, '
@@ -1603,15 +1684,7 @@ async def execute_wave(spec, directory, *, on_stage=lambda stage, run_id=None: N
                 nodes = taskgraph.plan_get(ctrl.store, task_id)['nodes']
                 if {node['node_id'] for node in nodes if node.get('kind') == 'deliver'} != leaves:
                     raise ValueError('Scheduler changed the bounded delivery graph')
-            if measured:
-                ctrl.store.put_artifact(task_id, 'wave-kernel-profile', profile_bytes, 'text/markdown', None)
-            ctrl.store.append_observation(task_id, {
-                **({'source_artifacts': ['wave-kernel-profile']} if measured else {}),
-                'obs_id': 'gui-cuda-op-profile', 'kind': 'cuda_op_profile',
-                'values': {'profile': sanitize(agent_profile), 'sha256': hashlib.sha256(profile_bytes).hexdigest()},
-                'limitations': ('Paired decode measurements on the configured stock and seed.' if measured
-                                else 'Operator-supplied decode profile used to guide investigation.'),
-            })
+            _publish_cuda_profile(ctrl.store, task, agent_profile, profile_bytes, managed=managed, measured=measured)
             if feedback:
                 evidence_id = 'gui:' + kernel_profile.FILE
                 evidence_path = directory.parent / parent['wave_id'] / 'lab' / parent['id'] / kernel_profile.FILE

@@ -226,8 +226,21 @@ def test_finalists_and_independent_report(tmp_path, monkeypatch, finalists, work
                                    'packages/software-factory-rsi/integrations/m2/trace.py'))['Trace']
         reports = {row['obs_id']: row for row in store._db.execute(
             "SELECT * FROM observations WHERE task_id='wave' AND kind='lab_report'")}
-        profiles = trace(store._db, mgr.factory_home, 'wave', True).kernel_profiles(reports)
-        assert len(profiles) == 1 and len(reports) == 3
+        parent_id = spec['parent_request_id']
+        compiled = {
+            parent_id: dict(
+                candidate_id=spec['context']['candidate_id'],
+                report_status='valid',
+                report_verdict='pass',
+                report=dict(artifact=dict(sha256=spec['context']['parent_sha256'])),
+            ),
+        }
+        profiles = trace(store._db, mgr.factory_home, 'wave', True).kernel_profiles(compiled)
+        assert len(profiles) == 1 and len(reports) == 4
+        with pytest.raises(ValueError, match='Invalid v2 diagnostic parent'):
+            trace(store._db, mgr.factory_home, 'wave', True).kernel_profiles(
+                {parent_id: dict(compiled[parent_id], candidate_id='elsewhere')},
+            )
         assert store.artifact_bytes('wave', rid + ':' + kp.FILE) == evidence.read_bytes()
     status = NSparkLabManager.profile_wave(mgr, request)['diagnostics'][0]
     assert status['summary']['status'] == 'unavailable'

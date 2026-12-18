@@ -151,6 +151,20 @@ def test_capsule_and_node_histories_report_their_own_finished_decisions(planned,
     assert admitted['pass_count'] == 0 and admitted['releases'][0]['version'] == scheduler.catalog()[CC]['version']
 
 
+def test_superseded_capsule_check_keeps_the_next_scheduler_brief_readable(planned):
+    check = dict(node_id='build', output=f'cc:{CC}', binding='previous', subjects={},
+                 state='finished', passed=False, outcome='superseded')
+    superseded = record(planned, 'node_check', check)
+    history = brief(planned)['capsule_history']['build'][CC]
+    assert history['superseded_count'] == 1
+    assert history['latest']['id'] == superseded
+    assert [history[k] for k in ('pass_count', 'fail_count', 'error_count')] == [0, 0, 0]
+    accepted = record(planned, 'node_check', dict(check, binding='current', passed=True, outcome='pass'))
+    history = brief(planned)['capsule_history']['build'][CC]
+    assert history['superseded_count'] == history['pass_count'] == 1
+    assert history['latest']['id'] == accepted and history['latest']['verdict'] == 'pass'
+
+
 def test_host_measurement_alone_grants_no_capsule_signoff_or_node_verdict(planned):
     record(planned, 'node_check', dict(node_id='build', output='sources', state='finished', passed=True,
                                        verifier=dict(cc=CC, release='0' * 64)))

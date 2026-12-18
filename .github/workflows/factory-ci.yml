@@ -35,6 +35,10 @@ jobs:
             tests/unit/test_ifbench_held_out_quality.py \
             tests/factory/test_bluezone_e2e_handoff_239.py \
             tests/factory/test_bluezone_fast_screen.py \
+            tests/factory/test_kernel_profile.py \
+            tests/factory/test_kernel_delivery.py \
+            tests/factory/test_fresh_bluezone_kernel_profile.py \
+            tests/factory/test_node_check_host_profile_evidence.py \
             tests/factory/test_spark_command_adapter.py \
             tests/factory/test_engineering_report.py \
             tests/factory/test_bigjump_ccs.py \
@@ -70,6 +74,7 @@ jobs:
         run: |
           npm ci
           npm run test:cockpit-day5
+          npm run test:paired-lab
           ./node_modules/.bin/vite build
       - name: Install replay and browser dependencies
         run: |

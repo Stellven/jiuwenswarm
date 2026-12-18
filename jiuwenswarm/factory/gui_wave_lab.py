@@ -1,5 +1,4 @@
 """Bluezone's paired, two-tier greedy parity and throughput measurements."""
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import math
@@ -329,7 +328,7 @@ def validate_fresh_samples(samples, tier, peak, budget):
 
 def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, fresh=None, checkpoint=None,
               fast_screen=False, resident=False):
-    from . import bluezone_resident
+    from . import cdr_fast_build
     from .bluezone_runtime import cuda_library_manifest, verify_libraries, verify_trace
     from .gui_wave_executor import write_json
     from .lab_build import sha256_file
@@ -345,9 +344,7 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     receipt = {'sha256': pins, 'gpu_ids': list(gpus)}
     if not (release or fresh):
         quant = staged_quant(inputs['model'])
-        receipt['quant'] = quant
-    if resident:
-        receipt.update(kv=KV, resident=True)
+        receipt.update(quant=quant, kv=KV, resident=resident)
     if fast_screen:
         receipt.update(kv=KV, screen_tokens=screening.WINDOW, shortlist=screening.SHORTLIST,
                        screen_warmup={'workload': WORKLOADS[0]['id'], 'n_predict': screening.WINDOW})
@@ -395,7 +392,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
         prefix = f"{candidate['id']}-{suffix}"
         logs = {gpu: evidence / f'{prefix}-{gpu}.log' for gpu in gpus}
 
-        def measure(gpu, device):
+        def measure(gpu):
+            device = gpus[gpu]
             start = time.monotonic()
             paths = dict(inputs, server_log=logs[gpu])
             if managed_runtime and candidate is stock:
@@ -422,9 +420,9 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
             finally:
                 elapsed[gpu] = time.monotonic() - start
 
-        pending = [pool.submit(measure, gpu, device) for gpu, device in gpus.items()]
+        pending = pool(measure)
         rows, samples, loaded = [], {}, {}
-        for gpu, future in zip(gpus, pending, strict=True):
+        for gpu, future in pending.items():
             try:
                 sample, peak, *trace = future.result()
                 if fresh:
@@ -483,10 +481,8 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
     if fresh:
         stock['runtime_libraries'] = fresh['stock']['runtime_libraries']
     candidates = {row['id']: row for row in contenders}
-    # bwrap --die-with-parent follows its spawning thread. Close the resident
-    # children before the pool threads exit, and release both GPU leases last.
-    with (gpu_locks(gpus), ThreadPoolExecutor(max_workers=2) as pool,
-          bluezone_resident.sessions(gpus, resident) as sessions):
+    with gpu_locks(gpus), cdr_fast_build.paired_gpu_sweep(gpus, resident=resident) as (pool, sessions):
+        started = time.monotonic()
         if managed_runtime and (len(candidates) != len(contenders) or stock['id'] in candidates):
             raise ValueError('Duplicate Bluezone candidate identity')
         if fast_screen:
@@ -554,6 +550,20 @@ def benchmark(directory, inputs, gpus, contenders, vram_limit, *, release=None, 
                 if checkpoint:
                     checkpoint([*results, baseline])
             results.append(baseline)
+    if release is None and fresh is None:
+        sweep = {
+            'engine': 'cdr_fast_build.paired_gpu_sweep',
+            'elapsed_s': round(time.monotonic() - started, 3),
+            'wave_id': directory.name, 'resident': resident, 'fast_screen': fast_screen,
+        }
+        if resident:
+            sweep.update(stock_sessions=len(references),
+                         candidate_sessions={gpu: card.sessions for gpu, card in sessions.cards.items()})
+        write_json(evidence / 'sweep.json', sweep)
+    if resident and not fast_screen:
+        for result in results:
+            if result.get('role') != 'baseline' and result['stage1_ok'] and 'tier2' not in result['gpu_results']:
+                result.update(status='tier1_only', parity=None)
     if fast_screen:
         for result in results:
             if result.get('role') == 'baseline':

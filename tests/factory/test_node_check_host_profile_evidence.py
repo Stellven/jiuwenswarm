@@ -41,6 +41,36 @@ def test_host_seeded_gui_cuda_op_profile_and_artifact_are_linked(tmp_path):
         store.close()
 
 
+def test_managed_cuda_profile_publishes_the_exact_intent_input(tmp_path, monkeypatch):
+    import hashlib
+    from jiuwenswarm.factory import contract, gui_wave_executor
+    from jiuwenswarm.factory.source_check_evidence import _claims
+
+    profile = {'decode_steps': 9}
+    raw = json.dumps(profile).encode()
+    data = b'# CUDA operation profile\n\n' + json.dumps(profile, indent=2).encode() + b'\n'
+    name = 'wave-kernel-profile'
+    locked = dict(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    monkeypatch.setattr(contract, 'load_for_task', lambda *_: {'inputs': {'cuda-op-profile': locked}})
+    with Store(tmp_path / 'factory') as store:
+        task = _make_task(store)
+        tid = task['task_id']
+        for bad in (raw, data[:-1], data[:-1] + b' '):
+            with pytest.raises(ValueError, match='admitted Intent'):
+                gui_wave_executor._publish_cuda_profile(store, task, profile, bad, managed=True, measured=False)
+        gui_wave_executor._publish_cuda_profile(store, task, profile, data, managed=True, measured=False)
+        obs = store.read(tid, 'gui-cuda-op-profile')
+        assert obs['values']['sha256'] == locked['sha256'] and obs['source_artifacts'] == [name]
+        assert store.artifact_bytes(tid, name) == data
+        packet = dict(
+            outputs=dict(engine_map=dict(kind='evidence', records=[obs],
+                                         refs=dict(artifact_ids=[name], evidence_ids=[obs['obs_id']]))),
+            artifact_sources={name: dict(store.read_artifact(tid, name), content=data.decode())},
+            locked_source_profile=dict(id='cuda-op-profile', **locked))
+        claims, problems = _claims(packet, linked_workbench=False)
+        assert not problems and {'output': 'engine_map', 'artifact': name} in claims
+
+
 def test_unlinked_other_node_observation_still_rejected(tmp_path):
     store = Store(tmp_path / 'factory')
     try:

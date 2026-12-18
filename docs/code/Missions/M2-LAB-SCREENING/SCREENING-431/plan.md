@@ -37,4 +37,12 @@ For residency, stage a private C++ executable per source build inside the existi
 
 Keep one candidate worker per GPU inside the existing leases. Group by staged application, hashes, environment and speculation mode. Changing the static Mamba speculative batch cap or fusion flags starts a new process. Compatible settings, such as ngram lookup length, can share weights. Reuse the last group across a tier boundary when possible. Each visit starts a separate native server lifetime, checks that its new context has an empty sequence and destroys it before returning a receipt. Model ownership ends with that worker. Verify the driver digest and counters before ranking. Close the children before their parent pool threads exit and release leases last.
 
-Validate matching outputs and load counts for independent and resident visits on each GPU. Compare top-four membership separately from output agreement. Keep all timings scoped to the Lab call. The live Scheduler, paid gates, production services and GB10 execution are outside these tests.
+Validate matching outputs and load counts for independent and resident visits on each GPU. Compare top-four membership separately from output agreement. Separate Lab time from end-to-end time.
+
+## Paired CDR follow-up
+
+Use `cdr_fast_build.lookup_or_build_binary` with the isolated Lab build callback. Each wave starts an empty cache scoped by base commit. Reuse a tree only with its original admitted build receipt. Preserve the per-delivery runtime and executable checks. The CDR round-robin screen distributes different combinations across devices. The paired Lab uses `cdr_fast_build.paired_gpu_sweep` to send each combination to both devices under the shared leases. Keep the existing Planner batch policy and prediction report independent of this change.
+
+Use a private loopback Cockpit with isolated Factory storage and the normal Agent, Planner, Scheduler and Lab paths for a two-delivery preflight. Select the staged Granite Tiny Q4_K_M pack, the managed f16 KV default, weight reuse and automatic GPU diagnostics. Use the bundled model-specific target. Verify the source profile bytes against the Intent contract before publishing them to the Scheduler. Keep production services, Fresh, Release and GB10 outside this check.
+
+For #462, repeat from the shared Software Factory Intent page after a maintainer deploys the reviewed code. Check the default 4×1×2 shape and eight deliveries, both GPU leases and existing work before starting one wave. Compare the report hash and actual per-device samples with Live Benchmarking and CDR Inspector. Capture the winner's Nsight timings, any counter restrictions and memory before and after. Record the isolated preflight separately.

@@ -97,10 +97,29 @@ def _identity(directory, candidate, gpu):
                 tier=options['profile_tier'] if ranked[0]['id'] == candidate else 'tier3a')
 
 
+def _nsight_prefixes():
+    return Path('/opt/nvidia'), Path.home() / '.local/opt/bluezone-nsight/opt/nvidia'
+
+
+def _installed_tool(name):
+    """Find the newest version in a standard system or per-user Bluezone installation."""
+    product, relative = {'nsys': ('nsight-systems', 'bin/nsys'), 'ncu': ('nsight-compute', 'ncu')}[name]
+    for prefix in _nsight_prefixes():
+        installs = prefix / product
+        versions = [p for p in installs.glob('*') if re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,3}', p.name)]
+        for version in sorted(versions, key=lambda p: tuple(map(int, p.name.split('.'))), reverse=True):
+            target = (version / relative).resolve()
+            if target.is_relative_to(version) and target.is_file() and os.access(target, os.X_OK):
+                return target
+    return None
+
+
 def _tools(tier):
     tools, mounts = {}, []
     for name in (('nsys',) if tier == 'tier3a' else ('nsys', 'ncu')):
         path = kp.tool(name)
+        if not path and not os.environ.get(f'FACTORY_LAB_{name.upper()}_BIN'):
+            path = _installed_tool(name)
         if not path:
             continue
         path = Path(path).resolve()

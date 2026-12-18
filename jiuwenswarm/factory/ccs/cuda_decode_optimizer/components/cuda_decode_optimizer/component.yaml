@@ -12,6 +12,8 @@ change:
     - ggml/src/ggml-cuda/granite-moe-fuse.cu
     - src/llama-context.cpp
     - common/speculative.cpp
+    - tools/server/server-context.cpp
+    - factory-bluezone-runtime.json
 configuration:
   env:
     LLAMA_BLUEZONE_CUDA_DECODE: '1'

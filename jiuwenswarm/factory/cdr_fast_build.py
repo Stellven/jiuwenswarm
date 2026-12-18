@@ -9,7 +9,8 @@ Eliminates redundant compilation and full-benchmark timewasters:
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -175,6 +176,40 @@ def build_unique_sources_parallel(
     }
 
 
+@contextmanager
+def _gpu_workers(gpus):
+    """One long-lived spawning thread per GPU, including during certification."""
+    with ExitStack() as stack:
+        yield {gpu: stack.enter_context(ThreadPoolExecutor(max_workers=1)) for gpu in gpus}
+
+
+@contextmanager
+def paired_gpu_sweep(gpu_ids, *, resident=False):
+    """Measure each admitted launch on both leased devices with a stage barrier.
+
+    The caller holds the leases. Unlike round-robin exploration, the paired Lab
+    needs two independent stock comparisons for every candidate. Keep each
+    bwrap parent thread alive until its resident child has exited.
+    """
+    from .bluezone_resident import sessions
+
+    gpus = tuple(gpu_ids)
+    if len(gpus) != 2 or len(set(gpus)) != 2:
+        raise ValueError('A paired sweep requires two distinct GPUs')
+    with _gpu_workers(gpus) as workers, sessions(gpus, resident) as group:
+        def dispatch(measure):
+            pending = {}
+            try:
+                for gpu in gpus:
+                    pending[gpu] = workers[gpu].submit(measure, gpu)
+            finally:
+                # Drain the sibling even when submission or one measurement fails.
+                wait(pending.values())
+            return pending
+
+        yield dispatch, group
+
+
 def run_dual_gpu_screened_sweep(
     combos: Sequence[variant_matrix.VariantCombo],
     *,
@@ -212,8 +247,8 @@ def run_dual_gpu_screened_sweep(
             local_out.append((cid, combo, res))
         return local_out
 
-    with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
-        futs = [pool.submit(_worker, i) for i in range(len(gpus))]
+    with _gpu_workers(gpus) as workers:
+        futs = [workers[gpu].submit(_worker, i) for i, gpu in enumerate(gpus)]
         for fut in as_completed(futs):
             for cid, combo, res in fut.result():
                 results_by_id[cid] = res
@@ -252,8 +287,8 @@ def run_dual_gpu_screened_sweep(
             return out_local
 
         active_slots = [i for i, q in enumerate(cert_queues) if q]
-        with ThreadPoolExecutor(max_workers=len(active_slots)) as pool:
-            for fut in as_completed([pool.submit(_cert_worker, i) for i in active_slots]):
+        with _gpu_workers([gpus[i] for i in active_slots]) as workers:
+            for fut in as_completed([workers[gpus[i]].submit(_cert_worker, i) for i in active_slots]):
                 for cid, cert in fut.result():
                     results_by_id[cid] = cert
                     certified_ids.append(cid)

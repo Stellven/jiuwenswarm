@@ -9,12 +9,13 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from jiuwenswarm.factory import (
-    bluezone_resident as resident, bluezone_screen as screen, engineering_report, gui_kernel_profile,
+    bluezone_resident as resident, bluezone_screen as screen, cdr_fast_build, engineering_report, gui_kernel_profile,
     gui_wave_executor as executor, gui_wave_lab as lab, lab_build,
 )
 
@@ -554,6 +555,7 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     app.mkdir(parents=True)
     binary = app / 'llama-server'
     binary.write_bytes(b'base')
+    binary.chmod(0o755)
     receipt = dict(base, app=str(app), slot=slot.name, executable_sha256=lab_build.sha256_file(binary),
                    status='succeeded', image_built=False)
     monkeypatch.setattr(executor, 'lab_python', lambda *args, **kw: dict(receipt))
@@ -568,10 +570,15 @@ def test_resident_staging_links_once_and_rejects_untrusted_slots(tmp_path, monke
     first, binary1 = executor._stage_build(row, *args, resident=True)
     second, binary2 = executor._stage_build(dict(row, id='two'), *args, resident=True)
     assert binary1 == binary2 and first['resident'] == second['resident']
-    assert links == [(slot, builds / '.one/app', builds / '.one/driver')]
+    assert first['tree_cache_hit'] is False and second['tree_cache_hit'] is True
+    assert binary1 == builds / '.resident' / base['base_commit'] / 'by-tree' / base['head_tree'] / 'llama-server'
+    assert len(links) == 1 and links[0][0] == slot and links[0][2] == builds / '.one/driver'
+    with pytest.raises(ValueError, match='Unadmitted'):
+        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
     receipt['slot'] = '../../outside'
     with pytest.raises(ValueError, match='slot'):
-        executor._stage_build(dict(row, id='three'), *args[:-1], {}, resident=True)
+        changed = dict(base, head_tree='3' * 40)
+        executor._stage_build(dict(row, id='four', source=changed), *args[:-1], {}, resident=True)
 
 
 def test_bad_visit_closes_its_session_and_both_cards_close_on_abort(monkeypatch):
@@ -707,6 +714,8 @@ def test_legacy_wave_keeps_existing_stages(lab_run):
     assert all('screen_ok' not in r for r in rows)
     skipped, = [r for r in rows if 'tier2' not in r['gpu_results']]
     assert skipped['stage1_ok'] and skipped['status'] == 'tier1_only' and skipped['parity'] is None
+    sweep = json.loads((contenders[0]['binary'].parent / 'lab/sweep.json').read_bytes())
+    assert sweep['resident'] is False and 'candidate_sessions' not in sweep
 
 
 @pytest.mark.parametrize('screened', [False, True])
@@ -754,3 +763,243 @@ def test_candidate_log_keeps_both_streams_out_of_driver_json(tmp_path, monkeypat
                        ('measure', binary, 'model', tmp_path, 'left', '1', json.dumps(runtime)),
                        stderr_path=log, timeout=30)
     assert 'kernel 1' in log.read_text() and 'diagnostics' in log.read_text()
+
+
+def test_cdr_paired_workers_keep_separate_parent_threads_and_drain_on_failure(monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+    finished = threading.Event()
+    closed = []
+    monkeypatch.setattr(resident, '_close', lambda worker: closed.append((worker, worker.is_alive(), finished.is_set())))
+    with pytest.raises(ValueError, match='distinct'):
+        with cdr_fast_build.paired_gpu_sweep(['left', 'left'], resident=True):
+            pytest.fail('duplicate device admitted')
+    with pytest.raises(RuntimeError, match='measurement failed'):
+        with cdr_fast_build.paired_gpu_sweep(['left', 'right'], resident=True) as (dispatch, group):
+            def measure(gpu):
+                barrier.wait()
+                thread = threading.current_thread()
+                group.cards[gpu].process = thread
+                return thread
+
+            first = {gpu: f.result() for gpu, f in dispatch(measure).items()}
+            assert first['left'] is not first['right']
+            assert first == {gpu: f.result() for gpu, f in dispatch(measure).items()}
+
+            def fail(gpu):
+                if gpu == 'left':
+                    raise RuntimeError('measurement failed')
+                finished.set()
+
+            dispatch(fail)['left'].result()
+    assert set(closed) == {(worker, True, True) for worker in first.values()}
+    assert all(not worker.is_alive() for worker in first.values())
+
+
+def test_cdr_paired_reuses_weights_across_runtime_arms_and_resets_each_visit(tmp_path, monkeypatch):
+    binary = tmp_path / 'llama-server'
+    driver = tmp_path / resident.DRIVER
+    binary.write_bytes(b'server')
+    driver.write_bytes(b'driver')
+    arm = dict(binary=binary, executable_sha256=lab_build.sha256_file(binary), runtime_libraries={},
+               resident=dict(driver_sha256=lab_build.sha256_file(driver)))
+    starts, stops = [], []
+
+    def start(args, **kwargs):
+        starts.append(args[-1])
+        return SimpleNamespace(stdin=BytesIO(), stdout=BytesIO())
+
+    def read(stdout, *args):
+        stdout.write(b'x')
+        visit = stdout.tell()
+        return dict(samples={}, receipt=dict(contexts=visit, resets=visit, loads=1, load_ms=7 if visit == 1 else 0))
+
+    monkeypatch.setattr(resident, 'lab_command', lambda module, args, **kwargs: args)
+    monkeypatch.setattr(resident.subprocess, 'Popen', start)
+    monkeypatch.setattr(resident, '_read', read)
+    monkeypatch.setattr(resident, '_close', lambda p: stops.append(p) if p else None)
+    devices = {'left': '0', 'right': '1'}
+    with cdr_fast_build.paired_gpu_sweep(devices, resident=True) as (dispatch, group):
+        for tier, lookup, batch, session, visit in [(1, 4, 8, 1, 1), (1, 6, 8, 1, 2),
+                                                    (2, 4, 8, 1, 3), (2, 4, 4, 2, 1)]:
+            candidate = dict(arm, runtime=dict(speculation=dict(mode='ngram-mod', lookup=lookup, batch=batch)))
+            jobs = dispatch(lambda gpu: group.cards[gpu].measure(
+                candidate, dict(model='model', cuda='cuda'), gpu, devices[gpu], tier))
+            for job in jobs.values():
+                _, trace = job.result()
+                assert (trace['session'], trace['contexts'], trace['resets']) == (session, visit, visit)
+    assert sorted(starts) == ['left', 'left', 'right', 'right']
+    assert len({id(p) for p in stops}) == 4
+
+
+@pytest.mark.parametrize('reuse', [True, False])
+def test_paired_cdr_rejects_one_card_mismatch_and_binds_report_to_campaign(lab_run, tmp_path, reuse):
+    from jiuwenswarm.factory.cockpit_adapters import _verified_sweep
+
+    run, contenders, _ = lab_run
+    candidates = [dict(c, resident=dict(driver_sha256='b' * 64), runtime_libraries={})
+                  for c in (contenders[0], contenders[30])]
+    rows = run(candidates, False, reuse=reuse)
+    rejected = next(r for r in rows if r['id'] == 'id31')
+    assert [s['parity'] for s in rejected['gpu_results']['tier1']] == [True, False]
+    assert not rejected['stage1_ok'] and 'tier2' not in rejected['gpu_results']
+    board = dict(campaign_id=tmp_path.name, results=rows)
+    board_file = tmp_path / f'{tmp_path.name}-leaderboard.json'
+    executor.write_json(board_file, board)
+    handoff = dict(continuous_campaign_id='campaign', gpu_ids=['left', 'right'], resident=reuse,
+                   target_profile='bluezone-sm89', model='granite', vram_limit_mib=100,
+                   deliveries=[dict(combo_id=c['id'], gate_policy=c['gate_policy'], resident=c['resident'])
+                               for c in candidates])
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=8))
+    result = dict(kernel_profiles={'id1': {'status': 'completed'}})
+    with pytest.raises(ValueError, match='admitted campaign'):
+        executor._managed_report(tmp_path, 'another', handoff, board, result, 120)
+    executor._managed_report(tmp_path, 'campaign', handoff, board, result, 120)
+    report_path = executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
+    report = json.loads(report_path.read_bytes())
+    assert report['leaderboard_sha256'] == lab_build.sha256_file(board_file)
+    assert report['kernel_profiles'] == result['kernel_profiles']
+    if reuse:
+        assert report['sweep']['stock_sessions'] == 2
+    else:
+        assert 'stock_sessions' not in report['sweep']
+    assert report['sweep']['engine'] == 'cdr_fast_build.paired_gpu_sweep'
+    assert report['results'] == rows
+    view = _verified_sweep(tmp_path, handoff, board, result)
+    assert view == dict(elapsed_s=report['sweep']['elapsed_s'], wave_elapsed_s=120, resident=reuse, profiling=False,
+                        requested=8, measured=2, exact=1, certified=1, report_sha256=result['report_sha256'])
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=2))
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
+    executor.write_json(tmp_path / 'wave-request.json', dict(campaign_id='campaign', deliveries_per_run=8))
+    assert _verified_sweep(tmp_path, handoff, board, dict(result, kernel_profiles={})) is None
+    original = board_file.read_bytes()
+    board_file.write_bytes(original + b' ')
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
+    board_file.write_bytes(original)
+    report_path.write_bytes(b'{}')
+    assert _verified_sweep(tmp_path, handoff, board, result) is None
+    with pytest.raises(ValueError, match='does not match'):
+        executor.campaign_report(tmp_path, 'campaign', result['report_sha256'])
+
+
+def test_scheduler_replan_pause_retains_stage_without_exposing_private_details():
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    pause = {'reason': 'Replan ' + 'a' * 32 + ': private source scope /private/engine'}
+    error = executor.scheduler_failure('batch1', dict(outcome='paused', paused=pause))
+    detail = gui_wave_attempts.failure_details(error)
+    assert detail['stage'] == 'factory' and detail['error_id'] == 'scheduler_replan'
+    assert 'private' not in detail['reason'] and 'a' * 32 not in detail['reason']
+    assert gui_wave_attempts.failure_details('Replan advice only')['error_id'].startswith('unclassified-')
+
+
+@pytest.mark.parametrize('stage,reason', [
+    ('factory', 'Scheduler did not settle wave: Actor model bridge retries exhausted on turn 15'),
+    ('intent', 'Intent Compiler failed: Model bridge unavailable after 5 call(s)'),
+    ('intent', 'Intent Compiler failed: Intent Compiler model API failed: Error code: 502 - model_transport_failed'),
+])
+def test_model_bridge_outage_preserves_stage_and_redacts_worker_text(stage, reason):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    detail = gui_wave_attempts.failure_details(reason + ': private route /private/engine', stage=stage)
+    assert detail['stage'] == stage and detail['error_id'] == 'model_bridge_unavailable'
+    assert 'private' not in detail['reason']
+
+
+@pytest.mark.parametrize('stage,run_id', [
+    ('intent', 'intent-20261217T000044Z-cfea09'),
+    ('planner', 'plan-20261217T000044Z-abcdef'),
+])
+def test_failed_stage_receipt_keeps_specific_model_diagnostic(tmp_path, monkeypatch, stage, run_id):
+    from jiuwenswarm.factory import gui_wave_attempts
+
+    async def failed_stage(spec, directory, *, on_stage):
+        on_stage(stage, run_id)
+        run = directory / run_id
+        run.mkdir()
+        status = dict(state='failed', error='Error code: 502 - model_transport_failed /private/route')
+        executor.write_json(run / 'status.json', status)
+        executor._phase_succeeded(status, stage.title())
+
+    request, output = tmp_path / 'wave-request.json', tmp_path / 'wave-result.json'
+    executor.write_json(request, dict(wave_id='wave', campaign_id='campaign', iteration=1, attempt_id='attempt'))
+    monkeypatch.setattr(executor, 'execute_wave', failed_stage)
+    monkeypatch.setattr(sys, 'argv', ['worker', str(request), str(output)])
+    assert executor.main() == 1
+    result = executor.read_object(output)
+    assert result['status'] == 'failed' and result['stage'] == stage
+    assert result['error_id'] == 'model_bridge_unavailable'
+    assert result['error'] == gui_wave_attempts.failed_result(result)['reason']
+    assert 'private' not in output.read_text()
+
+
+@pytest.mark.parametrize('configured', [None, 'configured-actor'])
+def test_resident_worker_uses_configured_actor_or_default(tmp_path, monkeypatch, configured):
+    if configured is None:
+        monkeypatch.delenv('FACTORY_ACTOR_MODEL', raising=False)
+    else:
+        monkeypatch.setenv('FACTORY_ACTOR_MODEL', configured)
+    monkeypatch.setenv('FACTORY_REVIEW_MODEL', 'independent-reviewer')
+    expected = configured or executor.ACTOR_MODEL
+    worker = executor.WaveExecutor(tmp_path)
+    campaign = dict(campaign_id='crun-123456789abc')
+    spec = dict(target_profile='bluezone-sm89', bluezone_resident=True)
+    script = """
+import json, os, sys
+from pathlib import Path
+wave = json.loads(Path(sys.argv[1]).read_text())['wave_id']
+Path(sys.argv[2]).write_text(json.dumps(dict(status='awaiting_lifecycle', wave_id=wave)))
+print(os.environ['FACTORY_ACTOR_MODEL'], os.environ['FACTORY_REVIEW_MODEL'])
+"""
+    worker.run(campaign, 1, spec, [sys.executable, '-c', script])
+    log = tmp_path / 'gui-wave-crun-123456789abc-iter1' / 'worker.log'
+    assert log.read_text().strip() == f'{expected} independent-reviewer'
+    assert executor._worker_environment()['FACTORY_ACTOR_MODEL'] == expected
+    assert executor._worker_environment(fresh=True).get('FACTORY_ACTOR_MODEL') == configured
+    assert executor._worker_environment(release=True)['FACTORY_ACTOR_MODEL'] == executor.ACTOR_MODEL
+
+
+def test_managed_resident_campaign_propagates_only_on_bluezone():
+    from jiuwenswarm.factory.cockpit_adapters import ContinuousRunController
+
+    observed = []
+
+    def record(_campaign, _index, spec):
+        observed.append(spec)
+        return dict(status='completed')
+
+    controller = ContinuousRunController(iteration_runner=record)
+    request = dict(prompt='Optimize Granite', target_profile='bluezone-sm89', iterations_k=1,
+                   dimension_shape='4x1x2', deliveries_per_run=8, bluezone_resident=True,
+                   profile_tier='auto', finalists=1)
+    campaign = controller.start_campaign(request)
+    controller.wait_for_campaign(campaign['campaign_id'], timeout=5)
+    spec, = observed
+    assert spec['bluezone_resident'] and spec['deliveries_per_run'] == 8
+    assert spec['profiling'] == dict(profile_tier='auto', finalists=1, strict=False)
+    for change in (dict(bluezone_resident='1'), dict(target_profile='spark-gb10', profile_tier='off')):
+        with pytest.raises(ValueError, match='Weight reuse'):
+            controller.start_campaign({**request, **change})
+
+
+def test_bluezone_discovery_keeps_explicit_tool_pins_and_versioned_mounts(tmp_path, monkeypatch):
+    from jiuwenswarm.factory import kernel_counters, kernel_profile
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('PATH', '')
+    monkeypatch.delenv('FACTORY_LAB_NSYS_BIN', raising=False)
+    base = tmp_path / '.local/opt/bluezone-nsight/opt/nvidia/nsight-systems'
+    monkeypatch.setattr(gui_kernel_profile, '_nsight_prefixes', lambda: [base.parent])
+    for version in ['2026.2', '2026.10', 'unknown']:
+        tool = base / version / 'bin/nsys'
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b'nsys')
+        tool.chmod(0o755)
+    tools, mounts = gui_kernel_profile._tools('tier3a')
+    assert tools == {'nsys': str(base / '2026.10/bin/nsys')}
+    assert mounts == [base / '2026.10']
+    monkeypatch.setenv('FACTORY_LAB_NSYS_BIN', str(tmp_path / 'missing'))
+    assert gui_kernel_profile._tools('tier3a') == ({}, [])
+    monkeypatch.setattr(kernel_profile, 'tool', lambda name: None)
+    monkeypatch.setattr(kernel_counters, 'access', lambda: 'admin_only')
+    result = kernel_counters.collect({}, [], {}, '', {}, tmp_path, 5)
+    assert result['reason'] == 'counter_permission_denied' and not result['tool_available']

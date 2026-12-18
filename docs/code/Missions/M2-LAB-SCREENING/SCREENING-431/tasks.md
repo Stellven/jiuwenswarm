@@ -1,5 +1,26 @@
 # Verification record · 2026-12-16
 
+## CDR paired sweep after #443 · AC-007 and AC-008
+
+The follow-up branch uses M2 `ea39dde5`, including #443, #441, #457 and #463. The managed launch selects the staged Granite-4.0-H-Tiny Q4_K_M pack, keeps the Lab's f16 KV default, and requests automatic diagnostics and weight reuse. The Fresh and Release routes have separate evidence contracts. The shared eight-delivery run for #462 is pending deployment.
+
+### Isolated preflight history
+
+- The original two-delivery run `gui-wave-crun-c92eaf94aaff-iter1` used a private target fixture before #457. The source checker could not match the operator JSON digest with the Markdown document locked by Intent. No build ran. Replaying the retained 5,308-byte document in an isolated store verified the original hash, artifact link and claim coverage after the fix. That replay only exercises the evidence check.
+- On #457, `gui-wave-crun-eb350aff6bac-iter1` used the bundled Granite target from Cockpit. The real source checker and independent inspection verdict passed. The Scheduler paused for a replan because a whole MoE fusion required more than the assigned weighted reduction site. Neither delivery reached the Lab. The new replan diagnostic preserves this pause. The managed resident objective now asks the Planner to match the method to the entire assigned region and identify verifiable changes per lane.
+- On #463, the launcher moved the resident checkbox into Advanced Overrides. A read-only browser check matched the selected model, pack, shape, budget and diagnostics to the previous request. Selecting an explicit weight or KV override suppressed the resident field.
+- The next run `gui-wave-crun-87cbaa8e4321-iter1` passed Intent, Planner and the independent engine inspection. Two integration lanes reached source review. A one-column input can occur in prefill, so the reviewers required proof of a generation-only dispatch. During repair the configured model route returned HTTP 502 after five attempts. Neither candidate reached a GPU. The managed objective now asks for a generation-aware caller or a site already restricted to generation. Model transport failures and replans produce separate sanitized diagnostics. Neither can grant admission.
+- Two later managed attempts, `gui-wave-crun-ab27d54726b0-iter1` and `gui-wave-crun-d1c71fe263ac-iter1`, stopped during the first Intent round with HTTP 502 (`model_transport_failed`). Both recorded 0/2 builds and 0/2 paired measurements. The second attempt confirmed that the terminal view cleared the running acknowledgement. It also exposed a generic stage failure overriding the transport reason. The final reader classified both retained stage files as `model_bridge_unavailable`. Regression tests cover the worker result for both Intent and Planner. The original failed attempts remain unchanged.
+- In the isolated UI the default Bluezone preset was 4×2×4 with N=32. Changing N alone left the shape unchanged. The new 4×1×2 preset produced the expected request preview with the Granite Q4_K_M pack, one iteration, N=8, resident mode and automatic winner diagnostics. Explicit quantization or KV overrides hid the managed setting. No eight-candidate request was submitted.
+
+**Still open.** No isolated run reached paired Lab measurements. There is no new `lab-report.json`, report hash, token comparison, throughput, memory-release measurement or live Nsight trace. Retry the private two-candidate run after model access recovers. The shared eight-candidate acceptance requires a separate deployed M2 run.
+
+### Automated verification
+
+On a private Linux copy with GPUs disabled, the 22-file Factory selection passed 465 tests, the wider regression selection passed 330 and the Cockpit and catalog selection passed 12. These selections overlap. The browser replay and opt-in gate passed four tests with one live test skipped. TypeScript, Vite, both paired Lab component tests, the Cockpit model tests and the CDR heatmap tests passed.
+
+## Historical baselines from #443
+
 Branch `feat/bluezone-fast-screen-431` was rebased onto M2 `ffbeda61be656bdadfa8ed57c2b608d2ae92092c` with the Cockpit changes from #438 and #440. Both features are disabled by default.
 
 The paired Top-32 comparison, matrix measurements and 657 offline tests below used M2 `582af0a1039ff1a17519ff3e1c4ebfbe7a7933f1` before the rebase. The initial instrumented baseline, compatibility trials and pilot runs used `285410aec564ebcbf68d1d64c7f59ef6a2faa641`. See the PR checks for validation against the rebased tree.

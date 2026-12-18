@@ -28,6 +28,7 @@ interface CdrWaveIntakeCardProps {
 }
 
 const PRESET_SHAPES = ['4x2x2', '8x2x4', '1x2x8'] as const;
+const BLUEZONE_SHAPES = ['4x1x2', ...PRESET_SHAPES] as const;
 const PRESET_ITERATIONS = [4, 8, 12, 16] as const;
 const FRESH_BLUEZONE_PROMPT =
   'Improve Granite-4.0-H-Tiny Q4_K_M decode throughput on Bluezone with f16 KV and exact greedy parity.';
@@ -91,6 +92,9 @@ export function CdrWaveIntakeCard({
   const [regSubmitting, setRegSubmitting] = useState<boolean>(false);
   const [regMessage, setRegMessage] = useState<{ tone: 'idle' | 'ok' | 'err'; text: string }>({ tone: 'idle', text: '' });
   const [profileTier, setProfileTier] = useState<'off' | 'tier3a' | 'auto' | 'tier3b'>('off');
+  const [reuseWeights, setReuseWeights] = useState(false);
+  const managedBluezone = continuousMode && targetProfile === 'bluezone-sm89' && weightQuant === 'auto' && kvCache === 'auto';
+  const resident = managedBluezone && reuseWeights;
   const [finalists, setFinalists] = useState<1 | 3>(1);
   const profiling = targetProfile === 'bluezone-sm89' && profileTier !== 'off'
     ? { profile_tier: profileTier, finalists }
@@ -99,7 +103,11 @@ export function CdrWaveIntakeCard({
   const [stopping, setStopping] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const [submitState, setSubmitState] = useState<{ tone: 'idle' | 'ok' | 'info' | 'err'; message: string }>({
+  const [submitState, setSubmitState] = useState<{
+    tone: 'idle' | 'ok' | 'info' | 'err';
+    message: string;
+    startedCampaignId?: string;
+  }>({
     tone: 'idle',
     message: '',
   });
@@ -342,10 +350,11 @@ export function CdrWaveIntakeCard({
     if (kvCache !== 'auto') count += 1;
     if (parentWinner) count += 1;
     if (profileTier !== 'off') count += 1;
+    if (resident) count += 1;
     const defaultShape = PROMPT_PRESETS[targetProfile]?.shape ?? '4x2x4';
     if (dimensionShape.trim() !== defaultShape) count += 1;
     return count;
-  }, [dimensionShape, kvCache, parentWinner, profileTier, targetProfile, weightQuant]);
+  }, [dimensionShape, kvCache, parentWinner, profileTier, resident, targetProfile, weightQuant]);
 
   const applyPreset = (profile: HardwareProfileId) => {
     const preset = PROMPT_PRESETS[profile];
@@ -408,6 +417,7 @@ export function CdrWaveIntakeCard({
         deliveries_per_run: deliveriesPerRun,
         total_deliveries_budget: iterationsK * deliveriesPerRun,
         ...profiling,
+        ...(resident ? { bluezone_resident: true } : {}),
         carry_over_best: carryOverBest,
         ...(weightQuant !== 'auto' ? { weight_quant: weightQuant } : {}),
         ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
@@ -415,7 +425,7 @@ export function CdrWaveIntakeCard({
         iterations_2_to_k_parent_winner: carryOverBest ? 'latest' : parentWinner || null,
       },
     };
-  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, selectedModelId, shapeSummary, targetProfile, weightQuant]);
+  }, [activeModel, activePack, carryOverBest, continuousMode, deliveriesPerRun, dimensionShape, iterationsK, kvCache, parentWinner, profiling, prompt, resident, selectedModelId, shapeSummary, targetProfile, weightQuant]);
 
   const handleCopyJson = async () => {
     try {
@@ -516,6 +526,11 @@ export function CdrWaveIntakeCard({
                 ...(kvCache !== 'auto' ? { kv_cache: kvCache } : {}),
                 ...(selectedModelId ? { model_id: selectedModelId } : {}),
                 ...(selectedPackId ? { pack_id: selectedPackId } : {}),
+                ...(resident ? {
+                  bluezone_resident: true,
+                  ...(activeModel ? { model_id: activeModel.model_id } : {}),
+                  ...(activePack ? { pack_id: activePack.pack_id } : {}),
+                } : {}),
               }),
           dimension_shape: freshBluezone ? freshMatrix : intentPayload.dimension_shape,
           carry_over_best: carryOver,
@@ -527,7 +542,8 @@ export function CdrWaveIntakeCard({
         setLocalCampaign(res.campaign);
         setSubmitState({
           tone: 'ok',
-          message: `Continuous Run ${res.campaign.campaign_id} started: Iteration ${res.campaign.current_iteration} / ${res.campaign.iterations_k} (${res.campaign.status}).`,
+          startedCampaignId: res.campaign.campaign_id,
+          message: '',
         });
         return;
       }
@@ -1376,9 +1392,11 @@ export function CdrWaveIntakeCard({
               </div>
 
               <label style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>
-                Dimension Shape Override (C × D × R) <span style={{ fontWeight: 500, color: '#64748b' }}>(auto-selected from N)</span>
+                Dimension Shape Override (C × D × R) {continuousMode && (
+                  <span style={{ fontWeight: 500, color: '#64748b' }}>(set separately from N)</span>
+                )}
                 <div style={{ display: 'flex', gap: 4, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {PRESET_SHAPES.map((s) => (
+                  {(managedBluezone ? BLUEZONE_SHAPES : PRESET_SHAPES).map((s) => (
                     <button
                       key={s}
                       type="button"
@@ -1435,6 +1453,12 @@ export function CdrWaveIntakeCard({
 
               {continuousMode && targetProfile === 'bluezone-sm89' && (
                 <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 11 }}>
+                  {managedBluezone && (
+                    <label style={{ fontWeight: 700, color: '#334155' }}>
+                      <input type="checkbox" checked={reuseWeights} data-testid="bluezone-resident"
+                        onChange={(event) => setReuseWeights(event.target.checked)} /> Reuse weights on each GPU
+                    </label>
+                  )}
                   <label style={{ fontWeight: 700, color: '#334155' }}>
                     GPU diagnostics after scoring{' '}
                     <select
@@ -1577,7 +1601,10 @@ export function CdrWaveIntakeCard({
                       : 'var(--ck-amber)',
               }}
             >
-              {submitState.message}
+              {submitState.startedCampaignId && activeCampaign?.campaign_id === submitState.startedCampaignId
+                && activeCampaign.status === 'running'
+                ? `Continuous Run ${activeCampaign.campaign_id} started: Iteration ${activeCampaign.current_iteration} / ${activeCampaign.iterations_k} (${activeCampaign.status}).`
+                : submitState.message}
             </span>
           </div>
         </div>

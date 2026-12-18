@@ -698,8 +698,8 @@ def _decision_history(host, task_id, graph):
         for row in checks_for(host, task_id, key):
             if 'subjects' not in row or row['state'] != 'finished':
                 continue
+            count = row['outcome'] + '_count'
             if row['output'] == 'node':
-                count = row['outcome'] + '_count'
                 verdicts[count] = verdicts.get(count, 0) + 1
                 verdicts['records'].append(dict(id=row['obs_id'], verdict=row['outcome'],
                                                 reason=row.get('reason'),
@@ -708,7 +708,8 @@ def _decision_history(host, task_id, graph):
             cc = row['output'].removeprefix('cc:')
             pin = bindings.get(row['binding'], {}).get(cc, {})
             summary = counts.setdefault(cc, dict(pass_count=0, fail_count=0, error_count=0, releases=[]))
-            summary[row['outcome'] + '_count'] += 1
+            # A newer review can supersede an in-flight capsule check.
+            summary[count] = summary.get(count, 0) + 1
             release = dict(release=row.get('release') or pin.get('release'), version=pin.get('version'))
             if release not in summary['releases']:
                 summary['releases'].append(release)
