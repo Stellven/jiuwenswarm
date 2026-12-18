@@ -168,7 +168,13 @@ def _cockpit_report(store, task_id, rid, observation, package):
     received, envelope = lab_report_custody.read_received_report(
         store, task_id, rid, observation, pin_envelope=bool(_managed_engine(package, report)),
     )
-    lab_mailbox.check_report_destination(rid, package, envelope['body'])
+    body = envelope['body']
+    # Legacy packages may predate the task ID recorded by Lab. Always check
+    # request and package IDs, and compare the task ID whenever it was sealed.
+    if ('lab_task_id' in body and not report.get('v2_request_id')
+            and 'lab_task_id' not in (package.get('lab_task') or {})):
+        body = {k: v for k, v in body.items() if k != 'lab_task_id'}
+    lab_mailbox.check_report_destination(rid, package, body)
     return received, envelope
 
 

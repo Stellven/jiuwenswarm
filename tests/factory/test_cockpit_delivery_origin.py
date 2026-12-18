@@ -98,7 +98,8 @@ def test_request_detail_uses_the_received_envelope_and_verdict(tmp_path):
     assert preliminary['valid'] is None
     assert not preliminary['custody_available']
 
-    received_body = dict(raw, summary='first received report')
+    # The historical sealed package has no Lab task ID, but the received body does.
+    received_body = dict(raw, lab_task_id='legacy-task', summary='first received report')
     with Store(factory_dir) as store:
         store.create_task(dict(task_id='task-A', objective='Exercise custody'))
         store.put_artifact('task-A', 'lab-package:package-A2', json.dumps(pkg).encode(), 'application/json', None)
