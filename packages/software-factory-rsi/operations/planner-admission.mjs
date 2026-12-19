@@ -87,9 +87,13 @@ async function reconcile(store, factory, settings) {
   }
 }
 
+export function recordedEvidence(settings,defect) {
+  return runner(settings,'diagnosis-evidence',{defect});
+}
+
 export async function correctionEvidence(settings,controller,config,defect) {
   let evidence;
-  try { evidence=await runner(settings,'diagnosis-evidence',{defect}); }
+  try { evidence=await recordedEvidence(settings,defect); }
   catch(error) {
     return {run_id:defect.run_id,run:[],gap:'Check the archived run and accepted graph: '+error.message};
   }

@@ -49,3 +49,13 @@ On 2026-12-17, candidate `9062394c` with the isolated RSI autonomy changes, WSL 
 On the same isolated candidate, Windows Node 24.22.3, ran `node --test packages/software-factory-rsi/operations/planner-owner-trial.test.mjs`. Four offline tests passed. The standard dispatcher, controller and provider journal charged one simulated response on retry. A private Git patch linked back to the restricted receipt. A mismatched revision, missing metering receipt, unauthorized file, candidate substitution and attempted admission all failed. The Python/TLC boundary and provider replies are fixtures.
 
 The Bluezone owner regression used Python 3.12, Node 24, private HOME, Java 21 and the existing TLC jar. The native product overlay ran `python -B -m pytest -o addopts= -p no:cacheprovider -q -rs --tb=short` against `test_rsi_scheduler_change.py`, `test_rsi_cc_requests.py` and `test_rsi_cc_flow.py` with 16 passing and the digest-pinned runner-image case skipped. Three shuffled blind-owner fixtures passed in a private checkout of `ff5d4c88` with the candidate read-only adapter overlay. The three opt-in live owner cases were skipped without additional model calls.
+
+## AC5. Recorded Scheduler trials, December 18, 2026
+
+Using WSL Ubuntu 24.04, Python 3.12.3 and Node 24.21.0 with Java 17, TLC 1.7.4 and Bubblewrap 0.9.0, the following checks passed on `undefined`.
+
+```sh
+python -B -m pytest -p no:cacheprovider -o addopts= -q --tb=short tests/factory/test_rsi_scheduler_change.py tests/factory/test_rsi_planner_admission.py::test_uncorrected_component_evidence_comes_from_the_host
+```
+
+Five cases passed. The two private Studio handoffs routed the CC and Scheduler faults separately. The Scheduler verified the 9, 14 and 12 record fixtures. Direct and Granite case retries rejected changes to the revision, source and graph. Import and execution saw neither the environment canary nor the outside file. Missing Bubblewrap prevented execution. No change was activated.

@@ -3,7 +3,7 @@ import {artifact} from '../integrations/m2/assess.js';
 import {digest} from '../rsi/records/index.js';
 import {sendDiagnosisProposal} from './cc-handoff.mjs';
 import {createOptimization} from './optimization-cc.mjs';
-import {routeSchedulerChange} from './scheduler-change.mjs';
+import {routeSchedulerChange,validateRetainedTrial} from './scheduler-change.mjs';
 import {trialModel} from './trial-model.mjs';
 import {inspectPlannerOwnerRequest,trialPlannerOwnerRequest} from './planner-admission.mjs';
 import {engineSourceQuery} from './engine-improvement-guide.mjs';
@@ -234,7 +234,15 @@ export async function dispatchCapabilityStrategy(c,event,{
     action,strategy,proposal_ref:event.ref,evidence_ref:event.evidence_ref,
   },[event.ref,event.evidence_ref],authorized);
   const prior=read(c,key+'/result');
-  if (prior) return {...prior.result,action,request_ref:request.ref,result_ref:prior.ref};
+  if (prior) {
+    // A case retry must pass the same evidence checks as a direct Scheduler retry.
+    if (action==='scheduler_change' && prior.result.status!=='requested') {
+      const receipt=await validateRetainedTrial(c,prior.result.owner_request,prior.result.owner_result);
+      if (receipt.run_id!==event.native_factory_run_id || receipt.status!==prior.result.status)
+        throw Error('Scheduler trial differs from the retained case or native run');
+    }
+    return {...prior.result,action,request_ref:request.ref,result_ref:prior.ref};
+  }
   const pending=reason=>({state:reason,action,status:'pending',request_ref:request.ref});
   let result;
   if (action==='prediction_cc') {

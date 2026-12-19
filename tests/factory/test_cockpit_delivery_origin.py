@@ -2,6 +2,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from jiuwenswarm.factory import lab_mailbox
 from jiuwenswarm.factory.cockpit_adapters import CockpitAggregator, FactoryLoopAdapter, LabBridgeAdapter
 from jiuwenswarm.factory.lab_agent import LabAgent
@@ -96,7 +98,8 @@ def test_request_detail_uses_the_received_envelope_and_verdict(tmp_path):
     assert preliminary['valid'] is None
     assert not preliminary['custody_available']
 
-    received_body = dict(raw, summary='first received report')
+    # The historical sealed package has no Lab task ID, but the received body does.
+    received_body = dict(raw, lab_task_id='legacy-task', summary='first received report')
     with Store(factory_dir) as store:
         store.create_task(dict(task_id='task-A', objective='Exercise custody'))
         store.put_artifact('task-A', 'lab-package:package-A2', json.dumps(pkg).encode(), 'application/json', None)
@@ -116,6 +119,57 @@ def test_request_detail_uses_the_received_envelope_and_verdict(tmp_path):
         store.append_observation('task-A', dict(kind='lab_request', obs_id=rid + ':request',
                                                 values=dict(request_id=rid, package_id='other-package')))
     assert adapter.get_request_detail(rid, factory_adapter=owner)['valid'] is None
+
+
+@pytest.mark.parametrize(('managed', 'compiled'), [(True, False), (False, True), (True, True)])
+def test_cockpit_lists_only_reports_matching_manager_custody(tmp_path, managed, compiled):
+    task_id, package_id, engine = 'task-A', 'labpkg-a', 'a' * 64
+    package = dict(package_id=package_id, origin=dict(task_id=task_id), release=dict(digest='b' * 64))
+    values = dict(package_id=package_id, outcome='completed', valid=True, verdict='pass', problems=[])
+    results = [dict(test_id='aggregate', arm='candidate', metric='decode_rate', value=52.4, unit='tokens/s')]
+    if managed:
+        package['contract'] = dict(sha256='c' * 64, document={'extensions': {
+            'factory.engine-experiment': {'executable_sha256': engine},
+        }})
+        values.update(contract_sha256='c' * 64, release_digest='b' * 64, results=results)
+    if compiled:
+        package['lab_task'] = dict(extensions={'factory.lab-package-v2': {'engine_id': engine}})
+        values.update(v2_request_id='labreq-' + 'd' * 24, engine_id=engine)
+
+    mailbox = lab_mailbox.Mailbox(tmp_path / 'mailbox')
+    expected = {}
+    with Store(tmp_path) as store:
+        store.create_task(dict(task_id=task_id, objective='Check report custody'))
+        store.put_artifact(task_id, 'lab-package:' + package_id, json.dumps(package).encode(), 'application/json', None)
+        for index, pin in enumerate(('mismatch', 'missing', 'match')):
+            rid = f'labreq-{index:024x}'
+            mailbox.open_request(rid, package)
+            mailbox.post(rid, 'factory', 'request')
+            mailbox.post(rid, 'lab', 'accepted')
+            body = dict(request_id=rid, package_id=package_id, outcome='completed', results=results)
+            message = mailbox.post(rid, 'lab', 'report', body)
+            encoded = (lab_mailbox.canonical(message) + '\n').encode()
+            aid = rid + ':report.json'
+            artifact = store.put_artifact(task_id, aid, encoded, 'application/json', None)
+            report = dict(values, request_id=rid)
+            if pin != 'missing':
+                report['report_sha256'] = artifact['sha256'] if pin == 'match' else '0' * 64
+            if pin == 'match' or (pin == 'missing' and not compiled):
+                expected[rid] = artifact['sha256']
+            store.append_observation(task_id, dict(kind='lab_report', obs_id=rid + ':report',
+                                                   values=report, source_artifacts=[aid]))
+
+    factory = FactoryLoopAdapter(extra_store_dirs=[tmp_path])
+    lab = LabBridgeAdapter(manager_url='', mailbox_dir=tmp_path / 'offline')
+    deliveries, listed = factory._inspect_store_run('run-A', tmp_path, task_id, {})
+    assert {row['lab_request_id']: row['report_sha256'] for row in deliveries} == expected
+    assert {row['request_id']: row['report_sha256'] for row in listed} == expected
+    for row in listed:
+        detail = lab.get_request_detail(row['request_id'], factory_adapter=factory)
+        assert row['custody_available'] and detail['custody_available']
+        assert row['report_sha256'] == detail['report_sha256']
+        assert row['metrics']['decode_rate'] == detail['metrics']['decode_rate'] == 52.4
+    assert lab.get_request_detail('labreq-' + '0' * 24, factory_adapter=factory) is None
 
 
 def test_cockpit_ignores_a_sibling_report_in_a_legacy_mailbox(tmp_path):

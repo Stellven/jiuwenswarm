@@ -23,8 +23,8 @@ def _stored_receipt(manager, task, rid):
     return read_received_report(store, task, rid, observation)
 
 
-def read_received_report(store, task, rid, observation):
-    """Read the verified stored envelope linked by this Manager observation."""
+def read_received_report(store, task, rid, observation, *, pin_envelope=False):
+    """Read the Manager observation, using the exact envelope digest when required by RSI."""
     aid = rid + ':report.json'
     values = observation['values']
     if observation['kind'] != 'lab_report' or values['request_id'] != rid or aid not in observation['source_artifacts']:
@@ -34,11 +34,15 @@ def read_received_report(store, task, rid, observation):
     if envelope['request_id'] != rid or envelope['type'] != 'report' or envelope['sender'] != 'lab':
         raise ValueError('Stored envelope differs from the received Lab report')
     body = envelope['body']
-    digest = hashlib.sha256(canonical(body).encode()).hexdigest()
+    if not isinstance(body, dict):
+        raise ValueError('Stored Lab report body must be an object')
+    if values.get('v2_request_id') or pin_envelope:
+        digest = hashlib.sha256(encoded).hexdigest()
+    else:
+        digest = hashlib.sha256(canonical(body).encode()).hexdigest()
     if values.get('v2_request_id'):
         # The compiled Lab Manager receipt pins the actual envelope bytes and
         # retains attachment IDs in the observation's evidence inventory.
-        digest = hashlib.sha256(encoded).hexdigest()
         if digest != values.get('report_sha256') or body.get('package_id') != values.get('package_id'):
             raise ValueError('Stored compiled report differs from the Manager receipt')
         refs = []
@@ -51,6 +55,9 @@ def read_received_report(store, task, rid, observation):
                 raise ValueError('Stored compiled attachment differs from the Manager receipt')
             refs.append(dict(ref, artifact_id=artifact_id))
         values = {**values, **{k: body[k] for k in ('results', 'checks', 'not_run') if k in body}, 'files': refs}
+    elif pin_envelope and values.get('report_sha256', digest) != digest:
+        # Older managed observations can lack a pin. Never replace a conflicting one.
+        raise ValueError('Stored report differs from the Manager receipt')
     return dict(request_id=rid, state='reported', published=True, valid=values['valid'], problems=values['problems'],
                 evidence_id=observation['obs_id'], report=values, report_message_id=envelope['id'],
                 report_artifact_id=aid, report_sha256=digest), envelope
