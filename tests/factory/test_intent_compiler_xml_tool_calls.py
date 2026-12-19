@@ -133,3 +133,36 @@ def test_xml_tool_action_handles_capitalized_aliases_and_nested_parameter_tags()
 
     r3 = '<tool_call><function=Inspect><parameter><parameter=Type>layer-compute</parameter></function></tool_call>'
     assert ic._tool_action(r3) == ('inspect_types', ['layer-compute'], False)
+
+    r4 = '<tool_call><function=invoke><parameter=get_inspect_types>["layer-compute", "telemetry"]</parameter></function></tool_call>'
+    assert ic._tool_action(r4) == ('inspect_types', ['layer-compute', 'telemetry'], False)
+
+
+def test_hydrate_small_chunked_docs_pre_reads_only_small_tier1_docs(tmp_path, monkeypatch):
+    extracted = tmp_path / 'extracted_docs'
+    extracted.mkdir()
+    (extracted / 'small-doc.chunks.json').write_text(
+        '{"doc_id": "cuda-op-profile", "char_count": 5308, "chunks": [{"chunk_id": "C1", "char_count": 5308}]}',
+        encoding='utf-8',
+    )
+    (extracted / 'huge-doc.chunks.json').write_text(
+        '{"doc_id": "huge-spec", "char_count": 90000, "chunks": [{"chunk_id": "C1", "char_count": 90000}]}',
+        encoding='utf-8',
+    )
+    seen = []
+
+    class _Proc:
+        returncode = 0
+        stdout = 'CHUNK C1 CONTENT'
+        stderr = ''
+
+    def fake_run_cli(args, *, onto):
+        seen.append(args)
+        return _Proc()
+
+    monkeypatch.setattr(ic, '_run_cli', fake_run_cli)
+    results = ic._hydrate_small_chunked_docs(tmp_path, tmp_path)
+    assert len(results) == 1
+    assert seen == [['read-doc', '--work-dir', str(tmp_path), 'cuda-op-profile', '--chunk=C1']]
+    assert results[0][0]['ok'] is True
+    assert results[0][1] == 'CHUNK C1 CONTENT'
