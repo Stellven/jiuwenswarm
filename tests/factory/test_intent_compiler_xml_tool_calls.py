@@ -166,3 +166,16 @@ def test_hydrate_small_chunked_docs_pre_reads_only_small_tier1_docs(tmp_path, mo
     assert seen == [['read-doc', '--work-dir', str(tmp_path), 'cuda-op-profile', '--chunk=C1']]
     assert results[0][0]['ok'] is True
     assert results[0][1] == 'CHUNK C1 CONTENT'
+
+
+def test_configured_max_rounds_reads_env_and_clamps(monkeypatch):
+    monkeypatch.delenv('FACTORY_INTENT_MAX_ROUNDS', raising=False)
+    assert ic.configured_max_rounds() == 3
+    monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '5')
+    assert ic.configured_max_rounds() == 5
+    monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '99')
+    assert ic.configured_max_rounds() == 10
+    monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', '0')
+    assert ic.configured_max_rounds() == 1
+    monkeypatch.setenv('FACTORY_INTENT_MAX_ROUNDS', 'abc')
+    assert ic.configured_max_rounds() == 3
