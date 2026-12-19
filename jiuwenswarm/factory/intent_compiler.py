@@ -1960,6 +1960,12 @@ def _xml_tool_action(reply: str) -> tuple[str, Any, Any] | None:
             if action_param in ('inspect_types', 'read_doc', 'check_digest'):
                 kind = action_param
                 params = [(k, v) for k, v in params if k != 'action']
+            elif len(params) == 1:
+                key_alias = _XML_KIND_ALIASES.get(params[0][0].removeprefix('get_'), '')
+                if key_alias in ('inspect_types', 'read_doc', 'check_digest'):
+                    kind = key_alias
+                else:
+                    continue
             else:
                 continue
         if not params:
@@ -2105,6 +2111,56 @@ def _run_tool(
         proc = _run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto)
         results.append(result(' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr))
     return results
+
+
+MAX_PREHYDRATE_CHUNKS = 4
+MAX_PREHYDRATE_CHARS = 24000
+
+
+def _hydrate_small_chunked_docs(
+    run_dir: Path,
+    onto: Path,
+    *,
+    scrub: Callable[[Any], Any] = public_value,
+) -> list[tuple[dict[str, Any], str]]:
+    """Pre-read small Tier-1 chunked docs via official read-doc CLI so models see full context on Round 1."""
+    extracted = run_dir / 'extracted_docs'
+    if not extracted.is_dir():
+        return []
+    hydrated: list[tuple[dict[str, Any], str]] = []
+    for path in sorted(extracted.glob('*.chunks.json')):
+        try:
+            meta = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        doc_id = meta.get('doc_id')
+        chunks = meta.get('chunks')
+        char_count = meta.get('char_count')
+        if (
+            not isinstance(doc_id, str)
+            or not RESOURCE_ID.fullmatch(doc_id)
+            or not isinstance(chunks, list)
+            or not (1 <= len(chunks) <= MAX_PREHYDRATE_CHUNKS)
+        ):
+            continue
+        chunk_ids = [c.get('chunk_id') for c in chunks if isinstance(c, dict) and isinstance(c.get('chunk_id'), str)]
+        if len(chunk_ids) != len(chunks):
+            continue
+        total_chars = char_count if isinstance(char_count, int) else sum(
+            int(c.get('char_count') or len(str(c.get('text') or ''))) for c in chunks
+        )
+        if total_chars > MAX_PREHYDRATE_CHARS:
+            continue
+        chunk_arg = ','.join(chunk_ids)
+        args = [doc_id, f'--chunk={chunk_arg}']
+        proc = _run_cli(['read-doc', '--work-dir', str(run_dir), *args], onto=onto)
+        call, output = _tool_result('read_doc', ' '.join(args), proc.returncode == 0, proc.stdout + proc.stderr, scrub=scrub)
+        call['round'] = 0
+        call['reason'] = 'prehydrate_small_tier1_doc'
+        hydrated.append((call, output))
+    return hydrated
 
 
 def _parse_ground_clarification(stderr_text: str) -> dict[str, Any] | None:
@@ -2932,6 +2988,17 @@ async def compile_intent(
             record['resource_notes'] = notes
             _append_tool_context(tool_context, '## User resource notes\n' + yaml.safe_dump(notes, allow_unicode=True))
         chunked_docs = any((run.directory / 'extracted_docs').glob('*.chunks.json'))
+        if chunked_docs and rounds > 0:
+            pre_reads = await _run_in_thread(
+                _hydrate_small_chunked_docs, run.directory, onto, scrub=run.scrub,
+            )
+            for call, output in pre_reads:
+                record['tool_calls'].append(call)
+                run.emit('intent.doc_read', task_id=request_id, round=0, call=call)
+                if call.get('ok'):
+                    note_body = output.strip() or str(call.get('output_preview') or '')
+                    _append_tool_context(tool_context, f"## Pre-read Tier-1 document — {call['args_summary']}\n{note_body}")
+            run.save_record(record)
         menu = {entry['id'] for entry in ground_doc.get('node_types_menu', [])}
         events = {'inspect_types': 'intent.types_inspected', 'read_doc': 'intent.doc_read', 'check_digest': 'intent.digest_checked'}
         system_prompt = build_system_prompt(onto=onto) if rounds > 0 else ''
