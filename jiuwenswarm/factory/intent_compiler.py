@@ -39,6 +39,17 @@ from . import ai_planner, footage, model_catalog, requirements as req
 from .variant_matrix import parse_dimension_shape, parse_dimension_spec
 
 ROUNDS = 3
+
+
+def configured_max_rounds() -> int:
+    raw = os.environ.get('FACTORY_INTENT_MAX_ROUNDS', '').strip()
+    if not raw:
+        return ROUNDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return ROUNDS
+    return max(1, min(10, value))
 MAX_DELIVERIES = 4096
 MAX_TOOL_TURNS_PER_ROUND = 6
 MAX_TOOL_CONTEXT_CHARS = 48000
@@ -2544,7 +2555,7 @@ async def compile_intent(
     revision: str | None = None,
     ontology_dir: str | Path | None = None,
     invoke=None,
-    rounds: int = ROUNDS,
+    rounds: int | None = None,
     task_dir: str | Path | None = None,
     docs: list[str | dict[str, Any]] | None = None,
     datasets: list[str | dict[str, Any]] | None = None,
@@ -2582,6 +2593,8 @@ async def compile_intent(
     """Compile natural-language text or structured request JSON into verified ``contract.yaml``."""
     if directory is None:
         raise TypeError('compile_intent requires directory')
+    if rounds is None:
+        rounds = configured_max_rounds()
     onto = ontology_root(ontology_dir)
     if compile_timeout_s is not None:
         if (
